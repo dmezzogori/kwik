@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
     from fastapi import APIRouter
+    from fastapi.telemetry import TelemetryConfig
     from sqlalchemy.orm import Session
 
     from kwik.auth import AuthSessionStore
@@ -107,11 +108,19 @@ class Kwik:
         api_router: APIRouter,
         seed_db: Callable[[Session, BaseKwikSettings], None] | None = None,
         auth_session_store: AuthSessionStore | None = None,
+        telemetry: TelemetryConfig | None = None,
     ) -> None:
-        """Initialize Kwik application with API router and an optional auth session store."""
+        """
+        Initialize Kwik application with API router and an optional auth session store.
+
+        `telemetry` is passed unchanged to `FastAPI(telemetry=...)`, which configures FastAPI's
+        native OpenTelemetry instrumentation (for example `{"tracing": False}`); `None` keeps
+        FastAPI's defaults.
+        """
         self.settings = settings
         self._seed_db = seed_db
         self._auth_session_store = auth_session_store
+        self._telemetry = telemetry
         configure_password_policy(min_length=settings.PASSWORD_MIN_LENGTH)
         self._app = self._init_fastapi_app(api_router=api_router)
 
@@ -137,6 +146,7 @@ class Kwik:
         Customize the swagger UI.
         """
         app = FastAPI(
+            telemetry=self._telemetry,
             title=self.settings.PROJECT_NAME,
             openapi_url=f"{self.settings.API_V1_STR}/openapi.json",
             debug=self.settings.DEBUG,

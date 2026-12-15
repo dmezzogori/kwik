@@ -16,6 +16,10 @@ A dependency sweep: security fixes, the move to SQLAlchemy 2.1 and psycopg 3, an
 - **FastAPI is now `>=0.163.2`**, which fixes [GHSA-f56c-v883-vx8r](https://github.com/fastapi/fastapi/security/advisories/GHSA-f56c-v883-vx8r), a denial of service through quadratic processing of request parameters in FastAPI 0.123.2 to 0.163.1. The 1.15 range (`<0.141`) could not receive the fix.
 - kwik's own `uv.lock` is refreshed, which resolves the open Dependabot alerts on certifi (GHSA-6q48-6c7w-9gw2, compromised emSign intermediates; now 2026.11.20), dnspython (GHSA-vvf4-9x63-8xvv, GHSA-45c3-73f7-pv4m; now 2.9.2) and filelock (dev-only, through pre-commit; now 4.6.1). kwik does not pin these, so applications get the fixes by refreshing their own lock.
 
+### Added
+
+- **`Kwik(telemetry=...)`** passes a `fastapi.telemetry.TelemetryConfig` dictionary to `FastAPI(telemetry=...)`, which configures FastAPI's native OpenTelemetry instrumentation: `tracing`, `metrics`, `logs` and `operation_spans` switch its parts on or off, `tracer_provider`, `meter_provider` and `logger_provider` replace the global providers, and `auto_configure` adds OTLP exporters from environment variables. Omitted keys keep FastAPI's defaults, and `None` (the default) passes nothing.
+
 ### Fixed
 
 - **List filters compare values with the column's type.** `AutoCRUD.get_multi()` and `create_if_not_exist()` read a string filter value as the Python type of its column before comparing, so `?filter_key=is_active&value=true` or `?filter_key=id&value=1` works under psycopg 3, which binds parameters with their declared type. A value that cannot be read as that type (`?filter_key=id&value=abc`) is a 400.
@@ -24,13 +28,13 @@ A dependency sweep: security fixes, the move to SQLAlchemy 2.1 and psycopg 3, an
 
 - **BREAKING: the PostgreSQL driver is psycopg 3.** The `psycopg2-binary` dependency is replaced by `psycopg[binary]>=3.2,<4`, and the URL that `BaseKwikSettings` builds from the `POSTGRES_*` settings is now `postgresql+psycopg://...` (it was `postgresql://...`). See Migration.
 - **BREAKING: SQLAlchemy is now `>=2.1,<2.2`** (it was `>=2.0.0,<3.0.0`). SQLAlchemy 2.1 resolves a bare `postgresql://` URL to psycopg 3, so a 1.15 application that refreshed its lock onto 2.1 failed with `No module named 'psycopg'`; requiring 2.1 together with psycopg 3 keeps bare URLs working. The range stops at the next minor release so that a future default change cannot reach applications unannounced. 2.1 also autoflushes before every `Session.execute()`, including `text()` statements.
-- **FastAPI is now `>=0.163.2,<0.169`** (Starlette 1.10, uvicorn 0.57). Behaviour changes in this range that can reach application endpoints:
+- **FastAPI is now `>=0.163.2,<1`** (locked at 0.168.1, with Starlette 1.10 and uvicorn 0.57). The range is open across FastAPI minor releases so that applications can take FastAPI security fixes without waiting for a kwik release; kwik's CI, fed by Dependabot updates to its lock, is what catches a FastAPI release that breaks kwik. Behaviour changes between 1.15's 0.140.7 and 0.168.1 that can reach application endpoints:
   - Forms: an empty scalar form value counts as missing (0.149), an unselected browser file input counts as missing (0.150). (0.147 made an omitted bool form field `False` and 0.162 reverted it, so bool form fields behave as in 1.15.)
   - A parameter default is no longer validated unless `validate_default=True`, and a default no longer counts as set for `exclude_unset` (0.148).
   - A JSON `null` is distinct from an omitted value: a non-nullable body parameter rejects `null` even when it has a default (0.151).
   - `Path`, `Query`, `Header`, `Cookie`, `Body`, `Form` and `File` no longer accept unknown keyword arguments (0.155), and `FastAPI()` no longer accepts `openapi_prefix` or extra keywords (0.145).
   - A parameter model's `extra` setting now covers every submitted field in its location (0.160): a query-parameter model with `extra="forbid"` on a kwik list endpoint rejects the sibling `skip`, `limit`, `filter_key` and `value` parameters.
-  - FastAPI has native OpenTelemetry (0.142). It switches itself on when the process has a global tracer or meter provider, and steps aside when `opentelemetry-instrumentation-fastapi` already wraps the app. `Kwik` does not yet pass FastAPI's `telemetry=` argument through.
+  - FastAPI has native OpenTelemetry (0.142). It switches itself on when the process has a global tracer or meter provider, and steps aside when `opentelemetry-instrumentation-fastapi` already wraps the app. `Kwik(telemetry=...)` configures it (see Added).
   - Starlette's `TestClient.stream()` streams response bodies (1.9); tests that call it directly may see different buffering.
 - **gunicorn is now `>=26.2.1,<28`.** kwik runs gunicorn with its uvicorn worker, so requests are parsed by uvicorn and httptools; gunicorn 27's stricter HTTP parsing and the 26.2 HTTP/2 fixes apply only to applications that run gunicorn with another worker class.
 - **httptools is now `>=0.8.0,<0.10`** (0.9 updates llhttp).

@@ -59,6 +59,19 @@ class TestKwikApplicationCreation:
 
         assert kwik_app.app.state.auth_session_store is None
 
+    def test_telemetry_config_reaches_fastapi(self, settings: BaseKwikSettings) -> None:
+        """The telemetry configuration passed to Kwik is handed to FastAPI; omitted options keep their defaults."""
+        kwik_app = Kwik(settings=settings, api_router=api_router, telemetry={"tracing": False})
+
+        assert kwik_app.app._telemetry["tracing"] is False
+        assert kwik_app.app._telemetry["metrics"] is True
+
+    def test_default_telemetry_is_fastapi_default(self, settings: BaseKwikSettings) -> None:
+        """Without a telemetry configuration FastAPI's defaults apply."""
+        kwik_app = Kwik(settings=settings, api_router=api_router)
+
+        assert kwik_app.app._telemetry["tracing"] is True
+
 
 class TestSeedingFunctionality:
     """Test database seeding functionality during application lifecycle."""

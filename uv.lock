@@ -892,7 +892,7 @@ dev = [
 requires-dist = [
     { name = "aiofiles", specifier = ">=25.1.0,<26" },
     { name = "bcrypt", specifier = ">=5.0.0,<6" },
-    { name = "fastapi", extras = ["standard"], specifier = ">=0.163.2,<0.169" },
+    { name = "fastapi", extras = ["standard"], specifier = ">=0.163.2,<1" },
     { name = "gunicorn", specifier = ">=26.2.1,<28" },
     { name = "httptools", specifier = ">=0.8.0,<0.10" },
     { name = "loguru", specifier = ">=0.7.3" },
