@@ -100,7 +100,7 @@ def test_token(user: current_user) -> User:
     response_model=Token,
     dependencies=(has_permission(Permissions.impersonification),),
 )
-def impersonate(  # noqa: PLR0913
+def impersonate(  # noqa: PLR0913, PLR0917
     user_id: int,
     user: current_user,
     token: current_token,

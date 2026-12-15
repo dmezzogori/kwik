@@ -322,7 +322,7 @@ def test_get_password_hash_rejects_over_long_password() -> None:
     with pytest.raises(PasswordTooLongError) as exc_info:
         get_password_hash(password)
 
-    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     assert str(BCRYPT_MAX_PASSWORD_BYTES) in exc_info.value.detail
 
 

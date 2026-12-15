@@ -141,7 +141,7 @@ class BaseKwikSettings(BaseSettings):
 
             # Build PostgreSQL connection string
             port_str = f":{port}" if port else ""
-            values["SQLALCHEMY_DATABASE_URI"] = f"postgresql://{user}:{password}@{host}{port_str}/{db_name}"
+            values["SQLALCHEMY_DATABASE_URI"] = f"postgresql+psycopg://{user}:{password}@{host}{port_str}/{db_name}"
 
         return values
 

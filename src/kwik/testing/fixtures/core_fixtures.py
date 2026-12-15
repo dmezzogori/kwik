@@ -27,7 +27,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from testcontainers.postgres import PostgresContainer
+from testcontainers.community.postgres import PostgresContainer
 
 from kwik.core.enum import Permissions
 from kwik.crud import Context, NoUserCtx, UserCtx, crud_permissions, crud_roles, crud_users

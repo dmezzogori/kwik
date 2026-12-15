@@ -274,7 +274,7 @@ class TestStartupLogRedaction:
         uri_settings = BaseKwikSettings(POSTGRES_PASSWORD=KNOWN_DB_PASSWORD, POSTGRES_SERVER="db")
         dump = redacted_settings_dump(uri_settings)
 
-        assert dump["SQLALCHEMY_DATABASE_URI"] == f"postgresql://postgres:{REDACTED}@db:5432/db"
+        assert dump["SQLALCHEMY_DATABASE_URI"] == f"postgresql+psycopg://postgres:{REDACTED}@db:5432/db"
 
     def test_redaction_keeps_non_secret_values(self, settings: BaseKwikSettings) -> None:
         """Numbers, booleans and ordinary strings are left readable."""

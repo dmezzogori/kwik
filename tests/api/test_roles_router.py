@@ -44,7 +44,7 @@ class TestRolesRouter:
         assert response.status_code == HTTPStatus.OK
         return response.json()
 
-    def _create_test_user_via_api(  # noqa: PLR0913
+    def _create_test_user_via_api(  # noqa: PLR0913, PLR0917
         self,
         identity_aware_client: IdentityAwareTestClient,
         admin_user: User,

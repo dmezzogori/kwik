@@ -39,4 +39,4 @@ class PasswordTooLongError(KwikError):
         detail = f"Password must not exceed {BCRYPT_MAX_PASSWORD_BYTES} bytes when UTF-8 encoded"
         if actual_bytes is not None:
             detail = f"{detail} (got {actual_bytes})"
-        super().__init__(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
+        super().__init__(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail)
