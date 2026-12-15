@@ -54,11 +54,12 @@ If you prefer an existing DB, override `settings` and/or `engine` in your `conft
 ```python
 from kwik.testing import Scenario
 
+
 def test_business_flow(session, admin_user):
     scenario = (
         Scenario()
         .with_role("editor", permissions=["posts:read", "posts:write"])
-        .with_user(name="john", email="john@test.com", roles=["editor"]) 
+        .with_user(name="john", email="john@test.com", roles=["editor"])
         .with_admin_user(name="alice")
         .build(session=session, admin_user=admin_user)
     )
@@ -80,8 +81,8 @@ Factory fixtures wrap the `Scenario` API for concise creation:
 
 ```python
 def test_role_and_user(user_factory, role_factory):
-    role = role_factory(name="editor", permissions=["posts:read"]) 
-    user = user_factory(name="john", roles=["editor"]) 
+    role = role_factory(name="editor", permissions=["posts:read"])
+    user = user_factory(name="john", roles=["editor"])
 
     assert role.name == "editor"
     assert user.email.endswith("@test.com")
@@ -100,6 +101,7 @@ Wrap FastAPI’s `TestClient` to make requests “as a user” without manually 
 ```python
 from fastapi.testclient import TestClient
 from kwik.testing import IdentityAwareTestClient
+
 
 def test_protected_endpoint(app, settings, admin_user):
     with TestClient(app) as http:

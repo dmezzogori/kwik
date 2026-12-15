@@ -45,6 +45,7 @@ from kwik.schemas.mixins import AtLeastOneFieldMixin
 from kwik.core.enum import Permissions
 from kwik.settings import BaseKwikSettings
 
+
 # 1. Define the Customer model
 class Customer(Base, RecordInfoMixin):
     __tablename__ = "customers"
@@ -52,7 +53,8 @@ class Customer(Base, RecordInfoMixin):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(nullable=False)
     email: Mapped[str] = mapped_column(unique=True, nullable=False)
-    credit_limit: Mapped[Decimal] = mapped_column(default=Decimal('5000'))
+    credit_limit: Mapped[Decimal] = mapped_column(default=Decimal("5000"))
+
 
 # 2. Define the schemas for input/output validation
 class CustomerProfile(ORMMixin):
@@ -60,20 +62,24 @@ class CustomerProfile(ORMMixin):
     email: str
     credit_limit: Decimal
 
+
 class CustomerCreate(BaseModel):
     name: str
     email: str
-    credit_limit: Decimal = Decimal('5000')
+    credit_limit: Decimal = Decimal("5000")
+
 
 class CustomerUpdate(AtLeastOneFieldMixin):
     name: str | None = None
     email: str | None = None
     credit_limit: Decimal | None = None
 
+
 # 3. Create CRUD operations with automatic audit trails
 # AutoCRUD automatically provides: create(), create_if_not_exists(), get_multi(), get(), get_if_exist(), update(), delete()
 class CustomerCRUD(AutoCRUD[UserCtx, Customer, CustomerCreate, CustomerUpdate, int]):
     pass
+
 
 crud_customers = CustomerCRUD(Customer)
 
@@ -81,52 +87,47 @@ crud_customers = CustomerCRUD(Customer)
 # AuthenticatedRouter ensures all endpoints require bearer authentication
 customers_router = AuthenticatedRouter(prefix="/customers")
 
+
 # Add route-level permission dependencies as needed
 @customers_router.get(
-    "/", 
-    response_model=Paginated[CustomerProfile],
-    dependencies=(has_permission(Permissions.customers_read),)
+    "/", response_model=Paginated[CustomerProfile], dependencies=(has_permission(Permissions.customers_read),)
 )
 def read_customers(q: ListQuery, context: UserContext):
     """Retrieve customers with pagination, filtering, and sorting."""
     total, data = crud_customers.get_multi(context=context, **q)
     return {"data": data, "total": total}
 
+
 @customers_router.post(
-    "/", 
-    response_model=CustomerProfile,
-    dependencies=(has_permission(Permissions.customers_create),)
+    "/", response_model=CustomerProfile, dependencies=(has_permission(Permissions.customers_create),)
 )
 def create_customer(customer_in: CustomerCreate, context: UserContext):
     """Create new customer."""
     return crud_customers.create(obj_in=customer_in, context=context)
 
+
 @customers_router.get(
-    "/{customer_id}", 
-    response_model=CustomerProfile,
-    dependencies=(has_permission(Permissions.customers_read),)
+    "/{customer_id}", response_model=CustomerProfile, dependencies=(has_permission(Permissions.customers_read),)
 )
 def read_customer(customer_id: int, context: UserContext):
     """Get a specific customer by ID."""
     return crud_customers.get_if_exist(entity_id=customer_id, context=context)
 
+
 @customers_router.put(
-    "/{customer_id}", 
-    response_model=CustomerProfile,
-    dependencies=(has_permission(Permissions.customers_update),)
+    "/{customer_id}", response_model=CustomerProfile, dependencies=(has_permission(Permissions.customers_update),)
 )
 def update_customer(customer_id: int, customer_in: CustomerUpdate, context: UserContext):
     """Update a customer."""
     return crud_customers.update(entity_id=customer_id, obj_in=customer_in, context=context)
 
-@customers_router.delete(
-    "/{customer_id}",
-    dependencies=(has_permission(Permissions.customers_delete),)
-)
+
+@customers_router.delete("/{customer_id}", dependencies=(has_permission(Permissions.customers_delete),))
 def delete_customer(customer_id: int, context: UserContext):
     """Delete a customer."""
     crud_customers.delete(entity_id=customer_id, context=context)
     return {"message": "Customer deleted successfully"}
+
 
 # 5. Register the router with your Kwik app
 # Include your router into the main API router, then build the Kwik app

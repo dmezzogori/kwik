@@ -135,7 +135,7 @@ Example:
 
 ```python
 def test_role_factory(role_factory):
-    role = role_factory(name="editor", permissions=["posts:read", "posts:write"]) 
+    role = role_factory(name="editor", permissions=["posts:read", "posts:write"])
     assert role.name == "editor"
 ```
 
@@ -163,6 +163,7 @@ You can override any fixture in your own `conftest.py`. Common patterns:
 import pytest
 from kwik.settings import BaseKwikSettings
 
+
 @pytest.fixture(scope="session")
 def settings() -> BaseKwikSettings:
     return BaseKwikSettings(
@@ -181,6 +182,7 @@ import pytest
 from sqlalchemy.engine import Engine
 from kwik.database import create_engine
 
+
 @pytest.fixture(scope="session", autouse=True)
 def engine(settings) -> Engine:  # type: ignore[override]
     engine = create_engine(settings)
@@ -198,6 +200,7 @@ import pytest
 from kwik.crud import Context, crud_users
 from kwik.schemas import UserRegistration
 from kwik.testing.fixtures.core_fixtures import admin_user as base_admin_user
+
 
 @pytest.fixture(scope="session", autouse=True)
 def admin_user(engine, settings, base_admin_user):  # type: ignore[override]

@@ -130,17 +130,22 @@ from fastapi import FastAPI, Depends
 if TYPE_CHECKING:
     from .some_module import SomeTypeForAnnotation
 
+
 # Must remain at runtime - used by FastAPI
 class RequestModel(BaseModel):
     field: str
 
+
 class ResponseModel(BaseModel):
     result: str
+
 
 def dependency_function() -> str:
     return "dependency_value"
 
+
 app = FastAPI()
+
 
 @app.post("/endpoint", response_model=ResponseModel)  # Needs ResponseModel at runtime
 async def endpoint(
@@ -155,17 +160,18 @@ async def endpoint(
 # CURRENT V1 Pattern (in use in this codebase)
 from pydantic import BaseModel, validator, root_validator
 
+
 class CurrentModel(BaseModel):
     field: str
-    
-    @validator('field')
+
+    @validator("field")
     def validate_field(cls, v):  # Use 'cls' not 'self'
         return v.upper()
-    
+
     @root_validator
     def validate_model(cls, values):
         return values
-    
+
     class Config:
         str_strip_whitespace = True
 ```

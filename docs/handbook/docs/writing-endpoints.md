@@ -46,6 +46,7 @@ from kwik.dependencies import ListQuery, UserContext
 from kwik.schemas import Paginated, ProjectProfile
 from kwik.crud import crud_projects
 
+
 @projects_router.get("/", response_model=Paginated[ProjectProfile])
 def read_projects(q: ListQuery, context: UserContext) -> Paginated[ProjectProfile]:
     total, data = crud_projects.get_multi(context=context, **q)
@@ -66,13 +67,13 @@ Kwik adds a tiny permission checker you can attach to any route. You pass one or
 from kwik.core.enum import Permissions
 from kwik.dependencies import has_permission
 
+
 @projects_router.get(
     "/",
     response_model=Paginated[ProjectProfile],
     dependencies=(has_permission(Permissions.project_read),),
 )
-def read_projects(q: ListQuery, context: UserContext) -> Paginated[ProjectProfile]:
-    ...
+def read_projects(q: ListQuery, context: UserContext) -> Paginated[ProjectProfile]: ...
 ```
 
 Multiple permissions can be checked at once:
@@ -115,6 +116,7 @@ Example:
 ```python
 from kwik.dependencies import Settings
 
+
 def handler(settings: Settings) -> None:  # access env‑driven config safely
     ...
 ```
@@ -132,8 +134,8 @@ Example:
 ```python
 from kwik.dependencies import UserContext
 
-def handler(context: UserContext) -> None:
-    ...
+
+def handler(context: UserContext) -> None: ...
 ```
 
 ### Authentication (current_user / current_token)
@@ -152,7 +154,7 @@ Example:
 from kwik.core.enum import Permissions
 from kwik.dependencies import has_permission
 
-dependencies=(has_permission(Permissions.project_read),)
+dependencies = (has_permission(Permissions.project_read),)
 ```
 
 ### ListQuery (pagination, sorting, filters)
@@ -196,6 +198,7 @@ from kwik.dependencies import UserContext
 from kwik.schemas import ProjectProfile, ProjectUpdate
 from kwik.crud import crud_projects
 
+
 @projects_router.put("/{project_id}", response_model=ProjectProfile)
 def update_project(project_id: int, project_in: ProjectUpdate, context: UserContext) -> Project:
     return crud_projects.update(entity_id=project_id, obj_in=project_in, context=context)
@@ -218,6 +221,7 @@ Example – conflict on creation:
 
 ```python
 from kwik.exceptions import DuplicatedEntityError
+
 
 @projects_router.post("/", response_model=ProjectProfile)
 def create_project(project_in: ProjectDefinition, context: UserContext) -> Project:
@@ -293,13 +297,16 @@ What you’d have around it:
   ```python
   from pydantic import BaseModel
 
+
   class ProjectDefinition(BaseModel):
       name: str
       description: str | None = None
 
+
   class ProjectUpdate(BaseModel):
       name: str | None = None
       description: str | None = None
+
 
   class ProjectProfile(BaseModel):
       id: int
@@ -312,23 +319,25 @@ What you’d have around it:
   ```python
   from kwik.crud.context import Context
 
-  def get_multi(*, context: Context, skip: int = 0, limit: int = 100, sort: list[tuple[str, str]] | None = None, **filters):
-      ...  # return (total, [Project])
 
-  def get_by_name(*, name: str, context: Context):
-      ...  # return Project | None
+  def get_multi(
+      *, context: Context, skip: int = 0, limit: int = 100, sort: list[tuple[str, str]] | None = None, **filters
+  ): ...  # return (total, [Project])
 
-  def create(*, obj_in: ProjectDefinition, context: Context):
-      ...  # return Project
 
-  def get_if_exist(*, entity_id: int, context: Context):
-      ...  # return Project (or raise EntityNotFoundError internally)
+  def get_by_name(*, name: str, context: Context): ...  # return Project | None
 
-  def update(*, entity_id: int, obj_in: ProjectUpdate, context: Context):
-      ...  # return Project
 
-  def delete(*, entity_id: int, context: Context):
-      ...  # return Project
+  def create(*, obj_in: ProjectDefinition, context: Context): ...  # return Project
+
+
+  def get_if_exist(*, entity_id: int, context: Context): ...  # return Project (or raise EntityNotFoundError internally)
+
+
+  def update(*, entity_id: int, obj_in: ProjectUpdate, context: Context): ...  # return Project
+
+
+  def delete(*, entity_id: int, context: Context): ...  # return Project
   ```
 
 !!! tip "Use dependencies consistently"

@@ -20,8 +20,8 @@ AutoCRUD’s type parameters define how it operates:
 from kwik.crud import AutoCRUD
 from kwik.crud.context import UserCtx, NoUserCtx, Context
 
-class MyCRUD(AutoCRUD[UserCtx, Model, CreateSchema, UpdateSchema, int]):
-    ...
+
+class MyCRUD(AutoCRUD[UserCtx, Model, CreateSchema, UpdateSchema, int]): ...
 ```
 
 - `Ctx`: one of `UserCtx`, `NoUserCtx`, or `MaybeUserCtx` from `kwik.crud.context`.
@@ -69,6 +69,7 @@ Notes:
 ```python
 from kwik.dependencies import ListQuery, UserContext
 from kwik.schemas import Paginated, MyProfile
+
 
 @router.get("/", response_model=Paginated[MyProfile])
 def read_items(q: ListQuery, context: UserContext):
@@ -124,6 +125,7 @@ from kwik.crud import AutoCRUD
 from kwik.crud.context import UserCtx
 from kwik.models import Base, RecordInfoMixin
 
+
 # Model with audit fields (from RecordInfoMixin)
 class Product(Base, RecordInfoMixin):
     __tablename__ = "products"
@@ -133,18 +135,22 @@ class Product(Base, RecordInfoMixin):
     price: Mapped[Decimal]
     status: Mapped[str]
 
+
 class ProductCreate(BaseModel):
     name: str
     price: Decimal
     status: str = "active"
+
 
 class ProductUpdate(BaseModel):
     name: str | None = None
     price: Decimal | None = None
     status: str | None = None
 
+
 class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):
     list_allowed_fields = {"id", "name", "status"}
+
 
 crud_products = ProductCRUD(Product)
 ```

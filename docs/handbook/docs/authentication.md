@@ -110,8 +110,8 @@ class AuthSession:
     id: str
     user_id: int
     created_at: datetime
-    expires_at: datetime          # refresh expiry, whole seconds
-    refresh_token_id: str         # jti of the current refresh token
+    expires_at: datetime  # refresh expiry, whole seconds
+    refresh_token_id: str  # jti of the current refresh token
     impersonator_user_id: int | None = None
     parent_session_id: str | None = None
     previous_refresh_token_id: str | None = None
