@@ -194,131 +194,53 @@ docker compose up
 
 ## Release Workflow
 
-Kwik uses an automated release process with GitHub Actions, PyPI trusted publishing, and Linear project management integration.
-
-### Pre-Release Planning (Linear)
-1. **Feature Development**: Work on feature branches with Linear issue tracking
-2. **Issue Management**: Update Linear issues to "Done" status when features are complete
-3. **Project Updates**: Post project updates in Linear celebrating milestone completion
+Kwik releases through GitHub Actions and PyPI trusted publishing: pushing a `vX.Y.Z` tag publishes the package.
 
 ### Release Preparation
-1. **Update Version FIRST:**
-   - **CRITICAL**: Update version in `pyproject.toml` to match the intended release version BEFORE creating any PR
-   - This must match the tag version (e.g., if tagging `v1.3.0`, set version to `"1.3.0"`)
-   - Version update must be committed before proceeding
-   - You MUST run `uv sync` after updating the version to ensure lock file is updated
-
-2. **Update Documentation:**
-   - Move `CHANGELOG.md` [Unreleased] content to new versioned section with release date
-   - Add comprehensive release notes with features, improvements, and technical details
-   - Document any breaking changes or migration steps
-   - Update any roadmap references (if using markdown roadmaps)
-
-3. **Pre-release Validation:**
+1. **Bump the version** in `pyproject.toml` to the release version (tag `v1.16.0` means `version = "1.16.0"`), then run `uv lock` so the lock file records it.
+2. **Update `CHANGELOG.md`**: move the [Unreleased] content into a new `## [X.Y.Z] - YYYY-MM-DD` section, and document breaking changes with migration steps.
+3. **Validate**:
    ```bash
-   # Run full test suite
    uv run pytest
-   
-   # Check code quality
    uv run ruff check
-   uv run ruff format
+   uv run ruff format --check
+   uv run pre-commit run --all-files
    ```
-
-4. **Commit Release Preparation:**
+4. **Commit** the preparation (commits are signed by the host's git config):
    ```bash
-   git add pyproject.toml CHANGELOG.md
-   git commit -m "docs: prepare vX.X.X release" -S
+   git add pyproject.toml uv.lock CHANGELOG.md
+   git commit -m "docs: prepare vX.Y.Z release"
    ```
 
 ### Release Execution
-1. **Create PR from Feature Branch:**
+1. **Open a pull request** from the feature branch:
    ```bash
-   # Push feature branch with release preparation commits
    git push -u origin feature/your-feature-name
-   
-   # Create PR with comprehensive release information
-   gh pr create --title "Release vX.X.X" --body "Comprehensive release description..."
+   gh pr create --title "Release vX.Y.Z" --body-file <notes>
    ```
+   Wait for CI to pass (`gh pr checks <number>`).
 
-2. **Manual Rebase Merge (Required for Signed Commits):**
-   - **IMPORTANT**: `gh pr merge --rebase` fails with signed commit repositories
-   - **Manual Process Required:**
+2. **Merge by fast-forwarding `main`**, which keeps the signed commits:
    ```bash
-   # Manual rebase merge to maintain signed commits
    git checkout main
-   git pull origin main
-   git rebase origin/feature/your-feature-name
+   git pull --ff-only origin main
+   git merge --ff-only origin/feature/your-feature-name
    git push origin main
    ```
-   - GitHub will automatically detect and close the PR
+   GitHub marks the pull request as merged. Do not use `gh pr merge`: GitHub cannot sign the rebased commits.
+   The `main` ruleset requires changes to come through a pull request. A commit that is in no pull request is rejected on push, even a one-line fix after the merge, so open a pull request for it first.
 
-3. **Tag and Trigger Release:**
+3. **Tag and push** a signed, annotated tag (earlier releases use this form):
    ```bash
-   # Create and push version tag to trigger automated publishing
-   git tag vX.X.X
-   git push origin vX.X.X
+   git tag -s vX.Y.Z -m "kwik X.Y.Z"
+   git push origin vX.Y.Z
    ```
 
-4. **Automated Publishing:**
-   - GitHub Actions workflow `.github/workflows/publish.yml` triggers on tag push
-   - Workflow runs tests, linting, formatting checks, builds package
-   - Publishes to PyPI using trusted publishing (no manual credentials needed)
-   - Monitor workflow execution in GitHub Actions tab
+4. **Publishing** is automatic: `.github/workflows/publish.yml` runs on the tag push, re-runs tests, lint and format checks, builds the package and publishes it to PyPI with trusted publishing. Watch it with `gh run list --workflow publish.yml`.
 
-### Post-Release (Linear Integration)
-1. **Verify Publishing:**
-   - Confirm package appears on PyPI: https://pypi.org/project/kwik/
-   - Check GitHub Actions workflow completed successfully
-
-2. **Update Linear Project Management:**
-   - Update main Linear project description with release celebration
-   - Mark completed features/epics with release version and PyPI links
-   - Post project update announcing successful release
-   - Plan next roadmap milestone (move next epic to "Planning" status)
-
-3. **Communication:**
-   - Update any dependent projects or documentation
-   - Monitor for issues or feedback
-   - Share release announcement with team/community
-
-### Critical Notes for Signed Commit Repositories
-- **Cannot use `gh pr merge --rebase`** due to GitHub's inability to automatically sign rebase merges
-- **Must perform manual rebase merge** to maintain signed commit history
-- **Repository rules** may prevent direct pushes to main, requiring PR workflow
-- **All commits must be signed** throughout the process
-
-### Tools Used
-- **`git`**: Version control operations (add, commit, tag, push, pull, checkout, rebase)
-- **`gh`**: GitHub CLI for pull requests and repository management
-- **GitHub Actions**: Automated testing, building, and publishing
-- **PyPI Trusted Publishing**: Secure automated package publishing
-- **Linear**: Project management, issue tracking, and progress updates
-
-## Linear Project Management Integration
-
-### Project Structure
-- **Main Project**: "Kwik Framework Development" - https://linear.app/akirasakurai/project/kwik-framework-development-18329547cdb2
-- **Epic Issues**: Major features tracked as epics with detailed acceptance criteria
-- **Dependencies**: Cross-feature dependencies mapped between epics
-- **Milestones**: Key deliverables within projects tracked with milestones
-
-### GitHub Integration
-- **Auto-Updates**: Linear issues automatically update status based on PR lifecycle
-- **PR Linking**: Use "Resolves AKI-X" in PR descriptions to link Linear issues
-- **Status Flow**: In Progress → In Review (PR created) → Done (PR merged)
-- **Branch Naming**: Auto-generated branch names for seamless development workflow
-
-### Workflow Integration Best Practices
-1. **Feature Development**: Start with Linear issue, create feature branch
-2. **Development**: Regular commits with descriptive messages, link to Linear issue
-3. **PR Creation**: Always reference Linear issue in PR description with "Resolves AKI-X"
-4. **Completion**: Linear automatically updates issue status, celebrate in project updates
-5. **Release**: Update Linear project with release information and plan next milestone
-
-### Project Communication
-- **Project Updates**: Use Linear's project update feature for milestone announcements
-- **Progress Tracking**: Visual progress tracking with dependencies and timelines
-- **Team Coordination**: Shared visibility into development progress and priorities
+### Post-Release
+- Confirm the version on PyPI: https://pypi.org/project/kwik/
+- Note follow-up work for dependent projects (Teban pins an exact kwik version and upgrades separately).
 
 ## Repository Context
 
