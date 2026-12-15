@@ -14,7 +14,11 @@ release) and the lifespan shutdown."""
 class KwikUvicornWorker(UvicornWorker):
     """Uvicorn worker with optimized configuration for HTTP tools and WebSocket support."""
 
-    CONFIG_KWARGS: ClassVar[dict[str, str | bool]] = {"http": "httptools", "ws": "websockets", "proxy_headers": True}
+    CONFIG_KWARGS: ClassVar[dict[str, str | bool]] = {
+        "http": "httptools",
+        "ws": "websockets-sansio",
+        "proxy_headers": True,
+    }
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         """

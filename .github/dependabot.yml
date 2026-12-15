@@ -8,3 +8,6 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # Matches exclude-newer = "7 days" in pyproject.toml; security updates ignore it.
+    cooldown:
+      default-days: 7

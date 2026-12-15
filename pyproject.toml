@@ -33,9 +33,17 @@ dev = [
     "pre-commit>=4.2.0",
     "pytest-cov>=6.2.1",
     "pytest-asyncio>=0.23.0",
-    "ruff>=0.17.7",
+    "ruff>=0.17.0",
     "pytest-xdist>=3.8.0",
 ]
+
+[tool.uv]
+# Supply-chain cooldown: kwik's own lock ignores releases younger than a week.
+# Keep in step with the Dependabot cooldown in .github/dependabot.yml. For an
+# urgent fix, exempt one package with exclude-newer-package.
+exclude-newer = "7 days"
+# Relative exclude-newer durations need uv 0.9.17 or later.
+required-version = ">=0.9.17"
 
 [build-system]
 requires = ["hatchling"]

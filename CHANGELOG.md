@@ -7,14 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.16.0] - 2026-12-15
+## [1.16.0] - 2026-12-16
 
 A dependency sweep: security fixes, the move to SQLAlchemy 2.1 and psycopg 3, and the FastAPI, gunicorn and httptools ranges reopened. Read Migration before upgrading.
 
 ### Security
 
 - **FastAPI is now `>=0.163.2`**, which fixes [GHSA-f56c-v883-vx8r](https://github.com/fastapi/fastapi/security/advisories/GHSA-f56c-v883-vx8r), a denial of service through quadratic processing of request parameters in FastAPI 0.123.2 to 0.163.1. The 1.15 range (`<0.141`) could not receive the fix.
-- kwik's own `uv.lock` is refreshed, which resolves the open Dependabot alerts on certifi (GHSA-6q48-6c7w-9gw2, compromised emSign intermediates; now 2026.11.20), dnspython (GHSA-vvf4-9x63-8xvv, GHSA-45c3-73f7-pv4m; now 2.9.2) and filelock (dev-only, through pre-commit; now 4.6.1). kwik does not pin these, so applications get the fixes by refreshing their own lock.
+- kwik's own `uv.lock` is refreshed, which resolves the open Dependabot alerts on certifi (GHSA-6q48-6c7w-9gw2, compromised emSign intermediates; now 2026.11.20), dnspython (GHSA-vvf4-9x63-8xvv, GHSA-45c3-73f7-pv4m; now 2.9.2) and filelock (dev-only, through pre-commit; now 4.3.3). kwik does not pin these, so applications get the fixes by refreshing their own lock.
 
 ### Added
 
@@ -28,7 +28,7 @@ A dependency sweep: security fixes, the move to SQLAlchemy 2.1 and psycopg 3, an
 
 - **BREAKING: the PostgreSQL driver is psycopg 3.** The `psycopg2-binary` dependency is replaced by `psycopg[binary]>=3.2,<4`, and the URL that `BaseKwikSettings` builds from the `POSTGRES_*` settings is now `postgresql+psycopg://...` (it was `postgresql://...`). See Migration.
 - **BREAKING: SQLAlchemy is now `>=2.1,<2.2`** (it was `>=2.0.0,<3.0.0`). SQLAlchemy 2.1 resolves a bare `postgresql://` URL to psycopg 3, so a 1.15 application that refreshed its lock onto 2.1 failed with `No module named 'psycopg'`; requiring 2.1 together with psycopg 3 keeps bare URLs working. The range stops at the next minor release so that a future default change cannot reach applications unannounced. 2.1 also autoflushes before every `Session.execute()`, including `text()` statements.
-- **FastAPI is now `>=0.163.2,<1`** (locked at 0.168.1, with Starlette 1.10 and uvicorn 0.57). The range is open across FastAPI minor releases so that applications can take FastAPI security fixes without waiting for a kwik release; kwik's CI, fed by Dependabot updates to its lock, is what catches a FastAPI release that breaks kwik. Behaviour changes between 1.15's 0.140.7 and 0.168.1 that can reach application endpoints:
+- **FastAPI is now `>=0.163.2,<1`** (locked at 0.165.2, with Starlette 1.10 and uvicorn 0.56). The range is open across FastAPI minor releases so that applications can take FastAPI security fixes without waiting for a kwik release; kwik's CI, fed by Dependabot updates to its lock, is what catches a FastAPI release that breaks kwik. Behaviour changes between 1.15's 0.140.7 and 0.168.1 that can reach application endpoints:
   - Forms: an empty scalar form value counts as missing (0.149), an unselected browser file input counts as missing (0.150). (0.147 made an omitted bool form field `False` and 0.162 reverted it, so bool form fields behave as in 1.15.)
   - A parameter default is no longer validated unless `validate_default=True`, and a default no longer counts as set for `exclude_unset` (0.148).
   - A JSON `null` is distinct from an omitted value: a non-nullable body parameter rejects `null` even when it has a default (0.151).
@@ -40,7 +40,9 @@ A dependency sweep: security fixes, the move to SQLAlchemy 2.1 and psycopg 3, an
 - **httptools is now `>=0.8.0,<0.10`** (0.9 updates llhttp).
 - **testcontainers is now `>=4.15.0`**, and the `postgres` fixture imports `PostgresContainer` from `testcontainers.community.postgres` (the old `testcontainers.postgres` path is deprecated) and passes `driver="psycopg"`, so its `get_connection_url()` names psycopg 3.
 - `PasswordTooLongError` uses Starlette's `HTTP_422_UNPROCESSABLE_CONTENT`, since `HTTP_422_UNPROCESSABLE_ENTITY` is deprecated; the status code is still 422.
-- Development: ruff `>=0.17.7`, also in the pre-commit hook (`CPY001` is ignored; ruff now also formats Python code blocks in the Markdown docs), and Dependabot watches the `uv` ecosystem as well as GitHub Actions.
+- **The gunicorn worker uses uvicorn's `websockets-sansio` WebSocket implementation** (it was `websockets`, which uvicorn deprecates and will repoint at `websockets-sansio`). Applications see the same ASGI WebSocket interface, and `ws_max_size`, ping and per-message-deflate settings still apply; `ws_max_queue` has no effect under the sansio implementation. The startup `UvicornDeprecationWarning` is gone.
+- Development: ruff `>=0.17.0` (0.17.6 in the lock and the pre-commit hook; `CPY001` is ignored, and ruff now also formats Python code blocks in the Markdown docs). Dependabot watches the `uv` ecosystem as well as GitHub Actions.
+- **Supply-chain cooldown for kwik's own lock.** `[tool.uv] exclude-newer = "7 days"` makes `uv lock` ignore releases younger than a week, and the Dependabot `uv` entry has a matching 7-day cooldown (security updates are not delayed). For an urgent fix, exempt the package with `exclude-newer-package`. `required-version = ">=0.9.17"` makes older uv releases, which cannot read the relative duration, stop with an upgrade message. This affects only kwik's development lock, not the ranges applications install.
 
 ### Migration
 
