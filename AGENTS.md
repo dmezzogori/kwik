@@ -7,7 +7,7 @@ Kwik is a web framework for building modern, batteries-included, RESTful backend
 **Key Technologies:**
 - Python 3.12+
 - FastAPI for web framework
-- SQLAlchemy 2.0+ for ORM
+- SQLAlchemy 2.1 for ORM
 - Pydantic for data validation
 - PostgreSQL support
 
@@ -169,8 +169,8 @@ docker compose up
 
 ## Database
 
-- **ORM**: SQLAlchemy 2.0+
-- **Database**: PostgreSQL (via AsyncPG)
+- **ORM**: SQLAlchemy 2.1
+- **Database**: PostgreSQL (via psycopg 3, synchronous sessions)
 - **Migrations**: Alembic
 - **Connection**: Async connection pooling
 

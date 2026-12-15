@@ -81,6 +81,32 @@ class TestUsersRouter:
         assert "total" in data
         assert len(data["data"]) <= PAGINATION_DEFAULT_LIMIT
 
+    def test_list_users_filtered_by_boolean_field(
+        self, identity_aware_client: IdentityAwareTestClient, admin_user: User
+    ) -> None:
+        """A query-string filter on a boolean column is compared as a boolean, not as text."""
+        response = identity_aware_client.get_as(admin_user, "/api/v1/users/?filter_key=is_active&value=true")
+
+        assert response.status_code == HTTPStatus.OK
+        assert all(user["is_active"] for user in response.json()["data"])
+
+    def test_list_users_filtered_by_integer_field(
+        self, identity_aware_client: IdentityAwareTestClient, admin_user: User
+    ) -> None:
+        """A query-string filter on an integer column is compared as an integer, not as text."""
+        response = identity_aware_client.get_as(admin_user, f"/api/v1/users/?filter_key=id&value={admin_user.id}")
+
+        assert response.status_code == HTTPStatus.OK
+        assert [user["id"] for user in response.json()["data"]] == [admin_user.id]
+
+    def test_list_users_filter_value_of_wrong_type(
+        self, identity_aware_client: IdentityAwareTestClient, admin_user: User
+    ) -> None:
+        """A filter value that cannot be read as the column's type is a client error."""
+        response = identity_aware_client.get_as(admin_user, "/api/v1/users/?filter_key=id&value=abc")
+
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+
     def test_list_users_without_permission(
         self, identity_aware_client: IdentityAwareTestClient, regular_user: User
     ) -> None:

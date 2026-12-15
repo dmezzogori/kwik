@@ -54,6 +54,7 @@ def postgres() -> Generator[PostgresContainer, None, None]:
         username="postgres",
         password="root",  # noqa: S106
         dbname="kwik_test",
+        driver="psycopg",
     ) as postgres:
         yield postgres
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import warnings
 from typing import TYPE_CHECKING, ClassVar, get_args
 
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from sqlalchemy import func, inspect, select
 
 from kwik.exceptions import DuplicatedEntityError, EntityNotFoundError
@@ -18,6 +18,34 @@ if TYPE_CHECKING:
     from sqlalchemy.sql.base import ExecutableOption
 
     from kwik.dependencies.sorting_query import ParsedSortingQuery
+
+
+def _coerce_filter_value(attribute: object, value: object) -> object:
+    """
+    Read a string filter value as the Python type of the column it is compared with.
+
+    Query-string filters arrive as text. psycopg 3 binds parameters server-side with their
+    declared type, so comparing a boolean or integer column with a string fails in PostgreSQL;
+    the value is therefore converted first. Values that are not strings, and attributes whose
+    type has no known Python type, are returned unchanged.
+
+    Raises:
+        ValueError: If the string cannot be read as the column's type.
+
+    """
+    if not isinstance(value, str):
+        return value
+    try:
+        python_type = attribute.type.python_type  # type: ignore[attr-defined]
+    except (AttributeError, NotImplementedError):
+        return value
+    if python_type is str:
+        return value
+    try:
+        return TypeAdapter(python_type).validate_python(value)
+    except ValidationError:
+        msg = f"Invalid filter value {value!r}: expected {python_type.__name__}"
+        raise ValueError(msg) from None
 
 
 def sort_query[ModelType: Base](
@@ -151,7 +179,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 if key not in self._list_allowed_fields:
                     msg = f"Invalid filter field '{key}' for model {self.model.__name__}"
                     raise ValueError(msg)
-                stmt = stmt.where(getattr(self.model, key) == value)
+                attribute = getattr(self.model, key)
+                stmt = stmt.where(attribute == _coerce_filter_value(attribute, value))
 
         # Get count for pagination
         count_stmt = select(func.count()).select_from(stmt.subquery())
@@ -209,7 +238,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """Create record if it doesn't exist, or return existing record."""
         stmt = select(self.model)
         for key, value in filters.items():
-            stmt = stmt.where(getattr(self.model, key) == value)
+            attribute = getattr(self.model, key)
+            stmt = stmt.where(attribute == _coerce_filter_value(attribute, value))
 
         obj_db: ModelType | None = context.session.execute(stmt).scalar_one_or_none()
         if obj_db is None:
