@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-15
+
+A dependency sweep: security fixes, the move to SQLAlchemy 2.1 and psycopg 3, and the FastAPI, gunicorn and httptools ranges reopened. Read Migration before upgrading.
+
+### Security
+
+- **FastAPI is now `>=0.163.2`**, which fixes [GHSA-f56c-v883-vx8r](https://github.com/fastapi/fastapi/security/advisories/GHSA-f56c-v883-vx8r), a denial of service through quadratic processing of request parameters in FastAPI 0.123.2 to 0.163.1. The 1.15 range (`<0.141`) could not receive the fix.
+- **gunicorn is now `>=26.2.1`**, which fixes an HTTP/2 environ-spoofing bypass (26.2.0) and unbounded memory growth on HTTP/2 request bodies (26.2.1).
+- kwik's own `uv.lock` is refreshed, which resolves the open Dependabot alerts on certifi (GHSA-6q48-6c7w-9gw2, compromised emSign intermediates; now 2026.11.20), dnspython (GHSA-vvf4-9x63-8xvv, GHSA-45c3-73f7-pv4m; now 2.9.2) and filelock (dev-only, through pre-commit; now 4.6.1). kwik does not pin these, so applications get the fixes by refreshing their own lock.
+
+### Changed
+
+- **BREAKING: the PostgreSQL driver is psycopg 3.** The `psycopg2-binary` dependency is replaced by `psycopg[binary]>=3.2,<4`, and the URL that `BaseKwikSettings` builds from the `POSTGRES_*` settings is now `postgresql+psycopg://...` (it was `postgresql://...`). See Migration.
+- **BREAKING: SQLAlchemy is now `>=2.1,<2.2`** (it was `>=2.0.0,<3.0.0`). SQLAlchemy 2.1 resolves a bare `postgresql://` URL to psycopg 3, so a 1.15 application that refreshed its lock onto 2.1 failed with `No module named 'psycopg'`; requiring 2.1 together with psycopg 3 keeps bare URLs working. The range stops at the next minor release so that a future default change cannot reach applications unannounced. 2.1 also autoflushes before every `Session.execute()`, including `text()` statements.
+- **FastAPI is now `>=0.163.2,<0.169`** (Starlette 1.10, uvicorn 0.57). Behaviour changes in this range that can reach application endpoints:
+  - Forms: an empty scalar form value counts as missing (0.149), an unselected browser file input counts as missing (0.150), and an omitted bool form field takes its declared default or is a missing-field error (0.162).
+  - A parameter default is no longer validated unless `validate_default=True`, and a default no longer counts as set for `exclude_unset` (0.148).
+  - A JSON `null` is distinct from an omitted value: a non-nullable body parameter rejects `null` even when it has a default (0.151).
+  - `Path`, `Query`, `Header`, `Cookie`, `Body`, `Form` and `File` no longer accept unknown keyword arguments (0.155), and `FastAPI()` no longer accepts `openapi_prefix` or extra keywords (0.145).
+  - Starlette's `TestClient` streams response bodies (1.9), which affects `IdentityAwareTestClient` users that read raw streams.
+- **gunicorn is now `>=26.2.1,<28`.** gunicorn 27 parses HTTP more strictly: it answers 400 to a `Transfer-Encoding` that does not end in `chunked`, whitespace before a header colon, a non-digit `Content-Length` or bare LF line endings, and 414 to an over-long request line. Clients or proxies that sent such requests are now refused.
+- **httptools is now `>=0.8.0,<0.10`** (0.9 updates llhttp).
+- **testcontainers is now `>=4.15.0`**, and the `postgres` fixture imports `PostgresContainer` from `testcontainers.community.postgres`; the old `testcontainers.postgres` path is deprecated.
+- `PasswordTooLongError` uses Starlette's `HTTP_422_UNPROCESSABLE_CONTENT`, since `HTTP_422_UNPROCESSABLE_ENTITY` is deprecated; the status code is still 422.
+- Development: ruff 0.17 (`CPY001` is ignored; ruff now also formats Python code blocks in the Markdown docs), and Dependabot watches the `uv` ecosystem as well as GitHub Actions.
+
+### Migration
+
+1. **Database URL.** If the application builds its URL from the `POSTGRES_*` settings, nothing changes. If it sets `SQLALCHEMY_DATABASE_URI` itself, a bare `postgresql://` URL keeps working under SQLAlchemy 2.1; a URL that names `+psycopg2` must become `+psycopg` (or the application must add `psycopg2-binary` to its own dependencies). Tests that assert the generated URL starts with `postgresql://` must expect `postgresql+psycopg://`.
+2. **Direct psycopg2 use.** Code that imports `psycopg2` (raw connections, `psycopg2.extras`, `psycopg2.errors`) moves to `psycopg`; on a wrapped DBAPI error, `exc.orig.pgcode` becomes `exc.orig.sqlstate`.
+3. **Server-side parameter binding.** psycopg 3 sends parameters separately from the SQL. Hand-written `text()` statements that place a bound parameter where PostgreSQL does not accept one (`SET x = :v`, DDL) fail and must inline a safely quoted literal instead. SQLAlchemy-generated SQL is unaffected.
+4. **PgBouncer in transaction mode.** psycopg 3 prepares a statement server-side after it runs five times on a connection, which transaction-mode PgBouncer does not support. `kwik.database.create_engine` takes no driver arguments, so such a deployment builds its own engine with `connect_args={"prepare_threshold": None}`.
+
 ## [1.15.0] - 2026-11-23
 
 ### Added
