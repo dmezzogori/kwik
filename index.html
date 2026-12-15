@@ -14,6 +14,7 @@
 <span class=kn>from</span><span class=w> </span><span class=nn>kwik.core.enum</span><span class=w> </span><span class=kn>import</span> <span class=n>Permissions</span>
 <span class=kn>from</span><span class=w> </span><span class=nn>kwik.settings</span><span class=w> </span><span class=kn>import</span> <span class=n>BaseKwikSettings</span>
 
+
 <span class=c1># 1. Define the Customer model</span>
 <span class=k>class</span><span class=w> </span><span class=nc>Customer</span><span class=p>(</span><span class=n>Base</span><span class=p>,</span> <span class=n>RecordInfoMixin</span><span class=p>):</span>
     <span class=n>__tablename__</span> <span class=o>=</span> <span class=s2>"customers"</span>
@@ -21,7 +22,8 @@
     <span class=nb>id</span><span class=p>:</span> <span class=n>Mapped</span><span class=p>[</span><span class=nb>int</span><span class=p>]</span> <span class=o>=</span> <span class=n>mapped_column</span><span class=p>(</span><span class=n>primary_key</span><span class=o>=</span><span class=kc>True</span><span class=p>)</span>
     <span class=n>name</span><span class=p>:</span> <span class=n>Mapped</span><span class=p>[</span><span class=nb>str</span><span class=p>]</span> <span class=o>=</span> <span class=n>mapped_column</span><span class=p>(</span><span class=n>nullable</span><span class=o>=</span><span class=kc>False</span><span class=p>)</span>
     <span class=n>email</span><span class=p>:</span> <span class=n>Mapped</span><span class=p>[</span><span class=nb>str</span><span class=p>]</span> <span class=o>=</span> <span class=n>mapped_column</span><span class=p>(</span><span class=n>unique</span><span class=o>=</span><span class=kc>True</span><span class=p>,</span> <span class=n>nullable</span><span class=o>=</span><span class=kc>False</span><span class=p>)</span>
-    <span class=n>credit_limit</span><span class=p>:</span> <span class=n>Mapped</span><span class=p>[</span><span class=n>Decimal</span><span class=p>]</span> <span class=o>=</span> <span class=n>mapped_column</span><span class=p>(</span><span class=n>default</span><span class=o>=</span><span class=n>Decimal</span><span class=p>(</span><span class=s1>'5000'</span><span class=p>))</span>
+    <span class=n>credit_limit</span><span class=p>:</span> <span class=n>Mapped</span><span class=p>[</span><span class=n>Decimal</span><span class=p>]</span> <span class=o>=</span> <span class=n>mapped_column</span><span class=p>(</span><span class=n>default</span><span class=o>=</span><span class=n>Decimal</span><span class=p>(</span><span class=s2>"5000"</span><span class=p>))</span>
+
 
 <span class=c1># 2. Define the schemas for input/output validation</span>
 <span class=k>class</span><span class=w> </span><span class=nc>CustomerProfile</span><span class=p>(</span><span class=n>ORMMixin</span><span class=p>):</span>
@@ -29,20 +31,24 @@
     <span class=n>email</span><span class=p>:</span> <span class=nb>str</span>
     <span class=n>credit_limit</span><span class=p>:</span> <span class=n>Decimal</span>
 
+
 <span class=k>class</span><span class=w> </span><span class=nc>CustomerCreate</span><span class=p>(</span><span class=n>BaseModel</span><span class=p>):</span>
     <span class=n>name</span><span class=p>:</span> <span class=nb>str</span>
     <span class=n>email</span><span class=p>:</span> <span class=nb>str</span>
-    <span class=n>credit_limit</span><span class=p>:</span> <span class=n>Decimal</span> <span class=o>=</span> <span class=n>Decimal</span><span class=p>(</span><span class=s1>'5000'</span><span class=p>)</span>
+    <span class=n>credit_limit</span><span class=p>:</span> <span class=n>Decimal</span> <span class=o>=</span> <span class=n>Decimal</span><span class=p>(</span><span class=s2>"5000"</span><span class=p>)</span>
+
 
 <span class=k>class</span><span class=w> </span><span class=nc>CustomerUpdate</span><span class=p>(</span><span class=n>AtLeastOneFieldMixin</span><span class=p>):</span>
     <span class=n>name</span><span class=p>:</span> <span class=nb>str</span> <span class=o>|</span> <span class=kc>None</span> <span class=o>=</span> <span class=kc>None</span>
     <span class=n>email</span><span class=p>:</span> <span class=nb>str</span> <span class=o>|</span> <span class=kc>None</span> <span class=o>=</span> <span class=kc>None</span>
     <span class=n>credit_limit</span><span class=p>:</span> <span class=n>Decimal</span> <span class=o>|</span> <span class=kc>None</span> <span class=o>=</span> <span class=kc>None</span>
 
+
 <span class=c1># 3. Create CRUD operations with automatic audit trails</span>
 <span class=c1># AutoCRUD automatically provides: create(), create_if_not_exists(), get_multi(), get(), get_if_exist(), update(), delete()</span>
 <span class=k>class</span><span class=w> </span><span class=nc>CustomerCRUD</span><span class=p>(</span><span class=n>AutoCRUD</span><span class=p>[</span><span class=n>UserCtx</span><span class=p>,</span> <span class=n>Customer</span><span class=p>,</span> <span class=n>CustomerCreate</span><span class=p>,</span> <span class=n>CustomerUpdate</span><span class=p>,</span> <span class=nb>int</span><span class=p>]):</span>
     <span class=k>pass</span>
+
 
 <span class=n>crud_customers</span> <span class=o>=</span> <span class=n>CustomerCRUD</span><span class=p>(</span><span class=n>Customer</span><span class=p>)</span>
 
@@ -50,52 +56,47 @@
 <span class=c1># AuthenticatedRouter ensures all endpoints require bearer authentication</span>
 <span class=n>customers_router</span> <span class=o>=</span> <span class=n>AuthenticatedRouter</span><span class=p>(</span><span class=n>prefix</span><span class=o>=</span><span class=s2>"/customers"</span><span class=p>)</span>
 
+
 <span class=c1># Add route-level permission dependencies as needed</span>
 <span class=nd>@customers_router</span><span class=o>.</span><span class=n>get</span><span class=p>(</span>
-    <span class=s2>"/"</span><span class=p>,</span> 
-    <span class=n>response_model</span><span class=o>=</span><span class=n>Paginated</span><span class=p>[</span><span class=n>CustomerProfile</span><span class=p>],</span>
-    <span class=n>dependencies</span><span class=o>=</span><span class=p>(</span><span class=n>has_permission</span><span class=p>(</span><span class=n>Permissions</span><span class=o>.</span><span class=n>customers_read</span><span class=p>),)</span>
+    <span class=s2>"/"</span><span class=p>,</span> <span class=n>response_model</span><span class=o>=</span><span class=n>Paginated</span><span class=p>[</span><span class=n>CustomerProfile</span><span class=p>],</span> <span class=n>dependencies</span><span class=o>=</span><span class=p>(</span><span class=n>has_permission</span><span class=p>(</span><span class=n>Permissions</span><span class=o>.</span><span class=n>customers_read</span><span class=p>),)</span>
 <span class=p>)</span>
 <span class=k>def</span><span class=w> </span><span class=nf>read_customers</span><span class=p>(</span><span class=n>q</span><span class=p>:</span> <span class=n>ListQuery</span><span class=p>,</span> <span class=n>context</span><span class=p>:</span> <span class=n>UserContext</span><span class=p>):</span>
 <span class=w>    </span><span class=sd>"""Retrieve customers with pagination, filtering, and sorting."""</span>
     <span class=n>total</span><span class=p>,</span> <span class=n>data</span> <span class=o>=</span> <span class=n>crud_customers</span><span class=o>.</span><span class=n>get_multi</span><span class=p>(</span><span class=n>context</span><span class=o>=</span><span class=n>context</span><span class=p>,</span> <span class=o>**</span><span class=n>q</span><span class=p>)</span>
     <span class=k>return</span> <span class=p>{</span><span class=s2>"data"</span><span class=p>:</span> <span class=n>data</span><span class=p>,</span> <span class=s2>"total"</span><span class=p>:</span> <span class=n>total</span><span class=p>}</span>
 
+
 <span class=nd>@customers_router</span><span class=o>.</span><span class=n>post</span><span class=p>(</span>
-    <span class=s2>"/"</span><span class=p>,</span> 
-    <span class=n>response_model</span><span class=o>=</span><span class=n>CustomerProfile</span><span class=p>,</span>
-    <span class=n>dependencies</span><span class=o>=</span><span class=p>(</span><span class=n>has_permission</span><span class=p>(</span><span class=n>Permissions</span><span class=o>.</span><span class=n>customers_create</span><span class=p>),)</span>
+    <span class=s2>"/"</span><span class=p>,</span> <span class=n>response_model</span><span class=o>=</span><span class=n>CustomerProfile</span><span class=p>,</span> <span class=n>dependencies</span><span class=o>=</span><span class=p>(</span><span class=n>has_permission</span><span class=p>(</span><span class=n>Permissions</span><span class=o>.</span><span class=n>customers_create</span><span class=p>),)</span>
 <span class=p>)</span>
 <span class=k>def</span><span class=w> </span><span class=nf>create_customer</span><span class=p>(</span><span class=n>customer_in</span><span class=p>:</span> <span class=n>CustomerCreate</span><span class=p>,</span> <span class=n>context</span><span class=p>:</span> <span class=n>UserContext</span><span class=p>):</span>
 <span class=w>    </span><span class=sd>"""Create new customer."""</span>
     <span class=k>return</span> <span class=n>crud_customers</span><span class=o>.</span><span class=n>create</span><span class=p>(</span><span class=n>obj_in</span><span class=o>=</span><span class=n>customer_in</span><span class=p>,</span> <span class=n>context</span><span class=o>=</span><span class=n>context</span><span class=p>)</span>
 
+
 <span class=nd>@customers_router</span><span class=o>.</span><span class=n>get</span><span class=p>(</span>
-    <span class=s2>"/</span><span class=si>{customer_id}</span><span class=s2>"</span><span class=p>,</span> 
-    <span class=n>response_model</span><span class=o>=</span><span class=n>CustomerProfile</span><span class=p>,</span>
-    <span class=n>dependencies</span><span class=o>=</span><span class=p>(</span><span class=n>has_permission</span><span class=p>(</span><span class=n>Permissions</span><span class=o>.</span><span class=n>customers_read</span><span class=p>),)</span>
+    <span class=s2>"/</span><span class=si>{customer_id}</span><span class=s2>"</span><span class=p>,</span> <span class=n>response_model</span><span class=o>=</span><span class=n>CustomerProfile</span><span class=p>,</span> <span class=n>dependencies</span><span class=o>=</span><span class=p>(</span><span class=n>has_permission</span><span class=p>(</span><span class=n>Permissions</span><span class=o>.</span><span class=n>customers_read</span><span class=p>),)</span>
 <span class=p>)</span>
 <span class=k>def</span><span class=w> </span><span class=nf>read_customer</span><span class=p>(</span><span class=n>customer_id</span><span class=p>:</span> <span class=nb>int</span><span class=p>,</span> <span class=n>context</span><span class=p>:</span> <span class=n>UserContext</span><span class=p>):</span>
 <span class=w>    </span><span class=sd>"""Get a specific customer by ID."""</span>
     <span class=k>return</span> <span class=n>crud_customers</span><span class=o>.</span><span class=n>get_if_exist</span><span class=p>(</span><span class=n>entity_id</span><span class=o>=</span><span class=n>customer_id</span><span class=p>,</span> <span class=n>context</span><span class=o>=</span><span class=n>context</span><span class=p>)</span>
 
+
 <span class=nd>@customers_router</span><span class=o>.</span><span class=n>put</span><span class=p>(</span>
-    <span class=s2>"/</span><span class=si>{customer_id}</span><span class=s2>"</span><span class=p>,</span> 
-    <span class=n>response_model</span><span class=o>=</span><span class=n>CustomerProfile</span><span class=p>,</span>
-    <span class=n>dependencies</span><span class=o>=</span><span class=p>(</span><span class=n>has_permission</span><span class=p>(</span><span class=n>Permissions</span><span class=o>.</span><span class=n>customers_update</span><span class=p>),)</span>
+    <span class=s2>"/</span><span class=si>{customer_id}</span><span class=s2>"</span><span class=p>,</span> <span class=n>response_model</span><span class=o>=</span><span class=n>CustomerProfile</span><span class=p>,</span> <span class=n>dependencies</span><span class=o>=</span><span class=p>(</span><span class=n>has_permission</span><span class=p>(</span><span class=n>Permissions</span><span class=o>.</span><span class=n>customers_update</span><span class=p>),)</span>
 <span class=p>)</span>
 <span class=k>def</span><span class=w> </span><span class=nf>update_customer</span><span class=p>(</span><span class=n>customer_id</span><span class=p>:</span> <span class=nb>int</span><span class=p>,</span> <span class=n>customer_in</span><span class=p>:</span> <span class=n>CustomerUpdate</span><span class=p>,</span> <span class=n>context</span><span class=p>:</span> <span class=n>UserContext</span><span class=p>):</span>
 <span class=w>    </span><span class=sd>"""Update a customer."""</span>
     <span class=k>return</span> <span class=n>crud_customers</span><span class=o>.</span><span class=n>update</span><span class=p>(</span><span class=n>entity_id</span><span class=o>=</span><span class=n>customer_id</span><span class=p>,</span> <span class=n>obj_in</span><span class=o>=</span><span class=n>customer_in</span><span class=p>,</span> <span class=n>context</span><span class=o>=</span><span class=n>context</span><span class=p>)</span>
 
-<span class=nd>@customers_router</span><span class=o>.</span><span class=n>delete</span><span class=p>(</span>
-    <span class=s2>"/</span><span class=si>{customer_id}</span><span class=s2>"</span><span class=p>,</span>
-    <span class=n>dependencies</span><span class=o>=</span><span class=p>(</span><span class=n>has_permission</span><span class=p>(</span><span class=n>Permissions</span><span class=o>.</span><span class=n>customers_delete</span><span class=p>),)</span>
-<span class=p>)</span>
+
+<span class=nd>@customers_router</span><span class=o>.</span><span class=n>delete</span><span class=p>(</span><span class=s2>"/</span><span class=si>{customer_id}</span><span class=s2>"</span><span class=p>,</span> <span class=n>dependencies</span><span class=o>=</span><span class=p>(</span><span class=n>has_permission</span><span class=p>(</span><span class=n>Permissions</span><span class=o>.</span><span class=n>customers_delete</span><span class=p>),))</span>
 <span class=k>def</span><span class=w> </span><span class=nf>delete_customer</span><span class=p>(</span><span class=n>customer_id</span><span class=p>:</span> <span class=nb>int</span><span class=p>,</span> <span class=n>context</span><span class=p>:</span> <span class=n>UserContext</span><span class=p>):</span>
 <span class=w>    </span><span class=sd>"""Delete a customer."""</span>
     <span class=n>crud_customers</span><span class=o>.</span><span class=n>delete</span><span class=p>(</span><span class=n>entity_id</span><span class=o>=</span><span class=n>customer_id</span><span class=p>,</span> <span class=n>context</span><span class=o>=</span><span class=n>context</span><span class=p>)</span>
     <span class=k>return</span> <span class=p>{</span><span class=s2>"message"</span><span class=p>:</span> <span class=s2>"Customer deleted successfully"</span><span class=p>}</span>
+
 
 <span class=c1># 5. Register the router with your Kwik app</span>
 <span class=c1># Include your router into the main API router, then build the Kwik app</span>
