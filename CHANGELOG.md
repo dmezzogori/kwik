@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-16
+
+Hardening after a security audit of 1.16.0. Several defaults change; read Migration before upgrading.
+
+### Security
+
+- **Login no longer reveals which emails are registered through its response time.** An unknown email now spends the time of one bcrypt verification, like a wrong password does.
+- **A password change or reset ends the access granted under the old password.** With an auth session store, `PUT /users/me/password`, `PUT /users/{id}/password`, `PUT /users/{id}/reset-password` and `POST /login/reset-password` revoke the user's sessions, except the one the change is made from, through the store's new optional `revoke_user` method (see Migration). Without a store, the tokens kwik's endpoints issue carry a fingerprint of the password hash (`pwd` claim) and are refused once the password changes. Tokens issued before this release, and tokens an application mints with `create_token` without `password_hash=`, have no fingerprint: they stay valid until they expire.
+- **Impersonating and stopping no longer renews a token.** Without a store, the impersonation token and the token `POST /login/stop_impersonating` returns expire when the caller's original token does, and `stop_impersonating` checks that the impersonator still exists, is active and has not changed password.
+- **Privilege escalation guard.** `POST /login/impersonate`, `PUT /users/{id}` and `PUT /users/{id}/reset-password` answer 403 when the target user holds a permission the caller lacks; `POST /roles/{id}/users`, and `PUT /roles/{id}` when it activates a role, answer 403 when the role grants one. `PRIVILEGE_ESCALATION_GUARD=False` restores the 1.16 behaviour.
+- **`PUT /users/me` no longer accepts `is_active`, and changing `email` needs `current_password`** (403 otherwise). The route takes the new `UserSelfUpdate` schema.
+- **The `ValueError` handler sends only the message of a plain `ValueError`.** Subclasses, such as a pydantic `ValidationError` raised inside an endpoint (which quotes its input), get `{"detail": "Invalid request"}`.
+- **List queries are validated.** A negative `skip` or `limit` is a 422 (it was an unhandled database error), `limit` is capped by `PAGINATION_MAX_LIMIT` (default 1000), and a `filter_key` named `skip`, `limit`, `sort` or `context` is a 400 (it replaced that parameter, or crashed).
+- **`AutoCRUD` without `list_allowed_fields` no longer filters or sorts on columns whose name contains `password`, `secret`, `token` or `hash`.**
+- **Safer defaults.** `DEBUG` is off unless set (development switched it on). In production `SECRET_KEY` must be set and at least 32 bytes long, and `/docs`, `/redoc` and the OpenAPI document are not served unless `EXPOSE_DOCS=true`. Logged tracebacks no longer include the values of local variables (loguru `diagnose`).
+- **`store_file` names files with a random UUID4** (UUID1 embedded the host's MAC address and the time) **and refuses files over `UPLOADS_MAX_BYTES`** (default 100 MiB) with the new `FileTooLargeError` (413), removing the partial file.
+- **The startup settings dump redacts more.** Field names containing `PASS`, `KEY`, `CREDENTIAL` or `PRIVATE` are now hidden, and the rule is applied inside nested dictionaries and lists.
+- **CI.** Workflows run with a read-only token unless a job asks for more, actions are pinned to commit SHAs, uv is pinned, and the documentation build installs hash-pinned requirements (`docs/handbook/requirements.txt`).
+
+### Added
+
+- `kwik.auth.revoke_user_sessions`, `InMemoryAuthSessionStore.revoke_user`, `kwik.dependencies.forbid_privilege_escalation`, `kwik.schemas.UserSelfUpdate`, `kwik.exceptions.FileTooLargeError`, `kwik.security.password_fingerprint` and `burn_password_check`.
+- `create_token(expires_at=..., password_hash=...)`; `TokenPayload.exp` and `TokenPayload.pwd`.
+- Settings `PRIVILEGE_ESCALATION_GUARD`, `PAGINATION_MAX_LIMIT`, `EXPOSE_DOCS`, `UPLOADS_MAX_BYTES`; `configure_logging(diagnose=...)`; `store_file(max_size=...)`.
+
+### Fixed
+
+- **`BACKEND_CORS_ORIGINS` never matched.** The origins were passed to the CORS middleware with a trailing slash, which no browser `Origin` header has, so every preflight was refused.
+- **`KWIK_BACKEND_CORS_ORIGINS` as a comma-separated string failed to load** (`SettingsError`); both that form and a JSON list now work.
+
+### Migration
+
+- **Auth session stores:** add `revoke_user(self, user_id, *, at, except_session_id=None)`. In SQL: `UPDATE ... SET revoked_at = :at WHERE revoked_at IS NULL AND id IS DISTINCT FROM :except AND ((user_id = :user_id AND impersonator_user_id IS NULL) OR parent_session_id IN (the same user's own session ids, without :except))`; impersonation sessions opened from the excepted session stay active. Until the store has it, kwik logs a warning on each password change and the sessions stay active.
+- **Production:** set `KWIK_SECRET_KEY` to at least 32 bytes, or startup fails. Set `KWIK_EXPOSE_DOCS=true` if something reads `/docs` or `openapi.json` in production.
+- **Development:** set `KWIK_DEBUG=true` to get tracebacks in error responses again.
+- **Clients that request more than 1000 rows** get a 422: page, or raise `KWIK_PAGINATION_MAX_LIMIT`.
+- **Clients of `PUT /users/me`:** send `current_password` when the email changes; `is_active` is ignored, and a body with nothing but `is_active` is a 422. Use `PUT /users/{id}` to deactivate an account.
+- **Impersonation without a session store:** the impersonation token, and the token returned on stopping, last only as long as the token the administrator started with.
+- **Applications without a session store:** a user's token stops working when their password changes, including the token the change was made with, so sign in again after `PUT /users/me/password`.
+- **Role and user administration by non-superusers:** an account can no longer act on users, or assign roles, with permissions it does not itself hold. Give the administering role those permissions, or set `KWIK_PRIVILEGE_ESCALATION_GUARD=false`.
+- **Models that relied on filtering or sorting by a column named like a secret** (for example `token_type`): list it in `list_allowed_fields`.
+- **Uploads over 100 MiB:** raise `KWIK_UPLOADS_MAX_BYTES` (0 disables the limit).
+- **Code that raises a `ValueError` subclass to produce a 400 with its message:** raise a plain `ValueError`, or a `KwikError`.
+
 ## [1.16.0] - 2026-12-16
 
 A dependency sweep: security fixes, the move to SQLAlchemy 2.1 and psycopg 3, and the FastAPI, gunicorn and httptools ranges reopened. Read Migration before upgrading.
