@@ -27,13 +27,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+from sqlalchemy import insert
 from testcontainers.community.postgres import PostgresContainer
 
 from kwik.core.enum import Permissions
-from kwik.crud import Context, NoUserCtx, UserCtx, crud_permissions, crud_roles, crud_users
+from kwik.crud import Context, NoUserCtx, UserCtx, crud_roles, crud_users
 from kwik.database import create_engine, create_session, session_scope
-from kwik.models import Base
-from kwik.schemas import PermissionDefinition, RoleDefinition, UserRegistration
+from kwik.models import Base, Permission, RolePermission
+from kwik.schemas import RoleDefinition, UserRegistration
 from kwik.settings import BaseKwikSettings
 from kwik.testing.fixtures.transactions import rolled_back_session
 
@@ -97,59 +98,77 @@ def engine(settings: BaseKwikSettings) -> Generator[Engine, None, None]:
         engine.dispose()
 
 
+def seed_admin_user(*, session: Session, settings: BaseKwikSettings) -> User:
+    """
+    Create the admin user, an admin role holding every permission, and their links. Idempotent.
+
+    The permissions and their role links are inserted in two statements, filling the columns that
+    ``crud_permissions.create`` and ``crud_roles.assign_permission`` set (``creator_user_id``;
+    the timestamps come from their server default).
+    """
+    no_user_context = Context(session=session, user=None)
+
+    # Check if admin user already exists (idempotent for multi-conftest scenarios)
+    existing_user = crud_users.get_by_email(
+        email=settings.FIRST_SUPERUSER,
+        context=no_user_context,
+    )
+    if existing_user is not None:
+        session.refresh(existing_user)
+        return existing_user
+
+    # Create admin user (email/password from settings). The password comes from
+    # configuration, so it bypasses the minimum-length policy, as any seed should.
+    admin_user = crud_users.create(
+        obj_in=UserRegistration.model_validate(
+            {
+                "name": "admin",
+                "surname": "admin",
+                "email": settings.FIRST_SUPERUSER,
+                "password": settings.FIRST_SUPERUSER_PASSWORD,
+                "is_active": True,
+            },
+            context={"password_policy": False},
+        ),
+        context=no_user_context,
+    )
+
+    admin_context = Context(session=session, user=admin_user)
+
+    # Create admin role
+    admin_role = crud_roles.create(
+        obj_in=RoleDefinition(name="admin", is_active=True),
+        context=admin_context,
+    )
+
+    # Assign all permissions to admin role, in bulk
+    permission_ids = session.scalars(
+        insert(Permission)
+        .values([{"name": permission.value, "creator_user_id": admin_user.id} for permission in Permissions])
+        .returning(Permission.id),
+    ).all()
+    session.execute(
+        insert(RolePermission).values(
+            [
+                {"role_id": admin_role.id, "permission_id": permission_id, "creator_user_id": admin_user.id}
+                for permission_id in permission_ids
+            ],
+        ),
+    )
+
+    # Assign admin user to the role
+    crud_roles.assign_user(role=admin_role, user=admin_user, context=admin_context)
+
+    session.refresh(admin_user)
+    return admin_user
+
+
 @pytest.fixture(scope="session")
 def admin_user(settings: BaseKwikSettings, engine: Engine) -> User:
     """Create a shared admin user and ensure an admin role with permissions exists."""
     _session = create_session(engine=engine)
     with session_scope(session=_session, commit=True) as scoped_session:
-        no_user_context = Context(session=scoped_session, user=None)
-
-        # Check if admin user already exists (idempotent for multi-conftest scenarios)
-        existing_user = crud_users.get_by_email(
-            email=settings.FIRST_SUPERUSER,
-            context=no_user_context,
-        )
-        if existing_user is not None:
-            scoped_session.refresh(existing_user)
-            return existing_user
-
-        # Create admin user (email/password from settings). The password comes from
-        # configuration, so it bypasses the minimum-length policy, as any seed should.
-        admin_user = crud_users.create(
-            obj_in=UserRegistration.model_validate(
-                {
-                    "name": "admin",
-                    "surname": "admin",
-                    "email": settings.FIRST_SUPERUSER,
-                    "password": settings.FIRST_SUPERUSER_PASSWORD,
-                    "is_active": True,
-                },
-                context={"password_policy": False},
-            ),
-            context=no_user_context,
-        )
-
-        admin_context = Context(session=scoped_session, user=admin_user)
-
-        # Create admin role
-        admin_role = crud_roles.create(
-            obj_in=RoleDefinition(name="admin", is_active=True),
-            context=admin_context,
-        )
-
-        # Assign all permissions to admin role
-        for permission_name in Permissions:
-            permission = crud_permissions.create(
-                obj_in=PermissionDefinition(name=permission_name.value),
-                context=admin_context,
-            )
-            crud_roles.assign_permission(role=admin_role, permission=permission, context=admin_context)
-
-        # Assign admin user to the role
-        crud_roles.assign_user(role=admin_role, user=admin_user, context=admin_context)
-
-        scoped_session.refresh(admin_user)
-        return admin_user
+        return seed_admin_user(session=scoped_session, settings=settings)
 
 
 @pytest.fixture(scope="session")
