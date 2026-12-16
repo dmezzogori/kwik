@@ -22,6 +22,13 @@ from .core_fixtures import (
 )
 from .factories import permission_factory, role_factory, user_factory
 from .transactions import rolled_back_session
+from .worker_client import (
+    _kwik_worker_client,
+    auth_store,
+    client,
+    kwik_allowed_thread_prefixes,
+    kwik_app,
+)
 
 if TYPE_CHECKING:
     import pytest
@@ -38,9 +45,14 @@ def pytest_configure(config: pytest.Config) -> None:
 __all__ = [
     "_kwik_bcrypt_memo",
     "_kwik_bcrypt_memo_scope",
+    "_kwik_worker_client",
     "admin_context",
     "admin_user",
+    "auth_store",
+    "client",
     "engine",
+    "kwik_allowed_thread_prefixes",
+    "kwik_app",
     "no_user_context",
     "permission_factory",
     "postgres",
