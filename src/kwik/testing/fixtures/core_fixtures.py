@@ -10,15 +10,21 @@ Default behavior:
 - `settings`: Builds `BaseKwikSettings` from environment variables (prefix `KWIK_`).
 - `engine`: Creates a SQLAlchemy engine using `settings`, creates tables at session start,
   and drops them at the end of the test session.
-- `session`: Provides a SQLAlchemy session per test with rollback for isolation.
+- `postgres`: Starts a PostgreSQL container with Testcontainers.
+- `session`: Provides a SQLAlchemy session per test whose work, commits included, is rolled back.
+  It depends on the seeded users.
 - `admin_user`/`regular_user`: Convenience users for common testing patterns.
 - `admin_context`/`no_user_context`: Ready-to-use CRUD contexts.
+
+None of them is autouse: the container, the schema and the users are created by the first test
+that requests them.
 
 Notes:
 - External users can override any fixture in their own `conftest.py` to customize behavior
   (e.g., different DB lifecycle, seeded data, etc.).
-- No hard dependency on Testcontainers: projects may use environment variables
-  to point to a running PostgreSQL instance for tests. See `kwik.settings.BaseKwikSettings`.
+- The default `settings` needs Testcontainers and Docker, through `postgres`. A project that uses a
+  running PostgreSQL instead overrides `settings` so that `postgres` is never requested.
+  See `kwik.settings.BaseKwikSettings`.
 
 """
 

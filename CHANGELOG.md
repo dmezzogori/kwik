@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The testing fixtures become a single plugin that a project can use as it is, and the test suite runs faster. Read Migration if your project has its own copies of these fixtures.
+
+### Added
+
+- **`kwik.testing.fixtures` is the single plugin entry.** `pytest_plugins = ["kwik.testing.fixtures"]` registers the core fixtures, the factories, the client and the bcrypt memo, and the `real_bcrypt` marker.
+- **`kwik_app`, `auth_store`, `client` and `kwik_allowed_thread_prefixes` fixtures.** `client` is a `TestClient` whose requests run on the test's `session`, so the test sees the API's writes without a commit and everything is rolled back. The application's lifespan runs once per worker (`WorkerClient`, in `kwik.testing.fixtures.worker_client`). After each test the client configuration, `app.state`, the dependency overrides and the middleware stack are restored.
+- **The client fails a test that leaves state behind.** `bind` fails a test that leaves dependency overrides behind or removes any, including the `_get_session` override, and a test that starts a thread that is still running. The thread check is on by default: it compares thread objects with a snapshot taken when `bind` starts, and allows threads whose name starts with a prefix in `kwik_allowed_thread_prefixes` (default `("AnyIO worker thread", "asyncio_")`). `WorkerClient.__exit__` checks for leaked threads again at the end of the worker.
+- **`rolled_back_session(engine)`**, exported from `kwik.testing.fixtures`, for the same isolation outside the `session` fixture.
+- **A bcrypt memo and the `real_bcrypt` marker.** The plugin memoizes `bcrypt.gensalt`, `hashpw` and `checkpw` at the real cost (12 by default). Users created with the same password get equal hashes and equal `pwd` fingerprints; a test that needs them to differ uses distinct passwords or `@pytest.mark.real_bcrypt`.
+- `seed_admin_user(session=..., settings=...)` in `kwik.testing.fixtures.core_fixtures`, which `admin_user` uses.
+
+### Changed
+
+- **Nothing in the testing plugin is autouse any more, apart from the bcrypt memo.** The PostgreSQL container, the schema and the seeded users are created by the first test that requests `session`, `client`, a factory or a context, so tests that do not use the database do not start Docker.
+- **`session` rolls everything back, commits included.** It joins an outer transaction in `create_savepoint` mode: `commit()` releases a SAVEPOINT and `rollback()` rolls back to one. `rollback()` therefore keeps work committed earlier in the test, and `after_commit` fires once per commit. `session` depends on `admin_user` and `regular_user`.
+- **`assert_max_queries` no longer counts `SAVEPOINT`, `RELEASE SAVEPOINT` or `ROLLBACK TO SAVEPOINT`.** The rolled-back session emits them lazily, including after each commit.
+- The `core_fixtures` module docstring now says that the default `settings` needs Testcontainers and Docker.
+
+### Performance
+
+- The test suite is about 2.4 times faster: `uv run pytest -n 2 --no-cov` took 51.74 s before this work and takes 21.3 s now. The gains come from the bcrypt memo, one application lifespan per worker, bulk seeding of the admin's permissions, and starting the database only for tests that use it.
+- `admin_user` inserts the permissions and their role links in two statements instead of one per permission.
+- The startup settings dump is built only when debug logging is on.
+
+### Migration
+
+- Switch `pytest_plugins` to `"kwik.testing.fixtures"`; the `core_fixtures` and `factories` entries still import, but the memo, the client and the marker come with the new one.
+- Drop the project's copies of the bcrypt memo, `session` and `client`. Two memos would stack, and a project `session` or `client` would shadow the shipped ones. Remove the project's own `real_bcrypt` ini marker.
+- Override `kwik_app` to test your own application, and `auth_store` too if it uses another session store.
+- Extend `kwik_allowed_thread_prefixes` for threads your application starts on purpose, or the client fails the test.
+- A test that touches the database without requesting `session`, `client` or a factory must request `session`, since the schema and the seeded users are no longer created for every test.
+- Tests that relied on `rollback()` discarding earlier commits, or on `after_commit` firing at the end of the transaction, must be adjusted.
+- Tests that count queries with `assert_max_queries` and subtract savepoint statements can drop the allowance.
+
 ## [1.17.0] - 2026-12-16
 
 Hardening after a security audit of 1.16.0. Several defaults change; read Migration before upgrading.

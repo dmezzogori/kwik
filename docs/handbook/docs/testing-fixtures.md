@@ -9,11 +9,10 @@ Kwik provides reusable pytest fixtures for spinning up a real PostgreSQL databas
 To enable fixtures in your test suite, add this to `conftest.py`:
 
 ```python
-pytest_plugins = [
-    "kwik.testing.fixtures.core_fixtures",
-    "kwik.testing.fixtures.factories",
-]
+pytest_plugins = ["kwik.testing.fixtures"]
 ```
+
+`kwik.testing.fixtures` is the single plugin entry: it registers the core fixtures, the factories, the HTTP client and the bcrypt memo, and the `real_bcrypt` marker. Nothing starts until a test requests it: the PostgreSQL container, the schema and the seeded users are created by the first test that asks for `session`, `client`, a factory or a context, so a run of tests that do not use the database never starts Docker.
 
 Fixtures are designed to be safe defaults you can override locally. Use your own `conftest.py` to replace or tweak any fixture documented here.
 
@@ -43,30 +42,31 @@ Provided values:
 
 Override: Provide your own `settings` fixture returning `BaseKwikSettings` (or your subclass) to point to an external DB or adjust credentials.
 
-### engine (session, autouse)
+### engine (session)
 
-Creates a SQLAlchemy engine from `settings`, then initializes the schema by calling `Base.metadata.create_all(...)` at session start. At the end of the session, it drops all tables and disposes the engine.
+Creates a SQLAlchemy engine from `settings`, then initializes the schema by calling `Base.metadata.create_all(...)` the first time a test requests it. At the end of the session, it drops all tables and disposes the engine.
 
-- Scope: session-wide, autouse
+- Scope: session-wide, not autouse
 - DDL: create_all on start; drop_all on finish
 
 Override: If your project requires Alembic migrations instead of `create_all`, override `engine` and run migrations in your custom fixture before yielding the engine.
 
-### admin_user (session, autouse)
+### admin_user (session)
 
 Creates a shared admin user and ensures an `admin` role exists with all permissions assigned. The user’s email and password come from `BaseKwikSettings.FIRST_SUPERUSER` and `FIRST_SUPERUSER_PASSWORD`.
 
-What it does:
+What it does, through `seed_admin_user(session=..., settings=...)` in `kwik.testing.fixtures.core_fixtures`:
 
 - Creates an admin user (active)
 - Creates an `admin` role
-- Iterates over all `kwik.core.enum.Permissions` entries and creates corresponding permissions
-- Assigns all permissions to the `admin` role
+- Inserts one permission for every `kwik.core.enum.Permissions` entry, and links them all to the `admin` role, in two bulk statements
 - Assigns the admin user to the `admin` role
+
+`seed_admin_user` is idempotent: when the admin user already exists it returns it.
 
 Usage: import and use directly in tests to impersonate via the IdentityAwareTestClient or for CRUD scenarios that need elevated privileges.
 
-### regular_user (session, autouse)
+### regular_user (session)
 
 Creates a shared, active non-admin user with:
 
@@ -77,12 +77,16 @@ This user is useful for testing authorization boundaries and non-privileged flow
 
 ### session (function)
 
-Provides a DB session per test with rollback semantics for isolation. It uses `kwik.database.session_scope(session=session, commit=False)`, yielding the session and rolling back at the end of the test.
+Provides a DB session per test whose work is always rolled back. It is `rolled_back_session(engine)`, exported from `kwik.testing.fixtures`: the session joins an outer transaction in `create_savepoint` mode, so `commit()` only releases a SAVEPOINT and `rollback()` only rolls back to one. Whatever a test commits or rolls back, the outer transaction is rolled back at the end and nothing persists. The session is created with `expire_on_commit=False`.
 
 - Scope: function (per test)
-- Isolation: changes rolled back at the end of each test
+- Isolation: everything rolled back at the end of each test, commits included
+- `rollback()` undoes only the work since the last `commit()`, so earlier committed work stays visible to the rest of the test, and `after_commit` hooks fire once per commit
+- It depends on `admin_user` and `regular_user`, so every database test sees the same seeded baseline whichever fixtures it asks for and in whatever order tests run on a worker
 
-Tip: Use this session to build scenarios and CRUD operations without leaking state across tests.
+A test that touches the database without requesting `session`, `client` or a factory must request `session` itself, or the seeded users and the schema may not exist.
+
+Use `rolled_back_session(engine)` directly as a context manager when you need the same behavior outside a fixture.
 
 ### admin_context (function)
 
@@ -91,6 +95,62 @@ Provides a `kwik.crud.Context` bound to the function-scoped `session` and the se
 ### no_user_context (function)
 
 Provides a `kwik.crud.Context` bound to the function-scoped `session` with `user=None`. Use this for CRUD operations that must run without an authenticated user (e.g., public creation paths).
+
+## HTTP client fixtures (worker_client)
+
+These fixtures run requests against a Kwik application on the test's own session, so the test and the API see each other's writes without a commit, and everything is rolled back with `session`.
+
+### kwik_app (session)
+
+The application `client` sends requests to: `Kwik(settings=settings, api_router=api_router, auth_session_store=auth_store)`, kwik's API with auth sessions enabled. Override it to test your own application, and override `auth_store` too if the application uses another session store.
+
+### auth_store (session)
+
+An `InMemoryAuthSessionStore`. Only `kwik_app` requests it.
+
+### client (function)
+
+A `TestClient` for `kwik_app` whose `_get_session` dependency yields the test's `session`. The application's lifespan runs once per pytest worker, not once per test: a `WorkerClient` (`kwik.testing.fixtures.worker_client`) enters one `TestClient` per worker, and `bind(session)` hands it to a single test. When the test ends, the client configuration (headers, cookies, base URL, auth, hooks), `app.state`, the dependency overrides and the middleware stack are put back to what they were.
+
+`bind` fails the test, after restoring everything, when it:
+
+- leaves dependency overrides behind, or removes any, including the `_get_session` override that `bind` installed (never pop it);
+- starts a thread that is still running when the test ends.
+
+The thread check is on by default. It compares the live thread objects with a snapshot taken when `bind` starts, so threads that already existed are not reported. `WorkerClient.__exit__` runs the same check at the end of the worker against the snapshot taken when the client was entered, which catches threads started in lifespan or by a fixture of a wider scope.
+
+### kwik_allowed_thread_prefixes (session)
+
+The name prefixes of threads the check allows to keep running. The default is `("AnyIO worker thread", "asyncio_")`, the threads the async runtime starts on demand and keeps alive between requests. Override it to add the threads your application starts on purpose:
+
+```python
+import pytest
+from kwik.testing.fixtures.worker_client import DEFAULT_ALLOWED_THREAD_PREFIXES
+
+
+@pytest.fixture(scope="session")
+def kwik_allowed_thread_prefixes() -> tuple[str, ...]:
+    return (*DEFAULT_ALLOWED_THREAD_PREFIXES, "my-app-worker")
+```
+
+### Where the client differs from production
+
+The shared session makes the client fast, and it also removes some of production's behavior. Build your own `TestClient` (without the `_get_session` override) for a test that depends on any of these:
+
+- A request that fails does not roll back its work, because the session belongs to the test.
+- The session is not closed after a request, so the identity map is shared between the test's setup and the request: objects the test created are the same instances the endpoint loads, and stale state does not surface as it would with a fresh session.
+- `seed_db`, if your application defines one, runs once per worker with the lifespan, not once per test.
+
+## bcrypt memo
+
+Hashing a password at cost 12 takes about 240 ms, and a suite hashes the same few passwords thousands of times. The plugin installs an autouse, session-scoped memo, `_kwik_bcrypt_memo`, that replaces `bcrypt.gensalt`, `bcrypt.hashpw` and `bcrypt.checkpw`. It hands out one salt per `(rounds, prefix)` and answers a repeated hash or check from memory. Every value is a real bcrypt result at the requested cost, so assertions about the cost still pass.
+
+Consequently, users created with the same password get equal hashes, and so equal `pwd` token fingerprints (see `kwik.security.password_fingerprint`). A test whose assertion needs two hashes or fingerprints to differ has two options:
+
+- give its users distinct passwords;
+- mark it `@pytest.mark.real_bcrypt`, which bypasses the memo for that test.
+
+The `real_bcrypt` marker is registered by the plugin. A project that copied the memo into its own `conftest.py` must delete its copy: two memos would stack. Remove the project's own `real_bcrypt` ini marker as well.
 
 ## Factory fixtures (factories)
 
@@ -183,7 +243,7 @@ from sqlalchemy.engine import Engine
 from kwik.database import create_engine
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="session")
 def engine(settings) -> Engine:  # type: ignore[override]
     engine = create_engine(settings)
     # run_alembic_migrations(engine)
@@ -202,7 +262,7 @@ from kwik.schemas import UserRegistration
 from kwik.testing.fixtures.core_fixtures import admin_user as base_admin_user
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="session")
 def admin_user(engine, settings, base_admin_user):  # type: ignore[override]
     # Use the base admin_user fixture and add extra users/data
     _ = base_admin_user
@@ -214,7 +274,9 @@ def admin_user(engine, settings, base_admin_user):  # type: ignore[override]
 
 Running tests in parallel (e.g., `pytest -n auto`) will create session-scoped fixtures per worker process. That can mean multiple PostgreSQL containers in parallel. This is typically fine; just consider resource usage. If you need a single container, disable parallelization.
 
-The `session` fixture isolates test data with rollbacks. For heavier tests that require commit semantics, perform explicit commits as needed and ensure cleanup in test teardown.
+The `session` fixture isolates test data with a rolled-back outer transaction, so tests can call `commit()` freely and still leave nothing behind. A test that needs data to be really committed and visible to another connection has to use its own session and clean up in teardown.
+
+`assert_max_queries` (`kwik.testing`) does not count `SAVEPOINT`, `RELEASE SAVEPOINT` or `ROLLBACK TO SAVEPOINT` statements: the rolled-back session emits them lazily, including after each commit, and they are not queries of the code under test.
 
 ## Interaction with IdentityAwareTestClient
 
