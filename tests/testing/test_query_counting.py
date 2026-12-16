@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from kwik.testing import assert_max_queries
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from sqlalchemy.orm import Session
 
 
@@ -60,9 +63,43 @@ class TestAssertMaxQueries:
         assert len(statements) == 1
 
     def test_ignores_savepoint_statements_around_commit(self, session: Session) -> None:
-        """SAVEPOINT statements the rolled-back session emits are not counted as queries."""
-        with assert_max_queries(session, 1) as statements:
-            session.commit()
+        """The SAVEPOINT a statement opens and the RELEASE SAVEPOINT of ``commit()`` are not counted."""
+        with _all_statements(session) as emitted, assert_max_queries(session, 2) as statements:
             session.execute(text("SELECT 1"))
+            session.commit()
+            session.execute(text("SELECT 2"))
 
-        assert len(statements) == 1
+        assert _starting_with(emitted, "SAVEPOINT")
+        assert _starting_with(emitted, "RELEASE SAVEPOINT")
+        assert statements == ["SELECT 1", "SELECT 2"]
+
+    def test_ignores_rollback_to_savepoint_after_flush(self, session: Session) -> None:
+        """The ROLLBACK TO SAVEPOINT that ``rollback()`` emits after a flush is not counted."""
+        with _all_statements(session) as emitted, assert_max_queries(session, 2) as statements:
+            session.execute(text("SELECT 1"))
+            session.flush()
+            session.rollback()
+            session.execute(text("SELECT 2"))
+
+        assert _starting_with(emitted, "ROLLBACK TO SAVEPOINT")
+        assert statements == ["SELECT 1", "SELECT 2"]
+
+
+@contextmanager
+def _all_statements(session: Session) -> Generator[list[str], None, None]:
+    """Capture every statement sent to the session's bind, transaction control included."""
+    emitted: list[str] = []
+    bind = session.get_bind()
+
+    def _capture(*args: object) -> None:
+        emitted.append(str(args[2]))
+
+    event.listen(bind, "before_cursor_execute", _capture)
+    try:
+        yield emitted
+    finally:
+        event.remove(bind, "before_cursor_execute", _capture)
+
+
+def _starting_with(statements: list[str], prefix: str) -> list[str]:
+    return [statement for statement in statements if statement.startswith(prefix)]
