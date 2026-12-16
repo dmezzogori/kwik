@@ -14,6 +14,8 @@ pytest_plugins = ["kwik.testing.fixtures"]
 
 `kwik.testing.fixtures` is the single plugin entry: it registers the core fixtures, the factories, the HTTP client and the bcrypt memo, and the `real_bcrypt` marker. Nothing starts until a test requests it: the PostgreSQL container, the schema and the seeded users are created by the first test that asks for `session`, `client`, a factory or a context, so a run of tests that do not use the database never starts Docker.
 
+The `kwik.testing.fixtures.core_fixtures` and `kwik.testing.fixtures.factories` modules are no longer a supported entry point. Used alone they silently omit the bcrypt memo, the client and the `real_bcrypt` marker, so a project that lists them must replace them with `kwik.testing.fixtures`, not add it next to them.
+
 Fixtures are designed to be safe defaults you can override locally. Use your own `conftest.py` to replace or tweak any fixture documented here.
 
 ## Core fixtures (core_fixtures)
@@ -55,7 +57,7 @@ Override: If your project requires Alembic migrations instead of `create_all`, o
 
 Creates a shared admin user and ensures an `admin` role exists with all permissions assigned. The user’s email and password come from `BaseKwikSettings.FIRST_SUPERUSER` and `FIRST_SUPERUSER_PASSWORD`.
 
-What it does, through `seed_admin_user(session=..., settings=...)` in `kwik.testing.fixtures.core_fixtures`:
+What it does, through `seed_admin_user(session=..., settings=...)`, exported from `kwik.testing.fixtures`:
 
 - Creates an admin user (active)
 - Creates an `admin` role
@@ -82,7 +84,7 @@ Provides a DB session per test whose work is always rolled back. It is `rolled_b
 - Scope: function (per test)
 - Isolation: everything rolled back at the end of each test, commits included
 - `rollback()` undoes only the work since the last `commit()`, so earlier committed work stays visible to the rest of the test, and `after_commit` hooks fire once per commit
-- It depends on `admin_user` and `regular_user`, so every database test sees the same seeded baseline whichever fixtures it asks for and in whatever order tests run on a worker
+- It depends on `admin_user` and `regular_user`, so every database test sees the same seeded baseline whichever fixtures it asks for and in whatever order tests run on a worker. An override of `admin_user` or `regular_user` must not itself depend on `session`, or pytest reports a recursive fixture dependency
 
 A test that touches the database without requesting `session`, `client` or a factory must request `session` itself, or the seeded users and the schema may not exist.
 
@@ -104,20 +106,24 @@ These fixtures run requests against a Kwik application on the test's own session
 
 The application `client` sends requests to: `Kwik(settings=settings, api_router=api_router, auth_session_store=auth_store)`, kwik's API with auth sessions enabled. Override it to test your own application, and override `auth_store` too if the application uses another session store.
 
+Directories may override `kwik_app` differently: `client` sends each test's requests to the `kwik_app` that test resolves, and `client.app is kwik_app.app`.
+
 ### auth_store (session)
 
 An `InMemoryAuthSessionStore`. Only `kwik_app` requests it.
 
+The store is session-scoped and lives in memory, so the auth sessions a test opens (by logging in, for example) are still there in later tests on the worker, while the database rolls back. A test that depends on an empty store must not rely on earlier tests leaving it empty.
+
 ### client (function)
 
-A `TestClient` for `kwik_app` whose `_get_session` dependency yields the test's `session`. The application's lifespan runs once per pytest worker, not once per test: a `WorkerClient` (`kwik.testing.fixtures.worker_client`) enters one `TestClient` per worker, and `bind(session)` hands it to a single test. When the test ends, the client configuration (headers, cookies, base URL, auth, hooks), `app.state`, the dependency overrides and the middleware stack are put back to what they were.
+A `TestClient` for `kwik_app` whose `_get_session` dependency yields the test's `session`. The application's lifespan runs once per application and pytest worker, not once per test: a `WorkerClient` (exported from `kwik.testing.fixtures`) enters one `TestClient` for the application, and `bind(session)` hands it to a single test. The `WorkerClient` is entered by the first test that uses `client` with that application, after its `session`, so a lifespan that writes to the database (a `seed_db`, for example) finds the schema and the seeded users. When the test ends, the client configuration (headers, cookies, base URL, auth, hooks), `app.state`, the dependency overrides and the middleware stack are put back to what they were.
 
 `bind` fails the test, after restoring everything, when it:
 
 - leaves dependency overrides behind, or removes any, including the `_get_session` override that `bind` installed (never pop it);
 - starts a thread that is still running when the test ends.
 
-The thread check is on by default. It compares the live thread objects with a snapshot taken when `bind` starts, so threads that already existed are not reported. `WorkerClient.__exit__` runs the same check at the end of the worker against the snapshot taken when the client was entered, which catches threads started in lifespan or by a fixture of a wider scope.
+The thread check is on by default. It compares the live thread objects with a snapshot taken when `bind` starts, so threads that already existed are not reported. Each `WorkerClient` runs the same check in `__exit__` at the end of the worker against the snapshot taken when it was entered, which catches threads started in lifespan or by a fixture of a wider scope.
 
 ### kwik_allowed_thread_prefixes (session)
 
@@ -125,7 +131,7 @@ The name prefixes of threads the check allows to keep running. The default is `(
 
 ```python
 import pytest
-from kwik.testing.fixtures.worker_client import DEFAULT_ALLOWED_THREAD_PREFIXES
+from kwik.testing.fixtures import DEFAULT_ALLOWED_THREAD_PREFIXES
 
 
 @pytest.fixture(scope="session")
@@ -138,8 +144,9 @@ def kwik_allowed_thread_prefixes() -> tuple[str, ...]:
 The shared session makes the client fast, and it also removes some of production's behavior. Build your own `TestClient` (without the `_get_session` override) for a test that depends on any of these:
 
 - A request that fails does not roll back its work, because the session belongs to the test.
-- The session is not closed after a request, so the identity map is shared between the test's setup and the request: objects the test created are the same instances the endpoint loads, and stale state does not surface as it would with a fresh session.
-- `seed_db`, if your application defines one, runs once per worker with the lifespan, not once per test.
+- The session is not closed after a request, so lazy loads on objects a request loaded still succeed once the response is sent, where production, which closes the request's session, raises `DetachedInstanceError`.
+- The identity map is shared with the test's setup: objects the test created are the same instances the endpoint loads. That hides a missing `refresh()`, since stale state does not surface as it would with a fresh session, and lowers the counts `assert_max_queries` sees, since objects already in the identity map are not loaded again.
+- `seed_db`, if your application defines one, runs once per worker with the lifespan, not once per test, and the rows it writes are committed outside the test transaction, so they are not rolled back and every later test on the worker sees them.
 
 ## bcrypt memo
 

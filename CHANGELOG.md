@@ -12,11 +12,11 @@ The testing fixtures become a single plugin that a project can use as it is, and
 ### Added
 
 - **`kwik.testing.fixtures` is the single plugin entry.** `pytest_plugins = ["kwik.testing.fixtures"]` registers the core fixtures, the factories, the client and the bcrypt memo, and the `real_bcrypt` marker.
-- **`kwik_app`, `auth_store`, `client` and `kwik_allowed_thread_prefixes` fixtures.** `client` is a `TestClient` whose requests run on the test's `session`, so the test sees the API's writes without a commit and everything is rolled back. The application's lifespan runs once per worker (`WorkerClient`, in `kwik.testing.fixtures.worker_client`). After each test the client configuration, `app.state`, the dependency overrides and the middleware stack are restored.
-- **The client fails a test that leaves state behind.** `bind` fails a test that leaves dependency overrides behind or removes any, including the `_get_session` override, and a test that starts a thread that is still running. The thread check is on by default: it compares thread objects with a snapshot taken when `bind` starts, and allows threads whose name starts with a prefix in `kwik_allowed_thread_prefixes` (default `("AnyIO worker thread", "asyncio_")`). `WorkerClient.__exit__` checks for leaked threads again at the end of the worker.
+- **`kwik_app`, `auth_store`, `client` and `kwik_allowed_thread_prefixes` fixtures.** `client` is a `TestClient` whose requests run on the test's `session`, so the test sees the API's writes without a commit and everything is rolled back. Each application's lifespan runs once per worker (`WorkerClient`, exported from `kwik.testing.fixtures`), entered by the first test that uses `client` with it, after the schema and the seeded users exist. Directories that override `kwik_app` differently each get a client for their own application. After each test the client configuration, `app.state`, the dependency overrides and the middleware stack are restored.
+- **The client fails a test that leaves state behind.** `bind` fails a test that leaves dependency overrides behind or removes any, including the `_get_session` override, and a test that starts a thread that is still running. The thread check is on by default: it compares thread objects with a snapshot taken when `bind` starts, and allows threads whose name starts with a prefix in `kwik_allowed_thread_prefixes` (default `DEFAULT_ALLOWED_THREAD_PREFIXES`, `("AnyIO worker thread", "asyncio_")`, exported from `kwik.testing.fixtures`). `WorkerClient.__exit__` checks for leaked threads again at the end of the worker.
 - **`rolled_back_session(engine)`**, exported from `kwik.testing.fixtures`, for the same isolation outside the `session` fixture.
 - **A bcrypt memo and the `real_bcrypt` marker.** The plugin memoizes `bcrypt.gensalt`, `hashpw` and `checkpw` at the real cost (12 by default). Users created with the same password get equal hashes and equal `pwd` fingerprints; a test that needs them to differ uses distinct passwords or `@pytest.mark.real_bcrypt`.
-- `seed_admin_user(session=..., settings=...)` in `kwik.testing.fixtures.core_fixtures`, which `admin_user` uses.
+- `seed_admin_user(session=..., settings=...)`, exported from `kwik.testing.fixtures`, which `admin_user` uses.
 
 ### Changed
 
@@ -27,16 +27,19 @@ The testing fixtures become a single plugin that a project can use as it is, and
 
 ### Performance
 
-- The test suite is about 2.4 times faster: `uv run pytest -n 2 --no-cov` took 51.74 s before this work and takes 21.3 s now. The gains come from the bcrypt memo, one application lifespan per worker, bulk seeding of the admin's permissions, and starting the database only for tests that use it.
+- The test suite is about 2.4 times faster: `uv run pytest -n 2 --no-cov` took 51.74 s before this work and takes 21.3 s now. Nearly all of the gain comes from the bcrypt memo. One application lifespan per worker and the bulk seeding of the admin's permissions add a little; starting the database only for tests that use it does not shorten a full run, it spares Docker in runs that select no database test.
 - `admin_user` inserts the permissions and their role links in two statements instead of one per permission.
 - The startup settings dump is built only when debug logging is on.
 
 ### Migration
 
-- Switch `pytest_plugins` to `"kwik.testing.fixtures"`; the `core_fixtures` and `factories` entries still import, but the memo, the client and the marker come with the new one.
+- Switch `pytest_plugins` to `"kwik.testing.fixtures"`. The `kwik.testing.fixtures.core_fixtures` and `kwik.testing.fixtures.factories` entries are no longer a supported entry point: used alone they silently omit the bcrypt memo, the client and the `real_bcrypt` marker, so replace them with `kwik.testing.fixtures` rather than adding it next to them.
 - Drop the project's copies of the bcrypt memo, `session` and `client`. Two memos would stack, and a project `session` or `client` would shadow the shipped ones. Remove the project's own `real_bcrypt` ini marker.
 - Override `kwik_app` to test your own application, and `auth_store` too if it uses another session store.
 - Extend `kwik_allowed_thread_prefixes` for threads your application starts on purpose, or the client fails the test.
+- Tests that leave dependency overrides behind, or remove the `_get_session` override, now fail when `client` tears down. Remove the overrides a test adds before it ends.
+- `session` now requires `admin_user` and `regular_user`. A project override of either must not itself depend on `session`, or pytest reports a recursive fixture dependency; seed through `engine` as the shipped fixtures do.
+- Different `kwik_app` overrides per directory are supported: `client` sends each test's requests to the `kwik_app` that test resolves, so a project that re-declares its app and client fixtures in several directory conftests can drop the client copies.
 - A test that touches the database without requesting `session`, `client` or a factory must request `session`, since the schema and the seeded users are no longer created for every test.
 - Tests that relied on `rollback()` discarding earlier commits, or on `after_commit` firing at the end of the transaction, must be adjusted.
 - Tests that count queries with `assert_max_queries` and subtract savepoint statements can drop the allowance.

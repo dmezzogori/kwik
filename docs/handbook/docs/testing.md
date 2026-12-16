@@ -43,7 +43,7 @@ For a full, in-depth explanation of each fixture (scope, lifecycle, parameters, 
 
 ## Database setup (Testcontainers)
 
-The core fixtures start a disposable PostgreSQL 15 container using Testcontainers and wires `BaseKwikSettings` to point to it. Schema is created at the start of the test session and dropped at the end. Tests run against a real database, not mocks.
+The core fixtures start a disposable PostgreSQL 15 container using Testcontainers and wire `BaseKwikSettings` to point to it. The schema is created by the first test that needs the database and dropped at the end of the test session. Tests run against a real database, not mocks.
 
 If you prefer an existing DB, override `settings` and/or `engine` in your `conftest.py` to point at your instance.
 
