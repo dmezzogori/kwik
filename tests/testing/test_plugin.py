@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
-from sqlalchemy import select
+import pytest
+from sqlalchemy import select, text
 
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_permissions, crud_users
@@ -12,7 +14,10 @@ from kwik.models import Permission, User
 from kwik.schemas import PermissionDefinition
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from pytest import Pytester  # noqa: PT013
+    from sqlalchemy.engine import Engine
     from sqlalchemy.orm import Session
 
     from kwik.settings import BaseKwikSettings
@@ -79,3 +84,147 @@ def test_admin_user_holds_every_permission(session: Session, admin_user: User) -
         assert permission.last_modifier_user_id == reference.last_modifier_user_id
         assert permission.last_modification_time == reference.last_modification_time
         assert permission.creation_time is not None
+
+
+@pytest.fixture
+def pytester_database(engine: Engine) -> Generator[str, None, None]:
+    """
+    Create an empty database in this worker's container for one pytester run.
+
+    The run creates and drops its own schema, so it must not share the database this suite uses.
+    """
+    name = f"kwik_pytester_{uuid4().hex}"
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        connection.execute(text(f'CREATE DATABASE "{name}"'))
+    try:
+        yield name
+    finally:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.execute(text(f'DROP DATABASE "{name}" WITH (FORCE)'))
+
+
+def _database_conftest(settings: BaseKwikSettings, database: str) -> str:
+    """Load the plugin with ``settings`` pointing at ``database`` in this worker's container."""
+    return f"""
+import pytest
+
+from kwik.settings import BaseKwikSettings
+
+pytest_plugins = ("kwik.testing.fixtures",)
+
+
+@pytest.fixture(scope="session")
+def settings() -> BaseKwikSettings:
+    return BaseKwikSettings(
+        POSTGRES_SERVER={settings.POSTGRES_SERVER!r},
+        POSTGRES_PORT={settings.POSTGRES_PORT!r},
+        POSTGRES_USER={settings.POSTGRES_USER!r},
+        POSTGRES_PASSWORD={settings.POSTGRES_PASSWORD!r},
+        POSTGRES_DB={database!r},
+    )
+"""
+
+
+SEEDING_APP_CONFTEST = """
+import pytest
+
+from kwik.api.api import api_router
+from kwik.applications import Kwik
+from kwik.crud import Context, crud_users
+from kwik.schemas import UserRegistration
+
+
+def _seed(session, settings):
+    crud_users.create_if_not_exist(
+        obj_in=UserRegistration(
+            name="seeded", surname="user", email="seeded@example.com", password="seededpassword123"
+        ),
+        context=Context(session=session, user=None),
+        filters={"email": "seeded@example.com"},
+    )
+
+
+@pytest.fixture(scope="session")
+def kwik_app(settings):
+    return Kwik(settings=settings, api_router=api_router, seed_db=_seed)
+"""
+
+
+def test_client_starts_a_seeding_app_after_the_schema(
+    pytester: Pytester, settings: BaseKwikSettings, pytester_database: str
+) -> None:
+    """A ``kwik_app`` whose lifespan writes to the database works with ``client`` as the worker's first test."""
+    pytester.makeconftest(_database_conftest(settings, pytester_database) + SEEDING_APP_CONFTEST)
+    pytester.makepyfile(
+        """
+        from kwik.crud import Context, crud_users
+
+
+        def test_seeded_user_visible(client, session):
+            assert client.get("/api/v1/openapi.json").status_code == 200
+            assert crud_users.get_by_email(email="seeded@example.com", context=Context(session=session, user=None))
+        """,
+    )
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+
+    result.assert_outcomes(passed=1)
+
+
+# A directory's ``kwik_app``: a route answers with a dependency the test can override.
+DIRECTORY_APP_CONFTEST = """
+import pytest
+from fastapi import APIRouter, Depends
+
+from kwik.applications import Kwik
+
+
+def app_name() -> str:
+    return "{name}"
+
+
+router = APIRouter()
+
+
+@router.get("/name")
+def read_name(value: str = Depends(app_name)) -> dict[str, str]:
+    return {{"name": value}}
+
+
+@pytest.fixture(scope="session")
+def app_name_dependency():
+    return app_name
+
+
+@pytest.fixture(scope="session")
+def kwik_app(settings):
+    return Kwik(settings=settings, api_router=router)
+"""
+
+DIRECTORY_APP_TEST = """
+def test_client_uses_this_directory_app(client, kwik_app, app_name_dependency):
+    assert client.app is kwik_app.app
+    assert client.get("/api/v1/name").json() == {{"name": "{name}"}}
+
+    kwik_app.app.dependency_overrides[app_name_dependency] = lambda: "{name}-override"
+    try:
+        assert client.get("/api/v1/name").json() == {{"name": "{name}-override"}}
+    finally:
+        del kwik_app.app.dependency_overrides[app_name_dependency]
+"""
+
+
+def test_client_follows_each_directory_kwik_app(
+    pytester: Pytester, settings: BaseKwikSettings, pytester_database: str
+) -> None:
+    """Directories that override ``kwik_app`` differently each get a client for their own application."""
+    pytester.makeconftest(_database_conftest(settings, pytester_database))
+    files = {}
+    for name in ("first", "second"):
+        files[f"{name}/conftest"] = DIRECTORY_APP_CONFTEST.format(name=name)
+        files[f"{name}/test_{name}"] = DIRECTORY_APP_TEST.format(name=name)
+    pytester.makepyfile(**files)
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+
+    result.assert_outcomes(passed=2)

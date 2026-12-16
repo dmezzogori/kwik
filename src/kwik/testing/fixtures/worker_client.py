@@ -3,9 +3,11 @@ A per-worker HTTP client whose requests run on each test's rolled-back session.
 
 Entering a ``TestClient`` runs the application's lifespan, so a client per test repeats
 the startup work, and any ``seed_db``, once per test. ``WorkerClient``
-enters one ``TestClient`` per pytest worker and ``bind`` hands it to a single test:
-the application's ``_get_session`` dependency yields the test's session, and whatever
-the test changes on the client or the application is put back when ``bind`` exits.
+enters one ``TestClient`` per application and pytest worker, and ``bind`` hands it to a
+single test: the application's ``_get_session`` dependency yields the test's session, and
+whatever the test changes on the client or the application is put back when ``bind`` exits.
+``WorkerClientRegistry`` keeps one ``WorkerClient`` per application, so directories that
+override ``kwik_app`` differently each get a client for their own application.
 """
 
 from __future__ import annotations
@@ -182,6 +184,55 @@ class WorkerClient:
         ]
 
 
+class WorkerClientRegistry:
+    """
+    One entered ``WorkerClient`` per application, created on first use and left on exit.
+
+    ``worker_client(app)`` enters the ``WorkerClient`` the first time ``app`` is asked for,
+    so the application's lifespan runs when the first test that needs it is set up, after
+    that test's database fixtures. On exit the clients are left in the reverse order they
+    were entered, and each checks for the threads it leaked.
+    """
+
+    def __init__(self, *, allowed_thread_prefixes: tuple[str, ...]) -> None:
+        """Prepare an empty registry; its clients allow threads with ``allowed_thread_prefixes``."""
+        self._allowed_thread_prefixes = allowed_thread_prefixes
+        self._worker_clients: dict[int, WorkerClient] = {}
+
+    def __enter__(self) -> Self:
+        """Return the registry; clients are entered on demand by ``worker_client``."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Leave every client, newest first, and raise what their exits raised."""
+        worker_clients, self._worker_clients = list(self._worker_clients.values()), {}
+        errors: list[Exception] = []
+        for worker_client in reversed(worker_clients):
+            try:
+                worker_client.__exit__(exc_type, exc_value, traceback)
+            except Exception as error:  # noqa: BLE001 - every client must be left before reporting
+                errors.append(error)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            msg = "leaving the worker clients failed"
+            raise ExceptionGroup(msg, errors)
+
+    def worker_client(self, app: FastAPI) -> WorkerClient:
+        """Return the entered ``WorkerClient`` for ``app``, entering it the first time."""
+        # The WorkerClient keeps ``app`` alive, so its id cannot be reused while it is a key.
+        worker_client = self._worker_clients.get(id(app))
+        if worker_client is None:
+            worker_client = WorkerClient(app, allowed_thread_prefixes=self._allowed_thread_prefixes).__enter__()
+            self._worker_clients[id(app)] = worker_client
+        return worker_client
+
+
 @pytest.fixture(scope="session")
 def auth_store() -> InMemoryAuthSessionStore:
     """
@@ -206,22 +257,23 @@ def kwik_allowed_thread_prefixes() -> tuple[str, ...]:
 
 
 @pytest.fixture(scope="session")
-def _kwik_worker_client(
-    kwik_app: Kwik, kwik_allowed_thread_prefixes: tuple[str, ...]
-) -> Generator[WorkerClient, None, None]:
-    """Enter one ``TestClient`` for ``kwik_app`` per worker, so its lifespan runs once."""
-    with WorkerClient(kwik_app.app, allowed_thread_prefixes=kwik_allowed_thread_prefixes) as worker_client:
-        yield worker_client
+def _kwik_worker_clients(kwik_allowed_thread_prefixes: tuple[str, ...]) -> Generator[WorkerClientRegistry, None, None]:
+    """Hold one ``WorkerClient`` per application for the worker, so each lifespan runs once."""
+    with WorkerClientRegistry(allowed_thread_prefixes=kwik_allowed_thread_prefixes) as registry:
+        yield registry
 
 
 @pytest.fixture
-def client(_kwik_worker_client: WorkerClient, session: Session) -> Generator[TestClient, None, None]:
+def client(
+    kwik_app: Kwik, session: Session, _kwik_worker_clients: WorkerClientRegistry
+) -> Generator[TestClient, None, None]:
     """
     Yield an HTTP client for ``kwik_app`` whose requests run on the test's ``session``.
 
     The test and the application share one session, so the test sees the API's writes
     without a commit, and all of them are rolled back with ``session``. Whatever the test
-    changes on the client or the application is put back afterwards.
+    changes on the client or the application is put back afterwards. The client belongs to
+    the ``kwik_app`` this test resolves, so a directory that overrides ``kwik_app`` gets its own.
     """
-    with _kwik_worker_client.bind(session) as test_client:
+    with _kwik_worker_clients.worker_client(kwik_app.app).bind(session) as test_client:
         yield test_client
