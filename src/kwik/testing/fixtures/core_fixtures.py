@@ -85,7 +85,7 @@ def settings(postgres: PostgresContainer) -> BaseKwikSettings:
     )
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="session")
 def engine(settings: BaseKwikSettings) -> Generator[Engine, None, None]:
     """Create a database engine and manage schema lifecycle for tests."""
     engine = create_engine(settings)
@@ -97,7 +97,7 @@ def engine(settings: BaseKwikSettings) -> Generator[Engine, None, None]:
         engine.dispose()
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="session")
 def admin_user(settings: BaseKwikSettings, engine: Engine) -> User:
     """Create a shared admin user and ensure an admin role with permissions exists."""
     _session = create_session(engine=engine)
@@ -152,7 +152,7 @@ def admin_user(settings: BaseKwikSettings, engine: Engine) -> User:
         return admin_user
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="session")
 def regular_user(engine: Engine) -> User:
     """Create a shared regular user for impersonation and auth tests."""
     _session = create_session(engine=engine)
@@ -173,8 +173,13 @@ def regular_user(engine: Engine) -> User:
 
 
 @pytest.fixture
-def session(engine: Engine) -> Generator[Session, None, None]:
-    """Yield a DB session whose work, commits included, is rolled back after the test."""
+def session(engine: Engine, admin_user: User, regular_user: User) -> Generator[Session, None, None]:  # noqa: ARG001
+    """
+    Yield a DB session whose work, commits included, is rolled back after the test.
+
+    The seeded users are requested so every database test sees the same baseline, whichever
+    fixtures it asks for and in whatever order the tests run on a worker.
+    """
     with rolled_back_session(engine) as session:
         yield session
 

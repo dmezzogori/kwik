@@ -1,9 +1,9 @@
 """
 Fixtures for the kwik.auth tests.
 
-These tests need no database. The kwik pytest plugin starts PostgreSQL through its
-``settings`` fixture and three session-scoped autouse fixtures (``engine``, ``admin_user``,
-``regular_user``); overriding all four here keeps the container out of this package.
+These tests need no database. The kwik pytest plugin's ``settings`` fixture depends on the
+PostgreSQL container, and ``tests/auth/test_service.py`` requests it; overriding it here keeps the
+container out of this package.
 """
 
 from __future__ import annotations
@@ -20,21 +20,6 @@ from kwik.settings import BaseKwikSettings
 def settings() -> BaseKwikSettings:
     """Build settings from the environment, with no database container behind them."""
     return BaseKwikSettings()
-
-
-@pytest.fixture(scope="session", autouse=True)
-def engine() -> None:
-    """Replace the plugin's database engine: these tests touch no database."""
-
-
-@pytest.fixture(scope="session", autouse=True)
-def admin_user() -> None:
-    """Replace the plugin's seeded admin user: these tests touch no database."""
-
-
-@pytest.fixture(scope="session", autouse=True)
-def regular_user() -> None:
-    """Replace the plugin's seeded regular user: these tests touch no database."""
 
 
 @pytest.fixture

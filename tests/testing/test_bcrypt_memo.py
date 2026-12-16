@@ -15,8 +15,8 @@ EXPECTED_COST_PREFIX = "$2b$12$"
 PASSWORD = "x-pass-1"
 OTHER_PASSWORD = "x-pass-2"
 
-# The plugin's database fixtures are session-scoped and autouse; replacing them keeps the
-# subprocess from starting a PostgreSQL container (the same overrides as tests/auth/conftest.py).
+# The memo tests use no database, so a ``postgres`` that fails is a guard: if any fixture
+# started the container, the subprocess would error instead of passing.
 PYTESTER_CONFTEST = '''
 import pytest
 
@@ -25,27 +25,8 @@ pytest_plugins = ("kwik.testing.fixtures",)
 
 @pytest.fixture(scope="session")
 def postgres() -> None:
-    """Replace the plugin's container."""
-
-
-@pytest.fixture(scope="session")
-def settings() -> None:
-    """Replace the plugin's settings."""
-
-
-@pytest.fixture(scope="session", autouse=True)
-def engine() -> None:
-    """Replace the plugin's engine."""
-
-
-@pytest.fixture(scope="session", autouse=True)
-def admin_user() -> None:
-    """Replace the plugin's admin user."""
-
-
-@pytest.fixture(scope="session", autouse=True)
-def regular_user() -> None:
-    """Replace the plugin's regular user."""
+    """Fail if anything starts the plugin's container."""
+    pytest.fail("postgres started")
 '''
 
 
