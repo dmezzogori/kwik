@@ -125,6 +125,26 @@ class TestWorkerClient:
                 assert not hasattr(app.state, "x")
                 assert set(app.dependency_overrides) == {_get_session}
 
+    def test_removed_session_override_fails_bind(self, engine: Engine) -> None:
+        """Removing the session override would let requests commit for real, so ``bind`` fails the test."""
+        holder = _build_app()
+        app = holder.app
+        with WorkerClient(app, allowed_thread_prefixes=DEFAULT_ALLOWED_THREAD_PREFIXES) as worker_client:
+            with rolled_back_session(engine) as session:
+                bound = worker_client.bind(session)
+                bound.__enter__()
+                app.state.x = "set"
+                app.dependency_overrides.pop(_get_session)
+                with pytest.raises(AssertionError, match="removed dependency overrides"):
+                    bound.__exit__(None, None, None)
+
+                assert not hasattr(app.state, "x")
+                assert not app.dependency_overrides
+
+            with rolled_back_session(engine) as session, worker_client.bind(session) as client:
+                assert client.get("/ping").status_code == HTTPStatus.OK
+                assert set(app.dependency_overrides) == {_get_session}
+
     def test_api_write_visible_in_test_session_and_discarded(self, engine: Engine, admin_user: User) -> None:
         """The application writes through the test's session: visible at once, rolled back with it."""
         name = f"worker-client-{uuid4()}"

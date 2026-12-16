@@ -153,7 +153,7 @@ class WorkerClient:
             yield client
         finally:
             overrides_left = app.dependency_overrides.keys() - overrides_baseline.keys() - {_get_session}
-            overrides_removed = overrides_baseline.keys() - app.dependency_overrides.keys()
+            overrides_removed = (overrides_baseline.keys() | {_get_session}) - app.dependency_overrides.keys()
             state.clear()
             state.update(state_baseline)
             app.dependency_overrides.clear()
