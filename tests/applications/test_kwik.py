@@ -130,8 +130,8 @@ class TestSeedingFunctionality:
 class TestSeedingBehavior:
     """Test seeding behavior with actual database operations."""
 
-    def test_seed_db_session_functional(self, settings: BaseKwikSettings) -> None:
-        """Test that the session passed to seed_db can perform database operations."""
+    def test_seed_db_session_functional(self, settings: BaseKwikSettings, engine: Engine) -> None:  # noqa: ARG002
+        """Test that the session passed to seed_db can perform database operations; ``engine`` creates the schema."""
         created_user_data = None
 
         def seed_function(session: Session, _settings: BaseKwikSettings) -> None:
