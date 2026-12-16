@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Self
 
-from pydantic import AfterValidator, BaseModel, EmailStr, ValidationInfo
+from pydantic import AfterValidator, BaseModel, EmailStr, ValidationInfo, model_validator
 from pydantic.types import StringConstraints
 
 from kwik.core import BCRYPT_MAX_PASSWORD_BYTES
@@ -82,6 +82,28 @@ class UserProfileUpdate(AtLeastOneFieldMixin):
     surname: _UserSurname | None = None
     email: EmailStr | None = None
     is_active: bool | None = None
+
+
+class UserSelfUpdate(BaseModel):
+    """
+    Schema for a user updating their own profile.
+
+    It has no ``is_active``: an account does not switch itself on or off. Changing ``email``,
+    the login identifier, needs ``current_password``.
+    """
+
+    name: _UserName | None = None
+    surname: _UserSurname | None = None
+    email: EmailStr | None = None
+    current_password: str | None = None
+
+    @model_validator(mode="after")
+    def require_at_least_one_field(self) -> Self:
+        """Ensure at least one profile field is provided for update."""
+        if self.name is None and self.surname is None and self.email is None:
+            msg = "At least one field must be provided for update"
+            raise ValueError(msg)
+        return self
 
 
 class UserPasswordChange(BaseModel):

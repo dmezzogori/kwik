@@ -6,9 +6,10 @@ This module provides a simple settings system that loads configuration from envi
 
 from __future__ import annotations
 
+import json
 import re
 import secrets
-from typing import Any, Literal
+from typing import Annotated, Any, Final, Literal, Self
 
 from pydantic import (
     AnyHttpUrl,
@@ -21,10 +22,17 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from kwik.core import BCRYPT_MAX_PASSWORD_BYTES, DEFAULT_PASSWORD_MIN_LENGTH
-from kwik.logging import LOG_LEVELS  # noqa: TC001
+from kwik.logging import LOG_LEVELS, logger
+
+# Used when no SECRET_KEY is configured. It differs in every process, so it only suits a
+# single development process: tokens die on restart and are not shared between workers.
+_GENERATED_SECRET_KEY: Final[str] = secrets.token_urlsafe(32)
+
+SECRET_KEY_MIN_BYTES: Final[int] = 32
+"""Shortest SECRET_KEY accepted in production: HS256 needs a key of at least 256 bits (RFC 7518)."""
 
 
 class BaseKwikSettings(BaseSettings):
@@ -43,12 +51,19 @@ class BaseKwikSettings(BaseSettings):
     PROTOCOL: str = "http"
 
     # Security settings
-    SECRET_KEY: str = secrets.token_urlsafe(32)
+    # Required in production, at least SECRET_KEY_MIN_BYTES bytes; generated per process otherwise.
+    SECRET_KEY: str = _GENERATED_SECRET_KEY
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 10_080  # 7 days
     REFRESH_TOKEN_EXPIRE_MINUTES: PositiveInt = 43_200  # 30 days
     # Seconds during which a just-rotated refresh token is still accepted (lost-response retries).
     REFRESH_REUSE_GRACE_SECONDS: NonNegativeInt = 30
-    BACKEND_CORS_ORIGINS: list[AnyHttpUrl] = []
+    # A JSON list or a comma-separated string; NoDecode hands the raw value to the validator.
+    BACKEND_CORS_ORIGINS: Annotated[list[AnyHttpUrl], NoDecode] = []
+    # Refuse to act on an account, or hand out a role or permission, beyond the caller's own
+    # permissions (impersonation, admin password reset, user update, role assignments).
+    PRIVILEGE_ESCALATION_GUARD: bool = True
+    # Largest `limit` a list endpoint accepts.
+    PAGINATION_MAX_LIMIT: PositiveInt = 1000
 
     # Server settings
     BACKEND_WORKERS: int = 1
@@ -56,7 +71,10 @@ class BaseKwikSettings(BaseSettings):
     # graceful shutdown is derived from it (KwikUvicornWorker).
     BACKEND_GRACEFUL_TIMEOUT: PositiveInt = 30
     HOTRELOAD: bool = False
+    # Tracebacks in error responses. Off unless set, and always off in production.
     DEBUG: bool = False
+    # Serve /docs, /redoc and the OpenAPI document. Defaults to on in development, off in production.
+    EXPOSE_DOCS: bool | None = None
     LOG_LEVEL: LOG_LEVELS = "INFO"
 
     # Database settings
@@ -77,6 +95,8 @@ class BaseKwikSettings(BaseSettings):
 
     # File upload settings
     UPLOADS_DIR: str = "./uploads"
+    # Largest file `kwik.utils.files.store_file` accepts, in bytes (100 MiB); 0 accepts any size.
+    UPLOADS_MAX_BYTES: NonNegativeInt = 104_857_600
 
     # User settings
     FIRST_SUPERUSER: EmailStr = "admin@example.com"
@@ -98,10 +118,12 @@ class BaseKwikSettings(BaseSettings):
     @field_validator("BACKEND_CORS_ORIGINS", mode="before")
     @classmethod
     def assemble_cors_origins(cls, v: str | list[str]) -> list[str] | str:
-        """Parse CORS origins from comma-separated string or return as-is."""
-        if isinstance(v, str) and not v.startswith("["):
-            return [i.strip() for i in v.split(",")]
-        if isinstance(v, (list, str)):
+        """Parse CORS origins from a JSON list or a comma-separated string, or return a list as-is."""
+        if isinstance(v, str):
+            if v.strip().startswith("["):
+                return json.loads(v)
+            return [i.strip() for i in v.split(",") if i.strip()]
+        if isinstance(v, list):
             return v
         raise ValueError(v)
 
@@ -122,12 +144,9 @@ class BaseKwikSettings(BaseSettings):
         elif hotreload is None:
             values["HOTRELOAD"] = True
 
-        # Handle DEBUG
-        debug = values.get("DEBUG")
+        # Handle DEBUG: opt-in, and never in production
         if app_env != "development":
             values["DEBUG"] = False
-        elif debug is None:
-            values["DEBUG"] = True
 
         # Handle DATABASE_URI
         db_uri = values.get("SQLALCHEMY_DATABASE_URI")
@@ -145,6 +164,34 @@ class BaseKwikSettings(BaseSettings):
 
         return values
 
+    @model_validator(mode="after")
+    def resolve_expose_docs(self) -> Self:
+        """Unless set (by input or by a subclass default), only development serves the API documentation."""
+        if self.EXPOSE_DOCS is None:
+            self.EXPOSE_DOCS = self.APP_ENV == "development"
+        return self
+
+    @model_validator(mode="after")
+    def check_secret_key(self) -> Self:
+        """
+        Require a configured SECRET_KEY of sufficient length in production.
+
+        Development only warns about a short key, and may run on the generated one.
+        """
+        key_bytes = len(self.SECRET_KEY.encode("utf-8"))
+        if self.APP_ENV == "production":
+            if self.SECRET_KEY == _GENERATED_SECRET_KEY:
+                msg = "SECRET_KEY must be set in production (KWIK_SECRET_KEY)"
+                raise ValueError(msg)
+            if key_bytes < SECRET_KEY_MIN_BYTES:
+                msg = f"SECRET_KEY must be at least {SECRET_KEY_MIN_BYTES} bytes in production (got {key_bytes})"
+                raise ValueError(msg)
+        elif key_bytes < SECRET_KEY_MIN_BYTES:
+            logger.warning(
+                f"SECRET_KEY is {key_bytes} bytes; production requires at least {SECRET_KEY_MIN_BYTES}",
+            )
+        return self
+
     model_config = SettingsConfigDict(
         case_sensitive=True,
         # Allow extra fields to prevent validation errors from environment variables
@@ -156,7 +203,7 @@ class BaseKwikSettings(BaseSettings):
 
 
 REDACTED = "**********"
-_SECRET_NAME_PARTS = ("PASSWORD", "TOKEN", "DSN", "SECRET")
+_SECRET_NAME_PARTS = ("PASS", "TOKEN", "DSN", "SECRET", "KEY", "CREDENTIAL", "PRIVATE")
 _URL_CREDENTIALS = re.compile(r"^([A-Za-z][\w+.-]*://[^:@/]*:).+@")
 
 
@@ -168,6 +215,10 @@ def _redact_value(name: str, value: object) -> object:
         if any(part in name.upper() for part in _SECRET_NAME_PARTS):
             return REDACTED
         return _URL_CREDENTIALS.sub(rf"\g<1>{REDACTED}@", value)
+    if isinstance(value, dict):
+        return {key: _redact_value(str(key), item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_value(name, item) for item in value]
     return value
 
 
@@ -175,8 +226,9 @@ def redacted_settings_dump(settings: BaseKwikSettings) -> dict[str, object]:
     """
     Return ``settings.model_dump()`` with secrets replaced by ``**********``.
 
-    Redacted are ``SecretStr`` values, ``str`` values of fields whose name contains ``PASSWORD``, ``TOKEN``,
-    ``DSN`` or ``SECRET`` (case-insensitive, so ``SECRET_KEY`` is covered), and the password of ``str`` values
-    that are URLs with credentials. Numbers and booleans are left as they are. Subclasses inherit the rule.
+    Redacted are ``SecretStr`` values, ``str`` values of fields whose name contains ``PASS``, ``TOKEN``,
+    ``DSN``, ``SECRET``, ``KEY``, ``CREDENTIAL`` or ``PRIVATE`` (case-insensitive), and the password of
+    ``str`` values that are URLs with credentials. The rule is applied inside nested dictionaries (by
+    their own keys) and lists. Numbers and booleans are left as they are. Subclasses inherit the rule.
     """
     return {name: _redact_value(name, value) for name, value in settings.model_dump().items()}

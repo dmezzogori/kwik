@@ -385,3 +385,11 @@ def test_password_change_schema_leaves_old_password_unconstrained() -> None:
 
     with pytest.raises(ValidationError):
         UserPasswordChange(old_password=over_long, new_password=over_long)
+
+
+def test_access_token_with_fractional_expiry_decodes(settings: BaseKwikSettings) -> None:
+    """A token an application minted with a float ``exp`` is still accepted."""
+    expiry = (datetime.now(UTC) + timedelta(minutes=1)).timestamp()
+    token = jwt.encode({"exp": expiry, "sub": "1", "kwik_impersonate": ""}, settings.SECRET_KEY, algorithm=ALGORITHM)
+
+    assert decode_token(token=token, settings=settings).exp == expiry

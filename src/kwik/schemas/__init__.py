@@ -20,6 +20,7 @@ from .user import (
     UserProfile,
     UserProfileUpdate,
     UserRegistration,
+    UserSelfUpdate,
 )
 
 __all__ = [
@@ -43,4 +44,5 @@ __all__ = [
     "UserProfile",
     "UserProfileUpdate",
     "UserRegistration",
+    "UserSelfUpdate",
 ]

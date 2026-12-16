@@ -20,6 +20,18 @@ if TYPE_CHECKING:
     from kwik.dependencies.sorting_query import ParsedSortingQuery
 
 
+# Parts of a column name that mark it as holding a secret. Without an explicit
+# ``list_allowed_fields`` such columns cannot be filtered or sorted on: an equality filter or
+# an ordering on a secret lets a client that can list the model work its value out.
+_SENSITIVE_COLUMN_NAME_PARTS: tuple[str, ...] = ("password", "secret", "token", "hash")
+
+
+def _is_sensitive_column(name: str) -> bool:
+    """Return whether a column name suggests the column holds a secret."""
+    lowered = name.lower()
+    return any(part in lowered for part in _SENSITIVE_COLUMN_NAME_PARTS)
+
+
 def _coerce_filter_value(attribute: object, value: object) -> object:
     """
     Read a string filter value as the Python type of the column it is compared with.
@@ -104,7 +116,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
     """Complete CRUD implementation combining create, read, update, and delete operations."""
 
     model: type[ModelType]
-    # Optional allowlist of fields exposed for list filtering/sorting
+    # Allowlist of fields exposed for list filtering/sorting. Unset, it is every mapped column
+    # whose name does not suggest a secret (password, secret, token, hash); set it to be exact.
     list_allowed_fields: ClassVar[set[str] | None] = None
     # Loader options applied to the read paths (get/get_if_exist/get_multi),
     # e.g. undeferring column properties the read schema serializes.
@@ -136,8 +149,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         # Determine allowed fields for list queries
         if self.list_allowed_fields is None:
-            # default to all mapped columns
-            self._list_allowed_fields = set(model_columns.keys())
+            # default to all mapped columns, minus the ones that look like secrets
+            self._list_allowed_fields = {name for name in model_columns.keys() if not _is_sensitive_column(name)}  # noqa: SIM118
         else:
             self._list_allowed_fields = set(self.list_allowed_fields)
 

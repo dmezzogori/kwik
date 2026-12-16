@@ -1,28 +1,36 @@
 """File handling and storage utilities."""
 
 from pathlib import Path
-from uuid import uuid1
+from uuid import uuid4
 
 import aiofiles
 from fastapi import UploadFile
 
+from kwik.exceptions.base import FileTooLargeError
 from kwik.settings import BaseKwikSettings
 
 
 async def store_file(
-    *, in_file: UploadFile, path: str | None = None, settings: BaseKwikSettings | None = None
+    *,
+    in_file: UploadFile,
+    path: str | None = None,
+    settings: BaseKwikSettings | None = None,
+    max_size: int | None = None,
 ) -> tuple[str, int]:
     """
     Store uploaded file to filesystem and return relative path and size.
 
-    Stores an uploaded file to the filesystem with a UUID-based filename to prevent
-    conflicts. Files are read and written in 64KB chunks to handle large files efficiently
-    without loading them entirely into memory.
+    Stores an uploaded file to the filesystem under a random (UUID4) filename, which prevents
+    conflicts and cannot be guessed. Files are read and written in 64KB chunks to handle large
+    files efficiently without loading them entirely into memory. A file larger than the limit
+    is removed again and refused.
 
     Args:
         in_file: The uploaded file object from FastAPI
         path: Optional subdirectory path within uploads dir (e.g., "images" creates uploads/images)
         settings: Optional settings instance (creates default if not provided)
+        max_size: Largest accepted size in bytes; defaults to ``settings.UPLOADS_MAX_BYTES``.
+            ``0`` accepts any size.
 
     Returns:
         tuple: (relative_file_path, file_size_in_bytes)
@@ -34,11 +42,15 @@ async def store_file(
 
     Raises:
         ValueError: If path contains directory traversal attempts or is invalid
+        FileTooLargeError: If the file is larger than the limit (HTTP 413)
 
     """
     # Initialize settings if not provided (backward compatibility)
     if settings is None:
         settings = BaseKwikSettings()
+
+    if max_size is None:
+        max_size = settings.UPLOADS_MAX_BYTES
 
     # Base uploads directory from settings
     base_uploads_dir = Path(settings.UPLOADS_DIR).resolve()
@@ -73,8 +85,8 @@ async def store_file(
         # Create subdirectory structure if it doesn't exist
         target_dir.mkdir(parents=True, exist_ok=True)
 
-    # Generate unique filename using UUID to prevent conflicts
-    file_name = str(uuid1())
+    # Random filename: unique, and not guessable (uuid1 would embed the host MAC and the time)
+    file_name = str(uuid4())
     out_file_path = target_dir / file_name
 
     # Build relative path for return value
@@ -85,6 +97,7 @@ async def store_file(
 
     # Stream file content in 64KB chunks to handle large files efficiently
     chunk_size = 65536  # 64KB
+    too_large = False
     async with aiofiles.open(out_file_path, "wb") as out_file:
         # Read first chunk
         content = await in_file.read(chunk_size)
@@ -92,8 +105,15 @@ async def store_file(
 
         # Continue reading and writing chunks until file is complete
         while content:
+            if max_size and file_size > max_size:
+                too_large = True
+                break
             await out_file.write(content)
             content = await in_file.read(chunk_size)
             file_size += len(content)
+
+    if too_large:
+        out_file_path.unlink(missing_ok=True)
+        raise FileTooLargeError(detail=f"File exceeds the maximum size of {max_size} bytes")
 
     return relative_file_path, file_size

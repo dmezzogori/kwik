@@ -26,7 +26,9 @@ Inactive accounts are refused with or without a store, on routes that resolve th
 
 ## Without a store (default) {#without-a-store}
 
-With no store the application behaves as kwik 1.13: the access token has no session, is valid until `ACCESS_TOKEN_EXPIRE_MINUTES` (default 10,080, seven days) and cannot be revoked. `POST /login/refresh` and `POST /login/logout` answer `501`.
+With no store the application behaves as kwik 1.13: the access token has no session, is valid until `ACCESS_TOKEN_EXPIRE_MINUTES` (default 10,080, seven days) and cannot be revoked one by one. `POST /login/refresh` and `POST /login/logout` answer `501`.
+
+The tokens kwik's endpoints issue in this mode carry a fingerprint of the account's password hash (the `pwd` claim), so they stop working when that password is changed or reset. A token you mint yourself with `create_token` carries it only if you pass `password_hash=`.
 
 ## Turning sessions on {#sessions-on}
 
@@ -128,6 +130,9 @@ Every datetime is timezone-aware UTC, on the way in and on the way out; normalis
 | `update(session)` | Replace the record. For your own use; kwik's refresh never calls it. Setting `revoked_at` through `update` does not cascade to child sessions, so revoke with `revoke`. |
 | `rotate(session_id, *, expected_token_id, new_token_id, expires_at, rotated_at)` | Compare-and-set, see below. |
 | `revoke(session_id, *, at)` | Set `revoked_at` on the session and on every session whose `parent_session_id` is it. |
+| `revoke_user(user_id, *, at, except_session_id=None)` | Optional. Revoke every session the user signed in to (`user_id` matches and `impersonator_user_id` is null) and the impersonation sessions opened from them, except `except_session_id`. |
+
+kwik calls `revoke_user` when a password is changed or reset (`PUT /users/me/password`, `PUT /users/{id}/password`, `PUT /users/{id}/reset-password`, `POST /login/reset-password`), keeping the session the change was made from. A store without the method keeps those sessions alive and kwik logs a warning. Your own code can do the same with `kwik.auth.revoke_user_sessions(user_id=..., store=...)`.
 
 `rotate` must be atomic. Two concurrent refreshes with the same token must not both win, so do it as one statement:
 
@@ -244,9 +249,20 @@ Wire the store in with the `_sql_store` override shown above.
 `POST /login/impersonate?user_id=...` requires the impersonation permission. With a store it opens a child session: `user_id` is the impersonated user, `impersonator_user_id` the caller, and `parent_session_id` the caller's own session. The child has its own refresh token, and the token's `kwik_impersonate` claim keeps naming the impersonator across refreshes.
 
 - Impersonating while already impersonating is refused with `403`, with or without a store.
+- Impersonating a user who holds permissions the caller lacks is refused with `403` (see below).
+- Without a store, the impersonation token and the token `stop_impersonating` returns expire when the caller's original token does, so the pair cannot be used to renew a token.
 - `POST /login/stop_impersonating` revokes the child session and opens a fresh session for the impersonator. The impersonator's own session, possibly in use in another tab, is left alone. It answers `401` if the child or the parent is no longer active.
 - Revoking the parent revokes the children, so the store's `revoke` must cascade.
 - `refresh_session` refuses a child whose parent session is missing or inactive, and revokes the child. The per-request check does not look at the parent; it relies on the cascade.
+
+## Privilege escalation guard {#escalation-guard}
+
+Some permissions act on other accounts: `impersonification`, `password_reset`, `user_update`, and `role_update` with `user_update` (putting users in roles). kwik's endpoints refuse to use them beyond the caller's own permissions:
+
+- `POST /login/impersonate`, `PUT /users/{id}` and `PUT /users/{id}/reset-password` answer `403` when the target user holds a permission the caller lacks.
+- `POST /roles/{id}/users`, and `PUT /roles/{id}` when it activates an inactive role, answer `403` when the role grants a permission the caller lacks.
+
+Acting on oneself is always allowed. Assigning permissions to roles is not covered, because a newly created permission is held by nobody: `role_update` with `permission_update` is the right to administer access control, so grant that pair to administrators only. Your own endpoints can apply the rule with `kwik.dependencies.forbid_privilege_escalation(actor=..., target=..., permissions=..., settings=...)`. `PRIVILEGE_ESCALATION_GUARD=False` switches it off.
 
 ## Outside FastAPI {#outside-fastapi}
 

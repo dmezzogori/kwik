@@ -103,7 +103,7 @@ if sort:
 
 ## Allowed Fields for List Queries {#allowed-fields}
 
-By default, all mapped columns are allowed for sorting and filtering. To restrict these, set `list_allowed_fields` on your subclass:
+By default, every mapped column is allowed for sorting and filtering, except columns whose name contains `password`, `secret`, `token` or `hash`: a client that can filter or sort on a secret can work its value out. The name rule is a safety net, not a guarantee, so set `list_allowed_fields` on your subclass to be exact:
 
 ```python
 class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):

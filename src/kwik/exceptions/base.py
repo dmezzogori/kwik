@@ -51,3 +51,11 @@ class TokenValidationError(KwikError):
     def __init__(self, detail: str = "Invalid token") -> None:
         """Initialize invalid token exception with custom detail message."""
         super().__init__(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+
+class FileTooLargeError(KwikError):
+    """Exception raised when an uploaded file exceeds the size limit."""
+
+    def __init__(self, detail: str = "File too large") -> None:
+        """Initialize file-too-large exception with custom detail message."""
+        super().__init__(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=detail)

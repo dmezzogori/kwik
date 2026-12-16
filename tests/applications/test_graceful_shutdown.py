@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 GUNICORN_GRACEFUL = 30
 SHORT_GRACEFUL = 3
 CONFIGURED_GRACEFUL = 45
+PRODUCTION_SECRET_KEY = "a-production-secret-key-of-at-least-32-bytes"
 
 
 def _worker(graceful_timeout: int) -> KwikUvicornWorker:
@@ -49,6 +50,7 @@ def test_shutdown_timeout_never_below_one_second() -> None:
 def test_run_passes_graceful_timeout_to_gunicorn(monkeypatch: pytest.MonkeyPatch) -> None:
     """Production mode hands BACKEND_GRACEFUL_TIMEOUT to gunicorn."""
     monkeypatch.setenv("KWIK_APP_ENV", "production")
+    monkeypatch.setenv("KWIK_SECRET_KEY", PRODUCTION_SECRET_KEY)
     monkeypatch.setenv("KWIK_BACKEND_GRACEFUL_TIMEOUT", str(CONFIGURED_GRACEFUL))
     with patch("kwik.applications.run.KwikGunicornApplication") as application:
         run("myproject.main")

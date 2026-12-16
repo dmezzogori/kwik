@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from kwik.core.enum import Permissions
 from kwik.crud import crud_permissions, crud_roles, crud_users
-from kwik.dependencies import ListQuery, UserContext, has_permission
+from kwik.dependencies import ListQuery, Settings, UserContext, forbid_privilege_escalation, has_permission
 from kwik.exceptions import DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import (
@@ -66,8 +66,22 @@ def read_role_by_id(role_id: int, context: UserContext) -> Role:
     response_model=RoleProfile,
     dependencies=(has_permission(Permissions.role_update),),
 )
-def update_role(role_id: int, role_in: RoleUpdate, context: UserContext) -> Role:
-    """Update a role."""
+def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, settings: Settings) -> Role:
+    """
+    Update a role.
+
+    Raises:
+        AccessDeniedError: If the update activates a role that grants permissions the caller lacks.
+
+    """
+    if role_in.is_active:
+        role = crud_roles.get_if_exist(entity_id=role_id, context=context)
+        if not role.is_active:
+            forbid_privilege_escalation(
+                actor=context.user,
+                permissions=(permission.name for permission in role.permissions),
+                settings=settings,
+            )
     return crud_roles.update(entity_id=role_id, obj_in=role_in, context=context)
 
 
@@ -159,6 +173,10 @@ def assign_permission_to_role(role_id: int, assignment: RolePermissionAssignment
     """
     Assign a permission to a role.
 
+    Not covered by the privilege escalation guard: someone has to be able to grant a newly
+    created permission, which nobody holds yet. `role_update` together with `permission_update`
+    is therefore the right to administer access control; grant the pair to administrators only.
+
     Raises:
         NotFound: If the provided role or permission does not exist
 
@@ -209,12 +227,18 @@ def remove_permission_from_role(role_id: int, permission_id: int, context: UserC
         ),
     ),
 )
-def assign_user_to_role(role_id: int, assignment: RoleUserAssignment, context: UserContext) -> Role:
+def assign_user_to_role(
+    role_id: int,
+    assignment: RoleUserAssignment,
+    context: UserContext,
+    settings: Settings,
+) -> Role:
     """
     Assign a user to a role.
 
     Raises:
         NotFound: If the provided role or user does not exist
+        AccessDeniedError: If the role grants permissions the caller lacks
 
     Permissions required:
         * `role_update`
@@ -223,6 +247,11 @@ def assign_user_to_role(role_id: int, assignment: RoleUserAssignment, context: U
     """
     role = crud_roles.get_if_exist(entity_id=role_id, context=context)
     user = crud_users.get_if_exist(entity_id=assignment.user_id, context=context)
+    forbid_privilege_escalation(
+        actor=context.user,
+        permissions=(permission.name for permission in role.permissions),
+        settings=settings,
+    )
     return crud_roles.assign_user(role=role, user=user, context=context)
 
 

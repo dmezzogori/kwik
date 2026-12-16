@@ -127,9 +127,10 @@ class Kwik:
         logger.info(
             f"Kwik App running on {settings.PROTOCOL}://{settings.BACKEND_HOST}:{settings.BACKEND_PORT}",
         )
-        logger.info(
-            f"Swagger available at {self.settings.PROTOCOL}://{self.settings.BACKEND_HOST}:{self.settings.BACKEND_PORT}/docs",
-        )
+        if settings.EXPOSE_DOCS:
+            logger.info(
+                f"Swagger available at {settings.PROTOCOL}://{settings.BACKEND_HOST}:{settings.BACKEND_PORT}/docs",
+            )
 
     @property
     def app(self) -> FastAPI:
@@ -148,7 +149,8 @@ class Kwik:
         app = FastAPI(
             telemetry=self._telemetry,
             title=self.settings.PROJECT_NAME,
-            openapi_url=f"{self.settings.API_V1_STR}/openapi.json",
+            # Without an OpenAPI URL FastAPI serves neither the document nor /docs and /redoc.
+            openapi_url=f"{self.settings.API_V1_STR}/openapi.json" if self.settings.EXPOSE_DOCS else None,
             debug=self.settings.DEBUG,
             redirect_slashes=False,
             lifespan=_make_lifespan(self.settings, self._seed_db),
@@ -164,7 +166,8 @@ class Kwik:
         if self.settings.BACKEND_CORS_ORIGINS:
             app.add_middleware(
                 CORSMiddleware,
-                allow_origins=tuple(str(origin) for origin in self.settings.BACKEND_CORS_ORIGINS),
+                # str(AnyHttpUrl) ends in "/", which no browser Origin header does.
+                allow_origins=tuple(str(origin).rstrip("/") for origin in self.settings.BACKEND_CORS_ORIGINS),
                 allow_credentials=True,
                 allow_methods=["*"],
                 allow_headers=["*"],

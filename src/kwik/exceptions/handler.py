@@ -22,5 +22,13 @@ async def kwik_exception_handler(request: Request, exc: KwikError) -> JSONRespon
 
 
 async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:  # noqa: ARG001
-    """Map validation `ValueError` to a Bad Request JSON response."""
-    return JSONResponse(status_code=400, content={"detail": str(exc)})
+    """
+    Map a `ValueError` to a Bad Request JSON response.
+
+    The message of a plain `ValueError` is sent to the client, so raise one only with text
+    meant for the client. Subclasses (a pydantic `ValidationError`, a `UnicodeDecodeError`, a
+    `json.JSONDecodeError`) describe internals and may quote the data that failed, so they get
+    a generic message.
+    """
+    detail = str(exc) if type(exc) is ValueError else "Invalid request"
+    return JSONResponse(status_code=400, content={"detail": detail})

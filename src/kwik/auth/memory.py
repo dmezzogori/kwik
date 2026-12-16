@@ -77,3 +77,20 @@ class InMemoryAuthSessionStore:
             for key, record in self._sessions.items():
                 if record.revoked_at is None and session_id in (key, record.parent_session_id):
                     self._sessions[key] = replace(record, revoked_at=at)
+
+    def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
+        """
+        Revoke the sessions ``user_id`` signed in to, and the impersonation sessions opened from them.
+
+        Sessions in which someone else impersonates the user are left alone, and so is
+        ``except_session_id``.
+        """
+        with self._lock:
+            own = {
+                key
+                for key, record in self._sessions.items()
+                if record.user_id == user_id and record.impersonator_user_id is None and key != except_session_id
+            }
+            for key, record in self._sessions.items():
+                if record.revoked_at is None and (key in own or record.parent_session_id in own):
+                    self._sessions[key] = replace(record, revoked_at=at)

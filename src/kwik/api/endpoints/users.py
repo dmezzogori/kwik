@@ -4,10 +4,20 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from kwik.auth import revoke_user_sessions
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
-from kwik.dependencies import ListQuery, UserContext, current_user, has_permission
-from kwik.exceptions import DuplicatedEntityError
+from kwik.dependencies import (
+    AuthSessions,
+    ListQuery,
+    Settings,
+    UserContext,
+    current_token,
+    current_user,
+    forbid_privilege_escalation,
+    has_permission,
+)
+from kwik.exceptions import AccessDeniedError, DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import (
     AdminPasswordReset,
@@ -18,7 +28,9 @@ from kwik.schemas import (
     UserProfile,
     UserProfileUpdate,
     UserRegistration,
+    UserSelfUpdate,
 )
+from kwik.security import verify_password
 
 if TYPE_CHECKING:
     from kwik.models import Permission, Role, User
@@ -58,9 +70,22 @@ def read_user_me(user: current_user) -> User:
 
 
 @users_router.put("/me", response_model=UserProfile)
-def update_myself(user: current_user, user_in: UserProfileUpdate, context: UserContext) -> User:
-    """Update details of the logged in user."""
-    return crud_users.update(entity_id=user.id, obj_in=user_in, context=context)
+def update_myself(user: current_user, user_in: UserSelfUpdate, context: UserContext) -> User:
+    """
+    Update details of the logged in user.
+
+    Raises:
+        AccessDeniedError: If the email changes and ``current_password`` is missing or wrong.
+
+    """
+    if (
+        user_in.email is not None
+        and user_in.email != user.email
+        and (user_in.current_password is None or not verify_password(user_in.current_password, user.hashed_password))
+    ):
+        raise AccessDeniedError(detail="Changing the email requires the current password")
+    changes = UserProfileUpdate(**user_in.model_dump(exclude_unset=True, exclude={"current_password"}))
+    return crud_users.update(entity_id=user.id, obj_in=changes, context=context)
 
 
 @users_router.get("/me/permissions", response_model=list[PermissionProfile])
@@ -76,9 +101,17 @@ def read_roles_of_current_user(user: current_user) -> list[Role]:
 
 
 @users_router.put("/me/password", response_model=UserProfile)
-def update_my_password(user: current_user, obj_in: UserPasswordChange, context: UserContext) -> User:
-    """Update current user's password."""
-    return crud_users.change_password(user_id=user.id, obj_in=obj_in, context=context)
+def update_my_password(
+    user: current_user,
+    obj_in: UserPasswordChange,
+    context: UserContext,
+    token: current_token,
+    store: AuthSessions,
+) -> User:
+    """Update current user's password and revoke their other sessions."""
+    updated = crud_users.change_password(user_id=user.id, obj_in=obj_in, context=context)
+    revoke_user_sessions(user_id=updated.id, store=store, except_session_id=token.sid)
+    return updated
 
 
 @users_router.get(
@@ -96,8 +129,16 @@ def read_user_by_id(user_id: int, context: UserContext) -> User:
     response_model=UserProfile,
     dependencies=(has_permission(Permissions.user_update),),
 )
-def update_user(user_id: int, user_in: UserProfileUpdate, context: UserContext) -> User:
-    """Update a user."""
+def update_user(user_id: int, user_in: UserProfileUpdate, context: UserContext, settings: Settings) -> User:
+    """
+    Update a user.
+
+    Raises:
+        AccessDeniedError: If the user holds permissions the caller lacks.
+
+    """
+    target = crud_users.get_if_exist(entity_id=user_id, context=context)
+    forbid_privilege_escalation(actor=context.user, target=target, settings=settings)
     return crud_users.update(entity_id=user_id, obj_in=user_in, context=context)
 
 
@@ -136,9 +177,17 @@ def read_user_roles(user_id: int, context: UserContext) -> list[Role]:
     response_model=UserProfile,
     dependencies=(has_permission(Permissions.user_update),),
 )
-def update_password(user_id: int, obj_in: UserPasswordChange, context: UserContext) -> User:
-    """Update user's password (admin operation)."""
-    return crud_users.change_password(user_id=user_id, obj_in=obj_in, context=context)
+def update_password(
+    user_id: int,
+    obj_in: UserPasswordChange,
+    context: UserContext,
+    token: current_token,
+    store: AuthSessions,
+) -> User:
+    """Update user's password (admin operation) and revoke the user's sessions."""
+    updated = crud_users.change_password(user_id=user_id, obj_in=obj_in, context=context)
+    revoke_user_sessions(user_id=updated.id, store=store, except_session_id=token.sid)
+    return updated
 
 
 @users_router.put(
@@ -146,9 +195,26 @@ def update_password(user_id: int, obj_in: UserPasswordChange, context: UserConte
     response_model=UserProfile,
     dependencies=(has_permission(Permissions.password_reset),),
 )
-def admin_reset_password(user_id: int, obj_in: AdminPasswordReset, context: UserContext) -> User:
-    """Reset user's password (admin operation, no old password required)."""
-    return crud_users.admin_reset_password(user_id=user_id, password=obj_in.new_password, context=context)
+def admin_reset_password(  # noqa: PLR0913, PLR0917
+    user_id: int,
+    obj_in: AdminPasswordReset,
+    context: UserContext,
+    settings: Settings,
+    token: current_token,
+    store: AuthSessions,
+) -> User:
+    """
+    Reset user's password (admin operation, no old password required) and revoke the user's sessions.
+
+    Raises:
+        AccessDeniedError: If the user holds permissions the caller lacks.
+
+    """
+    target = crud_users.get_if_exist(entity_id=user_id, context=context)
+    forbid_privilege_escalation(actor=context.user, target=target, settings=settings)
+    updated = crud_users.admin_reset_password(user_id=user_id, password=obj_in.new_password, context=context)
+    revoke_user_sessions(user_id=updated.id, store=store, except_session_id=token.sid)
+    return updated
 
 
 __all__ = ["users_router"]

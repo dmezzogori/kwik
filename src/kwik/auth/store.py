@@ -42,6 +42,13 @@ class AuthSessionStore(Protocol):
 
     Every datetime is tz-aware UTC. ``get`` runs on every authenticated request, so it should
     be a primary-key lookup.
+
+    A store should also implement the optional method
+    ``revoke_user(user_id, *, at, except_session_id=None)``: revoke every session the user
+    signed in to (``user_id`` matches and ``impersonator_user_id`` is null) and the impersonation
+    sessions opened from them, except ``except_session_id``. kwik calls it when a password is
+    changed or reset; a store without it keeps those sessions alive and kwik logs a warning.
+    It is not part of the protocol so that stores written for kwik 1.14 keep type-checking.
     """
 
     def create(self, session: AuthSession) -> None:

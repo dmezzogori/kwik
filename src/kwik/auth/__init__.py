@@ -9,7 +9,7 @@ application owns the session table; kwik adds none.
 from __future__ import annotations
 
 from .memory import InMemoryAuthSessionStore
-from .service import open_session, refresh_session, require_active_session, revoke_session
+from .service import open_session, refresh_session, require_active_session, revoke_session, revoke_user_sessions
 from .store import AuthSession, AuthSessionStore
 
 __all__ = [
@@ -20,4 +20,5 @@ __all__ = [
     "refresh_session",
     "require_active_session",
     "revoke_session",
+    "revoke_user_sessions",
 ]

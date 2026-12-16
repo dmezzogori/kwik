@@ -243,14 +243,14 @@ class TestUsersRouter:
 
     # Tests for PUT /users/me - Update current user
     def test_update_current_user_all_fields(
-        self, identity_aware_client: IdentityAwareTestClient, admin_user: User
+        self, identity_aware_client: IdentityAwareTestClient, admin_user: User, settings: BaseKwikSettings
     ) -> None:
-        """Test updating current user profile with all fields."""
+        """Test updating current user profile with all fields; the email needs the current password."""
         update_data = {
             "name": "UpdatedName",
             "surname": "UpdatedSurname",
             "email": "updated@example.com",
-            "is_active": False,
+            "current_password": settings.FIRST_SUPERUSER_PASSWORD,
         }
         response = identity_aware_client.put_as(admin_user, "/api/v1/users/me", json=update_data)
 
@@ -259,7 +259,6 @@ class TestUsersRouter:
         assert data["name"] == update_data["name"]
         assert data["surname"] == update_data["surname"]
         assert data["email"] == update_data["email"]
-        assert data["is_active"] == update_data["is_active"]
 
     def test_update_current_user_partial_fields(
         self, identity_aware_client: IdentityAwareTestClient, admin_user: User

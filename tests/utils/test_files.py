@@ -6,15 +6,20 @@ import shutil
 import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID
 
 import pytest
 from fastapi import UploadFile
 
+from kwik.exceptions import FileTooLargeError
 from kwik.settings import BaseKwikSettings
 from kwik.utils.files import store_file
 
 TEST_CONTENT = b"test content"
 TEST_CONTENT_SIZE = len(TEST_CONTENT)
+CHUNK = b"x" * 10
+MAX_SIZE = 15
+UUID_RANDOM_VERSION = 4
 
 
 @pytest.mark.asyncio
@@ -205,3 +210,45 @@ async def test_store_file_chunk_size_performance() -> None:
         full_path = Path(temp_dir) / relative_path
         assert full_path.exists()
         assert full_path.stat().st_size == expected_size
+
+
+class TestStoreFile:
+    """Uploads get random names and a size limit."""
+
+    @staticmethod
+    def _upload(*chunks: bytes) -> MagicMock:
+        """Build an upload that yields ``chunks`` and then ends."""
+        upload = MagicMock(spec=UploadFile)
+        upload.read = AsyncMock(side_effect=[*chunks, b""])
+        return upload
+
+    @pytest.mark.asyncio
+    async def test_file_name_is_a_random_uuid(self) -> None:
+        """The stored name is a UUID4, which reveals neither the host nor the time."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings = BaseKwikSettings(UPLOADS_DIR=temp_dir)
+
+            relative_path, _ = await store_file(in_file=self._upload(CHUNK), settings=settings)
+
+            assert UUID(relative_path).version == UUID_RANDOM_VERSION
+
+    @pytest.mark.asyncio
+    async def test_oversized_file_is_refused_and_removed(self) -> None:
+        """A file over the limit raises a 413 error and leaves nothing behind."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings = BaseKwikSettings(UPLOADS_DIR=temp_dir, UPLOADS_MAX_BYTES=MAX_SIZE)
+
+            with pytest.raises(FileTooLargeError):
+                await store_file(in_file=self._upload(CHUNK, CHUNK), settings=settings)
+
+            assert list(Path(temp_dir).iterdir()) == []
+
+    @pytest.mark.asyncio
+    async def test_limit_zero_accepts_any_size(self) -> None:
+        """A limit of zero switches the check off."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings = BaseKwikSettings(UPLOADS_DIR=temp_dir)
+
+            _, size = await store_file(in_file=self._upload(CHUNK, CHUNK), settings=settings, max_size=0)
+
+            assert size == len(CHUNK) * 2

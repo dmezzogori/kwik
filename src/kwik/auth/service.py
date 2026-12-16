@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Final
 
 from kwik.exceptions.auth import InvalidBearerTokenError, SessionRevokedError
 from kwik.exceptions.base import TokenValidationError
+from kwik.logging import logger
 from kwik.security import create_refresh_token, create_token, decode_token
 
 from .store import AuthSession
@@ -175,6 +176,38 @@ def refresh_session(
 def revoke_session(*, session_id: str, store: AuthSessionStore, now: datetime | None = None) -> None:
     """Revoke the session and every impersonation session opened from it."""
     store.revoke(session_id, at=now or datetime.now(UTC))
+
+
+def revoke_user_sessions(
+    *,
+    user_id: int,
+    store: AuthSessionStore | None,
+    except_session_id: str | None = None,
+    now: datetime | None = None,
+) -> bool:
+    """
+    Revoke every session ``user_id`` signed in to, except ``except_session_id``.
+
+    Call it when a credential changes: kwik's password endpoints do, keeping the session the
+    change was made from. It relies on the store's optional ``revoke_user`` method (see
+    :class:`~kwik.auth.AuthSessionStore`).
+
+    Returns:
+        True when the store revoked the sessions; False when there is no store, or the store
+        has no ``revoke_user`` (a warning is logged and the sessions stay active).
+
+    """
+    if store is None:
+        return False
+    revoke_user = getattr(store, "revoke_user", None)
+    if revoke_user is None:
+        logger.warning(
+            f"{type(store).__name__} has no revoke_user(): the sessions of user {user_id} stay active "
+            "after the password change",
+        )
+        return False
+    revoke_user(user_id, at=now or datetime.now(UTC), except_session_id=except_session_id)
+    return True
 
 
 def require_active_session(

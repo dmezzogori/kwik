@@ -63,7 +63,8 @@ _logger.add(
     level=DEFAULT_LEVEL,
     colorize=True,
     backtrace=True,
-    diagnose=True,
+    # diagnose=True would write the values of local variables (passwords, tokens) into tracebacks.
+    diagnose=False,
 )
 
 # Export the configured logger
@@ -75,6 +76,7 @@ def configure_logging(
     format_string: str | None = None,
     *,
     colorize: bool = True,
+    diagnose: bool = False,
     **kwargs: object,
 ) -> None:
     """
@@ -84,6 +86,8 @@ def configure_logging(
         level: Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
         format_string: Custom format string, uses default if None
         colorize: Enable colored output
+        diagnose: Annotate logged tracebacks with the values of local variables. Off by default
+            because those values can be passwords and tokens; switch it on only for local debugging.
         **kwargs: Additional arguments passed to logger.add()
 
     """
@@ -100,6 +104,6 @@ def configure_logging(
         level=level,
         colorize=colorize,
         backtrace=True,
-        diagnose=True,
+        diagnose=diagnose,
         **kwargs,
     )

@@ -10,7 +10,7 @@ from sqlalchemy.orm import object_session
 from kwik.exceptions import AuthenticationFailedError, InactiveUserError, UserNotFoundError
 from kwik.models import Permission, Role, RolePermission, User, UserRole
 from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
-from kwik.security import get_password_hash, verify_password
+from kwik.security import burn_password_check, get_password_hash, verify_password
 
 from .autocrud import AutoCRUD
 from .context import MaybeUserCtx
@@ -75,12 +75,17 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         Authenticate a user with email and password.
 
         An inactive account gets the wrong-password error, so the answer does not reveal
-        whether the account exists or is deactivated.
+        whether the account exists or is deactivated. An unknown email spends the time of a
+        password check too, so the response time does not reveal it either.
         """
         user = self.get_by_email(email=email, context=context)
 
-        # Check the user exists, the password is correct and the account is active
-        if user is None or not verify_password(password, user.hashed_password) or not user.is_active:
+        if user is None:
+            burn_password_check(password)
+            raise AuthenticationFailedError
+
+        # Check the password is correct and the account is active
+        if not verify_password(password, user.hashed_password) or not user.is_active:
             raise AuthenticationFailedError
 
         return user

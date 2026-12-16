@@ -31,11 +31,22 @@ ALGORITHM: Final[str] = "HS256"
 SECONDS_PER_MINUTE: Final[int] = 60
 
 
-def create_token(
+def password_fingerprint(password_hash: str) -> str:
+    """
+    Return a short fingerprint of a stored password hash.
+
+    Tokens carry it in their ``pwd`` claim so they stop verifying once the password changes.
+    """
+    return hashlib.sha256(password_hash.encode("utf-8")).hexdigest()[:16]
+
+
+def create_token(  # noqa: PLR0913
     *,
     user_id: int,
     impersonator_user_id: int | None = None,
     session_id: str | None = None,
+    expires_at: datetime | None = None,
+    password_hash: str | None = None,
     settings: BaseKwikSettings,
 ) -> schemas.Token:
     """
@@ -43,12 +54,21 @@ def create_token(
 
     Without ``session_id`` the claim set is the one kwik 1.13 issued. With it the token also
     carries ``sid`` and ``typ`` and the response reports ``expires_in`` in seconds.
+
+    ``expires_at`` replaces the default expiry of ``ACCESS_TOKEN_EXPIRE_MINUTES`` from now;
+    the impersonation endpoints pass the expiry of the token they were called with, so
+    impersonating and stopping never extends a token's life. ``password_hash`` is the stored
+    hash of the *acting* account (the impersonator under impersonation); when given, the token
+    carries its fingerprint in ``pwd`` and is refused once that account's password changes.
+    A token without a session cannot be revoked, so kwik's own endpoints always pass it.
     """
     claims: dict[str, object] = {
-        "exp": datetime.now(UTC) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
+        "exp": expires_at or datetime.now(UTC) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
         "sub": str(user_id),
         "kwik_impersonate": "" if impersonator_user_id is None else str(impersonator_user_id),
     }
+    if password_hash is not None:
+        claims["pwd"] = password_fingerprint(password_hash)
     expires_in: int | None = None
     if session_id is not None:
         claims["sid"] = session_id
@@ -108,6 +128,22 @@ def decode_token(
     return payload
 
 
+_dummy_password_hash: str | None = None
+
+
+def burn_password_check(plain_password: str) -> None:
+    """
+    Spend the time of one password verification without checking anything.
+
+    Login calls it when no account matches the email, so the response time does not reveal
+    whether an email is registered.
+    """
+    global _dummy_password_hash  # noqa: PLW0603
+    if _dummy_password_hash is None:
+        _dummy_password_hash = bcrypt.hashpw(b"kwik-dummy-password", bcrypt.gensalt()).decode("utf-8")
+    verify_password(plain_password, _dummy_password_hash)
+
+
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     """
     Verify plain password against bcrypt hashed password.
@@ -153,7 +189,7 @@ def generate_password_reset_token(*, email: str, settings: BaseKwikSettings, pas
     now = datetime.now(tz=UTC)
     expires = now + delta
     exp = expires.timestamp()
-    fingerprint = hashlib.sha256(password_hash.encode("utf-8")).hexdigest()[:16]
+    fingerprint = password_fingerprint(password_hash)
     return jwt.encode(
         {"exp": exp, "nbf": now, "sub": email, "pwd": fingerprint},
         settings.SECRET_KEY,
@@ -187,8 +223,7 @@ def verify_password_reset_token(token: str, settings: BaseKwikSettings, context:
     if user is None or not user.is_active:
         return None
 
-    current_fingerprint = hashlib.sha256(user.hashed_password.encode("utf-8")).hexdigest()[:16]
-    if current_fingerprint != fingerprint:
+    if password_fingerprint(user.hashed_password) != fingerprint:
         return None
 
     return email
@@ -196,7 +231,7 @@ def verify_password_reset_token(token: str, settings: BaseKwikSettings, context:
 
 def _assert_acting_account_active(*, user: User, payload: schemas.TokenPayload, session: Session) -> None:
     """
-    Refuse a bearer token whose acting account is inactive.
+    Refuse a bearer token whose acting account is inactive or has changed its password.
 
     Under impersonation the acting account is the impersonator, which must exist and be
     active; the impersonated ``user`` may be inactive, so an administrator can inspect a
@@ -204,8 +239,12 @@ def _assert_acting_account_active(*, user: User, payload: schemas.TokenPayload, 
     :mod:`kwik.dependencies.users` share this rule; it lives here because those modules
     import :mod:`kwik.security` through :mod:`kwik.crud`.
 
+    A token that carries a ``pwd`` claim (every token kwik's endpoints issue without an auth
+    session) is also refused once the acting account's password no longer matches it.
+
     Raises:
-        InvalidBearerTokenError: If the acting account is missing or inactive.
+        InvalidBearerTokenError: If the acting account is missing or inactive, or its password
+            changed after the token was issued.
 
     """
     if payload.kwik_impersonate:
@@ -218,6 +257,8 @@ def _assert_acting_account_active(*, user: User, payload: schemas.TokenPayload, 
         acting = user
     if acting is None or not acting.is_active:
         raise InvalidBearerTokenError(detail="Inactive user")
+    if payload.pwd is not None and payload.pwd != password_fingerprint(acting.hashed_password):
+        raise InvalidBearerTokenError
 
 
 def authenticate_from_token(

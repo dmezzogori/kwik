@@ -24,7 +24,8 @@ class TokenPayload(BaseModel):
     Schema for JWT token payload data.
 
     ``typ`` defaults to ``"access"`` so a token minted by kwik 1.13, which carries neither
-    ``typ`` nor ``sid``, still validates.
+    ``typ`` nor ``sid``, still validates. ``pwd`` is the fingerprint of the acting account's
+    password hash, carried by tokens issued without an auth session.
     """
 
     sub: int | None = None
@@ -32,3 +33,5 @@ class TokenPayload(BaseModel):
     sid: str | None = None
     typ: Literal["access", "refresh"] = "access"
     jti: str | None = None
+    exp: float | None = None
+    pwd: str | None = None

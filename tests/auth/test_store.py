@@ -13,6 +13,7 @@ LATER = NOW + timedelta(hours=1)
 ONE_SECOND = timedelta(seconds=1)
 USER_ID = 7
 ADMIN_ID = 1
+OTHER_USER_ID = 8
 
 
 def _session(session_id: str = "s-1", **overrides: object) -> AuthSession:
@@ -114,3 +115,31 @@ def test_store_returns_copies() -> None:
     fetched.revoked_at = LATER
     record.revoked_at = LATER
     assert store.get(record.id).revoked_at is None
+
+
+def test_revoke_user_revokes_own_sessions_and_their_children() -> None:
+    """The user's sessions and the impersonation sessions opened from them are revoked."""
+    store = InMemoryAuthSessionStore()
+    store.create(_session("own-1"))
+    store.create(_session("own-2"))
+    store.create(_session("child", user_id=OTHER_USER_ID, impersonator_user_id=USER_ID, parent_session_id="own-1"))
+
+    store.revoke_user(USER_ID, at=LATER)
+
+    assert {store.get(key).revoked_at for key in ("own-1", "own-2", "child")} == {LATER}
+
+
+def test_revoke_user_spares_the_excepted_session_and_other_users() -> None:
+    """The excepted session, other users, and sessions impersonating the user stay active."""
+    store = InMemoryAuthSessionStore()
+    store.create(_session("current"))
+    store.create(_session("elsewhere"))
+    store.create(_session("other-user", user_id=OTHER_USER_ID))
+    store.create(_session("admin-parent", user_id=ADMIN_ID))
+    store.create(_session("impersonated", impersonator_user_id=ADMIN_ID, parent_session_id="admin-parent"))
+
+    store.revoke_user(USER_ID, at=LATER, except_session_id="current")
+
+    assert store.get("elsewhere").revoked_at == LATER
+    for key in ("current", "other-user", "admin-parent", "impersonated"):
+        assert store.get(key).revoked_at is None
