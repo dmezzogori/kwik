@@ -317,3 +317,32 @@ class TestStartupLogRedaction:
             OPAQUE: SecretStr = SecretStr("hidden-value")
 
         assert redacted_settings_dump(AppSettings())["OPAQUE"] == REDACTED
+
+
+class TestLifespanSettingsDump:
+    """The startup settings dump is built only when debug logging is enabled."""
+
+    def test_settings_dump_not_built_below_debug(
+        self, settings: BaseKwikSettings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With the default INFO handler, the settings dump is never formatted."""
+        pformat_mock = MagicMock()
+        monkeypatch.setattr("kwik.applications.kwik.pformat", pformat_mock)
+
+        with TestClient(app=Kwik(settings=settings, api_router=api_router).app):
+            pass
+
+        pformat_mock.assert_not_called()
+
+    def test_settings_dump_logged_at_debug(self, settings: BaseKwikSettings) -> None:
+        """At DEBUG the settings dump is logged once at startup."""
+        messages: list[str] = []
+        handler_id = logger.add(messages.append, level="DEBUG", format="{message}")
+        try:
+            with TestClient(app=Kwik(settings=settings, api_router=api_router).app):
+                pass
+        finally:
+            logger.remove(handler_id)
+
+        dumps = [message for message in messages if "Initializing Kwik application with settings" in message]
+        assert len(dumps) == 1

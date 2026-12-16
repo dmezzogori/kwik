@@ -74,7 +74,10 @@ def _make_lifespan(
 
         try:
             logger.debug("Kwik application lifespan started.")
-            logger.debug(f"Initializing Kwik application with settings: {pformat(redacted_settings_dump(settings))}")
+            logger.opt(lazy=True).debug(
+                "Initializing Kwik application with settings: {}",
+                lambda: pformat(redacted_settings_dump(settings)),
+            )
             yield
         finally:
             # Clean up app state
