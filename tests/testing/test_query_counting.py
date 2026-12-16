@@ -13,6 +13,12 @@ if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
 
+@pytest.fixture(autouse=True)
+def _open_session_transaction(session: Session) -> None:
+    """Begin the session transaction up front so its SAVEPOINT is not counted as a query in the tests."""
+    session.connection()
+
+
 class TestAssertMaxQueries:
     """Test cases for the assert_max_queries context manager."""
 

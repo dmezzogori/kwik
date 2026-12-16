@@ -35,6 +35,7 @@ from kwik.database import create_engine, create_session, session_scope
 from kwik.models import Base
 from kwik.schemas import PermissionDefinition, RoleDefinition, UserRegistration
 from kwik.settings import BaseKwikSettings
+from kwik.testing.fixtures.transactions import rolled_back_session
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -173,9 +174,8 @@ def regular_user(engine: Engine) -> User:
 
 @pytest.fixture
 def session(engine: Engine) -> Generator[Session, None, None]:
-    """Yield a DB session with rollback for test isolation."""
-    session = create_session(engine=engine)
-    with session_scope(session=session, commit=False) as session:
+    """Yield a DB session whose work, commits included, is rolled back after the test."""
+    with rolled_back_session(engine) as session:
         yield session
 
 
