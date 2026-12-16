@@ -17,6 +17,7 @@ from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint
 from kwik.dependencies.session import _get_session
 from kwik.models import Permission
 from kwik.testing.fixtures import DEFAULT_ALLOWED_THREAD_PREFIXES, WorkerClient, rolled_back_session
+from kwik.testing.fixtures.worker_client import WorkerClientRegistry
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -186,3 +187,46 @@ class TestWorkerClient:
                 release.set()
                 for thread in holder.app.state.started_threads:
                     thread.join()
+
+
+def _app_leaking_a_thread(name: str, release: threading.Event, started: list[threading.Thread]) -> FastAPI:
+    """Build an application whose lifespan starts a thread named ``name`` that outlives it."""
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
+        thread = threading.Thread(name=name, target=release.wait)
+        thread.start()
+        started.append(thread)
+        yield
+
+    return FastAPI(lifespan=lifespan)
+
+
+class TestWorkerClientRegistry:
+    """One ``WorkerClient`` per application, each checking its own threads when the registry exits."""
+
+    def test_returns_one_worker_client_per_app(self) -> None:
+        """Asking twice for an application gives the same client; another application gets its own."""
+        first, second = FastAPI(), FastAPI()
+        with WorkerClientRegistry(allowed_thread_prefixes=DEFAULT_ALLOWED_THREAD_PREFIXES) as registry:
+            assert registry.worker_client(first) is registry.worker_client(first)
+            assert registry.worker_client(first) is not registry.worker_client(second)
+
+    def test_exit_reports_the_threads_of_every_app(self) -> None:
+        """Each application's leaked thread is reported, not only the first one found."""
+        release = threading.Event()
+        started: list[threading.Thread] = []
+        registry = WorkerClientRegistry(allowed_thread_prefixes=DEFAULT_ALLOWED_THREAD_PREFIXES).__enter__()
+        try:
+            registry.worker_client(_app_leaking_a_thread("leaky-first", release, started))
+            registry.worker_client(_app_leaking_a_thread("leaky-second", release, started))
+            with pytest.raises(ExceptionGroup) as raised:
+                registry.__exit__(None, None, None)
+        finally:
+            release.set()
+            for thread in started:
+                thread.join()
+
+        messages = [str(error) for error in raised.value.exceptions]
+        assert any("leaky-first" in message for message in messages)
+        assert any("leaky-second" in message for message in messages)
