@@ -161,6 +161,8 @@ def seed_admin_user(*, session: Session, settings: BaseKwikSettings) -> User:
             ],
         ),
     )
+    # The bulk insert bypasses the ORM, so load the links into the role the fixture returns.
+    session.refresh(admin_role, ["permissions"])
 
     # Assign admin user to the role
     crud_roles.assign_user(role=admin_role, user=admin_user, context=admin_context)

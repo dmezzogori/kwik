@@ -56,6 +56,13 @@ def test_session_sees_both_seeded_users(session: Session, settings: BaseKwikSett
     assert crud_users.get_by_email(email=REGULAR_USER_EMAIL, context=context) is not None
 
 
+def test_admin_user_fixture_reports_every_permission(admin_user: User) -> None:
+    """The fixture object itself, not reloaded through a session, carries the admin's permissions."""
+    every_permission = [permission.value for permission in Permissions]
+    assert {permission.name for permission in admin_user.permissions} == set(every_permission)
+    assert crud_users.has_permissions(user=admin_user, permissions=every_permission)
+
+
 def test_admin_user_holds_every_permission(session: Session, admin_user: User) -> None:
     """The seeded admin reaches every permission, and the rows carry the audit columns ``create`` sets."""
     admin = session.get(User, admin_user.id)
