@@ -48,6 +48,7 @@ class TestRolledBackSession:
             session.add(_permission(admin_user, kept))
             session.commit()
             session.add(_permission(admin_user, discarded))
+            session.flush()
             session.rollback()
 
             assert _exists(session, kept)
@@ -58,6 +59,7 @@ class TestRolledBackSession:
         first, second = _unique_name(), _unique_name()
         with rolled_back_session(engine) as session:
             session.add(_permission(admin_user, first))
+            session.flush()
             session.rollback()
             session.add(_permission(admin_user, second))
             session.commit()
@@ -102,14 +104,18 @@ class TestRolledBackSession:
 
     def test_app_begin_nested_rollback_keeps_outer_work(self, engine: Engine, admin_user: User) -> None:
         """Application code using begin_nested() only rolls back its own savepoint."""
-        kept, discarded = _unique_name(), _unique_name()
+        kept, pending, discarded = _unique_name(), _unique_name(), _unique_name()
         with rolled_back_session(engine) as session:
             session.add(_permission(admin_user, kept))
             session.commit()
+            session.add(_permission(admin_user, pending))
+            session.flush()
 
             with session.begin_nested() as nested:
                 session.add(_permission(admin_user, discarded))
+                session.flush()
                 nested.rollback()
 
             assert _exists(session, kept)
+            assert _exists(session, pending)
             assert not _exists(session, discarded)
