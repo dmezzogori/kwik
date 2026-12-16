@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import event
 
+_TRANSACTION_CONTROL_PREFIXES = ("SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT")
+
 if TYPE_CHECKING:
     from collections.abc import Generator
 
@@ -20,7 +22,10 @@ def assert_max_queries(session: Session, max_queries: int) -> Generator[list[str
 
     Captures every statement sent to the session's bind while the block runs and
     raises ``AssertionError`` on exit when the count exceeds the limit, listing the
-    captured statements to make N+1 regressions easy to diagnose.
+    captured statements to make N+1 regressions easy to diagnose. SAVEPOINT control
+    statements (``SAVEPOINT``, ``RELEASE SAVEPOINT``, ``ROLLBACK TO SAVEPOINT``) are
+    not application queries and are left out, so the rolled-back ``session`` fixture,
+    which emits them lazily and after each commit, does not skew the counts.
 
     Args:
         session: The SQLAlchemy session whose bind should be instrumented.
@@ -41,7 +46,9 @@ def assert_max_queries(session: Session, max_queries: int) -> Generator[list[str
     bind = session.get_bind()
 
     def _capture(*args: Any) -> None:  # noqa: ANN401
-        statements.append(args[2])
+        statement = args[2]
+        if not statement.lstrip().upper().startswith(_TRANSACTION_CONTROL_PREFIXES):
+            statements.append(statement)
 
     event.listen(bind, "before_cursor_execute", _capture)
     try:

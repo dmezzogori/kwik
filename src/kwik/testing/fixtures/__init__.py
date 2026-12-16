@@ -16,6 +16,7 @@ from .core_fixtures import (
     settings,
 )
 from .factories import permission_factory, role_factory, user_factory
+from .transactions import rolled_back_session
 
 __all__ = [
     "admin_context",
@@ -26,6 +27,7 @@ __all__ = [
     "postgres",
     "regular_user",
     "role_factory",
+    "rolled_back_session",
     "session",
     "settings",
     "user_factory",

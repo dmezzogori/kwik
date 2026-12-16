@@ -13,12 +13,6 @@ if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
 
-@pytest.fixture(autouse=True)
-def _open_session_transaction(session: Session) -> None:
-    """Begin the session transaction up front so its SAVEPOINT is not counted as a query in the tests."""
-    session.connection()
-
-
 class TestAssertMaxQueries:
     """Test cases for the assert_max_queries context manager."""
 
@@ -63,4 +57,12 @@ class TestAssertMaxQueries:
             session.execute(text("SELECT 1"))
 
         session.execute(text("SELECT 2"))
+        assert len(statements) == 1
+
+    def test_ignores_savepoint_statements_around_commit(self, session: Session) -> None:
+        """SAVEPOINT statements the rolled-back session emits are not counted as queries."""
+        with assert_max_queries(session, 1) as statements:
+            session.commit()
+            session.execute(text("SELECT 1"))
+
         assert len(statements) == 1
