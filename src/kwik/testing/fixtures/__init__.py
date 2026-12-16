@@ -17,12 +17,15 @@ from .core_fixtures import (
     no_user_context,
     postgres,
     regular_user,
+    seed_admin_user,
     session,
     settings,
 )
 from .factories import permission_factory, role_factory, user_factory
 from .transactions import rolled_back_session
 from .worker_client import (
+    DEFAULT_ALLOWED_THREAD_PREFIXES,
+    WorkerClient,
     _kwik_worker_clients,
     auth_store,
     client,
@@ -43,6 +46,8 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 __all__ = [
+    "DEFAULT_ALLOWED_THREAD_PREFIXES",
+    "WorkerClient",
     "_kwik_bcrypt_memo",
     "_kwik_bcrypt_memo_scope",
     "_kwik_worker_clients",
@@ -59,6 +64,7 @@ __all__ = [
     "regular_user",
     "role_factory",
     "rolled_back_session",
+    "seed_admin_user",
     "session",
     "settings",
     "user_factory",

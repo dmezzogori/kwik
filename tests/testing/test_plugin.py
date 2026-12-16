@@ -12,6 +12,7 @@ from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_permissions, crud_users
 from kwik.models import Permission, User
 from kwik.schemas import PermissionDefinition
+from kwik.testing.fixtures import seed_admin_user
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -66,6 +67,13 @@ def test_admin_user_fixture_reports_every_permission(admin_user: User) -> None:
     every_permission = [permission.value for permission in Permissions]
     assert {permission.name for permission in admin_user.permissions} == set(every_permission)
     assert crud_users.has_permissions(user=admin_user, permissions=every_permission)
+
+
+def test_seed_admin_user_returns_the_existing_admin(
+    session: Session, settings: BaseKwikSettings, admin_user: User
+) -> None:
+    """Seeding again finds the admin the fixture created instead of creating another one."""
+    assert seed_admin_user(session=session, settings=settings).id == admin_user.id
 
 
 def test_admin_user_holds_every_permission(session: Session, admin_user: User) -> None:

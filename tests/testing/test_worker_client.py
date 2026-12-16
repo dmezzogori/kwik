@@ -16,8 +16,7 @@ from sqlalchemy import select
 from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
 from kwik.dependencies.session import _get_session
 from kwik.models import Permission
-from kwik.testing.fixtures.transactions import rolled_back_session
-from kwik.testing.fixtures.worker_client import DEFAULT_ALLOWED_THREAD_PREFIXES, WorkerClient
+from kwik.testing.fixtures import DEFAULT_ALLOWED_THREAD_PREFIXES, WorkerClient, rolled_back_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -181,7 +180,8 @@ class TestWorkerClient:
         ) as worker_client:
             try:
                 with rolled_back_session(engine) as session, worker_client.bind(session) as client:
-                    client.post("/threads")
+                    assert client.post("/threads").status_code == HTTPStatus.OK
+                    assert [thread.is_alive() for thread in holder.app.state.started_threads] == [True]
             finally:
                 release.set()
                 for thread in holder.app.state.started_threads:
