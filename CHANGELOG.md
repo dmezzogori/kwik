@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-18
+
 The testing fixtures become a single plugin that a project can use as it is, and the test suite runs faster. Read Migration if your project has its own copies of these fixtures. It also fixes a 1.17.0 regression that stopped `python -m kwik <module>` from starting in production when the secret key comes from a secrets directory.
 
 ### Added
