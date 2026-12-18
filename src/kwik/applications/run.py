@@ -21,7 +21,9 @@ Input Types:
   - Direct FastAPI app access through the .app attribute
 
 Configuration:
-- Server settings are loaded from BaseKwikSettings via get_settings()
+- Server settings come from the `settings` argument, else from the Kwik instance's settings,
+  else from a `ServerSettings` read from the environment. `run()` never builds the full
+  `BaseKwikSettings`, so it needs no secret key to start a module path in production.
 - Production server uses KwikUvicornWorker for optimized performance
 - Development server uses direct uvicorn.run() for simplicity and debugging
 """
@@ -32,7 +34,7 @@ from typing import TYPE_CHECKING
 
 import uvicorn
 
-from kwik.settings import BaseKwikSettings
+from kwik.settings import ServerSettings
 
 from .gunicorn import KwikGunicornApplication
 
@@ -40,7 +42,7 @@ if TYPE_CHECKING:
     from .kwik import Kwik
 
 
-def run(kwik_app: str | Kwik) -> None:
+def run(kwik_app: str | Kwik, *, settings: ServerSettings | None = None) -> None:
     """
     Run a Kwik application using the optimal server configuration for the current environment.
 
@@ -50,6 +52,8 @@ def run(kwik_app: str | Kwik) -> None:
     Args:
         kwik_app: Either a string representing a module path containing a FastAPI 'app' attribute,
                  or a Kwik application instance with direct access to the underlying FastAPI app.
+        settings: Server settings to run with. Defaults to the Kwik instance's settings, or, for a
+                 module path, to ``ServerSettings()`` read from the environment.
 
     Behavior:
         **String input (e.g., "myproject.main")**:
@@ -74,7 +78,8 @@ def run(kwik_app: str | Kwik) -> None:
           - Optimized Uvicorn workers with HTTP tools and WebSocket support
           - Better resource utilization and fault tolerance
 
-    Configuration Sources:
+    Configuration Sources (from ``settings``, see above):
+        - APP_ENV: Server selection
         - BACKEND_HOST, BACKEND_PORT: Server binding address
         - BACKEND_WORKERS: Number of worker processes
         - HOTRELOAD: Development hot-reload setting (overridden by input type)
@@ -85,7 +90,10 @@ def run(kwik_app: str | Kwik) -> None:
         entry point for application execution.
 
     """
-    settings = BaseKwikSettings()
+    if settings is None:
+        # Only the server options are read here: building the full BaseKwikSettings would require the
+        # secret key, which the application's own settings may read from a source not visible here.
+        settings = ServerSettings() if isinstance(kwik_app, str) else kwik_app.settings
 
     # Load server configuration from settings
     reload = settings.HOTRELOAD  # Base hot-reload setting from configuration

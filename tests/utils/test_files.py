@@ -187,6 +187,24 @@ async def test_store_file_backward_compatibility() -> None:
 
 
 @pytest.mark.asyncio
+async def test_store_file_without_settings_in_production_needs_no_secret_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Without settings, store_file reads only the upload settings, so production needs no key (kwik 1.17.0)."""
+    monkeypatch.delenv("KWIK_SECRET_KEY", raising=False)
+    monkeypatch.setenv("KWIK_APP_ENV", "production")
+    monkeypatch.setenv("KWIK_UPLOADS_DIR", str(tmp_path))
+    mock_file = MagicMock(spec=UploadFile)
+    mock_file.read = AsyncMock(side_effect=[TEST_CONTENT, b""])
+
+    relative_path, file_size = await store_file(in_file=mock_file)
+
+    assert file_size == TEST_CONTENT_SIZE
+    assert (tmp_path / relative_path).read_bytes() == TEST_CONTENT
+
+
+@pytest.mark.asyncio
 async def test_store_file_chunk_size_performance() -> None:
     """Test that large files are handled with 64KB chunks."""
     # Create a larger test content to verify chunking behavior

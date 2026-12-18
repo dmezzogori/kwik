@@ -35,18 +35,91 @@ SECRET_KEY_MIN_BYTES: Final[int] = 32
 """Shortest SECRET_KEY accepted in production: HS256 needs a key of at least 256 bits (RFC 7518)."""
 
 
-class BaseKwikSettings(BaseSettings):
+_KWIK_SETTINGS_CONFIG: Final = SettingsConfigDict(
+    case_sensitive=True,
+    # Allow extra fields to prevent validation errors from environment variables
+    # that aren't defined as settings fields
+    extra="allow",
+    env_prefix="KWIK_",
+    env_ignore_empty=True,
+)
+
+
+class ServerSettings(BaseSettings):
+    """
+    Settings that `kwik.run` needs to start the server.
+
+    They need no secret key, so the server starts in production even when the application's own
+    settings read the key from a source these do not see, such as a secrets directory.
+    `BaseKwikSettings` includes these fields.
+    """
+
+    APP_ENV: Literal["production", "development"] = "development"
+    BACKEND_HOST: str = "localhost"
+    BACKEND_PORT: int = 8080
+
+    BACKEND_WORKERS: int = 1
+    # Seconds gunicorn waits for a worker to stop before killing it; uvicorn's own
+    # graceful shutdown is derived from it (KwikUvicornWorker).
+    BACKEND_GRACEFUL_TIMEOUT: PositiveInt = 30
+    HOTRELOAD: bool = False
+    LOG_LEVEL: LOG_LEVELS = "INFO"
+
+    @field_validator("BACKEND_WORKERS", mode="before")
+    @classmethod
+    def get_number_of_workers(cls, v: str | int) -> int:
+        """Get the number of workers to use in Uvicorn."""
+        if isinstance(v, str):
+            v = int(v) if v.isdigit() else 1
+        if v:
+            return v
+        return 1
+
+    @model_validator(mode="before")
+    @classmethod
+    def derive_hotreload(cls, values: dict[str, Any]) -> dict[str, Any]:
+        """Turn HOTRELOAD off with several workers or outside development, and on when unset otherwise."""
+        backend_workers = values.get("BACKEND_WORKERS", 1)
+        # Convert to int if it's a string
+        if isinstance(backend_workers, str):
+            backend_workers = int(backend_workers) if backend_workers.isdigit() else 1
+        app_env = values.get("APP_ENV", "development")
+        hotreload = values.get("HOTRELOAD")
+
+        if backend_workers > 1 or app_env != "development":
+            values["HOTRELOAD"] = False
+        elif hotreload is None:
+            values["HOTRELOAD"] = True
+
+        return values
+
+    model_config = _KWIK_SETTINGS_CONFIG
+
+
+class UploadSettings(BaseSettings):
+    """
+    Settings that `kwik.utils.files.store_file` needs to store a file.
+
+    They need no secret key. `BaseKwikSettings` includes these fields.
+    """
+
+    UPLOADS_DIR: str = "./uploads"
+    # Largest file `kwik.utils.files.store_file` accepts, in bytes (100 MiB); 0 accepts any size.
+    UPLOADS_MAX_BYTES: NonNegativeInt = 104_857_600
+
+    model_config = _KWIK_SETTINGS_CONFIG
+
+
+class BaseKwikSettings(ServerSettings, UploadSettings):
     """
     Base settings class that users can extend with custom settings.
 
     This replaces the original Settings class and provides the same functionality
-    while allowing users to extend it with their own settings.
+    while allowing users to extend it with their own settings. The server fields come from
+    `ServerSettings` and the upload fields from `UploadSettings`.
     """
 
-    # Framework core settings
-    APP_ENV: Literal["production", "development"] = "development"
-    BACKEND_HOST: str = "localhost"
-    BACKEND_PORT: int = 8080
+    # Framework core settings (APP_ENV, BACKEND_HOST and BACKEND_PORT come from ServerSettings)
     API_V1_STR: str = "/api/v1"
     PROTOCOL: str = "http"
 
@@ -65,17 +138,11 @@ class BaseKwikSettings(BaseSettings):
     # Largest `limit` a list endpoint accepts.
     PAGINATION_MAX_LIMIT: PositiveInt = 1000
 
-    # Server settings
-    BACKEND_WORKERS: int = 1
-    # Seconds gunicorn waits for a worker to stop before killing it; uvicorn's own
-    # graceful shutdown is derived from it (KwikUvicornWorker).
-    BACKEND_GRACEFUL_TIMEOUT: PositiveInt = 30
-    HOTRELOAD: bool = False
+    # Server settings (BACKEND_WORKERS, BACKEND_GRACEFUL_TIMEOUT, HOTRELOAD and LOG_LEVEL come from ServerSettings)
     # Tracebacks in error responses. Off unless set, and always off in production.
     DEBUG: bool = False
     # Serve /docs, /redoc and the OpenAPI document. Defaults to on in development, off in production.
     EXPOSE_DOCS: bool | None = None
-    LOG_LEVEL: LOG_LEVELS = "INFO"
 
     # Database settings
     POSTGRES_SERVER: str = "db"
@@ -93,10 +160,7 @@ class BaseKwikSettings(BaseSettings):
     # Project settings
     PROJECT_NAME: str = "kwik"
 
-    # File upload settings
-    UPLOADS_DIR: str = "./uploads"
-    # Largest file `kwik.utils.files.store_file` accepts, in bytes (100 MiB); 0 accepts any size.
-    UPLOADS_MAX_BYTES: NonNegativeInt = 104_857_600
+    # File upload settings (UPLOADS_DIR, UPLOADS_MAX_BYTES) come from UploadSettings
 
     # User settings
     FIRST_SUPERUSER: EmailStr = "admin@example.com"
@@ -104,16 +168,6 @@ class BaseKwikSettings(BaseSettings):
     # Minimum characters of a new password (create, change, reset). Seeds created from
     # configuration, like the first superuser, bypass it; see kwik.schemas.NewPassword.
     PASSWORD_MIN_LENGTH: int = Field(default=DEFAULT_PASSWORD_MIN_LENGTH, ge=1, le=BCRYPT_MAX_PASSWORD_BYTES)
-
-    @field_validator("BACKEND_WORKERS", mode="before")
-    @classmethod
-    def get_number_of_workers(cls, v: str | int) -> int:
-        """Get the number of workers to use in Uvicorn."""
-        if isinstance(v, str):
-            v = int(v) if v.isdigit() else 1
-        if v:
-            return v
-        return 1
 
     @field_validator("BACKEND_CORS_ORIGINS", mode="before")
     @classmethod
@@ -130,19 +184,8 @@ class BaseKwikSettings(BaseSettings):
     @model_validator(mode="before")
     @classmethod
     def validate_interdependent_fields(cls, values: dict[str, Any]) -> dict[str, Any]:
-        """Validate fields that depend on other fields."""
-        # Handle HOTRELOAD
-        backend_workers = values.get("BACKEND_WORKERS", 1)
-        # Convert to int if it's a string
-        if isinstance(backend_workers, str):
-            backend_workers = int(backend_workers) if backend_workers.isdigit() else 1
+        """Validate fields that depend on other fields (HOTRELOAD is derived by ServerSettings)."""
         app_env = values.get("APP_ENV", "development")
-        hotreload = values.get("HOTRELOAD")
-
-        if backend_workers > 1 or app_env != "development":
-            values["HOTRELOAD"] = False
-        elif hotreload is None:
-            values["HOTRELOAD"] = True
 
         # Handle DEBUG: opt-in, and never in production
         if app_env != "development":
@@ -192,14 +235,7 @@ class BaseKwikSettings(BaseSettings):
             )
         return self
 
-    model_config = SettingsConfigDict(
-        case_sensitive=True,
-        # Allow extra fields to prevent validation errors from environment variables
-        # that aren't defined as settings fields
-        extra="allow",
-        env_prefix="KWIK_",
-        env_ignore_empty=True,
-    )
+    model_config = _KWIK_SETTINGS_CONFIG
 
 
 REDACTED = "**********"

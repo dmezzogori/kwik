@@ -7,14 +7,14 @@ import aiofiles
 from fastapi import UploadFile
 
 from kwik.exceptions.base import FileTooLargeError
-from kwik.settings import BaseKwikSettings
+from kwik.settings import UploadSettings
 
 
 async def store_file(
     *,
     in_file: UploadFile,
     path: str | None = None,
-    settings: BaseKwikSettings | None = None,
+    settings: UploadSettings | None = None,
     max_size: int | None = None,
 ) -> tuple[str, int]:
     """
@@ -28,7 +28,8 @@ async def store_file(
     Args:
         in_file: The uploaded file object from FastAPI
         path: Optional subdirectory path within uploads dir (e.g., "images" creates uploads/images)
-        settings: Optional settings instance (creates default if not provided)
+        settings: Optional upload settings; a ``BaseKwikSettings`` is one. Defaults to
+            ``UploadSettings()`` read from the environment, which needs no secret key.
         max_size: Largest accepted size in bytes; defaults to ``settings.UPLOADS_MAX_BYTES``.
             ``0`` accepts any size.
 
@@ -45,9 +46,9 @@ async def store_file(
         FileTooLargeError: If the file is larger than the limit (HTTP 413)
 
     """
-    # Initialize settings if not provided (backward compatibility)
+    # Read only the upload settings: the full BaseKwikSettings would require the secret key.
     if settings is None:
-        settings = BaseKwikSettings()
+        settings = UploadSettings()
 
     if max_size is None:
         max_size = settings.UPLOADS_MAX_BYTES

@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-The testing fixtures become a single plugin that a project can use as it is, and the test suite runs faster. Read Migration if your project has its own copies of these fixtures.
+The testing fixtures become a single plugin that a project can use as it is, and the test suite runs faster. Read Migration if your project has its own copies of these fixtures. It also fixes a 1.17.0 regression that stopped `python -m kwik <module>` from starting in production when the secret key comes from a secrets directory.
 
 ### Added
 
@@ -17,6 +17,8 @@ The testing fixtures become a single plugin that a project can use as it is, and
 - **`rolled_back_session(engine)`**, exported from `kwik.testing.fixtures`, for the same isolation outside the `session` fixture.
 - **A bcrypt memo and the `real_bcrypt` marker.** The plugin memoizes `bcrypt.gensalt`, `hashpw` and `checkpw` at the real cost (12 by default). Users created with the same password get equal hashes and equal `pwd` fingerprints; a test that needs them to differ uses distinct passwords or `@pytest.mark.real_bcrypt`.
 - `seed_admin_user(session=..., settings=...)`, exported from `kwik.testing.fixtures`, which `admin_user` uses.
+- **`ServerSettings` and `UploadSettings`** in `kwik.settings`: the server fields (`APP_ENV`, `BACKEND_HOST`, `BACKEND_PORT`, `BACKEND_WORKERS`, `BACKEND_GRACEFUL_TIMEOUT`, `HOTRELOAD`, `LOG_LEVEL`) and the upload fields (`UPLOADS_DIR`, `UPLOADS_MAX_BYTES`), with the same `KWIK_` environment names, defaults and validation. Neither needs a secret key. `BaseKwikSettings` now inherits its fields from both; its env names, defaults and validation are unchanged.
+- **`run(kwik_app, settings=...)`** takes the server settings to run with. Without it, `run()` uses the Kwik instance's settings, or `ServerSettings()` for a module path.
 
 ### Changed
 
@@ -24,6 +26,10 @@ The testing fixtures become a single plugin that a project can use as it is, and
 - **`session` rolls everything back, commits included.** It joins an outer transaction in `create_savepoint` mode: `commit()` releases a SAVEPOINT and `rollback()` rolls back to one. `rollback()` therefore keeps work committed earlier in the test, and `after_commit` fires once per commit. `session` depends on `admin_user` and `regular_user`.
 - **`assert_max_queries` no longer counts `SAVEPOINT`, `RELEASE SAVEPOINT` or `ROLLBACK TO SAVEPOINT`.** The rolled-back session emits them lazily, including after each commit.
 - The `core_fixtures` module docstring now says that the default `settings` needs Testcontainers and Docker.
+
+### Fixed
+
+- `python -m kwik <module>` / `run()` and `store_file()` without settings no longer fail in production when the secret key comes only from a secrets directory (regression in 1.17.0); they read only the server or upload settings they need.
 
 ### Performance
 
