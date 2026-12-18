@@ -38,17 +38,11 @@ UPLOAD_FIELDS = ("UPLOADS_DIR", "UPLOADS_MAX_BYTES")
 TEST_SECRET_KEY = "a-test-secret-key-of-at-least-32-bytes-long"
 
 
-@pytest.fixture
-def production_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
-    """Production environment with no secret key configured."""
-    monkeypatch.delenv("KWIK_SECRET_KEY", raising=False)
-    monkeypatch.setenv("KWIK_APP_ENV", "production")
-    return monkeypatch
-
-
 @pytest.mark.usefixtures("production_env")
-def test_server_settings_need_no_secret_key_in_production() -> None:
+def test_server_settings_need_no_secret_key_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
     """ServerSettings builds in production without a secret key and keeps the server defaults."""
+    for name in ("KWIK_BACKEND_HOST", "KWIK_BACKEND_PORT", "KWIK_BACKEND_WORKERS", "KWIK_LOG_LEVEL"):
+        monkeypatch.delenv(name, raising=False)
     settings = ServerSettings()
 
     assert settings.APP_ENV == "production"
@@ -82,8 +76,10 @@ def test_server_settings_fall_back_to_one_worker(production_env: pytest.MonkeyPa
 
 
 @pytest.mark.usefixtures("production_env")
-def test_upload_settings_need_no_secret_key_in_production() -> None:
+def test_upload_settings_need_no_secret_key_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
     """UploadSettings builds in production without a secret key and keeps the upload defaults."""
+    for name in ("KWIK_UPLOADS_DIR", "KWIK_UPLOADS_MAX_BYTES"):
+        monkeypatch.delenv(name, raising=False)
     settings = UploadSettings()
 
     assert settings.UPLOADS_DIR == DEFAULT_UPLOADS_DIR

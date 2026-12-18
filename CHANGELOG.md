@@ -25,6 +25,8 @@ The testing fixtures become a single plugin that a project can use as it is, and
 - **Nothing in the testing plugin is autouse any more, apart from the bcrypt memo.** The PostgreSQL container, the schema and the seeded users are created by the first test that requests `session`, `client`, a factory or a context, so tests that do not use the database do not start Docker.
 - **`session` rolls everything back, commits included.** It joins an outer transaction in `create_savepoint` mode: `commit()` releases a SAVEPOINT and `rollback()` rolls back to one. `rollback()` therefore keeps work committed earlier in the test, and `after_commit` fires once per commit. `session` depends on `admin_user` and `regular_user`.
 - **`assert_max_queries` no longer counts `SAVEPOINT`, `RELEASE SAVEPOINT` or `ROLLBACK TO SAVEPOINT`.** The rolled-back session emits them lazily, including after each commit.
+- **`HOTRELOAD` is derived in `ServerSettings.derive_hotreload`**, which runs after a subclass's `validate_interdependent_fields`. A subclass that set `HOTRELOAD` there must override `derive_hotreload` instead.
+- **`model_fields` and `model_dump()` list the upload and server fields first** on `BaseKwikSettings` and its subclasses. Env names, defaults and validation are unchanged.
 - The `core_fixtures` module docstring now says that the default `settings` needs Testcontainers and Docker.
 
 ### Fixed

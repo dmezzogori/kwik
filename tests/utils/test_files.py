@@ -188,13 +188,11 @@ async def test_store_file_backward_compatibility() -> None:
 
 @pytest.mark.asyncio
 async def test_store_file_without_settings_in_production_needs_no_secret_key(
-    monkeypatch: pytest.MonkeyPatch,
+    production_env: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     """Without settings, store_file reads only the upload settings, so production needs no key (kwik 1.17.0)."""
-    monkeypatch.delenv("KWIK_SECRET_KEY", raising=False)
-    monkeypatch.setenv("KWIK_APP_ENV", "production")
-    monkeypatch.setenv("KWIK_UPLOADS_DIR", str(tmp_path))
+    production_env.setenv("KWIK_UPLOADS_DIR", str(tmp_path))
     mock_file = MagicMock(spec=UploadFile)
     mock_file.read = AsyncMock(side_effect=[TEST_CONTENT, b""])
 

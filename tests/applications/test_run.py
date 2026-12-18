@@ -2,30 +2,30 @@
 
 from __future__ import annotations
 
+import os
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
+from pydantic_settings import SettingsConfigDict
 
 from kwik.api.api import api_router
 from kwik.applications import Kwik
 from kwik.applications.run import run
 from kwik.settings import BaseKwikSettings, ServerSettings
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 MODULE = "some.module"
 CONFIGURED_HOST = "0.0.0.0"  # noqa: S104
 CONFIGURED_PORT = 9123
 CONFIGURED_WORKERS = 4
+DEFAULT_GRACEFUL_TIMEOUT = 30
 ENVIRONMENT_PORT = 9200
 INSTANCE_PORT = 9300
 ARGUMENT_PORT = 9400
-
-
-@pytest.fixture
-def production_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
-    """Production environment with no secret key configured."""
-    monkeypatch.delenv("KWIK_SECRET_KEY", raising=False)
-    monkeypatch.setenv("KWIK_APP_ENV", "production")
-    return monkeypatch
+SECRETS_DIR_KEY = "a-secrets-dir-key-of-at-least-32-bytes-long"
 
 
 def test_run_module_in_production_without_secret_key(production_env: pytest.MonkeyPatch) -> None:
@@ -33,6 +33,7 @@ def test_run_module_in_production_without_secret_key(production_env: pytest.Monk
     production_env.setenv("KWIK_BACKEND_HOST", CONFIGURED_HOST)
     production_env.setenv("KWIK_BACKEND_PORT", str(CONFIGURED_PORT))
     production_env.setenv("KWIK_BACKEND_WORKERS", str(CONFIGURED_WORKERS))
+    production_env.delenv("KWIK_BACKEND_GRACEFUL_TIMEOUT", raising=False)
 
     with patch("kwik.applications.run.KwikGunicornApplication") as application:
         run(MODULE)
@@ -41,6 +42,8 @@ def test_run_module_in_production_without_secret_key(production_env: pytest.Monk
     assert app_path == f"{MODULE}.app"
     assert options["bind"] == f"{CONFIGURED_HOST}:{CONFIGURED_PORT}"
     assert options["workers"] == CONFIGURED_WORKERS
+    assert options["graceful_timeout"] == DEFAULT_GRACEFUL_TIMEOUT
+    assert options["worker_class"] == "kwik.applications.uvicorn.KwikUvicornWorker"
     application.return_value.run.assert_called_once_with()
 
 
@@ -79,3 +82,29 @@ def test_run_given_settings_override_the_instance_settings(monkeypatch: pytest.M
         run(kwik_app, settings=ServerSettings(BACKEND_PORT=ARGUMENT_PORT))
 
     assert uvicorn_run.call_args.kwargs["port"] == ARGUMENT_PORT
+
+
+@pytest.mark.usefixtures("production_env")
+def test_run_in_production_with_the_key_only_in_a_secrets_dir(tmp_path: Path) -> None:
+    """With the key only in a secrets directory, the subclass builds and run() starts without the key."""
+    (tmp_path / "KWIK_SECRET_KEY").write_text(SECRETS_DIR_KEY)
+
+    class TebanLikeSettings(BaseKwikSettings):
+        """Redeclares model_config with a secrets directory, as Teban's settings do."""
+
+        model_config = SettingsConfigDict(
+            case_sensitive=True,
+            extra="allow",
+            env_prefix="KWIK_",
+            env_ignore_empty=True,
+            secrets_dir=tmp_path,
+        )
+
+    assert TebanLikeSettings().SECRET_KEY == SECRETS_DIR_KEY
+    assert "KWIK_SECRET_KEY" not in os.environ
+
+    with patch("kwik.applications.run.KwikGunicornApplication") as application:
+        run(MODULE)
+
+    assert application.call_args.args[0] == f"{MODULE}.app"
+    application.return_value.run.assert_called_once_with()
