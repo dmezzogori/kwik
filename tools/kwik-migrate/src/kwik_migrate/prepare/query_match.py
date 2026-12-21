@@ -91,6 +91,13 @@ def _final_name(expr: libcst.BaseExpression) -> str | None:
     return None
 
 
+def _is_module_path(expr: libcst.BaseExpression) -> bool:
+    """Tell whether ``expr`` is a plain dotted name such as ``models`` or ``app.models``."""
+    while isinstance(expr, libcst.Attribute):
+        expr = expr.value
+    return isinstance(expr, libcst.Name)
+
+
 def _is_dunder(name: str) -> bool:
     return name.startswith("__") and name.endswith("__")
 
@@ -187,15 +194,22 @@ class _Matcher(libcst.CSTVisitor):
         if isinstance(expr, libcst.Name):
             return self._classify_name(expr)
         if isinstance(expr, libcst.Attribute):
-            if _is_dunder(expr.attr.value):
-                return None
-            if _is_upper(expr.attr.value):
-                # a CONSTANT_STYLE attribute may be a table or a column: undecidable, as a bare name is
-                return "entity" if _is_class_name(expr.attr.value) else None
-            return "column" if self._classify(expr.value) is not None else None
+            return self._classify_attribute(expr)
         if isinstance(expr, libcst.Call) and self._is_column_call(expr):
             return "column"
         return None
+
+    def _classify_attribute(self, expr: libcst.Attribute) -> Argument | None:
+        attr = expr.attr.value
+        if _is_dunder(attr):
+            return None
+        receiver = self._classify(expr.value)
+        if receiver == "entity":
+            return "column"  # an attribute of a mapped class is a column, however it is capitalised
+        if receiver == "column":
+            return None if _is_upper(attr) else "column"
+        # a module-like receiver: only a CapWords attribute is taken as a mapped class, as a CapWords name is
+        return "entity" if _is_class_name(attr) and _is_module_path(expr.value) else None
 
     def _is_column_call(self, call: libcst.Call) -> bool:
         func = call.func

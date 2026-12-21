@@ -36,6 +36,7 @@ CASES = [
 TABLE = [
     # .all()
     ("session.query(A.id, A.x).all()", "session.execute(select(A.id, A.x)).all()"),
+    ("session.query(A.Rank).all()", "session.execute(select(A.Rank)).all()"),
     # .first()
     ("session.query(A).first()", "session.execute(select(A).limit(1)).scalars().unique().first()"),
     ("session.query(A, B).first()", "session.execute(select(A, B).limit(1)).unique().first()"),

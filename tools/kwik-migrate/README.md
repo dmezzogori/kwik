@@ -116,6 +116,8 @@ Severities: `edit` needs a change before the move, `review` needs a look, `info`
   under `@declared_attr` on mixins, or assignments to several targets (`a = b = relationship(...)`). The recorder
   finds them only when the tests exercise them (`LZ011`).
 - CapWords names that are imported or not defined in the module are assumed to be mapped classes; CONSTANT_STYLE names
-  are undecidable (`QY012`).
+  are undecidable (`QY012`). An attribute of a mapped class (`Book.Id`, `Book.Shelf_ID`) is a column whatever its
+  capitalisation; a CapWords attribute of a module (`models.Book`) is a mapped class, any other attribute of a
+  module (`models.BOOKS`) is undecidable.
 - `--root` must be the import root of the application; otherwise the static names and the recorded classes do not
   match and every recorded relationship is reported as `LZ011`.

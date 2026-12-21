@@ -372,8 +372,9 @@ def test_cap_words_and_single_letter_names_stay_entities() -> None:
     [
         "session.query(tables.BOOKS).all()",
         "session.query(tables.BOOK_ID).all()",
-        "session.query(Book.ID).all()",
         "session.query(Book, tables.BOOKS).all()",
+        "session.query(models.BOOKS).all()",
+        "session.query(Book.__table__).all()",
     ],
 )
 def test_constant_style_attributes_are_undecidable(source: str) -> None:
@@ -386,3 +387,41 @@ def test_cap_words_attributes_stay_entities() -> None:
     """A CapWords attribute is taken as a mapped class, as a CapWords name is."""
     assert _chains("session.query(models.Book).all()")[0].kind == "entity"
     assert _chains("session.query(models.A).all()")[0].kind == "entity"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "session.query(Book.Id).all()",
+        "session.query(Book.Shelf_ID).all()",
+        "session.query(Book.ID).all()",
+        "session.query(models.Book.Id).all()",
+        "session.query(app.models.Book.Shelf_ID).all()",
+        "model = Book\nsession.query(model.Id).all()",
+        "class Book:\n    pass\nsession.query(Book.Id).all()",
+    ],
+)
+def test_attributes_of_a_mapped_class_are_columns_whatever_their_capitalisation(source: str) -> None:
+    """An attribute of a name that resolves to a mapped class is a column, however it is capitalised."""
+    assert _chains(source)[0].kind == "column"
+
+
+@pytest.mark.parametrize("source", ["session.query(models.Book).all()", "session.query(app.models.Book).all()"])
+def test_cap_words_attribute_of_a_module_like_receiver_is_an_entity(source: str) -> None:
+    """A CapWords attribute of a module-like receiver (not itself a class name) is an entity."""
+    assert _chains(source)[0].kind == "entity"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "session.query(models.BOOKS).all()",
+        "session.query(app.models.BOOKS).all()",
+        "session.query(Book.id.Foo).all()",
+        "session.query(make().Book).all()",
+        "session.query(Book.__class__).all()",
+    ],
+)
+def test_other_attributes_are_undecidable(source: str) -> None:
+    """Anything that is neither a class attribute nor a CapWords attribute of a module-like receiver is QY012."""
+    assert _codes(source) == ["QY012"]

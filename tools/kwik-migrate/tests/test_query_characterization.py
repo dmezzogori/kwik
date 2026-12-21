@@ -28,6 +28,8 @@ SHAPES = [
     "session.query(A, B).join(B).first()",
     "[pair for pair in session.query(A, B).join(B)]",
     "session.query(A.id).first()",
+    "session.query(A.Rank).all()",  # a capitalised column attribute is a column, not an entity
+    "session.query(A.Rank, A.id).all()",
     "session.query(B).scalar()",  # raises in both
     "session.query(B).filter(B.a_id == 1).count()",
     "session.query(A).get(1)",
@@ -48,6 +50,7 @@ class A(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     x: Mapped[int]
+    Rank: Mapped[int] = mapped_column(default=0)
     bs: Mapped[list[B]] = relationship()
 
 
