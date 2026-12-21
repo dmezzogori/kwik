@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal
 import libcst
 import libcst.matchers as m
 from libcst.metadata import (
+    Assignment,
     FunctionScope,
     ParentNodeProvider,
     PositionProvider,
@@ -94,6 +95,11 @@ def _is_dunder(name: str) -> bool:
     return name.startswith("__") and name.endswith("__")
 
 
+def _is_class_name(name: str) -> bool:
+    """Tell whether ``name`` follows the class convention: upper-case initial, and not a CONSTANT_STYLE name."""
+    return _is_upper(name) and not (len(name) > 1 and name.isupper())
+
+
 def _is_upper(name: str) -> bool:
     return name[:1].isupper()
 
@@ -147,12 +153,11 @@ class _Matcher(libcst.CSTVisitor):
         self.results.append(Entry(code, self.path, self._line(node), message, fix, severity))
 
     def _assignment_kind(self, assignment: BaseAssignment) -> Argument | None:
+        if not isinstance(assignment, Assignment):
+            return None
         node = assignment.node
-        if isinstance(node, libcst.ClassDef):
-            return "entity"
-        if isinstance(node, libcst.Import | libcst.ImportFrom):
-            name = assignment.name
-            return "entity" if _is_upper(name) else None
+        if isinstance(node, libcst.ClassDef | libcst.Import | libcst.ImportFrom):
+            return "entity" if isinstance(node, libcst.ClassDef) or _is_class_name(assignment.name) else None
         if not isinstance(node, libcst.Name):
             return None
         parent = self.parents.get(node)
@@ -167,7 +172,7 @@ class _Matcher(libcst.CSTVisitor):
         scope = self.scopes.get(name)
         assignments = list(scope[name.value]) if scope is not None else []
         if not assignments:
-            return "entity" if _is_upper(name.value) else None
+            return "entity" if _is_class_name(name.value) else None
         key = f"{id(scope)}:{name.value}"
         if key in self._resolving:
             return None

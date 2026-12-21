@@ -336,3 +336,32 @@ def test_string_query_annotations() -> None:
     assert _codes('def f(q: Optional["Query[A]"]) -> None: ...') == ["QY014"]
     assert _codes('def f(q: "Other[A]") -> None: ...') == []
     assert _codes('def f(q: "not valid python (") -> None: ...') == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "model = None\nsession.query(model).all()",
+        "session.query(int).all()",
+        "M = int\nsession.query(M).all()",
+        "Model = None\nsession.query(Model).all()",
+        "session.query(None).all()",
+    ],
+)
+def test_builtin_arguments_are_undecidable(source: str) -> None:
+    """Builtin arguments are undecidable."""
+    assert _codes(source) == ["QY012"]
+    assert _chains(source) == []
+
+
+def test_constant_style_names_are_undecidable() -> None:
+    """Constant style names are undecidable."""
+    assert _codes("from app.cols import ID_COL\nsession.query(ID_COL).all()") == ["QY012"]
+    assert _codes("session.query(ID_COL).all()") == ["QY012"]
+
+
+def test_cap_words_and_single_letter_names_stay_entities() -> None:
+    """CapWords and single-letter names stay entities."""
+    assert _chains("from app.models import BookShelf\nsession.query(BookShelf).all()")[0].kind == "entity"
+    assert _chains("from app.models import A\nsession.query(A).all()")[0].kind == "entity"
+    assert _chains("session.query(Book).all()")[0].kind == "entity"
