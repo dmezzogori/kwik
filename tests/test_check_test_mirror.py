@@ -11,6 +11,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 MIRROR_SCRIPT = ROOT / "scripts" / "check_test_mirror.py"
 FAILED = 1
@@ -72,6 +74,7 @@ def write(path: Path, text: str) -> None:
 
 def make_tree(root: Path, port: str, dropped: str = "") -> None:
     """Write a 1.x test file, its port and a `DROPPED_TESTS.toml` whose `[dropped]` table holds `dropped`."""
+    write(root / "src" / "kwik" / "__init__.py", "")
     write(root / "tests" / "crud" / "test_x.py", SYNC_TESTS)
     write(root / "tests" / "_next" / "crud" / "test_x.py", port)
     write(root / "tests" / "crud" / "test_unported.py", "def test_alone():\n    pass\n")
@@ -114,6 +117,35 @@ def test_dropped_node_with_reason_passes(tmp_path: Path) -> None:
     )
     result = run_check(tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("entry", "problem"),
+    [
+        ('"tests/crud/test_x.py::TestGroup::TestInner::test_deep" = ""', "reason"),
+        ('"tests/crud/test_x.py::TestGroup::TestInner::test_deep" = 1', "reason"),
+        ('"tests/crud/test_missing.py::test_top" = "gone"', "no such 1.x test file"),
+        ('"tests/crud/../crud/test_x.py::test_top" = "climbs"', "tests/<path>/test_x.py::<test>"),
+        ('"tests/_next/crud/test_x.py::test_top" = "port"', "no such 1.x test file"),
+        ('"tests/crud/test_x.py" = "no node"', "tests/<path>/test_x.py::<test>"),
+        ('"tests::test_top" = "no file"', "no such 1.x test file"),
+        ('"tests/crud/test_x.py::test_absent" = "never existed"', "names no test"),
+        ('"tests/crud/test_x.py::test_top" = "ported anyway"', "is ported"),
+    ],
+)
+def test_invalid_dropped_entry_fails(tmp_path: Path, entry: str, problem: str) -> None:
+    """A `[dropped]` entry needs a reason and must name an existing 1.x test that the port leaves out."""
+    make_tree(tmp_path, PORT_WITHOUT_DEEP, dropped=entry + "\n")
+    result = run_check(tmp_path)
+    assert result.returncode == FAILED
+    assert problem in result.stdout
+
+
+def test_check_refuses_to_run_outside_the_repository_root(tmp_path: Path) -> None:
+    """Run from a directory without `src/kwik` and `tests`, the check fails."""
+    result = run_check(tmp_path)
+    assert result.returncode == FAILED
+    assert "repository root" in result.stderr
 
 
 def test_repository_mirror_is_complete() -> None:

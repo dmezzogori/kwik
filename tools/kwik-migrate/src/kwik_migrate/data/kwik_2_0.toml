@@ -1,8 +1,9 @@
 # The kwik 2.0 API table: the fate of every public kwik name in 2.0, and of the internals the table lists.
 #
 # Read by the kwik-migrate convert stage and rendered into the handbook page migration-2.0.md by
-# tools/kwik-migrate/scripts/render_api_table.py. Names are dotted paths in the module that defines them (methods as
-# Class.method); `aliases` lists every other public path, instance paths included.
+# tools/kwik-migrate/scripts/render_api_table.py. Names are dotted paths in the module that defined them in kwik 1.x,
+# or, for names new in 2.0, in the public module that exports them (methods as Class.method); `aliases` lists every
+# other public path, instance paths included. No path names a private module (a module whose name starts with `_`).
 #
 # A class row has the fate of the class itself: `retyped` when its constructor, attributes or bases change type, `new` or
 # `removed` when the class does; otherwise `unchanged`. Methods that become coroutines are `method` rows of their own
@@ -56,110 +57,6 @@ blocking = false
 note = ""
 
 [[symbol]]
-name = "kwik._security_core.burn_password_check"
-kind = "function"
-fate = "unchanged"
-aliases = ["kwik.security.burn_password_check"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = true
-note = "Sync and blocking; burn_password_check_async is the coroutine"
-
-[[symbol]]
-name = "kwik._security_core.create_refresh_token"
-kind = "function"
-fate = "unchanged"
-aliases = ["kwik.security.create_refresh_token"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = false
-note = ""
-
-[[symbol]]
-name = "kwik._security_core.create_token"
-kind = "function"
-fate = "unchanged"
-aliases = ["kwik.security.create_token"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = false
-note = ""
-
-[[symbol]]
-name = "kwik._security_core.decode_token"
-kind = "function"
-fate = "unchanged"
-aliases = ["kwik.security.decode_token"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = false
-note = ""
-
-[[symbol]]
-name = "kwik._security_core.generate_password_reset_token"
-kind = "function"
-fate = "unchanged"
-aliases = ["kwik.security.generate_password_reset_token"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = false
-note = ""
-
-[[symbol]]
-name = "kwik._security_core.get_password_hash"
-kind = "function"
-fate = "unchanged"
-aliases = ["kwik.security.get_password_hash"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = true
-note = "Sync and blocking; hash_password is the coroutine"
-
-[[symbol]]
-name = "kwik._security_core.password_fingerprint"
-kind = "function"
-fate = "unchanged"
-aliases = ["kwik.security.password_fingerprint"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = false
-note = ""
-
-[[symbol]]
-name = "kwik._security_core.verify_password"
-kind = "function"
-fate = "unchanged"
-aliases = ["kwik.security.verify_password"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = true
-note = "Sync and blocking; check_password is the coroutine"
-
-[[symbol]]
 name = "kwik.api.api.api_router"
 kind = "instance"
 fate = "unchanged"
@@ -203,19 +100,6 @@ name = "kwik.applications.run.run"
 kind = "function"
 fate = "unchanged"
 aliases = ["kwik.applications.run", "kwik.run"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = false
-note = ""
-
-[[symbol]]
-name = "kwik.auth._records.AuthSession"
-kind = "class"
-fate = "unchanged"
-aliases = ["kwik.auth.AuthSession", "kwik.auth.store.AuthSession"]
 instance_of = ""
 bases = []
 added_params = []
@@ -381,6 +265,19 @@ blocking = false
 note = "Awaited; the store is an async store"
 
 [[symbol]]
+name = "kwik.auth.store.AuthSession"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.auth.AuthSession"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
 name = "kwik.auth.store.AuthSessionStore"
 kind = "class"
 fate = "unchanged"
@@ -418,32 +315,6 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
-
-[[symbol]]
-name = "kwik.crud._query.NoDatabaseConnectionError"
-kind = "class"
-fate = "unchanged"
-aliases = ["kwik.crud.NoDatabaseConnectionError", "kwik.crud.autocrud.NoDatabaseConnectionError"]
-instance_of = ""
-bases = ["builtins.Exception"]
-added_params = []
-replacement = ""
-context_manager = false
-blocking = false
-note = ""
-
-[[symbol]]
-name = "kwik.crud._query.sort_query"
-kind = "function"
-fate = "unchanged"
-aliases = ["kwik.crud.autocrud.sort_query", "kwik.crud.sort_query"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = false
-note = "Builds a statement; nothing to await"
 
 [[symbol]]
 name = "kwik.crud.autocrud.AutoCRUD"
@@ -550,6 +421,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.crud.autocrud.NoDatabaseConnectionError"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.crud.NoDatabaseConnectionError"]
+instance_of = ""
+bases = ["builtins.Exception"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
 name = "kwik.crud.autocrud._sort_query"
 kind = "function"
 fate = "removed"
@@ -561,6 +445,19 @@ replacement = "kwik.crud.sort_query"
 context_manager = false
 blocking = false
 note = "Deprecated alias of sort_query"
+
+[[symbol]]
+name = "kwik.crud.autocrud.sort_query"
+kind = "function"
+fate = "unchanged"
+aliases = ["kwik.crud.sort_query"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Builds a statement; nothing to await"
 
 [[symbol]]
 name = "kwik.crud.context.Context"
@@ -2305,6 +2202,19 @@ blocking = false
 note = "Awaited; takes an AsyncSession"
 
 [[symbol]]
+name = "kwik.security.burn_password_check"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = true
+note = "Sync and blocking; burn_password_check_async is the coroutine"
+
+[[symbol]]
 name = "kwik.security.burn_password_check_async"
 kind = "function"
 fate = "new"
@@ -2331,6 +2241,71 @@ blocking = false
 note = "Coroutine; verify_password in a worker thread"
 
 [[symbol]]
+name = "kwik.security.create_refresh_token"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.security.create_token"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.security.decode_token"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.security.generate_password_reset_token"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.security.get_password_hash"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = true
+note = "Sync and blocking; hash_password is the coroutine"
+
+[[symbol]]
 name = "kwik.security.hash_password"
 kind = "function"
 fate = "new"
@@ -2342,6 +2317,32 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Coroutine; get_password_hash in a worker thread"
+
+[[symbol]]
+name = "kwik.security.password_fingerprint"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.security.verify_password"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = true
+note = "Sync and blocking; check_password is the coroutine"
 
 [[symbol]]
 name = "kwik.security.verify_password_reset_token"
@@ -2420,19 +2421,6 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
-
-[[symbol]]
-name = "kwik.testing._threads.DEFAULT_ALLOWED_THREAD_PREFIXES"
-kind = "attribute"
-fate = "unchanged"
-aliases = ["kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = false
-note = "Thread-name prefixes the leak check allows"
 
 [[symbol]]
 name = "kwik.testing.client.IdentityAwareTestClient"
@@ -2784,6 +2772,19 @@ replacement = ""
 context_manager = true
 blocking = false
 note = "An async context manager over an AsyncConnection: async with rolled_back_session(engine) as session"
+
+[[symbol]]
+name = "kwik.testing.fixtures.worker_client.DEFAULT_ALLOWED_THREAD_PREFIXES"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Thread-name prefixes the leak check allows"
 
 [[symbol]]
 name = "kwik.testing.fixtures.worker_client.WorkerClient"

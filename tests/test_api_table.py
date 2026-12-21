@@ -98,6 +98,7 @@ KIND_CHECKS: dict[str, Callable[[object], bool]] = {
     "attribute": lambda _obj: True,
 }
 APP_STATE_PATTERN = re.compile(r"\bapp\.state\.([A-Za-z_]\w*)\s*=")
+RENDERED_KWIK_PATH = re.compile(r"`(kwik(?:\.\w+)+)`")
 
 
 def load_table() -> dict[str, Any]:
@@ -480,6 +481,38 @@ def test_handbook_in_sync() -> None:
     """The generated section of the handbook page is what the renderer produces from the table."""
     render = load_script(RENDER_SCRIPT)
     assert render.render(load_table()) == render.extract(HANDBOOK_PAGE)
+
+
+def private_module(name: str) -> str | None:
+    """Return the first private module (a module whose name starts with `_`) on the dotted path `name`, or None."""
+    parts = name.split(".")
+    for end in range(2, len(parts) + 1):
+        if not parts[end - 1].startswith("_") or parts[end - 1].startswith("__"):
+            continue
+        prefix = ".".join(parts[:end])
+        try:
+            spec = importlib.util.find_spec(prefix)
+        except ModuleNotFoundError:
+            # The parent is a module, not a package, or a class: nothing below it is a module.
+            return None
+        if spec is not None:
+            return prefix
+    return None
+
+
+def test_private_module_finds_modules_only() -> None:
+    """`private_module` names private modules and passes over private classes, functions and methods."""
+    assert private_module("kwik.crud._query.sort_query") == "kwik.crud._query"
+    assert private_module("kwik.crud.users._CRUDUsers.get_by_email") is None
+    assert private_module("kwik.testing.fixtures.bcrypt_memo._kwik_bcrypt_memo") is None
+
+
+def test_rendered_page_names_no_private_module() -> None:
+    """The handbook shows public paths only: no rendered name, alias, base or replacement passes a private module."""
+    render = load_script(RENDER_SCRIPT)
+    paths = set(RENDERED_KWIK_PATH.findall(render.render(load_table())))
+    assert paths
+    assert sorted(path for path in paths if private_module(path) is not None) == []
 
 
 def test_scan_prints_imported_kwik_names(tmp_path: Path) -> None:
