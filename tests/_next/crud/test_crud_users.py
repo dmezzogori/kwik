@@ -41,6 +41,12 @@ async def _assign(*, context: UserCtx, user: User, role: Role) -> None:
     await context.session.flush()
 
 
+async def _link(*, session: KwikAsyncSession, role: Role, permission_id: int, creator_user_id: int) -> None:
+    """Link the permission `permission_id` to `role` with a direct insert."""
+    session.add(RolePermission(role_id=role.id, permission_id=permission_id, creator_user_id=creator_user_id))
+    await session.flush()
+
+
 class TestUserCRUD:
     """Test cases for user CRUD operations."""
 
@@ -691,9 +697,3 @@ async def test_get_permissions_lists_a_shared_permission_once_per_role_in_assign
         SHARED_PERMISSION,
     ]
     assert permissions[0] is permissions[-1]
-
-
-async def _link(*, session: KwikAsyncSession, role: Role, permission_id: int, creator_user_id: int) -> None:
-    """Link the permission `permission_id` to `role` with a direct insert."""
-    session.add(RolePermission(role_id=role.id, permission_id=permission_id, creator_user_id=creator_user_id))
-    await session.flush()

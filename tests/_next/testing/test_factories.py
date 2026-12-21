@@ -121,6 +121,7 @@ class TestUserFactory:
 
         _user = await user_factory(name="roleduser", admin=True, roles=[ADMIN_ROLE])
 
+        assert _user.name == "roleduser"
         assert _user.surname == "testsurname"
         assert _user.email == "roleduser@test.com"
         assert _user.is_active is True
