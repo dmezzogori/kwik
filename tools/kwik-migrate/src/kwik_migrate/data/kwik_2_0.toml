@@ -1185,7 +1185,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Context over an AsyncSession"
+note = "Context over an AsyncSession. On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned a context for the token's user; use resolved_user or ApiKeyContext there"
 
 [[symbol]]
 name = "kwik.dependencies.context._get_no_user_context"
@@ -1445,7 +1445,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Decodes the bearer token and checks its auth session once per request; never raises"
+note = "Decodes the bearer token and checks its auth session once per request; never raises an authentication error"
 
 [[symbol]]
 name = "kwik.dependencies.token._bearer_token"
@@ -1497,7 +1497,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's payload; use resolved_user or ApiKeyContext there"
 
 [[symbol]]
 name = "kwik.dependencies.token.get_token"
@@ -1510,7 +1510,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Same identity; now an async def dependency"
+note = "Same identity; now an async def dependency. On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's payload; use resolved_user or ApiKeyContext there. An entry for get_token in dependency_overrides no longer reaches current_user or UserContext: override _bearer_token, _get_auth_session_store or the user dependency itself"
 
 [[symbol]]
 name = "kwik.dependencies.users._bearer_user"
@@ -1523,7 +1523,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Loads the user (and the impersonator) once per request; never raises"
+note = "Loads the user (and the impersonator) once per request; never raises an authentication error"
 
 [[symbol]]
 name = "kwik.dependencies.users._get_current_user"
@@ -1536,7 +1536,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Same identity; now an async def dependency"
+note = "Same identity; now an async def dependency. On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's user; use resolved_user or ApiKeyContext there"
 
 [[symbol]]
 name = "kwik.dependencies.users._resolve_current_user"
@@ -1549,7 +1549,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Same identity; now an async def dependency"
+note = "Same identity; now an async def dependency. No longer takes raw_token, settings, session and store: it takes the request and the user loaded from the bearer token, so a direct call with the 1.x arguments fails"
 
 [[symbol]]
 name = "kwik.dependencies.users.current_user"
@@ -1562,7 +1562,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's user; use resolved_user or ApiKeyContext there"
 
 [[symbol]]
 name = "kwik.dependencies.users.resolved_user"

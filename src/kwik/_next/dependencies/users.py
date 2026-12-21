@@ -3,8 +3,8 @@ User authentication dependencies for FastAPI endpoints.
 
 ``_bearer_user`` loads the bearer token's user, and the impersonator under impersonation, once
 per request, however many dependencies of the request need the user; FastAPI caches its
-result. It never raises: ``current_user`` and ``resolved_user`` decide whether the request is
-refused.
+result. It never raises an authentication error: ``current_user`` and ``resolved_user`` decide
+whether the request is refused.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ async def _bearer_user(payload: _BearerPayload, session: Session) -> User | Kwik
     request), the token's own error when it was refused, ``AccessDeniedError`` when the token
     names no user or a user that does not exist, the ``InvalidBearerTokenError`` of an acting
     account that is missing or inactive or whose password changed, and otherwise the user.
-    It never raises.
+    It never raises an authentication error; any other error propagates.
     """
     if payload is None or isinstance(payload, KwikError):
         return payload
@@ -56,7 +56,7 @@ def _require(user: User | KwikError | None) -> User:
     Return ``user``, or raise the error that refuses the request.
 
     Raises:
-        MissingBearerTokenError: If there is no bearer token.
+        MissingBearerTokenError: If there is no bearer payload.
         KwikError: The error ``_bearer_user`` returned.
 
     """
@@ -71,8 +71,12 @@ async def _get_current_user(user: _BearerUser) -> User:
     """
     Get the user of the request's bearer token.
 
+    When an API key authenticated the request, the key alone decides who made it: a bearer
+    token sent with it is neither decoded nor checked, and the request is refused here as one
+    without a token; such routes use ``resolved_user`` or ``ApiKeyContext``.
+
     Raises:
-        MissingBearerTokenError: 401 if there is no bearer token.
+        MissingBearerTokenError: 401 if there is no bearer token, or an API key authenticated the request.
         InvalidBearerTokenError: 401 if the token is invalid or expired, its session is not
             active, or the acting account (the impersonator under impersonation) is missing or inactive.
         AccessDeniedError: 403 if the user is not found.

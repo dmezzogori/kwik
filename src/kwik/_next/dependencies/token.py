@@ -7,8 +7,9 @@ OpenAPI document declares one HTTP bearer scheme. When the application configure
 token's session is still active.
 
 ``_bearer_payload`` decodes the token and checks its session once per request, however many
-dependencies of the request need the token; FastAPI caches its result. It never raises: the
-dependencies that need a token decide whether its absence or its error refuses the request.
+dependencies of the request need the token; FastAPI caches its result. It never raises an
+authentication error: the dependencies that need a token decide whether its absence or its
+error refuses the request.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from kwik._next.auth import AuthSessionStore, require_active_session
+from kwik._next.auth.store import _application_store
 from kwik._next.security import decode_token
 from kwik.exceptions.auth import InvalidBearerTokenError, MissingBearerTokenError
 from kwik.exceptions.base import KwikError, TokenValidationError
@@ -39,13 +41,7 @@ async def _get_auth_session_store(request: Request, session: Session, settings: 
     database session and the settings, so a store bound to that session needs no
     dependency override.
     """
-    store: AuthSessionStore | None = getattr(request.app.state, "auth_session_store", None)
-    if store is not None:
-        return store
-    factory = getattr(request.app.state, "auth_session_store_factory", None)
-    if factory is None:
-        return None
-    return factory(request, session, settings)
+    return _application_store(request.app, request=request, session=session, settings=settings)
 
 
 AuthSessions = Annotated[AuthSessionStore | None, Depends(_get_auth_session_store)]
@@ -70,7 +66,8 @@ async def _bearer_payload(
     Returns None when an API key already authenticated the request (``verify_api_key``, a
     router dependency, resolves first and sets ``request.state.api_key_user``) or when there
     is no bearer token. Otherwise returns the payload, or the error that refuses the token:
-    an invalid or expired token, or a session that is not active. It never raises.
+    an invalid or expired token, or a session that is not active. It never raises an
+    authentication error; any other error, such as one of the store, propagates.
     """
     if getattr(request.state, "api_key_user", None) is not None or raw_token is None:
         return None
@@ -93,10 +90,12 @@ async def get_token(payload: _BearerPayload) -> TokenPayload:
     Get the decoded payload of the request's bearer token, after the auth-session check.
 
     The user is not loaded, so a route that needs only the token accepts a deactivated
-    user's token.
+    user's token. When an API key authenticated the request, the key alone decides who made
+    it: a bearer token sent with it is neither decoded nor checked, and the request is refused
+    here as one without a token; such routes use ``resolved_user`` or ``ApiKeyContext``.
 
     Raises:
-        MissingBearerTokenError: If there is no bearer token.
+        MissingBearerTokenError: If there is no bearer token, or an API key authenticated the request.
         InvalidBearerTokenError: If the token is invalid or expired, or its session is not active.
 
     """

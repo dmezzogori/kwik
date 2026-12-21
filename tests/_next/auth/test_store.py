@@ -164,7 +164,8 @@ def test_store_for_prefers_instance_then_factory(settings: BaseKwikSettings) -> 
     """
     `store_for` returns the configured store, else one from the factory, else None.
 
-    The factory gets no request, the session it was handed, and the application's settings.
+    The factory gets no request, the session it was handed, and the application's settings, which are read only
+    when there is a factory.
     """
     instance = InMemoryAuthSessionStore()
     built = InMemoryAuthSessionStore()
@@ -175,13 +176,13 @@ def test_store_for_prefers_instance_then_factory(settings: BaseKwikSettings) -> 
         return built
 
     app = FastAPI()
-    app.state.settings = settings
     assert store_for(app, _SENTINEL_SESSION) is None  # type: ignore[arg-type]
 
     app.state.auth_session_store = None
     app.state.auth_session_store_factory = None
     assert store_for(app, _SENTINEL_SESSION) is None  # type: ignore[arg-type]
 
+    app.state.settings = settings
     app.state.auth_session_store_factory = factory
     assert store_for(app, _SENTINEL_SESSION) is built  # type: ignore[arg-type]
     assert calls == [(None, _SENTINEL_SESSION, settings)]

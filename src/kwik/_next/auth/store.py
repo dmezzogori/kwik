@@ -10,8 +10,10 @@ from kwik.auth._records import AuthSession
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from fastapi import FastAPI
+    from fastapi import FastAPI, Request
     from sqlalchemy.ext.asyncio import AsyncSession
+
+    from kwik.settings import BaseKwikSettings
 
 __all__ = ["AuthSession", "AuthSessionStore", "store_for"]
 
@@ -67,6 +69,24 @@ class AuthSessionStore(Protocol):
         """Set ``revoked_at`` on the session and on every session whose ``parent_session_id`` is it."""
 
 
+def _application_store(
+    app: FastAPI, *, request: Request | None, session: AsyncSession, settings: BaseKwikSettings | None = None
+) -> AuthSessionStore | None:
+    """
+    Return the store instance of ``app``, else the store its factory builds, else None.
+
+    The factory is called with ``request``, ``session`` and ``settings``. Without ``settings`` it gets
+    ``app.state.settings``, which is read only when there is a factory.
+    """
+    store: AuthSessionStore | None = getattr(app.state, "auth_session_store", None)
+    if store is not None:
+        return store
+    factory = getattr(app.state, "auth_session_store_factory", None)
+    if factory is None:
+        return None
+    return factory(request, session, app.state.settings if settings is None else settings)
+
+
 def store_for(app: FastAPI, session: AsyncSession) -> AuthSessionStore | None:
     """
     Return the auth session store of ``app`` for code that runs outside a request.
@@ -76,10 +96,4 @@ def store_for(app: FastAPI, session: AsyncSession) -> AuthSessionStore | None:
     and ``app.state.settings``, so a store bound to the caller's database session works here as
     it does in a request. Without either, the application has no store and this returns None.
     """
-    store: AuthSessionStore | None = getattr(app.state, "auth_session_store", None)
-    if store is not None:
-        return store
-    factory = getattr(app.state, "auth_session_store_factory", None)
-    if factory is None:
-        return None
-    return factory(None, session, app.state.settings)
+    return _application_store(app, request=None, session=session)

@@ -121,7 +121,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.dependencies.api_key.ApiKeyContext` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.dependencies.ApiKeyContext`. |
 | `kwik.dependencies.api_key._verify_api_key` | function | coroutine | Same identity; now an async def dependency. Also importable as `kwik.dependencies.api_key.verify_api_key`, `kwik.dependencies.verify_api_key`. |
 | `kwik.dependencies.context.NoUserContext` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.dependencies.NoUserContext`. |
-| `kwik.dependencies.context.UserContext` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.dependencies.UserContext`. |
+| `kwik.dependencies.context.UserContext` | attribute | unchanged | Context over an AsyncSession. On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned a context for the token's user; use resolved_user or ApiKeyContext there. Also importable as `kwik.dependencies.UserContext`. |
 | `kwik.dependencies.context._get_no_user_context` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.context._get_user_context` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.filter_query.Filters` | attribute | unchanged | Also importable as `kwik.dependencies.Filters`. |
@@ -141,16 +141,16 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.dependencies.sorting_query.Sorting` | attribute | unchanged | Also importable as `kwik.dependencies.Sorting`. |
 | `kwik.dependencies.sorting_query._parse_sorting_query` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.token.AuthSessions` | attribute | unchanged | The store is an async store; its methods are coroutines. Also importable as `kwik.dependencies.AuthSessions`. |
-| `kwik.dependencies.token._bearer_payload` | function | new | Decodes the bearer token and checks its auth session once per request; never raises. |
+| `kwik.dependencies.token._bearer_payload` | function | new | Decodes the bearer token and checks its auth session once per request; never raises an authentication error. |
 | `kwik.dependencies.token._bearer_token` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.token._get_auth_session_store` | function | coroutine | Same identity; now an async def dependency that also takes the request, the session and the settings. |
 | `kwik.dependencies.token.bearer_scheme` | instance | unchanged | Instance of `fastapi.security.http.HTTPBearer`. |
-| `kwik.dependencies.token.current_token` | attribute | unchanged | Also importable as `kwik.dependencies.current_token`. |
-| `kwik.dependencies.token.get_token` | function | coroutine | Same identity; now an async def dependency. |
-| `kwik.dependencies.users._bearer_user` | function | new | Loads the user (and the impersonator) once per request; never raises. |
-| `kwik.dependencies.users._get_current_user` | function | coroutine | Same identity; now an async def dependency. |
-| `kwik.dependencies.users._resolve_current_user` | function | coroutine | Same identity; now an async def dependency. |
-| `kwik.dependencies.users.current_user` | attribute | unchanged | Also importable as `kwik.dependencies.current_user`. |
+| `kwik.dependencies.token.current_token` | attribute | unchanged | On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's payload; use resolved_user or ApiKeyContext there. Also importable as `kwik.dependencies.current_token`. |
+| `kwik.dependencies.token.get_token` | function | coroutine | Same identity; now an async def dependency. On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's payload; use resolved_user or ApiKeyContext there. An entry for get_token in dependency_overrides no longer reaches current_user or UserContext: override _bearer_token, _get_auth_session_store or the user dependency itself. |
+| `kwik.dependencies.users._bearer_user` | function | new | Loads the user (and the impersonator) once per request; never raises an authentication error. |
+| `kwik.dependencies.users._get_current_user` | function | coroutine | Same identity; now an async def dependency. On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's user; use resolved_user or ApiKeyContext there. |
+| `kwik.dependencies.users._resolve_current_user` | function | coroutine | Same identity; now an async def dependency. No longer takes raw_token, settings, session and store: it takes the request and the user loaded from the bearer token, so a direct call with the 1.x arguments fails. |
+| `kwik.dependencies.users.current_user` | attribute | unchanged | On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's user; use resolved_user or ApiKeyContext there. Also importable as `kwik.dependencies.current_user`. |
 | `kwik.dependencies.users.resolved_user` | attribute | unchanged | Also importable as `kwik.dependencies.resolved_user`. |
 | `kwik.exceptions.auth.AuthSessionsNotConfiguredError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AuthSessionsNotConfiguredError`. |
 | `kwik.exceptions.auth.InvalidBearerTokenError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.InvalidBearerTokenError`. |

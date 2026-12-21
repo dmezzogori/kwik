@@ -19,6 +19,7 @@ from kwik._next.auth import InMemoryAuthSessionStore, open_session, revoke_sessi
 from kwik._next.crud import Context, crud_users
 from kwik._next.dependencies import (
     Session,
+    UserContext,
     current_token,
     current_user,
     forbid_privilege_escalation,
@@ -48,9 +49,14 @@ TOKEN_PATH = "/token"
 ME_PATH = "/me"
 CHECKED_PATH = "/checked"
 KEYED_PATH = "/keyed"
+KEYED_USER_PATH = "/keyed/current-user"
+KEYED_TOKEN_PATH = "/keyed/current-token"
+KEYED_CONTEXT_PATH = "/keyed/user-context"
 SESSION_PATH = "/session"
+SEVERAL_PATH = "/several"
 REQUIRED = Permissions.impersonification
 INACTIVE_DETAIL = "Inactive user"
+MISSING_BEARER_DETAIL = "Not authenticated"
 KEY_PREFIX = "kwk_"
 KEY_BYTES = 48
 SUFFIX_LENGTH = 4
@@ -77,7 +83,7 @@ def bearer(raw_token: str) -> dict[str, str]:
 
 
 def auth_probe_app(settings: BaseKwikSettings) -> FastAPI:
-    """Return an application with a token-only route, a user route, a permission route and an API-key route."""
+    """Return an application with a token-only route, a user route, a permission route and API-key routes."""
     app = FastAPI()
     app.state.settings = settings
     app.add_exception_handler(KwikError, kwik_exception_handler)
@@ -100,6 +106,18 @@ def auth_probe_app(settings: BaseKwikSettings) -> FastAPI:
     @keyed.get(KEYED_PATH, dependencies=[has_permission(REQUIRED)])
     async def keyed_route(user: resolved_user) -> dict[str, int]:
         return {"id": user.id}
+
+    @keyed.get(KEYED_USER_PATH)
+    async def keyed_user_route(user: current_user) -> dict[str, int]:
+        return {"id": user.id}
+
+    @keyed.get(KEYED_TOKEN_PATH)
+    async def keyed_token_route(token: current_token) -> dict[str, int | None]:
+        return {"sub": token.sub}
+
+    @keyed.get(KEYED_CONTEXT_PATH)
+    async def keyed_context_route(context: UserContext) -> dict[str, int]:
+        return {"id": context.user.id}
 
     app.include_router(keyed)
     return app
@@ -222,6 +240,61 @@ async def test_api_key_wins_over_a_stale_bearer_without_a_store_read(
     assert user_loads == []
 
 
+@pytest.mark.parametrize("path", [KEYED_USER_PATH, KEYED_TOKEN_PATH, KEYED_CONTEXT_PATH])
+async def test_bearer_dependencies_refuse_a_request_an_api_key_authenticated(  # noqa: PLR0913, PLR0917
+    app: FastAPI,
+    client: KwikClient,
+    session: KwikAsyncSession,
+    admin_user: User,
+    regular_user: User,
+    user_loads: list[object],
+    path: str,
+) -> None:
+    """
+    With a valid API key, the dependencies that need the bearer token ignore a valid one sent with it.
+
+    The API key alone decides who made the request: `resolved_user` returns the key's user, not the bearer's.
+    """
+    store = CountingStore()
+    app.state.auth_session_store = store
+    issued = await open_session(user_id=regular_user.id, settings=app.state.settings, store=store)
+    headers = {"X-API-Key": await add_api_key(session, admin_user), **bearer(issued.access_token)}
+
+    refused = await client.get(path, headers=headers)
+    resolved = await client.get(KEYED_PATH, headers=headers)
+
+    assert refused.status_code == HTTPStatus.UNAUTHORIZED
+    assert refused.json()["detail"] == MISSING_BEARER_DETAIL
+    assert resolved.status_code == HTTPStatus.OK
+    assert resolved.json() == {"id": admin_user.id}
+    assert store.reads == 0
+    assert user_loads == []
+
+
+async def test_impersonation_loads_the_user_and_the_impersonator_once_each(
+    app: FastAPI,
+    client: KwikClient,
+    admin_user: User,
+    regular_user: User,
+    user_loads: list[object],
+) -> None:
+    """Under impersonation, several user dependencies of one route share one load of each of the two accounts."""
+
+    @app.get(SEVERAL_PATH)
+    async def several_route(user: current_user, resolved: resolved_user, context: UserContext) -> dict[str, int]:
+        assert resolved is user
+        assert context.user is user
+        return {"id": user.id}
+
+    issued = create_token(user_id=regular_user.id, impersonator_user_id=admin_user.id, settings=app.state.settings)
+
+    response = await client.get(SEVERAL_PATH, headers=bearer(issued.access_token))
+
+    assert response.status_code == HTTPStatus.OK
+    assert response.json() == {"id": regular_user.id}
+    assert user_loads == [regular_user.id, admin_user.id]
+
+
 async def test_token_for_a_deleted_user_is_403(
     client: KwikClient, session: KwikAsyncSession, settings: BaseKwikSettings, user_factory: UserFactory
 ) -> None:
@@ -241,11 +314,11 @@ async def test_token_for_a_deleted_user_is_403(
 async def test_store_factory_needs_no_override(
     settings: BaseKwikSettings, session: KwikAsyncSession, admin_user: User
 ) -> None:
-    """A store factory on the application state builds the store from the request, its session and the settings."""
+    """A store factory on the application state runs once per request, with it, its session and the settings."""
     store = InMemoryAuthSessionStore()
-    calls: list[tuple[Request | None, AsyncSession, BaseKwikSettings]] = []
+    calls: list[tuple[Request, AsyncSession, BaseKwikSettings]] = []
 
-    def factory(request: Request | None, app_session: AsyncSession, app_settings: BaseKwikSettings) -> object:
+    def factory(request: Request, app_session: AsyncSession, app_settings: BaseKwikSettings) -> object:
         calls.append((request, app_session, app_settings))
         return store
 
@@ -268,8 +341,9 @@ async def test_store_factory_needs_no_override(
     assert app.dependency_overrides == {}
     assert accepted.status_code == HTTPStatus.OK
     assert refused.status_code == HTTPStatus.UNAUTHORIZED
-    request, factory_session, factory_settings = calls[0]
-    assert isinstance(request, Request)
+    assert all(isinstance(request, Request) for request, _, _ in calls)
+    assert [request.url.path for request, _, _ in calls] == [SESSION_PATH, TOKEN_PATH]
+    _, factory_session, factory_settings = calls[0]
     assert factory_session is seen[0]
     assert factory_settings is settings
 
