@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 DEFAULT_PASSWORD = "testpassword123"
 ADMIN_ROLE = "admin"
+ONE_ASSIGNMENT = 1
 
 
 class TestUserFactory:
@@ -76,6 +77,7 @@ class TestUserFactory:
         _user = await user_factory(name="testadmin", admin=True)
 
         # The user has the defaults the factory passes on
+        assert _user.name == "testadmin"
         assert _user.surname == "testsurname"
         assert _user.email == "testadmin@test.com"
         assert _user.is_active is True
@@ -101,14 +103,45 @@ class TestUserFactory:
         Test that admin context is used when creating users with roles.
 
         The factory assigns only the roles it creates itself, so a role it did not create is refused by name, as the
-        1.x factory refuses it.
+        1.x factory refuses it, before anything is inserted. A role it does create, `admin`, is assigned by the admin
+        of `admin_context`, and the other arguments pass through to the user.
         """
-        with pytest.raises(ValueError, match="Role 'editor' not found for user 'roleduser'"):
-            await user_factory(name="roleduser", roles=["editor", "viewer"])
+        session = admin_context.session
+        users_before = await session.scalar(select(func.count(User.id)))
+        roles_before = await session.scalar(select(func.count(Role.id)))
+        assignments_before = await session.scalar(select(func.count(UserRole.id)))
 
-        # The user itself was created, in the session of `admin_context`, before the role was looked up
-        created = await admin_context.session.scalar(select(User).where(User.email == "roleduser@test.com"))
-        assert created is not None
+        with pytest.raises(ValueError, match="Role 'editor' not found for user 'roleduser'"):
+            await user_factory(name="roleduser", admin=False, roles=["editor", "viewer"])
+
+        # Nothing was created for the refused call
+        assert await session.scalar(select(func.count(User.id))) == users_before
+        assert await session.scalar(select(func.count(Role.id))) == roles_before
+        assert await session.scalar(select(func.count(UserRole.id))) == assignments_before
+
+        _user = await user_factory(name="roleduser", admin=True, roles=[ADMIN_ROLE])
+
+        assert _user.surname == "testsurname"
+        assert _user.email == "roleduser@test.com"
+        assert _user.is_active is True
+        assert await check_password(DEFAULT_PASSWORD, _user.hashed_password)
+        assert [role.name for role in _user.roles] == [ADMIN_ROLE]
+        link_creators = await session.scalars(select(UserRole.creator_user_id).where(UserRole.user_id == _user.id))
+        assert link_creators.all() == [admin_context.user.id]
+
+    async def test_user_factory_assigns_a_role_named_twice_once(
+        self,
+        user_factory: UserFactory,
+        admin_context: UserCtx,
+    ) -> None:
+        """A role named in `roles` and implied by `admin=True` is assigned once, as 1.x assigns roles idempotently."""
+        _user = await user_factory(name="twiceadmin", admin=True, roles=[ADMIN_ROLE, ADMIN_ROLE])
+
+        assignments = await admin_context.session.scalar(
+            select(func.count(UserRole.id)).where(UserRole.user_id == _user.id)
+        )
+        assert assignments == ONE_ASSIGNMENT
+        assert [role.name for role in _user.roles] == [ADMIN_ROLE]
 
     async def test_user_factory_no_admin_context_path(
         self,

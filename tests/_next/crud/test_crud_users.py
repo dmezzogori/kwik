@@ -11,14 +11,15 @@ from kwik._next.crud import NoUserCtx, crud_users
 from kwik._next.crud import users as users_module
 from kwik.core.enum import Permissions
 from kwik.exceptions import AuthenticationFailedError, EntityNotFoundError, InactiveUserError, UserNotFoundError
-from kwik.models import UserRole
-from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
+from kwik.models import RolePermission, UserRole
+from kwik.schemas import RoleProfile, UserPasswordChange, UserProfileUpdate, UserRegistration
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from kwik._next.crud import UserCtx
     from kwik._next.testing.fixtures.factories import RoleFactory, UserFactory
+    from kwik.database import KwikAsyncSession
     from kwik.models import Role, User
 
 ACTIVE_PERMISSION = "reports:read"
@@ -28,6 +29,10 @@ INACTIVE_ROLE = "former-reporter"
 UNKNOWN_EMAIL = "nonexistent@example.com"
 UNKNOWN_PASSWORD = "anypassword"
 ONE_STATEMENT = 1
+ONE_HOLDER = 1
+SHARED_PERMISSION = "reports:export"
+FIRST_ONLY_PERMISSION = "reports:print"
+SECOND_ONLY_PERMISSION = "reports:archive"
 
 
 async def _assign(*, context: UserCtx, user: User, role: Role) -> None:
@@ -628,7 +633,13 @@ async def test_has_permissions_takes_context_and_ignores_inactive_roles(
 
     permissions = await crud_users.get_permissions(user=user, context=admin_context)
     assert [permission.name for permission in permissions] == [ACTIVE_PERMISSION]
-    assert await crud_users.get_roles(user=user, context=admin_context) == [active_role]
+    before = count_statements()
+    roles = await crud_users.get_roles(user=user, context=admin_context)
+    assert count_statements() - before == ONE_STATEMENT
+    assert roles == [active_role]
+    # The role comes with its deferred user count loaded, so it serializes as a role profile.
+    assert roles[0].user_count == ONE_HOLDER
+    assert RoleProfile.model_validate(roles[0]).user_count == ONE_HOLDER
     assert await crud_users.has_roles(user=user, roles=[ACTIVE_ROLE], context=admin_context)
     assert not await crud_users.has_roles(user=user, roles=[INACTIVE_ROLE], context=admin_context)
 
@@ -651,3 +662,38 @@ async def test_authenticate_unknown_email_burns_a_check(
     with pytest.raises(AuthenticationFailedError):
         await crud_users.authenticate(email=UNKNOWN_EMAIL, password=UNKNOWN_PASSWORD, context=no_user_context)
     assert burned == [UNKNOWN_PASSWORD]
+
+
+async def test_get_permissions_lists_a_shared_permission_once_per_role_in_assignment_order(
+    admin_context: UserCtx, user_factory: UserFactory, role_factory: RoleFactory
+) -> None:
+    """
+    Permissions come role by role in assignment order, each role's in link order; one two roles grant comes twice.
+
+    The duplicate is the 1.x behaviour of ``user.permissions``.
+    """
+    user = await user_factory(name="exporter")
+    first = await role_factory(name="first", permissions=[SHARED_PERMISSION, FIRST_ONLY_PERMISSION])
+    second = await role_factory(name="second", permissions=[SECOND_ONLY_PERMISSION])
+    shared = next(permission for permission in first.permissions if permission.name == SHARED_PERMISSION)
+    await _link(
+        session=admin_context.session, role=second, permission_id=shared.id, creator_user_id=admin_context.user.id
+    )
+    await _assign(context=admin_context, user=user, role=first)
+    await _assign(context=admin_context, user=user, role=second)
+
+    permissions = await crud_users.get_permissions(user=user, context=admin_context)
+
+    assert [permission.name for permission in permissions] == [
+        SHARED_PERMISSION,
+        FIRST_ONLY_PERMISSION,
+        SECOND_ONLY_PERMISSION,
+        SHARED_PERMISSION,
+    ]
+    assert permissions[0] is permissions[-1]
+
+
+async def _link(*, session: KwikAsyncSession, role: Role, permission_id: int, creator_user_id: int) -> None:
+    """Link the permission `permission_id` to `role` with a direct insert."""
+    session.add(RolePermission(role_id=role.id, permission_id=permission_id, creator_user_id=creator_user_id))
+    await session.flush()

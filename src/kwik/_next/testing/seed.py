@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
     from kwik.settings import BaseKwikSettings
 
-__all__ = ["seed_admin_user", "seed_regular_user"]
+__all__ = ["ADMIN_ROLE", "load_user", "seed_admin_user", "seed_regular_user"]
 
 ADMIN_ROLE = "admin"
 

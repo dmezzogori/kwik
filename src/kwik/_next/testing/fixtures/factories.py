@@ -89,9 +89,9 @@ def user_factory(admin_context: UserCtx) -> UserFactory:
     """
     Return an async factory of test users, created through ``crud_users`` in the session of `admin_context`.
 
-    ``admin=True`` creates a new ``admin`` role holding every built-in permission and assigns it to the user. The
-    factory assigns only the roles it creates itself: a name in ``roles`` it did not create raises ``ValueError``,
-    as in 1.x.
+    ``admin=True`` creates a new ``admin`` role holding every built-in permission and assigns it to the user, once
+    however often ``roles`` names it too. The factory assigns only the roles it creates itself: a name in ``roles`` it
+    does not create raises ``ValueError``, as in 1.x, before anything is inserted.
 
     Example:
         async def test_user_creation(user_factory):
@@ -114,6 +114,13 @@ def user_factory(admin_context: UserCtx) -> UserFactory:
         if email is None:
             email = f"{name.lower()}@test.com"
 
+        # Each role once, refused before anything is inserted when the factory does not create it.
+        role_names = list(dict.fromkeys([*(roles or []), *([ADMIN_ROLE] if admin else [])]))
+        for role_name in role_names:
+            if role_name != ADMIN_ROLE or not admin:
+                msg = f"Role '{role_name}' not found for user '{name}'"
+                raise ValueError(msg)
+
         created_roles = {ADMIN_ROLE: await _add_admin_role(admin_context)} if admin else {}
 
         # Users are created without a user in the context; role assignments are made by the admin.
@@ -129,13 +136,10 @@ def user_factory(admin_context: UserCtx) -> UserFactory:
             context=no_user_context,
         )
 
-        for role_name in [*(roles or []), *([ADMIN_ROLE] if admin else [])]:
-            if role_name not in created_roles:
-                msg = f"Role '{role_name}' not found for user '{name}'"
-                raise ValueError(msg)
-            admin_context.session.add(
-                UserRole(user_id=user.id, role_id=created_roles[role_name].id, creator_user_id=admin_context.user.id)
-            )
+        admin_context.session.add_all(
+            UserRole(user_id=user.id, role_id=created_roles[role_name].id, creator_user_id=admin_context.user.id)
+            for role_name in role_names
+        )
         await admin_context.session.flush()
 
         return await load_user(admin_context.session, user.id)

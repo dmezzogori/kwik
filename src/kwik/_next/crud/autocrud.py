@@ -219,8 +219,9 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         Create record if it doesn't exist, or return existing record; either comes with ``select_options`` loaded.
 
-        The lookup applies ``select_options`` without ``populate_existing``: a found row that the session already holds
-        gets what the options load and it has not loaded, and keeps the attributes it has loaded as they were.
+        The lookup applies ``select_options`` without ``populate_existing``: a found row that the session already
+        holds gets the attributes the options load that it had not loaded, and keeps the attributes it had loaded as
+        they were.
         """
         stmt = select(self.model).options(*self.select_options)
         for key, value in filters.items():
