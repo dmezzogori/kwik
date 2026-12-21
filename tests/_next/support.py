@@ -20,21 +20,30 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, select
 from sqlalchemy.exc import UnboundExecutionError
 from sqlalchemy.orm import Session, joinedload, raiseload
 
 from kwik._next.testing.fixtures.core_fixtures import _TEST_DATABASE_PORTS
-from kwik.models import ApiKey
+from kwik.models import ApiKey, User
+from kwik.settings import BaseKwikSettings
 
 if TYPE_CHECKING:
     from collections.abc import Generator
 
+    from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import ORMExecuteState
 
 __all__ = ["kwik_lazy_raise"]
 
 _ORM_EXECUTE = "do_orm_execute"
+# The email of the seeded admin user, unless the environment changes it.
+_ADMIN_EMAIL = BaseKwikSettings.model_fields["FIRST_SUPERUSER"].default
+
+
+async def admin_id(session: AsyncSession) -> int:
+    """Return the id of the seeded admin user."""
+    return (await session.scalars(select(User.id).where(User.email == _ADMIN_EMAIL))).one()
 
 
 def lazy_raise_listener(orm_execute_state: ORMExecuteState) -> None:

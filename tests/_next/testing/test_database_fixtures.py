@@ -1,0 +1,135 @@
+"""
+Tests for the database fixtures of the 2.0 testing plugin.
+
+Each test's work is rolled back, commits included; an application bound to the test's session sees its data; the
+seeded users exist and come back with their roles and permissions loaded; and the 2.0 suite runs under the lazy-raise
+emulation, so a relationship a query did not load raises when read.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import pytest
+from fastapi import FastAPI
+from sqlalchemy import func, inspect, select
+from sqlalchemy.exc import InvalidRequestError
+
+from kwik._next.testing.fixtures import bind_app_sessions, rolled_back_session
+from kwik._next.testing.fixtures.core_fixtures import _TEST_DATABASE_PORTS
+from kwik.core.enum import Permissions
+from kwik.database import KwikAsyncSession
+from kwik.models import Role, User
+from tests._next.support import admin_id
+
+if TYPE_CHECKING:
+    from weakref import WeakSet
+
+    from sqlalchemy.engine import Engine
+    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+    from kwik.settings import BaseKwikSettings
+
+# A role each isolation test commits; the test that runs second on a worker must not find it.
+ISOLATION_ROLE = "kwik-test-isolation"
+BOUND_ROLE = "kwik-test-bound-factory"
+APP_ROLE = "kwik-test-app-session"
+
+
+async def count_roles(session: AsyncSession, name: str) -> int:
+    """Return how many roles named `name` the session sees."""
+    return await session.scalar(select(func.count()).select_from(Role).where(Role.name == name)) or 0
+
+
+@pytest.mark.parametrize("run", ["first", "second"])
+async def test_committed_work_does_not_reach_the_next_test(
+    session: KwikAsyncSession,
+    admin_user: User,
+    run: str,  # noqa: ARG001 - runs the same test twice
+) -> None:
+    """A role committed by one test is gone in the next: its commit only released a savepoint."""
+    assert await count_roles(session, ISOLATION_ROLE) == 0
+
+    session.add(Role(name=ISOLATION_ROLE, is_active=True, creator_user_id=admin_user.id))
+    await session.commit()
+
+    assert await count_roles(session, ISOLATION_ROLE) == 1
+
+
+async def test_rolled_back_session_discards_commits(
+    engine: AsyncEngine,
+    kwik_schema: None,  # noqa: ARG001 - the tables
+    admin_user: User,
+) -> None:
+    """Work committed in one rolled-back session is gone in the next one."""
+    async with rolled_back_session(engine) as session:
+        assert isinstance(session, KwikAsyncSession)
+        assert session.info["kwik_connection"] is session.bind
+        session.add(Role(name=ISOLATION_ROLE, is_active=True, creator_user_id=admin_user.id))
+        await session.commit()
+        assert await count_roles(session, ISOLATION_ROLE) == 1
+
+    async with rolled_back_session(engine) as session:
+        assert await count_roles(session, ISOLATION_ROLE) == 0
+
+
+async def test_bound_factory_sees_the_test_data(session: KwikAsyncSession, admin_user: User) -> None:
+    """Sessions of the bound factory share the test's connection, and the previous factory comes back afterwards."""
+    app = FastAPI()
+    previous = object()
+    app.state.SessionLocal = previous
+    session.add(Role(name=BOUND_ROLE, is_active=True, creator_user_id=admin_user.id))
+    await session.flush()
+
+    async with bind_app_sessions(app, session):
+        assert app.dependency_overrides == {}
+        async with app.state.SessionLocal() as app_session:
+            assert isinstance(app_session, KwikAsyncSession)
+            assert await count_roles(app_session, BOUND_ROLE) == 1
+            app_session.add(Role(name=APP_ROLE, is_active=True, creator_user_id=admin_user.id))
+            await app_session.commit()
+
+    assert app.state.SessionLocal is previous
+    assert await count_roles(session, APP_ROLE) == 1
+
+
+async def test_bind_app_sessions_restores_a_missing_factory(session: KwikAsyncSession) -> None:
+    """An application without a session factory has none again after the block."""
+    app = FastAPI()
+
+    async with bind_app_sessions(app, session):
+        assert hasattr(app.state, "SessionLocal")
+
+    assert not hasattr(app.state, "SessionLocal")
+
+
+async def test_seeded_users(session: KwikAsyncSession, admin_user: User, regular_user: User) -> None:
+    """The seeded users exist, come back detached, and the admin's permissions read without a query."""
+    assert await admin_id(session) == admin_user.id
+    assert await session.get(User, regular_user.id) is not None
+    assert inspect(admin_user).detached
+    assert inspect(regular_user).detached
+    assert {permission.name for permission in admin_user.permissions} == {member.value for member in Permissions}
+    assert regular_user.roles == []
+
+
+async def test_lazy_raise_emulation_is_active(session: KwikAsyncSession) -> None:
+    """On the test database a relationship the query did not load raises when read."""
+    user = (await session.scalars(select(User))).first()
+    assert user is not None
+
+    with pytest.raises(InvalidRequestError, match="lazy='raise'"):
+        _ = user.roles
+
+
+def test_settings_point_at_a_test_database(settings: BaseKwikSettings) -> None:
+    """The settings name the container's port, which the lazy-raise emulation acts on."""
+    assert int(settings.POSTGRES_PORT) in _TEST_DATABASE_PORTS
+
+
+def test_engine_registry_holds_the_engine(
+    engine: AsyncEngine,
+    engine_registry: WeakSet[Engine | AsyncEngine],
+) -> None:
+    """The engine fixture's engine is in the registry of the engines created on this worker."""
+    assert engine in engine_registry

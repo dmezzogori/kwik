@@ -2553,6 +2553,19 @@ blocking = false
 note = "Autouse; scopes the memo to each test"
 
 [[symbol]]
+name = "kwik.testing.fixtures.bind_app_sessions"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = true
+blocking = false
+note = "Points app.state.SessionLocal at sessions on the connection of a rolled_back_session session until the block exits"
+
+[[symbol]]
 name = "kwik.testing.fixtures.core_fixtures.admin_context"
 kind = "fixture"
 fate = "unchanged"
@@ -2668,6 +2681,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Settings for the test container"
+
+[[symbol]]
+name = "kwik.testing.fixtures.engine_registry"
+kind = "fixture"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Internal; the engines kwik creates on the worker, held weakly"
 
 [[symbol]]
 name = "kwik.testing.fixtures.factories.permission_factory"
@@ -3009,6 +3035,14 @@ async = true
 type = "sqlalchemy.ext.asyncio.AsyncEngine"
 fate = "retyped"
 note = "AsyncEngine; schema creation moved to kwik_schema"
+
+[[fixture]]
+name = "engine_registry"
+scope = "session"
+async = false
+type = "weakref.WeakSet[sqlalchemy.engine.Engine | sqlalchemy.ext.asyncio.AsyncEngine]"
+fate = "new"
+note = "Internal; the engines kwik creates on the worker, held weakly"
 
 [[fixture]]
 name = "kwik_allowed_thread_prefixes"

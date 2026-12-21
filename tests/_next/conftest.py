@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, NoReturn
 import pytest
 
 from kwik._next.testing.fixtures import *  # noqa: F403
+from kwik._next.testing.fixtures import engine_registry  # noqa: F401
 from tests._next.support import *  # noqa: F403
 
 if TYPE_CHECKING:
@@ -28,12 +29,6 @@ def _not_ported(name: str) -> FixtureFunctionDefinition:
     return guard
 
 
-postgres = _not_ported("postgres")
-settings = _not_ported("settings")
-engine = _not_ported("engine")
-session = _not_ported("session")
-admin_user = _not_ported("admin_user")
-regular_user = _not_ported("regular_user")
 no_user_context = _not_ported("no_user_context")
 admin_context = _not_ported("admin_context")
 user_factory = _not_ported("user_factory")
