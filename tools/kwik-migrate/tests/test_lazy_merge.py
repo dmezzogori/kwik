@@ -1,0 +1,128 @@
+"""Tests for merging recorded lazy loads into the static analysis."""
+
+import json
+from pathlib import Path
+
+import pytest
+from kwik_migrate.cli import main
+from kwik_migrate.index import ProjectIndex
+from kwik_migrate.prepare.lazy_static import analyse, merge_recorded
+
+USAGE_ERROR = 2
+SHELF_LOADS = 2
+FIRST_LINE = 4
+OTHER_LINE = 5
+LATER_LINE = 9
+
+
+def _relationship(model: str, attribute: str, line: int, nodeid: str = "t.py::a") -> dict[str, object]:
+    return {
+        "kind": "relationship",
+        "model": model,
+        "owner": model,
+        "attribute": attribute,
+        "path": "t.py",
+        "line": line,
+        "nodeid": nodeid,
+    }
+
+
+def _column(attribute: str, line: int) -> dict[str, object]:
+    return {
+        "kind": "column",
+        "model": "app.models.Author",
+        "owner": "app.models.Author",
+        "attribute": attribute,
+        "path": "t.py",
+        "line": line,
+        "nodeid": "t.py::c",
+    }
+
+
+def test_merge_marks_exercised_and_unknown(lazy_project: Path) -> None:
+    """A recorded static relationship is LZ010, a recorded unknown one is LZ011."""
+    rels, _ = analyse(ProjectIndex.build([lazy_project / "src"], root=lazy_project))
+    recorded = [
+        {
+            "kind": "relationship",
+            "model": "app.models.Book",
+            "owner": "app.models.Book",
+            "attribute": "shelf",
+            "path": "t.py",
+            "line": 4,
+            "nodeid": "t.py::a",
+        },
+        {
+            "kind": "relationship",
+            "model": "ext.Other",
+            "owner": "ext.Other",
+            "attribute": "x",
+            "path": "t.py",
+            "line": 5,
+            "nodeid": "t.py::b",
+        },
+    ]
+    assert merge_recorded(rels, recorded).counts() == {"LZ010": 1, "LZ011": 1}
+
+
+def test_exercised_relationship_reports_count_and_first_call_site(lazy_project: Path) -> None:
+    """LZ010 sits on the relationship declaration and gives the load count and the earliest call site."""
+    rels, _ = analyse(ProjectIndex.build([lazy_project / "src"], root=lazy_project))
+    recorded = [_relationship("app.models.Book", "shelf", LATER_LINE), _relationship("app.models.Book", "shelf", 4)]
+    [entry] = merge_recorded(rels, recorded).entries
+    shelf = next(r for r in rels if r.attribute == "shelf")
+    assert (entry.code, entry.path, entry.line, entry.severity) == ("LZ010", shelf.path, shelf.line, "info")
+    assert f"{SHELF_LOADS} times" in entry.message
+    assert f"t.py:{FIRST_LINE}" in entry.message
+
+
+def test_subclass_instance_matches_declaring_class(lazy_project: Path) -> None:
+    """A load on a subclass instance matches the relationship through its declaring class (``owner``)."""
+    rels, _ = analyse(ProjectIndex.build([lazy_project / "src"], root=lazy_project))
+    record = _relationship("app.models.Book", "author", FIRST_LINE) | {"model": "app.models.RareBook"}
+    assert merge_recorded(rels, [record]).counts() == {"LZ010": 1}
+
+
+def test_column_loads_grouped_and_identity_map_summarised() -> None:
+    """Column loads are grouped by model and attribute; identity-map records yield one summary entry."""
+    identity = [
+        {"kind": "identity_map", "classes": classes, "objects": objects, "nodeid": "t.py::r"}
+        for classes, objects in ((1, 2), (1, 4), (3, 10))
+    ]
+    recorded = [_column("name", OTHER_LINE), _column("name", FIRST_LINE), _column("id", FIRST_LINE), *identity]
+    report = merge_recorded([], recorded)
+    assert report.counts() == {"LZ012": 2, "LZ013": 1}
+    name = next(e for e in report.entries if e.code == "LZ012" and "name" in e.message)
+    assert (name.line, name.severity) == (FIRST_LINE, "review")
+    summary = next(e for e in report.entries if e.code == "LZ013")
+    assert "classes median 1, p95 3" in summary.message
+    assert "objects median 4, p95 10" in summary.message
+
+
+def test_malformed_records_are_ignored() -> None:
+    """Records that are not objects or lack the fields of their kind are skipped."""
+    recorded = [42, {"kind": "relationship"}, {"kind": "something-else"}, {"kind": "identity_map"}]
+    assert merge_recorded([], recorded).counts() == {}
+
+
+def test_cli_merges_recorded_files(lazy_project: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """``--recorded GLOB`` merges every matching file into the report."""
+    (tmp_path / "rec.json.gw0").write_text(json.dumps([_relationship("app.models.Book", "shelf", 4)]))
+    (tmp_path / "rec.json.gw1").write_text(json.dumps([_relationship("ext.Other", "x", OTHER_LINE)]))
+    args = ["prepare", "lazy-loads", str(lazy_project / "src"), "--format", "json"]
+    assert main([*args, "--recorded", str(tmp_path / "rec.json*")]) == 0
+    counts = json.loads(capsys.readouterr().out)["counts"]
+    assert (counts["LZ010"], counts["LZ011"]) == (1, 1)
+
+
+def test_cli_recorded_without_match_is_usage_error(lazy_project: Path, tmp_path: Path) -> None:
+    """A ``--recorded`` pattern matching no file is a usage error."""
+    args = ["prepare", "lazy-loads", str(lazy_project / "src"), "--recorded", str(tmp_path / "none*.json")]
+    assert main(args) == USAGE_ERROR
+
+
+def test_cli_recorded_invalid_json_is_usage_error(lazy_project: Path, tmp_path: Path) -> None:
+    """A recorded file that is not a JSON list is a usage error."""
+    (tmp_path / "rec.json").write_text("{not json")
+    args = ["prepare", "lazy-loads", str(lazy_project / "src"), "--recorded", str(tmp_path / "rec.json")]
+    assert main(args) == USAGE_ERROR

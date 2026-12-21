@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pytest
 
+pytest_plugins = ("pytester",)
+
 
 def write(path: Path, text: str) -> Path:
     """Write ``text`` to ``path``, creating parent directories."""

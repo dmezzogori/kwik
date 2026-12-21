@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import glob
+import json
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from kwik_migrate.index import ProjectIndex
-from kwik_migrate.prepare.lazy_static import analyse
+from kwik_migrate.prepare.lazy_static import analyse, merge_recorded
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from typing import Any
 
 USAGE_ERROR = 2
 FORMATS = ("text", "json")
@@ -43,6 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     lazy_loads.add_argument("paths", nargs="+", type=Path, metavar="PATH", help="files or directories to analyse")
     lazy_loads.add_argument("--format", choices=FORMATS, default="text", help="output format (default: text)")
+    lazy_loads.add_argument(
+        "--recorded", metavar="GLOB", help="merge the lazy loads recorded by the pytest plugin in every matching file"
+    )
     add_root_argument(lazy_loads)
     lazy_loads.set_defaults(handler=_run_lazy_loads)
     convert = groups.add_parser("convert", help="rewrite a project to the 2.0 API")
@@ -50,13 +56,44 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _UsageError(Exception):
+    """A user error reported on stderr with exit status 2."""
+
+
+def _load_recorded(pattern: str) -> list[Any]:
+    """Return the records of every file matching ``pattern``, in file name order."""
+    files = sorted(p for p in glob.glob(pattern, recursive=True) if Path(p).is_file())  # noqa: PTH207
+    if not files:
+        msg = f"no recorded file matches {pattern}"
+        raise _UsageError(msg)
+    records: list[Any] = []
+    for name in files:
+        try:
+            data = json.loads(Path(name).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            msg = f"cannot read recorded file {name}: {exc}"
+            raise _UsageError(msg) from exc
+        if not isinstance(data, list):
+            msg = f"recorded file {name} does not hold a JSON list"
+            raise _UsageError(msg)
+        records.extend(data)
+    return records
+
+
 def _run_lazy_loads(args: argparse.Namespace) -> int:
     missing = [p for p in args.paths if not p.exists()]
     if missing:
         print(f"kwik-migrate: no such path: {missing[0]}", file=sys.stderr)
         return USAGE_ERROR
+    try:
+        recorded = _load_recorded(args.recorded) if args.recorded is not None else None
+    except _UsageError as exc:
+        print(f"kwik-migrate: {exc}", file=sys.stderr)
+        return USAGE_ERROR
     root = args.root if args.root is not None else default_root(args.paths)
-    _, report = analyse(ProjectIndex.build(args.paths, root=root))
+    rels, report = analyse(ProjectIndex.build(args.paths, root=root))
+    if recorded is not None:
+        report.extend(merge_recorded(rels, recorded).entries)
     print(report.to_json() if args.format == "json" else report.to_text(), end="")
     return 0
 

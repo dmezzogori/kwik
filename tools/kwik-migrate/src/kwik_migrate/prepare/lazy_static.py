@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import math
+import statistics
+from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import libcst
 from libcst.metadata import (
@@ -17,7 +21,7 @@ from libcst.metadata import (
 from kwik_migrate.report import Entry, Report
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterable
 
     from kwik_migrate.index import ModuleInfo, ProjectIndex
 
@@ -28,6 +32,11 @@ ASYNC_UNSAFE = frozenset({"dynamic", "write_only"})
 DEFAULT_LAZY = "select"
 NOT_LITERAL = "lazy value not a literal"
 READ_FIX = "load the relationship explicitly in the query (selectinload or joinedload) before reading it"
+COLUMN_FIX = (
+    "refresh the object explicitly after the commit, or keep the attribute loaded (expire_on_commit=False, undefer)"
+)
+RECORDED_PATH = Path("<recorded>")
+P95 = 0.95
 
 
 @dataclass(frozen=True)
@@ -259,3 +268,97 @@ def analyse(index: ProjectIndex) -> tuple[list[LazyRelationship], Report]:
             message = f"{cls.name}.{method} reads lazy relationship {classes[rel.model].name}.{attribute}"
             report.add(Entry("LZ003", cls.path, line, message, READ_FIX, "review"))
     return relationships, report
+
+
+_Site = tuple[str, int]
+
+
+def _site(record: dict[str, Any]) -> _Site | None:
+    """Return the ``(path, line)`` call site of a record, or ``None`` when it is missing or malformed."""
+    path, line = record.get("path"), record.get("line")
+    if not isinstance(path, str) or not isinstance(line, int):
+        return None
+    return path, line
+
+
+def _times(count: int) -> str:
+    return "once" if count == 1 else f"{count} times"
+
+
+def _p95(values: list[int]) -> int:
+    """Return the 95th percentile with the nearest-rank method."""
+    ordered = sorted(values)
+    return ordered[math.ceil(P95 * len(ordered)) - 1]
+
+
+def _summary(name: str, values: list[int]) -> str:
+    return f"{name} median {statistics.median(values):g}, p95 {_p95(values)}"
+
+
+@dataclass
+class _Recorded:
+    """Recorded loads grouped by kind: call sites per ``(class, attribute)`` and identity-map counts."""
+
+    relationships: dict[tuple[str, str], list[_Site]] = field(default_factory=lambda: defaultdict(list))
+    columns: dict[tuple[str, str], list[_Site]] = field(default_factory=lambda: defaultdict(list))
+    classes: list[int] = field(default_factory=list)
+    objects: list[int] = field(default_factory=list)
+
+    def add(self, record: object) -> None:
+        """Add one record; records that are not objects or lack the fields of their kind are skipped."""
+        if not isinstance(record, dict):
+            return
+        kind = record.get("kind")
+        if kind == "identity_map":
+            classes, objects = record.get("classes"), record.get("objects")
+            if isinstance(classes, int) and isinstance(objects, int):
+                self.classes.append(classes)
+                self.objects.append(objects)
+            return
+        site = _site(record)
+        owner, model, attribute = record.get("owner"), record.get("model"), record.get("attribute")
+        if site is None or not isinstance(owner, str) or not isinstance(attribute, str):
+            return
+        if kind == "relationship":
+            self.relationships[owner, attribute].append(site)
+        elif kind == "column":
+            self.columns[model if isinstance(model, str) else owner, attribute].append(site)
+
+
+def merge_recorded(rels: list[LazyRelationship], recorded: Iterable[dict[str, Any]]) -> Report:
+    """
+    Merge lazy loads recorded by the pytest plugin into the static list of lazy relationships.
+
+    ``LZ010`` marks a static relationship the tests exercised, ``LZ011`` a recorded relationship the static
+    analysis did not list, ``LZ012`` a recorded column load (grouped by model and attribute) and ``LZ013``
+    summarises the identity-map probe.  The first call site is the smallest ``(path, line)``.
+    """
+    static = {(r.model, r.attribute): r for r in rels}
+    grouped = _Recorded()
+    for record in recorded:
+        grouped.add(record)
+    report = Report()
+    for (owner, attribute), sites in grouped.relationships.items():
+        path, line = min(sites)
+        rel = static.get((owner, attribute))
+        if rel is not None:
+            name = f"{owner.rpartition('.')[2]}.{attribute}"
+            message = f"{name} was loaded lazily {_times(len(sites))} by the tests, first at {path}:{line}"
+            report.add(Entry("LZ010", rel.path, rel.line, message, None, "info"))
+        else:
+            message = (
+                f"{owner}.{attribute} was loaded lazily {_times(len(sites))} by the tests"
+                " but is not in the static list of lazy relationships"
+            )
+            report.add(Entry("LZ011", Path(path), line, message, READ_FIX, "edit"))
+    for (model, attribute), sites in grouped.columns.items():
+        path, line = min(sites)
+        message = f"{model}.{attribute} was loaded from the database on access {_times(len(sites))} by the tests"
+        report.add(Entry("LZ012", Path(path), line, message, COLUMN_FIX, "review"))
+    if grouped.objects:
+        message = (
+            f"identity map per request ({len(grouped.objects)} requests): "
+            f"{_summary('classes', grouped.classes)}; {_summary('objects', grouped.objects)}"
+        )
+        report.add(Entry("LZ013", RECORDED_PATH, 0, message, None, "info"))
+    return report
