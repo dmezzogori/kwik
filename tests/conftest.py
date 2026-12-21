@@ -1,15 +1,7 @@
-"""Activate the `kwik.testing.fixtures` pytest plugin for all tests."""
+"""Activate the `kwik.testing.fixtures` pytest plugin for all tests, and the fixtures shared by both test suites."""
 
 from __future__ import annotations
 
-import pytest
+from tests.shared import *  # noqa: F403
 
 pytest_plugins = ("kwik.testing.fixtures", "pytester")
-
-
-@pytest.fixture
-def production_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
-    """Production environment with no secret key configured."""
-    monkeypatch.delenv("KWIK_SECRET_KEY", raising=False)
-    monkeypatch.setenv("KWIK_APP_ENV", "production")
-    return monkeypatch

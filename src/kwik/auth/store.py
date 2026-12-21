@@ -2,38 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
+
+# The record lives in a module shared with the 2.0 store; it stays importable from here.
+from ._records import AuthSession  # noqa: TC001 - re-exported at run time, not only for annotations
 
 if TYPE_CHECKING:
     from datetime import datetime
-
-
-@dataclass
-class AuthSession:
-    """
-    One signed-in session; the application persists it (kwik adds no table).
-
-    Every datetime is tz-aware UTC. ``expires_at`` is the refresh expiry in whole seconds and
-    moves forward on every rotation; ``refresh_token_id`` is the ``jti`` of the current refresh
-    token and ``previous_refresh_token_id`` the one it replaced. An impersonation session names
-    the impersonator and, in ``parent_session_id``, the impersonator's own session.
-    """
-
-    id: str
-    user_id: int
-    created_at: datetime
-    expires_at: datetime
-    refresh_token_id: str
-    impersonator_user_id: int | None = None
-    parent_session_id: str | None = None
-    previous_refresh_token_id: str | None = None
-    rotated_at: datetime | None = None
-    revoked_at: datetime | None = None
-
-    def is_active(self, *, now: datetime) -> bool:
-        """Return whether the session is unrevoked and has not reached its expiry at ``now``."""
-        return self.revoked_at is None and self.expires_at > now
 
 
 class AuthSessionStore(Protocol):

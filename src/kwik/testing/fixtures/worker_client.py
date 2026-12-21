@@ -25,6 +25,7 @@ from kwik.api.api import api_router
 from kwik.applications import Kwik
 from kwik.auth import InMemoryAuthSessionStore
 from kwik.dependencies.session import _get_session
+from kwik.testing._threads import DEFAULT_ALLOWED_THREAD_PREFIXES
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable
@@ -35,9 +36,6 @@ if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
     from kwik.settings import BaseKwikSettings
-
-DEFAULT_ALLOWED_THREAD_PREFIXES = ("AnyIO worker thread", "asyncio_")
-"""Threads the async runtime starts on demand and keeps alive between requests."""
 
 
 def _copy_cookies(cookies: Cookies) -> Cookies:

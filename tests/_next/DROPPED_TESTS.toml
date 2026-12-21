@@ -1,0 +1,11 @@
+# Read by scripts/check_test_mirror.py and scripts/swap_next.py; the swap drops this file.
+#
+# [dropped]  1.x tests a 2.0 port deliberately leaves out: "tests/<path>/test_x.py::Class::test_name" = "reason"
+# [remove]   1.x test files the swap deletes, having no 2.0 counterpart: "tests/<path>/test_x.py" = "reason"
+# [keep]     1.x test files that run unchanged in 2.0 and so have no port: "tests/<path>/test_x.py" = "reason"
+
+[dropped]
+
+[remove]
+
+[keep]

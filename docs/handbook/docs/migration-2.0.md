@@ -35,10 +35,19 @@ importable as* works at those paths too, including the paths of the instances `c
 | `app.state.SessionLocal` | attribute | retyped | An async_sessionmaker of AsyncSession. |
 | `app.state.auth_session_store` | attribute | unchanged |  |
 | `app.state.settings` | attribute | unchanged |  |
+| `kwik._security_core.burn_password_check` | function | unchanged | Sync and blocking; burn_password_check_async is the coroutine. Blocks the calling thread. Also importable as `kwik.security.burn_password_check`. |
+| `kwik._security_core.create_refresh_token` | function | unchanged | Also importable as `kwik.security.create_refresh_token`. |
+| `kwik._security_core.create_token` | function | unchanged | Also importable as `kwik.security.create_token`. |
+| `kwik._security_core.decode_token` | function | unchanged | Also importable as `kwik.security.decode_token`. |
+| `kwik._security_core.generate_password_reset_token` | function | unchanged | Also importable as `kwik.security.generate_password_reset_token`. |
+| `kwik._security_core.get_password_hash` | function | unchanged | Sync and blocking; hash_password is the coroutine. Blocks the calling thread. Also importable as `kwik.security.get_password_hash`. |
+| `kwik._security_core.password_fingerprint` | function | unchanged | Also importable as `kwik.security.password_fingerprint`. |
+| `kwik._security_core.verify_password` | function | unchanged | Sync and blocking; check_password is the coroutine. Blocks the calling thread. Also importable as `kwik.security.verify_password`. |
 | `kwik.api.api.api_router` | instance | unchanged | Instance of `fastapi.routing.APIRouter`. Also importable as `kwik.api.api_router`, `kwik.api_router`. |
 | `kwik.api.api.build_api_router` | function | unchanged | Also importable as `kwik.api.build_api_router`. |
 | `kwik.applications.kwik.Kwik` | class | retyped | seed_db is an async callable taking an AsyncSession; the lifespan creates an async engine and session factory. New keyword-only parameters: `auth_session_store_factory`. Also importable as `kwik.Kwik`, `kwik.applications.Kwik`. |
 | `kwik.applications.run.run` | function | unchanged | Also importable as `kwik.applications.run`, `kwik.run`. |
+| `kwik.auth._records.AuthSession` | class | unchanged | Also importable as `kwik.auth.AuthSession`, `kwik.auth.store.AuthSession`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore` | class | unchanged | Implements the async protocol; its methods are coroutines. Also importable as `kwik.auth.InMemoryAuthSessionStore`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.create` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.create`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.get` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.get`. |
@@ -51,10 +60,11 @@ importable as* works at those paths too, including the paths of the instances `c
 | `kwik.auth.service.require_active_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.require_active_session`. |
 | `kwik.auth.service.revoke_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_session`. |
 | `kwik.auth.service.revoke_user_sessions` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_user_sessions`. |
-| `kwik.auth.store.AuthSession` | class | unchanged | Also importable as `kwik.auth.AuthSession`. |
 | `kwik.auth.store.AuthSessionStore` | class | unchanged | Every method is a coroutine; the protocol table lists them. Also importable as `kwik.auth.AuthSessionStore`. |
 | `kwik.core.password_policy.configure_password_policy` | function | unchanged | Also importable as `kwik.security.configure_password_policy`. |
 | `kwik.core.password_policy.password_min_length` | function | unchanged | Also importable as `kwik.security.password_min_length`. |
+| `kwik.crud._query.NoDatabaseConnectionError` | class | unchanged | Bases: `builtins.Exception`. Also importable as `kwik.crud.NoDatabaseConnectionError`, `kwik.crud.autocrud.NoDatabaseConnectionError`. |
+| `kwik.crud._query.sort_query` | function | unchanged | Builds a statement; nothing to await. Also importable as `kwik.crud.autocrud.sort_query`, `kwik.crud.sort_query`. |
 | `kwik.crud.autocrud.AutoCRUD` | class | unchanged | Also importable as `kwik.crud.AutoCRUD`. |
 | `kwik.crud.autocrud.AutoCRUD.create` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.create`. |
 | `kwik.crud.autocrud.AutoCRUD.create_if_not_exist` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.create_if_not_exist`. |
@@ -63,9 +73,7 @@ importable as* works at those paths too, including the paths of the instances `c
 | `kwik.crud.autocrud.AutoCRUD.get_if_exist` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get_if_exist`. |
 | `kwik.crud.autocrud.AutoCRUD.get_multi` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get_multi`. |
 | `kwik.crud.autocrud.AutoCRUD.update` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.update`. |
-| `kwik.crud.autocrud.NoDatabaseConnectionError` | class | unchanged | Bases: `builtins.Exception`. Also importable as `kwik.crud.NoDatabaseConnectionError`. |
 | `kwik.crud.autocrud._sort_query` | function | removed | Deprecated alias of sort_query. Replaced by `kwik.crud.sort_query`. |
-| `kwik.crud.autocrud.sort_query` | function | unchanged | Builds a statement; nothing to await. Also importable as `kwik.crud.sort_query`. |
 | `kwik.crud.context.Context` | class | retyped | session is an AsyncSession. Also importable as `kwik.crud.Context`. |
 | `kwik.crud.context.MaybeUserCtx` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.crud.MaybeUserCtx`. |
 | `kwik.crud.context.NoUserCtx` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.crud.NoUserCtx`. |
@@ -200,23 +208,16 @@ importable as* works at those paths too, including the paths of the instances `c
 | `kwik.schemas.user.UserSelfUpdate` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.UserSelfUpdate`. |
 | `kwik.security._assert_acting_account_active` | function | coroutine | Awaited; takes an AsyncSession. |
 | `kwik.security.authenticate_from_token` | function | coroutine | Awaited; takes an AsyncSession. |
-| `kwik.security.burn_password_check` | function | unchanged | Sync and blocking; burn_password_check_async is the coroutine. Blocks the calling thread. |
 | `kwik.security.burn_password_check_async` | function | new | Coroutine; burn_password_check in a worker thread. |
 | `kwik.security.check_password` | function | new | Coroutine; verify_password in a worker thread. |
-| `kwik.security.create_refresh_token` | function | unchanged |  |
-| `kwik.security.create_token` | function | unchanged |  |
-| `kwik.security.decode_token` | function | unchanged |  |
-| `kwik.security.generate_password_reset_token` | function | unchanged |  |
-| `kwik.security.get_password_hash` | function | unchanged | Sync and blocking; hash_password is the coroutine. Blocks the calling thread. |
 | `kwik.security.hash_password` | function | new | Coroutine; get_password_hash in a worker thread. |
-| `kwik.security.password_fingerprint` | function | unchanged |  |
-| `kwik.security.verify_password` | function | unchanged | Sync and blocking; check_password is the coroutine. Blocks the calling thread. |
 | `kwik.security.verify_password_reset_token` | function | coroutine | Awaited; takes an async context. |
 | `kwik.settings.BaseKwikSettings` | class | unchanged | Bases: `kwik.settings.ServerSettings`, `kwik.settings.UploadSettings`. |
 | `kwik.settings.ServerSettings` | class | unchanged | Bases: `pydantic_settings.main.BaseSettings`. |
 | `kwik.settings.UploadSettings` | class | unchanged | Bases: `pydantic_settings.main.BaseSettings`. |
 | `kwik.settings.redacted_settings_dump` | function | unchanged |  |
 | `kwik.testing` | module | unchanged |  |
+| `kwik.testing._threads.DEFAULT_ALLOWED_THREAD_PREFIXES` | attribute | unchanged | Thread-name prefixes the leak check allows. Also importable as `kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES`. |
 | `kwik.testing.client.IdentityAwareTestClient` | class | retyped | Wraps the async client the client fixture yields; the password-form login fallback is removed, tokens come from token_for. Also importable as `kwik.testing.IdentityAwareTestClient`. |
 | `kwik.testing.client.IdentityAwareTestClient.clear_token_cache` | method | unchanged | Also importable as `kwik.testing.IdentityAwareTestClient.clear_token_cache`. |
 | `kwik.testing.client.IdentityAwareTestClient.delete_as` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.delete_as`. |
@@ -244,7 +245,6 @@ importable as* works at those paths too, including the paths of the instances `c
 | `kwik.testing.fixtures.sync_engine` | fixture | new | Sync engine for code that stays sync. |
 | `kwik.testing.fixtures.sync_session` | fixture | new | Sync session on its own rolled-back connection. |
 | `kwik.testing.fixtures.transactions.rolled_back_session` | function | retyped | An async context manager over an AsyncConnection: async with rolled_back_session(engine) as session. Used with `async with`. Also importable as `kwik.testing.fixtures.rolled_back_session`. |
-| `kwik.testing.fixtures.worker_client.DEFAULT_ALLOWED_THREAD_PREFIXES` | attribute | unchanged | Thread-name prefixes the leak check allows. Also importable as `kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES`. |
 | `kwik.testing.fixtures.worker_client.WorkerClient` | class | removed | Replaced by the checks the client fixture runs. Also importable as `kwik.testing.fixtures.WorkerClient`. |
 | `kwik.testing.fixtures.worker_client.WorkerClientRegistry` | class | removed | Replaced by the checks the client fixture runs. |
 | `kwik.testing.fixtures.worker_client._kwik_worker_clients` | fixture | removed | Internal; removed with WorkerClient. Also importable as `kwik.testing.fixtures._kwik_worker_clients`. |

@@ -1,0 +1,122 @@
+"""
+Tests for `scripts/check_test_mirror.py`, which checks that each 2.0 test file ports every test of its 1.x file.
+
+A file `tests/_next/<p>/test_x.py` mirrors `tests/<p>/test_x.py`: it holds every test node of the 1.x file, except
+the ones `tests/_next/DROPPED_TESTS.toml` lists under `[dropped]` with a reason.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MIRROR_SCRIPT = ROOT / "scripts" / "check_test_mirror.py"
+FAILED = 1
+
+SYNC_TESTS = """
+def test_top():
+    pass
+
+
+class TestGroup:
+    def test_one(self):
+        pass
+
+    def helper(self):
+        pass
+
+    class TestInner:
+        def test_deep(self):
+            pass
+
+
+def helper():
+    pass
+"""
+
+COMPLETE_PORT = """
+async def test_top():
+    pass
+
+
+class TestGroup:
+    async def test_one(self):
+        pass
+
+    class TestInner:
+        async def test_deep(self):
+            pass
+
+    async def test_new(self):
+        pass
+"""
+
+PORT_WITHOUT_DEEP = """
+async def test_top():
+    pass
+
+
+class TestGroup:
+    async def test_one(self):
+        pass
+"""
+
+
+def write(path: Path, text: str) -> None:
+    """Write `text` to `path`, creating its parent directories."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, "utf-8")
+
+
+def make_tree(root: Path, port: str, dropped: str = "") -> None:
+    """Write a 1.x test file, its port and a `DROPPED_TESTS.toml` whose `[dropped]` table holds `dropped`."""
+    write(root / "tests" / "crud" / "test_x.py", SYNC_TESTS)
+    write(root / "tests" / "_next" / "crud" / "test_x.py", port)
+    write(root / "tests" / "crud" / "test_unported.py", "def test_alone():\n    pass\n")
+    write(root / "tests" / "_next" / "crud" / "test_only_next.py", "async def test_new():\n    pass\n")
+    write(root / "tests" / "_next" / "DROPPED_TESTS.toml", f"[dropped]\n{dropped}\n[remove]\n\n[keep]\n")
+
+
+def run_check(cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run the mirror check from `cwd`."""
+    return subprocess.run(  # noqa: S603 - the interpreter and the script path are this checkout's own
+        [sys.executable, str(MIRROR_SCRIPT)],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_complete_port_passes(tmp_path: Path) -> None:
+    """A port holding every 1.x test node, and new ones, passes; unported 1.x files are not checked."""
+    make_tree(tmp_path, COMPLETE_PORT)
+    result = run_check(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_missing_node_fails_and_is_named(tmp_path: Path) -> None:
+    """A port that lacks a 1.x test node fails and names the node."""
+    make_tree(tmp_path, PORT_WITHOUT_DEEP)
+    result = run_check(tmp_path)
+    assert result.returncode == FAILED
+    assert "tests/crud/test_x.py::TestGroup::TestInner::test_deep" in result.stdout
+
+
+def test_dropped_node_with_reason_passes(tmp_path: Path) -> None:
+    """A 1.x test node listed under `[dropped]` need not be ported."""
+    make_tree(
+        tmp_path,
+        PORT_WITHOUT_DEEP,
+        dropped='"tests/crud/test_x.py::TestGroup::TestInner::test_deep" = "covered by the async session tests"\n',
+    )
+    result = run_check(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_repository_mirror_is_complete() -> None:
+    """The ports in this checkout are complete."""
+    result = run_check(ROOT)
+    assert result.returncode == 0, result.stdout + result.stderr
