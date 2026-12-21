@@ -90,9 +90,8 @@ class ProjectIndex:
 
     def _add(self, path: Path, root: Path) -> None:
         try:
-            source = path.read_text(encoding="utf-8")
-            wrapper = MetadataWrapper(libcst.parse_module(source))
-        except (UnicodeDecodeError, OSError) as exc:
+            wrapper = MetadataWrapper(libcst.parse_module(path.read_bytes()))
+        except (UnicodeDecodeError, OSError, LookupError, SyntaxError) as exc:
             self.parse_errors.append(Entry("PARSE", path, 1, f"cannot read file: {exc}"))
             return
         except libcst.ParserSyntaxError as exc:

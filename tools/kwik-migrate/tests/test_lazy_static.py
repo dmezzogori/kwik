@@ -59,6 +59,21 @@ def test_cli_missing_path_is_usage_error(tmp_path: Path) -> None:
     assert main(["prepare", "lazy-loads", str(tmp_path / "nope")]) == USAGE_ERROR
 
 
+@pytest.mark.parametrize(
+    "source", [b"name = '\xe9\xff'\n", b"# -*- coding: nope -*-\nx = 1\n"], ids=["no coding line", "unknown cookie"]
+)
+def test_cli_reports_an_undecodable_file_and_continues(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], source: bytes
+) -> None:
+    """``prepare lazy-loads`` reports a file that cannot be decoded as PARSE and still analyses the others."""
+    (tmp_path / "bad.py").write_bytes(source)
+    write(tmp_path / MODELS, f'{HEADER}class Book:\n    shelf = relationship("Shelf")\n')
+    assert main(["prepare", "lazy-loads", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "bad.py:1: PARSE" in out
+    assert "LZ001 Book.shelf" in out
+
+
 @pytest.mark.parametrize("value", ["joined", "selectin", "subquery", "raise", "raise_on_sql", "noload", "immediate"])
 def test_eager_string_values_are_not_lazy(tmp_path: Path, value: str) -> None:
     """Eager loading strategies produce no finding."""

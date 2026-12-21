@@ -552,7 +552,7 @@ def _parse(path: Path) -> tuple[bytes, libcst.Module] | Entry:
         return source, libcst.parse_module(source)
     except libcst.ParserSyntaxError as exc:
         return Entry("PARSE", path, exc.raw_line, f"cannot parse file: {exc.message}")
-    except (OSError, UnicodeDecodeError, LookupError) as exc:
+    except (OSError, UnicodeDecodeError, LookupError, SyntaxError) as exc:
         return Entry("PARSE", path, 1, f"cannot read file: {exc}")
 
 

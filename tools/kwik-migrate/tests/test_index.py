@@ -33,6 +33,18 @@ def test_unparseable_file_is_reported_not_fatal(tmp_path: Path) -> None:
     assert [e.code for e in index.parse_errors] == ["PARSE"]
 
 
+@pytest.mark.parametrize(
+    "source", [b"name = '\xe9\xff'\n", b"# -*- coding: nope -*-\nx = 1\n"], ids=["no coding line", "unknown cookie"]
+)
+def test_undecodable_file_is_reported_not_fatal(tmp_path: Path, source: bytes) -> None:
+    """A file that cannot be decoded becomes a PARSE entry and indexing continues."""
+    (tmp_path / "bad.py").write_bytes(source)
+    write(tmp_path / "good.py", "y = 2\n")
+    index = ProjectIndex.build([tmp_path], root=tmp_path)
+    assert "good" in index.modules
+    assert [(e.code, e.path) for e in index.parse_errors] == [("PARSE", tmp_path / "bad.py")]
+
+
 def test_relative_paths_with_absolute_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Relative search paths are named the same as absolute ones."""
     write(tmp_path / "src/app/__init__.py", "")

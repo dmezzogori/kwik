@@ -379,6 +379,32 @@ def test_unparsable_file_is_reported_and_the_run_continues(tmp_path: Path) -> No
     assert list(diffs) == [tmp_path / "good.py"]
 
 
+UNDECODABLE_SOURCES = {
+    "no coding line": b"name = '\xe9\xff'\n",
+    "unknown coding cookie": b"# -*- coding: nope -*-\nx = 1\n",
+}
+
+
+@pytest.mark.parametrize("source", UNDECODABLE_SOURCES.values(), ids=UNDECODABLE_SOURCES.keys())
+def test_undecodable_file_is_reported_and_the_run_continues(tmp_path: Path, source: bytes) -> None:
+    """A file libcst cannot decode gives a PARSE entry; the other files are still rewritten."""
+    (tmp_path / "bad.py").write_bytes(source)
+    write(tmp_path / "good.py", "session.query(A).all()\n")
+    report, diffs = run([tmp_path], root=tmp_path, dry_run=False)
+    assert report.counts() == {"PARSE": 1, "QY001": 1}
+    assert list(diffs) == [tmp_path / "good.py"]
+
+
+@pytest.mark.parametrize("source", UNDECODABLE_SOURCES.values(), ids=UNDECODABLE_SOURCES.keys())
+def test_undecodable_file_does_not_abort_the_cli(tmp_path: Path, source: bytes) -> None:
+    """The command reports the file, finishes the diff file and exits normally."""
+    (tmp_path / "bad.py").write_bytes(source)
+    write(tmp_path / "good.py", "session.query(A).all()\n")
+    diff = tmp_path.parent / f"{tmp_path.name}.diff"
+    assert main(["prepare", "query", str(tmp_path), "--dry-run", "--diff-out", str(diff)]) == 0
+    assert "+session.execute(select(A)).scalars().unique().all()" in diff.read_text()
+
+
 def test_line_endings_are_preserved(tmp_path: Path) -> None:
     """A file with CRLF line endings keeps them."""
     (tmp_path / "m.py").write_bytes(b"x = 1\r\nsession.query(A).all()\r\n")
