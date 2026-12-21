@@ -372,3 +372,157 @@ def test_missing_path_is_a_usage_error(tmp_path: Path) -> None:
     """A path that does not exist exits with status 2."""
     usage_error = 2
     assert main(["prepare", "query", str(tmp_path / "nope")]) == usage_error
+
+
+# -- comments --------------------------------------------------------------------------------------------------------
+
+TYPED = "x = (\n    session.query(A)\n    .filter(A.x == 1)  # type: ignore[arg-type]\n"
+UPDATE_ARGS = "session.query(A).filter(A.x == 1).update(\n    # explain\n    {A.y: 2},  # why\n"
+COMMENTED = [
+    TYPED + "    .delete()\n)",
+    TYPED + "    .delete(synchronize_session=False)\n)",
+    TYPED + "    .update({A.y: 2})\n)",
+    TYPED + "    .count()\n)",
+    "x = (\n    session.query(A)\n    .filter(A.x == 1)\n    # count the ones\n    .count()\n)",
+    UPDATE_ARGS + "    synchronize_session=False,  # opt\n)",
+    UPDATE_ARGS + ")",
+    "session.query(A).delete(\n    # explain\n    synchronize_session=False,  # opt\n)",
+]
+
+
+def _comments(code: str) -> list[str]:
+    return sorted(line.split("#", 1)[1] for line in code.splitlines() if "#" in line)
+
+
+@pytest.mark.parametrize("source", COMMENTED)
+def test_comments_survive_update_delete_and_count(source: str) -> None:
+    """Comments inside update, delete and count chains are kept by the translation."""
+    code, codes = _rewrite(source)
+    assert codes == ["QY001"]
+    assert _comments(code) == _comments(source)
+    compile(code, "m.py", "exec")
+
+
+def test_translation_that_would_drop_a_comment_is_refused() -> None:
+    """A comment in a position the translation cannot keep leaves the chain unchanged with QY011."""
+    source = "x = (\n    session  # the session\n    .query(A).all()\n)"
+    code, codes = _rewrite(source)
+    assert code == source + "\n"
+    assert codes == ["QY011"]
+
+
+def test_refused_comment_site_adds_no_import() -> None:
+    """A chain refused for a comment does not leave an unused import behind."""
+    source = "x = (\n    session  # the session\n    .query(A).count()\n)\nsession.query(A).get(1)"
+    code, codes = _rewrite(source)
+    assert "import" not in code
+    assert sorted(codes) == ["QY001", "QY011"]
+
+
+# -- conditional imports ---------------------------------------------------------------------------------------------
+
+
+def test_type_checking_import_does_not_count() -> None:
+    """An import under ``if TYPE_CHECKING`` is not available at run time; the import is added."""
+    source = (
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from sqlalchemy import select\n"
+        "def f(session):\n    return session.query(A).all()"
+    )
+    code, codes = _rewrite(source)
+    assert codes == ["QY001"]
+    assert code.count("from sqlalchemy import select") == len(["added", "type checking"])
+    assert code.index("from sqlalchemy import select") < code.index("if TYPE_CHECKING")
+
+
+def test_import_in_a_module_level_branch_does_not_count() -> None:
+    """An import in one branch of a module-level ``if`` is not counted; the import is added."""
+    source = "if flag:\n    from sqlalchemy import select\nsession.query(A).all()"
+    code, codes = _rewrite(source)
+    assert codes == ["QY001"]
+    assert code.startswith("from sqlalchemy import select\n")
+
+
+def test_import_in_a_function_branch_is_refused() -> None:
+    """A conditional import in the function makes the name local there; a module import cannot help."""
+    source = (
+        "def f(session, flag):\n    if flag:\n        from sqlalchemy import select\n    return session.query(A).all()"
+    )
+    code, codes = _rewrite(source)
+    assert code == source + "\n"
+    assert codes == ["QY011"]
+
+
+def test_module_import_after_a_module_level_use_is_refused() -> None:
+    """A module-level import placed after a module-level chain would not be bound yet."""
+    source = "session.query(A).all()\nfrom sqlalchemy import select"
+    code, codes = _rewrite(source)
+    assert code == source + "\n"
+    assert codes == ["QY011"]
+
+
+def test_module_import_after_a_function_is_available() -> None:
+    """A module-level import below a function is bound by the time the function runs."""
+    source = "def f(session):\n    return session.query(A).all()\nfrom sqlalchemy import select"
+    code, codes = _rewrite(source)
+    assert codes == ["QY001"]
+    assert code.count("import") == 1
+
+
+# -- legacy Query hooks ----------------------------------------------------------------------------------------------
+
+HOOKS_SOURCE = """\
+from sqlalchemy import event
+from sqlalchemy.orm import Query, Session, sessionmaker
+
+
+@event.listens_for(Query, "before_compile", retval=True)
+def soft_delete(query):
+    return query
+
+
+event.listen(Query, "after_bulk_update", on_update)
+event.listen(Query, "after_bulk_delete", on_delete)
+event.listen(Query, "before_compile_update", on_compile_update)
+listen(Query, "before_compile_delete", on_compile_delete)
+event.listen(Session, "after_commit", on_commit)
+name = "before_compile"
+session = Session(engine, query_cls=BookQuery)
+factory = sessionmaker(query_cls=BookQuery)
+"""
+HOOK_LINES = [5, 10, 11, 12, 13, 16, 17]
+
+
+def test_legacy_query_hooks_are_reported(tmp_path: Path) -> None:
+    """Every legacy Query hook and query_cls= gives one QY017 review entry; translation still runs."""
+    write(tmp_path / "hooks.py", HOOKS_SOURCE)
+    write(tmp_path / "m.py", "session.query(A).all()\n")
+    report, diffs = run([tmp_path], root=tmp_path, dry_run=True)
+    hooks = [e for e in report.entries if e.code == "QY017"]
+    assert [e.line for e in hooks] == HOOK_LINES
+    assert {e.severity for e in hooks} == {"review"}
+    assert all(e.path == tmp_path / "hooks.py" for e in hooks)
+    assert "before_compile" in hooks[0].message
+    assert "query_cls" in hooks[-1].message
+    assert list(diffs) == [tmp_path / "m.py"]
+
+
+# -- diffs -----------------------------------------------------------------------------------------------------------
+
+DIFF_PREFIXES = ("--- ", "+++ ", "@@ ", " ", "+", "-", "\\ No newline at end of file")
+
+
+def test_combined_diff_is_valid_without_trailing_newline(tmp_path: Path) -> None:
+    """A file without a trailing newline gets the standard marker; the next file's header starts its own line."""
+    project = tmp_path / "project"
+    write(project / "a.py", "session.query(A).all()")
+    write(project / "b.py", "session.query(B).all()\n")
+    diff_file = tmp_path / "query.diff"
+    assert (
+        main(["prepare", "query", str(project), "--root", str(project), "--dry-run", "--diff-out", str(diff_file)]) == 0
+    )
+    diff = diff_file.read_text()
+    assert diff.endswith("\n")
+    lines = diff.splitlines()
+    assert all(line.startswith(DIFF_PREFIXES) for line in lines)
+    assert "\\ No newline at end of file" in lines
+    assert [line for line in lines if line.startswith("--- ")] == ["--- a/a.py", "--- a/b.py"]

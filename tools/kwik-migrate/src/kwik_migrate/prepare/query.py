@@ -1,8 +1,16 @@
-"""Translate ``session.query(...)`` chains to 2.0-style ``select(...)`` statements, and the ``prepare query`` run."""
+"""
+Translate ``session.query(...)`` chains to 2.0-style ``select(...)`` statements, and the ``prepare query`` run.
+
+Report codes, next to the matcher's (``QY010``-``QY014``, ``QY016``): ``QY001`` (info) a translated site; ``QY011``
+(edit) a chain left unchanged because its translation cannot be proven right; ``QY017`` (review) a legacy ``Query``
+hook (``before_compile*``, ``after_bulk_update``/``after_bulk_delete`` listeners, ``query_cls=``) that translated
+queries no longer pass through.
+"""
 
 from __future__ import annotations
 
 import difflib
+from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -11,7 +19,16 @@ import libcst.matchers as m
 from libcst.codemod import CodemodContext
 from libcst.codemod.visitors import AddImportsVisitor
 from libcst.helpers import get_full_name_for_node
-from libcst.metadata import ImportAssignment, MetadataWrapper, ParentNodeProvider, ScopeProvider
+from libcst.metadata import (
+    FunctionScope,
+    GlobalScope,
+    ImportAssignment,
+    MetadataWrapper,
+    ParentNodeProvider,
+    PositionProvider,
+    Scope,
+    ScopeProvider,
+)
 
 from kwik_migrate.index import ProjectIndex
 from kwik_migrate.prepare.query_match import Chain, match_chains
@@ -31,6 +48,13 @@ BULK_OPTION = "synchronize_session"
 ENTITY_ONLY = frozenset({"get", *BULK_TERMINATORS})
 FIX = "rewrite this query by hand"
 TRANSLATED = "session.query(...) chain translated to a select(...) statement"
+DROPS_COMMENT = "the translation would drop a comment of this chain"
+LEGACY_HOOKS = frozenset(
+    {"before_compile", "before_compile_update", "before_compile_delete", "after_bulk_update", "after_bulk_delete"}
+)
+LISTEN_FUNCTIONS = frozenset({"listen", "listens_for"})
+QUERY_CLASS = "query_cls"
+HOOK_FIX = "move the logic to a do_orm_execute session event or apply it to the select() statements"
 
 
 @dataclass(frozen=True)
@@ -39,6 +63,7 @@ class _Plan:
 
     chain: Chain
     used: bool
+    imports: tuple[str, ...]
 
 
 class _Refusal(Exception):  # noqa: N818
@@ -135,8 +160,8 @@ class _Planner:
         self.path = path
         self.parents = wrapper.resolve(ParentNodeProvider)
         self.scopes = wrapper.resolve(ScopeProvider)
+        self.positions = wrapper.resolve(PositionProvider)
         self.star_import = bool(m.findall(wrapper.module, m.ImportStar()))
-        self.imports: set[str] = set()
 
     def plan(self, chain: Chain) -> _Plan | Entry:
         try:
@@ -145,9 +170,29 @@ class _Planner:
             imports = self._check_names(chain)
         except _Refusal as refusal:
             return Entry(refusal.code, self.path, chain.line, refusal.message, FIX, "edit")
-        self.imports.update(imports)
         used = not isinstance(self.parents.get(chain.node), libcst.Expr)
-        return _Plan(chain, used)
+        return _Plan(chain, used, tuple(imports))
+
+    def _container(self, assignment: BaseAssignment) -> libcst.CSTNode | None:
+        """Return the node whose body holds the import statement of ``assignment``."""
+        statement = self.parents.get(assignment.node)
+        block = self.parents.get(statement) if statement is not None else None
+        if isinstance(block, libcst.IndentedBlock):
+            return self.parents.get(block)
+        return block
+
+    def _available(self, assignment: BaseAssignment, chain: Chain, scope: Scope) -> bool:
+        """Tell whether an import binds its name unconditionally before ``chain`` runs."""
+        container = self._container(assignment)
+        imported = self.positions[assignment.node].start
+        used = self.positions[chain.receiver].start
+        before = (imported.line, imported.column) < (used.line, used.column)
+        if isinstance(container, libcst.Module):
+            return before or _deferred(scope)
+        return isinstance(container, libcst.FunctionDef) and before
+
+    def _conditional_module_import(self, assignment: BaseAssignment) -> bool:
+        return isinstance(assignment.scope, GlobalScope) and not isinstance(self._container(assignment), libcst.Module)
 
     def _check_names(self, chain: Chain) -> list[str]:
         """Return the names to import; refuse when one is bound to something other than sqlalchemy's."""
@@ -164,10 +209,27 @@ class _Planner:
             assignments = list(scope[name]) if scope is not None else []
             if not assignments:
                 missing.append(name)
-            elif not all(_is_sqlalchemy_import(a, name) for a in assignments):
+                continue
+            if not all(_is_sqlalchemy_import(a, name) for a in assignments):
                 msg = f"name {name!r} is bound to something other than sqlalchemy's {name} here"
                 raise _Refusal(msg)
+            if scope is not None and any(self._available(a, chain, scope) for a in assignments):
+                continue
+            if not all(self._conditional_module_import(a) for a in assignments):
+                msg = f"name {name!r} is imported from sqlalchemy only conditionally or after this use"
+                raise _Refusal(msg)
+            missing.append(name)
         return missing
+
+
+def _deferred(scope: Scope) -> bool:
+    """Tell whether code in ``scope`` runs inside a function, after the module has been executed."""
+    current: Scope = scope
+    while not isinstance(current, GlobalScope):
+        if isinstance(current, FunctionScope):
+            return True
+        current = current.parent
+    return False
 
 
 # -- building the translation ---------------------------------------------------------------------------------------
@@ -224,16 +286,41 @@ def _result(spine: _Spine, kind: str, statement: libcst.BaseExpression) -> libcs
     return result
 
 
+def _carried(call: libcst.Call, value: libcst.BaseExpression, name: str, args: Sequence[libcst.Arg]) -> libcst.Call:
+    """Return ``value.name(args)`` keeping the dot and the whitespace (and comments) of the terminating ``call``."""
+    attribute = call.func
+    if not isinstance(attribute, libcst.Attribute):
+        raise _ShapeError
+    func = attribute.with_changes(value=value, attr=libcst.Name(name))
+    return call.with_changes(func=func, args=args, lpar=(), rpar=())
+
+
+def _without_plain_comma(arg: libcst.Arg) -> libcst.Arg:
+    """Drop the comma after ``arg`` unless a line break or comment is attached to it."""
+    comma = arg.comma
+    if isinstance(comma, libcst.Comma) and not any(
+        isinstance(w, libcst.ParenthesizedWhitespace) for w in (comma.whitespace_before, comma.whitespace_after)
+    ):
+        return arg.with_changes(comma=libcst.MaybeSentinel.DEFAULT)
+    return arg
+
+
 def _bulk(spine: _Spine, plan: _Plan, call: libcst.Call) -> libcst.BaseExpression:
     terminator = plan.chain.terminator or ""
     statement = _statement(spine, terminator, {"filter": "where"})
     options = list(call.args)
+    argument = libcst.Arg(statement)
     if terminator == "update":
-        values = options.pop(0).with_changes(comma=libcst.MaybeSentinel.DEFAULT)
-        statement = _call(statement, "values", [values])
-    if options:
-        statement = _call(statement, "execution_options", options)
-    result: libcst.BaseExpression = _call(spine.receiver, "execute", [libcst.Arg(statement)])
+        values = options.pop(0)
+        statement = _carried(call, statement, "values", [_without_plain_comma(values) if options else values])
+        if options:
+            statement = _call(statement, "execution_options", options)
+        argument = libcst.Arg(statement)
+    elif options:
+        argument = libcst.Arg(_carried(call, statement, "execution_options", options))
+    elif isinstance(call.func, libcst.Attribute):
+        argument = libcst.Arg(statement, whitespace_after_arg=call.func.dot.whitespace_before)
+    result: libcst.BaseExpression = _call(spine.receiver, "execute", [argument])
     if plan.used:
         result = libcst.Attribute(value=result, attr=libcst.Name("rowcount"))
     return result
@@ -259,7 +346,7 @@ def _translate_call(plan: _Plan, call: libcst.Call) -> libcst.BaseExpression:
         counted = _call(
             libcst.Call(func=libcst.Name("select"), args=[libcst.Arg(_call(libcst.Name("func"), "count"))]),
             "select_from",
-            [libcst.Arg(_call(statement, "subquery"))],
+            [libcst.Arg(_carried(call, statement, "subquery", []))],
         )
         return _call(spine.receiver, "scalar", [libcst.Arg(counted)]).with_changes(lpar=call.lpar, rpar=call.rpar)
     if terminator == "first":
@@ -279,26 +366,45 @@ def _translate_iteration(plan: _Plan, end: libcst.BaseExpression) -> libcst.Base
     return result.with_changes(lpar=end.lpar, rpar=end.rpar)
 
 
+def _comments(node: libcst.CSTNode) -> Counter[str]:
+    return Counter(comment.value for comment in m.findall(node, m.Comment()))
+
+
 class _Rewriter(libcst.CSTTransformer):
+    """Replace the planned chains; a translation that would lose a comment is not applied."""
+
     def __init__(self, plans: dict[int, _Plan]) -> None:
         super().__init__()
         self.plans = plans
+        self.dropped: set[int] = set()
+
+    def _keeps_comments(self, original: libcst.CSTNode, before: libcst.CSTNode, after: libcst.CSTNode) -> bool:
+        if _comments(before) - _comments(after):
+            self.dropped.add(id(original))
+            return False
+        return True
 
     def leave_Call(self, original_node: libcst.Call, updated_node: libcst.Call) -> libcst.BaseExpression:
         plan = self.plans.get(id(original_node))
-        return updated_node if plan is None else _translate_call(plan, updated_node)
+        if plan is None:
+            return updated_node
+        translated = _translate_call(plan, updated_node)
+        return translated if self._keeps_comments(original_node, updated_node, translated) else updated_node
+
+    def _iteration(self, original: libcst.For | libcst.CompFor, updated: libcst.For | libcst.CompFor) -> libcst.CSTNode:
+        plan = self.plans.get(id(original))
+        if plan is None:
+            return updated
+        translated = _translate_iteration(plan, updated.iter)
+        if not self._keeps_comments(original, updated.iter, translated):
+            return updated
+        return updated.with_changes(iter=translated)
 
     def leave_For(self, original_node: libcst.For, updated_node: libcst.For) -> libcst.For:
-        plan = self.plans.get(id(original_node))
-        if plan is None:
-            return updated_node
-        return updated_node.with_changes(iter=_translate_iteration(plan, updated_node.iter))
+        return self._iteration(original_node, updated_node)  # type: ignore[return-value]
 
     def leave_CompFor(self, original_node: libcst.CompFor, updated_node: libcst.CompFor) -> libcst.CompFor:
-        plan = self.plans.get(id(original_node))
-        if plan is None:
-            return updated_node
-        return updated_node.with_changes(iter=_translate_iteration(plan, updated_node.iter))
+        return self._iteration(original_node, updated_node)  # type: ignore[return-value]
 
 
 def rewrite_module(module: libcst.Module, *, path: Path) -> tuple[libcst.Module, list[Entry]]:
@@ -310,27 +416,67 @@ def rewrite_module(module: libcst.Module, *, path: Path) -> tuple[libcst.Module,
     """
     wrapper = MetadataWrapper(module)
     planner = _Planner(wrapper, path)
+    results = [r if isinstance(r, Entry) else planner.plan(r) for r in match_chains(wrapper, path=path)]
+    plans = {id(r.chain.node): r for r in results if isinstance(r, _Plan)}
+    if not plans:
+        return module, [r for r in results if isinstance(r, Entry)]
+    rewriter = _Rewriter(plans)
+    rewritten = wrapper.module.visit(rewriter)
     entries: list[Entry] = []
-    plans: dict[int, _Plan] = {}
-    for result in match_chains(wrapper, path=path):
+    imports: set[str] = set()
+    for result in results:
         if isinstance(result, Entry):
             entries.append(result)
-            continue
-        planned = planner.plan(result)
-        if isinstance(planned, Entry):
-            entries.append(planned)
-            continue
-        plans[id(result.node)] = planned
-        entries.append(Entry("QY001", path, result.line, TRANSLATED, None, "info"))
-    if not plans:
-        return module, entries
-    rewritten = wrapper.module.visit(_Rewriter(plans))
-    if planner.imports:
+        elif id(result.chain.node) in rewriter.dropped:
+            entries.append(Entry("QY011", path, result.chain.line, DROPS_COMMENT, FIX, "edit"))
+        else:
+            entries.append(Entry("QY001", path, result.chain.line, TRANSLATED, None, "info"))
+            imports.update(result.imports)
+    if imports:
         context = CodemodContext()
-        for name in sorted(planner.imports):
+        for name in sorted(imports):
             AddImportsVisitor.add_needed_import(context, SQLALCHEMY, name)
         rewritten = AddImportsVisitor(context).transform_module(rewritten)
     return rewritten, entries
+
+
+class _HookScanner(libcst.CSTVisitor):
+    METADATA_DEPENDENCIES = (PositionProvider,)
+
+    def __init__(self, path: Path) -> None:
+        super().__init__()
+        self.path = path
+        self.entries: list[Entry] = []
+
+    def _report(self, node: libcst.CSTNode, message: str) -> None:
+        line = self.get_metadata(PositionProvider, node).start.line
+        self.entries.append(Entry("QY017", self.path, line, message, HOOK_FIX, "review"))
+
+    def visit_Call(self, node: libcst.Call) -> None:
+        name = (get_full_name_for_node(node.func) or "").rsplit(".", 1)[-1]
+        for arg in node.args:
+            if arg.keyword is not None and arg.keyword.value == QUERY_CLASS:
+                self._report(arg, f"{QUERY_CLASS}=: translated queries no longer use this Query class")
+            value = arg.value
+            if name in LISTEN_FUNCTIONS and isinstance(value, libcst.SimpleString):
+                hook = value.evaluated_value
+                if hook in LEGACY_HOOKS:
+                    self._report(arg, f"legacy Query hook {hook!r}: translated queries no longer pass through it")
+
+
+def scan_hooks(wrapper: MetadataWrapper, *, path: Path) -> list[Entry]:
+    """Return one ``QY017`` entry per legacy ``Query`` hook or ``query_cls=`` keyword in the module."""
+    scanner = _HookScanner(path)
+    wrapper.visit(scanner)
+    return scanner.entries
+
+
+def _unified_diff(before: str, after: str, name: str) -> str:
+    """Return a unified diff that ends with a newline, marking a last line without one."""
+    lines = difflib.unified_diff(
+        before.splitlines(keepends=True), after.splitlines(keepends=True), fromfile=f"a/{name}", tofile=f"b/{name}"
+    )
+    return "".join(line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n" for line in lines)
 
 
 def _relative(path: Path, root: Path) -> str:
@@ -356,17 +502,10 @@ def run(paths: Sequence[Path], *, root: Path, dry_run: bool) -> tuple[Report, di
         module = libcst.parse_module(source)
         rewritten, entries = rewrite_module(module, path=info.path)
         report.extend(entries)
+        report.extend(scan_hooks(info.wrapper, path=info.path))
         if rewritten.bytes == source:
             continue
-        name = _relative(info.path, root)
-        diffs[info.path] = "".join(
-            difflib.unified_diff(
-                module.code.splitlines(keepends=True),
-                rewritten.code.splitlines(keepends=True),
-                fromfile=f"a/{name}",
-                tofile=f"b/{name}",
-            )
-        )
+        diffs[info.path] = _unified_diff(module.code, rewritten.code, _relative(info.path, root))
         if not dry_run:
             info.path.write_bytes(rewritten.bytes)
     return report, diffs
