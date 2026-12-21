@@ -137,10 +137,10 @@ def _merge(sequences: list[list[str]]) -> list[str] | None:
     return merged
 
 
-def _certain_prefix(merged: Sequence[str], sequences: Sequence[Sequence[str]]) -> int:
-    """Return how many classes of ``merged`` come before every unknown class, by the order of ``sequences``."""
+def _certain_prefix(merged: Sequence[str], sequences: Sequence[Sequence[str]], is_open: Callable[[str], bool]) -> int:
+    """Return how many classes of ``merged`` come before every class that ``is_open``, by the order of ``sequences``."""
     certain = set(merged)
-    for unknown in filter(is_unknown, merged):
+    for unknown in filter(is_open, merged):
         before = {unknown}
         size = 0
         while size != len(before):
@@ -513,50 +513,56 @@ class Inference:
 
         It differs from ``_name_in`` for a variable assigned from an attribute that is no definition, as in ``debug =
         settings.debug``: that is a variable of its own, which can only be said once the attribute is known not to be
-        a definition. When the names it is assigned from disagree, it is a variable of its own too.
+        a definition. A variable assigned from a name that has no definition, because its own sources disagree, is one
+        too. Either gives its name to its aliases.
         """
-        found = self._variable_name(scope, name)
-        if found is None:
-            found = self._define("definition", scope, name, self._variable_name, self._definition)
+        found = self._defined(scope, name)
         return None if found and found.startswith(LOCAL) else found
+
+    def _defined(self, scope: Scope, name: str) -> str | None:
+        """Return the definition of ``name``, or the name of the variable that gives it its value."""
+        found = self._variable_name(scope, name)
+        return self._define("definition", scope, name, self._defined) if found is None else found
 
     def _variable_name(self, scope: Scope, name: str) -> str | None:
         """Return the definition or the one variable ``name`` leads to, following names and imports."""
-        return self._define("variable", scope, name, self._variable_name, self._variable_name)
+        return self._define("variable", scope, name, self._variable_name)
 
-    def _define(
-        self,
-        question: str,
-        scope: Scope,
-        name: str,
-        assigned: Callable[[Scope, str], str | None],
-        imported: Callable[[Scope, str], str | None],
-    ) -> str | None:
-        """Solve what ``name`` stands for, asking ``assigned`` and ``imported`` for the names it is bound from."""
+    def _define(self, question: str, scope: Scope, name: str, follow: Callable[[Scope, str], str | None]) -> str | None:
+        """Solve what ``name`` stands for, asking ``follow`` for the names it is bound from."""
+        solver = self._definitions[self._level]
+
+        def assigned(binding: Binding) -> str | None:
+            if not isinstance(binding, Assigned) or binding.annotation is not None or binding.value is None:
+                return own
+            origin = self._read_from(binding.value, binding.scope)
+            if origin is None:
+                return own
+            target = follow(*origin)
+            if target is None:
+                # A source that depends on ``name`` may only be unknown for now: ``own`` would then depend on which
+                # of the two is asked first.
+                return own if question == "definition" and solver.is_answered((question, *origin)) else None
+            return own if target.startswith(LOCAL) else target
 
         def compute() -> str | None:
             found = self._name_in(scope, name)
             if found is not None or self._hidden_by_unknown_star(scope, name):
                 return found
             origins = [self._origin(path, name) for path in self._stars_with(scope, name)]
-            targets = [None if origin is None else imported(*origin) for origin in origins]
+            targets = [None if origin is None else follow(*origin) for origin in origins]
             for binding in scope.bindings.get(name, []):
                 target = self._target(binding, scope, name)
                 if target is None and isinstance(binding, Imported):
                     origin = self._origin(binding.path, binding.name)
-                    target = None if origin is None else imported(*origin)
+                    target = None if origin is None else follow(*origin)
                 elif target is None:
-                    target = own
-                    if isinstance(binding, Assigned) and binding.annotation is None and binding.value is not None:
-                        origin = self._read_from(binding.value, binding.scope)
-                        target = own if origin is None else assigned(*origin)
-                        if (target is None and question == "definition") or (target and target.startswith(LOCAL)):
-                            target = own
+                    target = assigned(binding)
                 targets.append(target)
             return join(targets)
 
         own = self._own_name(scope, name) or f"{LOCAL}{scope.name}.{name}"
-        return self._definitions[self._level].solve((question, scope, name), compute)
+        return solver.solve((question, scope, name), compute)
 
     def _origin(self, module: str | None, name: str | None) -> tuple[Scope, str] | None:
         """Return the scope and name ``from module import name`` reads, for a name bound in a module of the project."""
@@ -1147,21 +1153,45 @@ class Inference:
         """
         Return the resolution order of a class; what cannot be named is unlike anything else in it.
 
-        A base that cannot be named may derive from any class, and then comes before it. Only the classes that every
-        such base has to follow are certain to come first; the others are listed after an unknown.
+        A base that cannot be named, or that a call made, may derive from any class, and then comes before it. Only the
+        classes that every such base has to follow are certain to come first; the others are listed after an unknown.
         """
         if cls not in self._orders:
-            merged = None
+            found = None
             if cls not in self._ambiguous and not self._derives_from_itself(cls):
-                bases = self._bases(cls)
-                sequences = [*(self._order(base) for base in bases), [*bases]]
-                merged = _merge(sequences)
-                if merged is not None:
-                    certain = _certain_prefix(merged, sequences)
-                    if certain < len(merged) and not is_unknown(merged[certain]):
-                        merged.insert(certain, f"{UNKNOWN}{cls}")
-            self._orders[cls] = [cls, f"{UNKNOWN}{cls}"] if merged is None else [cls, *merged]
+                found = self._merged_bases(cls)
+            self._orders[cls] = [cls, f"{UNKNOWN}{cls}"] if found is None else [cls, *found]
         return self._orders[cls]
+
+    def _merged_bases(self, cls: str) -> list[str] | None:
+        """Return the order of what ``cls`` derives from, None when there is none."""
+        bases = self._bases(cls)
+        sequences = [*(self._order(base) for base in bases), [*bases]]
+        merged = _merge(sequences)
+        if merged is not None:
+            certain = _certain_prefix(merged, sequences, self._may_derive_from_any)
+            if certain < len(merged) and not is_unknown(merged[certain]):
+                merged.insert(certain, f"{UNKNOWN}{cls}")
+            return merged
+        # The unknowns between known classes stand for places, not for classes: two orders may put them differently.
+        places = {f"{UNKNOWN}{name}" for sequence in sequences for name in sequence}
+        if places.isdisjoint(name for sequence in sequences for name in sequence):
+            return None
+        merged = _merge([[name for name in sequence if name not in places] for sequence in sequences])
+        return None if merged is None else [f"{UNKNOWN}{cls}", *merged]
+
+    def _may_derive_from_any(self, name: str) -> bool:
+        """Tell whether a base is one that cannot be named, or the result of a call that may return any class."""
+        if is_unknown(name):
+            return True
+        variable = self._variable(name)
+        if variable is None:
+            return False
+        scope, last = variable
+        match scope.bindings[last]:
+            case [Assigned(value=libcst.Call(func=func), scope=evaluated)]:
+                return self._at(NAMES, lambda: self._path(without_subscript(func), evaluated)) != names.DECLARATIVE_BASE
+        return False
 
     def _derives_from_itself(self, cls: str) -> bool:
         seen: set[str] = set()

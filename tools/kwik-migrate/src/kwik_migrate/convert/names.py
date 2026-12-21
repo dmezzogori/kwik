@@ -19,6 +19,7 @@ API_ROUTER = "fastapi.APIRouter"
 FASTAPI = "fastapi.FastAPI"
 ASYNC_RUNNER = "kwik.runner.AsyncRunner"
 MAPPED = "sqlalchemy.orm.Mapped"
+DECLARATIVE_BASE = "sqlalchemy.orm.declarative_base"
 CONTEXT = "kwik.crud.context.Context"
 
 EXTERNAL_CLASSES = frozenset(
@@ -52,11 +53,13 @@ SPELLINGS = {
     "fastapi.routing.APIRouter": API_ROUTER,
     "fastapi.applications.FastAPI": FASTAPI,
     "sqlalchemy.orm.base.Mapped": MAPPED,
+    "sqlalchemy.orm.decl_api.declarative_base": DECLARATIVE_BASE,
+    "sqlalchemy.ext.declarative.declarative_base": DECLARATIVE_BASE,
     "sqlalchemy.engine.create_engine": "sqlalchemy.create_engine",
     "sqlalchemy.engine.create.create_engine": "sqlalchemy.create_engine",
     "sqlalchemy.ext.asyncio.engine.create_async_engine": "sqlalchemy.ext.asyncio.create_async_engine",
 }
-"""The other import paths of those classes."""
+"""The other import paths of those names."""
 
 FACTORY_RESULTS = {
     "kwik.database.create_engine": ENGINE,

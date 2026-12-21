@@ -252,6 +252,37 @@ def test_a_variable_assigned_from_an_attribute_is_a_name_of_its_own(tmp_path: Pa
     assert s.resolve(expression("m.debug"), scope) == s.lookup("alias", scope) == "app.m.debug"
 
 
+def test_an_alias_of_a_variable_whose_sources_disagree_has_its_name(tmp_path: Path) -> None:
+    """A variable of its own gives its name to its aliases and imports; names bound in a circle have none."""
+    s = project(
+        tmp_path,
+        {
+            "src/app/m.py": (
+                "def f(): ...\ndef g(): ...\ny = f\ny = g\nz = y\nx = z\nlast = x\n"
+                "one = other\none = y\nother = one\n"
+                "left = right\nleft = y\nright = left\nright = y\nafter = left\n"
+            ),
+            "src/app/n.py": (
+                "from app import m\nfrom app.m import z as q\na = m.z\nb = a\nc = q\n"
+                "def h():\n    d = z\n    e = d\n    d.run()\nfrom app.m import z\n"
+            ),
+        },
+    )
+    assert s.module_globals["app.m"] == {
+        **{name: f"app.m.{name}" for name in ("f", "g", "after")},
+        **dict.fromkeys(["z", "x", "last"], "app.m.z"),
+        **dict.fromkeys(["one", "other"], "app.m.one"),
+    }
+    assert s.module_globals["app.n"] == {
+        "m": "app.m",
+        "h": "app.n.h",
+        **dict.fromkeys(["q", "a", "b", "c", "z"], "app.m.z"),
+    }
+    scope = s.functions["app.n.h"].scope
+    assert s.lookup("d", scope) == s.lookup("e", scope) == "app.m.z"
+    assert s.resolve(expression("d.run"), scope) == "app.m.z.run"
+
+
 def test_an_aliased_submodule_import_follows_the_package(tmp_path: Path) -> None:
     """``import a.b as m`` gives what ``a`` imports from ``a.b`` under that name; any other binding is ambiguous."""
     s = project(
@@ -627,6 +658,57 @@ def test_an_unknown_base_may_come_before_what_a_known_base_inherits(tmp_path: Pa
     assert s.find_method("app.m.Sub", "get") == f"{AUTOCRUD}.get"
     assert s.find_method("app.m.Known", "run") == "app.m.P.run"
     assert s.attribute_type("app.m.Known", "tag") == "app.m.P"
+
+
+def test_a_class_derives_from_its_bases_whatever_an_unknown_base_does_to_the_order(tmp_path: Path) -> None:
+    """The place of an unknown base is not certain, but it never undoes that a class derives from a known one."""
+    s = project(
+        tmp_path,
+        {
+            "src/app/m.py": (
+                "from vendor import make\nclass Base:\n    def run(self): ...\n"
+                "class A(Base): ...\nclass Z(Base): ...\nclass C(A, make()): ...\nclass D(C, Z): ...\n"
+                "class X(A, Z): ...\nclass E(X, C): ...\nclass F(D, E): ...\nclass G(F): ...\n"
+                "class Never(Base, A): ...\n"
+            )
+        },
+    )
+    known = {f"app.m.{name}" for name in ("D", "E", "X", "C", "A", "Z", "Base")}
+    for name in ("F", "G"):
+        cls = f"app.m.{name}"
+        assert all(s.is_subclass(cls, base) for base in known), name
+        assert s.find_method(cls, "run") is None, name
+    assert s.mro("app.m.F")[:2] == ["app.m.F", UNKNOWN]
+    assert set(s.mro("app.m.F")) == {"app.m.F", UNKNOWN, *known}
+    assert s.mro("app.m.Never") == ["app.m.Never", UNKNOWN]
+
+
+def test_a_base_made_by_a_call_is_as_unknown_as_the_call(tmp_path: Path) -> None:
+    """A class a call returned may override what the bases before it inherit; a class with a name may not."""
+    s = project(
+        tmp_path,
+        {
+            "src/app/m.py": (
+                "import vendor\nfrom sqlalchemy.ext.declarative import declarative_base\n"
+                "def make(base): ...\n"
+                "class P:\n    def run(self): ...\nclass A(P):\n    def own(self): ...\n"
+                "Mixin = make(P)\nAlias = Mixin\nOutside = vendor.make(P)\nBase = declarative_base()\n"
+                "class Inline(A, make(P)): ...\nclass Named(A, Mixin): ...\nclass Aliased(A, Alias): ...\n"
+                "class External(A, Outside): ...\nclass Sub(Named): ...\nclass First(Mixin, A): ...\n"
+                "class Row(A, Base): ...\nclass Library(A, vendor.Mixin): ...\n"
+            ),
+            "src/app/n.py": "from app.m import A, Mixin\nclass Imported(A, Mixin): ...\n",
+        },
+    )
+    for cls in (*(f"app.m.{name}" for name in ("Inline", "Named", "Aliased", "External", "Sub")), "app.n.Imported"):
+        assert s.find_method(cls, "own") == "app.m.A.own", cls
+        assert s.find_method(cls, "run") is None, cls
+        assert s.is_subclass(cls, "app.m.P"), cls
+    assert s.find_method("app.m.First", "own") is None
+    assert s.classes["app.m.Named"].bases == ["app.m.A", "app.m.Mixin"]
+    assert s.is_subclass("app.m.Sub", "app.m.Mixin")
+    for name in ("Row", "Library"):
+        assert s.find_method(f"app.m.{name}", "run") == "app.m.P.run", name
 
 
 def test_diamond_order_and_the_next_method(tmp_path: Path) -> None:

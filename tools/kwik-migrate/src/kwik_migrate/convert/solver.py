@@ -103,6 +103,14 @@ class Solver:
         finally:
             sys.setrecursionlimit(limit)
 
+    def is_answered(self, question: Hashable) -> bool:
+        """
+        Tell whether the answer to ``question`` is final.
+
+        Within a computation that has just asked it, it is not when the two questions depend on each other.
+        """
+        return question in self._answers
+
     def _evaluate(self, question: Hashable, compute: Callable[[], str | None]) -> str | None:
         depth = self._active[question] = len(self._active)
         outer_lowest, outer_outdated = self._lowest, self._outdated
