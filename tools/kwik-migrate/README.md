@@ -4,8 +4,40 @@ Helps applications move from kwik 1.x (synchronous SQLAlchemy) to kwik 2.0 (asyn
 
 The tool has no dependency on kwik and runs against a kwik 1.x project.
 
+From a checkout of the kwik repository:
+
 ```bash
 uv run --project tools/kwik-migrate kwik-migrate --help
+```
+
+Released versions run without a checkout:
+
+```bash
+uvx kwik-migrate --help
+```
+
+## Recorder
+
+`prepare lazy-loads` can merge lazy loads recorded while an application's own test suite runs. Install the recorder
+extra in the application's development dependencies:
+
+```bash
+uv add --dev "kwik-migrate[recorder]"
+```
+
+Run the application's tests with the plugin loaded, then merge the records:
+
+```bash
+uv run pytest -p kwik_migrate.recorder --kwik-recorder-out recorded.json
+uv run kwik-migrate prepare lazy-loads src --recorded "recorded.json*"
+```
+
+If the application sets a dependency cooldown with `exclude-newer`, exempt the package so a fresh release can be
+installed, in the application's `pyproject.toml`:
+
+```toml
+[tool.uv]
+exclude-newer-package = { kwik-migrate = false }
 ```
 
 Subcommand groups:
