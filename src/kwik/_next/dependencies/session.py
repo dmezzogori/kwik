@@ -3,8 +3,9 @@ Kwik dependency injection for database sessions.
 
 This module provides:
 - Session: Annotated dependency type for injecting async database sessions into Kwik endpoints
-- _commit_session: the function-scoped dependency ``Kwik`` installs app-wide so writes
-  are committed, and their after-commit callbacks run, before the response is sent
+- _commit_session: the function-scoped dependency ``Kwik`` installs app-wide so the endpoint's
+  writes are committed, and their after-commit callbacks run, before the response is sent; writes
+  made while streaming a body or in background tasks are committed, and their callbacks run, after it
 """
 
 from collections.abc import AsyncGenerator
@@ -23,7 +24,9 @@ async def _get_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
 
     Request-scoped: it closes after the response was sent. On the way out it rolls
     back on error and otherwise commits whatever ``_commit_session`` did not see
-    (writes made while streaming a body or in background tasks).
+    (writes made while streaming a body or in background tasks). That commit comes
+    after the response, so the after-commit callbacks those writes registered run
+    after the response as well.
     """
     session: AsyncSession = request.app.state.SessionLocal()
     async with async_session_scope(session=session, commit=True) as session:
@@ -52,7 +55,8 @@ async def _commit_session(session: Annotated[AsyncSession, Depends(_get_session)
     right after ``store.revoke(...)``, and a store bound to the request's session
     wrote the revocation into it. That error commits the session and is then
     re-raised unchanged, so the client still gets the 401 and the revocation is
-    kept. Everything pending in the session is committed with it: on kwik's
+    kept. That commit runs the after-commit callbacks registered so far, as any
+    commit does. Everything pending in the session is committed with it: on kwik's
     ``POST /login/refresh`` the store's own writes are the only ones, but an
     application route that writes other data and then calls ``refresh_session``
     has those writes committed too. If that commit fails, its error propagates
