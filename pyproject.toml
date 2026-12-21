@@ -25,6 +25,8 @@ dependencies = [
     "loguru>=0.7.3",
     "testcontainers>=4.15.0",
     "pytest>=8.0.0",
+    "pytest-asyncio>=1.0",
+    "httpx2>=2.18",
     # Replaces uvicorn.workers, deprecated since uvicorn 0.30 and slated for removal.
     "uvicorn-worker>=0.4.0",
 ]
@@ -33,7 +35,6 @@ dependencies = [
 dev = [
     "pre-commit>=4.2.0",
     "pytest-cov>=6.2.1",
-    "pytest-asyncio>=0.23.0",
     "ruff>=0.17.0",
     "pytest-xdist>=3.8.0",
     "mypy>=1.13.0",
@@ -79,6 +80,7 @@ kwik = "kwik.__main__:main"
 [tool.pytest.ini_options]
 addopts = "-n auto --cov=src/kwik --cov-branch --cov-report=term-missing:skip-covered --cov-report=xml --cov-append"
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
 testpaths = ["tests"]
 
 [tool.mypy]
@@ -89,6 +91,8 @@ ignore_missing_imports = true
 
 [tool.coverage.run]
 branch = true
+# Code run in SQLAlchemy's greenlets and in worker threads is measured too.
+concurrency = ["greenlet", "thread"]
 omit = [
     "tests/*",
     "src/kwik/applications/uvicorn.py",

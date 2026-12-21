@@ -36,6 +36,19 @@ SWAPPED_IMPORTS = (
     "kwik.testing.fixtures",
 )
 FAILED = 1
+# Runs a test suite inside a swapped copy, which first installs the copy's environment: opt in with KWIK_SWAP_SUITE=1.
+requires_swap_suite = pytest.mark.skipif(
+    os.environ.get("KWIK_SWAP_SUITE") != "1", reason="runs a suite in a swapped copy; set KWIK_SWAP_SUITE=1"
+)
+# Variables that would tie a pytest run in a swapped copy to this run: its xdist worker, its test, its environment.
+INHERITED_RUN_VARIABLES = ("PYTEST_CURRENT_TEST", "VIRTUAL_ENV")
+INHERITED_RUN_PREFIXES = ("PYTEST_XDIST_",)
+# The plugin contract, plus a test that needs a fixture of the shared module, run in the swapped copy.
+SWAPPED_CONTRACT_TESTS = (
+    "tests/testing/test_plugin_contract.py",
+    "tests/test_settings_split.py::test_server_settings_read_the_environment",
+)
+LOOP_SCOPE_LINE = 'asyncio_default_fixture_loop_scope = "session"'
 
 
 def module_file(module: str, root: Path) -> Path | None:
@@ -226,6 +239,62 @@ def test_swapped_tree_imports(tmp_path: Path) -> None:
         check=True,
     )
     assert Path(result.stdout.strip()).is_relative_to(source)
+
+
+def child_environment() -> dict[str, str]:
+    """Return this process's environment without the variables that tie a child pytest run to this one."""
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if name not in INHERITED_RUN_VARIABLES and not name.startswith(INHERITED_RUN_PREFIXES)
+    }
+
+
+def run_in_copy(copy: Path, *command: str) -> subprocess.CompletedProcess[str]:
+    """Run `command` with `uv run` in the project at `copy`, from its locked environment."""
+    uv = shutil.which("uv")
+    assert uv is not None
+    return subprocess.run(  # noqa: S603 - uv resolved on PATH, the command is this test's own
+        [uv, "run", "--frozen", "--directory", str(copy), *command],
+        env=child_environment(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@requires_swap_suite
+def test_swapped_plugin_contract(tmp_path: Path) -> None:
+    """In a swapped copy the plugin contract holds, and a project without the loop-scope setting gets a usage error."""
+    swapped = tmp_path / "swapped"
+    run_swap("--into", str(swapped), cwd=ROOT)
+
+    suite = run_in_copy(swapped, "pytest", *SWAPPED_CONTRACT_TESTS, "-p", "no:cacheprovider")
+
+    assert suite.returncode == pytest.ExitCode.OK, suite.stdout + suite.stderr
+
+    consumer = tmp_path / "consumer"
+    write(consumer / "pytest.ini", "[pytest]\nasyncio_mode = auto\n")
+    write(consumer / "conftest.py", 'pytest_plugins = ("kwik.testing.fixtures",)\n')
+    write(consumer / "test_consumer.py", "def test_consumer():\n    pass\n")
+
+    result = run_in_copy(swapped, "pytest", str(consumer), "-p", "no:cacheprovider")
+
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
+    assert LOOP_SCOPE_LINE in result.stderr
+
+
+def test_child_environment_drops_the_run_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A child pytest run inherits neither this run's xdist worker, its current test nor its virtual environment."""
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_x.py::test_x (call)")
+    monkeypatch.setenv("VIRTUAL_ENV", "/somewhere/.venv")
+    monkeypatch.setenv("KWIK_KEPT", "kept")
+
+    environment = child_environment()
+
+    assert not {"PYTEST_XDIST_WORKER", "PYTEST_CURRENT_TEST", "VIRTUAL_ENV"} & environment.keys()
+    assert environment["KWIK_KEPT"] == "kept"
 
 
 def test_swap_on_a_miniature_tree(tmp_path: Path) -> None:
