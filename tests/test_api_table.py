@@ -11,11 +11,13 @@ import importlib.util
 import inspect
 import pkgutil
 import re
+import shutil
 import sys
 import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import pytest
 from _pytest.fixtures import FixtureFunctionDefinition
 from fastapi.dependencies.utils import get_dependant
 from fastapi.params import Depends
@@ -24,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 import kwik.dependencies
 from kwik.api import build_api_router
+from kwik.auth import AuthSessionStore
 from kwik.crud.autocrud import AutoCRUD
 from kwik.crud.permissions import CRUDPermission
 from kwik.crud.roles import CRUDRole
@@ -42,6 +45,9 @@ RENDER_SCRIPT = TOOL_ROOT / "scripts" / "render_api_table.py"
 SCAN_SCRIPT = TOOL_ROOT / "scripts" / "scan_kwik_imports.py"
 HANDBOOK_PAGE = ROOT / "docs" / "handbook" / "docs" / "migration-2.0.md"
 SOURCE_ROOT = ROOT / "src" / "kwik"
+
+if not TOOL_ROOT.is_dir():
+    pytest.skip("kwik-migrate is not part of this source distribution", allow_module_level=True)
 
 FIXTURES_MODULE = "kwik.testing.fixtures"
 FATES = frozenset({"coroutine", "unchanged", "renamed", "retyped", "removed", "new"})
@@ -82,6 +88,15 @@ SETTINGS_NAMES = ("BaseKwikSettings", "ServerSettings", "UploadSettings", "redac
 EXPLICIT_NAMES = {"kwik.security": SECURITY_NAMES, "kwik.settings": SETTINGS_NAMES}
 CRUD_CLASSES = (AutoCRUD, _CRUDUsers, CRUDRole, CRUDPermission)
 SESSION_OWNERS = (AsyncSession, AsyncEngine, AsyncConnection)
+KIND_CHECKS: dict[str, Callable[[object], bool]] = {
+    "function": inspect.isfunction,
+    "method": lambda obj: inspect.isfunction(underlying(obj)),
+    "class": inspect.isclass,
+    "module": inspect.ismodule,
+    "fixture": lambda obj: isinstance(obj, FixtureFunctionDefinition),
+    "instance": lambda obj: not (inspect.isclass(obj) or inspect.isfunction(obj) or inspect.ismodule(obj)),
+    "attribute": lambda _obj: True,
+}
 APP_STATE_PATTERN = re.compile(r"\bapp\.state\.([A-Za-z_]\w*)\s*=")
 
 
@@ -92,15 +107,12 @@ def load_table() -> dict[str, Any]:
 
 
 def all_names(table: dict[str, Any]) -> set[str]:
-    """Return every dotted name the table gives a row, with the re-export paths of each."""
+    """Return every dotted name the symbol and protocol rows cover, with the re-export paths of each."""
     names: set[str] = set()
     for symbol in table["symbol"]:
         names.add(symbol["name"])
         names.update(symbol["aliases"])
     names.update(protocol["name"] for protocol in table["protocol"])
-    for fixture in table["fixture"]:
-        names.add(f"{FIXTURES_MODULE}.{fixture['name']}")
-        names.update(fixture.get("aliases", []))
     return names
 
 
@@ -161,6 +173,48 @@ def row_name(call: object) -> str | None:
     return None
 
 
+def is_listed_base(base: type) -> bool:
+    """Return whether a base class appears in a row's `bases`: not `object` and not a `typing` construct."""
+    return base is not object and base.__module__ != "typing"
+
+
+def resolve_defined(name: str) -> object:
+    """Resolve a name in its defining module: the longest importable prefix, then attributes."""
+    parts = name.split(".")
+    for end in range(len(parts), 0, -1):
+        try:
+            obj: object = importlib.import_module(".".join(parts[:end]))
+        except ModuleNotFoundError:
+            continue
+        for part in parts[end:]:
+            obj = getattr(obj, part)
+        return obj
+    raise LookupError(name)
+
+
+def resolve_public(name: str) -> object:
+    """Resolve a public path the way an import statement and attribute access would: attributes first."""
+    parts = name.split(".")
+    obj: object = importlib.import_module(parts[0])
+    for index, part in enumerate(parts[1:], start=1):
+        try:
+            obj = getattr(obj, part)
+        except AttributeError:
+            obj = importlib.import_module(".".join(parts[: index + 1]))
+    return obj
+
+
+def underlying(obj: object) -> object:
+    """Return the function behind a bound method, else the object."""
+    return getattr(obj, "__func__", obj)
+
+
+def has_live_object(symbol: dict[str, Any]) -> bool:
+    """Return whether a row names something the 1.x package has: not a new name, an `app.state` slot or a closure."""
+    name = symbol["name"]
+    return symbol["fate"] != "new" and not name.startswith("app.state.") and "<locals>" not in name
+
+
 def test_every_public_name_has_a_row() -> None:
     """Every name in the public `__all__` lists, and in the explicit lists, has a row."""
     names = all_names(load_table())
@@ -213,6 +267,68 @@ def test_fixtures_have_rows() -> None:
     }
     assert defined
     assert defined <= rows, sorted(defined - rows)
+
+
+def test_fixture_rows_match_fixture_symbols() -> None:
+    """Each fixture row has exactly one fixture symbol reachable as `kwik.testing.fixtures.<name>`, with its fate."""
+    table = load_table()
+    fixture_names = [fixture["name"] for fixture in table["fixture"]]
+    assert len(fixture_names) == len(set(fixture_names))
+    symbols = [symbol for symbol in table["symbol"] if symbol["kind"] == "fixture"]
+    for fixture in table["fixture"]:
+        public = f"{FIXTURES_MODULE}.{fixture['name']}"
+        matching = [symbol for symbol in symbols if public in (symbol["name"], *symbol["aliases"])]
+        assert len(matching) == 1, public
+        assert matching[0]["fate"] == fixture["fate"], public
+    for symbol in symbols:
+        assert symbol["name"].rsplit(".", 1)[1] in fixture_names, symbol["name"]
+
+
+def test_generators_are_not_coroutines() -> None:
+    """A generator function becomes an async generator, which no caller awaits, so its row is not a coroutine."""
+    for symbol in load_table()["symbol"]:
+        if has_live_object(symbol) and inspect.isgeneratorfunction(resolve_defined(symbol["name"])):
+            assert symbol["fate"] != "coroutine", symbol["name"]
+
+
+def test_rows_resolve_against_the_package() -> None:
+    """Every row that is not new names something the package has: its paths, instance class, bases and kind."""
+    for symbol in load_table()["symbol"]:
+        if not has_live_object(symbol):
+            continue
+        name = symbol["name"]
+        obj = resolve_defined(name)
+        for alias in symbol["aliases"]:
+            assert underlying(resolve_public(alias)) is underlying(obj), alias
+        if symbol["replacement"]:
+            resolve_public(symbol["replacement"])
+        if symbol["instance_of"]:
+            assert isinstance(obj, resolve_public(symbol["instance_of"])), name
+        if symbol["kind"] == "class":
+            assert inspect.isclass(obj), name
+            live_bases = {f"{base.__module__}.{base.__qualname__}" for base in obj.__bases__ if is_listed_base(base)}
+            assert set(symbol["bases"]) == live_bases, name
+        assert KIND_CHECKS[symbol["kind"]](obj), name
+
+
+def test_asyncsession_rows_are_unique_and_exist() -> None:
+    """The async-class rows are unique and name public callables SQLAlchemy defines."""
+    rows = load_table()["asyncsession"]
+    keys = [(row["owner"], row["method"]) for row in rows]
+    assert len(keys) == len(set(keys))
+    owners = {owner.__name__: owner for owner in SESSION_OWNERS}
+    for owner, method in keys:
+        assert callable(getattr(owners[owner], method)), (owner, method)
+
+
+def test_protocol_methods_match_the_protocol() -> None:
+    """The protocol row lists the 1.x protocol's methods and `revoke_user`, the optional one."""
+    protocols = load_table()["protocol"]
+    assert [protocol["name"] for protocol in protocols] == ["kwik.auth.store.AuthSessionStore"]
+    live = {name for name, member in vars(AuthSessionStore).items() if inspect.isfunction(member) and name[0] != "_"}
+    assert protocols[0]["methods"]
+    assert set(protocols[0]["methods"]) == live | {"revoke_user"}
+    assert resolve_defined(protocols[0]["name"]) is AuthSessionStore
 
 
 def test_asyncsession_rows_match_sqlalchemy() -> None:
@@ -294,3 +410,25 @@ def test_render_script_reports_no_drift() -> None:
     """`render_api_table.py --check` exits 0 on the committed page."""
     render = load_script(RENDER_SCRIPT)
     assert render.main(["--check"]) == 0
+
+
+def test_render_script_check_reports_drift_and_rewrite_fixes_it(tmp_path: Path) -> None:
+    """`--check` exits 1 on any difference from the writer's output, and a rewrite restores the page byte for byte."""
+    render = load_script(RENDER_SCRIPT)
+    page = tmp_path / "migration-2.0.md"
+    shutil.copy(HANDBOOK_PAGE, page)
+    original = page.read_text(encoding="utf-8")
+    page_arguments = ["--page", str(page)]
+    assert render.main(["--check", *page_arguments]) == 0
+
+    head, marker, tail = original.partition(render.START_MARKER)
+    drifted = [
+        head + marker + tail.replace("| retyped |", "| unchanged |", 1),
+        original.replace(f"{render.START_MARKER}\n\n", f"{render.START_MARKER}\n", 1),
+    ]
+    for text in drifted:
+        page.write_text(text, encoding="utf-8")
+        assert render.main(["--check", *page_arguments]) == 1
+        assert page.read_text(encoding="utf-8") == text
+        assert render.main(page_arguments) == 0
+        assert page.read_text(encoding="utf-8") == original

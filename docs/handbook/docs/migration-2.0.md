@@ -27,6 +27,7 @@ importable as* works at those paths too, including the paths of the instances `c
 `crud_permissions`.
 
 <!-- api-table:start -->
+
 ### Names
 
 | Name | Kind | 2.0 | Notes |
@@ -51,7 +52,7 @@ importable as* works at those paths too, including the paths of the instances `c
 | `kwik.auth.service.revoke_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_session`. |
 | `kwik.auth.service.revoke_user_sessions` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_user_sessions`. |
 | `kwik.auth.store.AuthSession` | class | unchanged | Also importable as `kwik.auth.AuthSession`. |
-| `kwik.auth.store.AuthSessionStore` | class | retyped | Every method is a coroutine; the protocol table lists them. Also importable as `kwik.auth.AuthSessionStore`. |
+| `kwik.auth.store.AuthSessionStore` | class | unchanged | Every method is a coroutine; the protocol table lists them. Also importable as `kwik.auth.AuthSessionStore`. |
 | `kwik.core.password_policy.configure_password_policy` | function | unchanged | Also importable as `kwik.security.configure_password_policy`. |
 | `kwik.core.password_policy.password_min_length` | function | unchanged | Also importable as `kwik.security.password_min_length`. |
 | `kwik.crud.autocrud.AutoCRUD` | class | unchanged | Also importable as `kwik.crud.AutoCRUD`. |
@@ -66,9 +67,9 @@ importable as* works at those paths too, including the paths of the instances `c
 | `kwik.crud.autocrud._sort_query` | function | removed | Deprecated alias of sort_query. Replaced by `kwik.crud.sort_query`. |
 | `kwik.crud.autocrud.sort_query` | function | unchanged | Builds a statement; nothing to await. Also importable as `kwik.crud.sort_query`. |
 | `kwik.crud.context.Context` | class | retyped | session is an AsyncSession. Also importable as `kwik.crud.Context`. |
-| `kwik.crud.context.MaybeUserCtx` | attribute | unchanged | Also importable as `kwik.crud.MaybeUserCtx`. |
-| `kwik.crud.context.NoUserCtx` | attribute | unchanged | Also importable as `kwik.crud.NoUserCtx`. |
-| `kwik.crud.context.UserCtx` | attribute | unchanged | Also importable as `kwik.crud.UserCtx`. |
+| `kwik.crud.context.MaybeUserCtx` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.crud.MaybeUserCtx`. |
+| `kwik.crud.context.NoUserCtx` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.crud.NoUserCtx`. |
+| `kwik.crud.context.UserCtx` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.crud.UserCtx`. |
 | `kwik.crud.permissions.CRUDPermission` | class | unchanged | Bases: `kwik.crud.autocrud.AutoCRUD`. |
 | `kwik.crud.permissions.CRUDPermission.delete` | method | coroutine | Also importable as `kwik.crud.crud_permissions.delete`, `kwik.crud.permissions.crud_permissions.delete`. |
 | `kwik.crud.permissions.CRUDPermission.get_by_name` | method | coroutine | Also importable as `kwik.crud.crud_permissions.get_by_name`, `kwik.crud.permissions.crud_permissions.get_by_name`. |
@@ -116,10 +117,10 @@ importable as* works at those paths too, including the paths of the instances `c
 | `kwik.database.on_engine_created` | function | new | Registers a callback kwik calls for every engine it creates. |
 | `kwik.database.session_scope` | function | unchanged | Sync context manager; the async counterpart is async_session_scope. |
 | `kwik.database.warn_if_pool_exceeds_connections` | function | unchanged |  |
-| `kwik.dependencies.api_key.ApiKeyContext` | attribute | unchanged | Also importable as `kwik.dependencies.ApiKeyContext`. |
+| `kwik.dependencies.api_key.ApiKeyContext` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.dependencies.ApiKeyContext`. |
 | `kwik.dependencies.api_key._verify_api_key` | function | coroutine | Same identity; now an async def dependency. Also importable as `kwik.dependencies.api_key.verify_api_key`, `kwik.dependencies.verify_api_key`. |
-| `kwik.dependencies.context.NoUserContext` | attribute | unchanged | Also importable as `kwik.dependencies.NoUserContext`. |
-| `kwik.dependencies.context.UserContext` | attribute | unchanged | Also importable as `kwik.dependencies.UserContext`. |
+| `kwik.dependencies.context.NoUserContext` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.dependencies.NoUserContext`. |
+| `kwik.dependencies.context.UserContext` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.dependencies.UserContext`. |
 | `kwik.dependencies.context._get_no_user_context` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.context._get_user_context` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.filter_query.Filters` | attribute | unchanged | Also importable as `kwik.dependencies.Filters`. |
@@ -132,13 +133,13 @@ importable as* works at those paths too, including the paths of the instances `c
 | `kwik.dependencies.permissions.has_permission` | function | unchanged | Sync factory; the dependency it returns is async. Also importable as `kwik.dependencies.has_permission`. |
 | `kwik.dependencies.permissions.has_permission.<locals>.check_permissions` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.session.Session` | attribute | retyped | Annotated AsyncSession. Also importable as `kwik.dependencies.Session`. |
-| `kwik.dependencies.session._commit_session` | function | coroutine | Now an async generator dependency; commits after the endpoint returns. |
-| `kwik.dependencies.session._get_session` | function | coroutine | Now an async generator dependency; yields an AsyncSession. |
+| `kwik.dependencies.session._commit_session` | function | retyped | Async generator dependency; not awaited. |
+| `kwik.dependencies.session._get_session` | function | retyped | Async generator dependency that yields an AsyncSession; not awaited. |
 | `kwik.dependencies.settings.Settings` | attribute | unchanged | Also importable as `kwik.dependencies.Settings`. |
 | `kwik.dependencies.settings._get_settings` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.sorting_query.Sorting` | attribute | unchanged | Also importable as `kwik.dependencies.Sorting`. |
 | `kwik.dependencies.sorting_query._parse_sorting_query` | function | coroutine | Same identity; now an async def dependency. |
-| `kwik.dependencies.token.AuthSessions` | attribute | unchanged | Also importable as `kwik.dependencies.AuthSessions`. |
+| `kwik.dependencies.token.AuthSessions` | attribute | unchanged | The store is an async store; its methods are coroutines. Also importable as `kwik.dependencies.AuthSessions`. |
 | `kwik.dependencies.token._bearer_payload` | function | new | Decodes the bearer token and checks its auth session once per request; never raises. |
 | `kwik.dependencies.token._bearer_token` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.token._get_auth_session_store` | function | coroutine | Same identity; now an async def dependency that also takes the request, the session and the settings. |
@@ -216,7 +217,7 @@ importable as* works at those paths too, including the paths of the instances `c
 | `kwik.settings.UploadSettings` | class | unchanged | Bases: `pydantic_settings.main.BaseSettings`. |
 | `kwik.settings.redacted_settings_dump` | function | unchanged |  |
 | `kwik.testing` | module | unchanged |  |
-| `kwik.testing.client.IdentityAwareTestClient` | class | retyped | Wraps the async client the client fixture yields. Also importable as `kwik.testing.IdentityAwareTestClient`. |
+| `kwik.testing.client.IdentityAwareTestClient` | class | retyped | Wraps the async client the client fixture yields; the password-form login fallback is removed, tokens come from token_for. Also importable as `kwik.testing.IdentityAwareTestClient`. |
 | `kwik.testing.client.IdentityAwareTestClient.clear_token_cache` | method | unchanged | Also importable as `kwik.testing.IdentityAwareTestClient.clear_token_cache`. |
 | `kwik.testing.client.IdentityAwareTestClient.delete_as` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.delete_as`. |
 | `kwik.testing.client.IdentityAwareTestClient.get_as` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.get_as`. |
@@ -369,4 +370,5 @@ importable as* works at those paths too, including the paths of the instances `c
 | `AsyncSession` | `scalars` | yes | no |
 | `AsyncSession` | `stream` | yes | no |
 | `AsyncSession` | `stream_scalars` | yes | no |
+
 <!-- api-table:end -->

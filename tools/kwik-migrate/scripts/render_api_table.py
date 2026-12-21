@@ -133,20 +133,23 @@ def extract(page: Path) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Rewrite the section of the handbook page, or with `--check` report drift through the exit status."""
+    """Rewrite the section of the handbook page, or with `--check` report any difference through the exit status."""
     parser = argparse.ArgumentParser(description="Render the kwik 2.0 API table into the handbook page.")
     parser.add_argument("--check", action="store_true", help="exit 1 when the page differs from the table")
+    parser.add_argument("--table", type=Path, default=TABLE_PATH, help="the API table (default: the packaged one)")
+    parser.add_argument("--page", type=Path, default=HANDBOOK_PAGE, help="the handbook page to rewrite")
     arguments = parser.parse_args(argv)
 
-    rendered = render(load_table())
-    text = HANDBOOK_PAGE.read_text(encoding="utf-8")
-    before, section, after = split_page(text)
-    if section.strip("\n") == rendered:
+    rendered = render(load_table(arguments.table))
+    text = arguments.page.read_text(encoding="utf-8")
+    before, _, after = split_page(text)
+    expected = f"{before}\n\n{rendered}\n\n{after}"
+    if text == expected:
         return 0
     if arguments.check:
-        print(f"{HANDBOOK_PAGE} is out of date: run tools/kwik-migrate/scripts/render_api_table.py", file=sys.stderr)
+        print(f"{arguments.page} is out of date: run tools/kwik-migrate/scripts/render_api_table.py", file=sys.stderr)
         return 1
-    HANDBOOK_PAGE.write_text(f"{before}\n\n{rendered}\n\n{after}", encoding="utf-8")
+    arguments.page.write_text(expected, encoding="utf-8")
     return 0
 
 

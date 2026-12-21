@@ -4,10 +4,15 @@
 # tools/kwik-migrate/scripts/render_api_table.py. Names are dotted paths in the module that defines them (methods as
 # Class.method); `aliases` lists every other public path, instance paths included.
 #
+# A class row has the fate of the class itself: `retyped` when its constructor, attributes or bases change type, `new` or
+# `removed` when the class does; otherwise `unchanged`. Methods that become coroutines are `method` rows of their own
+# (the methods of a protocol are in its [[protocol]] row).
+#
 # [[symbol]]      kind: function | method | class | instance | attribute | module | fixture
 #                 fate: coroutine | unchanged | renamed | retyped | removed | new
 # [[protocol]]    a protocol an application implements; `methods` are the ones 2.0 makes coroutines.
 # [[fixture]]     pytest fixtures of kwik.testing.fixtures: scope, whether the fixture is async, the type of its value.
+#                 Each also has a `kind = "fixture"` symbol row with the same fate, which holds its import paths.
 # [[asyncsession]] one row per public method AsyncSession, AsyncEngine and AsyncConnection define; `hand` marks a value
 #                 corrected by hand, which tests/test_api_table.py does not check against SQLAlchemy.
 
@@ -274,7 +279,7 @@ note = ""
 [[symbol]]
 name = "kwik.auth.store.AuthSessionStore"
 kind = "class"
-fate = "retyped"
+fate = "unchanged"
 aliases = ["kwik.auth.AuthSessionStore"]
 instance_of = ""
 bases = []
@@ -477,7 +482,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "Context over an AsyncSession"
 
 [[symbol]]
 name = "kwik.crud.context.NoUserCtx"
@@ -490,7 +495,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "Context over an AsyncSession"
 
 [[symbol]]
 name = "kwik.crud.context.UserCtx"
@@ -503,7 +508,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "Context over an AsyncSession"
 
 [[symbol]]
 name = "kwik.crud.permissions.CRUDPermission"
@@ -1127,7 +1132,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "Context over an AsyncSession"
 
 [[symbol]]
 name = "kwik.dependencies.api_key._verify_api_key"
@@ -1153,7 +1158,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "Context over an AsyncSession"
 
 [[symbol]]
 name = "kwik.dependencies.context.UserContext"
@@ -1166,7 +1171,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "Context over an AsyncSession"
 
 [[symbol]]
 name = "kwik.dependencies.context._get_no_user_context"
@@ -1327,7 +1332,7 @@ note = "Annotated AsyncSession"
 [[symbol]]
 name = "kwik.dependencies.session._commit_session"
 kind = "function"
-fate = "coroutine"
+fate = "retyped"
 aliases = []
 instance_of = ""
 bases = []
@@ -1335,12 +1340,12 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Now an async generator dependency; commits after the endpoint returns"
+note = "Async generator dependency; not awaited"
 
 [[symbol]]
 name = "kwik.dependencies.session._get_session"
 kind = "function"
-fate = "coroutine"
+fate = "retyped"
 aliases = []
 instance_of = ""
 bases = []
@@ -1348,7 +1353,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Now an async generator dependency; yields an AsyncSession"
+note = "Async generator dependency that yields an AsyncSession; not awaited"
 
 [[symbol]]
 name = "kwik.dependencies.settings.Settings"
@@ -1413,7 +1418,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "The store is an async store; its methods are coroutines"
 
 [[symbol]]
 name = "kwik.dependencies.token._bearer_payload"
@@ -2427,7 +2432,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Wraps the async client the client fixture yields"
+note = "Wraps the async client the client fixture yields; the password-form login fallback is removed, tokens come from token_for"
 
 [[symbol]]
 name = "kwik.testing.client.IdentityAwareTestClient.clear_token_cache"
