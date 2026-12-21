@@ -1,0 +1,256 @@
+"""Tests for the ``session.query`` chain matcher."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import libcst
+import pytest
+from kwik_migrate.prepare.query_match import Chain, match_chains
+from kwik_migrate.report import Entry
+from libcst.metadata import MetadataWrapper
+
+PATH = Path("m.py")
+EXPECTED_LINE = 2
+EXPECTED_METHODS = ["filter", "order_by"]
+
+
+def _match(source: str) -> list[Chain | Entry]:
+    return match_chains(MetadataWrapper(libcst.parse_module(source + "\n")), path=PATH)
+
+
+def _codes(source: str) -> list[str]:
+    return [r.code for r in _match(source) if isinstance(r, Entry)]
+
+
+def _chains(source: str) -> list[Chain]:
+    return [r for r in _match(source) if isinstance(r, Chain)]
+
+
+@pytest.mark.parametrize(
+    ("source", "kind", "terminator"),
+    [
+        ("session.query(A).filter(A.x == 1).all()", "entity", "all"),
+        ("session.query(A, B).join(B).all()", "row", "all"),
+        ("session.query(A.id).first()", "column", "first"),
+        ("for a in session.query(A).order_by(A.id):\n    pass", "entity", None),
+        ("[a for a in context.session.query(A)]", "entity", None),
+    ],
+)
+def test_chains_classified(source: str, kind: str, terminator: str | None) -> None:
+    """Chains classified."""
+    [chain] = _match(source)
+    assert isinstance(chain, Chain)
+    assert (chain.kind, chain.terminator) == (kind, terminator)
+
+
+@pytest.mark.parametrize(
+    ("source", "code"),
+    [
+        ("q = session.query(A)\nq.all()", "QY010"),
+        ("session.query(A).with_entities(A.id).all()", "QY011"),
+        ("session.query(model).all()", "QY012"),
+        ("session.query(A, B.id).all()", "QY012"),
+        ("self.api.query(A).all()", "QY013"),
+        ("def f(q: Query[A]) -> None: ...", "QY014"),
+        ("session.query(A).join(B).filter_by(x=1).all()", "QY016"),
+    ],
+)
+def test_reported(source: str, code: str) -> None:
+    """Reported."""
+    assert code in _codes(source)
+
+
+def test_pandas_query_ignored() -> None:
+    """Pandas query ignored."""
+    assert _match('df.query("a > 1")') == []
+
+
+def test_non_session_receiver_with_non_entity_argument_ignored() -> None:
+    """Non session receiver with non entity argument ignored."""
+    assert _match("client.query(text)") == []
+    assert _match("client.query()") == []
+
+
+@pytest.mark.parametrize("receiver", ["session", "db", "db_session", "self.session", "ctx.session", "self.db"])
+def test_session_receivers(receiver: str) -> None:
+    """Session receivers."""
+    [chain] = _chains(f"{receiver}.query(A).all()")
+    assert chain.kind == "entity"
+
+
+def test_annotated_session_parameter_is_a_session() -> None:
+    """Annotated session parameter is a session."""
+    source = "def f(s: Session) -> None:\n    s.query(A).all()"
+    assert len(_chains(source)) == 1
+    source = "def f(s: sqlalchemy.orm.Session) -> None:\n    s.query(A).all()"
+    assert len(_chains(source)) == 1
+
+
+def test_unannotated_parameter_is_not_a_session() -> None:
+    """Unannotated parameter is not a session."""
+    source = "def f(s) -> None:\n    s.query(A).all()"
+    assert _chains(source) == []
+    assert _codes(source) == ["QY013"]
+
+
+def test_session_annotation_is_scoped_to_the_function() -> None:
+    """Session annotation is scoped to the function."""
+    source = "def f(s: Session) -> None: ...\n\n\ndef g(s) -> None:\n    s.query(A).all()"
+    assert _chains(source) == []
+
+
+def test_chain_fields() -> None:
+    """Chain fields."""
+    source = "x = 1\nsession.query(A).filter(A.x == 1).order_by(A.id).all()"
+    [chain] = _chains(source)
+    assert chain.line == EXPECTED_LINE
+    assert [name for name, _ in chain.methods] == EXPECTED_METHODS
+    assert chain.context == "call"
+    assert isinstance(chain.node, libcst.Call)
+    assert len(chain.args) == 1
+
+
+def test_contexts() -> None:
+    """Contexts."""
+    assert _chains("for a in session.query(A):\n    pass")[0].context == "for"
+    assert isinstance(_chains("for a in session.query(A):\n    pass")[0].node, libcst.For)
+    assert _chains("[a for a in session.query(A)]")[0].context == "comprehension"
+    assert isinstance(_chains("[a for a in session.query(A)]")[0].node, libcst.CompFor)
+
+
+def test_nodes_belong_to_the_wrapper_module() -> None:
+    """Nodes belong to the wrapper module."""
+    wrapper = MetadataWrapper(libcst.parse_module("session.query(A).all()\n"))
+    [chain] = match_chains(wrapper, path=PATH)
+    assert isinstance(chain, Chain)
+    found = []
+
+    class Finder(libcst.CSTVisitor):
+        def on_visit(self, node: libcst.CSTNode) -> bool:
+            found.append(node is chain.node)
+            return True
+
+    wrapper.module.visit(Finder())
+    assert any(found)
+
+
+@pytest.mark.parametrize("method", ["get", "count", "exists", "one", "one_or_none", "scalar", "first", "all"])
+def test_terminators(method: str) -> None:
+    """Terminators."""
+    [chain] = _chains(f"session.query(A).{method}()")
+    assert chain.terminator == method
+
+
+@pytest.mark.parametrize("method", ["update", "delete"])
+def test_bulk_terminators(method: str) -> None:
+    """Bulk terminators."""
+    [chain] = _chains(f"session.query(A).filter(A.id == 1).{method}()")
+    assert chain.terminator == method
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f():\n    return session.query(A).filter(A.x == 1)",
+        "foo(session.query(A))",
+        "x = [session.query(A)]",
+        "A.id.in_(session.query(B.id))",
+    ],
+)
+def test_unterminated(source: str) -> None:
+    """Unterminated."""
+    assert _codes(source) == ["QY010"]
+    assert _chains(source) == []
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "with_entities(A.id)",
+        "from_self()",
+        "yield_per(10)",
+        "subquery()",
+        "scalar_subquery()",
+        "with_for_update()",
+        "execution_options(x=1)",
+        "select_from(A)",
+        "union(B)",
+    ],
+)
+def test_unsupported_methods_named(method: str) -> None:
+    """Unsupported methods named."""
+    results = _match(f"session.query(A).{method}")
+    [entry] = results
+    assert isinstance(entry, Entry)
+    assert entry.code == "QY011"
+    assert method.split("(", maxsplit=1)[0] in entry.message
+    assert entry.severity == "edit"
+
+
+def test_slicing_is_unsupported() -> None:
+    """Slicing is unsupported."""
+    [entry] = _match("session.query(A).order_by(A.id)[0:10]")
+    assert isinstance(entry, Entry)
+    assert entry.code == "QY011"
+    assert "slicing" in entry.message
+
+
+def test_unsupported_method_on_nested_query_does_not_hide_outer_chain() -> None:
+    """Unsupported method on nested query does not hide outer chain."""
+    source = "session.query(A).filter(A.id.in_(session.query(B.id).subquery())).all()"
+    assert len(_chains(source)) == 1
+    assert _codes(source) == ["QY011"]
+
+
+def test_model_attribute_is_undecidable_not_a_column() -> None:
+    """Model attribute is undecidable not a column."""
+    assert _codes("session.query(self.model).all()") == ["QY012"]
+
+
+def test_lower_case_alias_of_a_class_is_an_entity() -> None:
+    """Lower case alias of a class is an entity."""
+    [chain] = _chains("model = A\nsession.query(model).all()")
+    assert chain.kind == "entity"
+
+
+def test_name_bound_to_a_column_is_a_column() -> None:
+    """Name bound to a column is a column."""
+    [chain] = _chains("Col = A.id\nsession.query(Col).all()")
+    assert chain.kind == "column"
+    assert _codes("Col = A.id\nsession.query(A, Col).all()") == ["QY012"]
+
+
+def test_qualified_entity_and_function_columns() -> None:
+    """Qualified entity and function columns."""
+    assert _chains("session.query(models.A).all()")[0].kind == "entity"
+    assert _chains("session.query(func.count(A.id)).scalar()")[0].kind == "column"
+    assert _chains("session.query(A.id.label('i'), A.name).all()")[0].kind == "column"
+
+
+def test_unknown_call_argument_is_undecidable() -> None:
+    """Unknown call argument is undecidable."""
+    assert _codes("session.query(aliased(A)).all()") == ["QY012"]
+    assert _codes("session.query().all()") == ["QY012"]
+    assert _codes("session.query(*models).all()") == ["QY012"]
+
+
+@pytest.mark.parametrize("annotation", ["Query[A]", "orm.Query[A]", "Optional[Query[A]]", "Query[A] | None"])
+def test_query_annotations(annotation: str) -> None:
+    """Query annotations."""
+    assert _codes(f"def f(q: {annotation}) -> None: ...") == ["QY014"]
+    assert _codes(f"def f() -> {annotation}: ...") == ["QY014"]
+
+
+def test_filter_by_before_join_is_fine() -> None:
+    """Filter by before join is fine."""
+    [chain] = _chains("session.query(A).filter_by(x=1).join(B).all()")
+    assert chain.terminator == "all"
+    assert _codes("session.query(A).outerjoin(B).filter_by(x=1).all()") == ["QY016"]
+
+
+def test_entries_carry_path_line_and_severity() -> None:
+    """Entries carry path line and severity."""
+    [entry] = _match("x = 1\nself.api.query(A).all()")
+    assert isinstance(entry, Entry)
+    assert (entry.path, entry.line, entry.severity) == (PATH, EXPECTED_LINE, "review")
