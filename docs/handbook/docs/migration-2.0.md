@@ -16,7 +16,7 @@ The **2.0** column gives the fate of a name:
 | Fate | Meaning |
 |---|---|
 | coroutine | The call returns a coroutine and must be awaited. For a dependency, it is now an `async def` with the same identity. |
-| unchanged | Same name, same use. |
+| unchanged | Same name, same use. A class stays unchanged when only its methods become coroutines; those methods have rows of their own. |
 | renamed | Same function under a new name, given as the replacement. |
 | retyped | Same name, but the type it takes or returns changed. |
 | removed | Gone in 2.0. |
