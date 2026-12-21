@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from sqlalchemy import insert, select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import selectinload, undefer
 
 from kwik._next.crud import Context, crud_roles, crud_users
 from kwik.core.enum import Permissions
@@ -29,22 +29,22 @@ ADMIN_ROLE = "admin"
 
 
 async def load_user(session: AsyncSession, user_id: int) -> User:
-    """Load the user with its roles and their permissions, replacing whatever the session holds for it."""
+    """Load the user with its roles, their permissions and user counts, replacing whatever the session holds for it."""
     statement = (
         select(User)
         .where(User.id == user_id)
-        .options(selectinload(User.roles).selectinload(Role.permissions))
+        .options(selectinload(User.roles).options(selectinload(Role.permissions), undefer(Role.user_count)))
         .execution_options(populate_existing=True)
     )
     return (await session.scalars(statement)).one()
 
 
 async def load_role(session: AsyncSession, role_id: int) -> Role:
-    """Load the role with its permissions, replacing whatever the session holds for it."""
+    """Load the role with its permissions and its user count, replacing whatever the session holds for it."""
     statement = (
         select(Role)
         .where(Role.id == role_id)
-        .options(selectinload(Role.permissions))
+        .options(selectinload(Role.permissions), undefer(Role.user_count))
         .execution_options(populate_existing=True)
     )
     return (await session.scalars(statement)).one()

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+from sqlalchemy.exc import MultipleResultsFound
 
 from kwik._next.crud import crud_roles, crud_users
 from kwik.core.enum import Permissions
@@ -802,3 +803,12 @@ class TestRoleCRUD:
         active_z_idx = active_names.index("active_z")
         active_a_idx = active_names.index("active_a")
         assert active_z_idx < active_a_idx
+
+
+async def test_get_by_name_with_two_roles_of_the_name_raises(role_factory: RoleFactory, admin_context: UserCtx) -> None:
+    """Role names are not unique; a name two roles share is refused as 1.x refuses it."""
+    await role_factory(name="shared_name")
+    await role_factory(name="shared_name")
+
+    with pytest.raises(MultipleResultsFound):
+        await crud_roles.get_by_name(name="shared_name", context=admin_context)

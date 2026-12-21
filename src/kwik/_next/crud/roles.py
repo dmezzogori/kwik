@@ -3,8 +3,9 @@ CRUD operations for roles database entities.
 
 Every operation that touches the database is a coroutine, and nothing is loaded implicitly. The users and the
 permissions of a role are read with `get_users_with` and `get_permissions_assigned_to`, which query through the
-context's session. An operation that adds or removes a role's users or permissions returns the role reloaded with
-``select_options``, so its ``user_count`` is current, and loads again every collection of the role, users and
+context's session. Every read that returns roles gives each its current ``user_count`` with the same statement, even
+for a role the session already holds, without unloading what else it has loaded. An operation that adds or removes a
+role's users or permissions returns the role reloaded, and loads again every collection of the role, users and
 permissions involved that the session holds loaded, so none of them is left stale; a collection that is not loaded
 stays unloaded.
 """
@@ -13,29 +14,20 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar
 
-from sqlalchemy import inspect, or_, select
-from sqlalchemy.orm import undefer
+from sqlalchemy import inspect, literal, or_, select
 
 from kwik.models import Permission, Role, RolePermission, User, UserRole
 from kwik.schemas import RoleDefinition, RoleUpdate
 
+from ._loading import one_or_none, reload_loaded, roles_with_user_count
 from .autocrud import AutoCRUD
 from .context import UserCtx
 
 if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
-    from sqlalchemy.sql.base import ExecutableOption
-
-    from kwik.models.base import Base
+    from sqlalchemy import Select
 
 # The collections of a role that an assignment or a removal can leave stale.
 _ROLE_COLLECTIONS = ("users", "permissions")
-
-
-async def _reload_loaded(session: AsyncSession, instance: Base, attribute: str) -> None:
-    """Load `attribute` of `instance` again when the session holds the instance with the attribute loaded."""
-    if instance in session and attribute not in inspect(instance).unloaded:
-        await session.refresh(instance, [attribute])
 
 
 class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
@@ -44,15 +36,29 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
     # Expose only safe/public fields for list filtering/sorting
     list_allowed_fields: ClassVar[set[str]] = {"id", "name", "is_active"}
 
-    # Role reads serialize ``RoleProfile.user_count``; the column property is
-    # deferred at the model level, so undefer it on the CRUD read paths.
-    select_options: ClassVar[tuple[ExecutableOption, ...]] = (undefer(Role.user_count),)
+    # Role reads serialize ``RoleProfile.user_count``, a column property deferred at the model level. Every select of
+    # roles the class runs goes through `_all`, which selects the current count next to each role, so no
+    # ``select_options`` are needed for it.
+
+    async def _all(self, statement: Select[tuple[Role]], context: UserCtx) -> list[Role]:
+        """Run `statement`, a select of roles, and return each role once, with its current ``user_count`` loaded."""
+        return await roles_with_user_count(context.session, statement)
+
+    async def _get(self, entity_id: int, context: UserCtx) -> Role | None:
+        """
+        Read the role with ID `entity_id`, with its current ``user_count`` loaded, in one query.
+
+        `get` reads through it. The role is selected even when the session holds it, so the count is current; what
+        else it has loaded stays as it was. ``select_options`` apply to the select.
+        """
+        statement = select(Role).where(Role.id == literal(entity_id, Role.id.type)).options(*self.select_options)
+        return one_or_none(await self._all(statement, context))
 
     async def _reload_role(self, role: Role, context: UserCtx) -> Role:
         """
-        Return `role` reloaded with ``select_options``, and with the collections it had loaded loaded again.
+        Return `role` reloaded, and with the collections it had loaded loaded again.
 
-        The reload refreshes the role's columns, ``user_count`` included, and unloads its collections; the ones it had
+        The reload refreshes the role's columns and its ``user_count``, and unloads its collections; the ones it had
         loaded are then refreshed, which leaves the users and permissions they hold as they were. The collections the
         role had not loaded stay unloaded.
         """
@@ -63,19 +69,19 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
         return reloaded
 
     async def get_by_name(self, *, name: str, context: UserCtx) -> Role | None:
-        """Get role by name, with ``select_options`` loaded."""
+        """Get role by name, with its current ``user_count`` loaded."""
         stmt = select(Role).where(Role.name == name).options(*self.select_options)
-        return (await context.session.scalars(stmt)).unique().one_or_none()
+        return one_or_none(await self._all(stmt, context))
 
     async def get_users_with(self, *, role: Role, context: UserCtx) -> list[User]:
-        """Get all users associated with a specific role, in assignment order, in one query."""
+        """Get all users associated with a specific role, each once, in assignment order, in one query."""
         stmt = (
             select(User)
             .join(UserRole, UserRole.user_id == User.id)
             .where(UserRole.role_id == role.id)
             .order_by(UserRole.id)
         )
-        return list((await context.session.scalars(stmt)).all())
+        return list((await context.session.scalars(stmt)).unique().all())
 
     async def get_users_without(self, *, role_id: int, context: UserCtx) -> list[User]:
         """Get all users not involved in the given role, including users with no role."""
@@ -87,14 +93,14 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
         return list((await context.session.scalars(stmt)).all())
 
     async def get_permissions_assigned_to(self, *, role: Role, context: UserCtx) -> list[Permission]:
-        """Get all permissions assigned to a specific role, in assignment order, in one query."""
+        """Get all permissions assigned to a specific role, each once, in assignment order, in one query."""
         stmt = (
             select(Permission)
             .join(RolePermission, RolePermission.permission_id == Permission.id)
             .where(RolePermission.role_id == role.id)
             .order_by(RolePermission.id)
         )
-        return list((await context.session.scalars(stmt)).all())
+        return list((await context.session.scalars(stmt)).unique().all())
 
     async def get_permissions_assignable_to(self, *, role: Role, context: UserCtx) -> list[Permission]:
         """Get all permissions not assigned to the specified role."""
@@ -114,7 +120,7 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
         await context.session.flush()
         for obj in list(context.session.identity_map.values()):
             if isinstance(obj, User) and inspect(obj).identity[0] in removed_user_ids:
-                await _reload_loaded(context.session, obj, "roles")
+                await reload_loaded(context.session, obj, "roles")
         return await self._reload_role(role, context)
 
     async def assign_permission(self, *, role: Role, permission: Permission, context: UserCtx) -> Role:
@@ -135,7 +141,7 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
             )
             context.session.add(role_permission)
             await context.session.flush()
-            await _reload_loaded(context.session, permission, "roles")
+            await reload_loaded(context.session, permission, "roles")
 
         return await self._reload_role(role, context)
 
@@ -151,12 +157,17 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
         if association is not None:
             await context.session.delete(association)
             await context.session.flush()
-            await _reload_loaded(context.session, permission, "roles")
+            await reload_loaded(context.session, permission, "roles")
 
         return await self._reload_role(role, context)
 
     async def assign_user(self, *, role: Role, user: User, context: UserCtx) -> Role:
-        """Assign a user to a role. Idempotent operation."""
+        """
+        Assign a user to a role. Idempotent operation.
+
+        When the user has its ``roles`` loaded they are loaded again, and gain the role as the session holds it: a role
+        whose ``permissions`` are not loaded leaves ``user.permissions`` raising until they are.
+        """
         # Check if association already exists
         stmt = select(UserRole).where(
             UserRole.role_id == role.id,
@@ -173,7 +184,7 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
             )
             context.session.add(user_role)
             await context.session.flush()
-            await _reload_loaded(context.session, user, "roles")
+            await reload_loaded(context.session, user, "roles")
 
         return await self._reload_role(role, context)
 
@@ -189,7 +200,7 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
         if association is not None:
             await context.session.delete(association)
             await context.session.flush()
-            await _reload_loaded(context.session, user, "roles")
+            await reload_loaded(context.session, user, "roles")
 
         return await self._reload_role(role, context)
 
@@ -204,7 +215,7 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
         await context.session.flush()
         for obj in list(context.session.identity_map.values()):
             if isinstance(obj, Permission) and inspect(obj).identity[0] in removed_permission_ids:
-                await _reload_loaded(context.session, obj, "roles")
+                await reload_loaded(context.session, obj, "roles")
         return await self._reload_role(role, context)
 
 

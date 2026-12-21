@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 from kwik._security_core import check_password
 from kwik.core.enum import Permissions
 from kwik.models import Role, RolePermission, User, UserRole
+from kwik.schemas import RoleProfile
 
 if TYPE_CHECKING:
     from kwik._next.crud import UserCtx
@@ -88,6 +89,7 @@ class TestUserFactory:
         assert [role.name for role in _user.roles] == [ADMIN_ROLE]
         role = _user.roles[0]
         assert role.creator_user_id == admin_context.user.id
+        assert RoleProfile.model_validate(role).user_count == ONE_ASSIGNMENT
         assert {permission.name for permission in role.permissions} == {member.value for member in Permissions}
         link_creators = await admin_context.session.scalars(
             select(UserRole.creator_user_id).where(UserRole.user_id == _user.id)
@@ -196,6 +198,8 @@ class TestRoleFactory:
         assert _role.is_active is False
         assert sorted(permission.name for permission in _role.permissions) == ["posts:read", "posts:write"]
         assert _role.creator_user_id == admin_context.user.id
+        # The role comes with its user count loaded, so it serializes as a role profile.
+        assert RoleProfile.model_validate(_role).user_count == 0
         link_creators = await admin_context.session.scalars(
             select(RolePermission.creator_user_id).where(RolePermission.role_id == _role.id)
         )

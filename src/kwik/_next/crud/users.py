@@ -11,13 +11,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, ClassVar
 
 from sqlalchemy import distinct, func, select
-from sqlalchemy.orm import undefer
 
 from kwik._security_core import burn_password_check_async, check_password, hash_password
 from kwik.exceptions import AuthenticationFailedError, InactiveUserError, UserNotFoundError
 from kwik.models import Permission, Role, RolePermission, User, UserRole
 from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
 
+from ._loading import roles_with_user_count
 from .autocrud import AutoCRUD
 from .context import MaybeUserCtx
 
@@ -195,7 +195,7 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         """
         Get the roles the user holds: the active roles assigned to them, in assignment order.
 
-        One query, which also loads each role's deferred ``user_count``, so the roles serialize as role profiles.
+        One query, which also loads each role's current ``user_count``, so the roles serialize as role profiles.
         A deactivated role is held by no one. ``user.roles`` stays the raw
         assignment list, for screens that manage assignments.
         """
@@ -204,9 +204,8 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
             .join(UserRole, UserRole.role_id == Role.id)
             .where(UserRole.user_id == user.id, Role.is_active.is_(True))
             .order_by(UserRole.id)
-            .options(undefer(Role.user_count))
         )
-        return list((await context.session.scalars(stmt)).all())
+        return await roles_with_user_count(context.session, stmt)
 
 
 crud_users = _CRUDUsers()

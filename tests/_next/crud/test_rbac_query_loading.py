@@ -19,9 +19,9 @@ from sqlalchemy import event, inspect, select
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import selectinload
 
-from kwik._next.crud import crud_roles, crud_users
-from kwik.models import Role, User
-from kwik.schemas import RoleDefinition
+from kwik._next.crud import crud_permissions, crud_roles, crud_users
+from kwik.models import Role, RolePermission, User, UserRole
+from kwik.schemas import RoleDefinition, RoleProfile
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -40,6 +40,10 @@ ROLES_WITH_PERMISSIONS_STATEMENTS = 2
 ONE_STATEMENT = 1
 NO_STATEMENTS = 0
 ONE_HOLDER = 1
+# The statements the count and the page of `get_multi` take.
+PAGE_STATEMENTS = 2
+# The 1.x cap on a plain role load.
+PLAIN_ROLE_LOAD_MAX_STATEMENTS = 10
 USER_COUNT_SQL = "count(users_roles.id)"
 
 
@@ -120,7 +124,7 @@ class TestExplicitRelationshipLoading:
 
         loaded = (await session.scalars(select(User).where(User.id == user.id))).one()
 
-        with pytest.raises(InvalidRequestError):
+        with pytest.raises(InvalidRequestError, match="lazy='raise'"):
             _ = loaded.roles
 
     async def test_role_reads_through_crud_run_one_statement(
@@ -254,6 +258,60 @@ class TestViewonlyCollectionFreshness:
         assert permission.roles == []
         assert role.permissions == []
 
+    async def test_remove_all_users_refreshes_cached_user_roles(
+        self,
+        user_factory: UserFactory,
+        role_factory: RoleFactory,
+        admin_context: UserCtx,
+    ) -> None:
+        """A roles collection loaded before ``remove_all_users`` no longer contains the role."""
+        role = await role_factory(name="emptied_role")
+        user = await user_factory(name="emptieduser")
+        await crud_roles.assign_user(role=role, user=user, context=admin_context)
+        assert "emptied_role" in [r.name for r in user.roles]  # the collection is loaded
+
+        await crud_roles.remove_all_users(role=role, context=admin_context)
+
+        assert "emptied_role" not in [r.name for r in user.roles]
+
+    async def test_remove_user_refreshes_cached_role_users(
+        self,
+        user_factory: UserFactory,
+        role_factory: RoleFactory,
+        admin_context: UserCtx,
+    ) -> None:
+        """A users collection loaded before ``remove_user`` no longer contains the member."""
+        user = await user_factory(name="leavinguser")
+        role = await role_factory(name="left_role")
+        await crud_roles.assign_user(role=role, user=user, context=admin_context)
+        await admin_context.session.refresh(role, ["users"])  # load the collection
+        assert user.id in [u.id for u in role.users]
+
+        await crud_roles.remove_user(role=role, user=user, context=admin_context)
+
+        assert user.id not in [u.id for u in role.users]
+
+    async def test_purge_and_delete_of_a_permission_refresh_cached_collections(
+        self,
+        role_factory: RoleFactory,
+        admin_context: UserCtx,
+    ) -> None:
+        """``purge_all_roles`` and ``delete`` leave no loaded collection listing the removed side."""
+        role = await role_factory(name="purged_role", permissions=["docs:purge", "docs:delete"])
+        purged = next(p for p in role.permissions if p.name == "docs:purge")
+        deleted = next(p for p in role.permissions if p.name == "docs:delete")
+        await admin_context.session.refresh(purged, ["roles"])  # load the collection
+        assert [r.id for r in purged.roles] == [role.id]
+
+        await crud_permissions.purge_all_roles(permission_id=purged.id, context=admin_context)
+
+        assert purged.roles == []
+        assert [p.name for p in role.permissions] == ["docs:delete"]
+
+        await crud_permissions.delete(entity_id=deleted.id, context=admin_context)
+
+        assert role.permissions == []
+
 
 class TestQueryBasedPermissionCheck:
     """has_permissions must run in a single query, independent of ORM cache state."""
@@ -335,13 +393,16 @@ class TestDeferredUserCount:
         self,
         role_factory: RoleFactory,
         session: KwikAsyncSession,
+        count_statements: Callable[[], int],
     ) -> None:
         """Loading roles outside the roles CRUD does not pay the correlated count subquery."""
         await role_factory(name="uncounted_role")
         session.expunge_all()
 
+        before = count_statements()
         with _captured_statements(session) as statements:
             roles = (await session.scalars(select(Role).where(Role.name == "uncounted_role"))).all()
+        assert count_statements() - before <= PLAIN_ROLE_LOAD_MAX_STATEMENTS
 
         assert statements
         assert not any(USER_COUNT_SQL in stmt.lower() for stmt in statements)
@@ -385,3 +446,109 @@ class TestDeferredUserCount:
         assert count_statements() - before == NO_STATEMENTS
 
         assert all(count >= 0 for count in counts)
+
+
+class TestFreshUserCount:
+    """Every read that returns roles gives their current user count, whatever the session held, in one statement."""
+
+    async def test_role_reads_return_the_current_user_count(
+        self,
+        user_factory: UserFactory,
+        permission_factory: PermissionFactory,
+        admin_context: UserCtx,
+        count_statements: Callable[[], int],
+    ) -> None:
+        """
+        A role the session holds with a count loaded reads back with the current count after a direct assignment.
+
+        Each read gives the count in the statements it already takes, and leaves the collections the role has loaded
+        as they were.
+        """
+        session = admin_context.session
+        role = await crud_roles.create(obj_in=RoleDefinition(name="fresh_count", is_active=True), context=admin_context)
+        assert role.user_count == 0
+        permission = await permission_factory(name="docs:count")
+        other_permission = await permission_factory(name="docs:other")
+        await crud_roles.assign_permission(role=role, permission=permission, context=admin_context)
+        await session.refresh(role, ["permissions"])  # a loaded collection the reads must leave alone
+        holders = 0
+
+        async def assign_directly() -> User:
+            nonlocal holders
+            holders += 1
+            user = await user_factory(name=f"countuser{holders}")
+            session.add(UserRole(user_id=user.id, role_id=role.id, creator_user_id=admin_context.user.id))
+            await session.flush()
+            return user
+
+        await assign_directly()
+        before = count_statements()
+        assert await crud_roles.get(entity_id=role.id, context=admin_context) is role
+        assert count_statements() - before == ONE_STATEMENT
+        assert role.user_count == holders
+
+        await assign_directly()
+        before = count_statements()
+        assert await crud_roles.get_by_name(name="fresh_count", context=admin_context) is role
+        assert count_statements() - before == ONE_STATEMENT
+        assert role.user_count == holders
+
+        await assign_directly()
+        before = count_statements()
+        _, page = await crud_roles.get_multi(name="fresh_count", context=admin_context)
+        assert count_statements() - before == PAGE_STATEMENTS
+        assert [(r.id, r.user_count) for r in page] == [(role.id, holders)]
+
+        await assign_directly()
+        found = await crud_roles.create_if_not_exist(
+            obj_in=RoleDefinition(name="fresh_count", is_active=True),
+            filters={"name": "fresh_count"},
+            context=admin_context,
+        )
+        assert (found.id, found.user_count) == (role.id, holders)
+
+        await assign_directly()
+        before = count_statements()
+        assigned = await crud_permissions.get_roles_assigned_to(permission=permission, context=admin_context)
+        assert count_statements() - before == ONE_STATEMENT
+        assert [(r.id, r.user_count) for r in assigned] == [(role.id, holders)]
+
+        await assign_directly()
+        before = count_statements()
+        assignable = await crud_permissions.get_roles_assignable_to(permission=other_permission, context=admin_context)
+        assert count_statements() - before == ONE_STATEMENT
+        assert next(r for r in assignable if r.id == role.id).user_count == holders
+
+        user = await assign_directly()
+        before = count_statements()
+        held = await crud_users.get_roles(user=user, context=admin_context)
+        assert count_statements() - before == ONE_STATEMENT
+        assert RoleProfile.model_validate(held[0]).user_count == holders
+
+        assert "permissions" not in inspect(role).unloaded
+        assert [p.name for p in role.permissions] == ["docs:count"]
+
+    async def test_role_reads_list_each_object_once_with_duplicate_links(
+        self,
+        user_factory: UserFactory,
+        role_factory: RoleFactory,
+        admin_context: UserCtx,
+    ) -> None:
+        """Two link rows for the same pair do not return an object twice."""
+        session = admin_context.session
+        role = await role_factory(name="doubled_role", permissions=["docs:double"])
+        permission = role.permissions[0]
+        user = await user_factory(name="doubleduser")
+        session.add_all(
+            [UserRole(user_id=user.id, role_id=role.id, creator_user_id=admin_context.user.id) for _ in range(2)]
+        )
+        session.add(RolePermission(role_id=role.id, permission_id=permission.id, creator_user_id=admin_context.user.id))
+        await session.flush()
+
+        assert [u.id for u in await crud_roles.get_users_with(role=role, context=admin_context)] == [user.id]
+        assert [p.id for p in await crud_roles.get_permissions_assigned_to(role=role, context=admin_context)] == [
+            permission.id
+        ]
+        assert [
+            r.id for r in await crud_permissions.get_roles_assigned_to(permission=permission, context=admin_context)
+        ] == [role.id]

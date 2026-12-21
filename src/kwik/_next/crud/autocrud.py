@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, ClassVar, get_args
 
 from pydantic import BaseModel
 from sqlalchemy import func, inspect, literal, select
+from sqlalchemy.exc import NoResultFound
 
 from kwik.crud._query import (
     _SENSITIVE_COLUMN_NAME_PARTS,
@@ -23,6 +24,7 @@ from kwik.crud._query import (
 from kwik.exceptions import DuplicatedEntityError, EntityNotFoundError
 from kwik.models import Base
 
+from ._loading import one_or_none
 from .context import Context, UserCtx
 
 if TYPE_CHECKING:
@@ -119,11 +121,24 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """Return the error for an entity ID that no row has."""
         return EntityNotFoundError(detail=f"Entity [{self.model.__tablename__}] with id={entity_id} does not exist")
 
+    async def _all(self, statement: Select[tuple[ModelType]], context: Ctx) -> list[ModelType]:
+        """
+        Run `statement`, a select of the model's rows, and return each row's object once.
+
+        Every select of whole rows the class runs goes through it, so a subclass can override it to load what the
+        objects need with the same statement.
+        """
+        return list((await context.session.scalars(statement)).unique().all())
+
     async def _reload(self, db_obj: ModelType, context: Ctx) -> ModelType:
         """Reload a flushed object with `select_options`, loading its database-generated columns."""
         identity = inspect(db_obj).identity  # set by the flush
         statement = self._reload_statement(identity)  # type: ignore[arg-type]
-        return (await context.session.scalars(statement)).unique().one()
+        reloaded = one_or_none(await self._all(statement, context))
+        if reloaded is None:
+            msg = "No row was found when one was required"
+            raise NoResultFound(msg)
+        return reloaded
 
     async def get(self, *, entity_id: PkType, context: Ctx) -> ModelType | None:
         """
@@ -133,12 +148,17 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         row is selected with the options and ``populate_existing``: the options load what a held object has not
         loaded, and ``populate_existing`` refreshes what it has, so the object matches the row. With autoflush on, the
         held object's pending changes are flushed first and survive; with autoflush off, the reload overwrites them.
+        A subclass that reads the row another way overrides `_get`.
         """
+        return await self._get(entity_id, context)
+
+    async def _get(self, entity_id: PkType, context: Ctx) -> ModelType | None:
+        """Read the record with primary key `entity_id`, as `get` describes."""
         if not self.select_options:
             return await context.session.get(self.model, entity_id)
         # A composite key is a tuple of its values, as for `AsyncSession.get`.
         statement = self._reload_statement(entity_id if isinstance(entity_id, tuple) else (entity_id,))
-        return (await context.session.scalars(statement)).unique().one_or_none()
+        return one_or_none(await self._all(statement, context))
 
     async def get_multi(
         self,
@@ -183,9 +203,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         # Apply pagination and execute
         stmt = stmt.offset(skip).limit(limit)
-        result = (await context.session.scalars(stmt)).unique().all()
-
-        return count, list(result)
+        return count, await self._all(stmt, context)
 
     async def get_if_exist(self, *, entity_id: PkType, context: Ctx) -> ModelType:
         """Get record by entity ID or raise NotFound exception if it doesn't exist."""
@@ -228,7 +246,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             attribute = getattr(self.model, key)
             stmt = stmt.where(attribute == _coerce_filter_value(attribute, value))
 
-        obj_db: ModelType | None = (await context.session.scalars(stmt)).unique().one_or_none()
+        obj_db: ModelType | None = one_or_none(await self._all(stmt, context))
         if obj_db is None:
             obj_db = await self.create(obj_in=obj_in, context=context)
         elif raise_on_error:

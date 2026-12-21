@@ -9,6 +9,7 @@ import pytest
 
 from kwik._next.testing.scenario import Scenario, ScenarioResult
 from kwik.core.enum import Permissions
+from kwik.schemas import RoleProfile
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
 EDITOR_PERMISSION = "posts:read"
 ADMIN_ROLE = "admin"
 NO_STATEMENTS = 0
+ONE_HOLDER = 1
 
 
 class TestScenarioParameterHandling:
@@ -28,7 +30,7 @@ class TestScenarioParameterHandling:
         """
         Test email auto-generation when email is None.
 
-        This tests line 115 in scenario.py where email is auto-generated
+        This tests the code in scenario.py where email is auto-generated
         from the user's name when email=None.
         """
         scenario = Scenario()
@@ -45,7 +47,7 @@ class TestScenarioParameterHandling:
         """
         Test admin role appending when admin=True.
 
-        This tests line 119 in scenario.py where "admin" role is appended
+        This tests the code in scenario.py where "admin" role is appended
         to the roles list when admin=True.
         """
         scenario = Scenario()
@@ -78,7 +80,7 @@ class TestScenarioParameterHandling:
         """
         Test the with_admin_user convenience method.
 
-        This tests line 159 in scenario.py where the with_admin_user method
+        This tests the code in scenario.py where the with_admin_user method
         creates an admin user with default parameters.
         """
         scenario = Scenario()
@@ -117,7 +119,7 @@ class TestScenarioParameterHandling:
         """
         Test custom permission tracking in with_role.
 
-        This tests line 193 in scenario.py where custom permissions
+        This tests the code in scenario.py where custom permissions
         are added to the _custom_permissions set.
         """
         scenario = Scenario()
@@ -196,7 +198,7 @@ class TestScenarioValidationErrors:
         """
         Test ValueError when admin_user is required but not provided for permissions.
 
-        This tests lines 232-233 in scenario.py where ValueError is raised
+        This tests the code in scenario.py where ValueError is raised
         when admin_user is None but permissions are defined.
         """
         scenario = Scenario().with_role("editor", permissions=["custom:permission"])
@@ -212,7 +214,7 @@ class TestScenarioValidationErrors:
         """
         Test ValueError when admin_user is required but not provided for roles.
 
-        This tests lines 232-233 in scenario.py where ValueError is raised
+        This tests the code in scenario.py where ValueError is raised
         when admin_user is None but roles are defined.
         """
         scenario = Scenario().with_role("basic_role")
@@ -228,7 +230,7 @@ class TestScenarioValidationErrors:
         """
         Test ValueError when admin_user is required but not provided for admin users.
 
-        This tests lines 232-233 in scenario.py where ValueError is raised
+        This tests the code in scenario.py where ValueError is raised
         when admin_user is None but admin users are specified.
         """
         scenario = Scenario().with_user(name="testadmin", admin=True)
@@ -244,7 +246,7 @@ class TestScenarioValidationErrors:
         """
         Test ValueError when admin_user is required but not provided for user role assignments.
 
-        This tests lines 232-233 in scenario.py where ValueError is raised
+        This tests the code in scenario.py where ValueError is raised
         when admin_user is None but users have role assignments.
         """
         scenario = Scenario().with_user(name="testuser", roles=["editor"])
@@ -261,7 +263,7 @@ class TestScenarioValidationErrors:
         """
         Test ValueError when assigning non-existent role to user.
 
-        This tests lines 326-327 in scenario.py where ValueError is raised
+        This tests the code in scenario.py where ValueError is raised
         when trying to assign a role that doesn't exist to a user.
         """
         scenario = Scenario().with_user(name="testuser", roles=["nonexistent_role"])
@@ -282,7 +284,7 @@ class TestScenarioAutoCreationLogic:
         """
         Test automatic admin role creation when admin users exist but no admin role.
 
-        This tests lines 286-289 in scenario.py where an admin role is automatically
+        This tests the code in scenario.py where an admin role is automatically
         created when admin users are specified but no "admin" role exists.
         """
         # Mock the necessary CRUD operations
@@ -332,7 +334,7 @@ class TestScenarioAutoCreationLogic:
         """
         Test that admin role is NOT auto-created when it already exists.
 
-        This verifies that lines 286-289 are only executed when no admin role exists.
+        This verifies that the admin role is created only when no admin role exists.
         """
         # Mock the necessary CRUD operations
         # The CRUD objects are mocks, so the explicit loading of the result is mocked too.
@@ -369,7 +371,7 @@ class TestScenarioAutoCreationLogic:
         """
         Test that admin role is NOT auto-created when no admin users exist.
 
-        This verifies that lines 286-289 are only executed when admin users exist.
+        This verifies that the admin role is created only when admin users exist.
         """
         # Mock the necessary CRUD operations
         # The CRUD objects are mocks, so the explicit loading of the result is mocked too.
@@ -416,10 +418,14 @@ async def test_build_returns_users_and_roles_loaded(
         role.name: {permission.name for permission in role.permissions} for role in result.users["alice"].roles
     }
     editor_permissions = [permission.name for permission in result.roles["editor"].permissions]
+    editor_profile = RoleProfile.model_validate(result.roles["editor"])
+    held_count = result.users["john"].roles[0].user_count
     assert count_statements() - before == NO_STATEMENTS
 
     assert john_roles == {"editor": [EDITOR_PERMISSION]}
     assert alice_roles == {ADMIN_ROLE: {member.value for member in Permissions}}
     assert editor_permissions == [EDITOR_PERMISSION]
+    assert editor_profile.user_count == ONE_HOLDER
+    assert held_count == ONE_HOLDER
     assert result.roles["editor"].creator_user_id == admin_context.user.id
     assert [permission.name for permission in result.permissions.values()] == [EDITOR_PERMISSION]

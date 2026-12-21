@@ -1,0 +1,65 @@
+"""
+Explicit-loading helpers the CRUD classes share.
+
+`roles_with_user_count` reads roles with their current ``user_count``. The count is a deferred column property, and a
+select that undefers it does not overwrite the value a role the session already holds has loaded; with
+``populate_existing`` it would, but that also unloads the collections the role has loaded. So the count is selected
+next to each role, in the same statement, and set on the role as loaded.
+
+`reload_loaded` loads a relationship again after a change to the rows behind it, only when it is loaded.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from sqlalchemy import inspect
+from sqlalchemy.exc import MultipleResultsFound
+from sqlalchemy.orm.attributes import set_committed_value
+
+from kwik.models import Role
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from sqlalchemy import Select
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from kwik.models.base import Base
+
+__all__ = ["one_or_none", "reload_loaded", "roles_with_user_count"]
+
+_USER_COUNT = "user_count"
+
+
+def one_or_none[T](objects: Sequence[T]) -> T | None:
+    """
+    Return the only object of `objects`, or None when there is none.
+
+    Raises:
+        MultipleResultsFound: If there is more than one, as ``Result.one_or_none`` does.
+
+    """
+    if len(objects) > 1:
+        msg = "Multiple rows were found when one or none was required"
+        raise MultipleResultsFound(msg)
+    return objects[0] if objects else None
+
+
+async def roles_with_user_count(session: AsyncSession, statement: Select[tuple[Role]]) -> list[Role]:
+    """
+    Run `statement`, a select of roles, and return each role once, with its current ``user_count`` loaded.
+
+    One statement: the count is selected next to each role. A role the session already holds gets the current count,
+    and keeps everything else it has loaded as it was.
+    """
+    rows = (await session.execute(statement.add_columns(Role.user_count))).unique().all()
+    for role, user_count in rows:
+        set_committed_value(role, _USER_COUNT, user_count)
+    return list(dict.fromkeys(role for role, _ in rows))
+
+
+async def reload_loaded(session: AsyncSession, instance: Base, attribute: str) -> None:
+    """Load `attribute` of `instance` again when the session holds the instance with the attribute loaded."""
+    if instance in session and attribute not in inspect(instance).unloaded:
+        await session.refresh(instance, [attribute])
