@@ -1,0 +1,85 @@
+"""The auth session record, the store protocol an application implements to persist it, and the store lookup."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Protocol
+
+# The record lives in a module shared with the 1.x store; it stays importable from here.
+from kwik.auth._records import AuthSession
+
+if TYPE_CHECKING:
+    from datetime import datetime
+
+    from fastapi import FastAPI
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+__all__ = ["AuthSession", "AuthSessionStore", "store_for"]
+
+
+class AuthSessionStore(Protocol):
+    """
+    What an application persists for auth sessions.
+
+    Every method is a coroutine and every datetime is tz-aware UTC. ``get`` runs on every
+    authenticated request, so it should be a primary-key lookup.
+
+    A store should also implement the optional coroutine method
+    ``revoke_user(user_id, *, at, except_session_id=None)``: revoke every session the user
+    signed in to (``user_id`` matches and ``impersonator_user_id`` is null) and the impersonation
+    sessions opened from them, except ``except_session_id``. kwik calls it when a password is
+    changed or reset; a store without it keeps those sessions alive and kwik logs a warning.
+    It is not part of the protocol so that stores without it keep type-checking.
+    """
+
+    async def create(self, session: AuthSession) -> None:
+        """Persist a new session record."""
+
+    async def get(self, session_id: str) -> AuthSession | None:
+        """Return the session record with ``session_id``, or None when there is none."""
+
+    async def update(self, session: AuthSession) -> None:
+        """
+        Replace the stored record with ``session``.
+
+        For application use (hard caps, revoke-on-deactivation); ``refresh_session`` never calls it.
+        """
+
+    async def rotate(
+        self,
+        session_id: str,
+        *,
+        expected_token_id: str,
+        new_token_id: str,
+        expires_at: datetime,
+        rotated_at: datetime,
+    ) -> AuthSession | None:
+        """
+        Install a new refresh token id as one compare-and-set, returning the updated record.
+
+        Only when the record's ``refresh_token_id`` equals ``expected_token_id``, set
+        ``previous_refresh_token_id=expected_token_id``, ``refresh_token_id=new_token_id``,
+        ``expires_at`` and ``rotated_at``, and return the new record. Return None when another
+        rotation won or the session does not exist. In SQL this is one
+        ``UPDATE ... WHERE id = :id AND refresh_token_id = :expected RETURNING *``.
+        """
+
+    async def revoke(self, session_id: str, *, at: datetime) -> None:
+        """Set ``revoked_at`` on the session and on every session whose ``parent_session_id`` is it."""
+
+
+def store_for(app: FastAPI, session: AsyncSession) -> AuthSessionStore | None:
+    """
+    Return the auth session store of ``app`` for code that runs outside a request.
+
+    The store instance in ``app.state.auth_session_store`` wins. Otherwise the factory in
+    ``app.state.auth_session_store_factory`` builds one, called with no request, ``session``
+    and ``app.state.settings``, so a store bound to the caller's database session works here as
+    it does in a request. Without either, the application has no store and this returns None.
+    """
+    store: AuthSessionStore | None = getattr(app.state, "auth_session_store", None)
+    if store is not None:
+        return store
+    factory = getattr(app.state, "auth_session_store_factory", None)
+    if factory is None:
+        return None
+    return factory(None, session, app.state.settings)

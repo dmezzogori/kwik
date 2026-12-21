@@ -291,6 +291,19 @@ blocking = false
 note = "Every method is a coroutine; the protocol table lists them"
 
 [[symbol]]
+name = "kwik.auth.store_for"
+kind = "function"
+fate = "new"
+aliases = ["kwik.auth.store.store_for"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The app's store instance, else one its auth_session_store_factory builds for a database session; None without either"
+
+[[symbol]]
 name = "kwik.core.password_policy.configure_password_policy"
 kind = "function"
 fate = "unchanged"
