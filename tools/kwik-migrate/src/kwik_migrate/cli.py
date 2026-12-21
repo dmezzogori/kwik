@@ -41,10 +41,12 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser with the ``prepare`` and ``convert`` groups."""
     parser = argparse.ArgumentParser(prog="kwik-migrate", description="Migrate applications from kwik 1.x to 2.0.")
     groups = parser.add_subparsers(dest="group", required=True, metavar="GROUP")
-    prepare = groups.add_parser("prepare", help="analyze a 1.x project before the move")
+    prepare = groups.add_parser(
+        "prepare", help="work on a 1.x project before the move (prepare query rewrites files unless --dry-run)"
+    )
     prepare_commands = prepare.add_subparsers(dest="command", required=True, metavar="COMMAND")
     lazy_loads = prepare_commands.add_parser(
-        "lazy-loads", help="list lazily loaded relationships and the code reading them"
+        "lazy-loads", help="list lazily loaded relationships and the code reading them (read-only)"
     )
     lazy_loads.add_argument("paths", nargs="+", type=Path, metavar="PATH", help="files or directories to analyse")
     lazy_loads.add_argument("--format", choices=FORMATS, default="text", help="output format (default: text)")
@@ -53,7 +55,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_root_argument(lazy_loads)
     lazy_loads.set_defaults(handler=_run_lazy_loads)
-    query_command = prepare_commands.add_parser("query", help="translate session.query(...) chains to select(...)")
+    query_command = prepare_commands.add_parser(
+        "query",
+        help="rewrite session.query(...) chains to select(...) in place, unless --dry-run",
+        description=(
+            "Rewrite session.query(...) chains to select(...) statements in place, unless --dry-run, and report the"
+            " rest. Run the project's formatter and import sorter afterwards."
+        ),
+    )
     query_command.add_argument("paths", nargs="+", type=Path, metavar="PATH", help="files or directories to rewrite")
     query_command.add_argument("--dry-run", action="store_true", help="report and show the diff without writing")
     query_command.add_argument("--format", choices=FORMATS, default="text", help="report format (default: text)")
@@ -67,7 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_root_argument(query_command)
     query_command.set_defaults(handler=_run_query)
-    convert = groups.add_parser("convert", help="rewrite a project to the 2.0 API")
+    convert = groups.add_parser("convert", help="rewrite a project to the 2.0 API (not yet available)")
     convert.add_subparsers(dest="command", required=True, metavar="COMMAND")
     return parser
 
