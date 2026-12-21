@@ -1000,6 +1000,7 @@ version = "1.18.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles" },
+    { name = "anyio" },
     { name = "bcrypt" },
     { name = "fastapi", extra = ["standard"] },
     { name = "gunicorn" },
@@ -1028,6 +1029,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiofiles", specifier = ">=25.1.0,<26" },
+    { name = "anyio", specifier = ">=4" },
     { name = "bcrypt", specifier = ">=5.0.0,<6" },
     { name = "fastapi", extras = ["standard"], specifier = ">=0.163.2,<1" },
     { name = "gunicorn", specifier = ">=26.2.1,<28" },

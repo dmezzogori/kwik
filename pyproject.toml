@@ -12,6 +12,7 @@ dependencies = [
     # security patch to any of these without waiting on a kwik release.
     # kwik's own uv.lock still pins exact versions for reproducible CI.
     "aiofiles>=25.1.0,<26",
+    "anyio>=4",
     "bcrypt>=5.0.0,<6",
     "fastapi[standard]>=0.163.2,<1",
     "gunicorn>=26.2.1,<28",

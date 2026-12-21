@@ -20,11 +20,9 @@ from __future__ import annotations
 
 import inspect
 from contextlib import asynccontextmanager, contextmanager
-from functools import partial
 from typing import TYPE_CHECKING, Any, Concatenate
 
 import anyio
-import anyio.to_thread
 from sqlalchemy import create_engine as _create_engine
 from sqlalchemy import event
 from sqlalchemy.engine import make_url
@@ -34,6 +32,7 @@ from sqlalchemy.ext.asyncio import create_async_engine as _create_async_engine
 from sqlalchemy.orm import Session, SessionTransaction, sessionmaker
 from sqlalchemy.pool import QueuePool
 
+from kwik.concurrency import run_blocking
 from kwik.logging import logger
 
 if TYPE_CHECKING:
@@ -72,12 +71,12 @@ def on_engine_created(callback: Callable[[Engine | AsyncEngine], object]) -> Cal
     Raises
     ------
     TypeError
-        When ``callback`` is a coroutine function: kwik calls it synchronously and would never
-        await it.
+        When ``callback`` is a coroutine function, or an object whose ``__call__`` is one: kwik
+        calls it synchronously and would never await it.
 
     """
-    if inspect.iscoroutinefunction(callback):
-        msg = "on_engine_created needs a sync callable, not a coroutine function"
+    if inspect.iscoroutinefunction(callback) or inspect.iscoroutinefunction(type(callback).__call__):
+        msg = "on_engine_created needs a sync callable, not a coroutine function or an object with an async __call__"
         raise TypeError(msg)
     token = object()
     _engine_created_callbacks[token] = callback
@@ -376,8 +375,10 @@ def after_commit[**P](
     Callbacks run in registration order. Coroutine functions are awaited on the event loop; other
     callables run in a worker thread, and an awaitable they return is awaited on the loop. A failing
     callback is logged with its traceback and the others still run. Once the commit has happened,
-    its callbacks run to completion even if the caller is cancelled meanwhile; the cancellation is
-    delivered afterwards. A callback registered while the callbacks run waits for the next commit.
+    its callbacks run to completion even if an AnyIO cancel scope (``move_on_after``, a task group)
+    cancels the caller meanwhile; the cancellation is delivered afterwards. A native asyncio
+    ``task.cancel()`` or ``asyncio.timeout`` is not held back and can still interrupt the callbacks.
+    A callback registered while the callbacks run waits for the next commit.
     Callbacks should close over plain data: ORM objects may be detached by then.
 
     Parameters
@@ -418,7 +419,9 @@ async def drain_after_commit(session: AsyncSession) -> None:
     ``KwikAsyncSession`` calls it inside every commit; call it after committing in a way that
     does not drain. Coroutine functions are awaited; other callables run in a worker thread, and an
     awaitable they return is awaited on the loop. A failing callback is logged with its traceback and
-    the others still run. The callbacks are shielded from cancellation: the commit has happened.
+    the others still run. The callbacks are shielded from AnyIO cancel scopes (``move_on_after``, task
+    groups) because the commit has happened; a native asyncio ``task.cancel()`` or ``asyncio.timeout``
+    can still interrupt the drain.
     """
     ready = session.sync_session.info.pop(_READY_KEY, None)
     if not ready:
@@ -429,7 +432,7 @@ async def drain_after_commit(session: AsyncSession) -> None:
                 if inspect.iscoroutinefunction(fn):
                     await fn(*args, **kwargs)
                 else:
-                    result = await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
+                    result = await run_blocking(fn, *args, **kwargs)
                     if inspect.isawaitable(result):
                         await result
             except Exception:  # noqa: BLE001 - the commit happened; one failing callback must not stop the others

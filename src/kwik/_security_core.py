@@ -15,6 +15,7 @@ import jwt
 from pydantic import ValidationError
 
 from kwik import schemas
+from kwik.concurrency import run_blocking
 from kwik.core import BCRYPT_MAX_PASSWORD_BYTES
 
 # Re-exported: applications configure and read the password policy through kwik.security.
@@ -174,6 +175,39 @@ def get_password_hash(password: str) -> str:
     if len(encoded) > BCRYPT_MAX_PASSWORD_BYTES:
         raise PasswordTooLongError(len(encoded))
     return bcrypt.hashpw(encoded, bcrypt.gensalt()).decode("utf-8")
+
+
+async def hash_password(password: str) -> str:
+    """
+    Hash ``password`` with bcrypt in a worker thread, keeping the event loop free.
+
+    The coroutine counterpart of :func:`get_password_hash`.
+
+    Raises:
+        PasswordTooLongError: If the UTF-8 encoding of ``password`` exceeds
+            :data:`~kwik.core.BCRYPT_MAX_PASSWORD_BYTES`.
+
+    """
+    return await run_blocking(get_password_hash, password)
+
+
+async def check_password(plain_password: str, hashed_password: str) -> bool:
+    """
+    Check ``plain_password`` against a bcrypt hash in a worker thread, keeping the event loop free.
+
+    The coroutine counterpart of :func:`verify_password`: it returns ``False`` rather than raising
+    for malformed hashes and over-long passwords.
+    """
+    return await run_blocking(verify_password, plain_password, hashed_password)
+
+
+async def burn_password_check_async(plain_password: str) -> None:
+    """
+    Spend the time of one password verification without checking anything, keeping the event loop free.
+
+    The coroutine counterpart of :func:`burn_password_check`.
+    """
+    await run_blocking(burn_password_check, plain_password)
 
 
 def generate_password_reset_token(*, email: str, settings: BaseKwikSettings, password_hash: str) -> str:

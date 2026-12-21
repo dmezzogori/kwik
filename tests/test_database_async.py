@@ -685,6 +685,17 @@ def test_on_engine_created_refuses_coroutine_functions() -> None:
         on_engine_created(callback)
 
 
+def test_on_engine_created_refuses_objects_with_an_async_call() -> None:
+    """An object whose `__call__` is a coroutine function would never be awaited either."""
+
+    class AsyncCallable:
+        async def __call__(self, _engine: Engine | AsyncEngine) -> None:
+            return None
+
+    with pytest.raises(TypeError):
+        on_engine_created(AsyncCallable())
+
+
 async def test_raising_engine_callback_propagates_and_skips_later_ones(settings: BaseKwikSettings) -> None:
     """A callback that raises stops engine creation; the callbacks registered after it are not called."""
     seen: list[Engine | AsyncEngine] = []
