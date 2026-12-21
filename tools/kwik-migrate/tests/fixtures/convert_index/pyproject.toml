@@ -1,0 +1,3 @@
+[tool.kwik-migrate]
+stores = ["app.auth.Store"]
+keep_sync = ["app.tools"]

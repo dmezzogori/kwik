@@ -1,0 +1,358 @@
+"""
+What each scope of a module binds, collected in one traversal per module.
+
+Nothing is resolved here: a binding keeps the syntax that gives the name its value, and ``symbols`` reads it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal
+
+import libcst
+from libcst.helpers import get_absolute_module_from_package_for_import, get_full_name_for_node
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
+    from kwik_migrate.index import ModuleInfo
+
+ScopeCategory = Literal["module", "class", "function", "type_parameters"]
+ParameterKind = Literal["positional_only", "positional", "var_positional", "keyword_only", "var_keyword"]
+
+LOCALS = "<locals>"
+WITHOUT_SELF = frozenset({"staticmethod", "classmethod"})
+IMPLICITLY_WITHOUT_SELF = frozenset({"__new__", "__init_subclass__", "__class_getitem__"})
+
+
+@dataclass(frozen=True, eq=False)
+class Imported:
+    """``import path``, or ``from path import name``; ``path`` is None for a relative import above the top package."""
+
+    path: str | None
+    name: str | None = None
+
+
+@dataclass(frozen=True, eq=False)
+class Defined:
+    """A ``def`` or ``class`` statement."""
+
+    name: str
+
+
+@dataclass(frozen=True, eq=False)
+class Assigned:
+    """``name = value``, evaluated in ``scope``; ``annotation`` when the assignment has one."""
+
+    value: libcst.BaseExpression | None
+    scope: Scope
+    annotation: libcst.BaseExpression | None = None
+
+
+@dataclass(frozen=True, eq=False)
+class TypeAliased:
+    """``type name = value``."""
+
+    value: libcst.BaseExpression
+    scope: Scope
+
+
+@dataclass(frozen=True, eq=False)
+class Entered:
+    """``with context as name``."""
+
+    context: libcst.BaseExpression
+    scope: Scope
+    is_async: bool
+
+
+@dataclass(frozen=True, eq=False)
+class Received:
+    """The parameter at ``position`` of ``function``."""
+
+    function: RawFunction
+    position: int
+
+
+@dataclass(frozen=True, eq=False)
+class Opaque:
+    """A name bound in a way that says nothing about its value: a loop, an unpacking or a pattern."""
+
+
+Binding = Imported | Defined | Assigned | TypeAliased | Entered | Received | Opaque
+OPAQUE = Opaque()
+
+
+@dataclass(eq=False)
+class Scope:
+    """The names a module, class or function binds; ``name`` is its qualified name."""
+
+    kind: ScopeCategory
+    module: str
+    name: str
+    parent: Scope | None = None
+    bindings: dict[str, list[Binding]] = field(default_factory=dict)
+    inner_names: set[str] = field(default_factory=set)
+    """Names bound by a comprehension or a lambda directly in this scope: inside it they may be another object."""
+    redirects: dict[str, Scope] = field(default_factory=dict)
+    """The scope of each name declared ``global`` or ``nonlocal``."""
+    stars: list[tuple[str | None, int]] = field(default_factory=list)
+    """The module of each ``from module import *``, with its place in the order of the bindings."""
+    last_bound: dict[str, int] = field(default_factory=dict)
+    clock: int = 0
+    self_name: str | None = None
+    owner: RawClass | None = None
+    """The class of a method that has a ``self``."""
+
+    def bind(self, name: str, binding: Binding) -> None:
+        """Add a binding of ``name`` made by the code of this scope."""
+        target = self.redirects.get(name, self)
+        target.bindings.setdefault(name, []).append(binding)
+        if target is self:
+            self.last_bound[name] = self.tick()
+
+    def tick(self) -> int:
+        """Return the next place in the order of the bindings."""
+        self.clock += 1
+        return self.clock
+
+    def child_name(self, name: str) -> str:
+        """Return the qualified name of a definition in this scope."""
+        return f"{self.name}.{LOCALS}.{name}" if self.kind == "function" else f"{self.name}.{name}"
+
+
+@dataclass(eq=False)
+class RawFunction:
+    """A function; ``outer`` is the scope that evaluates its annotations, ``enclosing`` the one that defines it."""
+
+    name: str
+    node: libcst.FunctionDef
+    enclosing: Scope
+    outer: Scope
+    scope: Scope
+    parameters: list[tuple[ParameterKind, libcst.Param]]
+    is_generator: bool = False
+
+
+@dataclass(eq=False)
+class RawClass:
+    """A class; ``writes`` holds the assignments to ``self.<name>`` in its methods."""
+
+    name: str
+    node: libcst.ClassDef
+    enclosing: Scope
+    outer: Scope
+    scope: Scope
+    writes: dict[str, list[Binding]] = field(default_factory=dict)
+
+
+@dataclass(eq=False)
+class ModuleScopes:
+    """The scope of a module and the functions and classes defined anywhere in it, in source order."""
+
+    scope: Scope
+    functions: list[RawFunction]
+    classes: list[RawClass]
+
+
+def collect(info: ModuleInfo) -> ModuleScopes:
+    """Collect the scopes of a module."""
+    collector = _Collector(info)
+    info.wrapper.module.visit(collector)
+    return ModuleScopes(collector.module, collector.functions, collector.classes)
+
+
+def _parameters(node: libcst.Parameters) -> Iterator[tuple[ParameterKind, libcst.Param]]:
+    yield from (("positional_only", p) for p in node.posonly_params)
+    yield from (("positional", p) for p in node.params)
+    if isinstance(node.star_arg, libcst.Param):
+        yield "var_positional", node.star_arg
+    yield from (("keyword_only", p) for p in node.kwonly_params)
+    if node.star_kwarg is not None:
+        yield "var_keyword", node.star_kwarg
+
+
+def _has_self(node: libcst.FunctionDef) -> bool:
+    decorators = {d.decorator.value for d in node.decorators if isinstance(d.decorator, libcst.Name)}
+    return not decorators & WITHOUT_SELF and node.name.value not in IMPLICITLY_WITHOUT_SELF
+
+
+class _Collector(libcst.CSTVisitor):
+    """Record every binding of a module in the scope Python gives it."""
+
+    def __init__(self, info: ModuleInfo) -> None:
+        super().__init__()
+        self.package = info.name if info.path.name == "__init__.py" else info.name.rpartition(".")[0]
+        self.module = Scope("module", info.name, info.name)
+        self.functions: list[RawFunction] = []
+        self.classes: list[RawClass] = []
+        self.scope = self.module
+        self.function: RawFunction | None = None
+
+    # -- scopes ------------------------------------------------------------------------------------------------
+
+    def _outer(self, name: str, parameters: libcst.TypeParameters | None) -> Scope:
+        """Return the scope of the header of a definition: the current one, plus its type parameters."""
+        if parameters is None:
+            return self.scope
+        outer = Scope("type_parameters", self.module.name, name, self.scope)
+        for item in parameters.params:
+            outer.bind(item.param.name.value, OPAQUE)
+        return outer
+
+    def visit_FunctionDef(self, node: libcst.FunctionDef) -> bool:
+        enclosing, enclosing_function = self.scope, self.function
+        name = enclosing.child_name(node.name.value)
+        enclosing.bind(node.name.value, Defined(name))
+        for decorator in node.decorators:
+            decorator.visit(self)
+        node.params.visit(self)
+
+        outer = self._outer(name, node.type_parameters)
+        scope = Scope("function", self.module.name, name, outer)
+        function = RawFunction(name, node, enclosing, outer, scope, list(_parameters(node.params)))
+        self.functions.append(function)
+        for position, (kind, param) in enumerate(function.parameters):
+            scope.bind(param.name.value, Received(function, position))
+            if position == 0 and enclosing.kind == "class" and kind.startswith("positional") and _has_self(node):
+                scope.self_name = param.name.value
+                scope.owner = next(c for c in reversed(self.classes) if c.scope is enclosing)
+
+        self.scope, self.function = scope, function
+        node.body.visit(self)
+        self.scope, self.function = enclosing, enclosing_function
+        return False
+
+    def visit_ClassDef(self, node: libcst.ClassDef) -> bool:
+        enclosing, enclosing_function = self.scope, self.function
+        name = enclosing.child_name(node.name.value)
+        enclosing.bind(node.name.value, Defined(name))
+        for part in (*node.decorators, *node.bases, *node.keywords):
+            part.visit(self)
+
+        outer = self._outer(name, node.type_parameters)
+        scope = Scope("class", self.module.name, name, outer)
+        self.classes.append(RawClass(name, node, enclosing, outer, scope))
+        self.scope, self.function = scope, None
+        node.body.visit(self)
+        self.scope, self.function = enclosing, enclosing_function
+        return False
+
+    def visit_Lambda(self, node: libcst.Lambda) -> None:
+        self.scope.inner_names.update(param.name.value for _, param in _parameters(node.params))
+
+    def visit_CompFor(self, node: libcst.CompFor) -> None:
+        self.scope.inner_names.update(name.value for name in _names(node.target))
+
+    def visit_Yield(self, node: libcst.Yield) -> None:  # noqa: ARG002
+        if self.function is not None:
+            self.function.is_generator = True
+
+    def visit_Global(self, node: libcst.Global) -> None:
+        if self.scope is not self.module:
+            self.scope.redirects.update((item.name.value, self.module) for item in node.names)
+
+    def visit_Nonlocal(self, node: libcst.Nonlocal) -> None:
+        for item in node.names:
+            name, scope = item.name.value, self.scope.parent
+            while scope is not None and not (scope.kind == "function" and name in scope.bindings):
+                scope = scope.parent
+            if scope is not None:
+                self.scope.redirects[name] = scope
+
+    # -- bindings ----------------------------------------------------------------------------------------------
+
+    def _bind_target(self, target: libcst.BaseExpression, binding: Binding) -> None:
+        if isinstance(target, libcst.Name):
+            self.scope.bind(target.value, binding)
+        elif isinstance(target, libcst.Attribute):
+            owner = self._owner_of(target.value)
+            if owner is not None:
+                owner.writes.setdefault(target.attr.value, []).append(binding)
+        elif isinstance(target, libcst.Tuple | libcst.List):
+            for element in target.elements:
+                self._bind_target(element.value, OPAQUE)
+
+    def _owner_of(self, receiver: libcst.BaseExpression) -> RawClass | None:
+        """Return the class whose instance ``receiver`` is, when it is the ``self`` of an enclosing method."""
+        if not isinstance(receiver, libcst.Name):
+            return None
+        scope: Scope | None = self.scope
+        while scope is not None:
+            if scope.kind == "function" and receiver.value in scope.bindings:
+                return scope.owner if receiver.value == scope.self_name else None
+            scope = scope.parent
+        return None
+
+    def visit_Assign(self, node: libcst.Assign) -> None:
+        for target in node.targets:
+            self._bind_target(target.target, Assigned(node.value, self.scope))
+
+    def visit_AnnAssign(self, node: libcst.AnnAssign) -> None:
+        self._bind_target(node.target, Assigned(node.value, self.scope, node.annotation.annotation))
+
+    def visit_AugAssign(self, node: libcst.AugAssign) -> None:
+        self._bind_target(node.target, OPAQUE)
+
+    def visit_NamedExpr(self, node: libcst.NamedExpr) -> None:
+        self._bind_target(node.target, Assigned(node.value, self.scope))
+
+    def visit_TypeAlias(self, node: libcst.TypeAlias) -> None:
+        self.scope.bind(node.name.value, TypeAliased(node.value, self._outer(node.name.value, node.type_parameters)))
+
+    def visit_With(self, node: libcst.With) -> None:
+        for item in node.items:
+            if item.asname is not None:
+                self._bind_target(item.asname.name, Entered(item.item, self.scope, node.asynchronous is not None))
+
+    def visit_For(self, node: libcst.For) -> None:
+        self._bind_target(node.target, OPAQUE)
+
+    def visit_ExceptHandler(self, node: libcst.ExceptHandler) -> None:
+        if node.name is not None:
+            self._bind_target(node.name.name, OPAQUE)
+
+    def visit_ExceptStarHandler(self, node: libcst.ExceptStarHandler) -> None:
+        if node.name is not None:
+            self._bind_target(node.name.name, OPAQUE)
+
+    def _bind_pattern(self, name: libcst.Name | None) -> None:
+        if name is not None:
+            self.scope.bind(name.value, OPAQUE)
+
+    def visit_MatchAs(self, node: libcst.MatchAs) -> None:
+        self._bind_pattern(node.name)
+
+    def visit_MatchStar(self, node: libcst.MatchStar) -> None:
+        self._bind_pattern(node.name)
+
+    def visit_MatchMapping(self, node: libcst.MatchMapping) -> None:
+        self._bind_pattern(node.rest)
+
+    def visit_Import(self, node: libcst.Import) -> None:
+        for alias in node.names:
+            path = get_full_name_for_node(alias.name) or ""
+            if alias.asname is None:
+                top = path.partition(".")[0]
+                self.scope.bind(top, Imported(top))
+            else:
+                self._bind_target(alias.asname.name, Imported(path))
+
+    def visit_ImportFrom(self, node: libcst.ImportFrom) -> None:
+        path = get_absolute_module_from_package_for_import(self.package, node)
+        if isinstance(node.names, libcst.ImportStar):
+            self.scope.stars.append((path, self.scope.tick()))
+            return
+        for alias in node.names:
+            name = get_full_name_for_node(alias.name)
+            target = libcst.Name(name or "") if alias.asname is None else alias.asname.name
+            self._bind_target(target, Imported(path, name))
+
+
+def _names(target: libcst.BaseExpression) -> Iterator[libcst.Name]:
+    if isinstance(target, libcst.Name):
+        yield target
+    elif isinstance(target, libcst.Tuple | libcst.List):
+        elements: Sequence[libcst.BaseElement] = target.elements
+        for element in elements:
+            yield from _names(element.value)
