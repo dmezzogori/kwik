@@ -11,6 +11,13 @@ updates:
     # Matches exclude-newer = "7 days" in pyproject.toml; security updates ignore it.
     cooldown:
       default-days: 7
+  # The kwik-migrate tool is a separate uv project.
+  - package-ecosystem: "uv"
+    directory: "/tools/kwik-migrate"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
   # The documentation build's pinned requirements (docs/handbook/requirements.txt).
   - package-ecosystem: "pip"
     directory: "/docs/handbook"

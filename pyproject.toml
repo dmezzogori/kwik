@@ -49,6 +49,9 @@ required-version = ">=0.9.17"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.build.targets.sdist]
+exclude = ["tools", "scripts", "bench"]
+
 [project.scripts]
 kwik = "kwik.__main__:main"
 
@@ -108,6 +111,9 @@ indent-width = 4
 # Assume Python 3.12
 target-version = "py312"
 
+# Fixture projects hold deliberately 1.x-style code that the migration tool analyzes.
+extend-exclude = ["tools/kwik-migrate/tests/fixtures"]
+
 [tool.ruff.lint]
 select = ["ALL"]
 ignore = ["D203", "D212", "COM812", "TD002", "TD003", "CPY001"]
@@ -123,3 +129,9 @@ unfixable = []
 "src/kwik/utils/files.py" = ["ASYNC240"]
 "tests/utils/test_files.py" = ["ASYNC240"]
 "src/kwik/schemas/*.py" = ["N805", "FBT001"]
+# LibCST visitors are named visit_*/leave_*.
+"tools/kwik-migrate/src/**" = ["N802"]
+"tools/kwik-migrate/src/kwik_migrate/cli.py" = ["T201"]
+"tools/kwik-migrate/src/kwik_migrate/recorder.py" = ["SLF001"]
+"scripts/**" = ["INP001", "T201"]
+"tools/kwik-migrate/scripts/**" = ["INP001", "T201"]
