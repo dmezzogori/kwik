@@ -232,6 +232,7 @@ def test_aliases_and_attribute_chains(tmp_path: Path) -> None:
     assert s.resolve(expression("cu.get"), scope) == f"{AUTOCRUD}.get"
     assert s.resolve(expression("cu.get_by_email"), scope) == "kwik.crud.users._CRUDUsers.get_by_email"
     assert s.resolve(expression("other.missing"), scope) is None
+    assert s.lookup("None", scope) is None
 
 
 def test_a_variable_assigned_from_an_attribute_is_a_name_of_its_own(tmp_path: Path) -> None:
@@ -267,6 +268,43 @@ def test_an_aliased_submodule_import_follows_the_package(tmp_path: Path) -> None
     scope = s.module_scopes["app.m"]
     assert s.type_of(expression("a"), scope) == "app.one.One"
     assert (s.type_of(expression("c"), scope), s.resolve(expression("c.run"), scope)) == (None, None)
+
+
+def test_a_package_that_imports_its_submodule_as_its_name(tmp_path: Path) -> None:
+    """``import app.sub as sub`` in ``app`` itself is the submodule."""
+    s = project(
+        tmp_path,
+        {
+            "src/app/__init__.py": "import app.sub as sub\n",
+            "src/app/sub.py": "def run(): ...\n",
+            "src/app/m.py": "from app import sub\nimport app.sub as alias\nimport app\n",
+        },
+    )
+    assert s.module_globals["app"] == {"sub": "app.sub"}
+    assert s.module_globals["app.m"] == {"sub": "app.sub", "alias": "app.sub", "app": "app"}
+    assert s.resolve(expression("app.sub.run"), s.module_scopes["app.m"]) == "app.sub.run"
+
+
+def test_a_submodule_read_through_its_package(tmp_path: Path) -> None:
+    """After ``import app.t``, ``app.t`` is only certain when ``app`` does not bind ``t`` to something else."""
+    s = project(
+        tmp_path,
+        {
+            "src/app/__init__.py": ("from .kept import kept\nclass Box:\n    def run(self): ...\nt = Box()\n"),
+            "src/app/t.py": "def run(): ...\n",
+            "src/app/kept.py": "class Kept:\n    def run(self): ...\nkept = Kept()\n",
+            "src/app/plain.py": "def run(): ...\n",
+            "src/app/m.py": "import app.t\nimport app.kept, app.plain\ndef f():\n    value = app.t\n",
+            "src/app/n.py": "import app\n",
+        },
+    )
+    scope = s.functions["app.m.f"].scope
+    for text in ("app.t", "app.t.run", "app.t.other"):
+        assert s.resolve(expression(text), scope) is None, text
+    assert local(s, "app.m.f", "value") is None
+    assert s.resolve(expression("app.kept.run"), scope) == "app.kept.Kept.run"
+    assert s.resolve(expression("app.plain.run"), scope) == "app.plain.run"
+    assert s.resolve(expression("app.t.run"), s.module_scopes["app.n"]) == "app.Box.run"
 
 
 def test_star_imports(tmp_path: Path) -> None:
@@ -554,6 +592,41 @@ def test_module_variables_keep_their_callee(tmp_path: Path) -> None:
     assert s.results_of == {"app.m.queue": "celery.Celery", "app.m.store": "app.auth.Store"}
     assert s.instance_types == {"app.m.store": "app.auth.Store"}
     assert s.module_globals["app.m"]["mixed"] == "app.m.mixed"
+
+
+def test_an_unknown_base_may_come_before_what_a_known_base_inherits(tmp_path: Path) -> None:
+    """Only the class and the bases listed before the unknown one are certain to come before it."""
+    s = project(
+        tmp_path,
+        {
+            "src/app/m.py": (
+                "from abc import ABC\nfrom typing import Generic, Protocol, TypeVar\nfrom kwik.crud import AutoCRUD\n"
+                "from x import make\nT = TypeVar('T')\n"
+                "class P:\n    tag: P\n    def run(self): ...\n    def own(self): ...\n"
+                "class A(P):\n    name: P\n    def own(self): ...\n"
+                "class C(A, make()): ...\n"
+                "class D(C): ...\n"
+                "class B(make()): ...\n"
+                "class Second(A, B): ...\n"
+                "class First(make(), A): ...\n"
+                "class Crud(AutoCRUD, make()): ...\n"
+                "class Sub(Crud): ...\n"
+                "class Known(A, Generic[T], Protocol[T], ABC, object): ...\n"
+            )
+        },
+    )
+    assert s.mro("app.m.C") == ["app.m.C", "app.m.A", UNKNOWN, "app.m.P", UNKNOWN]
+    for name in ("C", "D", "Second"):
+        cls = f"app.m.{name}"
+        assert s.find_method(cls, "own") == "app.m.A.own", name
+        assert s.attribute_type(cls, "name") == "app.m.P", name
+        assert (s.find_method(cls, "run"), s.attribute_type(cls, "tag")) == (None, None), name
+        assert s.find_method(cls, "own", after="app.m.A") is None, name
+        assert s.is_subclass(cls, "app.m.P"), name
+    assert (s.find_method("app.m.First", "own"), s.attribute_type("app.m.First", "name")) == (None, None)
+    assert s.find_method("app.m.Sub", "get") == f"{AUTOCRUD}.get"
+    assert s.find_method("app.m.Known", "run") == "app.m.P.run"
+    assert s.attribute_type("app.m.Known", "tag") == "app.m.P"
 
 
 def test_diamond_order_and_the_next_method(tmp_path: Path) -> None:
@@ -923,6 +996,44 @@ def test_long_chains_are_typed_in_linear_time(tmp_path: Path) -> None:
     assert local(s, "app.m.f", "stmt") is None
 
 
+def test_names_with_several_paths_to_their_definition(tmp_path: Path) -> None:
+    """A name reached along many paths is defined once, in a module, through ``resolve`` and through ``lookup``."""
+    twice = "".join(f"x{number + 1} = x{number}\n" * 2 for number in range(CHAIN))
+    branches = "".join(
+        f"if v.c:\n    a{number + 1} = a{number}\n    b{number + 1} = b{number}\n"
+        f"else:\n    a{number + 1} = b{number}\n    b{number + 1} = a{number}\n"
+        for number in range(CHAIN)
+    )
+    ring = "".join(f"r{number % 20} = r{(number * 7 + number // 20) % 20}\n" for number in range(4 * CHAIN))
+    body = "".join(f"    {line}\n" for line in twice.splitlines())
+    source = (
+        f"from vendor import v\nclass A: ...\nx0 = v()\nx0 = v.b\n{twice}a0 = v.a\nb0 = v.b\n{branches}"
+        f"r0 = v.r\n{ring}def f(x0):\n{body}def g(x0: A):\n{body}"
+    )
+    start = time.perf_counter()
+    s = project(tmp_path, {"src/app/m.py": source})
+    unknown, known = s.functions["app.m.f"].scope, s.functions["app.m.g"].scope
+    last = f"x{CHAIN}"
+    assert s.resolve(expression(f"{last}.run"), unknown) is None
+    assert (s.lookup(last, unknown), s.lookup(last, known)) == (None, None)
+    assert s.type_of(expression(last), known) == "app.m.A"
+    assert time.perf_counter() - start < CHAIN_SECONDS
+
+
+def test_star_imports_with_several_paths(tmp_path: Path) -> None:
+    """Star imports that reach a module along many paths are followed once."""
+    files = {
+        f"src/app/{side}{level}.py": f"from .a{level + 1} import *\nfrom .b{level + 1} import *\n"
+        for level in range(CHAIN)
+        for side in "ab"
+    }
+    files |= {f"src/app/a{CHAIN}.py": "class Book: ...\n", f"src/app/b{CHAIN}.py": "from .a0 import *\n"}
+    start = time.perf_counter()
+    s = project(tmp_path, files)
+    assert time.perf_counter() - start < CHAIN_SECONDS
+    assert s.module_globals["app.a0"] == {"Book": f"app.a{CHAIN}.Book"}
+
+
 def test_names_may_depend_on_each_other_deeply(tmp_path: Path) -> None:
     """The depth of the dependencies is not limited by the interpreter's default recursion limit."""
     count = sys.getrecursionlimit()
@@ -964,11 +1075,13 @@ def test_an_import_of_an_unknown_module_hides_earlier_names(tmp_path: Path) -> N
             "src/app/star.py": "from vendor import *\nfrom app.models import *\ndef f(b: Book): ...\n",
             "src/app/compat.py": "from vendor import *\n",
             "src/app/closed.py": "from vendor import *\n__all__ = ['thing']\n",
+            "src/app/grown.py": "from vendor import *\n__all__ = ['thing']\n__all__.append('Book')\n",
+            "src/app/late.py": "from app.models import Book\nfrom app.grown import *\ndef f(b: Book): ...\n",
             "src/app/through.py": "from app.models import Book\nfrom app.compat import *\ndef f(b: Book): ...\n",
             "src/app/listed.py": "from app.models import Book\nfrom app.closed import *\ndef f(b: Book): ...\n",
         },
     )
-    for module in ("before", "through"):
+    for module in ("before", "through", "late"):
         assert "Book" not in s.module_globals[f"app.{module}"], module
         assert s.functions[f"app.{module}.f"].parameters[0].type is None, module
     for module in ("after", "star", "listed"):
@@ -1044,6 +1157,52 @@ def test_a_mapped_attribute_of_the_class_is_not_its_value(tmp_path: Path) -> Non
     assert local(s, "app.m.f", "column") is None
     assert local(s, "app.m.f", "value") == local(s, "app.m.f", "plain") == "app.m.Shelf"
     assert s.resolve(expression("book.shelf.has"), info.scope) == "app.m.Shelf.has"
+
+
+def test_the_first_parameter_of_a_class_level_method_is_the_class(tmp_path: Path) -> None:
+    """``cls`` is never an instance: it is the class where the decorator says so, else unknown."""
+    decorators = {
+        "classmethod": "classmethod",
+        "declared": "declared_attr",
+        "directive": "orm.declared_attr.directive",
+        "expression": "total.expression",
+        "comparator": "total.comparator",
+        "inplace": "total.inplace.expression",
+        "validator": "field_validator('shelf')",
+        "before": "model_validator(mode='before')",
+    }
+    methods = "".join(
+        f"    @{decorator}\n    def {name}(cls, x=None):\n        found = cls.shelf\n        made = cls()\n"
+        for name, decorator in decorators.items()
+    )
+    s = project(
+        tmp_path,
+        {
+            "src/app/m.py": (
+                "from pydantic import field_validator, model_validator\nfrom sqlalchemy import orm\n"
+                "from sqlalchemy.ext.hybrid import hybrid_property\nfrom sqlalchemy.orm import Mapped, declared_attr\n"
+                "class Shelf:\n    def has(self): ...\n"
+                "class Book:\n    shelf: Mapped[Shelf]\n    def load(self): ...\n"
+                "    @hybrid_property\n    def total(self):\n        return self.shelf\n"
+                f"{methods}"
+                "    @total.expression\n    def named_self(self):\n        found = self.shelf\n"
+                "    def __init_subclass__(cls):\n        found = cls.shelf\n"
+            )
+        },
+    )
+    proven = {"classmethod", "declared", "directive", "expression", "comparator", "inplace"}
+    for name in (*decorators, "named_self", "__init_subclass__"):
+        scope = s.functions[f"app.m.Book.{name}"].scope
+        first = "self" if name == "named_self" else "cls"
+        assert local(s, f"app.m.Book.{name}", first) is None, name
+        assert local(s, f"app.m.Book.{name}", "found") is None, name
+        assert s.resolve(expression(f"{first}.shelf.has"), scope) != "app.m.Shelf.has", name
+        is_class = name in {*proven, "named_self", "__init_subclass__"}
+        assert s.resolve(expression(f"{first}.load"), scope) == ("app.m.Book.load" if is_class else None), name
+        if name in decorators:
+            assert local(s, f"app.m.Book.{name}", "made") == ("app.m.Book" if name in proven else None), name
+    scope = s.functions["app.m.Book.total"].scope
+    assert s.resolve(expression("self.shelf.has"), scope) == "app.m.Shelf.has"
 
 
 def test_the_session_of_a_kwik_context_is_async(tmp_path: Path) -> None:

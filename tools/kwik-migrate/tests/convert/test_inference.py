@@ -137,12 +137,15 @@ def test_random_programs_agree_with_the_reference_in_any_order(
         index = ProjectIndex.build([tmp_path / "src"], root=tmp_path)
         collected = {info.name: collect(info) for info in index.iter_modules()}
         questions = [(module, name) for module in modules for name in NAMES]
+        definitions: dict[tuple[str, str], str | None] = {}
         for _ in range(ORDERS):
             rng.shuffle(questions)
             inference = Inference(collected, manifest)
             for module, name in questions:
                 scopes = collected[f"app.{module}"]
                 scope = scopes.functions[0].scope if in_function else scopes.scope
+                definition = inference.lookup(name, scope)
+                assert definitions.setdefault((module, name), definition) == definition, (seed, module, name, program)
                 found = inference.type_of(libcst.Name(name), scope)
                 wanted = expected[module, name]
                 assert found == (None if wanted == ANY else f"app.classes.{wanted}"), (seed, module, name, program)

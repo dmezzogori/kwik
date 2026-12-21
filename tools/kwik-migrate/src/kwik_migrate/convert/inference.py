@@ -58,6 +58,9 @@ application whose state is read; then the types of the parameters filled by fixt
 factory.
 """
 
+LOCAL = "<local>"
+"""Starts the name a local variable has while definitions are solved; the public methods return None for it."""
+
 ANY_FIXTURE = "*"
 """Stands for a fixture whose name is not a literal: it may have any name."""
 PARAMETRIZE = "pytest.mark.parametrize"
@@ -134,6 +137,21 @@ def _merge(sequences: list[list[str]]) -> list[str] | None:
     return merged
 
 
+def _certain_prefix(merged: Sequence[str], sequences: Sequence[Sequence[str]]) -> int:
+    """Return how many classes of ``merged`` come before every unknown class, by the order of ``sequences``."""
+    certain = set(merged)
+    for unknown in filter(is_unknown, merged):
+        before = {unknown}
+        size = 0
+        while size != len(before):
+            size = len(before)
+            for sequence in sequences:
+                last = max((place for place, name in enumerate(sequence) if name in before), default=0)
+                before.update(sequence[:last])
+        certain &= before - {unknown}
+    return next((place for place, name in enumerate(merged) if name not in certain), len(merged))
+
+
 def is_unknown(name: str) -> bool:
     """Tell whether a base class stands for one that cannot be named."""
     return name.startswith(UNKNOWN)
@@ -185,11 +203,14 @@ class Inference:
         self._collected = collected
         self._level = EVERYTHING
         self._solvers = {level: Solver() for level in (NAMES, TYPES, EVERYTHING)}
+        self._definitions = {level: Solver() for level in (NAMES, TYPES, EVERYTHING)}
         self._orders: dict[str, list[str]] = {}
         self._bases_of: dict[str, tuple[str, ...]] = {}
         self._given: dict[RawFunction, frozenset[str]] = {}
         self._fixtures: frozenset[str] | None = None
         self._star_names: dict[str, frozenset[str]] = {}
+        self._exported: dict[tuple[str | None, str], frozenset[str]] = {}
+        self._open: dict[str | None, bool] = {}
         self._parsed: dict[str, libcst.BaseExpression | None] = {}
 
     # -- the questions -----------------------------------------------------------------------------------------
@@ -211,7 +232,7 @@ class Inference:
         if found or not isinstance(expression, libcst.Attribute):
             return found or None
         receiver = self.type_of(expression.value, scope) or self.resolve(expression.value, scope)
-        if receiver is None or (self._is_module(receiver) and not self._is_defined(receiver)):
+        if receiver is None or self._is_plain_module(receiver):
             return None
         name = f"{receiver}.{expression.attr.value}"
         return None if name in self._raw_functions or name in self._raw_classes else name
@@ -234,7 +255,8 @@ class Inference:
         Return the method resolution order of a class.
 
         It holds the classes of the project and of the manifest, and the external bases they name. ``UNKNOWN`` stands
-        for a base that cannot be named, and for everything after the class itself when its bases have no order.
+        for a base that cannot be named, wherever it may come: only the classes before the first one are certain to be
+        in their place. When the bases have no order, it follows the class itself.
         """
         return [UNKNOWN if is_unknown(name) else name for name in self._order(cls)]
 
@@ -322,6 +344,10 @@ class Inference:
     def _is_module(self, name: str) -> bool:
         return name in self.module_scopes or name in self._packages
 
+    def _is_plain_module(self, name: str) -> bool:
+        """Tell whether ``name`` can only be a module: a package may define a variable of the name of a submodule."""
+        return self._is_module(name) and not self._is_defined(name)
+
     def _is_defined(self, name: str) -> bool:
         """Tell whether ``name`` is a function, class or variable of the project."""
         return name in self._raw_functions or name in self._raw_classes or self._variable(name) is not None
@@ -354,7 +380,7 @@ class Inference:
             return frozenset()
         if scope.name not in self._star_names:
             self._star_names[scope.name] = frozenset(
-                name for path, _ in scope.stars for name in self._exports(path, frozenset({scope.name}))
+                name for path, _ in scope.stars for name in self._exports(path, scope.name)
             )
         return self._star_names[scope.name]
 
@@ -366,37 +392,57 @@ class Inference:
         listed = _strings(declared[0].value)
         return None if listed is None else set(listed)
 
-    def _exports(self, path: str | None, seen: frozenset[str]) -> set[str]:
-        """Return the names ``from path import *`` binds."""
-        if path is None or path in seen:
-            return set()
-        scope = self.module_scopes.get(path)
-        if scope is None:
-            return self._manifest_modules.get(path, set())
-        listed = self._listed(scope)
-        if listed is not None:
-            return listed
-        found = set(scope.bindings)
-        for star, _ in scope.stars:
-            found |= self._exports(star, seen | {path})
-        return {name for name in found if not name.startswith("_")}
+    def _exports(self, path: str | None, importer: str) -> frozenset[str]:
+        """Return the names ``from path import *`` binds in the module ``importer``."""
+        if (path, importer) not in self._exported:
+            scope = None if path is None else self.module_scopes.get(path)
+            listed = None if scope is None else self._listed(scope)
+            if listed is None:
+                reached = self._reached_by_stars(path, frozenset({importer}))
+                found = (self._own_exports(module) for module in reached)
+                listed = {name for names_ in found for name in names_ if scope is None or not name.startswith("_")}
+            self._exported[path, importer] = frozenset(listed)
+        return self._exported[path, importer]
 
-    def _is_open(self, path: str | None, seen: frozenset[str] = frozenset()) -> bool:
-        """Tell whether ``from path import *`` may bind names that are not known."""
+    def _own_exports(self, path: str | None) -> set[str]:
+        """Return the names a module offers to a star import, without those of its own star imports."""
         scope = None if path is None else self.module_scopes.get(path)
-        if path is None or scope is None:
-            return path not in self._manifest_modules
-        if path in seen or self._listed(scope) is not None:
-            return False
-        return any(self._is_open(star, seen | {path}) for star, _ in scope.stars)
+        if scope is None:
+            return self._manifest_modules.get(path or "", set())
+        listed = self._listed(scope)
+        return set(scope.bindings) if listed is None else listed
+
+    def _reached_by_stars(self, path: str | None, without: frozenset[str] = frozenset()) -> list[str | None]:
+        """Return ``path`` and every module its star imports reach, each once; an ``__all__`` ends the search."""
+        reached: dict[str | None, None] = {}
+        pending = [path]
+        while pending:
+            module = pending.pop()
+            if module in reached or module in without:
+                continue
+            reached[module] = None
+            scope = None if module is None else self.module_scopes.get(module)
+            if scope is not None and self._listed(scope) is None:
+                pending += [star for star, _ in scope.stars]
+        return list(reached)
+
+    def _is_open(self, path: str | None) -> bool:
+        """Tell whether ``from path import *`` may bind names that are not known."""
+        if path not in self._open:
+            self._open[path] = any(
+                module is None or (module not in self.module_scopes and module not in self._manifest_modules)
+                for module in self._reached_by_stars(path)
+            )
+        return self._open[path]
 
     def _stars_with(self, scope: Scope, name: str) -> list[str]:
         """Return the modules whose star import gives ``name`` its value in ``scope``, unless it is rebound later."""
         if name not in self._names_from_stars(scope):
             return []
         last = scope.last_bound.get(name, 0)
-        seen = frozenset({scope.name})
-        return [path for path, place in scope.stars if path and place > last and name in self._exports(path, seen)]
+        return [
+            path for path, place in scope.stars if path and place > last and name in self._exports(path, scope.name)
+        ]
 
     def _has_unknown_star(self, scope: Scope) -> bool:
         return any(self._is_open(path) for path, _ in scope.stars)
@@ -406,8 +452,7 @@ class Inference:
         unknown = [place for path, place in scope.stars if self._is_open(path)]
         if not unknown:
             return False
-        seen = frozenset({scope.name})
-        known = (place for path, place in scope.stars if name in self._exports(path, seen))
+        known = (place for path, place in scope.stars if name in self._exports(path, scope.name))
         return max(unknown) > max(scope.last_bound.get(name, 0), *known, 0)
 
     # Names.
@@ -430,7 +475,7 @@ class Inference:
         return None
 
     def _lookup(self, name: str, scope: Scope) -> str | None:
-        if name in scope.inner_names:
+        if name in scope.inner_names or name == "None":
             return None
         binder = self._binder(name, scope)
         if binder is not None:
@@ -459,48 +504,81 @@ class Inference:
 
     @staticmethod
     def _own_name(scope: Scope, name: str) -> str | None:
+        """Return the name of a variable of a module or class; a local variable has none."""
         return f"{scope.name}.{name}" if scope.kind in {"module", "class"} else None
 
-    def _definition(self, scope: Scope, name: str, seen: frozenset[tuple[str, str]] = frozenset()) -> str | None:
+    def _definition(self, scope: Scope, name: str) -> str | None:
         """
         Return what ``name`` stands for, given the solution for all names.
 
         It differs from ``_name_in`` for a variable assigned from an attribute that is no definition, as in ``debug =
         settings.debug``: that is a variable of its own, which can only be said once the attribute is known not to be
-        a definition.
+        a definition. When the names it is assigned from disagree, it is a variable of its own too.
         """
-        found = self._name_in(scope, name)
-        if found or self._hidden_by_unknown_star(scope, name) or (scope.name, name) in seen:
-            return found
-        seen |= {(scope.name, name)}
-        targets = [self._imported_as(path, name, seen) for path in self._stars_with(scope, name)]
-        for binding in scope.bindings.get(name, []):
-            target = self._target(binding, scope, name)
-            match binding:
-                case Assigned(value=value, scope=evaluated) if target is None and value is not None:
-                    target = self._defined_as(value, evaluated, seen) or self._own_name(scope, name)
-                case Imported(path=str(path), name=str(imported)) if target is None:
-                    target = self._imported_as(path, imported, seen)
-            targets.append(target)
-        return join(targets)
+        found = self._variable_name(scope, name)
+        if found is None:
+            found = self._define("definition", scope, name, self._variable_name, self._definition)
+        return None if found and found.startswith(LOCAL) else found
 
-    def _imported_as(self, module: str, name: str, seen: frozenset[tuple[str, str]]) -> str | None:
-        origin = self.module_scopes.get(module)
-        return None if origin is None or not self._binds(origin, name) else self._definition(origin, name, seen)
+    def _variable_name(self, scope: Scope, name: str) -> str | None:
+        """Return the definition or the one variable ``name`` leads to, following names and imports."""
+        return self._define("variable", scope, name, self._variable_name, self._variable_name)
 
-    def _defined_as(
-        self, expression: libcst.BaseExpression, scope: Scope, seen: frozenset[tuple[str, str]] = frozenset()
+    def _define(
+        self,
+        question: str,
+        scope: Scope,
+        name: str,
+        assigned: Callable[[Scope, str], str | None],
+        imported: Callable[[Scope, str], str | None],
     ) -> str | None:
-        """Return the ``_definition`` a name, or a name read from a module, leads to."""
+        """Solve what ``name`` stands for, asking ``assigned`` and ``imported`` for the names it is bound from."""
+
+        def compute() -> str | None:
+            found = self._name_in(scope, name)
+            if found is not None or self._hidden_by_unknown_star(scope, name):
+                return found
+            origins = [self._origin(path, name) for path in self._stars_with(scope, name)]
+            targets = [None if origin is None else imported(*origin) for origin in origins]
+            for binding in scope.bindings.get(name, []):
+                target = self._target(binding, scope, name)
+                if target is None and isinstance(binding, Imported):
+                    origin = self._origin(binding.path, binding.name)
+                    target = None if origin is None else imported(*origin)
+                elif target is None:
+                    target = own
+                    if isinstance(binding, Assigned) and binding.annotation is None and binding.value is not None:
+                        origin = self._read_from(binding.value, binding.scope)
+                        target = own if origin is None else assigned(*origin)
+                        if (target is None and question == "definition") or (target and target.startswith(LOCAL)):
+                            target = own
+                targets.append(target)
+            return join(targets)
+
+        own = self._own_name(scope, name) or f"{LOCAL}{scope.name}.{name}"
+        return self._definitions[self._level].solve((question, scope, name), compute)
+
+    def _origin(self, module: str | None, name: str | None) -> tuple[Scope, str] | None:
+        """Return the scope and name ``from module import name`` reads, for a name bound in a module of the project."""
+        scope = None if module is None else self.module_scopes.get(module)
+        return None if scope is None or name is None or not self._binds(scope, name) else (scope, name)
+
+    def _read_from(self, expression: libcst.BaseExpression, scope: Scope) -> tuple[Scope, str] | None:
+        """Return the scope and name a name, or a name read from a module of the project, refers to."""
         if isinstance(expression, libcst.Name):
             name = expression.value
             binder = None if name in scope.inner_names else self._binder(name, scope)
-            return None if binder is None else self._definition(binder, name, seen)
+            return None if binder is None else (binder, name)
         if isinstance(expression, libcst.Attribute):
             module = self._path(expression.value, scope)
-            if module and self._is_module(module) and not self._is_defined(module):
-                return self._imported_as(module, expression.attr.value, seen)
+            name = expression.attr.value
+            if module and self._is_plain_module(module) and not self._is_ambiguous_submodule(module, name, scope):
+                return self._origin(module, name)
         return None
+
+    def _defined_as(self, expression: libcst.BaseExpression, scope: Scope) -> str | None:
+        origin = self._read_from(expression, scope)
+        return None if origin is None else self._definition(*origin)
 
     def _target(self, binding: Binding, scope: Scope, name: str) -> str | None:  # noqa: PLR0911
         """Return the definition or variable a binding of ``name`` in ``scope`` leads to."""
@@ -517,6 +595,8 @@ class Inference:
                 return self._import(path, imported)
             case Defined(name=defined):
                 return defined
+            case Received(function=function, position=0) if function.scope.receiver == "class":
+                return None if function.scope.owner is None else function.scope.owner.name
             case Assigned(value=value, scope=evaluated, annotation=None) if value is not None:
                 if is_none(value):
                     return NOTHING
@@ -543,11 +623,20 @@ class Inference:
             return module is not None and f"{module}.".startswith(f"{path}.")
 
         bindings = scope.bindings.get(last, [])
-        itself = [isinstance(b, Imported) and (b.path, b.name) == (parent, last) for b in bindings]
+        itself = [isinstance(b, Imported) and (b.path, b.name) in {(parent, last), (path, None)} for b in bindings]
         if all(itself) and not self._stars_with(scope, last):
             return parent, None
         kept = all(isinstance(b, Imported) and loads(b.path) for b in bindings)
         return (parent if kept and all(map(loads, self._stars_with(scope, last))) else ""), last
+
+    def _is_ambiguous_submodule(self, package: str, name: str, scope: Scope) -> bool:
+        """
+        Tell whether ``package.name`` read in ``scope`` may be a submodule or what the package binds under its name.
+
+        It may when the module of ``scope`` has imported the submodule, as for ``import package.name as alias``.
+        """
+        path = f"{package}.{name}"
+        return path in self.module_scopes[scope.module].loaded and self._rebound_submodule(path) == ("", name)
 
     def _import(self, module: str, name: str) -> str | None:
         """Return what ``from module import name`` gives."""
@@ -569,10 +658,13 @@ class Inference:
 
     def _attribute_path(self, expression: libcst.Attribute, scope: Scope) -> str | None:
         receiver = self._path(expression.value, scope)
+        name = expression.attr.value
         if receiver is not None:
-            return self._member(receiver, expression.attr.value) if receiver else NOTHING
+            if self._is_plain_module(receiver) and self._is_ambiguous_submodule(receiver, name, scope):
+                return None
+            return self._member(receiver, name) if receiver else NOTHING
         type_ = self._type(expression.value, scope)
-        return self._method(type_, expression.attr.value) if type_ else type_
+        return self._method(type_, name) if type_ else type_
 
     def _member(self, name: str, attribute: str) -> str | None:
         """Return the definition of an attribute of a module, class or instance."""
@@ -638,7 +730,7 @@ class Inference:
         """Return the type of a parameter inside its function."""
         kind, param = function.parameters[position]
         if position == 0 and function.scope.owner is not None:
-            return function.scope.owner.name
+            return function.scope.owner.name if function.scope.receiver == "instance" else None
         return None if kind.startswith("var_") else self._parameter_type(function, param)
 
     def _imported_type(self, module: str, name: str) -> str | None:
@@ -681,8 +773,9 @@ class Inference:
         if receiver == NOTHING:
             return NOTHING
         if receiver is not None:
-            if self._is_module(receiver) and not self._is_defined(receiver):
-                return self._imported_type(receiver, name)
+            if self._is_plain_module(receiver):
+                ambiguous = self._is_ambiguous_submodule(receiver, name, scope)
+                return None if ambiguous else self._imported_type(receiver, name)
             path = self.canonical(f"{receiver}.{name}")
             if self._variable(path) is not None or self.manifest.class_of_instance(path) is not None:
                 return self._instance_type(path)
@@ -704,7 +797,7 @@ class Inference:
         if type_ := self._at(TYPES, lambda: self._type(app, scope)):
             return self.is_subclass(type_, names.FASTAPI)
         path = self._at(TYPES, lambda: self._path(app, scope))
-        if path and self._is_module(path) and not self._is_defined(path):
+        if path and self._is_plain_module(path):
             return False
         last = app.attr if isinstance(app, libcst.Attribute) else app
         return isinstance(last, libcst.Name) and last.value == "app"
@@ -1051,12 +1144,22 @@ class Inference:
         return symbol.name if symbol is not None and symbol.kind == "method" else None
 
     def _order(self, cls: str) -> list[str]:
-        """Return the resolution order of a class; what cannot be named is unlike anything else in it."""
+        """
+        Return the resolution order of a class; what cannot be named is unlike anything else in it.
+
+        A base that cannot be named may derive from any class, and then comes before it. Only the classes that every
+        such base has to follow are certain to come first; the others are listed after an unknown.
+        """
         if cls not in self._orders:
             merged = None
             if cls not in self._ambiguous and not self._derives_from_itself(cls):
                 bases = self._bases(cls)
-                merged = _merge([*(self._order(base) for base in bases), [*bases]])
+                sequences = [*(self._order(base) for base in bases), [*bases]]
+                merged = _merge(sequences)
+                if merged is not None:
+                    certain = _certain_prefix(merged, sequences)
+                    if certain < len(merged) and not is_unknown(merged[certain]):
+                        merged.insert(certain, f"{UNKNOWN}{cls}")
             self._orders[cls] = [cls, f"{UNKNOWN}{cls}"] if merged is None else [cls, *merged]
         return self._orders[cls]
 

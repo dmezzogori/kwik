@@ -18,11 +18,15 @@ if TYPE_CHECKING:
     from kwik_migrate.index import ModuleInfo
 
 ScopeCategory = Literal["module", "class", "function", "type_parameters"]
+Receiver = Literal["instance", "class"]
 ParameterKind = Literal["positional_only", "positional", "var_positional", "keyword_only", "var_keyword"]
 
 LOCALS = "<locals>"
-WITHOUT_SELF = frozenset({"staticmethod", "classmethod"})
-IMPLICITLY_WITHOUT_SELF = frozenset({"__new__", "__init_subclass__", "__class_getitem__"})
+IMPLICIT_CLASS_METHODS = frozenset({"__new__", "__init_subclass__", "__class_getitem__"})
+DECLARED = "declared_attr"
+"""SQLAlchemy calls a method under ``declared_attr``, or under a modifier of it, with the class."""
+HYBRID_CLASS_LEVEL = (".expression", ".comparator")
+"""SQLAlchemy calls a method under ``<hybrid>.expression``, also ``<hybrid>.inplace.expression``, with the class."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -101,9 +105,13 @@ class Scope:
     """The module of each ``from module import *``, with its place in the order of the bindings."""
     last_bound: dict[str, int] = field(default_factory=dict)
     clock: int = 0
+    loaded: set[str] = field(default_factory=set)
+    """Of a module: the modules that imports anywhere in it name, and their packages."""
     self_name: str | None = None
     owner: RawClass | None = None
-    """The class of a method that has a ``self``."""
+    """The class of a method whose first parameter is an instance or the class itself."""
+    receiver: Receiver | None = None
+    """Which of them it is; None when it is not known."""
 
     def bind(self, name: str, binding: Binding) -> None:
         """Add a binding of ``name`` made by the code of this scope."""
@@ -192,9 +200,19 @@ def _parameters(node: libcst.Parameters) -> Iterator[tuple[ParameterKind, libcst
         yield "var_keyword", node.star_kwarg
 
 
-def _has_self(node: libcst.FunctionDef) -> bool:
-    decorators = {d.decorator.value for d in node.decorators if isinstance(d.decorator, libcst.Name)}
-    return not decorators & WITHOUT_SELF and node.name.value not in IMPLICITLY_WITHOUT_SELF
+def _receiver(node: libcst.FunctionDef, parameter: str) -> Receiver | None:
+    """Tell what the first parameter of a method stands for; None for the ``cls`` of an unknown decorator."""
+    decorators = [d.decorator.func if isinstance(d.decorator, libcst.Call) else d.decorator for d in node.decorators]
+    for name in (get_full_name_for_node(decorator) or "" for decorator in decorators):
+        if name == "classmethod" or DECLARED in name.split(".") or name.endswith(HYBRID_CLASS_LEVEL):
+            return "class"
+    if node.name.value in IMPLICIT_CLASS_METHODS:
+        return "class"
+    return None if parameter == "cls" else "instance"
+
+
+def _is_static(node: libcst.FunctionDef) -> bool:
+    return any(isinstance(d.decorator, libcst.Name) and d.decorator.value == "staticmethod" for d in node.decorators)
 
 
 class _Collector(libcst.CSTVisitor):
@@ -236,8 +254,9 @@ class _Collector(libcst.CSTVisitor):
         self.scopes.append(scope)
         for position, (kind, param) in enumerate(function.parameters):
             scope.bind(param.name.value, Received(function, position))
-            if position == 0 and enclosing.kind == "class" and kind.startswith("positional") and _has_self(node):
+            if position == 0 and enclosing.kind == "class" and kind.startswith("positional") and not _is_static(node):
                 scope.self_name = param.name.value
+                scope.receiver = _receiver(node, param.name.value)
                 scope.owner = next(c for c in reversed(self.classes) if c.scope is enclosing)
 
         self.scope, self.function = scope, function
@@ -347,9 +366,19 @@ class _Collector(libcst.CSTVisitor):
     def visit_MatchMapping(self, node: libcst.MatchMapping) -> None:
         self._bind_pattern(node.rest)
 
+    def _load(self, path: str) -> None:
+        parts = path.split(".")
+        self.module.loaded.update(".".join(parts[: count + 1]) for count in range(len(parts)))
+
+    def visit_Expr(self, node: libcst.Expr) -> None:
+        match node.value:
+            case libcst.Call(func=libcst.Attribute(value=libcst.Name(value="__all__"))):
+                self.module.bind("__all__", OPAQUE)  # ``__all__.append(...)``: its first value is not all of it
+
     def visit_Import(self, node: libcst.Import) -> None:
         for alias in node.names:
             path = get_full_name_for_node(alias.name) or ""
+            self._load(path)
             if alias.asname is None:
                 top = path.partition(".")[0]
                 self.scope.bind(top, Imported(top))
@@ -358,6 +387,7 @@ class _Collector(libcst.CSTVisitor):
 
     def visit_ImportFrom(self, node: libcst.ImportFrom) -> None:
         path = get_absolute_module_from_package_for_import(self.package, node)
+        self._load(path or "")
         if isinstance(node.names, libcst.ImportStar):
             self.scope.stars.append((path, self.scope.tick()))
             return
