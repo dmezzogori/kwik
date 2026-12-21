@@ -394,6 +394,7 @@ def test_json_output_is_pure_json(tmp_path: Path, capsys: pytest.CaptureFixture[
     assert main(["prepare", "query", str(tmp_path), "--dry-run", "--format", "json"]) == 0
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
+    assert captured.out.endswith("}\n")
     assert payload["counts"]["QY001"] == 1
     assert "+    return session.execute(select(A))" in captured.err
 
@@ -409,6 +410,19 @@ def test_diff_out_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> No
     assert captured.err == ""
     assert "+    return session.execute(select(A))" in diff_file.read_text()
     assert "select(A)" in (project / "m.py").read_text()
+
+
+def test_diff_out_in_a_missing_directory_is_a_usage_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A --diff-out file that cannot be opened exits with status 2 before any source is rewritten."""
+    usage_error = 2
+    source = "def f(session):\n    return session.query(A).all()\n"
+    write(tmp_path / "m.py", source)
+    diff_file = tmp_path / "missing" / "query.diff"
+    assert (
+        main(["prepare", "query", str(tmp_path), "--root", str(tmp_path), "--diff-out", str(diff_file)]) == usage_error
+    )
+    assert (tmp_path / "m.py").read_text() == source
+    assert "query.diff" in capsys.readouterr().err
 
 
 def test_missing_path_is_a_usage_error(tmp_path: Path) -> None:

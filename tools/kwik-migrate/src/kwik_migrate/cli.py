@@ -96,16 +96,17 @@ def _load_recorded(pattern: str) -> list[Any]:
     return records
 
 
-def _run_lazy_loads(args: argparse.Namespace) -> int:
-    missing = [p for p in args.paths if not p.exists()]
+def _check_paths(paths: Sequence[Path]) -> None:
+    """Raise a usage error for the first path that does not exist."""
+    missing = [p for p in paths if not p.exists()]
     if missing:
-        print(f"kwik-migrate: no such path: {missing[0]}", file=sys.stderr)
-        return USAGE_ERROR
-    try:
-        recorded = _load_recorded(args.recorded) if args.recorded is not None else None
-    except _UsageError as exc:
-        print(f"kwik-migrate: {exc}", file=sys.stderr)
-        return USAGE_ERROR
+        msg = f"no such path: {missing[0]}"
+        raise _UsageError(msg)
+
+
+def _run_lazy_loads(args: argparse.Namespace) -> int:
+    _check_paths(args.paths)
+    recorded = _load_recorded(args.recorded) if args.recorded is not None else None
     root = args.root if args.root is not None else default_root(args.paths)
     rels, report = analyse(ProjectIndex.build(args.paths, root=root))
     if recorded is not None:
@@ -115,23 +116,31 @@ def _run_lazy_loads(args: argparse.Namespace) -> int:
 
 
 def _run_query(args: argparse.Namespace) -> int:
-    missing = [p for p in args.paths if not p.exists()]
-    if missing:
-        print(f"kwik-migrate: no such path: {missing[0]}", file=sys.stderr)
-        return USAGE_ERROR
+    _check_paths(args.paths)
     root = args.root if args.root is not None else default_root(args.paths)
-    report, diffs = query.run(args.paths, root=root, dry_run=args.dry_run, allow_query_hooks=args.allow_query_hooks)
+    diff_out = None
+    if args.diff_out is not None:
+        try:
+            diff_out = args.diff_out.open("w", encoding="utf-8")
+        except OSError as exc:
+            msg = f"cannot write the diff to {args.diff_out}: {exc.strerror or exc}"
+            raise _UsageError(msg) from exc
+    try:
+        report, diffs = query.run(args.paths, root=root, dry_run=args.dry_run, allow_query_hooks=args.allow_query_hooks)
+        diff = "".join(diffs[path] for path in sorted(diffs))
+        if diff_out is not None:
+            diff_out.write(diff)
+        elif diff:
+            print(diff, end="", file=sys.stderr)
+    finally:
+        if diff_out is not None:
+            diff_out.close()
     if not args.dry_run and any(e.code == HOOK_CODE and e.severity == "edit" for e in report.entries):
         print(
             "kwik-migrate: no file written: legacy Query hooks (QY017) would no longer run for translated queries;"
             " move them, or pass --allow-query-hooks to write anyway",
             file=sys.stderr,
         )
-    diff = "".join(diffs[path] for path in sorted(diffs))
-    if args.diff_out is not None:
-        args.diff_out.write_text(diff, encoding="utf-8")
-    elif diff:
-        print(diff, end="", file=sys.stderr)
     print(report.to_json() if args.format == "json" else report.to_text(), end="")
     return 0
 
@@ -143,4 +152,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else USAGE_ERROR
-    return args.handler(args)
+    try:
+        return args.handler(args)
+    except _UsageError as exc:
+        print(f"kwik-migrate: {exc}", file=sys.stderr)
+        return USAGE_ERROR
