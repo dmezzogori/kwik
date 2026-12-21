@@ -5,16 +5,18 @@ from pathlib import Path
 import pytest
 from kwik_migrate.cli import main
 from kwik_migrate.index import ProjectIndex
-from kwik_migrate.prepare.lazy_static import analyse
+from kwik_migrate.prepare.lazy_static import LazyRelationship, analyse
+from kwik_migrate.report import Report
 
 from .conftest import write
 
 USAGE_ERROR = 2
 MODELS = "src/app/models.py"
+FIRST_READ_LINE = 8
 HEADER = "from sqlalchemy.orm import DynamicMapped, Mapped, WriteOnlyMapped, relationship\n\n\n"
 
 
-def _analyse(root: Path):  # noqa: ANN202
+def _analyse(root: Path) -> tuple[list[LazyRelationship], Report]:
     return analyse(ProjectIndex.build([root / "src"], root=root))
 
 
@@ -123,3 +125,46 @@ def test_eager_override_in_subclass_is_not_reported(tmp_path: Path) -> None:
     )
     _, report = _analyse(tmp_path)
     assert [e.code for e in report.entries] == ["LZ001"]
+
+
+def test_same_method_name_in_several_classes_is_reported_for_each(tmp_path: Path) -> None:
+    """A method name read in one class does not hide the same method name in other classes of the module."""
+    write(
+        tmp_path / MODELS,
+        f'{HEADER}class Book:\n    shelf = relationship("Shelf")\n\n'
+        "    def label(self):\n        return self.shelf\n\n\n"
+        "class RareBook(Book):\n    def label(self):\n        return self.shelf\n\n\n"
+        "class Zine(Book):\n    def label(self):\n        return self.shelf\n",
+    )
+    _, report = _analyse(tmp_path)
+    assert sorted(e.message for e in report.entries if e.code == "LZ003") == [
+        "Book.label reads lazy relationship Book.shelf",
+        "RareBook.label reads lazy relationship Book.shelf",
+        "Zine.label reads lazy relationship Book.shelf",
+    ]
+
+
+def test_repeated_reads_in_one_method_yield_one_entry(tmp_path: Path) -> None:
+    """Several reads of the same relationship in a method are reported once, at the first read."""
+    write(
+        tmp_path / MODELS,
+        f'{HEADER}class Book:\n    shelf = relationship("Shelf")\n\n    def label(self):\n'
+        "        first = self.shelf\n        return first, self.shelf\n",
+    )
+    _, report = _analyse(tmp_path)
+    assert [e.line for e in report.entries if e.code == "LZ003"] == [FIRST_READ_LINE]
+
+
+def test_plain_writes_are_not_reads_but_augmented_assignment_is(tmp_path: Path) -> None:
+    """Assigning, annotating or deleting the attribute is not a read; an augmented assignment is."""
+    write(
+        tmp_path / MODELS,
+        f'{HEADER}class Book:\n    shelf = relationship("Shelf")\n    tags = relationship("Tag")\n\n'
+        "    def __init__(self, shelf):\n        self.shelf = shelf\n        self.shelf, self.tags = shelf, []\n"
+        "        self.shelf: object = shelf\n\n    def drop(self):\n        del self.shelf\n\n"
+        "    def grow(self):\n        self.tags += []\n",
+    )
+    _, report = _analyse(tmp_path)
+    assert [e.message for e in report.entries if e.code == "LZ003"] == [
+        "Book.grow reads lazy relationship Book.tags",
+    ]

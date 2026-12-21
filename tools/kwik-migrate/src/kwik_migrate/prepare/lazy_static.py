@@ -6,7 +6,13 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import libcst
-from libcst.metadata import PositionProvider, QualifiedNameProvider, QualifiedNameSource
+from libcst.metadata import (
+    ExpressionContext,
+    ExpressionContextProvider,
+    PositionProvider,
+    QualifiedNameProvider,
+    QualifiedNameSource,
+)
 
 from kwik_migrate.report import Entry, Report
 
@@ -69,7 +75,7 @@ def _absolute(name: str, module: str, *, is_package: bool) -> str:
 class _Collector(libcst.CSTVisitor):
     """Collect the classes of one module, their relationships and their ``self.<attr>`` reads."""
 
-    METADATA_DEPENDENCIES = (PositionProvider, QualifiedNameProvider)
+    METADATA_DEPENDENCIES = (ExpressionContextProvider, PositionProvider, QualifiedNameProvider)
 
     def __init__(self, info: ModuleInfo) -> None:
         super().__init__()
@@ -81,7 +87,8 @@ class _Collector(libcst.CSTVisitor):
         self._scopes: list[tuple[str, _ClassInfo | None]] = []
         self._names: list[str] = []
         self._method: tuple[_ClassInfo, str, str] | None = None
-        self._seen: set[tuple[str, str]] = set()
+        self._seen: set[tuple[str, str, str]] = set()
+        self._augmented: set[int] = set()
 
     def _qualified_names(self, node: libcst.CSTNode) -> list[str]:
         names = []
@@ -124,11 +131,18 @@ class _Collector(libcst.CSTVisitor):
         if self._method is not None and self._method[1] == original_node.name.value and self._scopes[-1][0] == "class":
             self._method = None
 
+    def visit_AugAssign(self, node: libcst.AugAssign) -> None:
+        self._augmented.add(id(node.target))
+
+    def _is_plain_write(self, node: libcst.Attribute) -> bool:
+        context = self.get_metadata(ExpressionContextProvider, node, ExpressionContext.LOAD)
+        return context is not ExpressionContext.LOAD and id(node) not in self._augmented
+
     def visit_Attribute(self, node: libcst.Attribute) -> None:
-        if self._method is None or not isinstance(node.value, libcst.Name):
+        if self._method is None or not isinstance(node.value, libcst.Name) or self._is_plain_write(node):
             return
         cls, method, self_name = self._method
-        if node.value.value == self_name and (key := (method, node.attr.value)) not in self._seen:
+        if node.value.value == self_name and (key := (cls.qualified, method, node.attr.value)) not in self._seen:
             self._seen.add(key)
             cls.reads.append((method, node.attr.value, self._line(node)))
 
