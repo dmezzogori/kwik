@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from functools import partial
 from typing import TYPE_CHECKING
 
 import anyio
@@ -694,6 +695,8 @@ def test_on_engine_created_refuses_objects_with_an_async_call() -> None:
 
     with pytest.raises(TypeError):
         on_engine_created(AsyncCallable())
+    with pytest.raises(TypeError):
+        on_engine_created(partial(AsyncCallable()))
 
 
 async def test_raising_engine_callback_propagates_and_skips_later_ones(settings: BaseKwikSettings) -> None:

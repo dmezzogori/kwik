@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import inspect
 from contextlib import asynccontextmanager, contextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Any, Concatenate
 
 import anyio
@@ -71,11 +72,14 @@ def on_engine_created(callback: Callable[[Engine | AsyncEngine], object]) -> Cal
     Raises
     ------
     TypeError
-        When ``callback`` is a coroutine function, or an object whose ``__call__`` is one: kwik
-        calls it synchronously and would never await it.
+        When ``callback`` is a coroutine function, or an object whose ``__call__`` is one, also when
+        wrapped in ``functools.partial``: kwik calls it synchronously and would never await it.
 
     """
-    if inspect.iscoroutinefunction(callback) or inspect.iscoroutinefunction(type(callback).__call__):
+    target: object = callback
+    while isinstance(target, partial):
+        target = target.func
+    if inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(type(target).__call__):
         msg = "on_engine_created needs a sync callable, not a coroutine function or an object with an async __call__"
         raise TypeError(msg)
     token = object()

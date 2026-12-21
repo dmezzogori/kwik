@@ -24,8 +24,13 @@ async def run_blocking[**P, T](fn: Callable[P, T], /, *args: P.args, **kwargs: P
     go through this function. The caller's context variables are visible to ``fn``, an exception
     raised by ``fn`` is raised to the awaiting caller, and the loop keeps running meanwhile.
 
-    The call is not abandoned on cancellation: the caller is released only once ``fn`` has returned,
-    because a thread cannot be interrupted.
+    The call runs on AnyIO's default thread limiter, shared with FastAPI's sync handlers and every
+    other ``anyio.to_thread`` user in the process.
+
+    A thread cannot be interrupted, so the call is not abandoned on cancellation, with one
+    qualification. An AnyIO cancel scope (``move_on_after``, a task group) releases the caller only
+    once ``fn`` has returned. A native asyncio ``task.cancel()`` or ``asyncio.timeout`` releases the
+    caller at once, while the thread runs on to completion and keeps its limiter token until then.
 
     Parameters
     ----------

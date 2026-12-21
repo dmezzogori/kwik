@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import threading
 import time
@@ -18,6 +19,9 @@ SUM_RESULT = 6
 OFFSET = 3
 CONTEXT_VALUE = "from the caller"
 ERROR_MESSAGE = "blocking call failed"
+CANCEL_AFTER_SECONDS = 0.05
+WAIT_SECONDS = 5.0
+LIMITER_SENTINEL = "limiter sentinel"
 
 caller_value: contextvars.ContextVar[str] = contextvars.ContextVar("caller_value", default="unset")
 
@@ -70,3 +74,68 @@ async def test_exceptions_propagate() -> None:
 
     with pytest.raises(RuntimeError, match=ERROR_MESSAGE):
         await run_blocking(failing)
+
+
+async def test_anyio_cancellation_waits_for_the_call() -> None:
+    """An AnyIO cancel scope releases the caller only after the callable has returned."""
+    finished = threading.Event()
+
+    def slow() -> None:
+        time.sleep(BLOCK_SECONDS)
+        finished.set()
+
+    started = time.monotonic()
+    with anyio.move_on_after(CANCEL_AFTER_SECONDS):
+        await run_blocking(slow)
+    elapsed = time.monotonic() - started
+    assert finished.is_set()
+    assert elapsed >= BLOCK_SECONDS
+
+
+async def test_native_cancellation_releases_the_caller_at_once() -> None:
+    """A native asyncio timeout releases the caller at once while the thread runs on to completion."""
+    release = threading.Event()
+    finished = threading.Event()
+
+    def waiting() -> None:
+        release.wait(WAIT_SECONDS)
+        finished.set()
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(CANCEL_AFTER_SECONDS):
+            await run_blocking(waiting)
+    elapsed = time.monotonic() - started
+    assert elapsed < BLOCK_SECONDS
+    assert not finished.is_set()
+    release.set()
+    assert await run_blocking(finished.wait, WAIT_SECONDS)
+
+
+async def test_native_task_cancel_releases_the_caller_at_once() -> None:
+    """``task.cancel()`` ends the awaiting task at once; the thread still completes."""
+    release = threading.Event()
+    finished = threading.Event()
+
+    def waiting() -> None:
+        release.wait(WAIT_SECONDS)
+        finished.set()
+
+    task = asyncio.ensure_future(run_blocking(waiting))
+    await anyio.sleep(CANCEL_AFTER_SECONDS)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not finished.is_set()
+    release.set()
+    assert await run_blocking(finished.wait, WAIT_SECONDS)
+
+
+async def test_keyword_arguments_named_like_parameters_reach_the_callable() -> None:
+    """Keywords called ``fn``, ``abandon_on_cancel`` and ``limiter`` belong to the callable."""
+
+    def echo(**kwargs: object) -> dict[str, object]:
+        return kwargs
+
+    expected = {"fn": 1, "abandon_on_cancel": 2, "limiter": LIMITER_SENTINEL}
+    assert await run_blocking(echo, **expected) == expected
