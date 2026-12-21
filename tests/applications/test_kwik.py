@@ -10,10 +10,13 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
+from sqlalchemy import create_engine as sqlalchemy_create_engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from kwik.api.api import api_router
 from kwik.applications import Kwik
+from kwik.applications.kwik import TIME_ZONE_CHECK_CONNECT_TIMEOUT_SECONDS
 from kwik.auth import InMemoryAuthSessionStore
 from kwik.crud import Context, crud_users
 from kwik.database import create_engine, create_session, session_scope
@@ -22,6 +25,8 @@ from kwik.schemas import UserRegistration
 from kwik.settings import BaseKwikSettings, redacted_settings_dump
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from sqlalchemy.engine import Engine
 
 
@@ -468,3 +473,89 @@ class TestDatabaseTimeZoneCheck:
 
         assert threads
         assert loop_thread not in threads
+
+    def test_lifespan_continues_on_a_sqlite_database(
+        self, settings: BaseKwikSettings, loguru_messages: list[str], tmp_path: Path
+    ) -> None:
+        """A database that is not PostgreSQL has no `SHOW timezone` and no `connect_timeout`: the check is skipped."""
+        sqlite = BaseKwikSettings.model_validate(
+            {**settings.model_dump(), "SQLALCHEMY_DATABASE_URI": f"sqlite:///{tmp_path / 'kwik.db'}"},
+        )
+
+        with TestClient(app=Kwik(settings=sqlite, api_router=api_router).app):
+            pass
+
+        assert TIME_ZONE_WARNING not in "\n".join(loguru_messages)
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            OperationalError("statement", {}, Exception("")),
+            OperationalError("statement", {}, Exception("first line\nsecond line")),
+            RuntimeError("not a database error"),
+            RuntimeError(""),
+        ],
+        ids=["empty-message", "multi-line", "other-exception", "other-empty"],
+    )
+    def test_lifespan_continues_on_any_error_from_the_check(
+        self,
+        settings: BaseKwikSettings,
+        loguru_messages: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+        error: Exception,
+    ) -> None:
+        """Whatever the check raises, including an error with an empty message, it is logged at debug and ignored."""
+
+        def failing_read(_engine: Engine) -> str:
+            raise error
+
+        monkeypatch.setattr("kwik.applications.kwik._read_database_time_zone", failing_read)
+
+        with TestClient(app=Kwik(settings=settings, api_router=api_router).app):
+            pass
+
+        log = "\n".join(loguru_messages)
+        assert "Could not read the database time zone" in log
+        assert "second line" not in log
+
+    def test_check_connection_is_bounded(self, settings: BaseKwikSettings, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The check's connection gives up connecting, and its statement gives up running, after a few seconds."""
+        recorded: list[dict[str, object]] = []
+
+        def recording_create_engine(*args: object, **kwargs: object) -> Engine:
+            recorded.append(dict(kwargs))
+            return sqlalchemy_create_engine(*args, **kwargs)
+
+        monkeypatch.setattr("kwik.applications.kwik.sqlalchemy_create_engine", recording_create_engine)
+
+        with TestClient(app=Kwik(settings=settings, api_router=api_router).app):
+            pass
+
+        connect_args = recorded[0]["connect_args"]
+        assert connect_args["connect_timeout"] == TIME_ZONE_CHECK_CONNECT_TIMEOUT_SECONDS
+        assert "statement_timeout" in connect_args["options"]
+
+    def test_setup_failure_disposes_the_engine(
+        self, settings: BaseKwikSettings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When seeding raises, the error propagates and the engine is disposed of."""
+        engines: list[Engine] = []
+
+        def recording_create_engine(settings: BaseKwikSettings) -> Engine:
+            engines.append(create_engine(settings))
+            monkeypatch.setattr(engines[-1], "dispose", MagicMock(wraps=engines[-1].dispose))
+            return engines[-1]
+
+        def failing_seed(_session: Session, _settings: BaseKwikSettings) -> None:
+            message = "seeding failed for the test"
+            raise ValueError(message)
+
+        monkeypatch.setattr("kwik.applications.kwik.create_engine", recording_create_engine)
+
+        with (
+            pytest.raises(ValueError, match="seeding failed for the test"),
+            TestClient(app=Kwik(settings=settings, api_router=api_router, seed_db=failing_seed).app),
+        ):
+            pass
+
+        engines[0].dispose.assert_called_once()
