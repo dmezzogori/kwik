@@ -1185,7 +1185,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Context over an AsyncSession. On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned a context for the token's user; use resolved_user or ApiKeyContext there"
+note = "Context over an AsyncSession. On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned a context for the token's user; use resolved_user or ApiKeyContext there. This needs verify_api_key to run first, as a router or route dependency (ApiKeyRouter) does: a UserContext parameter declared before an ApiKeyContext parameter still uses the bearer token"
 
 [[symbol]]
 name = "kwik.dependencies.context._get_no_user_context"
@@ -1497,7 +1497,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's payload; use resolved_user or ApiKeyContext there"
+note = "On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's payload; use resolved_user or ApiKeyContext there. This needs verify_api_key to run first, as a router or route dependency (ApiKeyRouter) does: a current_token parameter declared before an ApiKeyContext parameter still gets the bearer token"
 
 [[symbol]]
 name = "kwik.dependencies.token.get_token"
@@ -1510,7 +1510,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Same identity; now an async def dependency. On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's payload; use resolved_user or ApiKeyContext there. An entry for get_token in dependency_overrides no longer reaches current_user or UserContext: override _bearer_token, _get_auth_session_store or the user dependency itself"
+note = "Same identity; now an async def dependency. On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's payload; use resolved_user or ApiKeyContext there. This needs verify_api_key to run first, as a router or route dependency (ApiKeyRouter) does: a current_token parameter declared before an ApiKeyContext parameter still gets the bearer token. An entry for get_token in dependency_overrides no longer reaches current_user or UserContext: override _bearer_token, _get_auth_session_store or the user dependency itself. No longer takes raw_token, settings and store: it takes the payload of the bearer token, so a direct call with the 1.x arguments fails"
 
 [[symbol]]
 name = "kwik.dependencies.users._bearer_user"
@@ -1536,7 +1536,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Same identity; now an async def dependency. On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's user; use resolved_user or ApiKeyContext there"
+note = "Same identity; now an async def dependency. On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's user; use resolved_user or ApiKeyContext there. This needs verify_api_key to run first, as a router or route dependency (ApiKeyRouter) does: a current_user parameter declared before an ApiKeyContext parameter still gets the bearer token's user. No longer takes token and session: it takes the user loaded from the bearer token, so a direct call with the 1.x arguments fails"
 
 [[symbol]]
 name = "kwik.dependencies.users._resolve_current_user"
@@ -1562,7 +1562,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's user; use resolved_user or ApiKeyContext there"
+note = "On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's user; use resolved_user or ApiKeyContext there. This needs verify_api_key to run first, as a router or route dependency (ApiKeyRouter) does: a current_user parameter declared before an ApiKeyContext parameter still gets the bearer token's user"
 
 [[symbol]]
 name = "kwik.dependencies.users.resolved_user"

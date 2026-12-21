@@ -197,7 +197,9 @@ def test_security_reexports_the_shared_helpers() -> None:
     shared = importlib.import_module(SHARED_MODULE)
     reexported = set(security.__all__) - SECURITY_COROUTINES
     functions = {name: value for name, value in vars(shared).items() if inspect.isfunction(value)}
-    helpers = {name for name, value in functions.items() if value.__module__ == SHARED_MODULE}
+    helpers = {
+        name for name, value in functions.items() if value.__module__ == SHARED_MODULE and not name.startswith("_")
+    }
     assert helpers
     assert helpers | {"ALGORITHM", "SECONDS_PER_MINUTE"} <= reexported
     for name in reexported:

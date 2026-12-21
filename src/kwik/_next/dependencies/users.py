@@ -75,6 +75,11 @@ async def _get_current_user(user: _BearerUser) -> User:
     token sent with it is neither decoded nor checked, and the request is refused here as one
     without a token; such routes use ``resolved_user`` or ``ApiKeyContext``.
 
+    This holds when ``verify_api_key`` runs before this dependency, as it does as a router or
+    route dependency (``ApiKeyRouter``). FastAPI resolves an endpoint's parameters in declaration
+    order, so a ``current_user`` parameter declared before an ``ApiKeyContext`` parameter still
+    gets the bearer token's user.
+
     Raises:
         MissingBearerTokenError: 401 if there is no bearer token, or an API key authenticated the request.
         InvalidBearerTokenError: 401 if the token is invalid or expired, its session is not
