@@ -1,0 +1,372 @@
+"""Translate ``session.query(...)`` chains to 2.0-style ``select(...)`` statements, and the ``prepare query`` run."""
+
+from __future__ import annotations
+
+import difflib
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import libcst
+import libcst.matchers as m
+from libcst.codemod import CodemodContext
+from libcst.codemod.visitors import AddImportsVisitor
+from libcst.helpers import get_full_name_for_node
+from libcst.metadata import ImportAssignment, MetadataWrapper, ParentNodeProvider, ScopeProvider
+
+from kwik_migrate.index import ProjectIndex
+from kwik_migrate.prepare.query_match import Chain, match_chains
+from kwik_migrate.report import Entry, Report
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from pathlib import Path
+
+    from libcst.metadata import BaseAssignment
+
+SQLALCHEMY = "sqlalchemy"
+NO_ARGUMENT_TERMINATORS = frozenset({"all", "first", "one", "one_or_none", "scalar", "count", "exists"})
+BULK_TERMINATORS = frozenset({"update", "delete"})
+BULK_METHODS = frozenset({"filter", "where", "filter_by"})
+BULK_OPTION = "synchronize_session"
+ENTITY_ONLY = frozenset({"get", *BULK_TERMINATORS})
+FIX = "rewrite this query by hand"
+TRANSLATED = "session.query(...) chain translated to a select(...) statement"
+
+
+@dataclass(frozen=True)
+class _Plan:
+    """A chain accepted for translation; ``used`` tells whether the value of an update/delete is read."""
+
+    chain: Chain
+    used: bool
+
+
+class _Refusal(Exception):  # noqa: N818
+    """A chain whose translation cannot be proven right."""
+
+    def __init__(self, message: str, code: str = "QY011") -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _names_needed(chain: Chain) -> list[str]:
+    """Return the ``sqlalchemy`` names the translation of ``chain`` calls."""
+    if chain.terminator == "get":
+        return []
+    if chain.terminator in BULK_TERMINATORS:
+        return [chain.terminator]
+    if chain.terminator == "count":
+        return ["func", "select"]
+    return ["select"]
+
+
+def _check_kind(chain: Chain) -> None:
+    if chain.terminator in ENTITY_ONLY and chain.kind != "entity":
+        target = "several entities" if chain.kind == "row" else "columns"
+        msg = f"query method {chain.terminator!r} on a query of {target} has no 2.0 form"
+        raise _Refusal(msg)
+    if chain.kind != "entity" and any(name == "filter_by" for name, _ in chain.methods):
+        target = "several entities" if chain.kind == "row" else "columns"
+        msg = f"filter_by on a query of {target} may pick another entity in select()"
+        raise _Refusal(msg, code="QY016")
+
+
+def _check_arguments(chain: Chain) -> None:
+    if not isinstance(chain.node, libcst.Call):
+        return
+    args = chain.node.args
+    terminator = chain.terminator
+    if terminator in NO_ARGUMENT_TERMINATORS and args:
+        msg = f"query method {terminator!r} called with arguments"
+        raise _Refusal(msg)
+    if terminator == "get":
+        if chain.methods:
+            msg = f"query method 'get' after {chain.methods[0][0]!r} is not supported"
+            raise _Refusal(msg)
+        if len(args) != 1 or args[0].star or args[0].keyword is not None:
+            msg = "query method 'get' needs exactly one positional primary key"
+            raise _Refusal(msg)
+    if terminator in BULK_TERMINATORS:
+        _check_bulk(chain, terminator, args)
+
+
+def _check_bulk(chain: Chain, terminator: str, args: Sequence[libcst.Arg]) -> None:
+    for name, _ in chain.methods:
+        if name not in BULK_METHODS:
+            msg = f"query method {name!r} before {terminator!r} is not supported"
+            raise _Refusal(msg)
+    options = args
+    if terminator == "update":
+        if not args or args[0].star or args[0].keyword is not None:
+            msg = "query method 'update' needs the values as its first positional argument"
+            raise _Refusal(msg)
+        options = args[1:]
+    for arg in options:
+        keyword = arg.keyword.value if arg.keyword is not None else None
+        if arg.star or keyword != BULK_OPTION:
+            what = f"argument {keyword!r}" if keyword is not None else "a positional or unpacked argument"
+            msg = f"query method {terminator!r} with {what} is not supported"
+            raise _Refusal(msg)
+
+
+def _is_sqlalchemy_import(assignment: BaseAssignment, name: str) -> bool:
+    if not isinstance(assignment, ImportAssignment):
+        return False
+    node = assignment.node
+    if not isinstance(node, libcst.ImportFrom) or node.relative or node.module is None:
+        return False
+    module = get_full_name_for_node(node.module) or ""
+    if module != SQLALCHEMY and not module.startswith(f"{SQLALCHEMY}."):
+        return False
+    if isinstance(node.names, libcst.ImportStar):
+        return False
+    for alias in node.names:
+        bound = alias.evaluated_alias or alias.evaluated_name
+        if bound == name:
+            return alias.evaluated_name == name
+    return False
+
+
+class _Planner:
+    """Decide which chains are translated and which names must be imported."""
+
+    def __init__(self, wrapper: MetadataWrapper, path: Path) -> None:
+        self.path = path
+        self.parents = wrapper.resolve(ParentNodeProvider)
+        self.scopes = wrapper.resolve(ScopeProvider)
+        self.star_import = bool(m.findall(wrapper.module, m.ImportStar()))
+        self.imports: set[str] = set()
+
+    def plan(self, chain: Chain) -> _Plan | Entry:
+        try:
+            _check_kind(chain)
+            _check_arguments(chain)
+            imports = self._check_names(chain)
+        except _Refusal as refusal:
+            return Entry(refusal.code, self.path, chain.line, refusal.message, FIX, "edit")
+        self.imports.update(imports)
+        used = not isinstance(self.parents.get(chain.node), libcst.Expr)
+        return _Plan(chain, used)
+
+    def _check_names(self, chain: Chain) -> list[str]:
+        """Return the names to import; refuse when one is bound to something other than sqlalchemy's."""
+        needed = _names_needed(chain)
+        if needed and self.star_import:
+            msg = f"a star import may bind {', '.join(needed)}; the translation needs sqlalchemy's"
+            raise _Refusal(msg)
+        scope = self.scopes.get(chain.receiver)
+        if needed and scope is None:
+            msg = "cannot tell which names are visible here"
+            raise _Refusal(msg)
+        missing: list[str] = []
+        for name in needed:
+            assignments = list(scope[name]) if scope is not None else []
+            if not assignments:
+                missing.append(name)
+            elif not all(_is_sqlalchemy_import(a, name) for a in assignments):
+                msg = f"name {name!r} is bound to something other than sqlalchemy's {name} here"
+                raise _Refusal(msg)
+        return missing
+
+
+# -- building the translation ---------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Spine:
+    """The ``session.query(...)`` call and the method calls that follow it, from the transformed tree."""
+
+    query: libcst.Call
+    receiver: libcst.BaseExpression
+    links: list[tuple[libcst.Attribute, libcst.Call]]
+
+
+class _ShapeError(Exception):
+    """The transformed chain no longer has the shape the matcher found."""
+
+
+def _spine(end: libcst.BaseExpression, methods: int) -> _Spine:
+    links: list[tuple[libcst.Attribute, libcst.Call]] = []
+    node = end
+    for _ in range(methods):
+        if not (isinstance(node, libcst.Call) and isinstance(node.func, libcst.Attribute)):
+            raise _ShapeError
+        links.append((node.func, node))
+        node = node.func.value
+    if not (isinstance(node, libcst.Call) and isinstance(node.func, libcst.Attribute)):
+        raise _ShapeError
+    links.reverse()
+    return _Spine(node, node.func.value, links)
+
+
+def _call(value: libcst.BaseExpression, name: str, args: Sequence[libcst.Arg] = ()) -> libcst.Call:
+    return libcst.Call(func=libcst.Attribute(value=value, attr=libcst.Name(name)), args=args)
+
+
+def _statement(spine: _Spine, function: str, renames: Mapping[str, str] | None = None) -> libcst.BaseExpression:
+    """Return ``function(<query args>)`` followed by the methods of the chain, renamed by ``renames``."""
+    node: libcst.BaseExpression = spine.query.with_changes(func=libcst.Name(function))
+    for attribute, call in spine.links:
+        name = attribute.attr.value
+        renamed = (renames or {}).get(name, name)
+        node = call.with_changes(func=attribute.with_changes(value=node, attr=libcst.Name(renamed)))
+    return node
+
+
+def _result(spine: _Spine, kind: str, statement: libcst.BaseExpression) -> libcst.BaseExpression:
+    """Return ``S.execute(stmt)`` followed by the calls that give the rows the legacy query gave."""
+    result: libcst.BaseExpression = _call(spine.receiver, "execute", [libcst.Arg(statement)])
+    if kind == "entity":
+        result = _call(_call(result, "scalars"), "unique")
+    elif kind == "row":
+        result = _call(result, "unique")
+    return result
+
+
+def _bulk(spine: _Spine, plan: _Plan, call: libcst.Call) -> libcst.BaseExpression:
+    terminator = plan.chain.terminator or ""
+    statement = _statement(spine, terminator, {"filter": "where"})
+    options = list(call.args)
+    if terminator == "update":
+        values = options.pop(0).with_changes(comma=libcst.MaybeSentinel.DEFAULT)
+        statement = _call(statement, "values", [values])
+    if options:
+        statement = _call(statement, "execution_options", options)
+    result: libcst.BaseExpression = _call(spine.receiver, "execute", [libcst.Arg(statement)])
+    if plan.used:
+        result = libcst.Attribute(value=result, attr=libcst.Name("rowcount"))
+    return result
+
+
+def _translate_call(plan: _Plan, call: libcst.Call) -> libcst.BaseExpression:
+    """Return the translation of the terminating call ``call`` (already transformed inside)."""
+    chain = plan.chain
+    terminator = chain.terminator or ""
+    attribute = call.func
+    if not isinstance(attribute, libcst.Attribute):
+        raise _ShapeError
+    spine = _spine(attribute.value, len(chain.methods))
+    if terminator in BULK_TERMINATORS:
+        return _bulk(spine, plan, call).with_changes(lpar=call.lpar, rpar=call.rpar)
+    if terminator == "get":
+        model = spine.query.args[0].with_changes(comma=libcst.Comma(whitespace_after=libcst.SimpleWhitespace(" ")))
+        return call.with_changes(func=attribute.with_changes(value=spine.receiver), args=[model, *call.args])
+    statement = _statement(spine, "select")
+    if terminator == "exists":
+        return call.with_changes(func=attribute.with_changes(value=statement))
+    if terminator == "count":
+        counted = _call(
+            libcst.Call(func=libcst.Name("select"), args=[libcst.Arg(_call(libcst.Name("func"), "count"))]),
+            "select_from",
+            [libcst.Arg(_call(statement, "subquery"))],
+        )
+        return _call(spine.receiver, "scalar", [libcst.Arg(counted)]).with_changes(lpar=call.lpar, rpar=call.rpar)
+    if terminator == "first":
+        statement = _call(statement, "limit", [libcst.Arg(libcst.Integer("1"))])
+    name = terminator
+    if terminator == "scalar":
+        name = "one_or_none" if chain.kind == "entity" else "scalar_one_or_none"
+    result = _result(spine, chain.kind, statement)
+    return call.with_changes(func=attribute.with_changes(value=result, attr=libcst.Name(name)))
+
+
+def _translate_iteration(plan: _Plan, end: libcst.BaseExpression) -> libcst.BaseExpression:
+    """Return the translation of the iterated chain ending at ``end``, keeping its parentheses outside."""
+    bare = end.with_changes(lpar=(), rpar=())
+    spine = _spine(bare, len(plan.chain.methods))
+    result = _result(spine, plan.chain.kind, _statement(spine, "select"))
+    return result.with_changes(lpar=end.lpar, rpar=end.rpar)
+
+
+class _Rewriter(libcst.CSTTransformer):
+    def __init__(self, plans: dict[int, _Plan]) -> None:
+        super().__init__()
+        self.plans = plans
+
+    def leave_Call(self, original_node: libcst.Call, updated_node: libcst.Call) -> libcst.BaseExpression:
+        plan = self.plans.get(id(original_node))
+        return updated_node if plan is None else _translate_call(plan, updated_node)
+
+    def leave_For(self, original_node: libcst.For, updated_node: libcst.For) -> libcst.For:
+        plan = self.plans.get(id(original_node))
+        if plan is None:
+            return updated_node
+        return updated_node.with_changes(iter=_translate_iteration(plan, updated_node.iter))
+
+    def leave_CompFor(self, original_node: libcst.CompFor, updated_node: libcst.CompFor) -> libcst.CompFor:
+        plan = self.plans.get(id(original_node))
+        if plan is None:
+            return updated_node
+        return updated_node.with_changes(iter=_translate_iteration(plan, updated_node.iter))
+
+
+def rewrite_module(module: libcst.Module, *, path: Path) -> tuple[libcst.Module, list[Entry]]:
+    """
+    Translate the ``session.query(...)`` chains of ``module`` that can be proven right.
+
+    Returns the new module and the entries: the matcher's, one ``QY001`` (info) per translated site and one entry
+    per chain left unchanged. Chains nested in the arguments of another chain are translated inside it.
+    """
+    wrapper = MetadataWrapper(module)
+    planner = _Planner(wrapper, path)
+    entries: list[Entry] = []
+    plans: dict[int, _Plan] = {}
+    for result in match_chains(wrapper, path=path):
+        if isinstance(result, Entry):
+            entries.append(result)
+            continue
+        planned = planner.plan(result)
+        if isinstance(planned, Entry):
+            entries.append(planned)
+            continue
+        plans[id(result.node)] = planned
+        entries.append(Entry("QY001", path, result.line, TRANSLATED, None, "info"))
+    if not plans:
+        return module, entries
+    rewritten = wrapper.module.visit(_Rewriter(plans))
+    if planner.imports:
+        context = CodemodContext()
+        for name in sorted(planner.imports):
+            AddImportsVisitor.add_needed_import(context, SQLALCHEMY, name)
+        rewritten = AddImportsVisitor(context).transform_module(rewritten)
+    return rewritten, entries
+
+
+def _relative(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def run(paths: Sequence[Path], *, root: Path, dry_run: bool) -> tuple[Report, dict[Path, str]]:
+    """
+    Translate the query chains of every Python file under ``paths``.
+
+    Returns the report and a unified diff per changed file; the files are written unless ``dry_run``. Files are read
+    and written as bytes, so their encoding and line endings are kept.
+    """
+    index = ProjectIndex.build(paths, root=root)
+    report = Report()
+    report.extend(index.parse_errors)
+    diffs: dict[Path, str] = {}
+    for info in index.iter_modules():
+        source = info.path.read_bytes()
+        module = libcst.parse_module(source)
+        rewritten, entries = rewrite_module(module, path=info.path)
+        report.extend(entries)
+        if rewritten.bytes == source:
+            continue
+        name = _relative(info.path, root)
+        diffs[info.path] = "".join(
+            difflib.unified_diff(
+                module.code.splitlines(keepends=True),
+                rewritten.code.splitlines(keepends=True),
+                fromfile=f"a/{name}",
+                tofile=f"b/{name}",
+            )
+        )
+        if not dry_run:
+            info.path.write_bytes(rewritten.bytes)
+    return report, diffs

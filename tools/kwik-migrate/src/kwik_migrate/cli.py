@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from kwik_migrate.index import ProjectIndex
+from kwik_migrate.prepare import query
 from kwik_migrate.prepare.lazy_static import analyse, merge_recorded
 
 if TYPE_CHECKING:
@@ -51,6 +52,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_root_argument(lazy_loads)
     lazy_loads.set_defaults(handler=_run_lazy_loads)
+    query_command = prepare_commands.add_parser("query", help="translate session.query(...) chains to select(...)")
+    query_command.add_argument("paths", nargs="+", type=Path, metavar="PATH", help="files or directories to rewrite")
+    query_command.add_argument("--dry-run", action="store_true", help="report and show the diff without writing")
+    query_command.add_argument("--format", choices=FORMATS, default="text", help="report format (default: text)")
+    query_command.add_argument(
+        "--diff-out", type=Path, metavar="FILE", help="write the diff to FILE instead of standard error"
+    )
+    add_root_argument(query_command)
+    query_command.set_defaults(handler=_run_query)
     convert = groups.add_parser("convert", help="rewrite a project to the 2.0 API")
     convert.add_subparsers(dest="command", required=True, metavar="COMMAND")
     return parser
@@ -94,6 +104,22 @@ def _run_lazy_loads(args: argparse.Namespace) -> int:
     rels, report = analyse(ProjectIndex.build(args.paths, root=root))
     if recorded is not None:
         report.extend(merge_recorded(rels, recorded).entries)
+    print(report.to_json() if args.format == "json" else report.to_text(), end="")
+    return 0
+
+
+def _run_query(args: argparse.Namespace) -> int:
+    missing = [p for p in args.paths if not p.exists()]
+    if missing:
+        print(f"kwik-migrate: no such path: {missing[0]}", file=sys.stderr)
+        return USAGE_ERROR
+    root = args.root if args.root is not None else default_root(args.paths)
+    report, diffs = query.run(args.paths, root=root, dry_run=args.dry_run)
+    diff = "".join(diffs[path] for path in sorted(diffs))
+    if args.diff_out is not None:
+        args.diff_out.write_text(diff, encoding="utf-8")
+    elif diff:
+        print(diff, end="", file=sys.stderr)
     print(report.to_json() if args.format == "json" else report.to_text(), end="")
     return 0
 

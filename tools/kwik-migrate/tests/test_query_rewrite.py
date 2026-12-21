@@ -1,0 +1,374 @@
+"""Tests for the ``session.query`` to ``select`` rewrite and the ``prepare query`` command."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import libcst
+import pytest
+from kwik_migrate.cli import main
+from kwik_migrate.prepare.query import rewrite_module, run
+
+from .conftest import write
+
+PATH = Path("m.py")
+NESTED_SITES = 2
+
+CASES = [
+    ("session.query(A).filter(A.x == 1).all()", "session.execute(select(A).filter(A.x == 1)).scalars().unique().all()"),
+    ("session.query(A, B).join(B).all()", "session.execute(select(A, B).join(B)).unique().all()"),
+    ("session.query(A.id).first()", "session.execute(select(A.id).limit(1)).first()"),
+    ("session.query(A).count()", "session.scalar(select(func.count()).select_from(select(A).subquery()))"),
+    ("context.session.query(A).get(5)", "context.session.get(A, 5)"),
+    (
+        "n = session.query(A).filter(A.x == 1).update({A.y: 2})",
+        "n = session.execute(update(A).where(A.x == 1).values({A.y: 2})).rowcount",
+    ),
+    ("session.query(A).filter(A.x == 1).delete()", "session.execute(delete(A).where(A.x == 1))"),
+    ("return len(session.query(A).all())", "return len(session.execute(select(A)).scalars().unique().all())"),
+    ("[a for a in session.query(A)]", "[a for a in session.execute(select(A)).scalars().unique()]"),
+]
+
+TABLE = [
+    # .all()
+    ("session.query(A.id, A.x).all()", "session.execute(select(A.id, A.x)).all()"),
+    # .first()
+    ("session.query(A).first()", "session.execute(select(A).limit(1)).scalars().unique().first()"),
+    ("session.query(A, B).first()", "session.execute(select(A, B).limit(1)).unique().first()"),
+    # .one() / .one_or_none()
+    ("session.query(A).one()", "session.execute(select(A)).scalars().unique().one()"),
+    ("session.query(A).one_or_none()", "session.execute(select(A)).scalars().unique().one_or_none()"),
+    ("session.query(A, B).one()", "session.execute(select(A, B)).unique().one()"),
+    ("session.query(A, B).one_or_none()", "session.execute(select(A, B)).unique().one_or_none()"),
+    ("session.query(A.id).one()", "session.execute(select(A.id)).one()"),
+    ("session.query(A.id).one_or_none()", "session.execute(select(A.id)).one_or_none()"),
+    # .scalar()
+    ("session.query(A).scalar()", "session.execute(select(A)).scalars().unique().one_or_none()"),
+    # row: unique() as for the other row forms; without it a joined collection raises where Query returns
+    ("session.query(A, B).scalar()", "session.execute(select(A, B)).unique().scalar_one_or_none()"),
+    ("session.query(func.max(A.id)).scalar()", "session.execute(select(func.max(A.id))).scalar_one_or_none()"),
+    # .count()
+    (
+        "session.query(A, B).join(B).count()",
+        "session.scalar(select(func.count()).select_from(select(A, B).join(B).subquery()))",
+    ),
+    ("session.query(A.id).count()", "session.scalar(select(func.count()).select_from(select(A.id).subquery()))"),
+    # .exists()
+    ("session.query(A).filter(A.x == 1).exists()", "select(A).filter(A.x == 1).exists()"),
+    ("session.query(A.id).exists()", "select(A.id).exists()"),
+    # .update() / .delete()
+    (
+        "session.query(A).filter_by(x=1).update({A.y: 2}, synchronize_session=False)",
+        "session.execute(update(A).filter_by(x=1).values({A.y: 2}).execution_options(synchronize_session=False))",
+    ),
+    (
+        "session.query(A).where(A.x == 1).filter(A.y > 0).delete(synchronize_session='fetch')",
+        "session.execute(delete(A).where(A.x == 1).where(A.y > 0).execution_options(synchronize_session='fetch'))",
+    ),
+    ("n = session.query(A).delete()", "n = session.execute(delete(A)).rowcount"),
+    ("session.query(A).update({A.y: 2})", "session.execute(update(A).values({A.y: 2}))"),
+    # iteration
+    (
+        "for a in session.query(A).order_by(A.id):\n    pass",
+        "for a in session.execute(select(A).order_by(A.id)).scalars().unique():\n    pass",
+    ),
+    ("for a, b in session.query(A, B):\n    pass", "for a, b in session.execute(select(A, B)).unique():\n    pass"),
+    ("for (i,) in session.query(A.id):\n    pass", "for (i,) in session.execute(select(A.id)):\n    pass"),
+    ("{p for p in session.query(A, B)}", "{p for p in session.execute(select(A, B)).unique()}"),
+    # inside larger expressions
+    (
+        "x = session.query(A).first() or default",
+        "x = session.execute(select(A).limit(1)).scalars().unique().first() or default",
+    ),
+    (
+        "y = session.query(A).count() > 0",
+        "y = session.scalar(select(func.count()).select_from(select(A).subquery())) > 0",
+    ),
+    (
+        "name = session.query(A).first().name",
+        "name = session.execute(select(A).limit(1)).scalars().unique().first().name",
+    ),
+    ("z = (session.query(A).all())", "z = (session.execute(select(A)).scalars().unique().all())"),
+]
+
+
+def _rewrite(source: str) -> tuple[str, list[str]]:
+    out, entries = rewrite_module(libcst.parse_module(source + "\n"), path=PATH)
+    return out.code, [e.code for e in entries]
+
+
+@pytest.mark.parametrize(("before", "after"), CASES + TABLE)
+def test_translation(before: str, after: str) -> None:
+    """Each chain becomes the form of the translation table, with one QY001."""
+    code, codes = _rewrite(before)
+    assert code.strip().endswith(after)
+    assert codes == ["QY001"]
+
+
+@pytest.mark.parametrize(("before", "_after"), CASES + TABLE)
+def test_rewrite_is_idempotent(before: str, _after: str) -> None:
+    """A second rewrite changes nothing and reports nothing."""
+    once, _ = rewrite_module(libcst.parse_module(before + "\n"), path=PATH)
+    twice, entries = rewrite_module(once, path=PATH)
+    assert twice.code == once.code
+    assert entries == []
+
+
+@pytest.mark.parametrize(("before", "_after"), CASES + TABLE)
+def test_output_compiles(before: str, _after: str) -> None:
+    """The rewritten module is valid Python."""
+    code, _ = _rewrite(f"def f():\n    {before.replace(chr(10), chr(10) + '    ')}")
+    compile(code, "m.py", "exec")
+
+
+def test_entry_is_info_with_line() -> None:
+    """QY001 is an info entry at the line of the query."""
+    expected_line = 2
+    _, entries = rewrite_module(libcst.parse_module("x = 1\nsession.query(A).all()\n"), path=PATH)
+    [entry] = entries
+    assert (entry.code, entry.severity, entry.line, entry.path) == ("QY001", "info", expected_line, PATH)
+
+
+# -- imports ---------------------------------------------------------------------------------------------------------
+
+
+def test_imports_added_only_when_used() -> None:
+    """Only the names the translation uses are imported, once."""
+    code, _ = _rewrite("session.query(A).all()\nsession.query(A).first()")
+    assert code.startswith("from sqlalchemy import select\n")
+    assert code.count("import") == 1
+    code, _ = _rewrite("session.query(A).get(1)")
+    assert "import" not in code
+    code, _ = _rewrite("session.query(A).count()")
+    assert code.startswith("from sqlalchemy import func, select\n")
+
+
+def test_existing_import_is_reused() -> None:
+    """A name already imported from sqlalchemy is not imported again; others join the existing statement."""
+    code, _ = _rewrite("from sqlalchemy import select\nsession.query(A).all()")
+    assert code.count("select") == len(["import", "call"])
+    code, _ = _rewrite("from sqlalchemy.sql import func\nsession.query(A).count()")
+    assert code.count("func") == len(["import", "call"])
+    code, _ = _rewrite("from sqlalchemy import Column\nsession.query(A).all()")
+    assert code.startswith("from sqlalchemy import select, Column\n")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f(session, update):\n    session.query(A).filter(A.x == 1).update({A.y: 2})",
+        "def select():\n    pass\n\n\nsession.query(A).all()",
+        "from app.crud import delete\nsession.query(A).delete()",
+        "from sqlalchemy import delete as select\nsession.query(A).all()",
+        "def f(session):\n    func = 1\n    return session.query(A).count()",
+        "from app.models import *\nsession.query(A).all()",
+    ],
+)
+def test_name_bound_to_something_else_is_refused(source: str) -> None:
+    """A translation needing a name bound to something other than sqlalchemy's is reported, not applied."""
+    code, codes = _rewrite(source)
+    assert code == source + "\n"
+    assert codes == ["QY011"]
+
+
+# -- refusals --------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("source", "code"),
+    [
+        # .get() on a column or row query, with other methods, or with other arguments
+        ("session.query(A.id).get(1)", "QY011"),
+        ("session.query(A, B).get(1)", "QY011"),
+        ("session.query(A).filter(A.x == 1).get(1)", "QY011"),
+        ("session.query(A).options(load_only(A.x)).get(1)", "QY011"),
+        ("session.query(A).get()", "QY011"),
+        ("session.query(A).get(*pk)", "QY011"),
+        # update/delete on row or column queries
+        ("session.query(A, B).update({A.y: 2})", "QY011"),
+        ("session.query(A.id).delete()", "QY011"),
+        # update/delete after methods other than filter/where/filter_by
+        ("session.query(A).limit(1).update({A.y: 2})", "QY011"),
+        ("session.query(A).offset(1).delete()", "QY011"),
+        ("session.query(A).order_by(A.id).delete()", "QY011"),
+        ("session.query(A).join(B).filter(B.x == 1).update({A.y: 2})", "QY011"),
+        # update/delete arguments that are not execution options
+        ("session.query(A).update({A.y: 2}, update_args={'mysql_limit': 1})", "QY011"),
+        ("session.query(A).delete(delete_args={'mysql_limit': 1})", "QY011"),
+        ("session.query(A).update({A.y: 2}, False)", "QY011"),
+        ("session.query(A).delete(False)", "QY011"),
+        ("session.query(A).update()", "QY011"),
+        ("session.query(A).update(values={A.y: 2})", "QY011"),
+        # terminators that take no arguments, given some
+        ("session.query(A).all(1)", "QY011"),
+        ("session.query(A).first(x=1)", "QY011"),
+        # filter_by on several entities or on columns
+        ("session.query(A, B).filter_by(x=1).all()", "QY016"),
+        ("session.query(A.id).filter_by(x=1).all()", "QY016"),
+    ],
+)
+def test_refused(source: str, code: str) -> None:
+    """Shapes whose translation cannot be proven are reported and left unchanged."""
+    out, codes = _rewrite(source)
+    assert out == source + "\n"
+    assert codes == [code]
+
+
+def test_refusal_message_names_the_reason() -> None:
+    """The refusal message tells why the chain was left unchanged."""
+    _, entries = rewrite_module(libcst.parse_module("session.query(A).limit(1).delete()\n"), path=PATH)
+    [entry] = entries
+    assert "limit" in entry.message
+    assert entry.severity == "edit"
+
+
+def test_matcher_entries_are_passed_through() -> None:
+    """Entries of the matcher are part of the result, next to the translated sites."""
+    _, codes = _rewrite("q = session.query(A)\nsession.query(B).all()")
+    assert sorted(codes) == ["QY001", "QY010"]
+
+
+# -- nested chains ---------------------------------------------------------------------------------------------------
+
+
+def test_nested_chains_are_both_translated() -> None:
+    """A chain inside the arguments of another chain is translated inside the outer translation."""
+    code, codes = _rewrite("session.query(A).filter(A.id == session.query(B.id).scalar()).all()")
+    assert code.endswith(
+        "session.execute(select(A).filter(A.id == session.execute(select(B.id)).scalar_one_or_none()))"
+        ".scalars().unique().all()\n"
+    )
+    assert codes == ["QY001"] * NESTED_SITES
+
+
+def test_nested_chain_in_for_and_get() -> None:
+    """Nested chains in an iterated query and in a get() argument are translated."""
+    code, codes = _rewrite("for a in session.query(A).filter(A.id.in_(session.query(B.id).all())):\n    pass")
+    assert "for a in session.execute(select(A).filter(A.id.in_(session.execute(select(B.id)).all())))" in code
+    assert codes == ["QY001"] * NESTED_SITES
+    code, codes = _rewrite("session.query(A).get(session.query(B.id).scalar())")
+    assert code.endswith("session.get(A, session.execute(select(B.id)).scalar_one_or_none())\n")
+    assert codes == ["QY001"] * NESTED_SITES
+
+
+def test_nested_refused_inner_keeps_outer_translation() -> None:
+    """An inner chain left as it is does not stop the outer translation."""
+    code, codes = _rewrite("session.query(A).filter(A.id.in_(session.query(B.id).subquery())).all()")
+    assert "session.execute(select(A).filter(A.id.in_(session.query(B.id).subquery())))" in code
+    assert sorted(codes) == ["QY001", "QY011"]
+
+
+def test_inner_chain_translated_when_outer_refused() -> None:
+    """A refused outer chain still has its inner chain translated."""
+    code, codes = _rewrite("session.query(A).filter(A.id == session.query(B.id).scalar()).limit(1).delete()")
+    assert "session.query(A).filter(A.id == session.execute(select(B.id)).scalar_one_or_none())" in code
+    assert sorted(codes) == ["QY001", "QY011"]
+
+
+# -- receivers that are not sessions ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("source", "codes"),
+    [
+        ("self.api.query(A).all()", ["QY013"]),
+        ('df.query("a > 1")', []),
+        ('df.query("a > 1").all()', []),
+    ],
+)
+def test_non_session_receiver_is_never_rewritten(source: str, codes: list[str]) -> None:
+    """``.query(`` on a receiver that is not a session is left unchanged."""
+    out, found = _rewrite(source)
+    assert out == source + "\n"
+    assert found == codes
+
+
+# -- formatting ------------------------------------------------------------------------------------------------------
+
+
+def test_multi_line_chain_keeps_layout_and_comments() -> None:
+    """A parenthesised multi-line chain keeps its line breaks and comments and still compiles."""
+    source = "x = (\n    session.query(A)\n    .filter(A.x == 1)  # only ones\n    .order_by(A.id)\n    .all()\n)"
+    code, codes = _rewrite(source)
+    assert codes == ["QY001"]
+    assert "# only ones" in code
+    assert "\n    .order_by(A.id)" in code
+    compile(code, "m.py", "exec")
+
+
+# -- run and CLI -----------------------------------------------------------------------------------------------------
+
+
+def test_run_writes_then_no_op(tmp_path: Path) -> None:
+    """The first run writes the translation, the second run changes nothing and reports no QY001."""
+    write(
+        tmp_path / "m.py",
+        "from sqlalchemy.orm import Session\ndef f(session: Session):\n    return session.query(A).all()\n",
+    )
+    report, diffs = run([tmp_path], root=tmp_path, dry_run=False)
+    assert report.counts() == {"QY001": 1}
+    assert list(diffs) == [tmp_path / "m.py"]
+    first = (tmp_path / "m.py").read_text()
+    assert "session.execute(select(A)).scalars().unique().all()" in first
+    report, diffs = run([tmp_path], root=tmp_path, dry_run=False)
+    assert (tmp_path / "m.py").read_text() == first
+    assert diffs == {}
+    assert "QY001" not in report.counts()
+
+
+def test_dry_run_does_not_write(tmp_path: Path) -> None:
+    """A dry run returns the diff and leaves the file unchanged."""
+    source = "def f(session):\n    return session.query(A).all()\n"
+    write(tmp_path / "m.py", source)
+    report, diffs = run([tmp_path], root=tmp_path, dry_run=True)
+    assert (tmp_path / "m.py").read_text() == source
+    assert report.counts() == {"QY001": 1}
+    assert "+    return session.execute(select(A)).scalars().unique().all()" in diffs[tmp_path / "m.py"]
+
+
+def test_unparsable_file_is_reported_and_the_run_continues(tmp_path: Path) -> None:
+    """A file that cannot be parsed gives a PARSE entry; the other files are still rewritten."""
+    write(tmp_path / "bad.py", "def f(:\n")
+    write(tmp_path / "good.py", "session.query(A).all()\n")
+    report, diffs = run([tmp_path], root=tmp_path, dry_run=False)
+    assert report.counts() == {"PARSE": 1, "QY001": 1}
+    assert list(diffs) == [tmp_path / "good.py"]
+
+
+def test_line_endings_are_preserved(tmp_path: Path) -> None:
+    """A file with CRLF line endings keeps them."""
+    (tmp_path / "m.py").write_bytes(b"x = 1\r\nsession.query(A).all()\r\n")
+    run([tmp_path], root=tmp_path, dry_run=False)
+    data = (tmp_path / "m.py").read_bytes()
+    assert b"session.execute(select(A)).scalars().unique().all()\r\n" in data
+    assert b"\n" not in data.replace(b"\r\n", b"")
+
+
+def test_json_output_is_pure_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """With --format json, stdout holds only the JSON report; the diff goes to stderr."""
+    write(tmp_path / "m.py", "def f(session):\n    return session.query(A).all()\n")
+    assert main(["prepare", "query", str(tmp_path), "--dry-run", "--format", "json"]) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["counts"]["QY001"] == 1
+    assert "+    return session.execute(select(A))" in captured.err
+
+
+def test_diff_out_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """With --diff-out, the diff goes to the file and the text report to stdout; the source is written."""
+    project = tmp_path / "project"
+    write(project / "m.py", "def f(session):\n    return session.query(A).all()\n")
+    diff_file = tmp_path / "query.diff"
+    assert main(["prepare", "query", str(project), "--root", str(project), "--diff-out", str(diff_file)]) == 0
+    captured = capsys.readouterr()
+    assert "QY001" in captured.out
+    assert captured.err == ""
+    assert "+    return session.execute(select(A))" in diff_file.read_text()
+    assert "select(A)" in (project / "m.py").read_text()
+
+
+def test_missing_path_is_a_usage_error(tmp_path: Path) -> None:
+    """A path that does not exist exits with status 2."""
+    usage_error = 2
+    assert main(["prepare", "query", str(tmp_path / "nope")]) == usage_error
