@@ -50,6 +50,8 @@ _DATABASE = "kwik_test"
 _USER = "postgres"
 _PASSWORD = "root"  # noqa: S105 - the throwaway test container's password
 _REGULAR_EMAIL = "regular@example.com"
+# The seeded admin's email, passed to the settings explicitly so the environment cannot change it.
+_ADMIN_EMAIL = BaseKwikSettings.model_fields["FIRST_SUPERUSER"].default
 
 
 @pytest.fixture(scope="session")
@@ -72,6 +74,7 @@ def settings(postgres: PostgresContainer) -> BaseKwikSettings:
         POSTGRES_DB=_DATABASE,
         POSTGRES_USER=_USER,
         POSTGRES_PASSWORD=_PASSWORD,
+        FIRST_SUPERUSER=_ADMIN_EMAIL,
     )
 
 
@@ -93,7 +96,7 @@ async def engine(
 ) -> AsyncGenerator[AsyncEngine, None]:
     """Return a pooled async engine for the test database, disposed at the end of the test session."""
     engine = create_async_engine(settings)
-    # Recorded even when an overriding factory does not notify the registry.
+    # Added explicitly as well as through kwik's factory; a project that overrides `engine` must add its engine itself.
     engine_registry.add(engine)
     try:
         yield engine

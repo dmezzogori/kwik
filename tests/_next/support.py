@@ -24,9 +24,8 @@ from sqlalchemy import event, select
 from sqlalchemy.exc import UnboundExecutionError
 from sqlalchemy.orm import Session, joinedload, raiseload
 
-from kwik._next.testing.fixtures.core_fixtures import _TEST_DATABASE_PORTS
+from kwik._next.testing.fixtures.core_fixtures import _ADMIN_EMAIL, _TEST_DATABASE_PORTS
 from kwik.models import ApiKey, User
-from kwik.settings import BaseKwikSettings
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -37,8 +36,6 @@ if TYPE_CHECKING:
 __all__ = ["kwik_lazy_raise"]
 
 _ORM_EXECUTE = "do_orm_execute"
-# The email of the seeded admin user, unless the environment changes it.
-_ADMIN_EMAIL = BaseKwikSettings.model_fields["FIRST_SUPERUSER"].default
 
 
 async def admin_id(session: AsyncSession) -> int:

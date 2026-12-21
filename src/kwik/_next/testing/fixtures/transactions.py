@@ -63,10 +63,20 @@ async def bind_app_sessions(app: FastAPI, session: AsyncSession) -> AsyncGenerat
     Inside the block ``app.state.SessionLocal`` makes sessions on that connection in ``create_savepoint`` mode, so the
     application sees the test's data, and what it commits is rolled back with the test. The previous factory, or its
     absence, comes back when the block exits. No dependency is overridden.
+
+    Raises
+    ------
+    ValueError
+        When `session` was not made by `rolled_back_session`.
+
     """
+    connection = session.info.get(_CONNECTION_KEY)
+    if connection is None:
+        msg = "bind_app_sessions needs a session made by rolled_back_session, which records the connection to join"
+        raise ValueError(msg)
     previous = getattr(app.state, "SessionLocal", _MISSING)
     app.state.SessionLocal = async_sessionmaker(
-        bind=session.info[_CONNECTION_KEY],
+        bind=connection,
         class_=KwikAsyncSession,
         expire_on_commit=False,
         join_transaction_mode="create_savepoint",

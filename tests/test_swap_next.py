@@ -12,8 +12,10 @@ from __future__ import annotations
 import ast
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -52,6 +54,11 @@ SWAPPED_CONTRACT_TESTS = (
 LOOP_SCOPE_LINE = 'asyncio_default_fixture_loop_scope = "session"'
 # A run in a swapped copy installs the copy's environment first; past this many seconds it is a hang, not a slow run.
 COPY_RUN_TIMEOUT_SECONDS = 900
+# A run that times out takes the processes it started with it: a child that outlives it, and how long to wait.
+HUNG_CHILD_SECONDS = 60
+SHORT_TIMEOUT_SECONDS = 1
+REAP_SECONDS = 10
+POLL_SECONDS = 0.05
 
 
 def module_file(module: str, root: Path) -> Path | None:
@@ -253,16 +260,39 @@ def child_environment() -> dict[str, str]:
     }
 
 
+def run_in_process_group(
+    argv: list[str], *, environment: dict[str, str], timeout: float
+) -> subprocess.CompletedProcess[str]:
+    """
+    Run `argv` in a process group of its own and return the result.
+
+    On a timeout the whole group is killed, so a command that starts others, as `uv run` starts pytest, leaves none
+    behind, and the timeout is re-raised.
+    """
+    with subprocess.Popen(  # noqa: S603 - the argument list is this test's own
+        argv,
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            raise
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
 def run_in_copy(copy: Path, *command: str) -> subprocess.CompletedProcess[str]:
     """Run `command` with `uv run` in the project at `copy`, from its locked environment."""
     uv = shutil.which("uv")
     assert uv is not None
-    return subprocess.run(  # noqa: S603 - uv resolved on PATH, the command is this test's own
+    return run_in_process_group(
         [uv, "run", "--frozen", "--directory", str(copy), *command],
-        env=child_environment(),
-        capture_output=True,
-        text=True,
-        check=False,
+        environment=child_environment(),
         timeout=COPY_RUN_TIMEOUT_SECONDS,
     )
 
@@ -286,6 +316,20 @@ def test_swapped_plugin_contract(tmp_path: Path) -> None:
 
     assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
     assert LOOP_SCOPE_LINE in result.stderr
+
+
+def test_a_timed_out_run_leaves_no_process_behind(tmp_path: Path) -> None:
+    """When a run times out, the processes it started are killed with it, not only the one that was waited on."""
+    pid_file = tmp_path / "child.pid"
+    script = f"sleep {HUNG_CHILD_SECONDS} >/dev/null 2>&1 & echo $! > {pid_file}; wait"
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_in_process_group(["sh", "-c", script], environment=child_environment(), timeout=SHORT_TIMEOUT_SECONDS)
+
+    child = int(pid_file.read_text("utf-8"))
+    deadline = time.monotonic() + REAP_SECONDS
+    while time.monotonic() < deadline and Path("/proc", str(child)).exists():
+        time.sleep(POLL_SECONDS)
+    assert not Path("/proc", str(child)).exists()
 
 
 def test_child_environment_drops_the_run_variables(monkeypatch: pytest.MonkeyPatch) -> None:

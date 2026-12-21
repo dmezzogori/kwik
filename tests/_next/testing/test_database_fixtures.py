@@ -8,6 +8,7 @@ emulation, so a relationship a query did not load raises when read.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -15,10 +16,10 @@ from fastapi import FastAPI
 from sqlalchemy import func, inspect, select
 from sqlalchemy.exc import InvalidRequestError
 
-from kwik._next.testing.fixtures import bind_app_sessions, rolled_back_session
+from kwik._next.testing.fixtures import bind_app_sessions, core_fixtures, rolled_back_session
 from kwik._next.testing.fixtures.core_fixtures import _TEST_DATABASE_PORTS
 from kwik.core.enum import Permissions
-from kwik.database import KwikAsyncSession
+from kwik.database import KwikAsyncSession, create_async_engine
 from kwik.models import Role, User
 from tests._next.support import admin_id
 
@@ -34,6 +35,9 @@ if TYPE_CHECKING:
 ISOLATION_ROLE = "kwik-test-isolation"
 BOUND_ROLE = "kwik-test-bound-factory"
 APP_ROLE = "kwik-test-app-session"
+ADMIN_EMAIL = "admin@example.com"
+ENVIRONMENT_SUPERUSER = "someone-else@example.com"
+DATABASE_PORT = 5432
 
 
 async def count_roles(session: AsyncSession, name: str) -> int:
@@ -133,3 +137,38 @@ def test_engine_registry_holds_the_engine(
 ) -> None:
     """The engine fixture's engine is in the registry of the engines created on this worker."""
     assert engine in engine_registry
+
+
+async def test_engine_registry_holds_every_engine_kwik_creates(
+    settings: BaseKwikSettings,
+    engine_registry: WeakSet[Engine | AsyncEngine],
+) -> None:
+    """An engine created through kwik's factory enters the registry, whoever creates it."""
+    created = create_async_engine(settings)
+    try:
+        assert created in engine_registry
+    finally:
+        await created.dispose()
+
+
+def test_settings_fixture_ignores_the_environment_superuser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The seeded admin's email does not depend on the environment, so `admin_id` always finds it."""
+    monkeypatch.setattr(core_fixtures, "_TEST_DATABASE_PORTS", set())
+    monkeypatch.setenv("KWIK_FIRST_SUPERUSER", ENVIRONMENT_SUPERUSER)
+    container = SimpleNamespace(get_exposed_port=lambda _port: DATABASE_PORT, get_container_host_ip=lambda: "localhost")
+
+    configured = core_fixtures.settings.__wrapped__(container)
+
+    assert configured.FIRST_SUPERUSER == ADMIN_EMAIL
+
+
+async def test_bind_app_sessions_rejects_a_session_not_made_by_rolled_back_session(engine: AsyncEngine) -> None:
+    """A plain session has no test connection to join; the error names the helper that makes one."""
+    app = FastAPI()
+
+    async with KwikAsyncSession(bind=engine) as plain:
+        with pytest.raises(ValueError, match="rolled_back_session"):
+            async with bind_app_sessions(app, plain):
+                pytest.fail("the block must not run")
+
+    assert not hasattr(app.state, "SessionLocal")
