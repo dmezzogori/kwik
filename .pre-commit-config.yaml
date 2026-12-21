@@ -8,3 +8,11 @@ repos:
       args: [ --fix ]
     # Run the formatter.
     - id: ruff-format
+- repo: local
+  hooks:
+    # A forgotten await is the commonest bug in the async port.
+    - id: check-coroutines
+      name: check for missed awaits
+      language: system
+      entry: uv run python scripts/check_coroutines.py src tests
+      pass_filenames: false
