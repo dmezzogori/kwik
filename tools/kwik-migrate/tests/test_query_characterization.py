@@ -1,0 +1,126 @@
+"""Characterization tests: each translated ``session.query`` shape returns what the legacy ``Query`` returned."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import libcst
+import pytest
+from kwik_migrate.prepare.query import rewrite_module
+from sqlalchemy import ForeignKey, create_engine, delete, func, select, update
+from sqlalchemy.engine import Engine, Row
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
+from sqlalchemy.pool import StaticPool
+
+PATH = Path("m.py")
+IMPORT_PREFIX = "from sqlalchemy import"
+FIRST_OWNER = 1
+SECOND_OWNER = 2
+FIRST_OWNER_ITEMS = 3
+
+SHAPES = [
+    "session.query(A).join(B).all()",
+    "session.query(A).filter(B.a_id == A.id).all()",  # implicit join
+    "session.query(A).join(B).first()",
+    "session.query(A).join(B).one()",
+    "session.query(A, B).join(B).all()",  # row query
+    "session.query(A, B).join(B).first()",
+    "[pair for pair in session.query(A, B).join(B)]",
+    "session.query(A.id).first()",
+    "session.query(B).scalar()",  # raises in both
+    "session.query(B).filter(B.a_id == 1).count()",
+    "session.query(A).get(1)",
+    "[b for b in session.query(B).order_by(B.id)]",  # comprehension iteration
+    "_r = session.query(B).filter(B.a_id == 1).update({B.a_id: 2})",  # result used: .rowcount appended
+    "_r = session.query(B).filter(B.a_id == 1).delete()",  # filters existing rows
+]
+
+
+class Base(DeclarativeBase):
+    """Declarative base of the test models."""
+
+
+class A(Base):
+    """Owner with a collection of ``B``."""
+
+    __tablename__ = "a"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    x: Mapped[int]
+    bs: Mapped[list[B]] = relationship()
+
+
+class B(Base):
+    """Item that belongs to an ``A``."""
+
+    __tablename__ = "b"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    a_id: Mapped[int] = mapped_column(ForeignKey("a.id"))
+
+
+@pytest.fixture
+def engine() -> Engine:
+    """Return an in-memory SQLite engine seeded with two ``A`` (the first with three ``B``)."""
+    engine = create_engine("sqlite://", poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add_all([A(id=FIRST_OWNER, x=FIRST_OWNER), A(id=SECOND_OWNER, x=SECOND_OWNER)])
+        session.add_all([B(a_id=FIRST_OWNER) for _ in range(FIRST_OWNER_ITEMS)])
+        session.commit()
+    return engine
+
+
+def translate_expression(legacy: str) -> str:
+    """Translate a one-line legacy snippet, check a ``QY001`` site was reported, and drop the added imports."""
+    module, entries = rewrite_module(libcst.parse_module(legacy + "\n"), path=PATH)
+    assert [entry.code for entry in entries] == ["QY001"]
+    lines = [line for line in module.code.splitlines() if line and not line.startswith(IMPORT_PREFIX)]
+    return "\n".join(lines)
+
+
+def normalise(value: object) -> object:
+    """Reduce a result to comparable data: entities become ``(type, id)``; ``Row`` stays distinct from a scalar."""
+    if isinstance(value, Row):
+        return ("row", tuple(normalise(item) for item in value))
+    if isinstance(value, list):
+        return [normalise(item) for item in value]
+    if isinstance(value, A | B):
+        return (type(value).__name__, value.id)
+    return value
+
+
+def outcome(session: Session, snippet: str) -> tuple[Any, ...]:
+    """Run ``snippet`` on ``session``; return ``("ok", result, rows_after)`` or ``("raises", exception_type)``."""
+    namespace: dict[str, Any] = {
+        "session": session,
+        "A": A,
+        "B": B,
+        "select": select,
+        "update": update,
+        "delete": delete,
+        "func": func,
+    }
+    try:
+        if snippet.startswith("_r = "):
+            exec(snippet, namespace)  # noqa: S102
+            result = namespace["_r"]
+        else:
+            result = eval(snippet, namespace)  # noqa: S307
+        rows_after = sorted(tuple(row) for row in session.execute(select(B.id, B.a_id)))
+    except Exception as error:  # noqa: BLE001
+        return ("raises", type(error))
+    return ("ok", normalise(result), rows_after)
+
+
+@pytest.mark.parametrize("legacy", SHAPES)
+def test_same_outcome(engine: Engine, legacy: str) -> None:
+    """The translated snippet returns, raises and changes the same as the legacy one."""
+    translated = translate_expression(legacy)
+    assert translated != legacy  # the shape is really translated
+    with Session(engine) as s1:
+        legacy_outcome = outcome(s1, legacy)
+        s1.rollback()
+    with Session(engine) as s2:
+        assert outcome(s2, translated) == legacy_outcome
