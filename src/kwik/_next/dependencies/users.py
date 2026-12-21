@@ -97,8 +97,12 @@ async def _resolve_current_user(request: Request, user: _BearerUser) -> User:
     Checks ``request.state.api_key_user`` first (set by ``verify_api_key`` on ``ApiKeyRouter``),
     then the bearer token, whose auth session is checked when the application configured a
     store. This allows ``has_permission`` to work transparently on both ``AuthenticatedRouter``
-    and ``ApiKeyRouter``. An API key wins over a bearer header sent with it: the token is then
-    neither decoded nor checked.
+    and ``ApiKeyRouter``.
+
+    An API key wins over a bearer header sent with it, and the token is neither decoded nor
+    checked, when ``verify_api_key`` runs before this dependency, as it does as a router or route
+    dependency (``ApiKeyRouter``). In an endpoint that declares a ``resolved_user`` parameter
+    before an ``ApiKeyContext`` parameter, the bearer token still decides.
 
     Raises:
         MissingBearerTokenError: 401 if neither an API key user nor a bearer token is present.
