@@ -18,7 +18,7 @@ from kwik._next.auth import (
     require_active_session,
     revoke_session,
 )
-from kwik._security_core import SECONDS_PER_MINUTE, decode_token
+from kwik._next.security import SECONDS_PER_MINUTE, decode_token
 from kwik.exceptions import (
     AuthSessionsNotConfiguredError,
     InvalidBearerTokenError,

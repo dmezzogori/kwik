@@ -1,0 +1,362 @@
+"""
+The authentication dependencies check the bearer token once and load the user once per request.
+
+Each test builds a plain FastAPI application with kwik's exception handler and settings on its state, binds the
+application's sessions to the test's rolled-back session, and calls it with `KwikClient`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+from http import HTTPStatus
+from typing import TYPE_CHECKING
+
+import pytest
+from fastapi import APIRouter, Depends, FastAPI, Request
+
+from kwik._next.auth import InMemoryAuthSessionStore, open_session, revoke_session
+from kwik._next.crud import Context, crud_users
+from kwik._next.dependencies import (
+    Session,
+    current_token,
+    current_user,
+    forbid_privilege_escalation,
+    has_permission,
+    resolved_user,
+)
+from kwik._next.dependencies.api_key import _verify_api_key
+from kwik._next.security import create_token, decode_token
+from kwik._next.testing.client import KwikClient
+from kwik._next.testing.fixtures import bind_app_sessions
+from kwik.core.enum import Permissions
+from kwik.exceptions import AccessDeniedError, KwikError, kwik_exception_handler
+from kwik.models import ApiKey
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from kwik._next.auth import AuthSession
+    from kwik._next.testing.fixtures.factories import UserFactory
+    from kwik.database import KwikAsyncSession
+    from kwik.models import Permission, User
+    from kwik.settings import BaseKwikSettings
+
+TOKEN_PATH = "/token"
+ME_PATH = "/me"
+CHECKED_PATH = "/checked"
+KEYED_PATH = "/keyed"
+SESSION_PATH = "/session"
+REQUIRED = Permissions.impersonification
+INACTIVE_DETAIL = "Inactive user"
+KEY_PREFIX = "kwk_"
+KEY_BYTES = 48
+SUFFIX_LENGTH = 4
+ONE_CALL = 1
+
+
+class CountingStore(InMemoryAuthSessionStore):
+    """An in-memory store that counts its reads."""
+
+    def __init__(self) -> None:
+        """Create an empty store with no reads counted."""
+        super().__init__()
+        self.reads = 0
+
+    async def get(self, session_id: str) -> AuthSession | None:
+        """Count the read, then return the record."""
+        self.reads += 1
+        return await super().get(session_id)
+
+
+def bearer(raw_token: str) -> dict[str, str]:
+    """Return an Authorization header carrying `raw_token`."""
+    return {"Authorization": f"Bearer {raw_token}"}
+
+
+def auth_probe_app(settings: BaseKwikSettings) -> FastAPI:
+    """Return an application with a token-only route, a user route, a permission route and an API-key route."""
+    app = FastAPI()
+    app.state.settings = settings
+    app.add_exception_handler(KwikError, kwik_exception_handler)
+
+    @app.get(TOKEN_PATH)
+    async def token_route(token: current_token) -> dict[str, int | None]:
+        return {"sub": token.sub}
+
+    @app.get(ME_PATH)
+    async def me_route(user: current_user) -> dict[str, int]:
+        return {"id": user.id}
+
+    @app.get(CHECKED_PATH, dependencies=[has_permission(REQUIRED)])
+    async def checked_route(token: current_token, user: current_user, resolved: resolved_user) -> dict[str, int]:
+        assert resolved is user
+        return {"sub": token.sub or 0, "id": user.id}
+
+    keyed = APIRouter(dependencies=[Depends(_verify_api_key)])
+
+    @keyed.get(KEYED_PATH, dependencies=[has_permission(REQUIRED)])
+    async def keyed_route(user: resolved_user) -> dict[str, int]:
+        return {"id": user.id}
+
+    app.include_router(keyed)
+    return app
+
+
+@pytest.fixture
+def user_loads(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Record the id of every user `crud_users.get` loads while the test runs."""
+    loads: list[object] = []
+    load = crud_users.get
+
+    async def counting_get(*, entity_id: object, context: object) -> object:
+        loads.append(entity_id)
+        return await load(entity_id=entity_id, context=context)
+
+    monkeypatch.setattr(crud_users, "get", counting_get)
+    return loads
+
+
+@pytest.fixture
+def app(settings: BaseKwikSettings) -> FastAPI:
+    """Return the application of `auth_probe_app`."""
+    return auth_probe_app(settings)
+
+
+@pytest.fixture
+async def client(app: FastAPI, session: KwikAsyncSession) -> AsyncGenerator[KwikClient, None]:
+    """Return a client for `app`, its sessions bound to the test's session."""
+    async with bind_app_sessions(app, session), KwikClient(app) as test_client:
+        yield test_client
+
+
+async def add_api_key(session: AsyncSession, user: User) -> str:
+    """Add an API key for `user` to `session` and return its plaintext."""
+    plaintext = KEY_PREFIX + secrets.token_urlsafe(KEY_BYTES)
+    session.add(
+        ApiKey(
+            user_id=user.id,
+            name="Dependency test key",
+            prefix=KEY_PREFIX,
+            key_hash=hashlib.sha256(plaintext.encode()).hexdigest(),
+            key_suffix=plaintext[-SUFFIX_LENGTH:],
+        )
+    )
+    await session.flush()
+    return plaintext
+
+
+async def test_store_is_read_once_and_user_loaded_once(
+    app: FastAPI, client: KwikClient, settings: BaseKwikSettings, admin_user: User, user_loads: list[object]
+) -> None:
+    """A route asking for the token, the user, the resolved user and a permission reads the store and the user once."""
+    store = CountingStore()
+    app.state.auth_session_store = store
+    issued = await open_session(user_id=admin_user.id, settings=settings, store=store)
+
+    response = await client.get(CHECKED_PATH, headers=bearer(issued.access_token))
+
+    assert response.status_code == HTTPStatus.OK
+    assert response.json() == {"sub": admin_user.id, "id": admin_user.id}
+    assert store.reads == ONE_CALL
+    assert user_loads == [admin_user.id]
+
+
+async def test_token_only_route_loads_no_user(
+    client: KwikClient,
+    settings: BaseKwikSettings,
+    admin_user: User,
+    user_loads: list[object],
+    count_statements: Callable[[], int],
+) -> None:
+    """A route that asks only for the token does not touch the database for the user."""
+    issued = create_token(user_id=admin_user.id, settings=settings)
+
+    response = await client.get(TOKEN_PATH, headers=bearer(issued.access_token))
+
+    assert response.status_code == HTTPStatus.OK
+    assert response.json() == {"sub": admin_user.id}
+    assert user_loads == []
+    assert count_statements() == 0
+
+
+async def test_deactivated_user_passes_a_token_only_route(
+    client: KwikClient, settings: BaseKwikSettings, inactive_user: User
+) -> None:
+    """A deactivated user's token still passes a token-only route, and is refused where the user is loaded."""
+    issued = create_token(user_id=inactive_user.id, password_hash=inactive_user.hashed_password, settings=settings)
+
+    token_response = await client.get(TOKEN_PATH, headers=bearer(issued.access_token))
+    me_response = await client.get(ME_PATH, headers=bearer(issued.access_token))
+
+    assert token_response.status_code == HTTPStatus.OK
+    assert token_response.json() == {"sub": inactive_user.id}
+    assert me_response.status_code == HTTPStatus.UNAUTHORIZED
+    assert me_response.json()["detail"] == INACTIVE_DETAIL
+
+
+async def test_api_key_wins_over_a_stale_bearer_without_a_store_read(
+    app: FastAPI,
+    client: KwikClient,
+    session: KwikAsyncSession,
+    admin_user: User,
+    user_loads: list[object],
+) -> None:
+    """With a valid API key, the token of a revoked session sent with it is not checked or used to load a user."""
+    settings = app.state.settings
+    store = CountingStore()
+    app.state.auth_session_store = store
+    stale = await open_session(user_id=admin_user.id, settings=settings, store=store)
+    session_id = decode_token(token=stale.access_token, settings=settings).sid
+    assert session_id is not None
+    await revoke_session(session_id=session_id, store=store)
+    plaintext = await add_api_key(session, admin_user)
+
+    response = await client.get(KEYED_PATH, headers={"X-API-Key": plaintext, **bearer(stale.access_token)})
+
+    assert response.status_code == HTTPStatus.OK
+    assert response.json() == {"id": admin_user.id}
+    assert store.reads == 0
+    assert user_loads == []
+
+
+async def test_token_for_a_deleted_user_is_403(
+    client: KwikClient, session: KwikAsyncSession, settings: BaseKwikSettings, user_factory: UserFactory
+) -> None:
+    """A token whose user was deleted after it was issued gets 403 on user and permission routes, not a 500."""
+    user = await user_factory(name="deleted")
+    issued = create_token(user_id=user.id, password_hash=user.hashed_password, settings=settings)
+    await session.delete(user)
+    await session.flush()
+
+    me_response = await client.get(ME_PATH, headers=bearer(issued.access_token))
+    checked_response = await client.get(CHECKED_PATH, headers=bearer(issued.access_token))
+
+    assert me_response.status_code == HTTPStatus.FORBIDDEN
+    assert checked_response.status_code == HTTPStatus.FORBIDDEN
+
+
+async def test_store_factory_needs_no_override(
+    settings: BaseKwikSettings, session: KwikAsyncSession, admin_user: User
+) -> None:
+    """A store factory on the application state builds the store from the request, its session and the settings."""
+    store = InMemoryAuthSessionStore()
+    calls: list[tuple[Request | None, AsyncSession, BaseKwikSettings]] = []
+
+    def factory(request: Request | None, app_session: AsyncSession, app_settings: BaseKwikSettings) -> object:
+        calls.append((request, app_session, app_settings))
+        return store
+
+    app = auth_probe_app(settings)
+    app.state.auth_session_store_factory = factory
+    seen: list[AsyncSession] = []
+
+    @app.get(SESSION_PATH)
+    async def session_route(token: current_token, app_session: Session) -> dict[str, int | None]:
+        seen.append(app_session)
+        return {"sub": token.sub}
+
+    with_session = await open_session(user_id=admin_user.id, settings=settings, store=store)
+    without_session = create_token(user_id=admin_user.id, settings=settings)
+
+    async with bind_app_sessions(app, session), KwikClient(app) as client:
+        accepted = await client.get(SESSION_PATH, headers=bearer(with_session.access_token))
+        refused = await client.get(TOKEN_PATH, headers=bearer(without_session.access_token))
+
+    assert app.dependency_overrides == {}
+    assert accepted.status_code == HTTPStatus.OK
+    assert refused.status_code == HTTPStatus.UNAUTHORIZED
+    request, factory_session, factory_settings = calls[0]
+    assert isinstance(request, Request)
+    assert factory_session is seen[0]
+    assert factory_settings is settings
+
+
+class _ReplacedCRUDUsers(type(crud_users)):
+    """A replacement class for `crud_users` that grants nothing and records what it is asked."""
+
+    asked: list[tuple[str, ...]]
+    listed: list[int]
+
+    async def has_permissions(self, *, user: User, permissions: Sequence[str], context: object) -> bool:  # noqa: ARG002
+        """Record the permissions asked for and refuse them all."""
+        type(self).asked.append(tuple(permissions))
+        return False
+
+    async def get_permissions(self, *, user: User, context: object) -> list[Permission]:  # noqa: ARG002
+        """Record the user whose permissions are listed and list none."""
+        type(self).listed.append(user.id)
+        return []
+
+
+@pytest.fixture
+def replaced_crud_users() -> Iterator[type[_ReplacedCRUDUsers]]:
+    """Replace the class of `crud_users` for the test, as an application may, and restore it afterwards."""
+    original = type(crud_users)
+    _ReplacedCRUDUsers.asked = []
+    _ReplacedCRUDUsers.listed = []
+    crud_users.__class__ = _ReplacedCRUDUsers
+    try:
+        yield _ReplacedCRUDUsers
+    finally:
+        crud_users.__class__ = original
+
+
+async def test_replaced_crud_users_class_is_honoured_by_has_permission(
+    client: KwikClient,
+    settings: BaseKwikSettings,
+    admin_user: User,
+    replaced_crud_users: type[_ReplacedCRUDUsers],
+) -> None:
+    """`has_permission` asks the replaced class, so its refusal stands even for the admin."""
+    issued = create_token(user_id=admin_user.id, settings=settings)
+
+    response = await client.get(CHECKED_PATH, headers=bearer(issued.access_token))
+
+    assert response.status_code == HTTPStatus.FORBIDDEN
+    assert replaced_crud_users.asked == [(REQUIRED,)]
+
+
+async def test_replaced_crud_users_class_is_honoured_by_the_escalation_guard(
+    session: KwikAsyncSession,
+    settings: BaseKwikSettings,
+    admin_user: User,
+    regular_user: User,
+    replaced_crud_users: type[_ReplacedCRUDUsers],
+) -> None:
+    """`forbid_privilege_escalation` lists the target's permissions and checks them through the replaced class."""
+    context = Context(session=session, user=regular_user)
+
+    with pytest.raises(AccessDeniedError):
+        await forbid_privilege_escalation(actor=regular_user, settings=settings, context=context, target=admin_user)
+
+    assert replaced_crud_users.listed == [admin_user.id]
+    assert replaced_crud_users.asked == [()]
+
+
+async def test_escalation_guard_refuses_a_less_privileged_actor(
+    session: KwikAsyncSession, settings: BaseKwikSettings, admin_user: User, regular_user: User
+) -> None:
+    """Acting on a more privileged account, or handing out a permission one lacks, is refused; oneself is not."""
+    context = Context(session=session, user=regular_user)
+
+    with pytest.raises(AccessDeniedError):
+        await forbid_privilege_escalation(actor=regular_user, settings=settings, context=context, target=admin_user)
+    with pytest.raises(AccessDeniedError):
+        await forbid_privilege_escalation(
+            actor=regular_user, settings=settings, context=context, permissions=[REQUIRED]
+        )
+    await forbid_privilege_escalation(actor=regular_user, settings=settings, context=context, target=regular_user)
+    await forbid_privilege_escalation(actor=admin_user, settings=settings, context=context, target=regular_user)
+
+
+async def test_escalation_guard_can_be_switched_off(
+    session: KwikAsyncSession, settings: BaseKwikSettings, admin_user: User, regular_user: User
+) -> None:
+    """With the guard switched off, nothing is checked."""
+    relaxed = settings.model_copy(update={"PRIVILEGE_ESCALATION_GUARD": False})
+    context = Context(session=session, user=regular_user)
+
+    await forbid_privilege_escalation(actor=regular_user, settings=relaxed, context=context, target=admin_user)
