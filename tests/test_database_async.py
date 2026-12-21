@@ -1,0 +1,535 @@
+"""Async engines and sessions, the engine-created hook and the after-commit hook of `kwik.database`."""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import TYPE_CHECKING
+
+import anyio
+import pytest
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, AsyncSessionTransaction
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
+
+from kwik.database import (
+    KwikAsyncSession,
+    after_commit,
+    async_session_scope,
+    create_async_engine,
+    create_async_session,
+    create_async_session_factory,
+    create_engine,
+    drain_after_commit,
+    on_engine_created,
+)
+from kwik.models import Role
+from tests.shared import marker_name
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine import Engine
+
+    from kwik.models import User
+    from kwik.settings import BaseKwikSettings
+
+POOL_SIZE = 3
+MAX_OVERFLOW = 2
+POOL_TIMEOUT = 0.5
+OTHER_DATABASE = "kwik_other"
+BLOCKING_SECONDS = 0.3
+TICK_SECONDS = 0.01
+MIN_TICKS_WHILE_BLOCKED = 5
+FIRST = "first"
+SECOND = "second"
+THIRD = "third"
+CALLBACK_ERROR = "after-commit callback failure for the test"
+SYNC_RESULT = "sync result"
+
+
+def _add_marker(session: Session | AsyncSession, admin_user: User, names: list[str]) -> None:
+    """Add a marker role, remembering its name for the clean-up."""
+    name = marker_name()
+    names.append(name)
+    session.add(Role(name=name, is_active=True, creator_user_id=admin_user.id))
+
+
+async def _cleanup(engine: AsyncEngine, names: list[str]) -> None:
+    """Delete the marker roles a test committed and dispose of its engine."""
+    try:
+        if names:
+            async with create_async_session_factory(engine).begin() as session:
+                await session.execute(delete(Role).where(Role.name.in_(names)))
+    finally:
+        await engine.dispose()
+
+
+async def _count_markers(engine: AsyncEngine, names: list[str]) -> int:
+    """Count the committed marker roles."""
+    async with create_async_session(engine) as session:
+        return await session.scalar(select(func.count()).select_from(Role).where(Role.name.in_(names))) or 0
+
+
+async def test_async_engine_uses_configured_pool(settings: BaseKwikSettings) -> None:
+    """The async engine has the sync engine's URL and pool settings and an async dialect."""
+    configured = settings.model_copy(
+        update={
+            "POSTGRES_POOL_SIZE": POOL_SIZE,
+            "POSTGRES_MAX_OVERFLOW": MAX_OVERFLOW,
+            "POSTGRES_POOL_TIMEOUT": POOL_TIMEOUT,
+        },
+    )
+    engine = create_async_engine(configured)
+    sync_engine = create_engine(configured)
+    try:
+        pool = engine.pool
+        assert isinstance(pool, AsyncAdaptedQueuePool)
+        assert pool.size() == POOL_SIZE
+        assert pool._max_overflow == MAX_OVERFLOW
+        assert pool._timeout == POOL_TIMEOUT
+        assert pool._pre_ping is True
+        assert pool._recycle == sync_engine.pool._recycle
+        assert engine.dialect.is_async is True
+        assert engine.url == sync_engine.url
+        async with engine.connect() as connection:
+            assert await connection.scalar(select(1)) == 1
+    finally:
+        await engine.dispose()
+        sync_engine.dispose()
+
+
+async def test_null_pool_and_database_override(settings: BaseKwikSettings) -> None:
+    """`NullPool` omits the pool sizing arguments and `database` replaces the URL's database only."""
+    engine = create_async_engine(settings, poolclass=NullPool, database=OTHER_DATABASE)
+    reference = create_async_engine(settings)
+    try:
+        assert isinstance(engine.pool, NullPool)
+        assert engine.url.database == OTHER_DATABASE
+        assert engine.url.set(database=reference.url.database) == reference.url
+    finally:
+        await engine.dispose()
+        await reference.dispose()
+
+
+async def test_null_pool_engine_connects(settings: BaseKwikSettings) -> None:
+    """A `NullPool` engine on the configured database connects."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    try:
+        async with engine.connect() as connection:
+            assert await connection.scalar(select(1)) == 1
+    finally:
+        await engine.dispose()
+
+
+async def test_on_engine_created_sees_sync_and_async_engines(settings: BaseKwikSettings) -> None:
+    """Both factories call the callback with the engine they create; unregistering stops it."""
+    seen: list[Engine | AsyncEngine] = []
+    unregister = on_engine_created(seen.append)
+    engines: list[Engine | AsyncEngine] = []
+    try:
+        engines.append(create_engine(settings))
+        engines.append(create_async_engine(settings, poolclass=NullPool))
+        assert seen == engines
+    finally:
+        unregister()
+    unregister()
+    late = create_async_engine(settings, poolclass=NullPool)
+    assert seen == engines
+    for engine in [*engines, late]:
+        if isinstance(engine, AsyncEngine):
+            await engine.dispose()
+        else:
+            engine.dispose()
+
+
+async def test_factory_configuration(settings: BaseKwikSettings) -> None:
+    """The factory makes `KwikAsyncSession`s that keep loaded state after commit and autoflush."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    try:
+        factory = create_async_session_factory(engine)
+        assert factory.class_ is KwikAsyncSession
+        assert factory.kw["expire_on_commit"] is False
+        assert factory.kw["autoflush"] is True
+        session = create_async_session(engine)
+        assert isinstance(session, KwikAsyncSession)
+        assert session.bind is engine
+        await session.close()
+    finally:
+        await engine.dispose()
+
+
+async def test_runs_once_on_outer_commit_not_on_savepoint_release(
+    settings: BaseKwikSettings,
+    admin_user: User,
+) -> None:
+    """A callback registered inside a savepoint waits for the outer commit and runs once."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+    try:
+        async with create_async_session(engine) as session:
+            _add_marker(session, admin_user, names)
+            nested = session.begin_nested()
+            assert type(nested) is AsyncSessionTransaction
+            async with nested:
+                _add_marker(session, admin_user, names)
+                after_commit(session, calls.append, FIRST)
+            assert calls == []
+            await session.commit()
+            assert calls == [FIRST]
+            await session.commit()
+            assert calls == [FIRST]
+        assert await _count_markers(engine, names) == len(names)
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_runs_on_manual_commit_of_factory_session(settings: BaseKwikSettings, admin_user: User) -> None:
+    """A session from the factory drains on `await session.commit()`, with arguments and keywords."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[tuple[str, str]] = []
+
+    def record(value: str, *, label: str) -> None:
+        calls.append((value, label))
+
+    try:
+        async with create_async_session_factory(engine)() as session:
+            _add_marker(session, admin_user, names)
+            after_commit(session, record, FIRST, label=SECOND)
+            await session.commit()
+            assert calls == [(FIRST, SECOND)]
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_dropped_on_rollback(settings: BaseKwikSettings, admin_user: User) -> None:
+    """A rollback drops the queue, also after a released savepoint; a later commit does not run it."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+    try:
+        async with create_async_session(engine) as session:
+            _add_marker(session, admin_user, names)
+            after_commit(session, calls.append, FIRST)
+            await session.rollback()
+            _add_marker(session, admin_user, names)
+            async with session.begin_nested():
+                after_commit(session, calls.append, SECOND)
+            await session.rollback()
+            _add_marker(session, admin_user, names)
+            await session.commit()
+            assert calls == []
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_dropped_on_close(settings: BaseKwikSettings, admin_user: User) -> None:
+    """Closing the session drops the queue, also when no transaction had begun."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+    try:
+        session = create_async_session(engine)
+        _add_marker(session, admin_user, names)
+        after_commit(session, calls.append, FIRST)
+        await session.close()
+        after_commit(session, calls.append, SECOND)
+        await session.close()
+        _add_marker(session, admin_user, names)
+        await session.commit()
+        await session.close()
+        assert calls == []
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_blocking_callback_keeps_the_loop_running(settings: BaseKwikSettings, admin_user: User) -> None:
+    """A sync callback runs in a worker thread; a ticker on the loop keeps ticking meanwhile."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    callback_threads: list[int] = []
+    ticks = 0
+
+    def blocking() -> None:
+        callback_threads.append(threading.get_ident())
+        time.sleep(BLOCKING_SECONDS)
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while True:
+            await anyio.sleep(TICK_SECONDS)
+            ticks += 1
+
+    try:
+        async with create_async_session(engine) as session, anyio.create_task_group() as group:
+            group.start_soon(ticker)
+            _add_marker(session, admin_user, names)
+            after_commit(session, blocking)
+            await session.commit()
+            group.cancel_scope.cancel()
+        assert callback_threads
+        assert callback_threads != [threading.get_ident()]
+        assert ticks >= MIN_TICKS_WHILE_BLOCKED
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_failure_is_logged_and_the_others_run(
+    settings: BaseKwikSettings,
+    admin_user: User,
+    loguru_messages: list[str],
+) -> None:
+    """A failing callback is logged with its traceback; the callbacks after it still run, in order."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+
+    def failing() -> None:
+        raise RuntimeError(CALLBACK_ERROR)
+
+    async def async_record(value: str) -> None:
+        calls.append(value)
+
+    try:
+        async with create_async_session(engine) as session:
+            _add_marker(session, admin_user, names)
+            after_commit(session, calls.append, FIRST)
+            after_commit(session, failing)
+            after_commit(session, async_record, SECOND)
+            await session.commit()
+            assert calls == [FIRST, SECOND]
+        failures = [message for message in loguru_messages if CALLBACK_ERROR in message]
+        assert len(failures) == 1
+        assert "Traceback" in failures[0]
+        assert "failing" in failures[0]
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_plain_sessions_are_refused(settings: BaseKwikSettings, engine: Engine) -> None:
+    """A plain sync `Session`, a plain `AsyncSession` and its sync session raise `TypeError`."""
+    async_engine = create_async_engine(settings, poolclass=NullPool)
+    try:
+        with Session(engine) as sync_session, pytest.raises(TypeError):
+            after_commit(sync_session, print)
+        async with AsyncSession(async_engine) as plain:
+            with pytest.raises(TypeError):
+                after_commit(plain, print)
+            with pytest.raises(TypeError):
+                after_commit(plain.sync_session, print)
+    finally:
+        await async_engine.dispose()
+
+
+async def test_begin_context_manager_drains(settings: BaseKwikSettings, admin_user: User) -> None:
+    """`async with session.begin():` drains when the block exits cleanly."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+    try:
+        async with create_async_session(engine) as session:
+            async with session.begin():
+                _add_marker(session, admin_user, names)
+                after_commit(session, calls.append, FIRST)
+                assert calls == []
+            assert calls == [FIRST]
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_raising_begin_block_does_not_drain(settings: BaseKwikSettings, admin_user: User) -> None:
+    """A block that raises rolls back and runs nothing."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+    try:
+        async with create_async_session(engine) as session:
+
+            async def failing_block() -> None:
+                async with session.begin():
+                    _add_marker(session, admin_user, names)
+                    after_commit(session, calls.append, FIRST)
+                    raise RuntimeError(CALLBACK_ERROR)
+
+            with pytest.raises(RuntimeError, match=CALLBACK_ERROR):
+                await failing_block()
+            await session.commit()
+            assert calls == []
+        assert await _count_markers(engine, names) == 0
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_awaited_begin_transaction_commit_drains(settings: BaseKwikSettings, admin_user: User) -> None:
+    """`await session.begin()` returns an `AsyncSessionTransaction` whose `commit()` drains."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+    try:
+        async with create_async_session(engine) as session:
+            transaction = await session.begin()
+            assert isinstance(transaction, AsyncSessionTransaction)
+            _add_marker(session, admin_user, names)
+            after_commit(session, calls.append, FIRST)
+            await transaction.commit()
+            assert calls == [FIRST]
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_awaited_begin_session_commit_drains(settings: BaseKwikSettings, admin_user: User) -> None:
+    """After `await session.begin()`, `await session.commit()` drains."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+    try:
+        async with create_async_session(engine) as session:
+            await session.begin()
+            _add_marker(session, admin_user, names)
+            after_commit(session, calls.append, FIRST)
+            await session.commit()
+            assert calls == [FIRST]
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_factory_begin_drains(settings: BaseKwikSettings, admin_user: User) -> None:
+    """`async with factory.begin() as session:` yields a `KwikAsyncSession` and drains on exit."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+    try:
+        async with create_async_session_factory(engine).begin() as session:
+            assert isinstance(session, KwikAsyncSession)
+            _add_marker(session, admin_user, names)
+            after_commit(session, calls.append, FIRST)
+        assert calls == [FIRST]
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_sync_commit_inside_run_sync_drains(settings: BaseKwikSettings, admin_user: User) -> None:
+    """A sync `commit()` inside `run_sync` drains when `run_sync` returns."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+
+    def work(sync_session: Session) -> str:
+        _add_marker(sync_session, admin_user, names)
+        after_commit(sync_session, calls.append, FIRST)
+        sync_session.commit()
+        assert calls == []
+        return SYNC_RESULT
+
+    try:
+        async with create_async_session(engine) as session:
+            assert await session.run_sync(work) == SYNC_RESULT
+            assert calls == [FIRST]
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_callback_registered_during_drain_waits_for_next_commit(
+    settings: BaseKwikSettings,
+    admin_user: User,
+) -> None:
+    """A callback registered by a callback runs at the following commit, not in the same drain."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+    try:
+        async with create_async_session(engine) as session:
+
+            def register_another() -> None:
+                calls.append(FIRST)
+                after_commit(session, calls.append, SECOND)
+
+            _add_marker(session, admin_user, names)
+            after_commit(session, register_another)
+            await session.commit()
+            assert calls == [FIRST]
+            await drain_after_commit(session)
+            assert calls == [FIRST]
+            _add_marker(session, admin_user, names)
+            await session.commit()
+            assert calls == [FIRST, SECOND]
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_session_scope_commits_and_drains(settings: BaseKwikSettings, admin_user: User) -> None:
+    """`async_session_scope(commit=True)` commits, drains and closes the session."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+    try:
+        session = create_async_session(engine)
+        async with async_session_scope(session=session, commit=True) as scoped:
+            assert scoped is session
+            _add_marker(scoped, admin_user, names)
+            after_commit(scoped, calls.append, FIRST)
+        assert calls == [FIRST]
+        assert not session.in_transaction()
+        assert await _count_markers(engine, names) == len(names)
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_session_scope_without_commit_discards(settings: BaseKwikSettings, admin_user: User) -> None:
+    """Without `commit`, the scope closes the session and its work is discarded."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+    try:
+        async with async_session_scope(session=create_async_session(engine)) as scoped:
+            _add_marker(scoped, admin_user, names)
+            await scoped.flush()
+            after_commit(scoped, calls.append, FIRST)
+        assert calls == []
+        assert await _count_markers(engine, names) == 0
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_session_scope_rolls_back_on_error(settings: BaseKwikSettings, admin_user: User) -> None:
+    """An exception in the scope rolls back, runs nothing and propagates."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+    try:
+        session = create_async_session(engine)
+
+        async def failing_scope() -> None:
+            async with async_session_scope(session=session, commit=True) as scoped:
+                _add_marker(scoped, admin_user, names)
+                await scoped.flush()
+                after_commit(scoped, calls.append, FIRST)
+                raise RuntimeError(CALLBACK_ERROR)
+
+        with pytest.raises(RuntimeError, match=CALLBACK_ERROR):
+            await failing_scope()
+        assert calls == []
+        assert not session.in_transaction()
+        assert await _count_markers(engine, names) == 0
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_session_scope_rolls_back_on_cancellation(settings: BaseKwikSettings, admin_user: User) -> None:
+    """A cancelled scope rolls back and still closes the session."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    session = create_async_session(engine)
+    try:
+        with anyio.CancelScope() as scope:
+            async with async_session_scope(session=session, commit=True) as scoped:
+                _add_marker(scoped, admin_user, names)
+                await scoped.flush()
+                scope.cancel()
+                await anyio.sleep(BLOCKING_SECONDS)
+        assert scope.cancelled_caught
+        assert not session.in_transaction()
+        assert await _count_markers(engine, names) == 0
+    finally:
+        await _cleanup(engine, names)

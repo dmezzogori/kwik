@@ -7,25 +7,99 @@ with optimized connection pool settings for the Kwik application.
 Functions:
     create_engine: Creates a SQLAlchemy engine with connection pooling and validation.
     create_session_factory: Creates a SQLAlchemy session factory for database sessions.
+    create_async_engine: Creates an async engine over the same URL and pool settings.
+    create_async_session_factory: Creates a factory of ``KwikAsyncSession``.
+    async_session_scope: The async counterpart of ``session_scope``.
+    on_engine_created: Registers a callback kwik calls for every engine it creates.
+    after_commit: Registers work to run once a session's outermost transaction commits.
+    drain_after_commit: Runs the work queued by ``after_commit`` for a committed session.
     warn_if_pool_exceeds_connections: Warns when the worker pools can exceed the connection limit.
 """
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from typing import TYPE_CHECKING
+import inspect
+from contextlib import asynccontextmanager, contextmanager
+from functools import partial
+from typing import TYPE_CHECKING, Any, Concatenate
 
+import anyio
+import anyio.to_thread
 from sqlalchemy import create_engine as _create_engine
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy import event
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction, async_sessionmaker
+from sqlalchemy.ext.asyncio import async_session as _async_session_for
+from sqlalchemy.ext.asyncio import create_async_engine as _create_async_engine
+from sqlalchemy.orm import Session, SessionTransaction, sessionmaker
+from sqlalchemy.pool import QueuePool
 
 from kwik.logging import logger
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import AsyncGenerator, Callable, Generator
+    from types import TracebackType
 
     from sqlalchemy.engine import Engine
+    from sqlalchemy.ext.asyncio import AsyncEngine
+    from sqlalchemy.pool import Pool
 
     from kwik.settings import BaseKwikSettings
+
+_POOL_RECYCLE_SECONDS = 3600
+_PENDING_KEY = "kwik_after_commit"
+_READY_KEY = "kwik_after_commit_ready"
+_FLAG_KEY = "kwik_after_commit_flag"
+
+# Keyed by a token per registration, so registering the same callback twice gives two registrations.
+_engine_created_callbacks: dict[object, Callable[[Engine | AsyncEngine], object]] = {}
+
+
+def on_engine_created(callback: Callable[[Engine | AsyncEngine], object]) -> Callable[[], None]:
+    """
+    Register a callback kwik calls with every engine it creates, sync or async.
+
+    An async engine is passed as the ``AsyncEngine``; instrumentation that needs the sync engine
+    reads ``engine.sync_engine``. Callbacks run in registration order, right after the engine is
+    created and before it is returned.
+
+    Returns
+    -------
+    Callable[[], None]
+        A function that removes this registration. Calling it again does nothing.
+
+    """
+    token = object()
+    _engine_created_callbacks[token] = callback
+
+    def unregister() -> None:
+        _engine_created_callbacks.pop(token, None)
+
+    return unregister
+
+
+def _notify_engine_created(engine: Engine | AsyncEngine) -> None:
+    """Call every registered engine-created callback with ``engine``."""
+    for callback in list(_engine_created_callbacks.values()):
+        callback(engine)
+
+
+def _pool_arguments(settings: BaseKwikSettings, poolclass: type[Pool] | None) -> dict[str, Any]:
+    """Pool arguments from settings; the sizing ones only for a queue pool, the default."""
+    arguments: dict[str, Any] = {
+        "pool_pre_ping": True,  # Validates connections before use
+        "pool_recycle": _POOL_RECYCLE_SECONDS,  # PostgreSQL's idle timeout is often 8 hours
+    }
+    if poolclass is None or issubclass(poolclass, QueuePool):
+        # Per worker process
+        arguments.update(
+            pool_size=settings.POSTGRES_POOL_SIZE,
+            max_overflow=settings.POSTGRES_MAX_OVERFLOW,
+            pool_timeout=settings.POSTGRES_POOL_TIMEOUT,
+        )
+    if poolclass is not None:
+        arguments["poolclass"] = poolclass
+    return arguments
 
 
 def create_engine(settings: BaseKwikSettings) -> Engine:
@@ -44,18 +118,46 @@ def create_engine(settings: BaseKwikSettings) -> Engine:
     Engine
         Configured SQLAlchemy engine with connection pooling, pre-ping
         validation, and automatic connection recycling. A checkout that finds
-        the pool exhausted fails after POSTGRES_POOL_TIMEOUT seconds.
+        the pool exhausted fails after POSTGRES_POOL_TIMEOUT seconds. The callbacks
+        registered with ``on_engine_created`` are called with it.
 
     """
-    return _create_engine(
-        settings.SQLALCHEMY_DATABASE_URI,
-        # Connection pool settings (per worker process)
-        pool_size=settings.POSTGRES_POOL_SIZE,
-        max_overflow=settings.POSTGRES_MAX_OVERFLOW,
-        pool_timeout=settings.POSTGRES_POOL_TIMEOUT,
-        pool_pre_ping=True,  # Validates connections before use
-        pool_recycle=3600,  # Recycle connections every hour (PostgreSQL default timeout is often 8 hours)
-    )
+    engine = _create_engine(settings.SQLALCHEMY_DATABASE_URI, **_pool_arguments(settings, None))
+    _notify_engine_created(engine)
+    return engine
+
+
+def create_async_engine(
+    settings: BaseKwikSettings,
+    *,
+    poolclass: type[Pool] | None = None,
+    database: str | None = None,
+) -> AsyncEngine:
+    """
+    Create an async engine over the URL and pool settings ``create_engine`` uses.
+
+    Parameters
+    ----------
+    settings : BaseKwikSettings
+        Application settings with the database URL and the pool settings.
+    poolclass : type[Pool] | None
+        Pool class to use instead of the default queue pool. A pool that is not a queue pool,
+        such as ``NullPool``, gets no sizing arguments.
+    database : str | None
+        Database name that replaces the one in the URL.
+
+    Returns
+    -------
+    AsyncEngine
+        The engine; the callbacks registered with ``on_engine_created`` are called with it.
+
+    """
+    url = make_url(settings.SQLALCHEMY_DATABASE_URI)
+    if database is not None:
+        url = url.set(database=database)
+    engine = _create_async_engine(url, **_pool_arguments(settings, poolclass))
+    _notify_engine_created(engine)
+    return engine
 
 
 def warn_if_pool_exceeds_connections(settings: BaseKwikSettings) -> bool:
@@ -139,10 +241,209 @@ def session_scope(*, session: Session, commit: bool = False) -> Generator[Sessio
         session.close()
 
 
+class KwikAsyncSessionTransaction(AsyncSessionTransaction):
+    """
+    The transaction ``KwikAsyncSession.begin()`` returns; an outermost commit runs the after-commit callbacks.
+
+    A clean exit of ``async with session.begin():`` and ``await transaction.commit()`` drain the
+    callbacks; an exit with an exception rolls back and runs nothing. ``begin_nested()`` keeps
+    SQLAlchemy's own transaction type: releasing a savepoint runs nothing.
+    """
+
+    __slots__ = ()
+
+    async def commit(self) -> None:
+        """Commit this transaction, then run the after-commit callbacks it made ready."""
+        await super().commit()
+        await drain_after_commit(self.session)
+
+    async def __aexit__(
+        self,
+        type_: type[BaseException] | None,
+        value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Commit or roll back as SQLAlchemy does; after a clean exit, run the after-commit callbacks."""
+        await super().__aexit__(type_, value, traceback)
+        if type_ is None:
+            await drain_after_commit(self.session)
+
+
+class KwikAsyncSession(AsyncSession):
+    """
+    ``AsyncSession`` whose commits run the callbacks registered with ``after_commit``.
+
+    The callbacks run after the database commit, inside every commit of the session:
+    ``await session.commit()``, a clean exit of ``async with session.begin():`` (also through
+    ``async with factory.begin() as session:``), ``await (await session.begin()).commit()``, and a
+    sync ``commit()`` made inside ``run_sync``, drained when ``run_sync`` returns. The transaction
+    returned by ``session.get_transaction()`` for a transaction the session began on its own is
+    SQLAlchemy's type: its ``commit()`` leaves the callbacks queued until the next drain, and a
+    close drops them.
+    """
+
+    async def commit(self) -> None:
+        """Commit the current transaction, then run the after-commit callbacks."""
+        await super().commit()
+        await drain_after_commit(self)
+
+    def begin(self) -> KwikAsyncSessionTransaction:
+        """Return a transaction whose outermost commit runs the after-commit callbacks."""
+        return KwikAsyncSessionTransaction(self)
+
+    async def run_sync[**P, T](
+        self,
+        fn: Callable[Concatenate[Session, P], T],
+        *arg: P.args,
+        **kw: P.kwargs,
+    ) -> T:
+        """Run ``fn`` with the sync session; when it returns, run the callbacks a commit inside it made ready."""
+        result = await super().run_sync(fn, *arg, **kw)
+        await drain_after_commit(self)
+        return result
+
+    async def close(self) -> None:
+        """Close the session and drop the after-commit callbacks still queued."""
+        await super().close()
+        for key in (_PENDING_KEY, _READY_KEY, _FLAG_KEY):
+            self.sync_session.info.pop(key, None)
+
+
+def _flag_commit(session: Session) -> None:
+    """Record that a transaction of ``session`` committed; its end decides what that means."""
+    session.info[_FLAG_KEY] = True
+
+
+def _settle_queue(session: Session, transaction: SessionTransaction) -> None:
+    """At the end of the outermost transaction, make the queue ready if it committed, else drop it."""
+    committed = session.info.pop(_FLAG_KEY, False)
+    if transaction.parent is not None:
+        # A released savepoint or a flush: only the outermost commit counts.
+        return
+    pending = session.info.pop(_PENDING_KEY, None)
+    if committed and pending:
+        session.info.setdefault(_READY_KEY, []).extend(pending)
+
+
+def after_commit[**P](
+    session: AsyncSession | Session,
+    fn: Callable[P, object],
+    /,
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> None:
+    """
+    Run ``fn(*args, **kwargs)`` once the session's outermost transaction commits.
+
+    A released savepoint runs nothing; a rollback or a close drops the queue. Coroutine functions
+    are awaited, other callables run in a worker thread, in registration order. A failing callback
+    is logged with its traceback and the others still run. A callback registered while the
+    callbacks run waits for the next commit. Callbacks should close over plain data: ORM objects
+    may be detached by then.
+
+    Parameters
+    ----------
+    session : AsyncSession | Session
+        A ``KwikAsyncSession``, or the sync session of one (as seen inside ``run_sync``).
+    fn : Callable
+        The callback.
+    *args, **kwargs
+        Arguments for ``fn``.
+
+    Raises
+    ------
+    TypeError
+        When the session is not a ``KwikAsyncSession`` or the sync session of one: nothing would
+        run the callbacks.
+
+    """
+    if isinstance(session, AsyncSession):
+        proxy: AsyncSession | None = session
+        sync_session = session.sync_session
+    else:
+        proxy = _async_session_for(session)
+        sync_session = session
+    if not isinstance(proxy, KwikAsyncSession):
+        msg = f"after_commit needs a KwikAsyncSession or its sync session, not {type(session).__name__}"
+        raise TypeError(msg)
+    if not event.contains(sync_session, "after_commit", _flag_commit):
+        event.listen(sync_session, "after_commit", _flag_commit)
+        event.listen(sync_session, "after_transaction_end", _settle_queue)
+    sync_session.info.setdefault(_PENDING_KEY, []).append((fn, args, kwargs))
+
+
+async def drain_after_commit(session: AsyncSession) -> None:
+    """
+    Run the after-commit callbacks a commit of ``session`` made ready, in registration order.
+
+    ``KwikAsyncSession`` calls it inside every commit; call it after committing in a way that
+    does not drain. Coroutine functions are awaited and other callables run in a worker thread.
+    A failing callback is logged with its traceback and the others still run.
+    """
+    ready = session.sync_session.info.pop(_READY_KEY, None)
+    for fn, args, kwargs in ready or ():
+        try:
+            if inspect.iscoroutinefunction(fn):
+                await fn(*args, **kwargs)
+            else:
+                await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
+        except Exception:  # noqa: BLE001 - the commit happened; one failing callback must not stop the others
+            logger.exception("after-commit callback {} failed", getattr(fn, "__qualname__", repr(fn)))
+
+
+def create_async_session_factory(engine: AsyncEngine) -> async_sessionmaker[KwikAsyncSession]:
+    """
+    Create a factory of ``KwikAsyncSession`` bound to ``engine``.
+
+    Sessions keep loaded state after a commit and flush before queries.
+    """
+    return async_sessionmaker(
+        bind=engine,
+        class_=KwikAsyncSession,
+        expire_on_commit=False,
+        autoflush=True,
+    )
+
+
+def create_async_session(engine: AsyncEngine) -> KwikAsyncSession:
+    """Create a new ``KwikAsyncSession`` bound to ``engine``."""
+    return create_async_session_factory(engine)()
+
+
+@asynccontextmanager
+async def async_session_scope[S: AsyncSession](*, session: S, commit: bool = False) -> AsyncGenerator[S, None]:
+    """
+    Provide a transactional scope around a series of operations on an async session.
+
+    With ``commit``, a block that completes commits (a ``KwikAsyncSession`` then runs its
+    after-commit callbacks). Any exception, cancellation included, rolls back. The session is
+    always closed; the rollback and the close are shielded from cancellation.
+    """
+    try:
+        yield session
+        if commit:
+            await session.commit()
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            await session.rollback()
+        raise
+    finally:
+        with anyio.CancelScope(shield=True):
+            await session.close()
+
+
 __all__ = [
+    "KwikAsyncSession",
+    "after_commit",
+    "async_session_scope",
+    "create_async_engine",
+    "create_async_session",
+    "create_async_session_factory",
     "create_engine",
     "create_session",
     "create_session_factory",
+    "drain_after_commit",
+    "on_engine_created",
     "session_scope",
     "warn_if_pool_exceeds_connections",
 ]
