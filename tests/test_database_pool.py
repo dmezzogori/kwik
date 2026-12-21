@@ -1,4 +1,4 @@
-"""Pool sizing and checkout timeout come from settings (teban #777)."""
+"""Pool sizing and checkout timeout come from settings."""
 
 from __future__ import annotations
 

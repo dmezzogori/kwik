@@ -1,4 +1,4 @@
-"""New passwords meet a configurable minimum length (teban #302)."""
+"""New passwords meet a configurable minimum length."""
 
 from __future__ import annotations
 

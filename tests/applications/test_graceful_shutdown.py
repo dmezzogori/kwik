@@ -1,4 +1,4 @@
-"""Uvicorn's graceful shutdown must end before gunicorn kills the worker (teban #757)."""
+"""Uvicorn's graceful shutdown must end before gunicorn kills the worker."""
 
 from __future__ import annotations
 

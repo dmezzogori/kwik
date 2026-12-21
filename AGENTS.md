@@ -240,7 +240,7 @@ Kwik releases through GitHub Actions and PyPI trusted publishing: pushing a `vX.
 
 ### Post-Release
 - Confirm the version on PyPI: https://pypi.org/project/kwik/
-- Note follow-up work for dependent projects (Teban pins an exact kwik version and upgrades separately).
+- Note follow-up work for applications that pin an exact kwik version.
 
 ## Repository Context
 

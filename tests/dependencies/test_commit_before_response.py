@@ -1,4 +1,4 @@
-"""Prove kwik commits the request session before the response is sent (teban #823)."""
+"""Prove kwik commits the request session before the response is sent."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Every endpoint that sets a password enforces the minimum length (teban #302)."""
+"""Every endpoint that sets a password enforces the minimum length."""
 
 from __future__ import annotations
 

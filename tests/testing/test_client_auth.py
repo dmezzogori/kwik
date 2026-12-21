@@ -79,7 +79,7 @@ class TestTokenFor:
         assert client.token_for(admin_user) != first
 
     def test_get_auth_token_is_alias(self, settings: BaseKwikSettings, admin_user: User) -> None:
-        """_get_auth_token (used by Teban) returns what token_for returns."""
+        """`_get_auth_token` (the pre-1.14 private name) returns what `token_for` returns."""
         client = IdentityAwareTestClient(Mock(spec=TestClient), settings, auth_session_store=InMemoryAuthSessionStore())
 
         assert client._get_auth_token(admin_user) == client.token_for(admin_user)

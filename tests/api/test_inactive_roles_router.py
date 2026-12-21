@@ -1,4 +1,4 @@
-"""Through the API, a deactivated role is held by no one (teban #908)."""
+"""Through the API, a deactivated role is held by no one."""
 
 from __future__ import annotations
 

@@ -89,8 +89,8 @@ def test_run_in_production_with_the_key_only_in_a_secrets_dir(tmp_path: Path) ->
     """With the key only in a secrets directory, the subclass builds and run() starts without the key."""
     (tmp_path / "KWIK_SECRET_KEY").write_text(SECRETS_DIR_KEY)
 
-    class TebanLikeSettings(BaseKwikSettings):
-        """Redeclares model_config with a secrets directory, as Teban's settings do."""
+    class SecretsDirSettings(BaseKwikSettings):
+        """Redeclares model_config with a secrets directory, as applications that read Docker secrets do."""
 
         model_config = SettingsConfigDict(
             case_sensitive=True,
@@ -100,7 +100,7 @@ def test_run_in_production_with_the_key_only_in_a_secrets_dir(tmp_path: Path) ->
             secrets_dir=tmp_path,
         )
 
-    assert TebanLikeSettings().SECRET_KEY == SECRETS_DIR_KEY
+    assert SecretsDirSettings().SECRET_KEY == SECRETS_DIR_KEY
     assert "KWIK_SECRET_KEY" not in os.environ
 
     with patch("kwik.applications.run.KwikGunicornApplication") as application:

@@ -157,7 +157,7 @@ class Kwik:
             debug=self.settings.DEBUG,
             redirect_slashes=False,
             lifespan=_make_lifespan(self.settings, self._seed_db),
-            # Commit every route's session before its response is sent (teban #823).
+            # Commit every route's session before its response is sent.
             dependencies=[Depends(_commit_session, scope="function")],
         )
         # Set here rather than in the lifespan so it is readable before startup.

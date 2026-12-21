@@ -1,4 +1,4 @@
-"""Apps can exclude kwik's built-in routes to override or withdraw them (teban #378 / #302)."""
+"""Apps can exclude kwik's built-in routes to override or withdraw them."""
 
 from __future__ import annotations
 
