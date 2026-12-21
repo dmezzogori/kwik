@@ -8,6 +8,7 @@ from pathlib import Path
 import libcst
 import pytest
 from kwik_migrate.cli import main
+from kwik_migrate.prepare import query
 from kwik_migrate.prepare.query import rewrite_module, run
 
 from .conftest import write
@@ -295,6 +296,23 @@ def test_multi_line_chain_keeps_layout_and_comments() -> None:
     assert "# only ones" in code
     assert "\n    .order_by(A.id)" in code
     compile(code, "m.py", "exec")
+
+
+def test_chain_whose_shape_changed_is_reported_not_raised(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A chain whose transformed shape no longer matches is left unchanged as QY011; the other chains translate."""
+    original = query._spine
+
+    def spine(end: libcst.BaseExpression, methods: int) -> query._Spine:
+        if methods:
+            raise query._ShapeError
+        return original(end, methods)
+
+    monkeypatch.setattr(query, "_spine", spine)
+    source = "session.query(A).filter(A.x == 1).all()\nsession.query(B).all()"
+    code, codes = _rewrite(source)
+    assert sorted(codes) == ["QY001", "QY011"]
+    assert "session.query(A).filter(A.x == 1).all()" in code
+    assert "session.execute(select(B)).scalars().unique().all()" in code
 
 
 # -- run and CLI -----------------------------------------------------------------------------------------------------

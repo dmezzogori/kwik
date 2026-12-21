@@ -190,7 +190,8 @@ class _Matcher(libcst.CSTVisitor):
             if _is_dunder(expr.attr.value):
                 return None
             if _is_upper(expr.attr.value):
-                return "entity"
+                # a CONSTANT_STYLE attribute may be a table or a column: undecidable, as a bare name is
+                return "entity" if _is_class_name(expr.attr.value) else None
             return "column" if self._classify(expr.value) is not None else None
         if isinstance(expr, libcst.Call) and self._is_column_call(expr):
             return "column"

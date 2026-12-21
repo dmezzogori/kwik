@@ -365,3 +365,24 @@ def test_cap_words_and_single_letter_names_stay_entities() -> None:
     assert _chains("from app.models import BookShelf\nsession.query(BookShelf).all()")[0].kind == "entity"
     assert _chains("from app.models import A\nsession.query(A).all()")[0].kind == "entity"
     assert _chains("session.query(Book).all()")[0].kind == "entity"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "session.query(tables.BOOKS).all()",
+        "session.query(tables.BOOK_ID).all()",
+        "session.query(Book.ID).all()",
+        "session.query(Book, tables.BOOKS).all()",
+    ],
+)
+def test_constant_style_attributes_are_undecidable(source: str) -> None:
+    """A CONSTANT_STYLE attribute may be a table or a column, not a mapped class: the query is not translated."""
+    assert _codes(source) == ["QY012"]
+    assert _chains(source) == []
+
+
+def test_cap_words_attributes_stay_entities() -> None:
+    """A CapWords attribute is taken as a mapped class, as a CapWords name is."""
+    assert _chains("session.query(models.Book).all()")[0].kind == "entity"
+    assert _chains("session.query(models.A).all()")[0].kind == "entity"

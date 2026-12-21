@@ -49,6 +49,7 @@ ENTITY_ONLY = frozenset({"get", *BULK_TERMINATORS})
 FIX = "rewrite this query by hand"
 TRANSLATED = "session.query(...) chain translated to a select(...) statement"
 DROPS_COMMENT = "the translation would drop a comment of this chain"
+SHAPE_CHANGED = "the chain no longer has the expected shape once the chains inside it are translated"
 LEGACY_HOOKS = frozenset(
     {"before_compile", "before_compile_update", "before_compile_delete", "after_bulk_update", "after_bulk_delete"}
 )
@@ -371,12 +372,13 @@ def _comments(node: libcst.CSTNode) -> Counter[str]:
 
 
 class _Rewriter(libcst.CSTTransformer):
-    """Replace the planned chains; a translation that would lose a comment is not applied."""
+    """Replace the planned chains; a translation that would lose a comment or cannot be built is not applied."""
 
     def __init__(self, plans: dict[int, _Plan]) -> None:
         super().__init__()
         self.plans = plans
         self.dropped: set[int] = set()
+        self.failed: set[int] = set()
 
     def _keeps_comments(self, original: libcst.CSTNode, before: libcst.CSTNode, after: libcst.CSTNode) -> bool:
         if _comments(before) - _comments(after):
@@ -388,14 +390,22 @@ class _Rewriter(libcst.CSTTransformer):
         plan = self.plans.get(id(original_node))
         if plan is None:
             return updated_node
-        translated = _translate_call(plan, updated_node)
+        try:
+            translated = _translate_call(plan, updated_node)
+        except _ShapeError:
+            self.failed.add(id(original_node))
+            return updated_node
         return translated if self._keeps_comments(original_node, updated_node, translated) else updated_node
 
     def _iteration(self, original: libcst.For | libcst.CompFor, updated: libcst.For | libcst.CompFor) -> libcst.CSTNode:
         plan = self.plans.get(id(original))
         if plan is None:
             return updated
-        translated = _translate_iteration(plan, updated.iter)
+        try:
+            translated = _translate_iteration(plan, updated.iter)
+        except _ShapeError:
+            self.failed.add(id(original))
+            return updated
         if not self._keeps_comments(original, updated.iter, translated):
             return updated
         return updated.with_changes(iter=translated)
@@ -429,6 +439,8 @@ def rewrite_module(module: libcst.Module, *, path: Path) -> tuple[libcst.Module,
             entries.append(result)
         elif id(result.chain.node) in rewriter.dropped:
             entries.append(Entry("QY011", path, result.chain.line, DROPS_COMMENT, FIX, "edit"))
+        elif id(result.chain.node) in rewriter.failed:
+            entries.append(Entry("QY011", path, result.chain.line, SHAPE_CHANGED, FIX, "edit"))
         else:
             entries.append(Entry("QY001", path, result.chain.line, TRANSLATED, None, "info"))
             imports.update(result.imports)
