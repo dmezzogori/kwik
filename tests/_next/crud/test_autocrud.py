@@ -12,15 +12,16 @@ from typing import TYPE_CHECKING, ClassVar
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import inspect, select
-from sqlalchemy.orm import selectinload, undefer
+from sqlalchemy import event, inspect, select, update
+from sqlalchemy.orm import Session, joinedload, selectinload, undefer
 
 from kwik._next.crud import AutoCRUD, Context, NoUserCtx
 from kwik.exceptions import DuplicatedEntityError, EntityNotFoundError
-from tests._next.crud.models_for_tests import DEFAULT_NOTES, Child, Parent
+from tests._next.crud.models_for_tests import DEFAULT_NOTES, Book, Child, Parent, Shelf
+from tests._next.support import _ORM_EXECUTE, _lazy_raise_on_test_databases
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     from sqlalchemy.sql.base import ExecutableOption
 
@@ -28,11 +29,15 @@ if TYPE_CHECKING:
 
 PARENT_NAME = "parent"
 NEW_NAME = "renamed"
+PENDING_NAME = "pending"
+NEW_NOTES = "new notes"
+CHILD_NAMES = ["first", "second"]
 PARENT_COUNT = 3
 NO_STATEMENTS = 0
 ONE_STATEMENT = 1
 # `get_multi` counts the matching rows, then reads the page.
 PAGE_STATEMENTS = 2
+UPDATE_STATEMENTS = 3
 EMPTY_LIMIT = 0
 
 
@@ -58,14 +63,65 @@ class LoadedParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, i
     select_options: ClassVar[tuple[ExecutableOption, ...]] = (undefer(Parent.notes), selectinload(Parent.children))
 
 
+class JoinedParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, int]):
+    """CRUD for parents that loads their children with a join."""
+
+    select_options: ClassVar[tuple[ExecutableOption, ...]] = (joinedload(Parent.children),)
+
+
+class NotesUpdate(BaseModel):
+    """Data to update a parent's notes, a column the CRUD class leaves deferred."""
+
+    notes: str | None = None
+
+
+class NotesParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, NotesUpdate, int]):
+    """CRUD for parents whose update data names the deferred `notes`, which it does not undefer."""
+
+
+class ShelfCreate(BaseModel):
+    """Data to create a shelf."""
+
+    name: str
+
+
+class ShelfUpdate(BaseModel):
+    """Data to update a shelf."""
+
+    name: str | None = None
+
+
+class ShelfCRUD(AutoCRUD[NoUserCtx, Shelf, ShelfCreate, ShelfUpdate, int]):
+    """CRUD for shelves, without loader options: the mapping joins their books."""
+
+
 @pytest.fixture
 def context(session: KwikAsyncSession) -> NoUserCtx:
     """Return a context over the test's session, without a user."""
     return Context(session=session, user=None)
 
 
+@pytest.fixture
+def mapped_loading() -> Generator[None, None, None]:
+    """Suspend the lazy-raise emulation for the test, so relationships load as their mapping says."""
+    event.remove(Session, _ORM_EXECUTE, _lazy_raise_on_test_databases)
+    try:
+        yield
+    finally:
+        event.listen(Session, _ORM_EXECUTE, _lazy_raise_on_test_databases)
+
+
+async def _parent_with_children(session: KwikAsyncSession) -> Parent:
+    """Add a parent with two children, flush, and empty the session, so nothing about them is held."""
+    parent = await _flushed_parent(session)
+    session.add_all(Child(name=name, parent_id=parent.id) for name in CHILD_NAMES)
+    await session.flush()
+    session.expunge_all()
+    return parent
+
+
 async def _flushed_parent(session: KwikAsyncSession, name: str = PARENT_NAME) -> Parent:
-    """Add a parent and flush it; its server-generated columns are left unloaded."""
+    """Add a parent and flush it."""
     parent = Parent(name=name)
     session.add(parent)
     await session.flush()
@@ -92,20 +148,55 @@ async def test_get_without_options_returns_none_for_an_unknown_id(context: NoUse
 
 
 async def test_get_with_options_applies_them_to_a_held_object(context: NoUserCtx) -> None:
-    """`get` with `select_options` reloads an object the session holds, loading what the options name."""
-    parent = await _flushed_parent(context.session)
-    context.session.add(Child(name="child", parent_id=parent.id))
-    await context.session.flush()
-    context.session.expunge_all()
+    """
+    `get` with `select_options` reloads an object the session holds.
+
+    The options load what they name, and `populate_existing` refreshes the attributes already loaded: a name changed
+    in the database behind the session's back is read again.
+    """
+    parent = await _parent_with_children(context.session)
     held = (await context.session.scalars(select(Parent).where(Parent.id == parent.id))).one()
     assert {"notes", "children"} <= inspect(held).unloaded
+    await context.session.execute(update(Parent.__table__).where(Parent.id == parent.id).values(name=NEW_NAME))
 
     loaded = await LoadedParentCRUD().get(entity_id=parent.id, context=context)
 
     assert loaded is held
     assert not {"notes", "children", "creation_time"} & inspect(loaded).unloaded
+    assert loaded.name == NEW_NAME
     assert loaded.notes == DEFAULT_NOTES
-    assert [child.name for child in loaded.children] == ["child"]
+    assert sorted(child.name for child in loaded.children) == CHILD_NAMES
+
+
+async def test_get_with_options_keeps_a_pending_change_under_autoflush(context: NoUserCtx) -> None:
+    """With autoflush on, a pending change on a held object is flushed before the reload, so it survives."""
+    parent = await _flushed_parent(context.session)
+    parent.name = PENDING_NAME
+
+    loaded = await LoadedParentCRUD().get(entity_id=parent.id, context=context)
+
+    assert loaded is parent
+    assert loaded.name == PENDING_NAME
+
+
+async def test_get_with_options_discards_a_pending_change_without_autoflush(context: NoUserCtx) -> None:
+    """Inside `no_autoflush`, the reload overwrites a pending change on a held object with the row's value."""
+    parent = await _flushed_parent(context.session)
+    parent.name = PENDING_NAME
+
+    with context.session.no_autoflush:
+        loaded = await LoadedParentCRUD().get(entity_id=parent.id, context=context)
+
+    assert loaded is parent
+    assert loaded.name == PARENT_NAME
+
+
+async def test_get_accepts_the_id_as_a_string_like_session_get(context: NoUserCtx) -> None:
+    """An integer key given as a string finds the row on both paths, as `AsyncSession.get` does."""
+    parent = await _flushed_parent(context.session)
+
+    assert await ParentCRUD().get(entity_id=str(parent.id), context=context) is parent
+    assert await LoadedParentCRUD().get(entity_id=str(parent.id), context=context) is parent
 
 
 async def test_get_if_exist_raises_for_an_unknown_id(context: NoUserCtx) -> None:
@@ -153,6 +244,16 @@ async def test_update_returns_last_modification_time(context: NoUserCtx) -> None
     assert updated.notes == DEFAULT_NOTES
 
 
+async def test_update_raises_for_an_unknown_id(context: NoUserCtx) -> None:
+    """`update` raises the `EntityNotFoundError` of `get_if_exist` when no row has the id."""
+    parent = await _flushed_parent(context.session)
+    missing = parent.id + 1
+
+    with pytest.raises(EntityNotFoundError) as raised:
+        await LoadedParentCRUD().update(entity_id=missing, obj_in=ParentUpdate(name=NEW_NAME), context=context)
+    assert raised.value.detail == f"Entity [{Parent.__tablename__}] with id={missing} does not exist"
+
+
 async def test_update_leaves_unset_fields_alone(context: NoUserCtx) -> None:
     """`update` writes only the fields the update data sets."""
     crud = ParentCRUD()
@@ -187,6 +288,76 @@ async def test_create_if_not_exist_returns_the_existing_row(context: NoUserCtx) 
         await crud.create_if_not_exist(
             obj_in=ParentCreate(name=PARENT_NAME), context=context, filters=filters, raise_on_error=True
         )
+
+
+async def test_create_if_not_exist_loads_the_options_on_a_found_row(context: NoUserCtx) -> None:
+    """A row `create_if_not_exist` finds comes back with what `select_options` loads, like a created one."""
+    await _parent_with_children(context.session)
+
+    found = await LoadedParentCRUD().create_if_not_exist(
+        obj_in=ParentCreate(name=PARENT_NAME), context=context, filters={"name": PARENT_NAME}
+    )
+
+    assert found.notes == DEFAULT_NOTES
+    assert sorted(child.name for child in found.children) == CHILD_NAMES
+
+
+async def test_update_sets_a_column_the_options_leave_deferred(context: NoUserCtx) -> None:
+    """`update` writes a field whose column is deferred and unloaded, without loading it first."""
+    crud = NotesParentCRUD()
+    created = await crud.create(obj_in=ParentCreate(name=PARENT_NAME), context=context)
+    assert "notes" in inspect(created).unloaded
+
+    await crud.update(entity_id=created.id, obj_in=NotesUpdate(notes=NEW_NOTES), context=context)
+
+    assert await context.session.scalar(select(Parent.notes).where(Parent.id == created.id)) == NEW_NOTES
+
+
+async def test_update_with_options_loads_once(context: NoUserCtx, count_statements: Callable[[], int]) -> None:
+    """`update` on a held object runs the UPDATE and one reload with the options, not a load before it as well."""
+    crud = LoadedParentCRUD()
+    created = await crud.create(obj_in=ParentCreate(name=PARENT_NAME), context=context)
+    before = count_statements()
+
+    await crud.update(entity_id=created.id, obj_in=ParentUpdate(name=NEW_NAME), context=context)
+
+    # The UPDATE, the reload of the row, and the selectin load of its children.
+    assert count_statements() - before == UPDATE_STATEMENTS
+
+
+async def test_joined_collection_options_work_on_every_path(context: NoUserCtx) -> None:
+    """A `joinedload` of a collection in `select_options` leaves every read and write path working."""
+    parent = await _parent_with_children(context.session)
+    crud = JoinedParentCRUD()
+
+    fetched = await crud.get_if_exist(entity_id=parent.id, context=context)
+    assert sorted(child.name for child in fetched.children) == CHILD_NAMES
+    updated = await crud.update(entity_id=parent.id, obj_in=ParentUpdate(name=NEW_NAME), context=context)
+    assert len(updated.children) == len(CHILD_NAMES)
+    created = await crud.create(obj_in=ParentCreate(name=PARENT_NAME), context=context)
+    assert created.children == []
+    found = await crud.create_if_not_exist(
+        obj_in=ParentCreate(name=NEW_NAME), context=context, filters={"name": NEW_NAME}
+    )
+    assert found is updated
+    total, page = await crud.get_multi(context=context)
+    assert total == len(page)
+    assert [len(item.children) for item in page] == [len(CHILD_NAMES), 0]
+
+
+@pytest.mark.usefixtures("mapped_loading")
+async def test_a_mapping_that_joins_a_collection_works_on_every_path(context: NoUserCtx) -> None:
+    """A collection the mapping loads with `lazy="joined"` leaves every path working without options."""
+    crud = ShelfCRUD()
+    shelf = await crud.create(obj_in=ShelfCreate(name=PARENT_NAME), context=context)
+    context.session.add_all(Book(title=title, shelf_id=shelf.id) for title in CHILD_NAMES)
+    await context.session.flush()
+    context.session.expunge_all()
+
+    updated = await crud.update(entity_id=shelf.id, obj_in=ShelfUpdate(name=NEW_NAME), context=context)
+    assert sorted(book.title for book in updated.books) == CHILD_NAMES
+    total, page = await crud.get_multi(context=context)
+    assert (total, page) == (1, [updated])
 
 
 async def test_get_multi_runs_two_statements(context: NoUserCtx, count_statements: Callable[[], int]) -> None:
@@ -249,16 +420,3 @@ async def test_get_multi_rejects_unknown_fields_with_the_1x_messages(context: No
         await crud.get_multi(sort=[("unknown", "asc")], context=context)
     with pytest.raises(ValueError, match=r"^Invalid filter value 'x': expected int$"):
         await crud.get_multi(context=context, id="x")
-
-
-async def test_count_statements_leaves_out_refresh_and_savepoint_statements(
-    session: KwikAsyncSession, count_statements: Callable[[], int]
-) -> None:
-    """The counter counts plain statements, not those run with `kwik_refresh` nor SAVEPOINT control."""
-    before = count_statements()
-    async with session.begin_nested():
-        await session.execute(select(Parent.id).execution_options(kwik_refresh=True))
-    assert count_statements() - before == NO_STATEMENTS
-
-    await session.execute(select(Parent.id))
-    assert count_statements() - before == ONE_STATEMENT

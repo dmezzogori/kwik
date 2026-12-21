@@ -167,7 +167,8 @@ async def revoke_user_sessions(
         has no ``revoke_user`` (a warning is logged and the sessions stay active).
 
     Raises:
-        TypeError: If the store's ``revoke_user`` is not a coroutine function; it is refused before it runs.
+        TypeError: If the store's ``revoke_user`` is not a coroutine function (``async def``); it is refused before
+            it runs. A plain function that returns an awaitable is refused as well.
 
     """
     if store is None:

@@ -27,7 +27,13 @@ MOVED_NAMES = {
         kwik.auth.store: ("AuthSession",),
     },
     kwik.crud._query: {
-        kwik.crud.autocrud: ("NoDatabaseConnectionError", "_coerce_filter_value", "_is_sensitive_column", "sort_query"),
+        kwik.crud.autocrud: (
+            "_SENSITIVE_COLUMN_NAME_PARTS",
+            "NoDatabaseConnectionError",
+            "_coerce_filter_value",
+            "_is_sensitive_column",
+            "sort_query",
+        ),
     },
     _security_core: {
         kwik.security: (
@@ -56,6 +62,7 @@ def test_moved_names_still_importable_from_old_paths() -> None:
     from kwik.auth.service import ID_BYTES, _new_id, _pair, _refresh_expiry, _whole_seconds  # noqa: F401, PLC0415
     from kwik.auth.store import AuthSession  # noqa: F401, PLC0415
     from kwik.crud.autocrud import (  # noqa: F401, PLC0415
+        _SENSITIVE_COLUMN_NAME_PARTS,
         NoDatabaseConnectionError,
         _coerce_filter_value,
         _is_sensitive_column,

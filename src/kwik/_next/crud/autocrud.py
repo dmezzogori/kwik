@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, ClassVar, get_args
 
 from pydantic import BaseModel
-from sqlalchemy import func, inspect, select
+from sqlalchemy import func, inspect, literal, select
 
 from kwik.crud._query import (
     _SENSITIVE_COLUMN_NAME_PARTS,
@@ -103,35 +103,42 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         Return a select of the row with `primary_key` that applies `select_options` and `populate_existing`.
 
-        `populate_existing` makes the options apply to an object the session already holds; it also overwrites that
-        object's pending changes when autoflush is off.
+        The options load the attributes they name that an object the session holds has not loaded; `populate_existing`
+        also refreshes the attributes it has loaded, and, with autoflush off, overwrites its pending changes. Each key
+        value is bound with its column's type, so a value of another type is converted as `AsyncSession.get` does.
         """
         columns = inspect(self.model).primary_key
         return (
             select(self.model)
-            .where(*(column == value for column, value in zip(columns, primary_key, strict=True)))
+            .where(*(column == literal(value, column.type) for column, value in zip(columns, primary_key, strict=True)))
             .options(*self.select_options)
             .execution_options(populate_existing=True)
         )
 
+    def _missing_entity_error(self, entity_id: PkType) -> EntityNotFoundError:
+        """Return the error for an entity ID that no row has."""
+        return EntityNotFoundError(detail=f"Entity [{self.model.__tablename__}] with id={entity_id} does not exist")
+
     async def _reload(self, db_obj: ModelType, context: Ctx) -> ModelType:
         """Reload a flushed object with `select_options`, loading its database-generated columns."""
         identity = inspect(db_obj).identity  # set by the flush
-        return (await context.session.scalars(self._reload_statement(identity))).one()  # type: ignore[arg-type]
+        statement = self._reload_statement(identity)  # type: ignore[arg-type]
+        return (await context.session.scalars(statement)).unique().one()
 
     async def get(self, *, entity_id: PkType, context: Ctx) -> ModelType | None:
         """
         Get single record by primary key entity ID.
 
         Without ``select_options`` an object the session already holds is returned without a query. With them, the
-        row is selected with the options and ``populate_existing``, so they apply to a held object as well; with
-        autoflush off, that reload overwrites the held object's pending changes.
+        row is selected with the options and ``populate_existing``: the options load what a held object has not
+        loaded, and ``populate_existing`` refreshes what it has, so the object matches the row. With autoflush on, the
+        held object's pending changes are flushed first and survive; with autoflush off, the reload overwrites them.
         """
         if not self.select_options:
             return await context.session.get(self.model, entity_id)
         # A composite key is a tuple of its values, as for `AsyncSession.get`.
         statement = self._reload_statement(entity_id if isinstance(entity_id, tuple) else (entity_id,))
-        return (await context.session.scalars(statement)).one_or_none()
+        return (await context.session.scalars(statement)).unique().one_or_none()
 
     async def get_multi(
         self,
@@ -176,7 +183,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         # Apply pagination and execute
         stmt = stmt.offset(skip).limit(limit)
-        result = (await context.session.scalars(stmt)).all()
+        result = (await context.session.scalars(stmt)).unique().all()
 
         return count, list(result)
 
@@ -184,7 +191,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """Get record by entity ID or raise NotFound exception if it doesn't exist."""
         r = await self.get(entity_id=entity_id, context=context)
         if r is None:
-            raise EntityNotFoundError(detail=f"Entity [{self.model.__tablename__}] with id={entity_id} does not exist")
+            raise self._missing_entity_error(entity_id)
         return r
 
     async def create(self, *, obj_in: CreateSchemaType, context: Ctx) -> ModelType:
@@ -209,13 +216,13 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         filters: dict[str, str],
         raise_on_error: bool = False,
     ) -> ModelType:
-        """Create record if it doesn't exist, or return existing record."""
-        stmt = select(self.model)
+        """Create record if it doesn't exist, or return existing record; either comes with ``select_options`` loaded."""
+        stmt = select(self.model).options(*self.select_options)
         for key, value in filters.items():
             attribute = getattr(self.model, key)
             stmt = stmt.where(attribute == _coerce_filter_value(attribute, value))
 
-        obj_db: ModelType | None = (await context.session.execute(stmt)).scalar_one_or_none()
+        obj_db: ModelType | None = (await context.session.scalars(stmt)).unique().one_or_none()
         if obj_db is None:
             obj_db = await self.create(obj_in=obj_in, context=context)
         elif raise_on_error:
@@ -224,14 +231,20 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
     async def update(self, *, entity_id: PkType, obj_in: UpdateSchemaType, context: Ctx) -> ModelType:
         """Update existing record by entity ID, flush it, and return it reloaded with ``select_options``."""
-        db_obj = await self.get_if_exist(entity_id=entity_id, context=context)
+        # A plain fetch: the options are applied once, by the reload after the flush.
+        db_obj = await context.session.get(self.model, entity_id)
+        if db_obj is None:
+            raise self._missing_entity_error(entity_id)
         update_data = obj_in.model_dump(exclude_unset=True)
 
         if context.user is not None and self.record_modifier_user_id:
             update_data["last_modifier_user_id"] = context.user.id
 
+        # Check the class, not the object: reading an unloaded attribute of the object would load it, which an
+        # async session cannot do implicitly. Setting it needs no load.
+        mapped_class = type(db_obj)
         for field in update_data:
-            if hasattr(db_obj, field):
+            if hasattr(mapped_class, field):
                 setattr(db_obj, field, update_data[field])
 
         context.session.add(db_obj)
