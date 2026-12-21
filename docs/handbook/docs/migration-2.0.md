@@ -166,7 +166,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.exceptions.users.InactiveUserError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.InactiveUserError`. |
 | `kwik.exceptions.users.UserNotFoundError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.UserNotFoundError`. |
 | `kwik.models.api_key.ApiKey` | class | unchanged | Bases: `kwik.models.base.Base`. Also importable as `kwik.models.ApiKey`. |
-| `kwik.models.base.Base` | class | unchanged | Includes AsyncAttrs. Bases: `sqlalchemy.orm.decl_api.DeclarativeBase`. Also importable as `kwik.models.Base`. |
+| `kwik.models.base.Base` | class | unchanged | Adds awaitable_attrs for async sessions. Bases: `sqlalchemy.ext.asyncio.session.AsyncAttrs`, `sqlalchemy.orm.decl_api.DeclarativeBase`. Also importable as `kwik.models.Base`. |
 | `kwik.models.mixins.RecordInfoMixin` | class | unchanged | Bases: `kwik.models.mixins.TimeStampsMixin`, `kwik.models.mixins.UserMixin`. Also importable as `kwik.models.RecordInfoMixin`. |
 | `kwik.models.mixins.TimeStampsMixin` | class | unchanged | last_modification_time is set by the application clock, in naive UTC. Also importable as `kwik.models.TimeStampsMixin`. |
 | `kwik.models.mixins.UserMixin` | class | unchanged | Also importable as `kwik.models.UserMixin`. |

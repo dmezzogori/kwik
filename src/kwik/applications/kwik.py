@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 
 from fastapi import Depends, FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
@@ -24,10 +26,37 @@ if TYPE_CHECKING:
 
     from fastapi import APIRouter
     from fastapi.telemetry import TelemetryConfig
+    from sqlalchemy.engine import Engine
     from sqlalchemy.orm import Session
 
     from kwik.auth import AuthSessionStore
     from kwik.settings import BaseKwikSettings
+
+
+UTC_TIME_ZONES = frozenset({"UTC", "Etc/UTC"})
+
+
+def _warn_if_database_time_zone_is_not_utc(engine: Engine) -> None:
+    """
+    Warn when the database time zone is not UTC.
+
+    Kwik stores naive UTC timestamps and assumes the database time zone is UTC. An unreachable
+    database is only logged at debug level: start-up continues and fails later where it matters.
+    """
+    try:
+        with engine.connect() as connection:
+            time_zone = connection.scalar(text("SHOW timezone"))
+    except OperationalError as error:
+        # Without the traceback: its frame locals would carry the connection parameters, the password included.
+        reason = str(error.orig).splitlines()[0] if error.orig is not None and str(error.orig) else "unknown reason"
+        logger.debug("Could not read the database time zone: {}", reason)
+        return
+    if time_zone not in UTC_TIME_ZONES:
+        logger.warning(
+            "Database time zone is {!r}, not UTC. Kwik stores naive UTC timestamps and assumes a UTC database "
+            "time zone; set the database time zone to UTC.",
+            time_zone,
+        )
 
 
 def _make_lifespan(
@@ -62,6 +91,7 @@ def _make_lifespan(
     async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         _engine = create_engine(settings=settings)
         warn_if_pool_exceeds_connections(settings)
+        _warn_if_database_time_zone_is_not_utc(_engine)
         _session_local = create_session_factory(engine=_engine)
 
         if seed_db is not None:

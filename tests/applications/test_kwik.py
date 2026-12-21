@@ -346,3 +346,49 @@ class TestLifespanSettingsDump:
 
         dumps = [message for message in messages if "Initializing Kwik application with settings" in message]
         assert len(dumps) == 1
+
+
+TIME_ZONE_WARNING = "Database time zone is"
+UNREACHABLE_PORT = "1"
+NON_UTC_TIME_ZONE = "Europe/Rome"
+
+
+class TestDatabaseTimeZoneCheck:
+    """The lifespan warns when the database time zone is not UTC, and never fails because of the check."""
+
+    def test_lifespan_is_quiet_for_a_utc_database(
+        self, settings: BaseKwikSettings, loguru_messages: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A UTC database produces no time zone warning."""
+        monkeypatch.setenv("PGTZ", "UTC")
+
+        with TestClient(app=Kwik(settings=settings, api_router=api_router).app):
+            pass
+
+        assert not [message for message in loguru_messages if TIME_ZONE_WARNING in message]
+
+    def test_lifespan_warns_on_non_utc_database(
+        self, settings: BaseKwikSettings, loguru_messages: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A database session in another time zone logs one warning that names the time zone."""
+        monkeypatch.setenv("PGTZ", NON_UTC_TIME_ZONE)
+
+        with TestClient(app=Kwik(settings=settings, api_router=api_router).app):
+            pass
+
+        warnings = [message for message in loguru_messages if TIME_ZONE_WARNING in message]
+        assert len(warnings) == 1
+        assert NON_UTC_TIME_ZONE in warnings[0]
+
+    def test_lifespan_continues_when_database_unreachable(
+        self, settings: BaseKwikSettings, loguru_messages: list[str]
+    ) -> None:
+        """An unreachable database does not stop start-up: the check is logged at debug level only."""
+        unreachable = settings.model_copy(update={"POSTGRES_PORT": UNREACHABLE_PORT, "SQLALCHEMY_DATABASE_URI": ""})
+        unreachable = BaseKwikSettings.model_validate(unreachable.model_dump())
+
+        with TestClient(app=Kwik(settings=unreachable, api_router=api_router).app):
+            pass
+
+        assert not [message for message in loguru_messages if TIME_ZONE_WARNING in message]
+        assert [message for message in loguru_messages if "Could not read the database time zone" in message]

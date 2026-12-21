@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
-from datetime import datetime  # noqa: TC003
+from datetime import UTC, datetime
 
 from sqlalchemy import BigInteger, DateTime, ForeignKey, func
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column
 
 
+def naive_utc_now() -> datetime:
+    """Return the current time in UTC without a time zone, the form every timestamp column stores."""
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
 class TimeStampsMixin:
-    """Mixin providing automatic creation and modification timestamps."""
+    """
+    Mixin providing automatic creation and modification timestamps.
+
+    Timestamps are naive UTC. The database creates ``creation_time``; the application sets
+    ``last_modification_time`` on every update, so its value is known in Python after a flush.
+    """
 
     creation_time: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
-    last_modification_time: Mapped[datetime | None] = mapped_column(
-        DateTime,
-        server_onupdate=func.now(),
-        onupdate=func.now(),
-    )
+    last_modification_time: Mapped[datetime | None] = mapped_column(DateTime, onupdate=naive_utc_now)
 
 
 class UserMixin:

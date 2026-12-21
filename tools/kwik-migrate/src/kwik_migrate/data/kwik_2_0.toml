@@ -1765,12 +1765,12 @@ kind = "class"
 fate = "unchanged"
 aliases = ["kwik.models.Base"]
 instance_of = ""
-bases = ["sqlalchemy.orm.decl_api.DeclarativeBase"]
+bases = ["sqlalchemy.ext.asyncio.session.AsyncAttrs", "sqlalchemy.orm.decl_api.DeclarativeBase"]
 added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Includes AsyncAttrs"
+note = "Adds awaitable_attrs for async sessions"
 
 [[symbol]]
 name = "kwik.models.mixins.RecordInfoMixin"
