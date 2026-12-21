@@ -169,7 +169,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "libcst", specifier = ">=1.5,<2" },
-    { name = "sqlalchemy", marker = "extra == 'recorder'", specifier = ">=2.0,<2.2" },
+    { name = "sqlalchemy", marker = "extra == 'recorder'", specifier = ">=2.1,<2.2" },
 ]
 provides-extras = ["recorder"]
 
