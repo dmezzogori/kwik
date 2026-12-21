@@ -108,7 +108,9 @@ def test_missing_loop_scope_setting_is_a_usage_error(pytester: pytest.Pytester) 
     """A project without `asyncio_default_fixture_loop_scope = "session"` stops with a usage error naming it."""
     pytester.makeini("[pytest]\nasyncio_mode = auto\n")
 
-    result = pytester.runpytest("-p", PLUGIN)
+    # pytest-asyncio warns about the unset setting in the inner run, which shares this process.
+    with pytest.warns(pytest.PytestDeprecationWarning, match=LOOP_SCOPE_SETTING):
+        result = pytester.runpytest("-p", PLUGIN)
 
     assert result.ret == pytest.ExitCode.USAGE_ERROR
     result.stderr.fnmatch_lines([f'*{LOOP_SCOPE_SETTING} = "session"*'])

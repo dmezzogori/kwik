@@ -9,8 +9,10 @@ installs the listener on every session, and it acts only on sessions bound to a 
 `_TEST_DATABASE_PORTS`, which the database fixtures fill.
 
 Known gaps: an object reloaded by `session.refresh(obj)` without attribute names keeps the loaders its mapping
-declares, since a refresh is a column load the listener leaves alone; and relationship reads inside `run_sync` are not
-held to the 2.0 behaviour.
+declares, since a refresh is a column load the listener leaves alone; relationship reads inside `run_sync` are not
+held to the 2.0 behaviour; after `commit()` on a session with `expire_on_commit=True`, the expired objects reload
+through column loads, so their relationships lazy-load again; and an object added and flushed in the session but never
+loaded by a select lazy-loads its relationships.
 """
 
 from __future__ import annotations

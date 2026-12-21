@@ -4,7 +4,9 @@ The pytest hooks of the kwik testing plugin.
 Every coroutine test runs on one event loop per test session, the loop the session-scoped async fixtures (the engine
 among them) run on, so their connections are never used from another loop. The plugin therefore requires
 `asyncio_default_fixture_loop_scope = "session"` and moves each coroutine test whose `asyncio` marker names no loop
-scope onto the session loop. It also turns a coroutine that is never awaited into a test failure.
+scope onto the session loop. It also turns a coroutine that is never awaited into a test failure. Those warning
+filters are appended after the project's ini `filterwarnings`, so no ini filter can relax them: a test opts out only
+with a `filterwarnings` mark (a `-W` option on the command line also overrides them, for the whole run).
 
 While the 2.0 suite is built next to the 1.x one, the plugin is loaded for both suites but moves only the tests of the
 2.0 suite; the phase follows from the plugin's own module name.

@@ -40,8 +40,9 @@ FAILED = 1
 requires_swap_suite = pytest.mark.skipif(
     os.environ.get("KWIK_SWAP_SUITE") != "1", reason="runs a suite in a swapped copy; set KWIK_SWAP_SUITE=1"
 )
-# Variables that would tie a pytest run in a swapped copy to this run: its xdist worker, its test, its environment.
-INHERITED_RUN_VARIABLES = ("PYTEST_CURRENT_TEST", "VIRTUAL_ENV")
+# Variables that would tie a pytest run in a swapped copy to this run: its xdist worker, its test, its extra options,
+# its environment.
+INHERITED_RUN_VARIABLES = ("PYTEST_ADDOPTS", "PYTEST_CURRENT_TEST", "VIRTUAL_ENV")
 INHERITED_RUN_PREFIXES = ("PYTEST_XDIST_",)
 # The plugin contract, plus a test that needs a fixture of the shared module, run in the swapped copy.
 SWAPPED_CONTRACT_TESTS = (
@@ -49,6 +50,8 @@ SWAPPED_CONTRACT_TESTS = (
     "tests/test_settings_split.py::test_server_settings_read_the_environment",
 )
 LOOP_SCOPE_LINE = 'asyncio_default_fixture_loop_scope = "session"'
+# A run in a swapped copy installs the copy's environment first; past this many seconds it is a hang, not a slow run.
+COPY_RUN_TIMEOUT_SECONDS = 900
 
 
 def module_file(module: str, root: Path) -> Path | None:
@@ -260,6 +263,7 @@ def run_in_copy(copy: Path, *command: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         check=False,
+        timeout=COPY_RUN_TIMEOUT_SECONDS,
     )
 
 
@@ -285,15 +289,16 @@ def test_swapped_plugin_contract(tmp_path: Path) -> None:
 
 
 def test_child_environment_drops_the_run_variables(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A child pytest run inherits neither this run's xdist worker, its current test nor its virtual environment."""
+    """A child pytest run inherits neither this run's xdist worker, current test, options nor virtual environment."""
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
     monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_x.py::test_x (call)")
     monkeypatch.setenv("VIRTUAL_ENV", "/somewhere/.venv")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-x")
     monkeypatch.setenv("KWIK_KEPT", "kept")
 
     environment = child_environment()
 
-    assert not {"PYTEST_XDIST_WORKER", "PYTEST_CURRENT_TEST", "VIRTUAL_ENV"} & environment.keys()
+    assert not {"PYTEST_XDIST_WORKER", "PYTEST_CURRENT_TEST", "VIRTUAL_ENV", "PYTEST_ADDOPTS"} & environment.keys()
     assert environment["KWIK_KEPT"] == "kept"
 
 
