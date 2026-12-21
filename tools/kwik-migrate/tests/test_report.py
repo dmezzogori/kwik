@@ -36,3 +36,33 @@ def test_entries_at_the_same_site_are_ordered_by_message_and_severity(tmp_path: 
     assert [(e.message, e.severity) for e in forward.entries] == expected
     assert forward.to_text() == backward.to_text()
     assert forward.to_json() == backward.to_json()
+
+
+def test_paths_rendered_relative_to_root(tmp_path: Path) -> None:
+    """With a root, text and JSON give paths relative to it, posix-style; a path outside it stays absolute."""
+    root = tmp_path / "project"
+    outside = tmp_path / "elsewhere" / "x.py"
+    report = Report(root=root)
+    report.add(Entry("LZ001", root / "src" / "app" / "models.py", LAZY_LINE, "lazy"))
+    report.add(Entry("LZ011", outside, CHAIN_LINE, "recorded"))
+    assert report.to_text().splitlines() == [
+        f"{outside.as_posix()}:{CHAIN_LINE}: LZ011 recorded",
+        f"src/app/models.py:{LAZY_LINE}: LZ001 lazy",
+    ]
+    paths = [e["path"] for e in json.loads(report.to_json())["entries"]]
+    assert paths == [outside.as_posix(), "src/app/models.py"]
+
+
+def test_counts_by_severity_matches_path_components(tmp_path: Path) -> None:
+    """A path prefix selects the entries under that directory, not every path sharing its leading characters."""
+    report = Report(root=tmp_path)
+    report.add(Entry("QY011", tmp_path / "src" / "app" / "a.py", CHAIN_LINE, "a", severity="edit"))
+    report.add(Entry("QY013", tmp_path / "src" / "apple" / "b.py", CHAIN_LINE, "b", severity="review"))
+    assert report.counts_by_severity("src/app") == {"edit": 1}
+    assert report.counts_by_severity(tmp_path / "src" / "app") == {"edit": 1}
+    assert report.counts_by_severity("src") == {"edit": 1, "review": 1}
+
+
+def test_json_ends_with_a_newline() -> None:
+    """The JSON rendering ends with a newline, as the text rendering does."""
+    assert Report().to_json().endswith("}\n")

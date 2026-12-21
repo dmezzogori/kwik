@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import libcst
 from libcst.metadata import MetadataWrapper
 
-from kwik_migrate.report import Entry
+from kwik_migrate.report import Entry, display_path
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -68,10 +68,11 @@ def module_name(path: Path, root: Path) -> str:
 
 @dataclass
 class ProjectIndex:
-    """The parsed modules of a project and the files that could not be parsed."""
+    """The parsed modules of a project, the files that could not be parsed and the project root."""
 
     modules: dict[str, ModuleInfo] = field(default_factory=dict)
     parse_errors: list[Entry] = field(default_factory=list)
+    root: Path | None = None
 
     def iter_modules(self) -> Iterator[ModuleInfo]:
         """Iterate over the modules, ordered by name."""
@@ -81,8 +82,8 @@ class ProjectIndex:
     @classmethod
     def build(cls, paths: Sequence[Path], *, root: Path, exclude: Sequence[str] = ()) -> ProjectIndex:
         """Parse every Python file under ``paths``, skipping default and ``exclude`` (relative to ``root``) entries."""
-        index = cls()
         root = root.resolve()
+        index = cls(root=root)
         for file in iter_python_files(paths, root=root, exclude=exclude):
             index._add(file, root)
         return index
@@ -99,7 +100,7 @@ class ProjectIndex:
             return
         name = module_name(path, root)
         if name in self.modules:
-            kept = self.modules[name].path
+            kept = display_path(self.modules[name].path, root)
             self.parse_errors.append(
                 Entry("PARSE", path, 1, f"duplicate module name {name!r}, already indexed from {kept}")
             )

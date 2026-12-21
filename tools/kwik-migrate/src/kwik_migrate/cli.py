@@ -109,7 +109,7 @@ def _run_lazy_loads(args: argparse.Namespace) -> int:
     root = args.root if args.root is not None else default_root(args.paths)
     rels, report = analyse(ProjectIndex.build(args.paths, root=root))
     if recorded is not None:
-        report.extend(merge_recorded(rels, recorded).entries)
+        report.extend(merge_recorded(rels, recorded, root=root).entries)
     print(report.to_json() if args.format == "json" else report.to_text(), end="")
     return 0
 

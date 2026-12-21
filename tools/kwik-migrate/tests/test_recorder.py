@@ -154,7 +154,9 @@ def test_records_identity_map_many_to_one_after_early_configure(pytester: pytest
         True,
     )
     assert (record["model"], record["owner"]) == ("conftest.Child", "conftest.Child")
-    assert record["path"] == "test_records_identity_map_many_to_one_after_early_configure.py"
+    assert record["path"] == str(
+        pytester.path.resolve() / "test_records_identity_map_many_to_one_after_early_configure.py"
+    )
     assert record["line"] == ACCESS_TEST.splitlines().index("    assert c.parent is p")
 
 
@@ -218,7 +220,7 @@ def test_column_load_recorded_and_refresh_not(pytester: pytest.Pytester) -> None
         "model": "conftest.Child",
         "owner": "conftest.Child",
         "attribute": "parent_id",
-        "path": "test_column.py",
+        "path": str(pytester.path.resolve() / "test_column.py"),
         "line": expected_line,
         "nodeid": "test_column.py::test_column",
     }
@@ -252,6 +254,20 @@ def test_stale_files_removed_at_session_start(pytester: pytest.Pytester) -> None
     assert _records(out) == []
     assert not stale_worker.exists()
     assert unrelated.read_text(encoding="utf-8") == "keep"
+
+
+@pytest.mark.parametrize("option", ["--collect-only", "--help", "--fixtures"])
+def test_informational_runs_keep_earlier_recordings(pytester: pytest.Pytester, option: str) -> None:
+    """A collect-only or help run neither removes earlier recordings nor writes a file."""
+    pytester.makepyfile("def test_noop(): pass")
+    out = pytester.path / "rec.json"
+    out.write_text("[]\n", encoding="utf-8")
+    worker = pytester.path / "rec.json.gw0"
+    worker.write_text("[]\n", encoding="utf-8")
+    absent = pytester.path / "other.json"
+    pytester.runpytest_subprocess(*PLUGIN, f"--kwik-recorder-out={out}", option)
+    pytester.runpytest_subprocess(*PLUGIN, f"--kwik-recorder-out={absent}", option)
+    assert (out.exists(), worker.exists(), absent.exists()) == (True, True, False)
 
 
 def test_xdist_workers_write_one_file_each(pytester: pytest.Pytester) -> None:
@@ -332,7 +348,7 @@ def test_full_expiry_records_only_columns(pytester: pytest.Pytester) -> None:
 
 FAILING_CALL_SITE = """
 import kwik_migrate.recorder
-def _broken(frame, rootpath):
+def _broken(frame):
     raise ValueError("call site unavailable")
 kwik_migrate.recorder._call_site = _broken
 """

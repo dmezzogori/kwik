@@ -41,9 +41,11 @@ def test_model_and_subclass_code_reading_lazy_relationships(lazy_project: Path) 
 
 
 def test_cli_prints_report(lazy_project: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """The subcommand prints the report and succeeds."""
+    """The subcommand prints the report with paths relative to the root and succeeds."""
     assert main(["prepare", "lazy-loads", str(lazy_project / "src")]) == 0
-    assert "LZ002" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "LZ002" in out
+    assert all(line.startswith("src/app/models.py:") for line in out.splitlines())
 
 
 def test_cli_json_format(lazy_project: Path, capsys: pytest.CaptureFixture[str]) -> None:

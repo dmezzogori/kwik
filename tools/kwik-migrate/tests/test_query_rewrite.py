@@ -405,7 +405,7 @@ def test_diff_out_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> No
     diff_file = tmp_path / "query.diff"
     assert main(["prepare", "query", str(project), "--root", str(project), "--diff-out", str(diff_file)]) == 0
     captured = capsys.readouterr()
-    assert "QY001" in captured.out
+    assert captured.out.startswith("m.py:2: QY001 ")
     assert captured.err == ""
     assert "+    return session.execute(select(A))" in diff_file.read_text()
     assert "select(A)" in (project / "m.py").read_text()

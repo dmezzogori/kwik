@@ -18,7 +18,7 @@ from libcst.metadata import (
     QualifiedNameSource,
 )
 
-from kwik_migrate.report import Entry, Report
+from kwik_migrate.report import Entry, Report, display_path
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -251,7 +251,7 @@ def _effective(
 
 def analyse(index: ProjectIndex) -> tuple[list[LazyRelationship], Report]:
     """List the lazy relationships of the indexed models and the model code that reads them."""
-    report = Report()
+    report = Report(root=index.root)
     report.extend(index.parse_errors)
     relationships: list[LazyRelationship] = []
     classes: dict[str, _ClassInfo] = {}
@@ -332,26 +332,30 @@ class _Recorded:
             self.columns[model if isinstance(model, str) else owner, attribute].append(site)
 
 
-def merge_recorded(rels: list[LazyRelationship], recorded: Iterable[dict[str, Any]]) -> Report:
+def merge_recorded(
+    rels: list[LazyRelationship], recorded: Iterable[dict[str, Any]], *, root: Path | None = None
+) -> Report:
     """
     Merge lazy loads recorded by the pytest plugin into the static list of lazy relationships.
 
     ``LZ010`` marks a static relationship the tests exercised, ``LZ011`` a recorded relationship the static
     analysis did not list, ``LZ012`` a recorded column load (grouped by model and attribute), ``LZ013``
     summarises the identity-map probe and ``LZ014`` reports a recorder failure (one entry per distinct message):
-    loads may be missing from the recording.  The first call site is the smallest ``(path, line)``.
+    loads may be missing from the recording.  The first call site is the smallest ``(path, line)``.  The recorder
+    stores absolute call sites; the report renders them relative to ``root``, as the static entries.
     """
     static = {(r.model, r.attribute): r for r in rels}
     grouped = _Recorded()
     for record in recorded:
         grouped.add(record)
-    report = Report()
+    report = Report(root=root)
     for (owner, attribute), sites in grouped.relationships.items():
         path, line = min(sites)
         rel = static.get((owner, attribute))
         if rel is not None:
             name = f"{owner.rpartition('.')[2]}.{attribute}"
-            message = f"{name} was loaded lazily {_times(len(sites))} by the tests, first at {path}:{line}"
+            first = display_path(Path(path), root)
+            message = f"{name} was loaded lazily {_times(len(sites))} by the tests, first at {first}:{line}"
             report.add(Entry("LZ010", rel.path, rel.line, message, None, "info"))
         else:
             message = (

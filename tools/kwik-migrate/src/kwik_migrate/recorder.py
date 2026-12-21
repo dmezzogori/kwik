@@ -43,6 +43,9 @@ WORKER_ID = re.compile(r"gw\d+")
 OUT_PATH_INPUT = "kwik_recorder_out"
 UNKNOWN = "?"
 ORIGINAL_MARK = "__kwik_migrate_original__"
+# runs that list tests, fixtures, markers or the options but run no test: earlier recordings are kept
+INFORMATIONAL_OPTIONS = ("collectonly", "help", "showfixtures", "show_fixtures_per_test", "markers", "setupplan")
+INACTIVE = "inactive"
 
 
 class KwikMigrateRecorderWarning(UserWarning):
@@ -97,16 +100,18 @@ def _in_refresh(frame: FrameType | None) -> bool:
     return False
 
 
-def _call_site(frame: FrameType | None, rootpath: Path) -> tuple[str, int]:
-    """Return the first frame outside SQLAlchemy, this package, pluggy and pytest, relative to ``rootpath``."""
+@functools.cache
+def _absolute(filename: str) -> str:
+    """Return the resolved absolute path of a code object's file, so it lines up with the static analysis."""
+    return str(Path(filename).resolve())
+
+
+def _call_site(frame: FrameType | None) -> tuple[str, int]:
+    """Return the absolute path and line of the first frame outside SQLAlchemy, this package, pluggy and pytest."""
     while frame is not None:
         module = frame.f_globals.get("__name__") or ""
         if module.partition(".")[0] not in SKIPPED_PACKAGES:
-            path = Path(frame.f_code.co_filename)
-            try:
-                return path.relative_to(rootpath).as_posix(), frame.f_lineno
-            except ValueError:
-                return str(path), frame.f_lineno
+            return _absolute(frame.f_code.co_filename), frame.f_lineno
         frame = frame.f_back
     return UNKNOWN, 0
 
@@ -125,8 +130,7 @@ def _only_load_props(state: ORMExecuteState) -> list[str]:
 class _Recorder:
     """The records of one test process, and the per-test state of the identity-map probe."""
 
-    def __init__(self, rootpath: Path, *, identity_map: bool) -> None:
-        self.rootpath = rootpath
+    def __init__(self, *, identity_map: bool) -> None:
         self.identity_map = identity_map
         self.records: list[dict[str, Any]] = []
         self.errors: list[str] = []
@@ -154,7 +158,7 @@ class _Recorder:
 
     def relationship(self, strategy: Any, state: InstanceState[Any], frame: FrameType | None) -> None:  # noqa: ANN401
         """Record a lazy relationship load on the instance of ``state``."""
-        path, line = _call_site(frame, self.rootpath)
+        path, line = _call_site(frame)
         self.records.append(
             {
                 "kind": "relationship",
@@ -169,7 +173,7 @@ class _Recorder:
 
     def column(self, state: ORMExecuteState, frame: FrameType | None) -> None:
         """Record a column load, one record per attribute it fetches."""
-        path, line = _call_site(frame, self.rootpath)
+        path, line = _call_site(frame)
         refresh_state = getattr(state.load_options, "_refresh_state", None)
         mapper = refresh_state.mapper if refresh_state is not None else state.bind_mapper
         model = _qualified(refresh_state.class_ if refresh_state is not None else mapper.class_) if mapper else UNKNOWN
@@ -330,11 +334,13 @@ _install_class_patch()
 
 
 def _role(config: pytest.Config) -> str:
-    """Return ``worker`` (xdist worker), ``controller`` (xdist controller) or ``single``."""
+    """Return ``worker`` or ``controller`` (xdist), ``inactive`` (a run without tests) or ``single``."""
     if hasattr(config, "workerinput"):
         return "worker"
+    if any(getattr(config.option, name, False) for name in INFORMATIONAL_OPTIONS):
+        return INACTIVE
     dist = getattr(config.option, "dist", "no")
-    if dist != "no" and getattr(config.option, "tx", None) and not config.option.collectonly:
+    if dist != "no" and getattr(config.option, "tx", None):
         return "controller"
     return "single"
 
@@ -377,11 +383,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Clean stale output, then install the patches and listeners (not on the xdist controller)."""
+    """Clean stale output, then install the patches and listeners (not on the xdist controller nor without tests)."""
     global _ACTIVE  # noqa: PLW0603
     role = _role(config)
-    out = _output_path(config)
     config.stash[_ROLE_KEY] = role
+    if role == INACTIVE:
+        return
+    out = _output_path(config)
     config.stash[_OUT_KEY] = out
     if role != "worker":
         _remove_stale(out)
@@ -404,7 +412,7 @@ def pytest_configure(config: pytest.Config) -> None:
             config.issue_config_time_warning(KwikMigrateRecorderWarning(message), stacklevel=2)
         if not event.contains(Session, "after_begin", _on_begin):
             event.listen(Session, "after_begin", _on_begin)
-    _ACTIVE = _Recorder(config.rootpath, identity_map=identity_map)
+    _ACTIVE = _Recorder(identity_map=identity_map)
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -444,7 +452,7 @@ def pytest_unconfigure(config: pytest.Config) -> None:
     recorder, _ACTIVE = _ACTIVE, None
     try:
         role = config.stash.get(_ROLE_KEY, "controller")
-        if recorder is None or role == "controller":
+        if recorder is None or role in {"controller", INACTIVE}:
             return
         out = config.stash[_OUT_KEY]
         if role == "worker":

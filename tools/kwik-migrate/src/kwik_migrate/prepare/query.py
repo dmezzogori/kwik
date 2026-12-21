@@ -34,7 +34,7 @@ from libcst.metadata import (
 
 from kwik_migrate.index import iter_python_files
 from kwik_migrate.prepare.query_match import Chain, match_chains
-from kwik_migrate.report import Entry, Report
+from kwik_migrate.report import Entry, Report, display_path
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -545,13 +545,6 @@ def _unified_diff(before: str, after: str, name: str) -> str:
     return "".join(line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n" for line in lines)
 
 
-def _relative(path: Path, root: Path) -> str:
-    try:
-        return path.resolve().relative_to(root.resolve()).as_posix()
-    except ValueError:
-        return path.as_posix()
-
-
 def _parse(path: Path) -> tuple[bytes, libcst.Module] | Entry:
     """Return the bytes and the parsed module of ``path``, or a ``PARSE`` entry."""
     try:
@@ -574,7 +567,7 @@ def run(
     entries are ``edit`` and no file is written, as with ``dry_run``; otherwise they are ``review`` and the files are
     written unless ``dry_run``. Files are read and written as bytes, so their encoding and line endings are kept.
     """
-    report = Report()
+    report = Report(root=root)
     diffs: dict[Path, str] = {}
     pending: dict[Path, bytes] = {}
     hooks: list[Entry] = []
@@ -593,7 +586,7 @@ def run(
         after = rewritten.code
         data = after.encode(rewritten.encoding)
         if data != source:
-            diffs[path] = _unified_diff(module.code, after, _relative(path, root))
+            diffs[path] = _unified_diff(module.code, after, display_path(path, root))
             pending[path] = data
     blocked = bool(hooks) and not allow_query_hooks
     report.extend(dataclasses.replace(e, severity="edit") if blocked else e for e in hooks)

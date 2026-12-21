@@ -142,3 +142,21 @@ def test_recorder_errors_reported() -> None:
     assert (entry.code, entry.severity) == ("LZ014", "review")
     assert "ValueError: boom" in entry.message
     assert f"{SHELF_LOADS} times" in entry.message
+
+
+def test_recorded_absolute_call_sites_line_up_with_static_paths(lazy_project: Path) -> None:
+    """Absolute recorded call sites are rendered relative to the root, as the static entries are."""
+    root = lazy_project.resolve()
+    rels, static = analyse(ProjectIndex.build([lazy_project / "src"], root=lazy_project))
+    call_site = str(root / "tests" / "test_books.py")
+    recorded = [
+        _relationship("app.models.Book", "shelf", FIRST_LINE) | {"path": call_site},
+        _relationship("ext.Other", "x", OTHER_LINE) | {"path": call_site},
+    ]
+    report = merge_recorded(rels, recorded, root=lazy_project)
+    lines = report.to_text().splitlines()
+    assert f"tests/test_books.py:{OTHER_LINE}: LZ011 " in "\n".join(lines)
+    exercised = next(line for line in lines if " LZ010 " in line)
+    assert exercised.startswith("src/app/models.py:")
+    assert exercised.endswith(f"first at tests/test_books.py:{FIRST_LINE}")
+    assert all(line.startswith("src/app/models.py:") for line in static.to_text().splitlines())
