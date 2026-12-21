@@ -141,6 +141,9 @@ class RawFunction:
     scope: Scope
     parameters: list[tuple[ParameterKind, libcst.Param]]
     is_generator: bool = False
+    returned: list[libcst.BaseExpression] = field(default_factory=list)
+    """The values of its ``return`` statements."""
+    yielded: list[libcst.BaseExpression] = field(default_factory=list)
 
 
 @dataclass(eq=False)
@@ -286,9 +289,15 @@ class _Collector(libcst.CSTVisitor):
     def visit_CompFor(self, node: libcst.CompFor) -> None:
         self.scope.inner_names.update(name.value for name in _names(node.target))
 
-    def visit_Yield(self, node: libcst.Yield) -> None:  # noqa: ARG002
+    def visit_Yield(self, node: libcst.Yield) -> None:
         if self.function is not None:
             self.function.is_generator = True
+            if isinstance(node.value, libcst.BaseExpression):
+                self.function.yielded.append(node.value)
+
+    def visit_Return(self, node: libcst.Return) -> None:
+        if self.function is not None and node.value is not None:
+            self.function.returned.append(node.value)
 
     def visit_Global(self, node: libcst.Global) -> None:
         if self.scope is not self.module:

@@ -2,6 +2,7 @@
 
 import json
 import os
+import random
 import subprocess
 import sys
 import time
@@ -20,6 +21,8 @@ SESSION = "sqlalchemy.orm.Session"
 ASYNC_SESSION = "sqlalchemy.ext.asyncio.AsyncSession"
 SESSIONMAKER = "sqlalchemy.orm.sessionmaker"
 CONTEXT = "kwik.crud.context.Context"
+HIERARCHIES = 300
+OPEN_BASES = 0.3
 CHAIN = 40
 CHAIN_SECONDS = 1.0  # quadratic or worse growth takes minutes at this length
 AUTOCRUD = "kwik.crud.autocrud.AutoCRUD"
@@ -560,7 +563,13 @@ def test_bases_that_cannot_be_resolved(tmp_path: Path) -> None:
         assert s.classes[f"app.m.{name}"].bases == [UNKNOWN], name
     assert s.mro("app.m.Mixed") == ["app.m.Mixed", "app.m.Computed", UNKNOWN, "app.m.Mixin"]
     assert s.mro("app.m.Plugin") == ["app.m.Plugin", "vendor.Hook", "app.m.Mixin"]
-    assert s.mro("app.m.Impossible") == ["app.m.Impossible", UNKNOWN]
+    assert s.mro("app.m.Impossible") == [
+        "app.m.Impossible",
+        UNKNOWN,
+        "app.m.Mixin",
+        "app.m.Mixed",
+        "app.m.Computed",
+    ]
     assert s.find_method("app.m.Mixed", "run") is None
     assert s.find_method("app.m.Plugin", "run") is None
     assert s.find_method("app.m.Mixin", "run") == "app.m.Mixin.run"
@@ -669,6 +678,46 @@ def test_a_class_derives_from_its_bases_whatever_an_unknown_base_does_to_the_ord
     assert s.mro("app.m.F")[:2] == ["app.m.F", UNKNOWN]
     assert set(s.mro("app.m.F")) == {"app.m.F", UNKNOWN, *known}
     assert s.mro("app.m.Never") == ["app.m.Never", UNKNOWN]
+
+
+@pytest.mark.parametrize(
+    "bases",
+    [
+        {"Left": "P", "Right": "P", "Open": "make(Right), Left", "First": "Open, Right", "Second": "Right, Left"},
+        {"A": "P", "First": "A, Made, P", "Second": "A, Made"},
+    ],
+)
+def test_a_class_without_a_proven_order_still_derives_from_its_bases(tmp_path: Path, bases: dict[str, str]) -> None:
+    """The bases a class names are its bases, also when an unknown one leaves its order open."""
+    classes = "".join(f"class {name}({given}): ...\n" for name, given in bases.items())
+    source = (
+        "from vendor import make\nclass P:\n    def run(self): ...\nMade = make(P)\n"
+        f"{classes}class Last(First, Second): ...\n"
+    )
+    s = project(tmp_path, {"src/app/m.py": source})
+    ancestors = {f"app.m.{name}" for name in ("P", *bases)}
+    assert {name for name in ancestors if s.is_subclass("app.m.Last", name)} == ancestors
+    assert s.mro("app.m.Last")[:2] == ["app.m.Last", UNKNOWN]
+    assert ancestors < set(s.mro("app.m.Last"))
+    assert s.find_method("app.m.Last", "run") is None
+
+
+def test_random_hierarchies_keep_every_named_base(tmp_path: Path) -> None:
+    """``is_subclass`` is the closure of the named bases, whatever the order of the class is."""
+    for seed in range(HIERARCHIES):
+        rng = random.Random(seed)
+        lines, closure = [], {}
+        for number in range(rng.randint(3, 9)):
+            bases = rng.sample(sorted(closure), min(len(closure), rng.randint(0, 3)))
+            listed = list(bases)
+            if rng.random() < OPEN_BASES:
+                listed.insert(rng.randint(0, len(listed)), rng.choice(["make()", f"make({(bases or ['1'])[0]})"]))
+            lines.append(f"class Cls{number}({', '.join(listed)}): ...\n")
+            closure[f"Cls{number}"] = {f"Cls{number}", *bases, *(name for base in bases for name in closure[base])}
+        s = project(tmp_path, {"src/app/m.py": "from vendor import make\n" + "".join(lines)})
+        for cls, expected in closure.items():
+            found = {name for name in closure if s.is_subclass(f"app.m.{cls}", f"app.m.{name}")}
+            assert found == expected, (seed, cls, lines)
 
 
 def test_a_base_made_by_a_call_is_as_unknown_as_the_call(tmp_path: Path) -> None:

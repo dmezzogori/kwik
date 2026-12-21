@@ -133,5 +133,11 @@ CONTEXT_NAMES = frozenset({"ctx", "context"})
 SYNC_FIXTURES = frozenset({"sync_session", "sync_engine"})
 """The fixtures of kwik that stay sync in 2.0."""
 
+RUN_SYNC = "run_sync"
+"""The method of ``AsyncSession`` and ``AsyncConnection`` that calls a function with their sync counterpart."""
+
+THREAD_RUN_SYNC = "anyio.to_thread.run_sync"
+"""A function of the same name that runs another one in a thread."""
+
 APP_SESSION_FACTORY = ("state", "SessionLocal")
 """The attributes that lead from the FastAPI application to the session factory ``Kwik`` creates."""

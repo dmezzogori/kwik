@@ -63,6 +63,7 @@ LOCAL = "<local>"
 
 ANY_FIXTURE = "*"
 """Stands for a fixture whose name is not a literal: it may have any name."""
+KWIK = "kwik."
 PARAMETRIZE = "pytest.mark.parametrize"
 PATCHES = {"unittest.mock.patch": 1, "unittest.mock.patch.object": 2}
 """Decorators that pass a mock as the first free argument, with the position of the argument that prevents it."""
@@ -205,9 +206,10 @@ class Inference:
         self._solvers = {level: Solver() for level in (NAMES, TYPES, EVERYTHING)}
         self._definitions = {level: Solver() for level in (NAMES, TYPES, EVERYTHING)}
         self._orders: dict[str, list[str]] = {}
+        self._ancestors_of: dict[str, dict[str, None]] = {}
         self._bases_of: dict[str, tuple[str, ...]] = {}
         self._given: dict[RawFunction, frozenset[str]] = {}
-        self._fixtures: frozenset[str] | None = None
+        self._fixtures: dict[str, list[RawFunction | None]] | None = None
         self._star_names: dict[str, frozenset[str]] = {}
         self._exported: dict[tuple[str | None, str], frozenset[str]] = {}
         self._open: dict[str | None, bool] = {}
@@ -261,8 +263,8 @@ class Inference:
         return [UNKNOWN if is_unknown(name) else name for name in self._order(cls)]
 
     def is_subclass(self, cls: str, base: str) -> bool:
-        """Return whether ``cls`` is known to be ``base`` or to derive from it."""
-        return base in self._order(cls)
+        """Return whether ``cls`` is known to be ``base`` or to derive from it, whatever its resolution order is."""
+        return base == cls or base in self._ancestors(cls)
 
     def find_method(self, cls: str, name: str, *, after: str | None = None) -> str | None:
         """
@@ -288,9 +290,10 @@ class Inference:
         """Return the class of the attribute ``name`` of the instances of ``cls``."""
         return self._attribute_type(cls, name) or None
 
-    def is_variable(self, name: str) -> bool:
-        """Tell whether ``name`` is a variable of a module or class of the project."""
-        return self._variable(name) is not None
+    def variable_bindings(self, name: str | None) -> Sequence[Binding]:
+        """Return the bindings of a module or class variable of the project, none for any other name."""
+        variable = self._variable(name or "")
+        return [] if variable is None else variable[0].bindings[variable[1]]
 
     def bindings_of(self, name: str, scope: Scope) -> tuple[Scope, Sequence[Binding]] | None:
         """Return the scope whose binding of ``name`` the code of ``scope`` sees, with its bindings of the name."""
@@ -937,14 +940,14 @@ class Inference:
             case libcst.Name(value="None"):
                 return NOTHING
             case libcst.BinaryOperation(left=left, operator=libcst.BitOr(), right=right):
-                return join(self._annotated(part, scope, follow=follow) for part in (left, right))
+                return self._union([self._annotated(part, scope, follow=follow) for part in (left, right)])
             case libcst.Subscript(value=value):
                 form = self._path(value, scope)
                 arguments = _elements(node)
                 if form in WRAPPERS and arguments:
                     return self._annotated(arguments[0], scope, follow=follow)
                 if form in UNIONS:
-                    return join(self._annotated(argument, scope, follow=follow) for argument in arguments)
+                    return self._union([self._annotated(argument, scope, follow=follow) for argument in arguments])
                 if form == names.MAPPED:
                     return None  # what the class gives; only an instance gives the value
                 class_ = self._named_class(value, scope, follow=True)
@@ -955,6 +958,15 @@ class Inference:
                 return class_ if follow else form
             case _:
                 return self._named_class(node, scope, follow=follow)
+
+    def _union(self, classes: list[str | None]) -> str | None:
+        """Return the class all the parts of a union are; aliases of one class of kwik are that class."""
+        found = join(classes)
+        return (
+            join(None if cls is None else self._class_aliases.get(cls, cls) for cls in classes)
+            if found is None
+            else found
+        )
 
     def _mapped(self, node: libcst.BaseExpression, scope: Scope) -> str | None:
         """Return the class of ``X`` in ``Mapped[X]``; that of a collection, as in ``Mapped[list[X]]``, is unknown."""
@@ -1052,25 +1064,40 @@ class Inference:
         if self._level != EVERYTHING or spec is None or name not in self._fixture_parameters(raw):
             return None
         # A fixture of the project may replace kwik's for this test: the fixture graph decides that.
-        return None if {name, ANY_FIXTURE} & self._project_fixtures() else self._manifest_type(spec.type)
+        return None if {name, ANY_FIXTURE} & self._project_fixtures().keys() else self._manifest_type(spec.type)
 
-    def _project_fixtures(self) -> frozenset[str]:
-        """Return the names of the fixtures the project defines, anywhere."""
+    def fixtures_for(self, function: RawFunction, name: str) -> Sequence[RawFunction | None]:
+        """
+        Return the fixtures of the project that may fill the parameter ``name`` of a test or fixture.
+
+        None stands for one whose function is not known. The fixtures of kwik are in the manifest, also when kwik itself
+        is the project.
+        """
+        if name not in self._fixture_parameters(function):
+            return []
+        fixtures = self._project_fixtures()
+        found = [*fixtures.get(name, []), *fixtures.get(ANY_FIXTURE, [])]
+        return [raw for raw in found if raw is None or not raw.scope.module.startswith(KWIK)]
+
+    def _project_fixtures(self) -> dict[str, list[RawFunction | None]]:
+        """Return the functions of the fixtures the project defines, anywhere, by fixture name."""
         if self._fixtures is None:
-            self._fixtures = frozenset(self._at(TYPES, self._find_fixtures))
+            self._fixtures = self._at(TYPES, self._find_fixtures)
         return self._fixtures
 
-    def _find_fixtures(self) -> set[str]:
-        found: set[str] = set()
+    def _find_fixtures(self) -> dict[str, list[RawFunction | None]]:
+        found: dict[str, list[RawFunction | None]] = {}
         for module in self._collected.values():
             for raw in module.functions:
                 for decorator in raw.node.decorators:
-                    found |= self._registered(decorator.decorator, raw.node.name.value, raw.enclosing)
+                    for fixture in self._registered(decorator.decorator, raw.node.name.value, raw.enclosing):
+                        found.setdefault(fixture, []).append(raw)
             for scope in (module.scope, *(cls.scope for cls in module.classes)):
                 for name, bindings in scope.bindings.items():
                     for binding in bindings:
                         if isinstance(binding, Assigned) and isinstance(binding.value, libcst.Call):
-                            found |= self._registered(binding.value, name, binding.scope)
+                            for fixture in self._registered(binding.value, name, binding.scope):
+                                found.setdefault(fixture, []).append(None)
         return found
 
     def _registered(self, marker: libcst.BaseExpression, name: str, scope: Scope) -> set[str]:
@@ -1193,12 +1220,26 @@ class Inference:
             if certain < len(merged) and not is_unknown(merged[certain]):
                 merged.insert(certain, f"{UNKNOWN}{cls}")
             return merged
-        # The unknowns between known classes stand for places, not for classes: two orders may put them differently.
-        places = {f"{UNKNOWN}{name}" for sequence in sequences for name in sequence}
-        if places.isdisjoint(name for sequence in sequences for name in sequence):
+        # An unknown base takes one place in the order of each class, and two such orders may not fit together.
+        ancestors = self._ancestors(cls)
+        if not any(map(self._may_derive_from_any, ancestors)):
             return None
-        merged = _merge([[name for name in sequence if name not in places] for sequence in sequences])
-        return None if merged is None else [f"{UNKNOWN}{cls}", *merged]
+        return [f"{UNKNOWN}{cls}", *(name for name in ancestors if not is_unknown(name))]
+
+    def _ancestors(self, cls: str) -> dict[str, None]:
+        """Return what a class derives from, directly or not, in the order it is reached."""
+        if cls not in self._ancestors_of:
+            found: dict[str, None] = {}
+            pending = [cls]
+            while pending:
+                current = pending.pop()
+                # Which bases a class defined twice has is not known.
+                bases = () if current in self._ambiguous else self._bases(current)
+                new = [base for base in bases if base not in found]
+                found.update(dict.fromkeys(new))
+                pending += reversed(new)
+            self._ancestors_of[cls] = found
+        return self._ancestors_of[cls]
 
     def _may_derive_from_any(self, name: str) -> bool:
         """Tell whether a base is one that cannot be named, or the result of a call that may return any class."""
@@ -1214,16 +1255,7 @@ class Inference:
         return False
 
     def _derives_from_itself(self, cls: str) -> bool:
-        seen: set[str] = set()
-        pending = [*self._bases(cls)]
-        while pending:
-            base = pending.pop()
-            if base == cls:
-                return True
-            if base not in seen:
-                seen.add(base)
-                pending += self._bases(base)
-        return False
+        return cls in self._ancestors(cls)
 
     # Decorators.
 

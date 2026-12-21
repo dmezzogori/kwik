@@ -8,19 +8,20 @@ counts only when it is in one of the tables. Everything that is not proven is ``
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.inference import UNKNOWN, WITHOUT_MEMBERS
+from kwik_migrate.convert.inference import WITHOUT_MEMBERS
 from kwik_migrate.convert.origins import SYNC
+from kwik_migrate.convert.scopes import Received
 from kwik_migrate.convert.symbols import FunctionInfo
 
 if TYPE_CHECKING:
     from kwik_migrate.convert.manifest import Manifest
-    from kwik_migrate.convert.scopes import Scope
+    from kwik_migrate.convert.scopes import Binding, Scope
     from kwik_migrate.convert.symbols import ClassInfo, SymbolIndex
 
 TargetKind = Literal["kwik", "project", "session_awaitable", "session_sync", "session_unknown"]
@@ -38,9 +39,7 @@ CONVERTED_OWNERS: dict[str, Owner] = {
 }
 """The async class that takes the place of each sync one."""
 
-UNTYPED = frozenset({None, "typing.Any", "typing_extensions.Any", "builtins.object"})
-"""The types that say nothing of a value."""
-
+PROTOCOLS = frozenset({"typing.Protocol", "typing_extensions.Protocol"})
 OVERLOADS = frozenset({"typing.overload", "typing_extensions.overload"})
 TRANSPARENT_DECORATORS = frozenset(
     {
@@ -63,11 +62,15 @@ class Resolved:
     ``target`` is the qualified name of a function, method or class, for the kinds ``project`` and ``kwik``; for the
     others it is the name of the method, and ``owner`` the SQLAlchemy class that defines it. A method of an object that
     stays sync is ``session_sync`` without an owner.
+
+    ``needs_factory`` holds the calls of kwik's sync factories (``create_engine``, ``create_session``,
+    ``session_scope`` ...) that give the object of a method: it is async only once each of them is rewritten.
     """
 
     target: str
     kind: TargetKind
     owner: Owner | None = field(default=None, compare=False)
+    needs_factory: tuple[libcst.Call, ...] = field(default=(), compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -110,6 +113,35 @@ def resolve_call(
     return Unresolved(None)
 
 
+def run_sync_callback(
+    call: libcst.Call, *, module: str, function: FunctionInfo | ClassInfo | None, symbols: SymbolIndex
+) -> str | libcst.Lambda | None:
+    """
+    Return the function ``call`` makes a session or connection run with its sync counterpart, None for another call.
+
+    It is the qualified name of a function of the project, also inside ``functools.partial``, or a lambda. The receiver
+    of ``run_sync`` need not be proven to be a session: only the function of AnyIO is another one.
+    """
+    scope = symbols.module_scopes[module] if function is None else function.scope
+    func = call.func
+    if not isinstance(func, libcst.Attribute) or func.attr.value != names.RUN_SYNC:
+        return None
+    if symbols.resolve(func, scope) == names.THREAD_RUN_SYNC:
+        return None
+    given: libcst.BaseExpression = call
+    while isinstance(given, libcst.Call):
+        if given is not call and symbols.resolve(given.func, scope) != "functools.partial":
+            return None
+        first = next((arg for arg in given.args if arg.keyword is None or arg.keyword.value == "fn"), None)
+        if first is None or first.star:
+            return None
+        given = first.value
+    if isinstance(given, libcst.Lambda):
+        return given
+    name = symbols.resolve(given, scope)
+    return name if name in symbols.functions else None
+
+
 def _is_class(name: str | None, symbols: SymbolIndex, manifest: Manifest) -> bool:
     symbol = manifest.symbols.get(name or "")
     return name in symbols.classes or (symbol is not None and symbol.kind == "class")
@@ -131,7 +163,8 @@ def _attribute_target(
     origin = symbols.origins.of(func.value, scope)
     if origin == SYNC:
         return Resolved(method, "session_sync")
-    return None if origin is None else _session_method(method, owner, manifest)
+    found = None if origin is None else _session_method(method, owner, manifest)
+    return found and replace(found, needs_factory=symbols.origins.factories(func.value, scope))
 
 
 # -- definitions -----------------------------------------------------------------------------------------------
@@ -139,17 +172,16 @@ def _attribute_target(
 
 def _definition(name: str | None, symbols: SymbolIndex, manifest: Manifest) -> Resolved | None:
     """Return the target a qualified name is, None when it names no function, method or class that is known."""
-    if name is None or symbols.is_variable(name):
+    if name is None:
         return None
     if name in symbols.functions:
-        return Resolved(name, "project") if _is_certain(name, symbols) else None
+        return Resolved(name, "project") if _is_certain(name, symbols) and not _is_stub(name, symbols) else None
     if name in symbols.classes:
         # Creating an instance runs ``__init__``; a class that does not define it runs nothing of the project.
-        init = symbols.find_method(name, "__init__")
-        return _definition(init, symbols, manifest) if init in symbols.functions else None
+        return _definition(symbols.find_method(name, "__init__"), symbols, manifest)
     owner, _, method = name.rpartition(".")
     if owner in symbols.classes or owner in symbols.module_scopes:
-        return None  # kwik itself is converted, and does not define the name
+        return None  # a variable, or kwik itself is converted and does not define the name
     symbol = manifest.symbols.get(name)
     if symbol is not None:
         return Resolved(symbol.name, "kwik") if symbol.kind in {"function", "method", "class"} else None
@@ -175,6 +207,12 @@ def _is_certain(name: str, symbols: SymbolIndex) -> bool:
     return bool(definitions) and all(
         isinstance(info, FunctionInfo) and info.is_async and not info.is_generator for info in definitions
     )
+
+
+def _is_stub(name: str, symbols: SymbolIndex) -> bool:
+    """Tell whether a function is a method of a protocol: what runs is a method of a class that may not name it."""
+    cls = symbols.classes.get(symbols.functions[name].class_name or "")
+    return cls is not None and not PROTOCOLS.isdisjoint(cls.bases)
 
 
 def _is_transparent(decorator: str, symbols: SymbolIndex) -> bool:
@@ -216,14 +254,25 @@ def _next_method(method: str, scope: Scope, symbols: SymbolIndex, manifest: Mani
 
 
 def _is_context_session(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> bool:
-    """Tell whether ``node`` is ``ctx.session`` or ``context.session``, for a variable nothing else is known of."""
+    """Tell whether ``node`` is ``ctx.session`` or ``context.session``, for a parameter that only has its name."""
     match node:
         case libcst.Attribute(value=libcst.Name(value=name) as holder, attr=libcst.Name(value="session")):
-            if name not in names.CONTEXT_NAMES or symbols.type_of(holder, scope) not in UNTYPED:
+            if name not in names.CONTEXT_NAMES or symbols.type_of(holder, scope) is not None:
                 return False
-            definition = symbols.lookup(name, scope)
-            return definition is None or symbols.is_variable(definition)
+            _, bindings = symbols.bindings_of(name, scope) or (None, [])
+            return (
+                bool(bindings)
+                and all(map(_is_bare_parameter, bindings))
+                and not symbols.origins.holds_sync(holder, scope)
+            )
     return False
+
+
+def _is_bare_parameter(binding: Binding) -> bool:
+    if not isinstance(binding, Received):
+        return False
+    kind, param = binding.function.parameters[binding.position]
+    return param.annotation is None and not kind.startswith("var_")
 
 
 def _async_owner(cls: str, method: str, symbols: SymbolIndex, *, after: str | None = None) -> Owner | None:
@@ -236,7 +285,7 @@ def _async_owner(cls: str, method: str, symbols: SymbolIndex, *, after: str | No
         if info is not None:
             if method in info.scope.bindings or method in info.attributes or method in info.unknown_attributes:
                 return None
-        elif current == UNKNOWN or (current not in symbols.manifest.symbols and current not in WITHOUT_MEMBERS):
+        elif current not in symbols.manifest.symbols and current not in WITHOUT_MEMBERS:
             return None
     return None
 
