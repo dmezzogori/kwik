@@ -36,12 +36,13 @@ class Entry:
     message: str
     fix: str | None = None
     severity: Severity = "review"
+    family: str | None = None
 
-    def _key(self) -> tuple[str, int, str, str, str, str]:
-        return (str(self.path), self.line, self.code, self.message, self.severity, self.fix or "")
+    def _key(self) -> tuple[str, int, str, str, str, str, str]:
+        return (str(self.path), self.line, self.code, self.message, self.severity, self.fix or "", self.family or "")
 
     def __lt__(self, other: object) -> bool:
-        """Order by ``(path, line, code, message, severity, fix)``."""
+        """Order by ``(path, line, code, message, severity, fix, family)``."""
         if not isinstance(other, Entry):
             return NotImplemented
         return self._key() < other._key()
@@ -55,6 +56,7 @@ class Entry:
             "message": self.message,
             "fix": self.fix,
             "severity": self.severity,
+            "family": self.family,
         }
 
 

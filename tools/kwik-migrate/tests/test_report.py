@@ -66,3 +66,15 @@ def test_counts_by_severity_matches_path_components(tmp_path: Path) -> None:
 def test_json_ends_with_a_newline() -> None:
     """The JSON rendering ends with a newline, as the text rendering does."""
     assert Report().to_json().endswith("}\n")
+
+
+def test_family_is_part_of_the_order_and_of_the_json(tmp_path: Path) -> None:
+    """An entry without a family renders it as null; the family orders entries that differ in nothing else."""
+    path = tmp_path / "m.py"
+    plain = Entry("QY011", path, CHAIN_LINE, "reason")
+    tagged = Entry("QY011", path, CHAIN_LINE, "reason", family="test")
+    report = Report()
+    report.extend([tagged, plain])
+    assert report.entries == [plain, tagged]
+    assert [e["family"] for e in json.loads(report.to_json())["entries"]] == [None, "test"]
+    assert report.to_text() == f"{path.as_posix()}:{CHAIN_LINE}: QY011 reason\n" * 2

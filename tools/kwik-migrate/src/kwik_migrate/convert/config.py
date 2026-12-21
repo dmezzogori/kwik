@@ -1,0 +1,142 @@
+"""Configuration of the conversion: ``[tool.kwik-migrate]`` of the project and the options of the command line."""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from kwik_migrate.convert.manifest import Manifest
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+
+SECTION = "kwik-migrate"
+
+# Calls that block the event loop, as dotted prefixes of their targets. Every blocking symbol of the manifest is added.
+DEFAULT_BLOCKING_MODULES = (
+    "time.sleep",
+    "builtins.open",
+    "subprocess",
+    "socket",
+    "smtplib",
+    "ftplib",
+    "urllib.request",
+    "requests",
+    "urllib3",
+    "httpx.Client",
+    "redis.Redis",
+    "redis.StrictRedis",
+    "bcrypt",
+    "passlib",
+)
+DEFAULT_EXCLUDE = ("alembic/**", "**/alembic/**")
+
+STRING_KEYS = ("tests_path", "runner")
+LIST_KEYS = ("keep_sync", "async_roots", "stores", "blocking_modules", "exclude", "manifest_overlays")
+
+
+def _check(values: Mapping[str, object], where: str) -> None:
+    if unknown := values.keys() - {*STRING_KEYS, *LIST_KEYS}:
+        msg = f"{where}: unknown key(s): {', '.join(sorted(unknown))}"
+        raise ValueError(msg)
+    for key, value in values.items():
+        if key in STRING_KEYS:
+            if not isinstance(value, str):
+                msg = f"{where}: {key} must be a string"
+                raise ValueError(msg)
+            continue
+        item_types = (str, Path) if key == "manifest_overlays" else str
+        if not isinstance(value, list | tuple) or not all(isinstance(item, item_types) for item in value):
+            msg = f"{where}: {key} must be a list of strings"
+            raise ValueError(msg)
+
+
+def _read_section(path: Path) -> dict[str, Any]:
+    """Return ``[tool.kwik-migrate]`` of a ``pyproject.toml``; empty when the file or the table is missing."""
+    if not path.is_file():
+        return {}
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        msg = f"{path}: cannot read the configuration: {exc}"
+        raise ValueError(msg) from exc
+    tool = data.get("tool")
+    section = tool.get(SECTION, {}) if isinstance(tool, dict) else {}
+    if not isinstance(section, dict):
+        msg = f"{path}: tool.{SECTION} must be a table"
+        raise ValueError(msg)  # noqa: TRY004
+    _check(section, f"{path}: [tool.{SECTION}]")
+    return section
+
+
+def _unique(*groups: Iterable[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(item for group in groups for item in group))
+
+
+def _matches(entries: Iterable[str], qualified_name: str) -> bool:
+    """Match a module entry with the module and everything inside it, a ``module:function`` entry with the function."""
+    for entry in entries:
+        module, colon, function = entry.partition(":")
+        if colon:
+            if qualified_name == f"{module}.{function}":
+                return True
+        elif qualified_name == entry or qualified_name.startswith(f"{entry}."):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class Config:
+    """The settings of a conversion."""
+
+    root: Path
+    tests_path: str = "tests"
+    keep_sync: tuple[str, ...] = ()
+    async_roots: tuple[str, ...] = ()
+    stores: tuple[str, ...] = ()
+    runner: str | None = None
+    blocking_modules: tuple[str, ...] = DEFAULT_BLOCKING_MODULES
+    exclude: tuple[str, ...] = DEFAULT_EXCLUDE
+    manifest_overlays: list[Path] = field(default_factory=list)
+
+    @classmethod
+    def load(cls, root: Path, overrides: Mapping[str, object] | None = None) -> Config:
+        """
+        Read the configuration of the project at ``root``, then apply ``overrides``.
+
+        ``overrides`` takes the keys of the file; a value of None is ignored. A list extends the file's list, which
+        extends the default; a single value replaces it. Overlay paths of the file are relative to ``root``, those of
+        ``overrides`` are used as given.
+
+        Raises:
+            ValueError: If the configuration or a manifest overlay cannot be read or is invalid.
+
+        """
+        section = _read_section(root / "pyproject.toml")
+        given = {key: value for key, value in (overrides or {}).items() if value is not None}
+        _check(given, "overrides")
+        lists: dict[str, list[Any]] = {key: [*section.get(key, ()), *given.get(key, ())] for key in LIST_KEYS}
+        overlays = [root / item for item in section.get("manifest_overlays", ())]
+        overlays += [Path(item) for item in given.get("manifest_overlays", ())]
+        symbols = Manifest.load(overlays=overlays).symbols
+        blocking = sorted(name for name, symbol in symbols.items() if symbol.blocking)
+        return cls(
+            root=root,
+            keep_sync=_unique(lists["keep_sync"]),
+            async_roots=_unique(lists["async_roots"]),
+            stores=_unique(lists["stores"]),
+            blocking_modules=_unique(DEFAULT_BLOCKING_MODULES, blocking, lists["blocking_modules"]),
+            exclude=_unique(DEFAULT_EXCLUDE, lists["exclude"]),
+            manifest_overlays=overlays,
+            **{key: (section | given)[key] for key in STRING_KEYS if key in section | given},
+        )
+
+    def matches_keep_sync(self, qualified_name: str) -> bool:
+        """Return whether the function ``qualified_name`` is configured to stay synchronous."""
+        return _matches(self.keep_sync, qualified_name)
+
+    def matches_async_root(self, qualified_name: str) -> bool:
+        """Return whether the function ``qualified_name`` is configured to run in the event loop."""
+        return _matches(self.async_roots, qualified_name)
