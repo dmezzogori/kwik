@@ -1,9 +1,7 @@
 """
-The synchronous seed of the admin and regular users, shared by every version of the testing fixtures.
+The synchronous seed of the admin user; the synchronous fixtures export it as ``seed_admin_user``.
 
-The synchronous fixtures export the admin seed as ``kwik.testing.fixtures.seed_admin_user``; the asynchronous ones run
-both seeds through ``AsyncSession.run_sync`` to seed their database. The CRUD objects are imported from their own
-modules, which the 2.0 CRUD package does not replace yet.
+The CRUD objects are imported from their own modules, which the 2.0 CRUD package does not replace yet.
 """
 
 from __future__ import annotations
@@ -91,18 +89,3 @@ def seed_admin_user(*, session: Session, settings: BaseKwikSettings) -> User:
 
     session.refresh(admin_user)
     return admin_user
-
-
-def seed_regular_user(*, session: Session, email: str) -> User:
-    """Create an active regular user without roles, with the email ``email``. Idempotent."""
-    return crud_users.create_if_not_exist(
-        obj_in=UserRegistration(
-            name="regular",
-            surname="user",
-            email=email,
-            password="regularpassword123",  # noqa: S106 - a test user's password
-            is_active=True,
-        ),
-        context=Context(session=session, user=None),
-        filters={"email": email},
-    )

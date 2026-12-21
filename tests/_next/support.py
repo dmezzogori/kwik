@@ -8,6 +8,8 @@ to a select of whole `ApiKey` rows, since that relationship stays joined in 2.0.
 installs the listener on every session, and it acts only on sessions bound to a database whose port is in
 `_TEST_DATABASE_PORTS`, which the database fixtures fill.
 
+`inactive_user` is a deactivated user, added to the test's session by `user_factory`.
+
 `count_statements` counts the statements a test sends to the database through the `session` fixture's connection,
 leaving out the refresh statements (see `is_refresh`) and SAVEPOINT control.
 
@@ -37,9 +39,10 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import ORMExecuteState
 
+    from kwik._next.testing.fixtures.factories import UserFactory
     from kwik.database import KwikAsyncSession
 
-__all__ = ["count_statements", "kwik_lazy_raise"]
+__all__ = ["count_statements", "inactive_user", "kwik_lazy_raise"]
 
 _ORM_EXECUTE = "do_orm_execute"
 _BEFORE_CURSOR_EXECUTE = "before_cursor_execute"
@@ -47,6 +50,8 @@ _BEFORE_CURSOR_EXECUTE = "before_cursor_execute"
 REFRESH_OPTION = "kwik_refresh"
 # Transaction control the rolled-back `session` emits on its own, lazily and around each commit; not counted.
 _TRANSACTION_CONTROL_PREFIXES = ("SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT")
+INACTIVE_EMAIL = "inactive-user@example.com"
+INACTIVE_PASSWORD = "inactivepassword123"
 
 
 async def admin_id(session: AsyncSession) -> int:
@@ -130,3 +135,14 @@ def count_statements(session: KwikAsyncSession) -> Generator[Callable[[], int], 
         yield lambda: len(statements)
     finally:
         event.remove(connection, _BEFORE_CURSOR_EXECUTE, capture)
+
+
+@pytest.fixture
+async def inactive_user(user_factory: UserFactory) -> User:
+    """Return a deactivated user, flushed in the test's session, with a password of its own."""
+    return await user_factory(
+        name="inactive",
+        email=INACTIVE_EMAIL,
+        password=INACTIVE_PASSWORD,
+        is_active=False,
+    )

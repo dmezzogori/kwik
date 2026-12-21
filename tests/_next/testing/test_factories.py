@@ -1,0 +1,192 @@
+"""Tests for factory fixtures in kwik.testing.fixtures.factories."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import pytest
+from sqlalchemy import func, select
+
+from kwik._security_core import check_password
+from kwik.core.enum import Permissions
+from kwik.models import Role, RolePermission, User, UserRole
+
+if TYPE_CHECKING:
+    from kwik._next.crud import UserCtx
+    from kwik._next.testing.fixtures.factories import PermissionFactory, RoleFactory, UserFactory
+
+DEFAULT_PASSWORD = "testpassword123"
+ADMIN_ROLE = "admin"
+
+
+class TestUserFactory:
+    """Test the user_factory fixture functionality."""
+
+    async def test_user_factory_basic_creation(
+        self,
+        user_factory: UserFactory,
+    ) -> None:
+        """Test basic user creation with default parameters."""
+        _user = await user_factory()
+
+        assert _user.name == "testuser"
+        assert _user.surname == "testsurname"
+        assert _user.email == "testuser@test.com"
+        assert _user.is_active is True
+
+    async def test_user_factory_custom_parameters(
+        self,
+        user_factory: UserFactory,
+    ) -> None:
+        """Test user creation with custom parameters."""
+        _user = await user_factory(
+            name="john",
+            surname="doe",
+            email="john.doe@custom.com",
+            password="custompass123",
+            is_active=False,
+        )
+
+        assert _user.name == "john"
+        assert _user.surname == "doe"
+        assert _user.email == "john.doe@custom.com"
+        assert _user.is_active is False
+
+    async def test_user_factory_email_auto_generation(
+        self,
+        user_factory: UserFactory,
+    ) -> None:
+        """Test automatic email generation when email is None."""
+        _user = await user_factory(name="alice", email=None)
+
+        assert _user.name == "alice"
+        assert _user.email == "alice@test.com"
+
+    async def test_user_factory_admin_context_path(
+        self,
+        user_factory: UserFactory,
+        admin_context: UserCtx,
+    ) -> None:
+        """
+        Test that admin context is used when creating admin users or users with roles.
+
+        An admin user gets a new `admin` role holding every built-in permission, created and assigned by the admin of
+        `admin_context`, in its session.
+        """
+        _user = await user_factory(name="testadmin", admin=True)
+
+        # The user has the defaults the factory passes on
+        assert _user.surname == "testsurname"
+        assert _user.email == "testadmin@test.com"
+        assert _user.is_active is True
+        assert await check_password(DEFAULT_PASSWORD, _user.hashed_password)
+        assert _user in admin_context.session
+
+        # Its role was created and assigned by the admin of `admin_context`, with every permission
+        assert [role.name for role in _user.roles] == [ADMIN_ROLE]
+        role = _user.roles[0]
+        assert role.creator_user_id == admin_context.user.id
+        assert {permission.name for permission in role.permissions} == {member.value for member in Permissions}
+        link_creators = await admin_context.session.scalars(
+            select(UserRole.creator_user_id).where(UserRole.user_id == _user.id)
+        )
+        assert link_creators.all() == [admin_context.user.id]
+
+    async def test_user_factory_roles_context_path(
+        self,
+        user_factory: UserFactory,
+        admin_context: UserCtx,
+    ) -> None:
+        """
+        Test that admin context is used when creating users with roles.
+
+        The factory assigns only the roles it creates itself, so a role it did not create is refused by name, as the
+        1.x factory refuses it.
+        """
+        with pytest.raises(ValueError, match="Role 'editor' not found for user 'roleduser'"):
+            await user_factory(name="roleduser", roles=["editor", "viewer"])
+
+        # The user itself was created, in the session of `admin_context`, before the role was looked up
+        created = await admin_context.session.scalar(select(User).where(User.email == "roleduser@test.com"))
+        assert created is not None
+
+    async def test_user_factory_no_admin_context_path(
+        self,
+        user_factory: UserFactory,
+        admin_context: UserCtx,
+    ) -> None:
+        """
+        Test that no-user context is used for regular users without admin or roles.
+
+        The user is created in the session of `admin_context`, and nothing else is: no role and no assignment.
+        """
+        roles_before = await admin_context.session.scalar(select(func.count(Role.id)))
+
+        _user = await user_factory(name="regularuser", admin=False, roles=None)
+
+        assert _user in admin_context.session
+        assert _user.roles == []
+        assert await admin_context.session.scalar(select(func.count(Role.id))) == roles_before
+        assignments = await admin_context.session.scalar(
+            select(func.count(UserRole.id)).where(UserRole.user_id == _user.id)
+        )
+        assert assignments == 0
+
+
+class TestRoleFactory:
+    """Test the role_factory fixture functionality."""
+
+    async def test_role_factory_basic_creation(
+        self,
+        role_factory: RoleFactory,
+    ) -> None:
+        """Test basic role creation with default parameters."""
+        _role = await role_factory()
+
+        assert _role.name == "test_role"
+        assert _role.is_active is True
+
+    async def test_role_factory_custom_parameters(
+        self,
+        role_factory: RoleFactory,
+        admin_context: UserCtx,
+    ) -> None:
+        """Test role creation with custom parameters."""
+        _role = await role_factory(
+            name="editor",
+            is_active=False,
+            permissions=["posts:read", "posts:write"],
+        )
+
+        assert _role.name == "editor"
+        assert _role.is_active is False
+        assert sorted(permission.name for permission in _role.permissions) == ["posts:read", "posts:write"]
+        assert _role.creator_user_id == admin_context.user.id
+        link_creators = await admin_context.session.scalars(
+            select(RolePermission.creator_user_id).where(RolePermission.role_id == _role.id)
+        )
+        assert set(link_creators.all()) == {admin_context.user.id}
+
+
+class TestPermissionFactory:
+    """Test the permission_factory fixture functionality."""
+
+    async def test_permission_factory_basic_creation(
+        self,
+        permission_factory: PermissionFactory,
+    ) -> None:
+        """Test basic permission creation with default parameters."""
+        _permission = await permission_factory()
+
+        assert _permission.name == "test_permission"
+
+    async def test_permission_factory_custom_name(
+        self,
+        permission_factory: PermissionFactory,
+        admin_context: UserCtx,
+    ) -> None:
+        """Test permission creation with custom name."""
+        _permission = await permission_factory(name="custom:action")
+
+        assert _permission.name == "custom:action"
+        assert _permission.creator_user_id == admin_context.user.id

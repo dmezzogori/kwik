@@ -8,6 +8,7 @@ Database fixtures of the kwik testing plugin.
 - `admin_user`/`regular_user`: users seeded once, returned detached with their roles and the roles' permissions
   loaded.
 - `session`: a `KwikAsyncSession` per test whose work, commits included, is rolled back.
+- `no_user_context`/`admin_context`: CRUD contexts over `session`, without a user and with `admin_user`.
 
 None of them is autouse: the container, the schema and the users are created by the first test that requests them.
 The default `settings` needs Testcontainers and Docker, through `postgres`; a project that uses a running PostgreSQL
@@ -20,24 +21,24 @@ import weakref
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import select
-from sqlalchemy.orm import selectinload
 from testcontainers.community.postgres import PostgresContainer
 
+from kwik._next.crud import Context
 from kwik._next.testing.fixtures.transactions import rolled_back_session
+from kwik._next.testing.seed import seed_admin_user, seed_regular_user
 from kwik.database import async_session_scope, create_async_engine, create_async_session, on_engine_created
-from kwik.models import Base, Role, User
+from kwik.models import Base
 from kwik.settings import BaseKwikSettings
-from kwik.testing._seed_sync import seed_admin_user, seed_regular_user
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator
 
     from sqlalchemy.engine import Engine
-    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
-    from sqlalchemy.orm import Session
+    from sqlalchemy.ext.asyncio import AsyncEngine
 
+    from kwik._next.crud import NoUserCtx, UserCtx
     from kwik.database import KwikAsyncSession
+    from kwik.models import User
 
 # The ports of the test databases the fixtures run against; test-side listeners act only on sessions bound to them.
 _TEST_DATABASE_PORTS: set[int] = set()
@@ -114,27 +115,6 @@ async def kwik_schema(engine: AsyncEngine) -> AsyncGenerator[None, None]:
             await connection.run_sync(Base.metadata.drop_all)
 
 
-def _seed_admin(session: Session, settings: BaseKwikSettings) -> int:
-    """Seed the admin user and its role, and return the user's id."""
-    return seed_admin_user(session=session, settings=settings).id
-
-
-def _seed_regular(session: Session) -> int:
-    """Seed the regular user, and return its id."""
-    return seed_regular_user(session=session, email=_REGULAR_EMAIL).id
-
-
-async def _loaded_user(session: AsyncSession, user_id: int) -> User:
-    """Load the user with its roles and their permissions, replacing whatever the session holds for it."""
-    statement = (
-        select(User)
-        .where(User.id == user_id)
-        .options(selectinload(User.roles).selectinload(Role.permissions))
-        .execution_options(populate_existing=True)
-    )
-    return (await session.scalars(statement)).one()
-
-
 @pytest.fixture(scope="session")
 async def admin_user(
     settings: BaseKwikSettings,
@@ -143,8 +123,7 @@ async def admin_user(
 ) -> User:
     """Seed the admin user, an admin role holding every permission, and their links; idempotent."""
     async with async_session_scope(session=create_async_session(engine), commit=True) as session:
-        user_id = await session.run_sync(_seed_admin, settings)
-        return await _loaded_user(session, user_id)
+        return await seed_admin_user(session=session, settings=settings)
 
 
 @pytest.fixture(scope="session")
@@ -154,8 +133,7 @@ async def regular_user(
 ) -> User:
     """Seed a regular user without roles; idempotent."""
     async with async_session_scope(session=create_async_session(engine), commit=True) as session:
-        user_id = await session.run_sync(_seed_regular)
-        return await _loaded_user(session, user_id)
+        return await seed_regular_user(session=session, email=_REGULAR_EMAIL)
 
 
 @pytest.fixture
@@ -173,3 +151,15 @@ async def session(
     """
     async with rolled_back_session(engine) as session:
         yield session
+
+
+@pytest.fixture
+def no_user_context(session: KwikAsyncSession) -> NoUserCtx:
+    """Context without user for non-privileged CRUD operations."""
+    return Context(session=session, user=None)
+
+
+@pytest.fixture
+def admin_context(session: KwikAsyncSession, admin_user: User) -> UserCtx:
+    """Context with admin user for privileged CRUD operations."""
+    return Context(session=session, user=admin_user)

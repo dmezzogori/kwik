@@ -29,11 +29,6 @@ def _not_ported(name: str) -> FixtureFunctionDefinition:
     return guard
 
 
-no_user_context = _not_ported("no_user_context")
-admin_context = _not_ported("admin_context")
-user_factory = _not_ported("user_factory")
-role_factory = _not_ported("role_factory")
-permission_factory = _not_ported("permission_factory")
 kwik_app = _not_ported("kwik_app")
 auth_store = _not_ported("auth_store")
 client = _not_ported("client")

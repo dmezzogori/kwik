@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from sqlalchemy import func, inspect, select
 from sqlalchemy.exc import InvalidRequestError
 
-from kwik._next.testing.fixtures import bind_app_sessions, core_fixtures, rolled_back_session
+from kwik._next.testing.fixtures import bind_app_sessions, core_fixtures, rolled_back_session, seed_admin_user
 from kwik._next.testing.fixtures.core_fixtures import _TEST_DATABASE_PORTS
 from kwik.core.enum import Permissions
 from kwik.database import KwikAsyncSession, create_async_engine
@@ -115,6 +115,19 @@ async def test_seeded_users(session: KwikAsyncSession, admin_user: User, regular
     assert inspect(regular_user).detached
     assert {permission.name for permission in admin_user.permissions} == {member.value for member in Permissions}
     assert regular_user.roles == []
+
+
+async def test_seed_admin_user_returns_the_existing_admin(
+    session: KwikAsyncSession, settings: BaseKwikSettings, admin_user: User
+) -> None:
+    """Seeding again adds no user: it returns the seeded admin, with its roles and permissions loaded."""
+    users_before = await session.scalar(select(func.count(User.id)))
+
+    seeded = await seed_admin_user(session=session, settings=settings)
+
+    assert seeded.id == admin_user.id
+    assert await session.scalar(select(func.count(User.id))) == users_before
+    assert {permission.name for permission in seeded.permissions} == {member.value for member in Permissions}
 
 
 async def test_lazy_raise_emulation_is_active(session: KwikAsyncSession) -> None:

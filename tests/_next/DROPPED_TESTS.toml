@@ -5,6 +5,7 @@
 # [keep]     1.x test files that run unchanged in 2.0 and so have no port: "tests/<path>/test_x.py" = "reason"
 
 [dropped]
+"tests/crud/test_autocrud_validation.py::TestAutoCRUDValidation::test_private_sort_query_alias_warns_and_delegates" = "the deprecated _sort_query alias is removed in 2.0; test_private_sort_query_alias_is_removed checks it is gone"
 
 [remove]
 
