@@ -34,10 +34,10 @@ NEW_NOTES = "new notes"
 CHILD_NAMES = ["first", "second"]
 PARENT_COUNT = 3
 NO_STATEMENTS = 0
-ONE_STATEMENT = 1
 # `get_multi` counts the matching rows, then reads the page.
 PAGE_STATEMENTS = 2
-UPDATE_STATEMENTS = 3
+# `update` with options: the load through `get_if_exist` and its selectin, the UPDATE, the reload and its selectin.
+UPDATE_WITH_OPTIONS_STATEMENTS = 5
 EMPTY_LIMIT = 0
 
 
@@ -67,6 +67,17 @@ class JoinedParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, i
     """CRUD for parents that loads their children with a join."""
 
     select_options: ClassVar[tuple[ExecutableOption, ...]] = (joinedload(Parent.children),)
+
+
+class ScopedParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, int]):
+    """CRUD for parents that scopes its rows by overriding `get_if_exist`: only parents named `PARENT_NAME` exist."""
+
+    async def get_if_exist(self, *, entity_id: int, context: NoUserCtx) -> Parent:
+        """Return the parent with `entity_id` when it is in scope, else raise as for an unknown id."""
+        parent = await super().get_if_exist(entity_id=entity_id, context=context)
+        if parent.name != PARENT_NAME:
+            raise self._missing_entity_error(entity_id)
+        return parent
 
 
 class NotesUpdate(BaseModel):
@@ -313,16 +324,31 @@ async def test_update_sets_a_column_the_options_leave_deferred(context: NoUserCt
     assert await context.session.scalar(select(Parent.notes).where(Parent.id == created.id)) == NEW_NOTES
 
 
-async def test_update_with_options_loads_once(context: NoUserCtx, count_statements: Callable[[], int]) -> None:
-    """`update` on a held object runs the UPDATE and one reload with the options, not a load before it as well."""
+async def test_update_with_options_loads_before_and_after(
+    context: NoUserCtx, count_statements: Callable[[], int]
+) -> None:
+    """`update` on a held object loads it with the options through `get_if_exist`, updates it, and reloads it."""
     crud = LoadedParentCRUD()
     created = await crud.create(obj_in=ParentCreate(name=PARENT_NAME), context=context)
     before = count_statements()
 
     await crud.update(entity_id=created.id, obj_in=ParentUpdate(name=NEW_NAME), context=context)
 
-    # The UPDATE, the reload of the row, and the selectin load of its children.
-    assert count_statements() - before == UPDATE_STATEMENTS
+    assert count_statements() - before == UPDATE_WITH_OPTIONS_STATEMENTS
+
+
+async def test_update_goes_through_an_overriding_get_if_exist(context: NoUserCtx) -> None:
+    """A subclass that scopes its rows by overriding `get_if_exist` scopes `update` too, as it scopes `delete`."""
+    crud = ScopedParentCRUD()
+    in_scope = await _flushed_parent(context.session)
+    out_of_scope = await _flushed_parent(context.session, name=PENDING_NAME)
+
+    updated = await crud.update(entity_id=in_scope.id, obj_in=ParentUpdate(name=NEW_NAME), context=context)
+    assert updated.name == NEW_NAME
+
+    with pytest.raises(EntityNotFoundError):
+        await crud.update(entity_id=out_of_scope.id, obj_in=ParentUpdate(name=NEW_NAME), context=context)
+    assert await context.session.scalar(select(Parent.name).where(Parent.id == out_of_scope.id)) == PENDING_NAME
 
 
 async def test_joined_collection_options_work_on_every_path(context: NoUserCtx) -> None:

@@ -216,7 +216,12 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         filters: dict[str, str],
         raise_on_error: bool = False,
     ) -> ModelType:
-        """Create record if it doesn't exist, or return existing record; either comes with ``select_options`` loaded."""
+        """
+        Create record if it doesn't exist, or return existing record; either comes with ``select_options`` loaded.
+
+        The lookup applies ``select_options`` without ``populate_existing``: a found row that the session already holds
+        gets what the options load and it has not loaded, and keeps the attributes it has loaded as they were.
+        """
         stmt = select(self.model).options(*self.select_options)
         for key, value in filters.items():
             attribute = getattr(self.model, key)
@@ -230,11 +235,14 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         return obj_db
 
     async def update(self, *, entity_id: PkType, obj_in: UpdateSchemaType, context: Ctx) -> ModelType:
-        """Update existing record by entity ID, flush it, and return it reloaded with ``select_options``."""
-        # A plain fetch: the options are applied once, by the reload after the flush.
-        db_obj = await context.session.get(self.model, entity_id)
-        if db_obj is None:
-            raise self._missing_entity_error(entity_id)
+        """
+        Update existing record by entity ID, flush it, and return it reloaded with ``select_options``.
+
+        The record is fetched through ``get_if_exist``, so a subclass that overrides it (to scope the rows, for
+        example) scopes ``update`` too; with ``select_options`` that fetch loads them, before the reload does again.
+        An update that replaces a whole collection needs that collection loaded first: name it in ``select_options``.
+        """
+        db_obj = await self.get_if_exist(entity_id=entity_id, context=context)
         update_data = obj_in.model_dump(exclude_unset=True)
 
         if context.user is not None and self.record_modifier_user_id:
