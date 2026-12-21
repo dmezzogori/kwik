@@ -61,7 +61,7 @@ def test_onupdate_naive_utc_equal_after_reload(session: Session, admin_user: Use
 
     assert in_memory.tzinfo is None
     assert in_memory == role.last_modification_time
-    db_now = session.scalar(text("select now() at time zone 'UTC'"))
+    db_now = session.scalar(text("select clock_timestamp() at time zone 'UTC'"))
     assert abs((db_now - in_memory).total_seconds()) < ONE_SECOND
 
 

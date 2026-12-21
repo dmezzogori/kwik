@@ -6,10 +6,14 @@ from contextlib import asynccontextmanager
 from pprint import pformat
 from typing import TYPE_CHECKING
 
+import anyio
+import anyio.to_thread
 from fastapi import Depends, FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
+from sqlalchemy import create_engine as sqlalchemy_create_engine
 from sqlalchemy import text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.pool import NullPool
 from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
@@ -34,21 +38,45 @@ if TYPE_CHECKING:
 
 
 UTC_TIME_ZONES = frozenset({"UTC", "Etc/UTC"})
+TIME_ZONE_CHECK_CONNECT_TIMEOUT_SECONDS = 5
+# The bound on the whole check is a little larger than the connection timeout, so the timeout normally fires first.
+TIME_ZONE_CHECK_TIMEOUT_SECONDS = TIME_ZONE_CHECK_CONNECT_TIMEOUT_SECONDS + 1
 
 
-def _warn_if_database_time_zone_is_not_utc(engine: Engine) -> None:
+def _read_database_time_zone(engine: Engine) -> str | None:
+    """Read the database time zone over a short-lived connection that gives up connecting after a few seconds."""
+    check_engine = sqlalchemy_create_engine(
+        engine.url,
+        poolclass=NullPool,
+        connect_args={"connect_timeout": TIME_ZONE_CHECK_CONNECT_TIMEOUT_SECONDS},
+    )
+    try:
+        with check_engine.connect() as connection:
+            return connection.scalar(text("SHOW timezone"))
+    finally:
+        check_engine.dispose()
+
+
+async def _warn_if_database_time_zone_is_not_utc(engine: Engine) -> None:
     """
     Warn when the database time zone is not UTC.
 
-    Kwik stores naive UTC timestamps and assumes the database time zone is UTC. An unreachable
-    database is only logged at debug level: start-up continues and fails later where it matters.
+    Kwik stores naive UTC timestamps and assumes the database time zone is UTC. The check runs in a worker thread
+    and is bounded in time. Any database error, or no answer in time, is only logged at debug level: start-up
+    continues and fails later where it matters.
     """
     try:
-        with engine.connect() as connection:
-            time_zone = connection.scalar(text("SHOW timezone"))
-    except OperationalError as error:
+        with anyio.fail_after(TIME_ZONE_CHECK_TIMEOUT_SECONDS):
+            time_zone = await anyio.to_thread.run_sync(_read_database_time_zone, engine, abandon_on_cancel=True)
+    except TimeoutError:
+        logger.debug(
+            "The database time zone check did not answer within {} seconds.",
+            TIME_ZONE_CHECK_TIMEOUT_SECONDS,
+        )
+        return
+    except SQLAlchemyError as error:
         # Without the traceback: its frame locals would carry the connection parameters, the password included.
-        reason = str(error.orig).splitlines()[0] if error.orig is not None and str(error.orig) else "unknown reason"
+        reason = str(error.orig).splitlines()[0] if getattr(error, "orig", None) is not None else type(error).__name__
         logger.debug("Could not read the database time zone: {}", reason)
         return
     if time_zone not in UTC_TIME_ZONES:
@@ -90,13 +118,18 @@ def _make_lifespan(
     @asynccontextmanager
     async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         _engine = create_engine(settings=settings)
-        warn_if_pool_exceeds_connections(settings)
-        _warn_if_database_time_zone_is_not_utc(_engine)
-        _session_local = create_session_factory(engine=_engine)
+        try:
+            warn_if_pool_exceeds_connections(settings)
+            await _warn_if_database_time_zone_is_not_utc(_engine)
+            _session_local = create_session_factory(engine=_engine)
 
-        if seed_db is not None:
-            with session_scope(session=_session_local(), commit=True) as _session:
-                seed_db(_session, settings)
+            if seed_db is not None:
+                with session_scope(session=_session_local(), commit=True) as _session:
+                    seed_db(_session, settings)
+        except BaseException:
+            # The yield below is not reached, so its clean-up will not dispose of the engine.
+            _engine.dispose()
+            raise
 
         # Store in app state for middleware access
         app.state.settings = settings

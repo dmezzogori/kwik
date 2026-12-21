@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
@@ -14,7 +16,7 @@ from kwik.api.api import api_router
 from kwik.applications import Kwik
 from kwik.auth import InMemoryAuthSessionStore
 from kwik.crud import Context, crud_users
-from kwik.database import create_session, session_scope
+from kwik.database import create_engine, create_session, session_scope
 from kwik.logging import logger
 from kwik.schemas import UserRegistration
 from kwik.settings import BaseKwikSettings, redacted_settings_dump
@@ -350,6 +352,9 @@ class TestLifespanSettingsDump:
 
 TIME_ZONE_WARNING = "Database time zone is"
 UNREACHABLE_PORT = "1"
+UNKNOWN_OPTION = "unknown_option=1"
+SHORT_BOUND_SECONDS = 0.05
+SLOW_CHECK_SECONDS = 1.0
 NON_UTC_TIME_ZONE = "Europe/Rome"
 
 
@@ -383,12 +388,83 @@ class TestDatabaseTimeZoneCheck:
     def test_lifespan_continues_when_database_unreachable(
         self, settings: BaseKwikSettings, loguru_messages: list[str]
     ) -> None:
-        """An unreachable database does not stop start-up: the check is logged at debug level only."""
-        unreachable = settings.model_copy(update={"POSTGRES_PORT": UNREACHABLE_PORT, "SQLALCHEMY_DATABASE_URI": ""})
-        unreachable = BaseKwikSettings.model_validate(unreachable.model_dump())
+        """An unreachable database does not stop start-up: the check is logged at debug level only, without secrets."""
+        unreachable = BaseKwikSettings.model_validate(
+            {
+                **settings.model_dump(),
+                "SQLALCHEMY_DATABASE_URI": "",
+                "POSTGRES_PORT": UNREACHABLE_PORT,
+                "POSTGRES_PASSWORD": KNOWN_DB_PASSWORD,
+            },
+        )
 
         with TestClient(app=Kwik(settings=unreachable, api_router=api_router).app):
             pass
 
-        assert not [message for message in loguru_messages if TIME_ZONE_WARNING in message]
-        assert [message for message in loguru_messages if "Could not read the database time zone" in message]
+        log = "\n".join(loguru_messages)
+        assert TIME_ZONE_WARNING not in log
+        assert "Could not read the database time zone" in log
+        assert KNOWN_DB_PASSWORD not in log
+
+    def test_lifespan_continues_on_a_programming_error(
+        self, settings: BaseKwikSettings, loguru_messages: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A connection error other than `OperationalError` (an unknown URL option) does not stop start-up either."""
+        invalid = BaseKwikSettings.model_validate(
+            {
+                **settings.model_dump(),
+                "SQLALCHEMY_DATABASE_URI": f"{settings.SQLALCHEMY_DATABASE_URI}?{UNKNOWN_OPTION}",
+            },
+        )
+        engines: list[Engine] = []
+
+        def recording_create_engine(settings: BaseKwikSettings) -> Engine:
+            engines.append(create_engine(settings))
+            monkeypatch.setattr(engines[-1], "dispose", MagicMock(wraps=engines[-1].dispose))
+            return engines[-1]
+
+        monkeypatch.setattr("kwik.applications.kwik.create_engine", recording_create_engine)
+
+        with TestClient(app=Kwik(settings=invalid, api_router=api_router).app):
+            pass
+
+        log = "\n".join(loguru_messages)
+        assert "Could not read the database time zone" in log
+        assert TIME_ZONE_WARNING not in log
+        engines[0].dispose.assert_called_once()
+
+    def test_lifespan_continues_when_the_check_times_out(
+        self, settings: BaseKwikSettings, loguru_messages: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A check that does not answer within its bound is abandoned, logged at debug level, and start-up continues."""
+        monkeypatch.setattr("kwik.applications.kwik.TIME_ZONE_CHECK_TIMEOUT_SECONDS", SHORT_BOUND_SECONDS)
+        monkeypatch.setattr(
+            "kwik.applications.kwik._read_database_time_zone",
+            lambda _engine: time.sleep(SLOW_CHECK_SECONDS),
+        )
+        started = time.monotonic()
+
+        with TestClient(app=Kwik(settings=settings, api_router=api_router).app):
+            elapsed = time.monotonic() - started
+
+        assert elapsed < SLOW_CHECK_SECONDS
+        assert "did not answer within" in "\n".join(loguru_messages)
+
+    def test_check_does_not_block_the_event_loop(
+        self, settings: BaseKwikSettings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The check runs in a worker thread, not on the event loop that runs the lifespan."""
+        threads: list[int] = []
+        loop_thread = threading.get_ident()
+
+        def recording_read(_engine: Engine) -> str:
+            threads.append(threading.get_ident())
+            return "UTC"
+
+        monkeypatch.setattr("kwik.applications.kwik._read_database_time_zone", recording_read)
+
+        with TestClient(app=Kwik(settings=settings, api_router=api_router).app):
+            pass
+
+        assert threads
+        assert loop_thread not in threads
