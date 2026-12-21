@@ -82,8 +82,9 @@ class ProjectIndex:
     def build(cls, paths: Sequence[Path], *, root: Path, exclude: Sequence[str] = ()) -> ProjectIndex:
         """Parse every Python file under ``paths``, skipping default and ``exclude`` (relative to ``root``) entries."""
         index = cls()
+        root = root.resolve()
         seen: set[Path] = set()
-        for file in _iter_files(paths, root, exclude):
+        for file in _iter_files([p.resolve() for p in paths], root, exclude):
             resolved = file.resolve()
             if resolved in seen:
                 continue
@@ -97,10 +98,18 @@ class ProjectIndex:
             wrapper = MetadataWrapper(libcst.parse_module(source))
         except (UnicodeDecodeError, OSError) as exc:
             self.parse_errors.append(Entry("PARSE", path, 1, f"cannot read file: {exc}"))
+            return
         except libcst.ParserSyntaxError as exc:
             self.parse_errors.append(Entry("PARSE", path, exc.raw_line, f"cannot parse file: {exc.message}"))
+            return
+        name = module_name(path, root)
+        if name in self.modules:
+            kept = self.modules[name].path
+            self.parse_errors.append(
+                Entry("PARSE", path, 1, f"duplicate module name {name!r}, already indexed from {kept}")
+            )
         else:
-            self.modules.setdefault(module_name(path, root), ModuleInfo(module_name(path, root), path, wrapper))
+            self.modules[name] = ModuleInfo(name, path, wrapper)
 
 
 def _iter_files(paths: Sequence[Path], root: Path, exclude: Sequence[str]) -> Iterator[Path]:
