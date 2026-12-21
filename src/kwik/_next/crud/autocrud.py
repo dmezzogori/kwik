@@ -148,7 +148,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         row is selected with the options and ``populate_existing``: the options load what a held object has not
         loaded, and ``populate_existing`` refreshes what it has, so the object matches the row. With autoflush on, the
         held object's pending changes are flushed first and survive; with autoflush off, the reload overwrites them.
-        A subclass that reads the row another way overrides `_get`.
+        A subclass that reads the row another way overrides `_get`, and may differ from this: `CRUDRole` reads a held
+        role without ``populate_existing`` and refreshes only its ``user_count``.
         """
         return await self._get(entity_id, context)
 
