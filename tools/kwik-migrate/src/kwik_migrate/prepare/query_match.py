@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
-    from libcst.metadata import MetadataWrapper
+    from libcst.metadata import BaseAssignment, MetadataWrapper
 
 SESSION_NAMES = frozenset({"session", "db", "db_session"})
 SESSION_ANNOTATION = "Session"
@@ -90,6 +90,10 @@ def _final_name(expr: libcst.BaseExpression) -> str | None:
     return None
 
 
+def _is_dunder(name: str) -> bool:
+    return name.startswith("__") and name.endswith("__")
+
+
 def _is_upper(name: str) -> bool:
     return name[:1].isupper()
 
@@ -102,11 +106,24 @@ def _annotation_is(annotation: libcst.BaseExpression, name: str) -> bool:
     return _final_name(annotation) == name
 
 
-def _query_annotations(annotation: libcst.BaseExpression) -> list[libcst.Subscript]:
-    return m.findall(
-        annotation,
-        m.Subscript(value=m.OneOf(m.Name(QUERY_ANNOTATION), m.Attribute(attr=m.Name(QUERY_ANNOTATION)))),
-    )  # type: ignore[return-value]
+_QUERY_SUBSCRIPT = m.Subscript(value=m.OneOf(m.Name(QUERY_ANNOTATION), m.Attribute(attr=m.Name(QUERY_ANNOTATION))))
+
+
+def _has_query_annotation(annotation: libcst.BaseExpression) -> bool:
+    if m.findall(annotation, _QUERY_SUBSCRIPT):
+        return True
+    for string in m.findall(annotation, m.SimpleString()):
+        assert isinstance(string, libcst.SimpleString)  # noqa: S101
+        text = string.evaluated_value
+        if not isinstance(text, str):
+            continue
+        try:
+            parsed = libcst.parse_expression(text.strip())
+        except libcst.ParserSyntaxError:
+            continue
+        if m.findall(parsed, _QUERY_SUBSCRIPT):
+            return True
+    return False
 
 
 class _Matcher(libcst.CSTVisitor):
@@ -118,25 +135,7 @@ class _Matcher(libcst.CSTVisitor):
         self.positions = wrapper.resolve(PositionProvider)
         self.scopes = wrapper.resolve(ScopeProvider)
         self.parents = wrapper.resolve(ParentNodeProvider)
-        self.classes: set[str] = set()
-        self.columns: set[str] = set()
-        self.aliases: set[str] = set()
-        self._collect_bindings(wrapper.module)
-
-    # -- module bindings ---------------------------------------------------------------------------------------
-
-    def _collect_bindings(self, module: libcst.Module) -> None:
-        self.classes = {c.name.value for c in m.findall(module, m.ClassDef())}  # type: ignore[attr-defined]
-        for assign in m.findall(module, m.Assign()):
-            assert isinstance(assign, libcst.Assign)  # noqa: S101
-            if len(assign.targets) != 1 or not isinstance(assign.targets[0].target, libcst.Name):
-                continue
-            name = assign.targets[0].target.value
-            value = assign.value
-            if self._classify(value, resolve_aliases=False) == "column":
-                self.columns.add(name)
-            elif isinstance(value, libcst.Name | libcst.Attribute) and _is_upper(_final_name(value) or ""):
-                self.aliases.add(name)
+        self._resolving: set[str] = set()
 
     # -- helpers -----------------------------------------------------------------------------------------------
 
@@ -147,26 +146,52 @@ class _Matcher(libcst.CSTVisitor):
         severity = "review" if code == "QY013" else "edit"
         self.results.append(Entry(code, self.path, self._line(node), message, fix, severity))
 
-    def _classify_name(self, name: str, *, resolve_aliases: bool) -> Argument | None:
-        if name in self.columns:
-            return "column"
-        if _is_upper(name):
+    def _assignment_kind(self, assignment: BaseAssignment) -> Argument | None:
+        node = assignment.node
+        if isinstance(node, libcst.ClassDef):
             return "entity"
-        known = name in self.classes or (resolve_aliases and name in self.aliases)
-        return "entity" if known else None
+        if isinstance(node, libcst.Import | libcst.ImportFrom):
+            name = assignment.name
+            return "entity" if _is_upper(name) else None
+        if not isinstance(node, libcst.Name):
+            return None
+        parent = self.parents.get(node)
+        grandparent = self.parents.get(parent) if parent is not None else None
+        if isinstance(parent, libcst.AssignTarget) and isinstance(grandparent, libcst.Assign):
+            return self._classify(grandparent.value) if len(grandparent.targets) == 1 else None
+        if isinstance(parent, libcst.AnnAssign) and parent.target is node and parent.value is not None:
+            return self._classify(parent.value)
+        return None
 
-    def _classify(self, expr: libcst.BaseExpression, *, resolve_aliases: bool = True) -> Argument | None:
+    def _classify_name(self, name: libcst.Name) -> Argument | None:
+        scope = self.scopes.get(name)
+        assignments = list(scope[name.value]) if scope is not None else []
+        if not assignments:
+            return "entity" if _is_upper(name.value) else None
+        key = f"{id(scope)}:{name.value}"
+        if key in self._resolving:
+            return None
+        self._resolving.add(key)
+        try:
+            kinds = {self._assignment_kind(a) for a in assignments}
+        finally:
+            self._resolving.discard(key)
+        return kinds.pop() if len(kinds) == 1 else None
+
+    def _classify(self, expr: libcst.BaseExpression) -> Argument | None:
         if isinstance(expr, libcst.Name):
-            return self._classify_name(expr.value, resolve_aliases=resolve_aliases)
+            return self._classify_name(expr)
         if isinstance(expr, libcst.Attribute):
+            if _is_dunder(expr.attr.value):
+                return None
             if _is_upper(expr.attr.value):
                 return "entity"
-            return "column" if self._classify(expr.value, resolve_aliases=resolve_aliases) is not None else None
-        if isinstance(expr, libcst.Call) and self._is_column_call(expr, resolve_aliases=resolve_aliases):
+            return "column" if self._classify(expr.value) is not None else None
+        if isinstance(expr, libcst.Call) and self._is_column_call(expr):
             return "column"
         return None
 
-    def _is_column_call(self, call: libcst.Call, *, resolve_aliases: bool) -> bool:
+    def _is_column_call(self, call: libcst.Call) -> bool:
         func = call.func
         if isinstance(func, libcst.Name):
             return func.value in COLUMN_FUNCTIONS
@@ -179,7 +204,7 @@ class _Matcher(libcst.CSTVisitor):
             node = node.value
         if isinstance(node, libcst.Name) and node.value == "func":
             return True
-        return self._classify(func.value, resolve_aliases=resolve_aliases) == "column"
+        return self._classify(func.value) == "column"
 
     def _is_session(self, receiver: libcst.BaseExpression) -> bool:
         name = _final_name(receiver)
@@ -218,7 +243,7 @@ class _Matcher(libcst.CSTVisitor):
             self._check_annotation(node.returns.annotation)
 
     def _check_annotation(self, annotation: libcst.BaseExpression) -> None:
-        if _query_annotations(annotation):
+        if _has_query_annotation(annotation):
             self._report(
                 "QY014",
                 annotation,

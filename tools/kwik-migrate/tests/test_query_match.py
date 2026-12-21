@@ -254,3 +254,85 @@ def test_entries_carry_path_line_and_severity() -> None:
     [entry] = _match("x = 1\nself.api.query(A).all()")
     assert isinstance(entry, Entry)
     assert (entry.path, entry.line, entry.severity) == (PATH, EXPECTED_LINE, "review")
+
+
+def test_name_bound_in_another_function_does_not_decide_a_parameter() -> None:
+    """Name bound in another function does not decide a parameter."""
+    entity = "def g():\n    model = A\n\n\ndef f(model):\n    session.query(model).all()"
+    column = "def h():\n    model = A.id\n\n\ndef g(model):\n    session.query(model).all()"
+    for source in (entity, column):
+        assert _chains(source) == []
+        assert _codes(source) == ["QY012"]
+
+
+def test_name_bound_locally_is_resolved_at_the_use_site() -> None:
+    """Name bound locally is resolved at the use site."""
+    entity = "def f():\n    model = A\n    session.query(model).all()"
+    column = "def f():\n    col = A.id\n    session.query(col).all()"
+    assert _chains(entity)[0].kind == "entity"
+    assert _chains(column)[0].kind == "column"
+
+
+def test_module_binding_is_visible_from_a_function() -> None:
+    """Module binding is visible from a function."""
+    source = "model = A\n\n\ndef f():\n    session.query(model).all()"
+    assert _chains(source)[0].kind == "entity"
+
+
+def test_conflicting_assignments_are_undecidable() -> None:
+    """Conflicting assignments are undecidable."""
+    assert _codes("model = A\nmodel = A.id\nsession.query(model).all()") == ["QY012"]
+    assert _codes("def f(model):\n    model = A\n    session.query(model).all()") == ["QY012"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "for model in models:\n    session.query(model).all()",
+        "[session.query(model).all() for model in models]",
+        "from app.models import model\nsession.query(model).all()",
+        "import model\nsession.query(model).all()",
+    ],
+)
+def test_loop_targets_and_imports_with_lower_case_names_are_undecidable(source: str) -> None:
+    """Loop targets and lower-case imports are undecidable."""
+    assert _codes(source) == ["QY012"]
+
+
+def test_imported_class_is_an_entity() -> None:
+    """Imported class is an entity."""
+    assert _chains("from app.models import Book\nsession.query(Book).all()")[0].kind == "entity"
+
+
+def test_class_defined_in_the_module_is_an_entity() -> None:
+    """Class defined in the module is an entity."""
+    assert _chains("class model:\n    pass\n\n\nsession.query(model).all()")[0].kind == "entity"
+
+
+@pytest.mark.parametrize(
+    "assignment",
+    ["Total = A.id + 1", "Total: Any = A.id + 1", "Total = compute()", "Total: int"],
+)
+def test_upper_case_name_with_a_non_class_binding_is_undecidable(assignment: str) -> None:
+    """Upper-case name with a non-class binding is undecidable."""
+    assert _codes(f"{assignment}\nsession.query(Total).all()") == ["QY012"]
+
+
+def test_annotated_column_binding_is_a_column() -> None:
+    """Annotated column binding is a column."""
+    assert _chains("Col: Any = A.id\nsession.query(Col).all()")[0].kind == "column"
+
+
+def test_dunder_attribute_is_not_a_column() -> None:
+    """Dunder attribute is not a column."""
+    assert _codes("model = A.__class__\nsession.query(model).all()") == ["QY012"]
+    assert _codes("session.query(A.__table__).all()") == ["QY012"]
+
+
+def test_string_query_annotations() -> None:
+    """String query annotations."""
+    assert _codes('def f(q: "Query[A]") -> None: ...') == ["QY014"]
+    assert _codes("def f() -> 'orm.Query[A]': ...") == ["QY014"]
+    assert _codes('def f(q: Optional["Query[A]"]) -> None: ...') == ["QY014"]
+    assert _codes('def f(q: "Other[A]") -> None: ...') == []
+    assert _codes('def f(q: "not valid python (") -> None: ...') == []
