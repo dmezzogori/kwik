@@ -291,10 +291,10 @@ blocking = false
 note = "Every method is a coroutine; the protocol table lists them"
 
 [[symbol]]
-name = "kwik.auth.store_for"
+name = "kwik.auth.store.store_for"
 kind = "function"
 fate = "new"
-aliases = ["kwik.auth.store.store_for"]
+aliases = ["kwik.auth.store_for"]
 instance_of = ""
 bases = []
 added_params = []

@@ -10,13 +10,14 @@ is a coroutine that awaits the store.
 
 from __future__ import annotations
 
+import inspect
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from kwik._security_core import decode_token
 
 # The record helpers live in a module shared with the 1.x service; they stay importable from here.
-from kwik.auth._records import AuthSession, _new_id, _pair, _refresh_expiry, _whole_seconds
+from kwik.auth._records import ID_BYTES, AuthSession, _new_id, _pair, _refresh_expiry, _whole_seconds
 from kwik.exceptions.auth import InvalidBearerTokenError, SessionRevokedError
 from kwik.exceptions.base import TokenValidationError
 from kwik.logging import logger
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
     from .store import AuthSessionStore
 
 __all__ = [
+    "ID_BYTES",
     "_new_id",
     "_pair",
     "_refresh_expiry",
@@ -164,6 +166,9 @@ async def revoke_user_sessions(
         True when the store revoked the sessions; False when there is no store, or the store
         has no ``revoke_user`` (a warning is logged and the sessions stay active).
 
+    Raises:
+        TypeError: If the store's ``revoke_user`` is not a coroutine function; it is refused before it runs.
+
     """
     if store is None:
         return False
@@ -174,6 +179,9 @@ async def revoke_user_sessions(
             "after the password change",
         )
         return False
+    if not inspect.iscoroutinefunction(revoke_user):
+        msg = f"{type(store).__name__}.revoke_user must be a coroutine function (async def)"
+        raise TypeError(msg)
     await revoke_user(user_id, at=now or datetime.now(UTC), except_session_id=except_session_id)
     return True
 

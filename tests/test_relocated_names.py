@@ -23,7 +23,7 @@ from kwik import _security_core
 # `seed_admin_user` is left out: in 2.0 that name is a coroutine, and the sync seed stays in `_seed_sync`.
 MOVED_NAMES = {
     kwik.auth._records: {
-        kwik.auth.service: ("_new_id", "_pair", "_refresh_expiry", "_whole_seconds"),
+        kwik.auth.service: ("ID_BYTES", "_new_id", "_pair", "_refresh_expiry", "_whole_seconds"),
         kwik.auth.store: ("AuthSession",),
     },
     kwik.crud._query: {kwik.crud.autocrud: ("NoDatabaseConnectionError", "_coerce_filter_value", "sort_query")},
@@ -51,7 +51,7 @@ POLICY_NAMES = frozenset({"configure_password_policy", "password_min_length"})
 
 def test_moved_names_still_importable_from_old_paths() -> None:
     """Import the moved names from their former modules; the test only checks that the imports succeed."""
-    from kwik.auth.service import _new_id, _pair, _refresh_expiry, _whole_seconds  # noqa: F401, PLC0415
+    from kwik.auth.service import ID_BYTES, _new_id, _pair, _refresh_expiry, _whole_seconds  # noqa: F401, PLC0415
     from kwik.auth.store import AuthSession  # noqa: F401, PLC0415
     from kwik.crud.autocrud import NoDatabaseConnectionError, _coerce_filter_value, sort_query  # noqa: F401, PLC0415
     from kwik.security import configure_password_policy, create_token, decode_token, password_min_length  # noqa: F401, PLC0415
