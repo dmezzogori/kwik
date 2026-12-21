@@ -118,6 +118,8 @@ Severities: `edit` needs a change before the move, `review` needs a look, `info`
 - CapWords names that are imported or not defined in the module are assumed to be mapped classes; CONSTANT_STYLE names
   are undecidable (`QY012`). An attribute of a mapped class (`Book.Id`, `Book.Shelf_ID`) is a column whatever its
   capitalisation; a CapWords attribute of a module (`models.Book`) is a mapped class, any other attribute of a
-  module (`models.BOOKS`) is undecidable.
+  module (`models.BOOKS`) is undecidable. A name counts as a module only when it is imported or not bound at all:
+  a parameter (including `self` and `cls`), a loop target or a name assigned from anything but a class is not
+  (`obj.Id`, `self.Model`, `Book = get_model(); Book.Id` are `QY012`).
 - `--root` must be the import root of the application; otherwise the static names and the recorded classes do not
   match and every recorded relationship is reported as `LZ011`.

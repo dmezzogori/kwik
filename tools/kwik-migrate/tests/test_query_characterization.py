@@ -13,6 +13,8 @@ from sqlalchemy.engine import Engine, Row
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 from sqlalchemy.pool import StaticPool
 
+pytestmark = pytest.mark.filterwarnings("ignore::sqlalchemy.exc.LegacyAPIWarning")  # the legacy API runs on purpose
+
 PATH = Path("m.py")
 IMPORT_PREFIX = "from sqlalchemy import"
 FIRST_OWNER = 1

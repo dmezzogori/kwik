@@ -425,3 +425,42 @@ def test_cap_words_attribute_of_a_module_like_receiver_is_an_entity(source: str)
 def test_other_attributes_are_undecidable(source: str) -> None:
     """Anything that is neither a class attribute nor a CapWords attribute of a module-like receiver is QY012."""
     assert _codes(source) == ["QY012"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f(obj):\n    session.query(obj.Id).all()",
+        "def f(self):\n    session.query(self.Id).all()",
+        "def f(cls):\n    session.query(cls.Id).all()",
+        "def f(self):\n    session.query(self.Model).all()",
+        "def f(self):\n    session.query(self.Model.Id).all()",
+        "def f(Book):\n    session.query(Book.Id).all()",
+        "Book = get_model()\nsession.query(Book.Id).all()",
+        "Book = Shelf = X\nsession.query(Book.Id).all()",
+        "obj = make()\nsession.query(obj.Id).all()",
+        "for obj in objs:\n    session.query(obj.Id).all()",
+        "[session.query(obj.Id).all() for obj in objs]",
+        "import models\nmodels = make()\nsession.query(models.Book).all()",
+    ],
+)
+def test_attribute_of_a_non_import_receiver_is_undecidable(source: str) -> None:
+    """A parameter, ``self``/``cls``, a loop target or a name bound by a non-import assignment is not a module."""
+    assert _codes(source) == ["QY012"]
+    assert _chains(source) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "kind"),
+    [
+        ("import models\nsession.query(models.Book).all()", "entity"),
+        ("from app import models\nsession.query(models.Book).all()", "entity"),
+        ("import app.models\nsession.query(app.models.Book).all()", "entity"),
+        ("from app import models\nsession.query(models.Book.Id).all()", "column"),
+        ("B = Book\nsession.query(B.Id).all()", "column"),
+        ("def f(self):\n    session.query(Book.Id).all()", "column"),
+    ],
+)
+def test_attribute_of_an_imported_module_or_a_class_alias(source: str, kind: str) -> None:
+    """An import-bound receiver is a module; an alias assigned from a class stays a class."""
+    assert _chains(source)[0].kind == kind

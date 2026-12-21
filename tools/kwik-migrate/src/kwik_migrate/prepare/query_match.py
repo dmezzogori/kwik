@@ -91,11 +91,11 @@ def _final_name(expr: libcst.BaseExpression) -> str | None:
     return None
 
 
-def _is_module_path(expr: libcst.BaseExpression) -> bool:
-    """Tell whether ``expr`` is a plain dotted name such as ``models`` or ``app.models``."""
+def _leading_name(expr: libcst.BaseExpression) -> libcst.Name | None:
+    """Return the first name of a plain dotted name such as ``models`` or ``app.models``, else ``None``."""
     while isinstance(expr, libcst.Attribute):
         expr = expr.value
-    return isinstance(expr, libcst.Name)
+    return expr if isinstance(expr, libcst.Name) else None
 
 
 def _is_dunder(name: str) -> bool:
@@ -209,7 +209,18 @@ class _Matcher(libcst.CSTVisitor):
         if receiver == "column":
             return None if _is_upper(attr) else "column"
         # a module-like receiver: only a CapWords attribute is taken as a mapped class, as a CapWords name is
-        return "entity" if _is_class_name(attr) and _is_module_path(expr.value) else None
+        return "entity" if _is_class_name(attr) and self._is_module_like(expr.value) else None
+
+    def _is_module_like(self, receiver: libcst.BaseExpression) -> bool:
+        """Tell whether ``receiver`` is a dotted name whose first name is only imported or not bound at all."""
+        leading = _leading_name(receiver)
+        if leading is None:
+            return False
+        scope = self.scopes.get(leading)
+        assignments = list(scope[leading.value]) if scope is not None else []
+        return all(
+            isinstance(a, Assignment) and isinstance(a.node, libcst.Import | libcst.ImportFrom) for a in assignments
+        )
 
     def _is_column_call(self, call: libcst.Call) -> bool:
         func = call.func
