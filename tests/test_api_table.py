@@ -1,0 +1,296 @@
+"""
+Tests for the kwik 2.0 API table: its coverage of the public API and its rendering in the handbook.
+
+The table is data (`kwik_2_0.toml`, shipped with `kwik-migrate`); the handbook page `migration-2.0.md` renders it.
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import inspect
+import pkgutil
+import re
+import sys
+import tomllib
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from _pytest.fixtures import FixtureFunctionDefinition
+from fastapi.dependencies.utils import get_dependant
+from fastapi.params import Depends
+from fastapi.routing import APIRoute
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
+
+import kwik.dependencies
+from kwik.api import build_api_router
+from kwik.crud.autocrud import AutoCRUD
+from kwik.crud.permissions import CRUDPermission
+from kwik.crud.roles import CRUDRole
+from kwik.crud.users import _CRUDUsers
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from types import ModuleType
+
+    from fastapi.dependencies.models import Dependant
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOL_ROOT = ROOT / "tools" / "kwik-migrate"
+TABLE_PATH = TOOL_ROOT / "src" / "kwik_migrate" / "data" / "kwik_2_0.toml"
+RENDER_SCRIPT = TOOL_ROOT / "scripts" / "render_api_table.py"
+SCAN_SCRIPT = TOOL_ROOT / "scripts" / "scan_kwik_imports.py"
+HANDBOOK_PAGE = ROOT / "docs" / "handbook" / "docs" / "migration-2.0.md"
+SOURCE_ROOT = ROOT / "src" / "kwik"
+
+FIXTURES_MODULE = "kwik.testing.fixtures"
+FATES = frozenset({"coroutine", "unchanged", "renamed", "retyped", "removed", "new"})
+KINDS = frozenset({"function", "method", "class", "instance", "attribute", "module", "fixture"})
+FIXTURE_SCOPES = frozenset({"function", "class", "module", "package", "session"})
+
+PUBLIC_MODULES = (
+    "kwik",
+    "kwik.api",
+    "kwik.applications",
+    "kwik.auth",
+    "kwik.crud",
+    "kwik.database",
+    "kwik.dependencies",
+    "kwik.exceptions",
+    "kwik.models",
+    "kwik.routers",
+    "kwik.schemas",
+    "kwik.testing",
+    "kwik.testing.fixtures",
+    "kwik.utils",
+)
+SECURITY_NAMES = (
+    "authenticate_from_token",
+    "burn_password_check",
+    "configure_password_policy",
+    "create_refresh_token",
+    "create_token",
+    "decode_token",
+    "generate_password_reset_token",
+    "get_password_hash",
+    "password_fingerprint",
+    "password_min_length",
+    "verify_password",
+    "verify_password_reset_token",
+)
+SETTINGS_NAMES = ("BaseKwikSettings", "ServerSettings", "UploadSettings", "redacted_settings_dump")
+EXPLICIT_NAMES = {"kwik.security": SECURITY_NAMES, "kwik.settings": SETTINGS_NAMES}
+CRUD_CLASSES = (AutoCRUD, _CRUDUsers, CRUDRole, CRUDPermission)
+SESSION_OWNERS = (AsyncSession, AsyncEngine, AsyncConnection)
+APP_STATE_PATTERN = re.compile(r"\bapp\.state\.([A-Za-z_]\w*)\s*=")
+
+
+def load_table() -> dict[str, Any]:
+    """Read the API table."""
+    with TABLE_PATH.open("rb") as handle:
+        return tomllib.load(handle)
+
+
+def all_names(table: dict[str, Any]) -> set[str]:
+    """Return every dotted name the table gives a row, with the re-export paths of each."""
+    names: set[str] = set()
+    for symbol in table["symbol"]:
+        names.add(symbol["name"])
+        names.update(symbol["aliases"])
+    names.update(protocol["name"] for protocol in table["protocol"])
+    for fixture in table["fixture"]:
+        names.add(f"{FIXTURES_MODULE}.{fixture['name']}")
+        names.update(fixture.get("aliases", []))
+    return names
+
+
+def load_script(path: Path) -> ModuleType:
+    """Import a script by path."""
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[path.stem] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[path.stem]
+    return module
+
+
+def dependency_calls(dependant: Dependant) -> set[Callable[..., Any]]:
+    """Return every callable reachable through the dependencies of `dependant`, recursively."""
+    calls: set[Callable[..., Any]] = set()
+    for sub in dependant.dependencies:
+        if sub.call is not None:
+            calls.add(sub.call)
+        calls |= dependency_calls(sub)
+    return calls
+
+
+def depends_targets(obj: object) -> list[Callable[..., Any]]:
+    """Return the callables an exported name stands for: the `Depends` targets of an `Annotated` alias, else itself."""
+    metadata = getattr(obj, "__metadata__", None)
+    if metadata is None:
+        return [obj]  # type: ignore[list-item]
+    return [item.dependency for item in metadata if isinstance(item, Depends) and item.dependency is not None]
+
+
+def is_kwik_module(name: str) -> bool:
+    """Return whether a module name is `kwik` or under it."""
+    return name == "kwik" or name.startswith("kwik.")
+
+
+def row_name(call: object) -> str | None:
+    """
+    Name a dependency callable the way the table does, or return None when kwik does not define it.
+
+    A function, closure or class is named `<module>.<__qualname__>`. Any other callable, an instance, is named by the
+    first loaded `kwik` module attribute that holds it, so a third-party class that a kwik module imports is not
+    named through that module.
+    """
+    if inspect.isfunction(call) or inspect.isclass(call):
+        module = call.__module__
+        return f"{module}.{call.__qualname__}" if is_kwik_module(module) else None
+    for module_name, module in list(sys.modules.items()):
+        if not is_kwik_module(module_name):
+            continue
+        for attribute, value in list(vars(module).items()):
+            if value is call:
+                return f"{module_name}.{attribute}"
+    return None
+
+
+def test_every_public_name_has_a_row() -> None:
+    """Every name in the public `__all__` lists, and in the explicit lists, has a row."""
+    names = all_names(load_table())
+    for module_name in PUBLIC_MODULES:
+        for exported in importlib.import_module(module_name).__all__:
+            assert f"{module_name}.{exported}" in names, f"{module_name}.{exported}"
+    for module_name, explicit in EXPLICIT_NAMES.items():
+        for name in explicit:
+            assert f"{module_name}.{name}" in names, f"{module_name}.{name}"
+
+
+def test_explicit_names_exist() -> None:
+    """The explicit lists name attributes the modules have."""
+    for module_name, explicit in EXPLICIT_NAMES.items():
+        module = importlib.import_module(module_name)
+        for name in explicit:
+            assert hasattr(module, name), f"{module_name}.{name}"
+
+
+def test_crud_methods_have_rows() -> None:
+    """Every public method a CRUD class defines has a row."""
+    names = all_names(load_table())
+    for cls in CRUD_CLASSES:
+        for name, member in vars(cls).items():
+            func = member.__func__ if isinstance(member, (classmethod, staticmethod)) else member
+            if inspect.isfunction(func) and not name.startswith("_"):
+                assert f"{cls.__module__}.{cls.__qualname__}.{name}" in names, f"{cls.__qualname__}.{name}"
+
+
+def test_app_state_attributes_have_rows() -> None:
+    """Every attribute kwik sets on `app.state` has a row."""
+    names = all_names(load_table())
+    found = {
+        match for path in SOURCE_ROOT.rglob("*.py") for match in APP_STATE_PATTERN.findall(path.read_text("utf-8"))
+    }
+    assert found
+    for attribute in found:
+        assert f"app.state.{attribute}" in names, f"app.state.{attribute}"
+
+
+def test_fixtures_have_rows() -> None:
+    """Every fixture the testing plugin defines has a row."""
+    rows = {fixture["name"] for fixture in load_table()["fixture"]}
+    package = importlib.import_module(FIXTURES_MODULE)
+    defined = {
+        name
+        for info in pkgutil.iter_modules(package.__path__)
+        for name, member in vars(importlib.import_module(f"{FIXTURES_MODULE}.{info.name}")).items()
+        if isinstance(member, FixtureFunctionDefinition)
+    }
+    assert defined
+    assert defined <= rows, sorted(defined - rows)
+
+
+def test_asyncsession_rows_match_sqlalchemy() -> None:
+    """Each method SQLAlchemy's async classes define has a row whose awaitable flag matches, unless set by hand."""
+    rows = {(r["owner"], r["method"]): r for r in load_table()["asyncsession"]}
+    for owner in SESSION_OWNERS:
+        for name, member in vars(owner).items():
+            func = member.__func__ if isinstance(member, (classmethod, staticmethod)) else member
+            if inspect.isfunction(func) and not name.startswith("_"):
+                assert (owner.__name__, name) in rows, (owner.__name__, name)
+                row = rows[(owner.__name__, name)]
+                assert row.get("hand") or row["awaitable"] == inspect.iscoroutinefunction(func), (owner.__name__, name)
+
+
+def test_dependency_trees_have_rows() -> None:
+    """Every kwik callable in the built-in routes' dependency trees, and behind a dependency name, has a row."""
+    names = all_names(load_table())
+    calls: set[Callable[..., Any]] = set()
+    for route in build_api_router().routes:
+        if isinstance(route, APIRoute):
+            calls |= dependency_calls(route.dependant)
+    for exported in kwik.dependencies.__all__:
+        for target in depends_targets(getattr(kwik.dependencies, exported)):
+            calls.add(target)
+            calls |= dependency_calls(get_dependant(path="/", call=target))
+    for call in calls:
+        name = row_name(call)
+        if name is not None:
+            assert name in names, name
+
+
+def test_fates_valid() -> None:
+    """Every row has a known fate and kind, and a renamed row names its replacement."""
+    for symbol in load_table()["symbol"]:
+        assert symbol["fate"] in FATES, symbol["name"]
+        assert symbol["kind"] in KINDS, symbol["name"]
+        assert symbol["fate"] != "renamed" or symbol["replacement"], symbol["name"]
+
+
+def test_rows_are_unique() -> None:
+    """No dotted name belongs to two rows."""
+    table = load_table()
+    seen: set[str] = set()
+    for symbol in table["symbol"]:
+        for name in (symbol["name"], *symbol["aliases"]):
+            assert name not in seen, name
+            seen.add(name)
+
+
+def test_fixture_rows_valid() -> None:
+    """Fixture rows have a known scope and fate."""
+    for fixture in load_table()["fixture"]:
+        assert fixture["scope"] in FIXTURE_SCOPES, fixture["name"]
+        assert fixture["fate"] in FATES, fixture["name"]
+
+
+def test_handbook_in_sync() -> None:
+    """The generated section of the handbook page is what the renderer produces from the table."""
+    render = load_script(RENDER_SCRIPT)
+    assert render.render(load_table()) == render.extract(HANDBOOK_PAGE)
+
+
+def test_scan_prints_imported_kwik_names(tmp_path: Path) -> None:
+    """The scanner prints the sorted, unique dotted names an application imports from kwik."""
+    source = tmp_path / "app.py"
+    source.write_text(
+        "import kwik.security\n"
+        "from kwik.crud import crud_users\n"
+        "from kwik import crud\n"
+        "from kwik.crud import crud_users as users\n"
+        "from other import thing\n",
+        encoding="utf-8",
+    )
+    scan = load_script(SCAN_SCRIPT)
+    assert scan.scan([tmp_path]) == ["kwik.crud", "kwik.crud.crud_users", "kwik.security"]
+
+
+def test_render_script_reports_no_drift() -> None:
+    """`render_api_table.py --check` exits 0 on the committed page."""
+    render = load_script(RENDER_SCRIPT)
+    assert render.main(["--check"]) == 0

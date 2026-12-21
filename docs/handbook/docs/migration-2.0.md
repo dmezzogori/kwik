@@ -1,0 +1,372 @@
+---
+title: Migrating to kwik 2.0
+---
+
+# Migrating to kwik 2.0
+
+kwik 2.0 is asynchronous: every public API that touches the database or the auth session store is a coroutine under
+its existing name, and the sessions kwik hands out are SQLAlchemy `AsyncSession` objects. This page lists what happens
+to every public name. The table below is generated from the data that the `kwik-migrate` tool reads, so the page and
+the tool agree.
+
+## How to read the table
+
+The **2.0** column gives the fate of a name:
+
+| Fate | Meaning |
+|---|---|
+| coroutine | The call returns a coroutine and must be awaited. For a dependency, it is now an `async def` with the same identity. |
+| unchanged | Same name, same use. |
+| renamed | Same function under a new name, given as the replacement. |
+| retyped | Same name, but the type it takes or returns changed. |
+| removed | Gone in 2.0. |
+| new | Added in 2.0. |
+
+A name is the dotted path in the module that defines it, with methods as `Class.method`. A name listed under *Also
+importable as* works at those paths too, including the paths of the instances `crud_users`, `crud_roles` and
+`crud_permissions`.
+
+<!-- api-table:start -->
+### Names
+
+| Name | Kind | 2.0 | Notes |
+|---|---|---|---|
+| `app.state.SessionLocal` | attribute | retyped | An async_sessionmaker of AsyncSession. |
+| `app.state.auth_session_store` | attribute | unchanged |  |
+| `app.state.settings` | attribute | unchanged |  |
+| `kwik.api.api.api_router` | instance | unchanged | Instance of `fastapi.routing.APIRouter`. Also importable as `kwik.api.api_router`, `kwik.api_router`. |
+| `kwik.api.api.build_api_router` | function | unchanged | Also importable as `kwik.api.build_api_router`. |
+| `kwik.applications.kwik.Kwik` | class | retyped | seed_db is an async callable taking an AsyncSession; the lifespan creates an async engine and session factory. New keyword-only parameters: `auth_session_store_factory`. Also importable as `kwik.Kwik`, `kwik.applications.Kwik`. |
+| `kwik.applications.run.run` | function | unchanged | Also importable as `kwik.applications.run`, `kwik.run`. |
+| `kwik.auth.memory.InMemoryAuthSessionStore` | class | unchanged | Implements the async protocol; its methods are coroutines. Also importable as `kwik.auth.InMemoryAuthSessionStore`. |
+| `kwik.auth.memory.InMemoryAuthSessionStore.create` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.create`. |
+| `kwik.auth.memory.InMemoryAuthSessionStore.get` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.get`. |
+| `kwik.auth.memory.InMemoryAuthSessionStore.revoke` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.revoke`. |
+| `kwik.auth.memory.InMemoryAuthSessionStore.revoke_user` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.revoke_user`. |
+| `kwik.auth.memory.InMemoryAuthSessionStore.rotate` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.rotate`. |
+| `kwik.auth.memory.InMemoryAuthSessionStore.update` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.update`. |
+| `kwik.auth.service.open_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.open_session`. |
+| `kwik.auth.service.refresh_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.refresh_session`. |
+| `kwik.auth.service.require_active_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.require_active_session`. |
+| `kwik.auth.service.revoke_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_session`. |
+| `kwik.auth.service.revoke_user_sessions` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_user_sessions`. |
+| `kwik.auth.store.AuthSession` | class | unchanged | Also importable as `kwik.auth.AuthSession`. |
+| `kwik.auth.store.AuthSessionStore` | class | retyped | Every method is a coroutine; the protocol table lists them. Also importable as `kwik.auth.AuthSessionStore`. |
+| `kwik.core.password_policy.configure_password_policy` | function | unchanged | Also importable as `kwik.security.configure_password_policy`. |
+| `kwik.core.password_policy.password_min_length` | function | unchanged | Also importable as `kwik.security.password_min_length`. |
+| `kwik.crud.autocrud.AutoCRUD` | class | unchanged | Also importable as `kwik.crud.AutoCRUD`. |
+| `kwik.crud.autocrud.AutoCRUD.create` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.create`. |
+| `kwik.crud.autocrud.AutoCRUD.create_if_not_exist` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.create_if_not_exist`. |
+| `kwik.crud.autocrud.AutoCRUD.delete` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.delete`. |
+| `kwik.crud.autocrud.AutoCRUD.get` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get`. |
+| `kwik.crud.autocrud.AutoCRUD.get_if_exist` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get_if_exist`. |
+| `kwik.crud.autocrud.AutoCRUD.get_multi` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get_multi`. |
+| `kwik.crud.autocrud.AutoCRUD.update` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.update`. |
+| `kwik.crud.autocrud.NoDatabaseConnectionError` | class | unchanged | Bases: `builtins.Exception`. Also importable as `kwik.crud.NoDatabaseConnectionError`. |
+| `kwik.crud.autocrud._sort_query` | function | removed | Deprecated alias of sort_query. Replaced by `kwik.crud.sort_query`. |
+| `kwik.crud.autocrud.sort_query` | function | unchanged | Builds a statement; nothing to await. Also importable as `kwik.crud.sort_query`. |
+| `kwik.crud.context.Context` | class | retyped | session is an AsyncSession. Also importable as `kwik.crud.Context`. |
+| `kwik.crud.context.MaybeUserCtx` | attribute | unchanged | Also importable as `kwik.crud.MaybeUserCtx`. |
+| `kwik.crud.context.NoUserCtx` | attribute | unchanged | Also importable as `kwik.crud.NoUserCtx`. |
+| `kwik.crud.context.UserCtx` | attribute | unchanged | Also importable as `kwik.crud.UserCtx`. |
+| `kwik.crud.permissions.CRUDPermission` | class | unchanged | Bases: `kwik.crud.autocrud.AutoCRUD`. |
+| `kwik.crud.permissions.CRUDPermission.delete` | method | coroutine | Also importable as `kwik.crud.crud_permissions.delete`, `kwik.crud.permissions.crud_permissions.delete`. |
+| `kwik.crud.permissions.CRUDPermission.get_by_name` | method | coroutine | Also importable as `kwik.crud.crud_permissions.get_by_name`, `kwik.crud.permissions.crud_permissions.get_by_name`. |
+| `kwik.crud.permissions.CRUDPermission.get_roles_assignable_to` | method | coroutine | Also importable as `kwik.crud.crud_permissions.get_roles_assignable_to`, `kwik.crud.permissions.crud_permissions.get_roles_assignable_to`. |
+| `kwik.crud.permissions.CRUDPermission.get_roles_assigned_to` | method | coroutine | Takes context. New keyword-only parameters: `context`. Also importable as `kwik.crud.crud_permissions.get_roles_assigned_to`, `kwik.crud.permissions.crud_permissions.get_roles_assigned_to`. |
+| `kwik.crud.permissions.CRUDPermission.purge_all_roles` | method | coroutine | Also importable as `kwik.crud.crud_permissions.purge_all_roles`, `kwik.crud.permissions.crud_permissions.purge_all_roles`. |
+| `kwik.crud.permissions.crud_permissions` | instance | unchanged | Instance of `kwik.crud.permissions.CRUDPermission`. Also importable as `kwik.crud.crud_permissions`. |
+| `kwik.crud.roles.CRUDRole` | class | unchanged | Bases: `kwik.crud.autocrud.AutoCRUD`. |
+| `kwik.crud.roles.CRUDRole.assign_permission` | method | coroutine | Also importable as `kwik.crud.crud_roles.assign_permission`, `kwik.crud.roles.crud_roles.assign_permission`. |
+| `kwik.crud.roles.CRUDRole.assign_user` | method | coroutine | Also importable as `kwik.crud.crud_roles.assign_user`, `kwik.crud.roles.crud_roles.assign_user`. |
+| `kwik.crud.roles.CRUDRole.get_by_name` | method | coroutine | Also importable as `kwik.crud.crud_roles.get_by_name`, `kwik.crud.roles.crud_roles.get_by_name`. |
+| `kwik.crud.roles.CRUDRole.get_permissions_assignable_to` | method | coroutine | Also importable as `kwik.crud.crud_roles.get_permissions_assignable_to`, `kwik.crud.roles.crud_roles.get_permissions_assignable_to`. |
+| `kwik.crud.roles.CRUDRole.get_permissions_assigned_to` | method | coroutine | Takes context. New keyword-only parameters: `context`. Also importable as `kwik.crud.crud_roles.get_permissions_assigned_to`, `kwik.crud.roles.crud_roles.get_permissions_assigned_to`. |
+| `kwik.crud.roles.CRUDRole.get_users_with` | method | coroutine | Takes context. New keyword-only parameters: `context`. Also importable as `kwik.crud.crud_roles.get_users_with`, `kwik.crud.roles.crud_roles.get_users_with`. |
+| `kwik.crud.roles.CRUDRole.get_users_without` | method | coroutine | Also importable as `kwik.crud.crud_roles.get_users_without`, `kwik.crud.roles.crud_roles.get_users_without`. |
+| `kwik.crud.roles.CRUDRole.remove_all_permissions` | method | coroutine | Also importable as `kwik.crud.crud_roles.remove_all_permissions`, `kwik.crud.roles.crud_roles.remove_all_permissions`. |
+| `kwik.crud.roles.CRUDRole.remove_all_users` | method | coroutine | Also importable as `kwik.crud.crud_roles.remove_all_users`, `kwik.crud.roles.crud_roles.remove_all_users`. |
+| `kwik.crud.roles.CRUDRole.remove_permission` | method | coroutine | Also importable as `kwik.crud.crud_roles.remove_permission`, `kwik.crud.roles.crud_roles.remove_permission`. |
+| `kwik.crud.roles.CRUDRole.remove_user` | method | coroutine | Also importable as `kwik.crud.crud_roles.remove_user`, `kwik.crud.roles.crud_roles.remove_user`. |
+| `kwik.crud.roles.crud_roles` | instance | unchanged | Instance of `kwik.crud.roles.CRUDRole`. Also importable as `kwik.crud.crud_roles`. |
+| `kwik.crud.users._CRUDUsers` | class | unchanged | Bases: `kwik.crud.autocrud.AutoCRUD`. |
+| `kwik.crud.users._CRUDUsers.admin_reset_password` | method | coroutine | Also importable as `kwik.crud.crud_users.admin_reset_password`, `kwik.crud.users.crud_users.admin_reset_password`. |
+| `kwik.crud.users._CRUDUsers.authenticate` | method | coroutine | Also importable as `kwik.crud.crud_users.authenticate`, `kwik.crud.users.crud_users.authenticate`. |
+| `kwik.crud.users._CRUDUsers.change_password` | method | coroutine | Also importable as `kwik.crud.crud_users.change_password`, `kwik.crud.users.crud_users.change_password`. |
+| `kwik.crud.users._CRUDUsers.create` | method | coroutine | Also importable as `kwik.crud.crud_users.create`, `kwik.crud.users.crud_users.create`. |
+| `kwik.crud.users._CRUDUsers.create_if_not_exist` | method | coroutine | Also importable as `kwik.crud.crud_users.create_if_not_exist`, `kwik.crud.users.crud_users.create_if_not_exist`. |
+| `kwik.crud.users._CRUDUsers.get_by_email` | method | coroutine | Also importable as `kwik.crud.crud_users.get_by_email`, `kwik.crud.users.crud_users.get_by_email`. |
+| `kwik.crud.users._CRUDUsers.get_permissions` | method | coroutine | Takes context. New keyword-only parameters: `context`. Also importable as `kwik.crud.crud_users.get_permissions`, `kwik.crud.users.crud_users.get_permissions`. |
+| `kwik.crud.users._CRUDUsers.get_roles` | method | coroutine | Takes context. New keyword-only parameters: `context`. Also importable as `kwik.crud.crud_users.get_roles`, `kwik.crud.users.crud_users.get_roles`. |
+| `kwik.crud.users._CRUDUsers.has_permissions` | method | coroutine | Takes context and no longer falls back to a detached user. New keyword-only parameters: `context`. Also importable as `kwik.crud.crud_users.has_permissions`, `kwik.crud.users.crud_users.has_permissions`. |
+| `kwik.crud.users._CRUDUsers.has_roles` | method | coroutine | Takes context. New keyword-only parameters: `context`. Also importable as `kwik.crud.crud_users.has_roles`, `kwik.crud.users.crud_users.has_roles`. |
+| `kwik.crud.users._CRUDUsers.is_active` | method | unchanged | Pure check; stays sync. Also importable as `kwik.crud.crud_users.is_active`, `kwik.crud.users.crud_users.is_active`. |
+| `kwik.crud.users._CRUDUsers.reset_password` | method | coroutine | Also importable as `kwik.crud.crud_users.reset_password`, `kwik.crud.users.crud_users.reset_password`. |
+| `kwik.crud.users.crud_users` | instance | unchanged | Instance of `kwik.crud.users._CRUDUsers`. Also importable as `kwik.crud.crud_users`. |
+| `kwik.database.KwikAsyncSession` | class | new | AsyncSession whose commit runs the after-commit callbacks. Bases: `sqlalchemy.ext.asyncio.session.AsyncSession`. |
+| `kwik.database.after_commit` | function | new | Runs a callback once the session's outermost transaction commits. |
+| `kwik.database.async_session_scope` | function | new | Async context manager with the commit, rollback and close semantics of session_scope. Used with `async with`. |
+| `kwik.database.create_async_engine` | function | new | Async engine over the same URL and pool settings. |
+| `kwik.database.create_async_session` | function | new | Returns a KwikAsyncSession. |
+| `kwik.database.create_async_session_factory` | function | new | Returns an async_sessionmaker of KwikAsyncSession. |
+| `kwik.database.create_engine` | function | unchanged | Sync; for Alembic, scripts and offline tools. |
+| `kwik.database.create_session` | function | unchanged | Sync; for Alembic, scripts and offline tools. |
+| `kwik.database.create_session_factory` | function | unchanged | Sync; for Alembic, scripts and offline tools. |
+| `kwik.database.drain_after_commit` | function | new | Runs the callbacks queued by after_commit. |
+| `kwik.database.on_engine_created` | function | new | Registers a callback kwik calls for every engine it creates. |
+| `kwik.database.session_scope` | function | unchanged | Sync context manager; the async counterpart is async_session_scope. |
+| `kwik.database.warn_if_pool_exceeds_connections` | function | unchanged |  |
+| `kwik.dependencies.api_key.ApiKeyContext` | attribute | unchanged | Also importable as `kwik.dependencies.ApiKeyContext`. |
+| `kwik.dependencies.api_key._verify_api_key` | function | coroutine | Same identity; now an async def dependency. Also importable as `kwik.dependencies.api_key.verify_api_key`, `kwik.dependencies.verify_api_key`. |
+| `kwik.dependencies.context.NoUserContext` | attribute | unchanged | Also importable as `kwik.dependencies.NoUserContext`. |
+| `kwik.dependencies.context.UserContext` | attribute | unchanged | Also importable as `kwik.dependencies.UserContext`. |
+| `kwik.dependencies.context._get_no_user_context` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.context._get_user_context` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.filter_query.Filters` | attribute | unchanged | Also importable as `kwik.dependencies.Filters`. |
+| `kwik.dependencies.filter_query._filters` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.list_query.ListQuery` | attribute | unchanged | Also importable as `kwik.dependencies.ListQuery`. |
+| `kwik.dependencies.list_query._list_query` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.pagination.Pagination` | attribute | unchanged | Also importable as `kwik.dependencies.Pagination`. |
+| `kwik.dependencies.pagination._parse_pagination_parameters` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.permissions.forbid_privilege_escalation` | function | coroutine | Awaited; takes the CRUD context. New keyword-only parameters: `context`. Also importable as `kwik.dependencies.forbid_privilege_escalation`. |
+| `kwik.dependencies.permissions.has_permission` | function | unchanged | Sync factory; the dependency it returns is async. Also importable as `kwik.dependencies.has_permission`. |
+| `kwik.dependencies.permissions.has_permission.<locals>.check_permissions` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.session.Session` | attribute | retyped | Annotated AsyncSession. Also importable as `kwik.dependencies.Session`. |
+| `kwik.dependencies.session._commit_session` | function | coroutine | Now an async generator dependency; commits after the endpoint returns. |
+| `kwik.dependencies.session._get_session` | function | coroutine | Now an async generator dependency; yields an AsyncSession. |
+| `kwik.dependencies.settings.Settings` | attribute | unchanged | Also importable as `kwik.dependencies.Settings`. |
+| `kwik.dependencies.settings._get_settings` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.sorting_query.Sorting` | attribute | unchanged | Also importable as `kwik.dependencies.Sorting`. |
+| `kwik.dependencies.sorting_query._parse_sorting_query` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.token.AuthSessions` | attribute | unchanged | Also importable as `kwik.dependencies.AuthSessions`. |
+| `kwik.dependencies.token._bearer_payload` | function | new | Decodes the bearer token and checks its auth session once per request; never raises. |
+| `kwik.dependencies.token._bearer_token` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.token._get_auth_session_store` | function | coroutine | Same identity; now an async def dependency that also takes the request, the session and the settings. |
+| `kwik.dependencies.token.bearer_scheme` | instance | unchanged | Instance of `fastapi.security.http.HTTPBearer`. |
+| `kwik.dependencies.token.current_token` | attribute | unchanged | Also importable as `kwik.dependencies.current_token`. |
+| `kwik.dependencies.token.get_token` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.users._bearer_user` | function | new | Loads the user (and the impersonator) once per request; never raises. |
+| `kwik.dependencies.users._get_current_user` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.users._resolve_current_user` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.users.current_user` | attribute | unchanged | Also importable as `kwik.dependencies.current_user`. |
+| `kwik.dependencies.users.resolved_user` | attribute | unchanged | Also importable as `kwik.dependencies.resolved_user`. |
+| `kwik.exceptions.auth.AuthSessionsNotConfiguredError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AuthSessionsNotConfiguredError`. |
+| `kwik.exceptions.auth.InvalidBearerTokenError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.InvalidBearerTokenError`. |
+| `kwik.exceptions.auth.MissingBearerTokenError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.MissingBearerTokenError`. |
+| `kwik.exceptions.auth.SessionRevokedError` | class | unchanged | Bases: `kwik.exceptions.auth.InvalidBearerTokenError`. Also importable as `kwik.exceptions.SessionRevokedError`. |
+| `kwik.exceptions.base.AccessDeniedError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AccessDeniedError`. |
+| `kwik.exceptions.base.DuplicatedEntityError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.DuplicatedEntityError`. |
+| `kwik.exceptions.base.EntityNotFoundError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.EntityNotFoundError`. |
+| `kwik.exceptions.base.FileTooLargeError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.FileTooLargeError`. |
+| `kwik.exceptions.base.KwikError` | class | unchanged | Bases: `builtins.Exception`. Also importable as `kwik.exceptions.KwikError`. |
+| `kwik.exceptions.handler.kwik_exception_handler` | function | unchanged | Also importable as `kwik.exceptions.kwik_exception_handler`. |
+| `kwik.exceptions.handler.value_error_handler` | function | unchanged | Also importable as `kwik.exceptions.value_error_handler`. |
+| `kwik.exceptions.users.AuthenticationFailedError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AuthenticationFailedError`. |
+| `kwik.exceptions.users.InactiveUserError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.InactiveUserError`. |
+| `kwik.exceptions.users.UserNotFoundError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.UserNotFoundError`. |
+| `kwik.models.api_key.ApiKey` | class | unchanged | Bases: `kwik.models.base.Base`. Also importable as `kwik.models.ApiKey`. |
+| `kwik.models.base.Base` | class | unchanged | Includes AsyncAttrs. Bases: `sqlalchemy.orm.decl_api.DeclarativeBase`. Also importable as `kwik.models.Base`. |
+| `kwik.models.mixins.RecordInfoMixin` | class | unchanged | Bases: `kwik.models.mixins.TimeStampsMixin`, `kwik.models.mixins.UserMixin`. Also importable as `kwik.models.RecordInfoMixin`. |
+| `kwik.models.mixins.TimeStampsMixin` | class | unchanged | last_modification_time is set by the application clock, in naive UTC. Also importable as `kwik.models.TimeStampsMixin`. |
+| `kwik.models.mixins.UserMixin` | class | unchanged | Also importable as `kwik.models.UserMixin`. |
+| `kwik.models.user.Permission` | class | unchanged | Relationships raise instead of loading lazily; load them with loader options. Bases: `kwik.models.base.Base`, `kwik.models.mixins.RecordInfoMixin`. Also importable as `kwik.models.Permission`. |
+| `kwik.models.user.Role` | class | unchanged | Relationships raise instead of loading lazily; load them with loader options. Bases: `kwik.models.base.Base`, `kwik.models.mixins.RecordInfoMixin`. Also importable as `kwik.models.Role`. |
+| `kwik.models.user.RolePermission` | class | unchanged | Bases: `kwik.models.base.Base`, `kwik.models.mixins.RecordInfoMixin`. Also importable as `kwik.models.RolePermission`. |
+| `kwik.models.user.User` | class | unchanged | Relationships raise instead of loading lazily; load them with loader options. Bases: `kwik.models.base.Base`. Also importable as `kwik.models.User`. |
+| `kwik.models.user.UserRole` | class | unchanged | Bases: `kwik.models.base.Base`, `kwik.models.mixins.RecordInfoMixin`. Also importable as `kwik.models.UserRole`. |
+| `kwik.routers.ApiKeyRouter` | class | unchanged | Bases: `fastapi.routing.APIRouter`. |
+| `kwik.routers.AuthenticatedRouter` | class | unchanged | Bases: `fastapi.routing.APIRouter`. |
+| `kwik.schemas.auth.RefreshRequest` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.RefreshRequest`. |
+| `kwik.schemas.mixins.ORMMixin` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.ORMMixin`. |
+| `kwik.schemas.mixins.RecordInfoMixin` | class | unchanged | Bases: `kwik.schemas.mixins.ORMMixin`. Also importable as `kwik.schemas.RecordInfoMixin`. |
+| `kwik.schemas.pagination.Paginated` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.Paginated`. |
+| `kwik.schemas.permission.PermissionDefinition` | class | unchanged | Bases: `kwik.schemas.permission._BaseSchema`. Also importable as `kwik.schemas.PermissionDefinition`. |
+| `kwik.schemas.permission.PermissionProfile` | class | unchanged | Bases: `kwik.schemas.mixins.ORMMixin`, `kwik.schemas.permission._BaseSchema`. Also importable as `kwik.schemas.PermissionProfile`. |
+| `kwik.schemas.permission.PermissionUpdate` | class | unchanged | Bases: `kwik.schemas.permission._BaseSchema`. Also importable as `kwik.schemas.PermissionUpdate`. |
+| `kwik.schemas.role.RoleDefinition` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.RoleDefinition`. |
+| `kwik.schemas.role.RolePermissionAssignment` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.RolePermissionAssignment`. |
+| `kwik.schemas.role.RoleProfile` | class | unchanged | Bases: `kwik.schemas.mixins.ORMMixin`. Also importable as `kwik.schemas.RoleProfile`. |
+| `kwik.schemas.role.RoleUpdate` | class | unchanged | Bases: `kwik.schemas.mixins.AtLeastOneFieldMixin`. Also importable as `kwik.schemas.RoleUpdate`. |
+| `kwik.schemas.role.RoleUserAssignment` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.RoleUserAssignment`. |
+| `kwik.schemas.token.Token` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.Token`. |
+| `kwik.schemas.token.TokenPayload` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.TokenPayload`. |
+| `kwik.schemas.user.AdminPasswordReset` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.AdminPasswordReset`. |
+| `kwik.schemas.user.NewPassword` | attribute | unchanged | Also importable as `kwik.schemas.NewPassword`. |
+| `kwik.schemas.user.UserPasswordChange` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.UserPasswordChange`. |
+| `kwik.schemas.user.UserProfile` | class | unchanged | Bases: `kwik.schemas.mixins.ORMMixin`. Also importable as `kwik.schemas.UserProfile`. |
+| `kwik.schemas.user.UserProfileUpdate` | class | unchanged | Bases: `kwik.schemas.mixins.AtLeastOneFieldMixin`. Also importable as `kwik.schemas.UserProfileUpdate`. |
+| `kwik.schemas.user.UserRegistration` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.UserRegistration`. |
+| `kwik.schemas.user.UserSelfUpdate` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.UserSelfUpdate`. |
+| `kwik.security._assert_acting_account_active` | function | coroutine | Awaited; takes an AsyncSession. |
+| `kwik.security.authenticate_from_token` | function | coroutine | Awaited; takes an AsyncSession. |
+| `kwik.security.burn_password_check` | function | unchanged | Sync and blocking; burn_password_check_async is the coroutine. Blocks the calling thread. |
+| `kwik.security.burn_password_check_async` | function | new | Coroutine; burn_password_check in a worker thread. |
+| `kwik.security.check_password` | function | new | Coroutine; verify_password in a worker thread. |
+| `kwik.security.create_refresh_token` | function | unchanged |  |
+| `kwik.security.create_token` | function | unchanged |  |
+| `kwik.security.decode_token` | function | unchanged |  |
+| `kwik.security.generate_password_reset_token` | function | unchanged |  |
+| `kwik.security.get_password_hash` | function | unchanged | Sync and blocking; hash_password is the coroutine. Blocks the calling thread. |
+| `kwik.security.hash_password` | function | new | Coroutine; get_password_hash in a worker thread. |
+| `kwik.security.password_fingerprint` | function | unchanged |  |
+| `kwik.security.verify_password` | function | unchanged | Sync and blocking; check_password is the coroutine. Blocks the calling thread. |
+| `kwik.security.verify_password_reset_token` | function | coroutine | Awaited; takes an async context. |
+| `kwik.settings.BaseKwikSettings` | class | unchanged | Bases: `kwik.settings.ServerSettings`, `kwik.settings.UploadSettings`. |
+| `kwik.settings.ServerSettings` | class | unchanged | Bases: `pydantic_settings.main.BaseSettings`. |
+| `kwik.settings.UploadSettings` | class | unchanged | Bases: `pydantic_settings.main.BaseSettings`. |
+| `kwik.settings.redacted_settings_dump` | function | unchanged |  |
+| `kwik.testing` | module | unchanged |  |
+| `kwik.testing.client.IdentityAwareTestClient` | class | retyped | Wraps the async client the client fixture yields. Also importable as `kwik.testing.IdentityAwareTestClient`. |
+| `kwik.testing.client.IdentityAwareTestClient.clear_token_cache` | method | unchanged | Also importable as `kwik.testing.IdentityAwareTestClient.clear_token_cache`. |
+| `kwik.testing.client.IdentityAwareTestClient.delete_as` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.delete_as`. |
+| `kwik.testing.client.IdentityAwareTestClient.get_as` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.get_as`. |
+| `kwik.testing.client.IdentityAwareTestClient.patch_as` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.patch_as`. |
+| `kwik.testing.client.IdentityAwareTestClient.post_as` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.post_as`. |
+| `kwik.testing.client.IdentityAwareTestClient.put_as` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.put_as`. |
+| `kwik.testing.client.IdentityAwareTestClient.token_for` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.token_for`. |
+| `kwik.testing.fixtures.bcrypt_memo._kwik_bcrypt_memo` | fixture | unchanged | Autouse; memoizes bcrypt for the session. Also importable as `kwik.testing.fixtures._kwik_bcrypt_memo`. |
+| `kwik.testing.fixtures.bcrypt_memo._kwik_bcrypt_memo_scope` | fixture | unchanged | Autouse; scopes the memo to each test. Also importable as `kwik.testing.fixtures._kwik_bcrypt_memo_scope`. |
+| `kwik.testing.fixtures.core_fixtures.admin_context` | fixture | unchanged | Context over the test's AsyncSession with the admin user. Also importable as `kwik.testing.fixtures.admin_context`. |
+| `kwik.testing.fixtures.core_fixtures.admin_user` | fixture | unchanged | Seeded once; returned detached with its roles and permissions loaded. Also importable as `kwik.testing.fixtures.admin_user`. |
+| `kwik.testing.fixtures.core_fixtures.engine` | fixture | retyped | AsyncEngine; schema creation moved to kwik_schema. Also importable as `kwik.testing.fixtures.engine`. |
+| `kwik.testing.fixtures.core_fixtures.no_user_context` | fixture | unchanged | Context over the test's AsyncSession. Also importable as `kwik.testing.fixtures.no_user_context`. |
+| `kwik.testing.fixtures.core_fixtures.postgres` | fixture | unchanged | PostgreSQL container on its own database. Also importable as `kwik.testing.fixtures.postgres`. |
+| `kwik.testing.fixtures.core_fixtures.regular_user` | fixture | unchanged | Seeded once; returned detached with its roles and permissions loaded. Also importable as `kwik.testing.fixtures.regular_user`. |
+| `kwik.testing.fixtures.core_fixtures.seed_admin_user` | function | coroutine | Awaited; takes an AsyncSession. Also importable as `kwik.testing.fixtures.seed_admin_user`. |
+| `kwik.testing.fixtures.core_fixtures.session` | fixture | retyped | Rolled back after the test; the application gets its own sessions on the same connection. Also importable as `kwik.testing.fixtures.session`. |
+| `kwik.testing.fixtures.core_fixtures.settings` | fixture | unchanged | Settings for the test container. Also importable as `kwik.testing.fixtures.settings`. |
+| `kwik.testing.fixtures.factories.permission_factory` | fixture | retyped | The factory is an async callable. Also importable as `kwik.testing.fixtures.permission_factory`, `kwik.testing.permission_factory`. |
+| `kwik.testing.fixtures.factories.role_factory` | fixture | retyped | The factory is an async callable. Also importable as `kwik.testing.fixtures.role_factory`, `kwik.testing.role_factory`. |
+| `kwik.testing.fixtures.factories.user_factory` | fixture | retyped | The factory is an async callable. Also importable as `kwik.testing.fixtures.user_factory`, `kwik.testing.user_factory`. |
+| `kwik.testing.fixtures.kwik_schema` | fixture | new | Creates the tables on engine and drops them at the end; override to skip or change it. |
+| `kwik.testing.fixtures.sibling_session` | fixture | new | A second session on the test's connection. |
+| `kwik.testing.fixtures.sync_engine` | fixture | new | Sync engine for code that stays sync. |
+| `kwik.testing.fixtures.sync_session` | fixture | new | Sync session on its own rolled-back connection. |
+| `kwik.testing.fixtures.transactions.rolled_back_session` | function | retyped | An async context manager over an AsyncConnection: async with rolled_back_session(engine) as session. Used with `async with`. Also importable as `kwik.testing.fixtures.rolled_back_session`. |
+| `kwik.testing.fixtures.worker_client.DEFAULT_ALLOWED_THREAD_PREFIXES` | attribute | unchanged | Thread-name prefixes the leak check allows. Also importable as `kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES`. |
+| `kwik.testing.fixtures.worker_client.WorkerClient` | class | removed | Replaced by the checks the client fixture runs. Also importable as `kwik.testing.fixtures.WorkerClient`. |
+| `kwik.testing.fixtures.worker_client.WorkerClientRegistry` | class | removed | Replaced by the checks the client fixture runs. |
+| `kwik.testing.fixtures.worker_client._kwik_worker_clients` | fixture | removed | Internal; removed with WorkerClient. Also importable as `kwik.testing.fixtures._kwik_worker_clients`. |
+| `kwik.testing.fixtures.worker_client.auth_store` | fixture | unchanged | The store kwik_app is configured with. Also importable as `kwik.testing.fixtures.auth_store`. |
+| `kwik.testing.fixtures.worker_client.client` | fixture | retyped | An async client whose requests run on sessions bound to the test's connection. Also importable as `kwik.testing.fixtures.client`. |
+| `kwik.testing.fixtures.worker_client.kwik_allowed_thread_prefixes` | fixture | unchanged | Thread-name prefixes the leak check allows; override to add your own. Also importable as `kwik.testing.fixtures.kwik_allowed_thread_prefixes`. |
+| `kwik.testing.fixtures.worker_client.kwik_app` | fixture | unchanged | Builds the application; its lifespan starts the first time client uses it. Also importable as `kwik.testing.fixtures.kwik_app`. |
+| `kwik.testing.query_counting.assert_max_queries` | function | retyped | Takes an AsyncSession or an AsyncEngine. Also importable as `kwik.testing.assert_max_queries`. |
+| `kwik.testing.scenario.Scenario` | class | unchanged | Also importable as `kwik.testing.Scenario`. |
+| `kwik.testing.scenario.Scenario.build` | method | coroutine | Also importable as `kwik.testing.Scenario.build`. |
+| `kwik.testing.scenario.ScenarioResult` | class | unchanged | Also importable as `kwik.testing.ScenarioResult`. |
+| `kwik.utils.files.store_file` | function | unchanged | Also importable as `kwik.utils.store_file`. |
+
+### Protocols
+
+| Protocol | Methods that become coroutines |
+|---|---|
+| `kwik.auth.store.AuthSessionStore` | `create`, `get`, `update`, `rotate`, `revoke`, `revoke_user` |
+
+### Fixtures
+
+| Fixture | Scope | Async | Value | 2.0 | Notes |
+|---|---|---|---|---|---|
+| `_kwik_bcrypt_memo` | session | no | `kwik.testing.fixtures.bcrypt_memo.BcryptMemo` | unchanged | Autouse; memoizes bcrypt for the session |
+| `_kwik_bcrypt_memo_scope` | function | no | `None` | unchanged | Autouse; scopes the memo to each test |
+| `_kwik_worker_clients` | session | no | `kwik.testing.fixtures.worker_client.WorkerClientRegistry` | removed | Internal; removed with WorkerClient |
+| `admin_context` | function | no | `kwik.crud.context.Context` | unchanged | Context over the test's AsyncSession with the admin user |
+| `admin_user` | session | yes | `kwik.models.user.User` | unchanged | Seeded once; returned detached with its roles and permissions loaded |
+| `auth_store` | session | no | `kwik.auth.memory.InMemoryAuthSessionStore` | unchanged | The store kwik_app is configured with |
+| `client` | function | yes | `httpx2.AsyncClient` | retyped | An async client whose requests run on sessions bound to the test's connection |
+| `engine` | session | yes | `sqlalchemy.ext.asyncio.AsyncEngine` | retyped | AsyncEngine; schema creation moved to kwik_schema |
+| `kwik_allowed_thread_prefixes` | session | no | `tuple[str, ...]` | unchanged | Thread-name prefixes the leak check allows; override to add your own |
+| `kwik_app` | session | no | `kwik.applications.kwik.Kwik` | unchanged | Builds the application; its lifespan starts the first time client uses it |
+| `kwik_schema` | session | yes | `None` | new | Creates the tables on engine and drops them at the end; override to skip or change it |
+| `no_user_context` | function | no | `kwik.crud.context.Context` | unchanged | Context over the test's AsyncSession |
+| `permission_factory` | function | no | `collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.Permission]]` | retyped | The factory is an async callable |
+| `postgres` | session | no | `testcontainers.postgres.PostgresContainer` | unchanged | PostgreSQL container on its own database |
+| `regular_user` | session | yes | `kwik.models.user.User` | unchanged | Seeded once; returned detached with its roles and permissions loaded |
+| `role_factory` | function | no | `collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.Role]]` | retyped | The factory is an async callable |
+| `session` | function | yes | `kwik.database.KwikAsyncSession` | retyped | Rolled back after the test; the application gets its own sessions on the same connection |
+| `settings` | session | no | `kwik.settings.BaseKwikSettings` | unchanged | Settings for the test container |
+| `sibling_session` | function | no | `contextlib.AbstractAsyncContextManager[kwik.database.KwikAsyncSession]` | new | A second session on the test's connection |
+| `sync_engine` | session | no | `sqlalchemy.engine.Engine` | new | Sync engine for code that stays sync |
+| `sync_session` | function | no | `sqlalchemy.orm.Session` | new | Sync session on its own rolled-back connection |
+| `user_factory` | function | no | `collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.User]]` | retyped | The factory is an async callable |
+
+### Methods of `AsyncSession`, `AsyncEngine` and `AsyncConnection`
+
+| Class | Method | Awaited | Used with `async with` |
+|---|---|---|---|
+| `AsyncConnection` | `aclose` | yes | no |
+| `AsyncConnection` | `begin` | no | yes |
+| `AsyncConnection` | `begin_nested` | no | yes |
+| `AsyncConnection` | `begin_twophase` | no | no |
+| `AsyncConnection` | `close` | yes | no |
+| `AsyncConnection` | `commit` | yes | no |
+| `AsyncConnection` | `commit_prepared` | yes | no |
+| `AsyncConnection` | `exec_driver_sql` | yes | no |
+| `AsyncConnection` | `execute` | yes | no |
+| `AsyncConnection` | `execution_options` | yes | no |
+| `AsyncConnection` | `get_isolation_level` | yes | no |
+| `AsyncConnection` | `get_nested_transaction` | no | no |
+| `AsyncConnection` | `get_raw_connection` | yes | no |
+| `AsyncConnection` | `get_transaction` | no | no |
+| `AsyncConnection` | `in_nested_transaction` | no | no |
+| `AsyncConnection` | `in_transaction` | no | no |
+| `AsyncConnection` | `invalidate` | yes | no |
+| `AsyncConnection` | `recover_twophase` | yes | no |
+| `AsyncConnection` | `rollback` | yes | no |
+| `AsyncConnection` | `rollback_prepared` | yes | no |
+| `AsyncConnection` | `run_sync` | yes | no |
+| `AsyncConnection` | `scalar` | yes | no |
+| `AsyncConnection` | `scalars` | yes | no |
+| `AsyncConnection` | `start` | yes | no |
+| `AsyncConnection` | `stream` | yes | no |
+| `AsyncConnection` | `stream_scalars` | yes | no |
+| `AsyncEngine` | `begin` | no | yes |
+| `AsyncEngine` | `clear_compiled_cache` | no | no |
+| `AsyncEngine` | `connect` | yes | yes |
+| `AsyncEngine` | `dispose` | yes | no |
+| `AsyncEngine` | `execution_options` | no | no |
+| `AsyncEngine` | `get_execution_options` | no | no |
+| `AsyncEngine` | `raw_connection` | yes | no |
+| `AsyncEngine` | `update_execution_options` | no | no |
+| `AsyncSession` | `aclose` | yes | no |
+| `AsyncSession` | `add` | no | no |
+| `AsyncSession` | `add_all` | no | no |
+| `AsyncSession` | `begin` | no | yes |
+| `AsyncSession` | `begin_nested` | no | yes |
+| `AsyncSession` | `bind_mapper` | no | no |
+| `AsyncSession` | `bind_table` | no | no |
+| `AsyncSession` | `close` | yes | no |
+| `AsyncSession` | `close_all` | yes | no |
+| `AsyncSession` | `commit` | yes | no |
+| `AsyncSession` | `connection` | yes | no |
+| `AsyncSession` | `delete` | yes | no |
+| `AsyncSession` | `delete_all` | yes | no |
+| `AsyncSession` | `execute` | yes | no |
+| `AsyncSession` | `expire` | no | no |
+| `AsyncSession` | `expire_all` | no | no |
+| `AsyncSession` | `expunge` | no | no |
+| `AsyncSession` | `expunge_all` | no | no |
+| `AsyncSession` | `flush` | yes | no |
+| `AsyncSession` | `get` | yes | no |
+| `AsyncSession` | `get_async_bind` | no | no |
+| `AsyncSession` | `get_bind` | no | no |
+| `AsyncSession` | `get_nested_transaction` | no | no |
+| `AsyncSession` | `get_one` | yes | no |
+| `AsyncSession` | `get_transaction` | no | no |
+| `AsyncSession` | `identity_key` | no | no |
+| `AsyncSession` | `in_nested_transaction` | no | no |
+| `AsyncSession` | `in_transaction` | no | no |
+| `AsyncSession` | `invalidate` | yes | no |
+| `AsyncSession` | `is_modified` | no | no |
+| `AsyncSession` | `merge` | yes | no |
+| `AsyncSession` | `merge_all` | yes | no |
+| `AsyncSession` | `object_session` | no | no |
+| `AsyncSession` | `refresh` | yes | no |
+| `AsyncSession` | `reset` | yes | no |
+| `AsyncSession` | `rollback` | yes | no |
+| `AsyncSession` | `run_sync` | yes | no |
+| `AsyncSession` | `scalar` | yes | no |
+| `AsyncSession` | `scalars` | yes | no |
+| `AsyncSession` | `stream` | yes | no |
+| `AsyncSession` | `stream_scalars` | yes | no |
+<!-- api-table:end -->

@@ -1,0 +1,3642 @@
+# The kwik 2.0 API table: the fate of every public kwik name in 2.0, and of the internals the table lists.
+#
+# Read by the kwik-migrate convert stage and rendered into the handbook page migration-2.0.md by
+# tools/kwik-migrate/scripts/render_api_table.py. Names are dotted paths in the module that defines them (methods as
+# Class.method); `aliases` lists every other public path, instance paths included.
+#
+# [[symbol]]      kind: function | method | class | instance | attribute | module | fixture
+#                 fate: coroutine | unchanged | renamed | retyped | removed | new
+# [[protocol]]    a protocol an application implements; `methods` are the ones 2.0 makes coroutines.
+# [[fixture]]     pytest fixtures of kwik.testing.fixtures: scope, whether the fixture is async, the type of its value.
+# [[asyncsession]] one row per public method AsyncSession, AsyncEngine and AsyncConnection define; `hand` marks a value
+#                 corrected by hand, which tests/test_api_table.py does not check against SQLAlchemy.
+
+[[symbol]]
+name = "app.state.SessionLocal"
+kind = "attribute"
+fate = "retyped"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "An async_sessionmaker of AsyncSession"
+
+[[symbol]]
+name = "app.state.auth_session_store"
+kind = "attribute"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "app.state.settings"
+kind = "attribute"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.api.api_router"
+kind = "instance"
+fate = "unchanged"
+aliases = ["kwik.api.api_router", "kwik.api_router"]
+instance_of = "fastapi.routing.APIRouter"
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.api.build_api_router"
+kind = "function"
+fate = "unchanged"
+aliases = ["kwik.api.build_api_router"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.applications.kwik.Kwik"
+kind = "class"
+fate = "retyped"
+aliases = ["kwik.Kwik", "kwik.applications.Kwik"]
+instance_of = ""
+bases = []
+added_params = ["auth_session_store_factory"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "seed_db is an async callable taking an AsyncSession; the lifespan creates an async engine and session factory"
+
+[[symbol]]
+name = "kwik.applications.run.run"
+kind = "function"
+fate = "unchanged"
+aliases = ["kwik.applications.run", "kwik.run"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.auth.memory.InMemoryAuthSessionStore"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.auth.InMemoryAuthSessionStore"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Implements the async protocol; its methods are coroutines"
+
+[[symbol]]
+name = "kwik.auth.memory.InMemoryAuthSessionStore.create"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.auth.InMemoryAuthSessionStore.create"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.auth.memory.InMemoryAuthSessionStore.get"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.auth.InMemoryAuthSessionStore.get"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.auth.memory.InMemoryAuthSessionStore.revoke"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.auth.InMemoryAuthSessionStore.revoke"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.auth.memory.InMemoryAuthSessionStore.revoke_user"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.auth.InMemoryAuthSessionStore.revoke_user"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.auth.memory.InMemoryAuthSessionStore.rotate"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.auth.InMemoryAuthSessionStore.rotate"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.auth.memory.InMemoryAuthSessionStore.update"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.auth.InMemoryAuthSessionStore.update"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.auth.service.open_session"
+kind = "function"
+fate = "coroutine"
+aliases = ["kwik.auth.open_session"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; the store is an async store"
+
+[[symbol]]
+name = "kwik.auth.service.refresh_session"
+kind = "function"
+fate = "coroutine"
+aliases = ["kwik.auth.refresh_session"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; the store is an async store"
+
+[[symbol]]
+name = "kwik.auth.service.require_active_session"
+kind = "function"
+fate = "coroutine"
+aliases = ["kwik.auth.require_active_session"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; the store is an async store"
+
+[[symbol]]
+name = "kwik.auth.service.revoke_session"
+kind = "function"
+fate = "coroutine"
+aliases = ["kwik.auth.revoke_session"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; the store is an async store"
+
+[[symbol]]
+name = "kwik.auth.service.revoke_user_sessions"
+kind = "function"
+fate = "coroutine"
+aliases = ["kwik.auth.revoke_user_sessions"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; the store is an async store"
+
+[[symbol]]
+name = "kwik.auth.store.AuthSession"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.auth.AuthSession"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.auth.store.AuthSessionStore"
+kind = "class"
+fate = "retyped"
+aliases = ["kwik.auth.AuthSessionStore"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Every method is a coroutine; the protocol table lists them"
+
+[[symbol]]
+name = "kwik.core.password_policy.configure_password_policy"
+kind = "function"
+fate = "unchanged"
+aliases = ["kwik.security.configure_password_policy"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.core.password_policy.password_min_length"
+kind = "function"
+fate = "unchanged"
+aliases = ["kwik.security.password_min_length"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.crud.AutoCRUD"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.create"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.AutoCRUD.create"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.create_if_not_exist"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.AutoCRUD.create_if_not_exist"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.delete"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.AutoCRUD.delete"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.get"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.AutoCRUD.get"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.get_if_exist"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.AutoCRUD.get_if_exist"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.get_multi"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.AutoCRUD.get_multi"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.update"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.AutoCRUD.update"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.autocrud.NoDatabaseConnectionError"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.crud.NoDatabaseConnectionError"]
+instance_of = ""
+bases = ["builtins.Exception"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.autocrud._sort_query"
+kind = "function"
+fate = "removed"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = "kwik.crud.sort_query"
+context_manager = false
+blocking = false
+note = "Deprecated alias of sort_query"
+
+[[symbol]]
+name = "kwik.crud.autocrud.sort_query"
+kind = "function"
+fate = "unchanged"
+aliases = ["kwik.crud.sort_query"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Builds a statement; nothing to await"
+
+[[symbol]]
+name = "kwik.crud.context.Context"
+kind = "class"
+fate = "retyped"
+aliases = ["kwik.crud.Context"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "session is an AsyncSession"
+
+[[symbol]]
+name = "kwik.crud.context.MaybeUserCtx"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.crud.MaybeUserCtx"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.context.NoUserCtx"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.crud.NoUserCtx"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.context.UserCtx"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.crud.UserCtx"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.permissions.CRUDPermission"
+kind = "class"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = ["kwik.crud.autocrud.AutoCRUD"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.permissions.CRUDPermission.delete"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_permissions.delete", "kwik.crud.permissions.crud_permissions.delete"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.permissions.CRUDPermission.get_by_name"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_permissions.get_by_name", "kwik.crud.permissions.crud_permissions.get_by_name"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.permissions.CRUDPermission.get_roles_assignable_to"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_permissions.get_roles_assignable_to", "kwik.crud.permissions.crud_permissions.get_roles_assignable_to"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.permissions.CRUDPermission.get_roles_assigned_to"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_permissions.get_roles_assigned_to", "kwik.crud.permissions.crud_permissions.get_roles_assigned_to"]
+instance_of = ""
+bases = []
+added_params = ["context"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Takes context"
+
+[[symbol]]
+name = "kwik.crud.permissions.CRUDPermission.purge_all_roles"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_permissions.purge_all_roles", "kwik.crud.permissions.crud_permissions.purge_all_roles"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.permissions.crud_permissions"
+kind = "instance"
+fate = "unchanged"
+aliases = ["kwik.crud.crud_permissions"]
+instance_of = "kwik.crud.permissions.CRUDPermission"
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole"
+kind = "class"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = ["kwik.crud.autocrud.AutoCRUD"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole.assign_permission"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_roles.assign_permission", "kwik.crud.roles.crud_roles.assign_permission"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole.assign_user"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_roles.assign_user", "kwik.crud.roles.crud_roles.assign_user"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole.get_by_name"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_roles.get_by_name", "kwik.crud.roles.crud_roles.get_by_name"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole.get_permissions_assignable_to"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_roles.get_permissions_assignable_to", "kwik.crud.roles.crud_roles.get_permissions_assignable_to"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole.get_permissions_assigned_to"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_roles.get_permissions_assigned_to", "kwik.crud.roles.crud_roles.get_permissions_assigned_to"]
+instance_of = ""
+bases = []
+added_params = ["context"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Takes context"
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole.get_users_with"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_roles.get_users_with", "kwik.crud.roles.crud_roles.get_users_with"]
+instance_of = ""
+bases = []
+added_params = ["context"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Takes context"
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole.get_users_without"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_roles.get_users_without", "kwik.crud.roles.crud_roles.get_users_without"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole.remove_all_permissions"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_roles.remove_all_permissions", "kwik.crud.roles.crud_roles.remove_all_permissions"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole.remove_all_users"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_roles.remove_all_users", "kwik.crud.roles.crud_roles.remove_all_users"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole.remove_permission"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_roles.remove_permission", "kwik.crud.roles.crud_roles.remove_permission"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole.remove_user"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_roles.remove_user", "kwik.crud.roles.crud_roles.remove_user"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.roles.crud_roles"
+kind = "instance"
+fate = "unchanged"
+aliases = ["kwik.crud.crud_roles"]
+instance_of = "kwik.crud.roles.CRUDRole"
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers"
+kind = "class"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = ["kwik.crud.autocrud.AutoCRUD"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers.admin_reset_password"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_users.admin_reset_password", "kwik.crud.users.crud_users.admin_reset_password"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers.authenticate"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_users.authenticate", "kwik.crud.users.crud_users.authenticate"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers.change_password"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_users.change_password", "kwik.crud.users.crud_users.change_password"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers.create"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_users.create", "kwik.crud.users.crud_users.create"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers.create_if_not_exist"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_users.create_if_not_exist", "kwik.crud.users.crud_users.create_if_not_exist"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers.get_by_email"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_users.get_by_email", "kwik.crud.users.crud_users.get_by_email"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers.get_permissions"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_users.get_permissions", "kwik.crud.users.crud_users.get_permissions"]
+instance_of = ""
+bases = []
+added_params = ["context"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Takes context"
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers.get_roles"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_users.get_roles", "kwik.crud.users.crud_users.get_roles"]
+instance_of = ""
+bases = []
+added_params = ["context"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Takes context"
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers.has_permissions"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_users.has_permissions", "kwik.crud.users.crud_users.has_permissions"]
+instance_of = ""
+bases = []
+added_params = ["context"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Takes context and no longer falls back to a detached user"
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers.has_roles"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_users.has_roles", "kwik.crud.users.crud_users.has_roles"]
+instance_of = ""
+bases = []
+added_params = ["context"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Takes context"
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers.is_active"
+kind = "method"
+fate = "unchanged"
+aliases = ["kwik.crud.crud_users.is_active", "kwik.crud.users.crud_users.is_active"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Pure check; stays sync"
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers.reset_password"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_users.reset_password", "kwik.crud.users.crud_users.reset_password"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.users.crud_users"
+kind = "instance"
+fate = "unchanged"
+aliases = ["kwik.crud.crud_users"]
+instance_of = "kwik.crud.users._CRUDUsers"
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.database.KwikAsyncSession"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = ["sqlalchemy.ext.asyncio.session.AsyncSession"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "AsyncSession whose commit runs the after-commit callbacks"
+
+[[symbol]]
+name = "kwik.database.after_commit"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Runs a callback once the session's outermost transaction commits"
+
+[[symbol]]
+name = "kwik.database.async_session_scope"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = true
+blocking = false
+note = "Async context manager with the commit, rollback and close semantics of session_scope"
+
+[[symbol]]
+name = "kwik.database.create_async_engine"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Async engine over the same URL and pool settings"
+
+[[symbol]]
+name = "kwik.database.create_async_session"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Returns a KwikAsyncSession"
+
+[[symbol]]
+name = "kwik.database.create_async_session_factory"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Returns an async_sessionmaker of KwikAsyncSession"
+
+[[symbol]]
+name = "kwik.database.create_engine"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Sync; for Alembic, scripts and offline tools"
+
+[[symbol]]
+name = "kwik.database.create_session"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Sync; for Alembic, scripts and offline tools"
+
+[[symbol]]
+name = "kwik.database.create_session_factory"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Sync; for Alembic, scripts and offline tools"
+
+[[symbol]]
+name = "kwik.database.drain_after_commit"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Runs the callbacks queued by after_commit"
+
+[[symbol]]
+name = "kwik.database.on_engine_created"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Registers a callback kwik calls for every engine it creates"
+
+[[symbol]]
+name = "kwik.database.session_scope"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Sync context manager; the async counterpart is async_session_scope"
+
+[[symbol]]
+name = "kwik.database.warn_if_pool_exceeds_connections"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.dependencies.api_key.ApiKeyContext"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.dependencies.ApiKeyContext"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.dependencies.api_key._verify_api_key"
+kind = "function"
+fate = "coroutine"
+aliases = ["kwik.dependencies.api_key.verify_api_key", "kwik.dependencies.verify_api_key"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.context.NoUserContext"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.dependencies.NoUserContext"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.dependencies.context.UserContext"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.dependencies.UserContext"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.dependencies.context._get_no_user_context"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.context._get_user_context"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.filter_query.Filters"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.dependencies.Filters"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.dependencies.filter_query._filters"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.list_query.ListQuery"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.dependencies.ListQuery"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.dependencies.list_query._list_query"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.pagination.Pagination"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.dependencies.Pagination"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.dependencies.pagination._parse_pagination_parameters"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.permissions.forbid_privilege_escalation"
+kind = "function"
+fate = "coroutine"
+aliases = ["kwik.dependencies.forbid_privilege_escalation"]
+instance_of = ""
+bases = []
+added_params = ["context"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; takes the CRUD context"
+
+[[symbol]]
+name = "kwik.dependencies.permissions.has_permission"
+kind = "function"
+fate = "unchanged"
+aliases = ["kwik.dependencies.has_permission"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Sync factory; the dependency it returns is async"
+
+[[symbol]]
+name = "kwik.dependencies.permissions.has_permission.<locals>.check_permissions"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.session.Session"
+kind = "attribute"
+fate = "retyped"
+aliases = ["kwik.dependencies.Session"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Annotated AsyncSession"
+
+[[symbol]]
+name = "kwik.dependencies.session._commit_session"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Now an async generator dependency; commits after the endpoint returns"
+
+[[symbol]]
+name = "kwik.dependencies.session._get_session"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Now an async generator dependency; yields an AsyncSession"
+
+[[symbol]]
+name = "kwik.dependencies.settings.Settings"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.dependencies.Settings"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.dependencies.settings._get_settings"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.sorting_query.Sorting"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.dependencies.Sorting"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.dependencies.sorting_query._parse_sorting_query"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.token.AuthSessions"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.dependencies.AuthSessions"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.dependencies.token._bearer_payload"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Decodes the bearer token and checks its auth session once per request; never raises"
+
+[[symbol]]
+name = "kwik.dependencies.token._bearer_token"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.token._get_auth_session_store"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Same identity; now an async def dependency that also takes the request, the session and the settings"
+
+[[symbol]]
+name = "kwik.dependencies.token.bearer_scheme"
+kind = "instance"
+fate = "unchanged"
+aliases = []
+instance_of = "fastapi.security.http.HTTPBearer"
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.dependencies.token.current_token"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.dependencies.current_token"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.dependencies.token.get_token"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.users._bearer_user"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Loads the user (and the impersonator) once per request; never raises"
+
+[[symbol]]
+name = "kwik.dependencies.users._get_current_user"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.users._resolve_current_user"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.users.current_user"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.dependencies.current_user"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.dependencies.users.resolved_user"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.dependencies.resolved_user"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.exceptions.auth.AuthSessionsNotConfiguredError"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.exceptions.AuthSessionsNotConfiguredError"]
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.exceptions.auth.InvalidBearerTokenError"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.exceptions.InvalidBearerTokenError"]
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.exceptions.auth.MissingBearerTokenError"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.exceptions.MissingBearerTokenError"]
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.exceptions.auth.SessionRevokedError"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.exceptions.SessionRevokedError"]
+instance_of = ""
+bases = ["kwik.exceptions.auth.InvalidBearerTokenError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.exceptions.base.AccessDeniedError"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.exceptions.AccessDeniedError"]
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.exceptions.base.DuplicatedEntityError"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.exceptions.DuplicatedEntityError"]
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.exceptions.base.EntityNotFoundError"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.exceptions.EntityNotFoundError"]
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.exceptions.base.FileTooLargeError"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.exceptions.FileTooLargeError"]
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.exceptions.base.KwikError"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.exceptions.KwikError"]
+instance_of = ""
+bases = ["builtins.Exception"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.exceptions.handler.kwik_exception_handler"
+kind = "function"
+fate = "unchanged"
+aliases = ["kwik.exceptions.kwik_exception_handler"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.exceptions.handler.value_error_handler"
+kind = "function"
+fate = "unchanged"
+aliases = ["kwik.exceptions.value_error_handler"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.exceptions.users.AuthenticationFailedError"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.exceptions.AuthenticationFailedError"]
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.exceptions.users.InactiveUserError"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.exceptions.InactiveUserError"]
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.exceptions.users.UserNotFoundError"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.exceptions.UserNotFoundError"]
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.models.api_key.ApiKey"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.models.ApiKey"]
+instance_of = ""
+bases = ["kwik.models.base.Base"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.models.base.Base"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.models.Base"]
+instance_of = ""
+bases = ["sqlalchemy.orm.decl_api.DeclarativeBase"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Includes AsyncAttrs"
+
+[[symbol]]
+name = "kwik.models.mixins.RecordInfoMixin"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.models.RecordInfoMixin"]
+instance_of = ""
+bases = ["kwik.models.mixins.TimeStampsMixin", "kwik.models.mixins.UserMixin"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.models.mixins.TimeStampsMixin"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.models.TimeStampsMixin"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "last_modification_time is set by the application clock, in naive UTC"
+
+[[symbol]]
+name = "kwik.models.mixins.UserMixin"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.models.UserMixin"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.models.user.Permission"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.models.Permission"]
+instance_of = ""
+bases = ["kwik.models.base.Base", "kwik.models.mixins.RecordInfoMixin"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Relationships raise instead of loading lazily; load them with loader options"
+
+[[symbol]]
+name = "kwik.models.user.Role"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.models.Role"]
+instance_of = ""
+bases = ["kwik.models.base.Base", "kwik.models.mixins.RecordInfoMixin"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Relationships raise instead of loading lazily; load them with loader options"
+
+[[symbol]]
+name = "kwik.models.user.RolePermission"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.models.RolePermission"]
+instance_of = ""
+bases = ["kwik.models.base.Base", "kwik.models.mixins.RecordInfoMixin"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.models.user.User"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.models.User"]
+instance_of = ""
+bases = ["kwik.models.base.Base"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Relationships raise instead of loading lazily; load them with loader options"
+
+[[symbol]]
+name = "kwik.models.user.UserRole"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.models.UserRole"]
+instance_of = ""
+bases = ["kwik.models.base.Base", "kwik.models.mixins.RecordInfoMixin"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.routers.ApiKeyRouter"
+kind = "class"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = ["fastapi.routing.APIRouter"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.routers.AuthenticatedRouter"
+kind = "class"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = ["fastapi.routing.APIRouter"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.auth.RefreshRequest"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.RefreshRequest"]
+instance_of = ""
+bases = ["pydantic.main.BaseModel"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.mixins.ORMMixin"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.ORMMixin"]
+instance_of = ""
+bases = ["pydantic.main.BaseModel"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.mixins.RecordInfoMixin"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.RecordInfoMixin"]
+instance_of = ""
+bases = ["kwik.schemas.mixins.ORMMixin"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.pagination.Paginated"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.Paginated"]
+instance_of = ""
+bases = ["pydantic.main.BaseModel"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.permission.PermissionDefinition"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.PermissionDefinition"]
+instance_of = ""
+bases = ["kwik.schemas.permission._BaseSchema"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.permission.PermissionProfile"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.PermissionProfile"]
+instance_of = ""
+bases = ["kwik.schemas.mixins.ORMMixin", "kwik.schemas.permission._BaseSchema"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.permission.PermissionUpdate"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.PermissionUpdate"]
+instance_of = ""
+bases = ["kwik.schemas.permission._BaseSchema"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.role.RoleDefinition"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.RoleDefinition"]
+instance_of = ""
+bases = ["pydantic.main.BaseModel"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.role.RolePermissionAssignment"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.RolePermissionAssignment"]
+instance_of = ""
+bases = ["pydantic.main.BaseModel"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.role.RoleProfile"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.RoleProfile"]
+instance_of = ""
+bases = ["kwik.schemas.mixins.ORMMixin"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.role.RoleUpdate"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.RoleUpdate"]
+instance_of = ""
+bases = ["kwik.schemas.mixins.AtLeastOneFieldMixin"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.role.RoleUserAssignment"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.RoleUserAssignment"]
+instance_of = ""
+bases = ["pydantic.main.BaseModel"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.token.Token"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.Token"]
+instance_of = ""
+bases = ["pydantic.main.BaseModel"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.token.TokenPayload"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.TokenPayload"]
+instance_of = ""
+bases = ["pydantic.main.BaseModel"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.user.AdminPasswordReset"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.AdminPasswordReset"]
+instance_of = ""
+bases = ["pydantic.main.BaseModel"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.user.NewPassword"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.schemas.NewPassword"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.user.UserPasswordChange"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.UserPasswordChange"]
+instance_of = ""
+bases = ["pydantic.main.BaseModel"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.user.UserProfile"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.UserProfile"]
+instance_of = ""
+bases = ["kwik.schemas.mixins.ORMMixin"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.user.UserProfileUpdate"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.UserProfileUpdate"]
+instance_of = ""
+bases = ["kwik.schemas.mixins.AtLeastOneFieldMixin"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.user.UserRegistration"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.UserRegistration"]
+instance_of = ""
+bases = ["pydantic.main.BaseModel"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.user.UserSelfUpdate"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.schemas.UserSelfUpdate"]
+instance_of = ""
+bases = ["pydantic.main.BaseModel"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.security._assert_acting_account_active"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; takes an AsyncSession"
+
+[[symbol]]
+name = "kwik.security.authenticate_from_token"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; takes an AsyncSession"
+
+[[symbol]]
+name = "kwik.security.burn_password_check"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = true
+note = "Sync and blocking; burn_password_check_async is the coroutine"
+
+[[symbol]]
+name = "kwik.security.burn_password_check_async"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Coroutine; burn_password_check in a worker thread"
+
+[[symbol]]
+name = "kwik.security.check_password"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Coroutine; verify_password in a worker thread"
+
+[[symbol]]
+name = "kwik.security.create_refresh_token"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.security.create_token"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.security.decode_token"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.security.generate_password_reset_token"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.security.get_password_hash"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = true
+note = "Sync and blocking; hash_password is the coroutine"
+
+[[symbol]]
+name = "kwik.security.hash_password"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Coroutine; get_password_hash in a worker thread"
+
+[[symbol]]
+name = "kwik.security.password_fingerprint"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.security.verify_password"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = true
+note = "Sync and blocking; check_password is the coroutine"
+
+[[symbol]]
+name = "kwik.security.verify_password_reset_token"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; takes an async context"
+
+[[symbol]]
+name = "kwik.settings.BaseKwikSettings"
+kind = "class"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = ["kwik.settings.ServerSettings", "kwik.settings.UploadSettings"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.settings.ServerSettings"
+kind = "class"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = ["pydantic_settings.main.BaseSettings"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.settings.UploadSettings"
+kind = "class"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = ["pydantic_settings.main.BaseSettings"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.settings.redacted_settings_dump"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.testing"
+kind = "module"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.testing.client.IdentityAwareTestClient"
+kind = "class"
+fate = "retyped"
+aliases = ["kwik.testing.IdentityAwareTestClient"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Wraps the async client the client fixture yields"
+
+[[symbol]]
+name = "kwik.testing.client.IdentityAwareTestClient.clear_token_cache"
+kind = "method"
+fate = "unchanged"
+aliases = ["kwik.testing.IdentityAwareTestClient.clear_token_cache"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.testing.client.IdentityAwareTestClient.delete_as"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.testing.IdentityAwareTestClient.delete_as"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.testing.client.IdentityAwareTestClient.get_as"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.testing.IdentityAwareTestClient.get_as"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.testing.client.IdentityAwareTestClient.patch_as"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.testing.IdentityAwareTestClient.patch_as"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.testing.client.IdentityAwareTestClient.post_as"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.testing.IdentityAwareTestClient.post_as"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.testing.client.IdentityAwareTestClient.put_as"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.testing.IdentityAwareTestClient.put_as"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.testing.client.IdentityAwareTestClient.token_for"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.testing.IdentityAwareTestClient.token_for"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.testing.fixtures.bcrypt_memo._kwik_bcrypt_memo"
+kind = "fixture"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures._kwik_bcrypt_memo"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Autouse; memoizes bcrypt for the session"
+
+[[symbol]]
+name = "kwik.testing.fixtures.bcrypt_memo._kwik_bcrypt_memo_scope"
+kind = "fixture"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures._kwik_bcrypt_memo_scope"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Autouse; scopes the memo to each test"
+
+[[symbol]]
+name = "kwik.testing.fixtures.core_fixtures.admin_context"
+kind = "fixture"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures.admin_context"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Context over the test's AsyncSession with the admin user"
+
+[[symbol]]
+name = "kwik.testing.fixtures.core_fixtures.admin_user"
+kind = "fixture"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures.admin_user"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Seeded once; returned detached with its roles and permissions loaded"
+
+[[symbol]]
+name = "kwik.testing.fixtures.core_fixtures.engine"
+kind = "fixture"
+fate = "retyped"
+aliases = ["kwik.testing.fixtures.engine"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "AsyncEngine; schema creation moved to kwik_schema"
+
+[[symbol]]
+name = "kwik.testing.fixtures.core_fixtures.no_user_context"
+kind = "fixture"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures.no_user_context"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Context over the test's AsyncSession"
+
+[[symbol]]
+name = "kwik.testing.fixtures.core_fixtures.postgres"
+kind = "fixture"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures.postgres"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "PostgreSQL container on its own database"
+
+[[symbol]]
+name = "kwik.testing.fixtures.core_fixtures.regular_user"
+kind = "fixture"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures.regular_user"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Seeded once; returned detached with its roles and permissions loaded"
+
+[[symbol]]
+name = "kwik.testing.fixtures.core_fixtures.seed_admin_user"
+kind = "function"
+fate = "coroutine"
+aliases = ["kwik.testing.fixtures.seed_admin_user"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; takes an AsyncSession"
+
+[[symbol]]
+name = "kwik.testing.fixtures.core_fixtures.session"
+kind = "fixture"
+fate = "retyped"
+aliases = ["kwik.testing.fixtures.session"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Rolled back after the test; the application gets its own sessions on the same connection"
+
+[[symbol]]
+name = "kwik.testing.fixtures.core_fixtures.settings"
+kind = "fixture"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures.settings"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Settings for the test container"
+
+[[symbol]]
+name = "kwik.testing.fixtures.factories.permission_factory"
+kind = "fixture"
+fate = "retyped"
+aliases = ["kwik.testing.fixtures.permission_factory", "kwik.testing.permission_factory"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The factory is an async callable"
+
+[[symbol]]
+name = "kwik.testing.fixtures.factories.role_factory"
+kind = "fixture"
+fate = "retyped"
+aliases = ["kwik.testing.fixtures.role_factory", "kwik.testing.role_factory"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The factory is an async callable"
+
+[[symbol]]
+name = "kwik.testing.fixtures.factories.user_factory"
+kind = "fixture"
+fate = "retyped"
+aliases = ["kwik.testing.fixtures.user_factory", "kwik.testing.user_factory"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The factory is an async callable"
+
+[[symbol]]
+name = "kwik.testing.fixtures.kwik_schema"
+kind = "fixture"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Creates the tables on engine and drops them at the end; override to skip or change it"
+
+[[symbol]]
+name = "kwik.testing.fixtures.sibling_session"
+kind = "fixture"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A second session on the test's connection"
+
+[[symbol]]
+name = "kwik.testing.fixtures.sync_engine"
+kind = "fixture"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Sync engine for code that stays sync"
+
+[[symbol]]
+name = "kwik.testing.fixtures.sync_session"
+kind = "fixture"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Sync session on its own rolled-back connection"
+
+[[symbol]]
+name = "kwik.testing.fixtures.transactions.rolled_back_session"
+kind = "function"
+fate = "retyped"
+aliases = ["kwik.testing.fixtures.rolled_back_session"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = true
+blocking = false
+note = "An async context manager over an AsyncConnection: async with rolled_back_session(engine) as session"
+
+[[symbol]]
+name = "kwik.testing.fixtures.worker_client.DEFAULT_ALLOWED_THREAD_PREFIXES"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Thread-name prefixes the leak check allows"
+
+[[symbol]]
+name = "kwik.testing.fixtures.worker_client.WorkerClient"
+kind = "class"
+fate = "removed"
+aliases = ["kwik.testing.fixtures.WorkerClient"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Replaced by the checks the client fixture runs"
+
+[[symbol]]
+name = "kwik.testing.fixtures.worker_client.WorkerClientRegistry"
+kind = "class"
+fate = "removed"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Replaced by the checks the client fixture runs"
+
+[[symbol]]
+name = "kwik.testing.fixtures.worker_client._kwik_worker_clients"
+kind = "fixture"
+fate = "removed"
+aliases = ["kwik.testing.fixtures._kwik_worker_clients"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Internal; removed with WorkerClient"
+
+[[symbol]]
+name = "kwik.testing.fixtures.worker_client.auth_store"
+kind = "fixture"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures.auth_store"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The store kwik_app is configured with"
+
+[[symbol]]
+name = "kwik.testing.fixtures.worker_client.client"
+kind = "fixture"
+fate = "retyped"
+aliases = ["kwik.testing.fixtures.client"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "An async client whose requests run on sessions bound to the test's connection"
+
+[[symbol]]
+name = "kwik.testing.fixtures.worker_client.kwik_allowed_thread_prefixes"
+kind = "fixture"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures.kwik_allowed_thread_prefixes"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Thread-name prefixes the leak check allows; override to add your own"
+
+[[symbol]]
+name = "kwik.testing.fixtures.worker_client.kwik_app"
+kind = "fixture"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures.kwik_app"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Builds the application; its lifespan starts the first time client uses it"
+
+[[symbol]]
+name = "kwik.testing.query_counting.assert_max_queries"
+kind = "function"
+fate = "retyped"
+aliases = ["kwik.testing.assert_max_queries"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Takes an AsyncSession or an AsyncEngine"
+
+[[symbol]]
+name = "kwik.testing.scenario.Scenario"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.testing.Scenario"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.testing.scenario.Scenario.build"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.testing.Scenario.build"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.testing.scenario.ScenarioResult"
+kind = "class"
+fate = "unchanged"
+aliases = ["kwik.testing.ScenarioResult"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.utils.files.store_file"
+kind = "function"
+fate = "unchanged"
+aliases = ["kwik.utils.store_file"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[protocol]]
+name = "kwik.auth.store.AuthSessionStore"
+methods = ["create", "get", "update", "rotate", "revoke", "revoke_user"]
+
+[[fixture]]
+name = "_kwik_bcrypt_memo"
+scope = "session"
+async = false
+type = "kwik.testing.fixtures.bcrypt_memo.BcryptMemo"
+fate = "unchanged"
+note = "Autouse; memoizes bcrypt for the session"
+
+[[fixture]]
+name = "_kwik_bcrypt_memo_scope"
+scope = "function"
+async = false
+type = "None"
+fate = "unchanged"
+note = "Autouse; scopes the memo to each test"
+
+[[fixture]]
+name = "_kwik_worker_clients"
+scope = "session"
+async = false
+type = "kwik.testing.fixtures.worker_client.WorkerClientRegistry"
+fate = "removed"
+note = "Internal; removed with WorkerClient"
+
+[[fixture]]
+name = "admin_context"
+scope = "function"
+async = false
+type = "kwik.crud.context.Context"
+fate = "unchanged"
+note = "Context over the test's AsyncSession with the admin user"
+
+[[fixture]]
+name = "admin_user"
+scope = "session"
+async = true
+type = "kwik.models.user.User"
+fate = "unchanged"
+note = "Seeded once; returned detached with its roles and permissions loaded"
+
+[[fixture]]
+name = "auth_store"
+scope = "session"
+async = false
+type = "kwik.auth.memory.InMemoryAuthSessionStore"
+fate = "unchanged"
+note = "The store kwik_app is configured with"
+
+[[fixture]]
+name = "client"
+scope = "function"
+async = true
+type = "httpx2.AsyncClient"
+fate = "retyped"
+note = "An async client whose requests run on sessions bound to the test's connection"
+
+[[fixture]]
+name = "engine"
+scope = "session"
+async = true
+type = "sqlalchemy.ext.asyncio.AsyncEngine"
+fate = "retyped"
+note = "AsyncEngine; schema creation moved to kwik_schema"
+
+[[fixture]]
+name = "kwik_allowed_thread_prefixes"
+scope = "session"
+async = false
+type = "tuple[str, ...]"
+fate = "unchanged"
+note = "Thread-name prefixes the leak check allows; override to add your own"
+
+[[fixture]]
+name = "kwik_app"
+scope = "session"
+async = false
+type = "kwik.applications.kwik.Kwik"
+fate = "unchanged"
+note = "Builds the application; its lifespan starts the first time client uses it"
+
+[[fixture]]
+name = "kwik_schema"
+scope = "session"
+async = true
+type = "None"
+fate = "new"
+note = "Creates the tables on engine and drops them at the end; override to skip or change it"
+
+[[fixture]]
+name = "no_user_context"
+scope = "function"
+async = false
+type = "kwik.crud.context.Context"
+fate = "unchanged"
+note = "Context over the test's AsyncSession"
+
+[[fixture]]
+name = "permission_factory"
+scope = "function"
+async = false
+type = "collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.Permission]]"
+fate = "retyped"
+note = "The factory is an async callable"
+
+[[fixture]]
+name = "postgres"
+scope = "session"
+async = false
+type = "testcontainers.postgres.PostgresContainer"
+fate = "unchanged"
+note = "PostgreSQL container on its own database"
+
+[[fixture]]
+name = "regular_user"
+scope = "session"
+async = true
+type = "kwik.models.user.User"
+fate = "unchanged"
+note = "Seeded once; returned detached with its roles and permissions loaded"
+
+[[fixture]]
+name = "role_factory"
+scope = "function"
+async = false
+type = "collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.Role]]"
+fate = "retyped"
+note = "The factory is an async callable"
+
+[[fixture]]
+name = "session"
+scope = "function"
+async = true
+type = "kwik.database.KwikAsyncSession"
+fate = "retyped"
+note = "Rolled back after the test; the application gets its own sessions on the same connection"
+
+[[fixture]]
+name = "settings"
+scope = "session"
+async = false
+type = "kwik.settings.BaseKwikSettings"
+fate = "unchanged"
+note = "Settings for the test container"
+
+[[fixture]]
+name = "sibling_session"
+scope = "function"
+async = false
+type = "contextlib.AbstractAsyncContextManager[kwik.database.KwikAsyncSession]"
+fate = "new"
+note = "A second session on the test's connection"
+
+[[fixture]]
+name = "sync_engine"
+scope = "session"
+async = false
+type = "sqlalchemy.engine.Engine"
+fate = "new"
+note = "Sync engine for code that stays sync"
+
+[[fixture]]
+name = "sync_session"
+scope = "function"
+async = false
+type = "sqlalchemy.orm.Session"
+fate = "new"
+note = "Sync session on its own rolled-back connection"
+
+[[fixture]]
+name = "user_factory"
+scope = "function"
+async = false
+type = "collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.User]]"
+fate = "retyped"
+note = "The factory is an async callable"
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "bind_mapper"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "bind_table"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "refresh"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "run_sync"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "execute"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "scalar"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "scalars"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "get"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "get_one"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "stream"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "stream_scalars"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "delete"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "delete_all"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "merge"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "merge_all"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "flush"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "get_transaction"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "get_nested_transaction"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "get_bind"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "get_async_bind"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "connection"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "begin"
+awaitable = false
+context_manager = true
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "begin_nested"
+awaitable = false
+context_manager = true
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "rollback"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "commit"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "close"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "reset"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "aclose"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "invalidate"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "close_all"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "add"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "add_all"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "expire"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "expire_all"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "expunge"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "expunge_all"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "is_modified"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "in_transaction"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "in_nested_transaction"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "object_session"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncSession"
+method = "identity_key"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncEngine"
+method = "begin"
+awaitable = false
+context_manager = true
+hand = false
+
+[[asyncsession]]
+owner = "AsyncEngine"
+method = "connect"
+awaitable = true
+context_manager = true
+hand = true
+
+[[asyncsession]]
+owner = "AsyncEngine"
+method = "raw_connection"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncEngine"
+method = "execution_options"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncEngine"
+method = "dispose"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncEngine"
+method = "clear_compiled_cache"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncEngine"
+method = "update_execution_options"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncEngine"
+method = "get_execution_options"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "start"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "get_raw_connection"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "begin"
+awaitable = false
+context_manager = true
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "begin_nested"
+awaitable = false
+context_manager = true
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "begin_twophase"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "recover_twophase"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "rollback_prepared"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "commit_prepared"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "invalidate"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "get_isolation_level"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "in_transaction"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "in_nested_transaction"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "get_transaction"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "get_nested_transaction"
+awaitable = false
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "execution_options"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "commit"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "rollback"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "close"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "aclose"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "exec_driver_sql"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "stream"
+awaitable = true
+context_manager = false
+hand = true
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "execute"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "scalar"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "scalars"
+awaitable = true
+context_manager = false
+hand = false
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "stream_scalars"
+awaitable = true
+context_manager = false
+hand = true
+
+[[asyncsession]]
+owner = "AsyncConnection"
+method = "run_sync"
+awaitable = true
+context_manager = false
+hand = false
