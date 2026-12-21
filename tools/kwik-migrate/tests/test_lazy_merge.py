@@ -13,6 +13,9 @@ SHELF_LOADS = 2
 FIRST_LINE = 4
 OTHER_LINE = 5
 LATER_LINE = 9
+IDENTITY_COUNTS = ((1, 2), (1, 4), (3, 10))
+CLASSES_MEDIAN, CLASSES_P95 = 1, 3
+OBJECTS_MEDIAN, OBJECTS_P95 = 4, 10
 
 
 def _relationship(model: str, attribute: str, line: int, nodeid: str = "t.py::a") -> dict[str, object]:
@@ -68,7 +71,10 @@ def test_merge_marks_exercised_and_unknown(lazy_project: Path) -> None:
 def test_exercised_relationship_reports_count_and_first_call_site(lazy_project: Path) -> None:
     """LZ010 sits on the relationship declaration and gives the load count and the earliest call site."""
     rels, _ = analyse(ProjectIndex.build([lazy_project / "src"], root=lazy_project))
-    recorded = [_relationship("app.models.Book", "shelf", LATER_LINE), _relationship("app.models.Book", "shelf", 4)]
+    recorded = [
+        _relationship("app.models.Book", "shelf", LATER_LINE),
+        _relationship("app.models.Book", "shelf", FIRST_LINE),
+    ]
     [entry] = merge_recorded(rels, recorded).entries
     shelf = next(r for r in rels if r.attribute == "shelf")
     assert (entry.code, entry.path, entry.line, entry.severity) == ("LZ010", shelf.path, shelf.line, "info")
@@ -87,7 +93,7 @@ def test_column_loads_grouped_and_identity_map_summarised() -> None:
     """Column loads are grouped by model and attribute; identity-map records yield one summary entry."""
     identity = [
         {"kind": "identity_map", "classes": classes, "objects": objects, "nodeid": "t.py::r"}
-        for classes, objects in ((1, 2), (1, 4), (3, 10))
+        for classes, objects in IDENTITY_COUNTS
     ]
     recorded = [_column("name", OTHER_LINE), _column("name", FIRST_LINE), _column("id", FIRST_LINE), *identity]
     report = merge_recorded([], recorded)
@@ -95,8 +101,8 @@ def test_column_loads_grouped_and_identity_map_summarised() -> None:
     name = next(e for e in report.entries if e.code == "LZ012" and "name" in e.message)
     assert (name.line, name.severity) == (FIRST_LINE, "review")
     summary = next(e for e in report.entries if e.code == "LZ013")
-    assert "classes median 1, p95 3" in summary.message
-    assert "objects median 4, p95 10" in summary.message
+    assert f"classes median {CLASSES_MEDIAN}, p95 {CLASSES_P95}" in summary.message
+    assert f"objects median {OBJECTS_MEDIAN}, p95 {OBJECTS_P95}" in summary.message
 
 
 def test_malformed_records_are_ignored() -> None:
@@ -107,7 +113,7 @@ def test_malformed_records_are_ignored() -> None:
 
 def test_cli_merges_recorded_files(lazy_project: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """``--recorded GLOB`` merges every matching file into the report."""
-    (tmp_path / "rec.json.gw0").write_text(json.dumps([_relationship("app.models.Book", "shelf", 4)]))
+    (tmp_path / "rec.json.gw0").write_text(json.dumps([_relationship("app.models.Book", "shelf", FIRST_LINE)]))
     (tmp_path / "rec.json.gw1").write_text(json.dumps([_relationship("ext.Other", "x", OTHER_LINE)]))
     args = ["prepare", "lazy-loads", str(lazy_project / "src"), "--format", "json"]
     assert main([*args, "--recorded", str(tmp_path / "rec.json*")]) == 0
@@ -126,3 +132,13 @@ def test_cli_recorded_invalid_json_is_usage_error(lazy_project: Path, tmp_path: 
     (tmp_path / "rec.json").write_text("{not json")
     args = ["prepare", "lazy-loads", str(lazy_project / "src"), "--recorded", str(tmp_path / "rec.json")]
     assert main(args) == USAGE_ERROR
+
+
+def test_recorder_errors_reported() -> None:
+    """Error records become one LZ014 review entry per distinct message, so a broken recording is visible."""
+    error = {"kind": "error", "message": "ValueError: boom", "nodeid": "t.py::a"}
+    report = merge_recorded([], [error, error | {"nodeid": "t.py::b"}, {"kind": "error"}])
+    [entry] = report.entries
+    assert (entry.code, entry.severity) == ("LZ014", "review")
+    assert "ValueError: boom" in entry.message
+    assert f"{SHELF_LOADS} times" in entry.message

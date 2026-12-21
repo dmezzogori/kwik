@@ -12,6 +12,8 @@ import pytest
 
 PLUGIN = ("-p", "kwik_migrate.recorder")
 TEST_ADDED_OBJECTS = 2
+TEST_ADDED_AFTER_FIRST_REQUEST = 3
+ONE_CLASS = 1
 WORKERS = 2
 WORKER_FILES = ("rec.json.gw0", "rec.json.gw1")
 
@@ -89,6 +91,8 @@ def test_requests(session):
     session.add_all(parents); session.flush()
     client = TestClient(app)
     assert client.get("/load").json() == {"count": 3}
+    third = Parent(id=3)
+    session.add(third); session.flush()
     assert client.get("/load").json() == {"count": 3}
 """
 
@@ -173,8 +177,8 @@ def test_identity_map_probe_counts_objects_the_test_added(pytester: pytest.Pytes
     result = pytester.runpytest_subprocess(*PLUGIN, f"--kwik-recorder-out={out}", "--kwik-recorder-identity-map")
     result.assert_outcomes(passed=1)
     records = [r for r in _records(out) if r["kind"] == "identity_map"]
-    assert [r["objects"] for r in records] == [TEST_ADDED_OBJECTS, TEST_ADDED_OBJECTS]
-    assert [r["classes"] for r in records] == [1, 1]
+    assert [r["objects"] for r in records] == [TEST_ADDED_OBJECTS, TEST_ADDED_AFTER_FIRST_REQUEST]
+    assert [r["classes"] for r in records] == [ONE_CLASS, ONE_CLASS]
     assert all(r["nodeid"].endswith("test_requests") for r in records)
 
 
@@ -297,3 +301,127 @@ def test_immediate_loader_not_recorded(pytester: pytest.Pytester) -> None:
     out = pytester.path / "rec.json"
     pytester.runpytest_subprocess(*PLUGIN, f"--kwik-recorder-out={out}").assert_outcomes(passed=1)
     assert _records(out) == []
+
+
+def test_dist_without_workers_records_in_process(pytester: pytest.Pytester) -> None:
+    """``--dist load`` without ``-n`` runs the tests in this process, which writes ``PATH``."""
+    pytester.makeconftest(SQLITE_CONFTEST)
+    pytester.makepyfile(test_access=ACCESS_TEST)
+    out = pytester.path / "rec.json"
+    result = pytester.runpytest_subprocess(*PLUGIN, f"--kwik-recorder-out={out}", "--dist", "load")
+    result.assert_outcomes(passed=1)
+    assert [r["attribute"] for r in _records(out)] == ["parent"]
+
+
+def test_full_expiry_records_only_columns(pytester: pytest.Pytester) -> None:
+    """After a commit expires everything, reading a column records the columns, not the relationships."""
+    pytester.makeconftest(SQLITE_CONFTEST)
+    pytester.makepyfile(
+        test_commit="""
+        from conftest import Parent, Child
+        def test_commit(session):
+            child = Child(id=1, parent_id=1)
+            session.add_all([Parent(id=1), child]); session.commit()
+            assert child.parent_id == 1
+    """
+    )
+    out = pytester.path / "rec.json"
+    pytester.runpytest_subprocess(*PLUGIN, f"--kwik-recorder-out={out}").assert_outcomes(passed=1)
+    assert [(r["kind"], r["attribute"]) for r in _records(out)] == [("column", "id"), ("column", "parent_id")]
+
+
+FAILING_CALL_SITE = """
+import kwik_migrate.recorder
+def _broken(frame, rootpath):
+    raise ValueError("call site unavailable")
+kwik_migrate.recorder._call_site = _broken
+"""
+
+
+def test_recording_failures_are_written_under_xdist(pytester: pytest.Pytester) -> None:
+    """A recorder failure leaves the test outcome alone and is written to the worker file as an error record."""
+    pytester.makeconftest(SQLITE_CONFTEST + FAILING_CALL_SITE)
+    pytester.makepyfile(test_access=ACCESS_TEST, test_noop=NOOP_TESTS)
+    out = pytester.path / "rec.json"
+    result = pytester.runpytest_subprocess(*PLUGIN, f"--kwik-recorder-out={out}", "-n", str(WORKERS))
+    result.assert_outcomes(passed=3)
+    records = [r for name in WORKER_FILES for r in _records(pytester.path / name)]
+    assert records == [
+        {"kind": "error", "message": "ValueError: call site unavailable", "nodeid": "test_access.py::test_access"}
+    ]
+
+
+def test_closed_session_is_freed_without_gc(pytester: pytest.Pytester) -> None:
+    """Recording a column load keeps no reference cycle alive: a closed session is freed with gc disabled."""
+    pytester.makeconftest(SQLITE_CONFTEST)
+    pytester.makepyfile(
+        test_gc="""
+        import gc
+        import weakref
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+        from conftest import Base, Child, Parent
+        def test_freed():
+            engine = create_engine("sqlite://")
+            Base.metadata.create_all(engine)
+            gc.collect()
+            gc.disable()
+            try:
+                session = Session(engine)
+                child = Child(id=1, parent_id=1)
+                session.add_all([Parent(id=1), child]); session.flush()
+                session.expire(child, ["parent_id"])
+                assert child.parent_id == 1
+                ref = weakref.ref(session)
+                session.close()
+                del session, child
+                assert ref() is None
+            finally:
+                gc.enable()
+    """
+    )
+    out = pytester.path / "rec.json"
+    pytester.runpytest_subprocess(*PLUGIN, f"--kwik-recorder-out={out}").assert_outcomes(passed=1)
+    assert [r["attribute"] for r in _records(out)] == ["parent_id"]
+
+
+BROKEN_TEST_CLIENT = """
+import sys
+class _BrokenTestClient:
+    def find_spec(self, name, path=None, target=None):
+        if name == "starlette.testclient":
+            raise RuntimeError("the test client needs an HTTP client package")
+        return None
+sys.modules.pop("starlette.testclient", None)
+sys.meta_path.insert(0, _BrokenTestClient())
+"""
+
+
+def test_identity_map_probe_without_usable_test_client(pytester: pytest.Pytester) -> None:
+    """A test client import that raises ``RuntimeError`` turns the probe off with a warning instead of crashing."""
+    pytester.makeconftest(SQLITE_CONFTEST + BROKEN_TEST_CLIENT)
+    pytester.makepyfile(test_access=ACCESS_TEST)
+    out = pytester.path / "rec.json"
+    result = pytester.runpytest_subprocess(*PLUGIN, f"--kwik-recorder-out={out}", "--kwik-recorder-identity-map")
+    result.assert_outcomes(passed=1, warnings=1)
+    result.stdout.fnmatch_lines(["*identity-map probe is off*"])
+    assert [r["attribute"] for r in _records(out)] == ["parent"]
+
+
+def test_load_on_pending_recorded(pytester: pytest.Pytester) -> None:
+    """A load on a pending object with ``load_on_pending=True`` is recorded, as SQLAlchemy runs it."""
+    pytester.makeconftest(SQLITE_CONFTEST.replace("relationship()", "relationship(load_on_pending=True)"))
+    pytester.makepyfile(
+        test_pending="""
+        from conftest import Parent, Child
+        def test_pending(session):
+            parent = Parent(id=1)
+            session.add(parent); session.flush()
+            child = Child(id=1, parent_id=1)
+            session.add(child)
+            assert child.parent is parent
+    """
+    )
+    out = pytester.path / "rec.json"
+    pytester.runpytest_subprocess(*PLUGIN, f"--kwik-recorder-out={out}").assert_outcomes(passed=1)
+    assert [(r["kind"], r["attribute"]) for r in _records(out)] == [("relationship", "parent")]

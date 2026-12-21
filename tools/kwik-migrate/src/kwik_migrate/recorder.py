@@ -17,6 +17,7 @@ import functools
 import inspect
 import json
 import re
+import sys
 import weakref
 from pathlib import Path
 from types import FunctionType, MethodType
@@ -25,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import sqlalchemy
 from sqlalchemy import event
-from sqlalchemy.orm import Session, mapperlib, strategies
+from sqlalchemy.orm import ColumnProperty, Session, mapperlib, strategies
 from sqlalchemy.orm.base import PassiveFlag
 
 if TYPE_CHECKING:
@@ -140,7 +141,9 @@ class _Recorder:
         try:
             return record(*args)
         except Exception as exc:  # noqa: BLE001
-            self.errors.append(f"{type(exc).__name__}: {exc}")
+            message = f"{type(exc).__name__}: {exc}"
+            self.errors.append(message)
+            self.records.append({"kind": "error", "message": message, "nodeid": self.nodeid})
             return None
 
     def start_test(self, nodeid: str) -> None:
@@ -170,8 +173,9 @@ class _Recorder:
         refresh_state = getattr(state.load_options, "_refresh_state", None)
         mapper = refresh_state.mapper if refresh_state is not None else state.bind_mapper
         model = _qualified(refresh_state.class_ if refresh_state is not None else mapper.class_) if mapper else UNKNOWN
-        for name in _only_load_props(state):
-            prop = mapper.attrs.get(name) if mapper is not None and name != UNKNOWN else None
+        props = {name: mapper.attrs.get(name) if mapper is not None else None for name in _only_load_props(state)}
+        columns = {name: prop for name, prop in props.items() if isinstance(prop, ColumnProperty)}
+        for name, prop in columns.items() or [(UNKNOWN, None)]:
             self.records.append(
                 {
                     "kind": "column",
@@ -218,10 +222,9 @@ def _recording_load_for_state(
 ) -> Any:  # noqa: ANN401
     """Record the call, then run the original lazy loader."""
     recorder = _ACTIVE
-    if recorder is not None and passive & PassiveFlag.SQL_OK and state.key is not None:
-        caller = inspect.currentframe()
-        caller = caller.f_back if caller is not None else None
-        if caller is not None and caller.f_code not in _IMMEDIATE_CODES and not _in_refresh(caller):
+    if recorder is not None and passive & PassiveFlag.SQL_OK and _may_load(self, state):
+        caller = sys._getframe(1)  # the caller only: binding this frame in a local would create a reference cycle
+        if caller.f_code not in _IMMEDIATE_CODES and not _in_refresh(caller):
             recorder.safely(recorder.relationship, self, state, caller)
     return _ORIGINAL_LOAD(self, state, passive, *args, **kwargs)  # type: ignore[misc]
 
@@ -229,14 +232,21 @@ def _recording_load_for_state(
 setattr(_recording_load_for_state, ORIGINAL_MARK, _ORIGINAL_LOAD)
 
 
+def _may_load(strategy: Any, state: InstanceState[Any]) -> bool:  # noqa: ANN401
+    """Mirror the lazy loader's own guard: a pending object loads only with ``load_on_pending`` in a session."""
+    if state.key is not None:
+        return True
+    return bool(strategy.parent_property.load_on_pending or state._load_pending) and bool(state.session_id)
+
+
 def _on_execute(orm_execute_state: ORMExecuteState) -> None:
     """Record column loads (``do_orm_execute`` listener on ``Session``)."""
     recorder = _ACTIVE
     if recorder is None or not orm_execute_state.is_column_load:
         return
-    frame = inspect.currentframe()
-    if not _in_refresh(frame):
-        recorder.safely(recorder.column, orm_execute_state, frame)
+    caller = sys._getframe(1)  # the caller only: binding this frame in a local would create a reference cycle
+    if not _in_refresh(caller):
+        recorder.safely(recorder.column, orm_execute_state, caller)
 
 
 def _on_begin(session: Session, *_: Any) -> None:  # noqa: ANN401
@@ -288,7 +298,7 @@ def _install_request_patch() -> bool:
     global _ORIGINAL_REQUEST, _TEST_CLIENT  # noqa: PLW0603
     try:
         from starlette.testclient import TestClient  # noqa: PLC0415
-    except ImportError:
+    except (ImportError, RuntimeError):  # RuntimeError: starlette without its HTTP client package
         return False
     current = TestClient.__dict__["request"]
     _ORIGINAL_REQUEST = getattr(current, ORIGINAL_MARK, current)
@@ -323,7 +333,8 @@ def _role(config: pytest.Config) -> str:
     """Return ``worker`` (xdist worker), ``controller`` (xdist controller) or ``single``."""
     if hasattr(config, "workerinput"):
         return "worker"
-    if getattr(config.option, "dist", "no") != "no" and not config.option.collectonly:
+    dist = getattr(config.option, "dist", "no")
+    if dist != "no" and getattr(config.option, "tx", None) and not config.option.collectonly:
         return "controller"
     return "single"
 

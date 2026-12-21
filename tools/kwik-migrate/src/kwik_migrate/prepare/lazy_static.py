@@ -36,6 +36,7 @@ COLUMN_FIX = (
     "refresh the object explicitly after the commit, or keep the attribute loaded (expire_on_commit=False, undefer)"
 )
 RECORDED_PATH = Path("<recorded>")
+RECORDER_FIX = "fix the cause and record again; until then the recording may understate the lazy loads"
 P95 = 0.95
 
 
@@ -303,6 +304,7 @@ class _Recorded:
     columns: dict[tuple[str, str], list[_Site]] = field(default_factory=lambda: defaultdict(list))
     classes: list[int] = field(default_factory=list)
     objects: list[int] = field(default_factory=list)
+    errors: dict[str, int] = field(default_factory=lambda: defaultdict(int))
 
     def add(self, record: object) -> None:
         """Add one record; records that are not objects or lack the fields of their kind are skipped."""
@@ -314,6 +316,11 @@ class _Recorded:
             if isinstance(classes, int) and isinstance(objects, int):
                 self.classes.append(classes)
                 self.objects.append(objects)
+            return
+        if kind == "error":
+            message = record.get("message")
+            if isinstance(message, str):
+                self.errors[message] += 1
             return
         site = _site(record)
         owner, model, attribute = record.get("owner"), record.get("model"), record.get("attribute")
@@ -330,8 +337,9 @@ def merge_recorded(rels: list[LazyRelationship], recorded: Iterable[dict[str, An
     Merge lazy loads recorded by the pytest plugin into the static list of lazy relationships.
 
     ``LZ010`` marks a static relationship the tests exercised, ``LZ011`` a recorded relationship the static
-    analysis did not list, ``LZ012`` a recorded column load (grouped by model and attribute) and ``LZ013``
-    summarises the identity-map probe.  The first call site is the smallest ``(path, line)``.
+    analysis did not list, ``LZ012`` a recorded column load (grouped by model and attribute), ``LZ013``
+    summarises the identity-map probe and ``LZ014`` reports a recorder failure (one entry per distinct message):
+    loads may be missing from the recording.  The first call site is the smallest ``(path, line)``.
     """
     static = {(r.model, r.attribute): r for r in rels}
     grouped = _Recorded()
@@ -361,4 +369,7 @@ def merge_recorded(rels: list[LazyRelationship], recorded: Iterable[dict[str, An
             f"{_summary('classes', grouped.classes)}; {_summary('objects', grouped.objects)}"
         )
         report.add(Entry("LZ013", RECORDED_PATH, 0, message, None, "info"))
+    for error, count in sorted(grouped.errors.items()):
+        message = f"the recorder failed {_times(count)} ({error}); lazy loads may be missing from the recording"
+        report.add(Entry("LZ014", RECORDED_PATH, 0, message, RECORDER_FIX, "review"))
     return report
