@@ -6,10 +6,11 @@ Run from the repository root:
     python scripts/check_coroutines.py [PATHS...]    # PATHS default to `src tests`
 
 The script runs mypy on PATHS and keeps two kinds of diagnostic: `unused-coroutine` (a coroutine is created and
-dropped) and `truthy-bool` when its message names a `Coroutine` (a coroutine is tested as a boolean, which is always
-true). Every other mypy diagnostic is ignored. The kept diagnostics are printed one per line, as mypy reports them,
-without mypy's follow-up `note:` lines. The exit status is 1 when any diagnostic is kept, 0 otherwise, and 2 when
-mypy itself fails or is missing. mypy runs without a cache, so the run leaves no files behind.
+dropped) and `truthy-bool` when its message names a `Coroutine[...]` type (a coroutine is tested as a boolean, which
+is always true). Every other mypy diagnostic is ignored. The kept diagnostics are printed one per line, as mypy
+reports them, without mypy's follow-up `note:` lines. The exit status is 1 when any diagnostic is kept, 0 otherwise,
+and 2 when mypy itself fails (it crashes, or exits 1 without printing an error) or is missing. mypy runs without a
+cache, so the run leaves no files behind.
 """
 
 from __future__ import annotations
@@ -25,7 +26,9 @@ from typing import NoReturn
 DEFAULT_PATHS = ("src", "tests")
 UNUSED_COROUTINE = "unused-coroutine"
 TRUTHY_BOOL = "truthy-bool"
-COROUTINE = "Coroutine"
+# The type in the message, so a name that merely contains "Coroutine" does not match.
+COROUTINE_TYPE = re.compile(r'(?:has type|returns) "Coroutine\[')
+ERROR_MARKER = ": error: "
 CODE = re.compile(r"\[(?P<code>[a-z-]+)]$")
 MYPY_FINDINGS_STATUS = 1
 FAILED = 1
@@ -46,13 +49,13 @@ def check_root(root: Path) -> None:
 
 def is_missed_await(line: str) -> bool:
     """Return whether the mypy output `line` is a diagnostic that indicates a missed await."""
-    if ": error: " not in line:
+    if ERROR_MARKER not in line:
         return False
     found = CODE.search(line.rstrip())
     if found is None:
         return False
     code = found.group("code")
-    return code == UNUSED_COROUTINE or (code == TRUTHY_BOOL and COROUTINE in line)
+    return code == UNUSED_COROUTINE or (code == TRUTHY_BOOL and COROUTINE_TYPE.search(line) is not None)
 
 
 def run_mypy(paths: list[str], root: Path) -> subprocess.CompletedProcess[str]:
@@ -73,7 +76,8 @@ def main(argv: list[str]) -> int:
     root = Path.cwd()
     check_root(root)
     result = run_mypy(argv or list(DEFAULT_PATHS), root)
-    if result.returncode not in {0, MYPY_FINDINGS_STATUS}:
+    crashed = result.returncode == MYPY_FINDINGS_STATUS and ERROR_MARKER not in result.stdout
+    if result.returncode not in {0, MYPY_FINDINGS_STATUS} or crashed:
         fail(f"mypy failed with status {result.returncode}:\n{result.stdout}{result.stderr}")
     findings = [line for line in result.stdout.splitlines() if is_missed_await(line)]
     for line in findings:
