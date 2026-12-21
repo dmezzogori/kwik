@@ -59,6 +59,8 @@ HUNG_CHILD_SECONDS = 60
 SHORT_TIMEOUT_SECONDS = 1
 REAP_SECONDS = 10
 POLL_SECONDS = 0.05
+# The first letter of the state `ps` reports for a zombie.
+ZOMBIE_STATE = "Z"
 
 
 def module_file(module: str, root: Path) -> Path | None:
@@ -286,6 +288,37 @@ def run_in_process_group(
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
+def is_zombie(pid: int) -> bool:
+    """
+    Return whether `pid` names a zombie: a process that has exited and waits for its parent to reap it.
+
+    `ps` reports the state on Linux and macOS alike; a process it does not list is not a zombie.
+    """
+    ps = shutil.which("ps")
+    assert ps is not None
+    result = subprocess.run(  # noqa: S603 - ps resolved on PATH, fixed arguments
+        [ps, "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
+    )
+    return result.stdout.strip().startswith(ZOMBIE_STATE)
+
+
+def process_is_running(pid: int) -> bool:
+    """
+    Return whether `pid` names a process that has not exited.
+
+    Signal 0 probes for the process without signalling it. A zombie has exited, though signal 0 still finds it until
+    its parent reaps it, which a reparented process may wait for indefinitely where no init process reaps orphans.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # The process exists and belongs to another user.
+        return True
+    return not is_zombie(pid)
+
+
 def run_in_copy(copy: Path, *command: str) -> subprocess.CompletedProcess[str]:
     """Run `command` with `uv run` in the project at `copy`, from its locked environment."""
     uv = shutil.which("uv")
@@ -318,6 +351,24 @@ def test_swapped_plugin_contract(tmp_path: Path) -> None:
     assert LOOP_SCOPE_LINE in result.stderr
 
 
+def test_process_is_running_tells_a_live_process_from_a_dead_one() -> None:
+    """A live process is running; a killed one is not, whether it waits to be reaped as a zombie or is gone."""
+    sleep = shutil.which("sleep")
+    assert sleep is not None
+    with subprocess.Popen([sleep, str(HUNG_CHILD_SECONDS)]) as process:  # noqa: S603 - the argument list is this test's own
+        try:
+            assert process_is_running(process.pid)
+        finally:
+            process.kill()
+        deadline = time.monotonic() + REAP_SECONDS
+        while time.monotonic() < deadline and not is_zombie(process.pid):
+            time.sleep(POLL_SECONDS)
+        assert is_zombie(process.pid)
+        assert not process_is_running(process.pid)
+        process.wait()
+    assert not process_is_running(process.pid)
+
+
 def test_a_timed_out_run_leaves_no_process_behind(tmp_path: Path) -> None:
     """When a run times out, the processes it started are killed with it, not only the one that was waited on."""
     pid_file = tmp_path / "child.pid"
@@ -327,9 +378,9 @@ def test_a_timed_out_run_leaves_no_process_behind(tmp_path: Path) -> None:
 
     child = int(pid_file.read_text("utf-8"))
     deadline = time.monotonic() + REAP_SECONDS
-    while time.monotonic() < deadline and Path("/proc", str(child)).exists():
+    while time.monotonic() < deadline and process_is_running(child):
         time.sleep(POLL_SECONDS)
-    assert not Path("/proc", str(child)).exists()
+    assert not process_is_running(child)
 
 
 def test_child_environment_drops_the_run_variables(monkeypatch: pytest.MonkeyPatch) -> None:

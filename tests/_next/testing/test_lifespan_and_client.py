@@ -174,6 +174,39 @@ async def test_startup_that_never_finishes_times_out(monkeypatch: pytest.MonkeyP
     assert cancelled == [True]
 
 
+async def test_cancelling_start_cancels_the_lifespan() -> None:
+    """Cancelling `start` from outside cancels the lifespan, re-raises the cancellation and leaves none running."""
+    runs: list[str] = []
+    entered = asyncio.Event()
+    cancelled: list[bool] = []
+
+    @asynccontextmanager
+    async def lifespan_context(_app: FastAPI) -> AsyncGenerator[None, None]:
+        runs.append("startup")
+        if len(runs) == 1:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+        yield
+
+    lifespan = LifespanTask(FastAPI(lifespan=lifespan_context))
+    starting = asyncio.create_task(lifespan.start())
+    await entered.wait()
+    starting.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+
+    assert cancelled == [True]
+    # No lifespan is left set: it starts again rather than refusing as already started.
+    await lifespan.start()
+    await lifespan.stop()
+    assert runs == ["startup", "startup"]
+
+
 async def test_shutdown_error_is_raised_by_stop() -> None:
     """An exception in the shutdown is raised by `stop`."""
 

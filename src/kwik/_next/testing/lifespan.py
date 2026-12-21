@@ -26,6 +26,10 @@ class LifespanTask:
     Run ``app.router.lifespan_context(app)`` in a task of its own.
 
     `start` returns once the startup has finished; `stop` runs the shutdown and returns once it has finished.
+
+    A lifespan that crashes after its startup has finished, for example when a task in its task group fails, ends its
+    task with the crash, but the task stays set: `start` refuses as already started until `stop` is called, and
+    `stop` raises the crash.
     """
 
     def __init__(self, app: FastAPI) -> None:
@@ -52,7 +56,12 @@ class LifespanTask:
         RuntimeError
             When the lifespan was already started.
 
-        Any exception the startup raises is raised here at once, not after the timeout.
+        Any exception the startup raises is raised here at once, not after the timeout. When the task awaiting
+        `start` is cancelled, the lifespan is cancelled with it, the cancellation is raised here, and `start` may be
+        called again.
+
+        A crash of the lifespan after its startup has finished is not raised here: until `stop`, `start` raises
+        `RuntimeError`.
 
         """
         if self._task is not None:
@@ -82,7 +91,8 @@ class LifespanTask:
         """
         Run the shutdown and return when it has finished; do nothing when the lifespan is not running.
 
-        An exception the shutdown raises is raised here.
+        An exception the shutdown raises is raised here, and so is the exception of a lifespan that crashed after its
+        startup had finished; either way the lifespan is no longer set, so `start` may be called again.
         """
         task, self._task = self._task, None
         if task is None:
