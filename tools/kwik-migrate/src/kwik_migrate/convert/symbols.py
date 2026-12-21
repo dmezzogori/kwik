@@ -13,7 +13,7 @@ import libcst
 from libcst.metadata import PositionProvider
 
 from kwik_migrate.convert.inference import (
-    NOTHING,
+    NAMES,
     UNKNOWN,
     Inference,
     Parameter,
@@ -21,10 +21,10 @@ from kwik_migrate.convert.inference import (
     is_annotated,
     is_none,
     is_unknown,
-    join,
     without_subscript,
 )
 from kwik_migrate.convert.scopes import Assigned, Defined, collect
+from kwik_migrate.convert.solver import NOTHING, join
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -137,7 +137,7 @@ class SymbolIndex(Inference):
     def _fill_module(self, module: str, scope: Scope) -> None:
         table = self.module_globals[module] = {}
         for name in dict.fromkeys([*scope.bindings, *sorted(self._names_from_stars(scope))]):
-            target = self._name_in(scope, name)
+            target = self._definition(scope, name)
             if not target:
                 continue
             table[name] = target
@@ -203,7 +203,7 @@ class SymbolIndex(Inference):
             module=raw.scope.module,
             span=self._span(raw.node, positions),
             decorators=self._decorators(raw),
-            bases=[UNKNOWN if is_unknown(base) else base for base in self._class_bases(raw)],
+            bases=[UNKNOWN if is_unknown(base) else base for base in self._at(NAMES, lambda: self._class_bases(raw))],
             annotations={name: type_ for name in annotated if (type_ := types.get(name))},
             attributes={name: type_ for name, type_ in types.items() if type_ and name not in annotated},
             unknown_attributes=frozenset(name for name, type_ in types.items() if not type_),

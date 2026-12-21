@@ -161,8 +161,7 @@ def collect(info: ModuleInfo) -> ModuleScopes:
     collector = _Collector(info)
     info.wrapper.module.visit(collector)
     # A nonlocal name is the one an enclosing function binds anywhere in its body, also after the inner function.
-    for function in collector.functions:  # outer functions first
-        scope = function.scope
+    for scope in collector.scopes:  # outer scopes first
         for name in sorted(scope.nonlocals):
             target = _enclosing_binder(scope, name)
             if target is not None:
@@ -207,6 +206,7 @@ class _Collector(libcst.CSTVisitor):
         self.module = Scope("module", info.name, info.name)
         self.functions: list[RawFunction] = []
         self.classes: list[RawClass] = []
+        self.scopes: list[Scope] = []
         self.scope = self.module
         self.function: RawFunction | None = None
 
@@ -233,6 +233,7 @@ class _Collector(libcst.CSTVisitor):
         scope = Scope("function", self.module.name, name, outer)
         function = RawFunction(name, node, enclosing, outer, scope, list(_parameters(node.params)))
         self.functions.append(function)
+        self.scopes.append(scope)
         for position, (kind, param) in enumerate(function.parameters):
             scope.bind(param.name.value, Received(function, position))
             if position == 0 and enclosing.kind == "class" and kind.startswith("positional") and _has_self(node):
@@ -254,6 +255,7 @@ class _Collector(libcst.CSTVisitor):
         outer = self._outer(name, node.type_parameters)
         scope = Scope("class", self.module.name, name, outer)
         self.classes.append(RawClass(name, node, enclosing, outer, scope))
+        self.scopes.append(scope)
         self.scope, self.function = scope, None
         node.body.visit(self)
         self.scope, self.function = enclosing, enclosing_function

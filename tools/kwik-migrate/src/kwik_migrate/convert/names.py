@@ -92,6 +92,7 @@ ENTERED_RESULTS = {
     (ENGINE, "begin"): CONNECTION,
     (ASYNC_ENGINE, "connect"): ASYNC_CONNECTION,
     (ASYNC_ENGINE, "begin"): ASYNC_CONNECTION,
+    (ASYNC_RUNNER, "transaction"): ASYNC_SESSION,
 }
 """What ``with <instance>.<method>(...) as target`` binds."""
 

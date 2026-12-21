@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import libcst
+import libcst.matchers as m
 import pytest
 from kwik_migrate.convert import names
 from kwik_migrate.convert.manifest import Manifest
@@ -231,6 +232,41 @@ def test_aliases_and_attribute_chains(tmp_path: Path) -> None:
     assert s.resolve(expression("cu.get"), scope) == f"{AUTOCRUD}.get"
     assert s.resolve(expression("cu.get_by_email"), scope) == "kwik.crud.users._CRUDUsers.get_by_email"
     assert s.resolve(expression("other.missing"), scope) is None
+
+
+def test_a_variable_assigned_from_an_attribute_is_a_name_of_its_own(tmp_path: Path) -> None:
+    """Such a variable, its aliases and its imports have one name, whether or not its type is known."""
+    s = project(
+        tmp_path,
+        {
+            "src/app/m.py": "class A:\n    n: int\nx = A()\ny = x.n\ndebug = x.other\nalias = debug\n",
+            "src/app/n.py": "from . import m\nfrom .m import alias\nchain = m.debug\n",
+        },
+    )
+    names = s.module_globals["app.m"]
+    assert (names["y"], names["debug"], names["alias"]) == ("app.m.y", "app.m.debug", "app.m.debug")
+    assert s.module_globals["app.n"] == {"m": "app.m", "alias": "app.m.debug", "chain": "app.m.debug"}
+    assert s.instance_types == {"app.m.x": "app.m.A", "app.m.y": "builtins.int"}
+    scope = s.module_scopes["app.n"]
+    assert s.resolve(expression("m.debug"), scope) == s.lookup("alias", scope) == "app.m.debug"
+
+
+def test_an_aliased_submodule_import_follows_the_package(tmp_path: Path) -> None:
+    """``import a.b as m`` gives what ``a`` imports from ``a.b`` under that name; any other binding is ambiguous."""
+    s = project(
+        tmp_path,
+        {
+            "src/app/__init__.py": "from app.one import one\nfrom . import two\nclass Box: ...\nthree = Box()\n",
+            "src/app/one.py": "class One: ...\none = One()\n",
+            "src/app/two.py": "",
+            "src/app/three.py": "def run(): ...\n",
+            "src/app/m.py": "import app.one as a\nimport app.two as b\nimport app.three as c\nfrom app import three\n",
+        },
+    )
+    assert s.module_globals["app.m"] == {"a": "app.one.one", "b": "app.two", "three": "app.three"}
+    scope = s.module_scopes["app.m"]
+    assert s.type_of(expression("a"), scope) == "app.one.One"
+    assert (s.type_of(expression("c"), scope), s.resolve(expression("c.run"), scope)) == (None, None)
 
 
 def test_star_imports(tmp_path: Path) -> None:
@@ -711,6 +747,8 @@ def test_a_local_with_several_assignments(tmp_path: Path) -> None:
                 "        nonlocal session\n        session = e\n"
                 "def changed_later(e):\n    def inner():\n        nonlocal session\n        session = e\n"
                 "    session = create_session(e)\n"
+                "def changed_in_class(e):\n    session = create_session(e)\n    class C:\n"
+                "        nonlocal session\n        session = e\n"
                 "def changed_deeper(e):\n    def middle():\n        nonlocal session\n        def inner():\n"
                 "            nonlocal session\n            session = e\n    session = create_session(e)\n"
             )
@@ -718,7 +756,7 @@ def test_a_local_with_several_assignments(tmp_path: Path) -> None:
     )
     for function in ("agree", "later", "walrus", "either", "outer"):
         assert local(s, f"app.m.{function}", "session") == SESSION, function
-    for function in ("differ", "rebound", "changed", "changed_later", "changed_deeper"):
+    for function in ("differ", "rebound", "changed", "changed_later", "changed_in_class", "changed_deeper"):
         assert local(s, f"app.m.{function}", "session") is None, function
     assert (local(s, "app.m.cycle", "a"), local(s, "app.m.cycle", "b")) == (None, None)
     assert local(s, "app.m.outer.<locals>.inner", "copy") == SESSION
@@ -790,6 +828,12 @@ TEST = "def test_f(session):\n    found = session.get(1)\n"
                 f"        return MagicMock()\n{TEST}"
             )
         },
+        {"tests/conftest.py": f"{MOCKED}session = pytest.fixture(MagicMock)\n", "tests/test_m.py": TEST},
+        {
+            "tests/conftest.py": f"{MOCKED}session = pytest.fixture(scope='session')(MagicMock)\n",
+            "tests/test_m.py": TEST,
+        },
+        {"tests/conftest.py": f"{MOCKED}x = pytest.fixture(MagicMock, name='session')\n", "tests/test_m.py": TEST},
         {
             "tests/conftest.py": f"{MOCKED}@pytest.fixture(name='session')\ndef fake():\n    return MagicMock()\n",
             "tests/test_m.py": TEST,
@@ -825,7 +869,7 @@ def test_the_annotation_of_a_fixture_parameter_wins(tmp_path: Path) -> None:
 
 
 def test_a_name_rebound_from_its_own_attribute_or_call_is_unknown(tmp_path: Path) -> None:
-    """``x = x.attr`` and ``x = x.method()`` may change the class of ``x``; ``x = x`` and ``x = x or y`` do not."""
+    """``x = x.attr`` and ``x = x.method()`` change the class of ``x``, unless the attribute has the same class."""
     s = project(
         tmp_path,
         {
@@ -843,15 +887,21 @@ def test_a_name_rebound_from_its_own_attribute_or_call_is_unknown(tmp_path: Path
                 "def chain(db: Db):\n    db = db.session.execute\n"
                 "def loop(db: Db):\n    while db:\n        db = db.parent\n"
                 "def connection(db: Session):\n    db = db.connection()\n"
+                "def branch(db: Db):\n    db = (db or Db()).session\n"
+                "class Node:\n    parent: 'Node | None'\n    other: Db\n"
+                "def node(db: Node):\n    while db:\n        db = db.parent\n"
+                "def node_or(db: Node):\n    db = (db or Node()).parent.parent\n"
                 "def same(db: Db):\n    db = db\n"
                 "def either(db: Db):\n    db = db or Db()\n"
             ),
             "src/app/n.py": "from .db import db\ndb = db.session\n",
         },
     )
-    for function in ("attribute", "call", "chain", "loop", "connection"):
+    for function in ("attribute", "call", "chain", "loop", "connection", "branch"):
         assert local(s, f"app.m.{function}", "db") is None, function
         assert s.resolve(expression("db.execute"), s.functions[f"app.m.{function}"].scope) is None, function
+    for function in ("node", "node_or"):
+        assert local(s, f"app.m.{function}", "db") == "app.m.Node", function
     for function in ("same", "either"):
         assert local(s, f"app.m.{function}", "db") == "app.db.Db", function
     assert "db" not in s.module_globals["app.n"]
@@ -873,6 +923,36 @@ def test_long_chains_are_typed_in_linear_time(tmp_path: Path) -> None:
     assert local(s, "app.m.f", "stmt") is None
 
 
+def test_names_may_depend_on_each_other_deeply(tmp_path: Path) -> None:
+    """The depth of the dependencies is not limited by the interpreter's default recursion limit."""
+    count = sys.getrecursionlimit()
+    steps = "".join(f"    x{number} = x{number + 1}\n" for number in range(count))
+    s = project(tmp_path, {"src/app/m.py": f"{STORE}def f(x{count}: Store):\n{steps}"})
+    assert local(s, "app.m.f", "x0") == "app.m.Store"
+    assert sys.getrecursionlimit() == count
+
+
+@pytest.mark.parametrize("indent", ["", "    "])
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "x = x" + "".join(f".where(c{number})" for number in range(CHAIN)),
+        "x = x" + ".parent" * CHAIN,
+        "with x" + "".join(f".where(c{number})" for number in range(CHAIN)) + " as x: ...",
+        "x = (x or y)" + ".where(x)" * CHAIN,
+    ],
+)
+def test_long_chains_that_rebind_their_own_name(tmp_path: Path, statement: str, indent: str) -> None:
+    """A chain that starts from the name it binds is evaluated a few times, not once per path through it."""
+    header = "from sqlalchemy import select\nfrom vendor import Book, y\n" + ("def f():\n" if indent else "")
+    source = f"{header}{indent}x = select(Book)\n{indent}{statement}\n{indent}{statement}\n"
+    start = time.perf_counter()
+    s = project(tmp_path, {"src/app/m.py": source})
+    assert time.perf_counter() - start < CHAIN_SECONDS
+    scope = s.functions["app.m.f"].scope if indent else s.module_scopes["app.m"]
+    assert s.type_of(expression("x"), scope) is None
+
+
 def test_an_import_of_an_unknown_module_hides_earlier_names(tmp_path: Path) -> None:
     """``from vendor import *`` may rebind any name bound before it."""
     s = project(
@@ -882,11 +962,16 @@ def test_an_import_of_an_unknown_module_hides_earlier_names(tmp_path: Path) -> N
             "src/app/before.py": "from app.models import Book\nfrom vendor import *\ndef f(b: Book): ...\n",
             "src/app/after.py": "from vendor import *\nfrom app.models import Book\ndef f(b: Book): ...\n",
             "src/app/star.py": "from vendor import *\nfrom app.models import *\ndef f(b: Book): ...\n",
+            "src/app/compat.py": "from vendor import *\n",
+            "src/app/closed.py": "from vendor import *\n__all__ = ['thing']\n",
+            "src/app/through.py": "from app.models import Book\nfrom app.compat import *\ndef f(b: Book): ...\n",
+            "src/app/listed.py": "from app.models import Book\nfrom app.closed import *\ndef f(b: Book): ...\n",
         },
     )
-    assert "Book" not in s.module_globals["app.before"]
-    assert s.functions["app.before.f"].parameters[0].type is None
-    for module in ("after", "star"):
+    for module in ("before", "through"):
+        assert "Book" not in s.module_globals[f"app.{module}"], module
+        assert s.functions[f"app.{module}.f"].parameters[0].type is None, module
+    for module in ("after", "star", "listed"):
         assert s.module_globals[f"app.{module}"]["Book"] == "app.models.Book", module
         assert s.functions[f"app.{module}.f"].parameters[0].type == "app.models.Book", module
 
@@ -922,6 +1007,7 @@ def test_mapped_attributes_have_the_type_of_their_value(tmp_path: Path) -> None:
                 "    shelf: Mapped[Shelf]\n    maybe: Mapped[Shelf | None]\n    other: Mapped[Optional[Shelf]]\n"
                 "    quoted: Mapped['Shelf']\n    count: Mapped[int]\n"
                 "    rows: Mapped[list[Row]]\n    quoted_rows: Mapped['list[Row]']\n"
+                "    maybe_rows: Mapped[list[Row] | None]\n    other_rows: Mapped[Optional[list[Row]]]\n"
             )
         },
     )
@@ -934,7 +1020,30 @@ def test_mapped_attributes_have_the_type_of_their_value(tmp_path: Path) -> None:
         "quoted": shelf,
         "count": "builtins.int",
     }
-    assert info.unknown_attributes == {"rows", "quoted_rows"}
+    assert info.unknown_attributes == {"rows", "quoted_rows", "maybe_rows", "other_rows"}
+
+
+def test_a_mapped_attribute_of_the_class_is_not_its_value(tmp_path: Path) -> None:
+    """``Book.shelf`` is a column or relationship, ``book.shelf`` a shelf."""
+    s = project(
+        tmp_path,
+        {
+            "src/app/m.py": (
+                "from sqlalchemy import select\nfrom sqlalchemy.orm import Mapped\n"
+                "class Shelf:\n    def has(self): ...\n"
+                "class Book:\n    shelf: Mapped[Shelf]\n    title: Mapped[str]\n    plain: Shelf\n"
+                "def f(book: Book):\n    stmt = select(Book).where(Book.shelf.has(), Book.title.contains('x'))\n"
+                "    column = Book.shelf\n    value = book.shelf\n    plain = Book.plain\n"
+            )
+        },
+    )
+    info = s.functions["app.m.f"]
+    calls = [node.func for node in m.findall(info.node, m.Call()) if isinstance(node, libcst.Call)]
+    resolved = {s.resolve(func, info.scope) for func in calls}
+    assert resolved == {"app.m.Book.shelf.has", "app.m.Book.title.contains", "sqlalchemy.select", None}
+    assert local(s, "app.m.f", "column") is None
+    assert local(s, "app.m.f", "value") == local(s, "app.m.f", "plain") == "app.m.Shelf"
+    assert s.resolve(expression("book.shelf.has"), info.scope) == "app.m.Shelf.has"
 
 
 def test_the_session_of_a_kwik_context_is_async(tmp_path: Path) -> None:

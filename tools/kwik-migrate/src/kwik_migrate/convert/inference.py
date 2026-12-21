@@ -7,31 +7,33 @@ the project win over the rows of the manifest.
 
 A name has one meaning per scope, not one per line: when it is bound several times, all its bindings must agree. A
 binding to ``None`` is left out, because a call or an attribute read on None would fail anyway.
+
+Names may depend on each other, or on themselves (``x = x.parent``). Every internal answer is therefore ``NOTHING``, a
+name or None, and ``Solver`` finds the least solution. For it to be unique, a rule that gets ``NOTHING`` gives
+``NOTHING``, and a rule that gets None where it had a name gives None or the same answer. The questions that cannot keep
+to that are asked in a lower level, which is solved first and does not depend on the levels above it.
 """
 
 from __future__ import annotations
 
 import builtins
-import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal
 
 import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.scopes import Assigned, Defined, Entered, Imported, RawClass, Received, TypeAliased
+from kwik_migrate.convert.solver import NOTHING, Solver, join
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.scopes import Binding, ModuleScopes, ParameterKind, RawFunction, Scope
 
 UNKNOWN = "<unknown>"
 """Stands for a base class or a decorator that cannot be named."""
-
-NOTHING = ""
-"""What a binding to None says about a name: nothing. Internal; the public methods return None."""
 
 PytestRole = Literal["test", "fixture"]
 
@@ -49,6 +51,13 @@ WITHOUT_MEMBERS = frozenset(
 """External bases that define no method or attribute an application could mean."""
 
 FIXTURE_DECORATORS = frozenset({"pytest.fixture", "pytest_asyncio.fixture"})
+NAMES, TYPES, EVERYTHING = range(3)
+"""
+The levels: names alone, for the bases of classes; then types too, for the decorators that mark fixtures and the
+application whose state is read; then the types of the parameters filled by fixtures and of the application's session
+factory.
+"""
+
 ANY_FIXTURE = "*"
 """Stands for a fixture whose name is not a literal: it may have any name."""
 PARAMETRIZE = "pytest.mark.parametrize"
@@ -72,14 +81,6 @@ class Parameter:
     type: str | None
     has_default: bool
     fixture: str | None = None
-
-
-def join(values: Iterable[str | None]) -> str | None:
-    """Return the value all agree on, None when they differ or one is unknown, ``NOTHING`` when none says anything."""
-    distinct = set(values) - {NOTHING}
-    if not distinct:
-        return NOTHING
-    return distinct.pop() if len(distinct) == 1 else None
 
 
 def is_none(node: libcst.CSTNode | None) -> bool:
@@ -181,9 +182,13 @@ class Inference:
             if symbol.kind != "method" and not name.startswith("_"):
                 self._manifest_modules.setdefault(module, set()).add(name)
 
-        self._cache: dict[tuple[object, ...], object] = {}
-        self._active: dict[tuple[object, ...], int] = {}
-        self._reached: float = math.inf
+        self._collected = collected
+        self._level = EVERYTHING
+        self._solvers = {level: Solver() for level in (NAMES, TYPES, EVERYTHING)}
+        self._orders: dict[str, list[str]] = {}
+        self._bases_of: dict[str, tuple[str, ...]] = {}
+        self._given: dict[RawFunction, frozenset[str]] = {}
+        self._fixtures: frozenset[str] | None = None
         self._star_names: dict[str, frozenset[str]] = {}
         self._parsed: dict[str, libcst.BaseExpression | None] = {}
 
@@ -191,7 +196,7 @@ class Inference:
 
     def lookup(self, name: str, scope: Scope) -> str | None:
         """Return the qualified name ``name`` stands for in ``scope``; None for a local variable."""
-        return self._lookup(name, scope) or None
+        return self._lookup(name, scope) or self._defined_as(libcst.Name(name), scope) or None
 
     def resolve(self, expression: libcst.BaseExpression, scope: Scope) -> str | None:
         """
@@ -202,7 +207,7 @@ class Inference:
         (``fastapi.APIRouter.get``), else ``<name>.<attribute>`` for a receiver that has a name. Such a name is never
         that of a definition of the project.
         """
-        found = self._path(expression, scope)
+        found = self._path(expression, scope) or self._defined_as(expression, scope)
         if found or not isinstance(expression, libcst.Attribute):
             return found or None
         receiver = self.type_of(expression.value, scope) or self.resolve(expression.value, scope)
@@ -217,11 +222,7 @@ class Inference:
 
     def instance_type(self, name: str) -> str | None:
         """Return the class of the module-level instance ``name``, of the project or of the manifest."""
-        variable = self._variable(name)
-        if variable is not None:
-            return self._type_in(*variable) or None
-        cls = None if self._is_defined(name) else self.manifest.class_of_instance(name)
-        return None if cls is None else self.canonical(cls)
+        return self._instance_type(name) or None
 
     def canonical(self, name: str) -> str:
         """Return the one name used here for a name outside the project."""
@@ -248,22 +249,28 @@ class Inference:
         With ``after``, start after that class of the order, as ``super()`` does. None when no class is known to define
         it, or when a class whose members are not known comes first.
         """
-        order = self._order(cls)
+        return self._method(cls, name, after=after) or None
+
+    def _method(self, cls: str, name: str, *, after: str | None = None) -> str | None:
+        order = [cls] if self._level == NAMES else self._order(cls)
         if after is not None:
             order = order[order.index(after) + 1 :] if after in order else []
 
         def in_project(raw: RawClass) -> str | None:
             found = None if name in raw.writes else self._name_in(raw.scope, name)
-            return found if found and self._variable(found) is None else None
+            return None if found and self._variable(found) is not None else found
 
         return self._search(order, name, in_project, lambda current: self._manifest_method(current, name))
 
     def attribute_type(self, cls: str, name: str) -> str | None:
         """Return the class of the attribute ``name`` of the instances of ``cls``."""
+        return self._attribute_type(cls, name) or None
+
+    def _attribute_type(self, cls: str, name: str) -> str | None:
         return self._search(
             self._order(cls),
             name,
-            lambda raw: self._own_attribute(raw, name) or None,
+            lambda raw: self._own_attribute(raw, name),
             lambda current: names.ATTRIBUTE_TYPES.get((current, name)),
         )
 
@@ -299,28 +306,16 @@ class Inference:
 
     # -- evaluation --------------------------------------------------------------------------------------------
 
-    def _memo[T](self, key: tuple[object, ...], compute: Callable[[], T], pending: T) -> T:
-        """
-        Compute the value of ``key`` once.
+    def _solve(self, question: tuple[object, ...], compute: Callable[[], str | None]) -> str | None:
+        return self._solvers[self._level].solve(question, compute)
 
-        A value that depends on itself is ``pending`` while it is computed: for a name, ``NOTHING``, because a name adds
-        nothing to its own bindings. What is computed from that provisional value is not kept.
-        """
-        if key in self._cache:
-            return cast("T", self._cache[key])
-        if key in self._active:
-            self._reached = min(self._reached, self._active[key])
-            return pending
-        depth = self._active[key] = len(self._active)
-        outer, self._reached = self._reached, math.inf
-        value = compute()
-        del self._active[key]
-        if self._reached >= depth:
-            self._cache[key] = value
-            self._reached = outer
-        else:
-            self._reached = min(outer, self._reached)
-        return value
+    def _at[T](self, level: int, ask: Callable[[], T]) -> T:
+        """Ask a question in a lower level."""
+        current, self._level = self._level, level
+        try:
+            return ask()
+        finally:
+            self._level = current
 
     # Modules and the kinds of names.
 
@@ -336,14 +331,18 @@ class Inference:
         found = self._variables.get(name)
         if found is None or all(isinstance(b, Imported | Defined) for b in found[0].bindings[found[1]]):
             return None
-        return found if self._name_in(*found) == name else None
+        return found
+
+    def _instance_type(self, name: str) -> str | None:
+        variable = self._variable(name)
+        if variable is not None:
+            return self._type_in(*variable)
+        cls = None if self._is_defined(name) else self.manifest.class_of_instance(name)
+        return None if cls is None else self.canonical(cls)
 
     def _is_manifest_class(self, name: str) -> bool:
         symbol = self.manifest.symbols.get(name)
         return name in self._context_aliases or (symbol is not None and symbol.kind == "class")
-
-    def _is_known_module(self, path: str | None) -> bool:
-        return path is not None and (path in self.module_scopes or path in self._manifest_modules)
 
     def _is_class(self, name: str) -> bool:
         return name in self._raw_classes or name in names.EXTERNAL_CLASSES or self._is_manifest_class(name)
@@ -359,6 +358,14 @@ class Inference:
             )
         return self._star_names[scope.name]
 
+    def _listed(self, scope: Scope) -> set[str] | None:
+        """Return the names of a literal ``__all__``, else None."""
+        declared = scope.bindings.get("__all__", [])
+        if len(declared) != 1 or not isinstance(declared[0], Assigned):
+            return None
+        listed = _strings(declared[0].value)
+        return None if listed is None else set(listed)
+
     def _exports(self, path: str | None, seen: frozenset[str]) -> set[str]:
         """Return the names ``from path import *`` binds."""
         if path is None or path in seen:
@@ -366,15 +373,22 @@ class Inference:
         scope = self.module_scopes.get(path)
         if scope is None:
             return self._manifest_modules.get(path, set())
-        declared = scope.bindings.get("__all__", [])
-        if len(declared) == 1 and isinstance(declared[0], Assigned):
-            listed = _strings(declared[0].value)
-            if listed is not None:
-                return set(listed)
+        listed = self._listed(scope)
+        if listed is not None:
+            return listed
         found = set(scope.bindings)
         for star, _ in scope.stars:
             found |= self._exports(star, seen | {path})
         return {name for name in found if not name.startswith("_")}
+
+    def _is_open(self, path: str | None, seen: frozenset[str] = frozenset()) -> bool:
+        """Tell whether ``from path import *`` may bind names that are not known."""
+        scope = None if path is None else self.module_scopes.get(path)
+        if path is None or scope is None:
+            return path not in self._manifest_modules
+        if path in seen or self._listed(scope) is not None:
+            return False
+        return any(self._is_open(star, seen | {path}) for star, _ in scope.stars)
 
     def _stars_with(self, scope: Scope, name: str) -> list[str]:
         """Return the modules whose star import gives ``name`` its value in ``scope``, unless it is rebound later."""
@@ -385,17 +399,15 @@ class Inference:
         return [path for path, place in scope.stars if path and place > last and name in self._exports(path, seen)]
 
     def _has_unknown_star(self, scope: Scope) -> bool:
-        return any(not self._is_known_module(path) for path, _ in scope.stars)
+        return any(self._is_open(path) for path, _ in scope.stars)
 
     def _hidden_by_unknown_star(self, scope: Scope, name: str) -> bool:
-        """Tell whether a star import of a module that is not known comes after every binding of ``name``."""
-        unknown = [place for path, place in scope.stars if not self._is_known_module(path)]
+        """Tell whether a star import that may bind any name comes after every binding of ``name``."""
+        unknown = [place for path, place in scope.stars if self._is_open(path)]
         if not unknown:
             return False
         seen = frozenset({scope.name})
-        known = (
-            place for path, place in scope.stars if self._is_known_module(path) and name in self._exports(path, seen)
-        )
+        known = (place for path, place in scope.stars if name in self._exports(path, seen))
         return max(unknown) > max(scope.last_bound.get(name, 0), *known, 0)
 
     # Names.
@@ -408,10 +420,11 @@ class Inference:
         current: Scope | None = scope
         sees_class = True  # only the code directly in a class body sees the names of the class
         while current is not None:
-            if name in current.redirects:
-                return current.redirects[name]
-            if (current.kind != "class" or sees_class) and self._binds(current, name):
-                return current
+            if current.kind != "class" or sees_class:
+                if name in current.redirects:
+                    return current.redirects[name]
+                if self._binds(current, name):
+                    return current
             sees_class = sees_class and current.kind == "type_parameters"
             current = current.parent
         return None
@@ -427,50 +440,121 @@ class Inference:
         return f"builtins.{name}"
 
     def _name_in(self, scope: Scope, name: str) -> str | None:
-        """Return what the bindings of ``name`` in ``scope`` stand for."""
-        return self._memo(("name", scope, name), lambda: self._name_from_bindings(scope, name), NOTHING)
+        """Return the definition, or the variable of a module or class, all the bindings of ``name`` lead to."""
+        return self._solve(("name", scope, name), lambda: self._name_from_bindings(scope, name))
 
     def _name_from_bindings(self, scope: Scope, name: str) -> str | None:
         if self._hidden_by_unknown_star(scope, name):
             return None
-        own = f"{scope.name}.{name}" if scope.kind in {"module", "class"} else None
         bindings = scope.bindings.get(name, [])
-        targets = [self._target(binding, own) for binding in bindings]
-        targets += [self._import(path, name) for path in self._stars_with(scope, name)]
-        if bindings and len(targets) == len(bindings) and all(map(_binds_none, bindings)):
-            return own
+        stars = self._stars_with(scope, name)
+        if bindings and not stars and all(map(_binds_none, bindings)):
+            return self._own_name(scope, name)
+        return join(
+            [
+                *(self._target(binding, scope, name) for binding in bindings),
+                *(self._import(path, name) for path in stars),
+            ]
+        )
+
+    @staticmethod
+    def _own_name(scope: Scope, name: str) -> str | None:
+        return f"{scope.name}.{name}" if scope.kind in {"module", "class"} else None
+
+    def _definition(self, scope: Scope, name: str, seen: frozenset[tuple[str, str]] = frozenset()) -> str | None:
+        """
+        Return what ``name`` stands for, given the solution for all names.
+
+        It differs from ``_name_in`` for a variable assigned from an attribute that is no definition, as in ``debug =
+        settings.debug``: that is a variable of its own, which can only be said once the attribute is known not to be
+        a definition.
+        """
+        found = self._name_in(scope, name)
+        if found or self._hidden_by_unknown_star(scope, name) or (scope.name, name) in seen:
+            return found
+        seen |= {(scope.name, name)}
+        targets = [self._imported_as(path, name, seen) for path in self._stars_with(scope, name)]
+        for binding in scope.bindings.get(name, []):
+            target = self._target(binding, scope, name)
+            match binding:
+                case Assigned(value=value, scope=evaluated) if target is None and value is not None:
+                    target = self._defined_as(value, evaluated, seen) or self._own_name(scope, name)
+                case Imported(path=str(path), name=str(imported)) if target is None:
+                    target = self._imported_as(path, imported, seen)
+            targets.append(target)
         return join(targets)
 
-    def _target(self, binding: Binding, own: str | None) -> str | None:  # noqa: PLR0911
-        """Return the definition a binding leads to; ``own`` is the name of the variable when it is one itself."""
+    def _imported_as(self, module: str, name: str, seen: frozenset[tuple[str, str]]) -> str | None:
+        origin = self.module_scopes.get(module)
+        return None if origin is None or not self._binds(origin, name) else self._definition(origin, name, seen)
+
+    def _defined_as(
+        self, expression: libcst.BaseExpression, scope: Scope, seen: frozenset[tuple[str, str]] = frozenset()
+    ) -> str | None:
+        """Return the ``_definition`` a name, or a name read from a module, leads to."""
+        if isinstance(expression, libcst.Name):
+            name = expression.value
+            binder = None if name in scope.inner_names else self._binder(name, scope)
+            return None if binder is None else self._definition(binder, name, seen)
+        if isinstance(expression, libcst.Attribute):
+            module = self._path(expression.value, scope)
+            if module and self._is_module(module) and not self._is_defined(module):
+                return self._imported_as(module, expression.attr.value, seen)
+        return None
+
+    def _target(self, binding: Binding, scope: Scope, name: str) -> str | None:  # noqa: PLR0911
+        """Return the definition or variable a binding of ``name`` in ``scope`` leads to."""
         match binding:
             case Imported(path=None):
                 return None
             case Imported(path=str(path), name=None):
-                # ``import package.module as alias`` binds the attribute of the package, which the package may rebind.
-                parent, _, last = path.rpartition(".")
-                scope = self.module_scopes.get(parent)
-                return self._import(parent, last) if scope is not None and self._binds(scope, last) else path
-            case Imported(path=str(path), name=str(name)):
-                return self._import(path, name)
-            case Defined(name=name):
-                return name
-            case Assigned(value=value, scope=scope, annotation=None) if value is not None:
+                parent, last = self._rebound_submodule(path)
+                return path if last is None else self._import(parent, last) if parent else None
+            case Imported(path=str(path), name=str(imported)):
+                submodule = f"{path}.{imported}"
+                if (path, imported) == (scope.name, name) and self._is_module(submodule):
+                    return submodule  # ``from . import name`` in the package itself
+                return self._import(path, imported)
+            case Defined(name=defined):
+                return defined
+            case Assigned(value=value, scope=evaluated, annotation=None) if value is not None:
                 if is_none(value):
                     return NOTHING
-                found = self._path(value, scope)
-                return own if found is None else found
+                if isinstance(value, libcst.Name | libcst.Attribute):
+                    return self._path(value, evaluated)
+                return self._own_name(scope, name)
             case _:
-                return own
+                return self._own_name(scope, name)
+
+    def _rebound_submodule(self, path: str) -> tuple[str, str | None]:
+        """
+        Return the package and name ``import path as alias`` reads when the package binds the name of its submodule.
+
+        Importing a submodule sets the name in its package. A package that imports the name from the submodule itself
+        has loaded it before, so its own binding stays: ``(package, name)``. After any other binding it is not certain
+        which came last: ``("", name)``. The name is None when the package does not bind it.
+        """
+        parent, _, last = path.rpartition(".")
+        scope = self.module_scopes.get(parent)
+        if scope is None or not self._binds(scope, last):
+            return parent, None
+
+        def loads(module: str | None) -> bool:
+            return module is not None and f"{module}.".startswith(f"{path}.")
+
+        bindings = scope.bindings.get(last, [])
+        itself = [isinstance(b, Imported) and (b.path, b.name) == (parent, last) for b in bindings]
+        if all(itself) and not self._stars_with(scope, last):
+            return parent, None
+        kept = all(isinstance(b, Imported) and loads(b.path) for b in bindings)
+        return (parent if kept and all(map(loads, self._stars_with(scope, last))) else ""), last
 
     def _import(self, module: str, name: str) -> str | None:
         """Return what ``from module import name`` gives."""
         scope = self.module_scopes.get(module)
-        path = f"{module}.{name}"
         if scope is not None and self._binds(scope, name):
-            found = self._name_in(scope, name)
-            # ``from . import name`` in the package itself binds the name to its submodule.
-            return path if found == NOTHING and self._is_module(path) else found
+            return self._name_in(scope, name)
+        path = f"{module}.{name}"
         if scope is not None or module in self._packages:
             return path if self._is_module(path) else None
         return self.canonical(path)
@@ -481,34 +565,33 @@ class Inference:
             return self._lookup(expression.value, scope)
         if not isinstance(expression, libcst.Attribute):
             return None
-        return self._memo(("path", expression, scope), lambda: self._attribute_path(expression, scope), None)
+        return self._solve(("path", expression, scope), lambda: self._attribute_path(expression, scope))
 
     def _attribute_path(self, expression: libcst.Attribute, scope: Scope) -> str | None:
-        # ``NOTHING`` for the receiver is a name still being computed, as in ``x = x.attr``: its value is not known.
         receiver = self._path(expression.value, scope)
-        if receiver:
-            return self._member(receiver, expression.attr.value)
-        type_ = None if receiver == NOTHING else self._type(expression.value, scope)
-        return self.find_method(type_, expression.attr.value) if type_ else None
+        if receiver is not None:
+            return self._member(receiver, expression.attr.value) if receiver else NOTHING
+        type_ = self._type(expression.value, scope)
+        return self._method(type_, expression.attr.value) if type_ else type_
 
     def _member(self, name: str, attribute: str) -> str | None:
         """Return the definition of an attribute of a module, class or instance."""
         if name in self._raw_functions:
             return None
         if name in self._raw_classes:
-            return self.find_method(name, attribute)
+            return self._method(name, attribute)
         variable = self._variable(name)
         if variable is not None:
             type_ = self._type_in(*variable)
-            return self.find_method(type_, attribute) if type_ else None
+            return self._method(type_, attribute) if type_ else type_
         if self._is_module(name):
             return self._import(name, attribute)
         path = self.canonical(f"{name}.{attribute}")
         symbol = self.manifest.symbols.get(name)
         if path in self.manifest.symbols or symbol is None or symbol.kind == "module":
             return path
-        cls = symbol.name if symbol.kind == "class" else self.instance_type(name)
-        return None if cls is None else self.find_method(cls, attribute)
+        cls = symbol.name if symbol.kind == "class" else self._instance_type(name)
+        return None if cls is None else self._method(cls, attribute)
 
     # Types.
 
@@ -520,19 +603,16 @@ class Inference:
 
     def _type_in(self, scope: Scope, name: str) -> str | None:
         """Return the type all the bindings of ``name`` in ``scope`` agree on."""
-        return self._memo(
+        if self._level == NAMES or self._hidden_by_unknown_star(scope, name):
+            return None
+        return self._solve(
             ("type", scope, name),
-            lambda: (
-                None
-                if self._hidden_by_unknown_star(scope, name)
-                else join(
-                    [
-                        *(self._binding_type(binding) for binding in scope.bindings.get(name, [])),
-                        *(self._imported_type(path, name) for path in self._stars_with(scope, name)),
-                    ]
-                )
+            lambda: join(
+                [
+                    *(self._binding_type(binding) for binding in scope.bindings.get(name, [])),
+                    *(self._imported_type(path, name) for path in self._stars_with(scope, name)),
+                ]
             ),
-            NOTHING,
         )
 
     def _binding_type(self, binding: Binding) -> str | None:  # noqa: PLR0911
@@ -540,39 +620,42 @@ class Inference:
             case Imported(path=str(path), name=str(name)):
                 return self._imported_type(path, name)
             case Imported(path=str(path), name=None):
-                parent, _, last = path.rpartition(".")
-                scope = self.module_scopes.get(parent)
-                return self._imported_type(parent, last) if scope is not None and self._binds(scope, last) else None
-            case Assigned(annotation=annotation, scope=scope) if (
-                annotation is not None and self._path(annotation, scope) not in WRAPPERS  # a bare Final or ClassVar
-            ):
-                return self._annotated(annotation, scope) or None
-            case Assigned(value=value, scope=scope) if value is not None:
-                return self._type(value, scope)
+                parent, last = self._rebound_submodule(path)
+                return self._imported_type(parent, last) if parent and last else None
+            case Assigned(value=value, annotation=annotation, scope=scope):
+                # A bare ``Final`` or ``ClassVar`` leaves the type to the value.
+                if annotation is not None and self._path(annotation, scope) not in WRAPPERS:
+                    return self._annotated(annotation, scope)
+                return None if value is None else self._type(value, scope)
             case Entered(context=context, scope=scope, is_async=is_async):
                 return self._entered_type(context, scope, is_async=is_async)
             case Received(function=function, position=position):
-                if position == 0 and function.scope.owner is not None:
-                    return function.scope.owner.name
-                parameters = self._parameters(function)
-                variadic = function.parameters[position][0].startswith("var_")
-                return parameters[position].type if parameters and not variadic else None
+                return self._received_type(function, position)
             case _:
                 return None
+
+    def _received_type(self, function: RawFunction, position: int) -> str | None:
+        """Return the type of a parameter inside its function."""
+        kind, param = function.parameters[position]
+        if position == 0 and function.scope.owner is not None:
+            return function.scope.owner.name
+        return None if kind.startswith("var_") else self._parameter_type(function, param)
 
     def _imported_type(self, module: str, name: str) -> str | None:
         scope = self.module_scopes.get(module)
         if scope is not None:
             return self._type_in(scope, name) if self._binds(scope, name) else None
-        return self.instance_type(self.canonical(f"{module}.{name}"))
+        return self._instance_type(self.canonical(f"{module}.{name}"))
 
     def _type(self, expression: libcst.BaseExpression, scope: Scope) -> str | None:
         """Return the class of the value of an expression, ``NOTHING`` for None."""
+        if self._level == NAMES:
+            return None
         if isinstance(expression, libcst.Name):
             return self._type_of_name(expression.value, scope)
-        return self._memo(("value", expression, scope), lambda: self._value_type(expression, scope), None)
+        return self._solve(("value", expression, scope), lambda: self._value_type(expression, scope))
 
-    def _value_type(self, expression: libcst.BaseExpression, scope: Scope) -> str | None:  # noqa: PLR0911
+    def _value_type(self, expression: libcst.BaseExpression, scope: Scope) -> str | None:
         match expression:
             case libcst.Await(expression=libcst.Call(func=libcst.Attribute() as method)):
                 return self._method_result(method, scope, names.AWAITED_RESULTS)
@@ -582,59 +665,72 @@ class Inference:
                 return self._result(expression, scope)
             case libcst.NamedExpr(value=value):
                 return self._type(value, scope)
-            case libcst.IfExp(body=body, orelse=orelse):
-                return join([self._type(body, scope), self._type(orelse, scope)])
-            case libcst.BooleanOperation(left=left, operator=libcst.Or(), right=right):
+            case (
+                libcst.IfExp(body=left, orelse=right)
+                | libcst.BooleanOperation(left=left, operator=libcst.Or(), right=right)
+            ):
                 return join([self._type(left, scope), self._type(right, scope)])
             case _:
                 return None
 
     def _attribute(self, expression: libcst.Attribute, scope: Scope) -> str | None:
         name = expression.attr.value
-        receiver = self._path(expression.value, scope)
-        if receiver and self._is_module(receiver) and not self._is_defined(receiver):
-            return self._imported_type(receiver, name)
-        if receiver and (instance := self.instance_type(self.canonical(f"{receiver}.{name}"))):
-            return instance
-        type_ = self._type(expression.value, scope)
-        found = self.attribute_type(type_, name) if type_ else None
-        if found is None and self._is_app_session_factory(expression, scope):
+        if self._is_app_session_factory(expression, scope):
             return names.SESSIONMAKER
-        return found
+        receiver = self._path(expression.value, scope)
+        if receiver == NOTHING:
+            return NOTHING
+        if receiver is not None:
+            if self._is_module(receiver) and not self._is_defined(receiver):
+                return self._imported_type(receiver, name)
+            path = self.canonical(f"{receiver}.{name}")
+            if self._variable(path) is not None or self.manifest.class_of_instance(path) is not None:
+                return self._instance_type(path)
+        type_ = self._type(expression.value, scope)
+        return self._attribute_type(type_, name) if type_ else type_
 
     def _is_app_session_factory(self, expression: libcst.Attribute, scope: Scope) -> bool:
         """Tell whether an expression is ``app.state.SessionLocal``, for a name or attribute ``app`` or a FastAPI."""
         state, factory = names.APP_SESSION_FACTORY
         holder = expression.value
-        if expression.attr.value != factory or not isinstance(holder, libcst.Attribute) or holder.attr.value != state:
+        if (
+            self._level != EVERYTHING
+            or expression.attr.value != factory
+            or not isinstance(holder, libcst.Attribute)
+            or holder.attr.value != state
+        ):
             return False
         app = holder.value
-        type_ = self._type(app, scope)
-        if type_:
+        if type_ := self._at(TYPES, lambda: self._type(app, scope)):
             return self.is_subclass(type_, names.FASTAPI)
-        path = self._path(app, scope)
+        path = self._at(TYPES, lambda: self._path(app, scope))
         if path and self._is_module(path) and not self._is_defined(path):
             return False
         last = app.attr if isinstance(app, libcst.Attribute) else app
         return isinstance(last, libcst.Name) and last.value == "app"
 
-    def _result(self, call: libcst.Call, scope: Scope) -> str | None:
+    def _result(self, call: libcst.Call, scope: Scope) -> str | None:  # noqa: PLR0911
         """Return the class of what a call gives: an instance, or the result of a known factory."""
         callee = self._path(without_subscript(call.func), scope)
-        if factory := names.FACTORY_RESULTS.get(callee or "") or names.LIBRARY_FACTORIES.get(callee or ""):
-            return factory
-        cls = self._denoted(callee) if callee else None
-        if cls == names.SESSIONMAKER:
-            return self._session_factory(call, scope)
-        if cls and self._is_class(cls):
-            return cls
-        if isinstance(call.func, libcst.Attribute) and (
-            result := self._method_result(call.func, scope, names.METHOD_RESULTS)
-        ):
-            return result
+        if callee == NOTHING:
+            return NOTHING
+        if callee is not None:
+            if factory := names.FACTORY_RESULTS.get(callee) or names.LIBRARY_FACTORIES.get(callee):
+                return factory
+            cls = self._denoted(callee)
+            if cls == NOTHING:
+                return NOTHING
+            if cls == names.SESSIONMAKER:
+                return self._session_factory(call, scope)
+            if cls is not None and self._is_class(cls):
+                return cls
+        if isinstance(call.func, libcst.Attribute):
+            result = self._method_result(call.func, scope, names.METHOD_RESULTS)
+            if result is not None:
+                return result
         type_ = self._type(call.func, scope)
         if not type_:
-            return None
+            return type_
         makers = {names.SESSIONMAKER: names.SESSION, names.ASYNC_SESSIONMAKER: names.ASYNC_SESSION}
         return next((session for maker, session in makers.items() if self.is_subclass(type_, maker)), None)
 
@@ -644,8 +740,11 @@ class Inference:
         """Return what calling ``<receiver>.<method>`` gives, by ``results``, unless the project redefines it."""
         receiver = self._type(method.value, scope)
         name = method.attr.value
-        if not receiver or self.find_method(receiver, name) in self._raw_functions:
-            return None
+        if not receiver:
+            return receiver
+        redefined = self._method(receiver, name)
+        if redefined == NOTHING or redefined in self._raw_functions:
+            return NOTHING if redefined == NOTHING else None
         return next(
             (result for (cls, called), result in results.items() if called == name and self.is_subclass(receiver, cls)),
             None,
@@ -658,32 +757,31 @@ class Inference:
             unpacked = any(arg.star == "**" for arg in call.args)
             return None if unpacked else names.SESSIONMAKER
         cls = self._annotated(made, scope)
-        if cls and self.is_subclass(cls, names.ASYNC_SESSION):
+        if not cls:
+            return cls
+        if self.is_subclass(cls, names.ASYNC_SESSION):
             return names.ASYNC_SESSIONMAKER
-        return names.SESSIONMAKER if cls and self.is_subclass(cls, names.SESSION) else None
+        return names.SESSIONMAKER if self.is_subclass(cls, names.SESSION) else None
 
     def _entered_type(self, context: libcst.BaseExpression, scope: Scope, *, is_async: bool) -> str | None:
         """Return the class of ``target`` in ``with context as target``."""
-        found: str | None = None
-        match context:
-            case libcst.Call(func=libcst.Attribute(value=receiver, attr=libcst.Name(value="transaction"))) if (
-                runner := self._type(receiver, scope)
-            ) and self.is_subclass(runner, names.ASYNC_RUNNER):
-                found = names.ASYNC_SESSION
-            case libcst.Call(func=libcst.Attribute() as method) if entered := self._method_result(
-                method, scope, names.ENTERED_RESULTS
-            ):
-                found = entered
-            case libcst.Call(func=function):
-                found = names.SESSION_CONTEXTS.get(self._path(function, scope) or "")
+        found = self._entered_result(context, scope) if isinstance(context, libcst.Call) else None
         if found is None:
-            type_ = self._type(context, scope)
-            if type_ == NOTHING:
-                return NOTHING  # ``with x as x``: what the name adds to itself
+            found = self._type(context, scope)
             # A session gives itself; what any other object gives is not known.
             sessions = (names.SESSION, names.ASYNC_SESSION)
-            found = type_ if type_ and any(self.is_subclass(type_, session) for session in sessions) else None
+            if found and not any(self.is_subclass(found, session) for session in sessions):
+                return None
         return names.ASYNC_SESSION if is_async and found == names.SESSION else found
+
+    def _entered_result(self, context: libcst.Call, scope: Scope) -> str | None:
+        """Return what a call known to give a context manager binds, None for any other call."""
+        if isinstance(context.func, libcst.Attribute):
+            result = self._method_result(context.func, scope, names.ENTERED_RESULTS)
+            if result is not None:
+                return result
+        path = self._path(context.func, scope)
+        return NOTHING if path == NOTHING else names.SESSION_CONTEXTS.get(path or "")
 
     def _own_attribute(self, raw: RawClass, name: str) -> str | None:
         """Return the type a class itself gives to an attribute: its annotation, else what its assignments agree on."""
@@ -691,7 +789,21 @@ class Inference:
         if any(isinstance(b, Defined) for b in bindings):
             return None
         chosen = [b for b in bindings if is_annotated(b)] or [*bindings, *raw.writes.get(name, [])]
-        return self._memo(("attribute", raw, name), lambda: join(map(self._binding_type, chosen)), NOTHING)
+        return self._solve(
+            ("attribute", raw, name), lambda: join([self._instance_attribute(binding) for binding in chosen])
+        )
+
+    def _instance_attribute(self, binding: Binding) -> str | None:
+        """Return the type of an attribute read through an instance, where ``Mapped[X]`` gives an ``X``."""
+        if isinstance(binding, Assigned) and isinstance(annotation := binding.annotation, libcst.BaseExpression):
+            parsed = self._parse(annotation) if isinstance(annotation, libcst.SimpleString) else annotation
+            if isinstance(parsed, libcst.Subscript) and (arguments := _elements(parsed)):
+                form = self._path(parsed.value, binding.scope)
+                if form == NOTHING:
+                    return NOTHING
+                if form == names.MAPPED:
+                    return self._mapped(arguments[0], binding.scope)
+        return self._binding_type(binding)
 
     # Annotations.
 
@@ -714,23 +826,33 @@ class Inference:
                     return self._annotated(arguments[0], scope, follow=follow)
                 if form in UNIONS:
                     return join(self._annotated(argument, scope, follow=follow) for argument in arguments)
-                if form == names.MAPPED and arguments:
-                    return self._mapped(arguments[0], scope, follow=follow)
+                if form == names.MAPPED:
+                    return None  # what the class gives; only an instance gives the value
                 class_ = self._named_class(value, scope, follow=True)
-                if not class_ or self._variable(class_) is not None:
+                if not class_:
+                    return class_
+                if self._variable(class_) is not None:
                     return None  # an item of an object, not a generic class
                 return class_ if follow else form
             case _:
                 return self._named_class(node, scope, follow=follow)
 
-    def _mapped(self, node: libcst.BaseExpression, scope: Scope, *, follow: bool) -> str | None:
-        """Return the class of ``X`` in ``Mapped[X]``; a collection, ``Mapped[list[X]]``, is unknown."""
-        value = self._parse(node) if isinstance(node, libcst.SimpleString) else node
-        if value is None:
-            return None
-        if isinstance(value, libcst.Subscript) and self._path(value.value, scope) not in WRAPPERS | UNIONS:
-            return None
-        return self._annotated(value, scope, follow=follow)
+    def _mapped(self, node: libcst.BaseExpression, scope: Scope) -> str | None:
+        """Return the class of ``X`` in ``Mapped[X]``; that of a collection, as in ``Mapped[list[X]]``, is unknown."""
+        match node:
+            case libcst.SimpleString():
+                parsed = self._parse(node)
+                return None if parsed is None else self._mapped(parsed, scope)
+            case libcst.BinaryOperation(left=left, operator=libcst.BitOr(), right=right):
+                return join([self._mapped(left, scope), self._mapped(right, scope)])
+            case libcst.Subscript(value=value):
+                form = self._path(value, scope)
+                if form == NOTHING:
+                    return NOTHING
+                arguments = _elements(node)[: None if form in UNIONS else 1]
+                return join(self._mapped(part, scope) for part in arguments) if form in WRAPPERS | UNIONS else None
+            case _:
+                return self._annotated(node, scope)
 
     def _parse(self, node: libcst.SimpleString) -> libcst.BaseExpression | None:
         text = (_string(node) or "").strip()
@@ -743,9 +865,10 @@ class Inference:
 
     def _named_class(self, node: libcst.BaseExpression, scope: Scope, *, follow: bool) -> str | None:
         name = self._path(node, scope)
-        if not name or name in WRAPPERS or not (class_ := self._denoted(name)):
-            return None
-        return class_ if follow else name
+        if not name or name in WRAPPERS:
+            return None if name else name
+        class_ = self._denoted(name)
+        return class_ if follow or not class_ else name
 
     def _denoted(self, name: str) -> str | None:
         """Return the class a name denotes, following the aliases of the project; None when it is something else."""
@@ -757,7 +880,7 @@ class Inference:
         if variable is None:
             return None if self._is_module(name) else name
         scope, last = variable
-        return self._memo(("alias", scope, last), lambda: self._aliased(name, scope.bindings[last]), NOTHING) or None
+        return self._solve(("alias", scope, last), lambda: self._aliased(name, scope.bindings[last]))
 
     def _aliased(self, name: str, bindings: Sequence[Binding]) -> str | None:
         """Return the class the variable ``name`` is an alias of, or ``name`` itself when a call made the class."""
@@ -767,54 +890,82 @@ class Inference:
             case TypeAliased(value=value, scope=scope):
                 return self._annotated(value, scope)
             case Assigned(value=value, scope=scope, annotation=annotation) if value is not None:
-                if annotation is not None and self._path(annotation, scope) not in TYPE_ALIASES:
-                    return None
-                if isinstance(value, libcst.Call):
-                    is_class = self.resolve(value.func, scope) not in TYPE_VARIABLES and not self._type(value, scope)
-                    return name if is_class else None
-                return self._annotated(value, scope)
+                form = None if annotation is None else self._path(annotation, scope)
+                if annotation is not None and form not in TYPE_ALIASES:
+                    return NOTHING if form == NOTHING else None
+                return (
+                    self._made(name, value, scope) if isinstance(value, libcst.Call) else self._annotated(value, scope)
+                )
             case _:
                 return None
+
+    def _made(self, name: str, call: libcst.Call, scope: Scope) -> str | None:
+        """Return ``name`` when the call that gives it its value may make a class, None when it makes another object."""
+        callee = self._path(without_subscript(call.func), scope)
+        if not callee:
+            return callee
+        if callee in TYPE_VARIABLES or callee in names.FACTORY_RESULTS or callee in names.LIBRARY_FACTORIES:
+            return None
+        if callee in self._raw_functions:
+            return name
+        class_ = self._denoted(callee)
+        return class_ if not class_ else None if self._is_class(class_) else name
 
     # Parameters.
 
     def _parameters(self, raw: RawFunction) -> tuple[Parameter, ...]:
-        def compute() -> tuple[Parameter, ...]:
-            given = self._fixture_parameters(raw)
-            return tuple(self._parameter(kind, param, raw, given) for kind, param in raw.parameters)
+        requested = self._fixture_parameters(raw)
+        found = []
+        for kind, param in raw.parameters:
+            name, node = param.name.value, param.annotation
+            annotation = None if node is None else self._annotated(node.annotation, raw.outer, follow=False) or None
+            type_ = self._parameter_type(raw, param) or None
+            fixture = name if name in requested and name in self.manifest.fixtures else None
+            found.append(Parameter(name, kind, annotation, type_, param.default is not None, fixture))
+        return tuple(found)
 
-        return self._memo(("parameters", raw), compute, ())
-
-    def _parameter(self, kind: ParameterKind, param: libcst.Param, raw: RawFunction, given: set[str]) -> Parameter:
-        name, annotation, type_ = param.name.value, None, None
-        spec = self.manifest.fixtures.get(name) if name in given else None
+    def _parameter_type(self, raw: RawFunction, param: libcst.Param) -> str | None:
+        """Return the class in the annotation of a parameter; without one, that of the kwik fixture that fills it."""
         if param.annotation is not None:
-            # The annotation wins over the fixture's type.
-            node = param.annotation.annotation
-            annotation = self._annotated(node, raw.outer, follow=False) or None
-            type_ = self._annotated(node, raw.outer) or None
-        elif spec is not None and not {name, ANY_FIXTURE} & self._project_fixtures():
-            # A project fixture of the name may replace kwik's for this test: the fixture graph decides that.
-            type_ = self._manifest_type(spec.type)
-        return Parameter(
-            name, kind, annotation, type_, param.default is not None, fixture=None if spec is None else name
-        )
+            return self._annotated(param.annotation.annotation, raw.outer)
+        name = param.name.value
+        spec = self.manifest.fixtures.get(name)
+        if self._level != EVERYTHING or spec is None or name not in self._fixture_parameters(raw):
+            return None
+        # A fixture of the project may replace kwik's for this test: the fixture graph decides that.
+        return None if {name, ANY_FIXTURE} & self._project_fixtures() else self._manifest_type(spec.type)
 
     def _project_fixtures(self) -> frozenset[str]:
         """Return the names of the fixtures the project defines, anywhere."""
-        return self._memo(("fixtures",), self._find_fixtures, frozenset())
+        if self._fixtures is None:
+            self._fixtures = frozenset(self._at(TYPES, self._find_fixtures))
+        return self._fixtures
 
-    def _find_fixtures(self) -> frozenset[str]:
+    def _find_fixtures(self) -> set[str]:
         found: set[str] = set()
-        for raw in self._raw_functions.values():
-            for decorator in raw.node.decorators:
-                expression = decorator.decorator
-                call = expression if isinstance(expression, libcst.Call) else None
-                if self.resolve(expression if call is None else call.func, raw.enclosing) not in FIXTURE_DECORATORS:
-                    continue
-                given = None if call is None else _argument(call, None, "name")
-                found.add(raw.node.name.value if given is None else _string(given) or ANY_FIXTURE)
-        return frozenset(found)
+        for module in self._collected.values():
+            for raw in module.functions:
+                for decorator in raw.node.decorators:
+                    found |= self._registered(decorator.decorator, raw.node.name.value, raw.enclosing)
+            for scope in (module.scope, *(cls.scope for cls in module.classes)):
+                for name, bindings in scope.bindings.items():
+                    for binding in bindings:
+                        if isinstance(binding, Assigned) and isinstance(binding.value, libcst.Call):
+                            found |= self._registered(binding.value, name, binding.scope)
+        return found
+
+    def _registered(self, marker: libcst.BaseExpression, name: str, scope: Scope) -> set[str]:
+        """
+        Return the name of the fixture ``marker`` makes, if it makes one of what is called ``name``.
+
+        ``marker`` is a decorator, or the value of an assignment: ``fixture(make)`` or ``fixture(...)(make)``.
+        """
+        while isinstance(marker, libcst.Call):
+            given = _argument(marker, None, "name")
+            if given is not None:
+                name = _string(given) or ANY_FIXTURE
+            marker = marker.func
+        return {name} if self._path(marker, scope) in FIXTURE_DECORATORS else set()
 
     def _manifest_type(self, text: str) -> str | None:
         head = text.partition("[")[0].strip()
@@ -823,7 +974,7 @@ class Inference:
         return self.canonical(head if "." in head else f"builtins.{head}")
 
     def _pytest_role(self, raw: RawFunction) -> PytestRole | None:
-        if FIXTURE_DECORATORS & set(self._decorators(raw)):
+        if FIXTURE_DECORATORS & set(self._at(TYPES, lambda: self._decorators(raw))):
             return "fixture"
         module = raw.scope.module.rpartition(".")[2]
         if not raw.node.name.value.startswith("test") or not (module.startswith("test_") or module.endswith("_test")):
@@ -835,8 +986,13 @@ class Inference:
             enclosing = enclosing.parent
         return "test" if enclosing.kind == "module" else None
 
-    def _fixture_parameters(self, raw: RawFunction) -> set[str]:
+    def _fixture_parameters(self, raw: RawFunction) -> frozenset[str]:
         """Return the parameters of a test or fixture that pytest fills with fixtures."""
+        if raw not in self._given:
+            self._given[raw] = frozenset(self._at(TYPES, lambda: self._find_fixture_parameters(raw)))
+        return self._given[raw]
+
+    def _find_fixture_parameters(self, raw: RawFunction) -> set[str]:
         if self._pytest_role(raw) is None:
             return set()
         requested = [
@@ -880,7 +1036,9 @@ class Inference:
     def _bases(self, cls: str) -> tuple[str, ...]:
         raw = self._raw_classes.get(cls)
         if raw is not None:
-            return self._memo(("bases", raw), lambda: self._class_bases(raw), (f"{UNKNOWN}{cls}",))
+            if cls not in self._bases_of:
+                self._bases_of[cls] = self._at(NAMES, lambda: self._class_bases(raw))
+            return self._bases_of[cls]
         if cls in self._context_aliases:
             return (names.CONTEXT,)
         symbol = self.manifest.symbols.get(cls)
@@ -894,16 +1052,13 @@ class Inference:
 
     def _order(self, cls: str) -> list[str]:
         """Return the resolution order of a class; what cannot be named is unlike anything else in it."""
-
-        def compute() -> list[str]:
+        if cls not in self._orders:
             merged = None
             if cls not in self._ambiguous and not self._derives_from_itself(cls):
                 bases = self._bases(cls)
                 merged = _merge([*(self._order(base) for base in bases), [*bases]])
-            return unordered if merged is None else [cls, *merged]
-
-        unordered = [cls, f"{UNKNOWN}{cls}"]
-        return self._memo(("order", cls), compute, unordered)
+            self._orders[cls] = [cls, f"{UNKNOWN}{cls}"] if merged is None else [cls, *merged]
+        return self._orders[cls]
 
     def _derives_from_itself(self, cls: str) -> bool:
         seen: set[str] = set()
