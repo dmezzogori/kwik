@@ -6,6 +6,8 @@
 
 [dropped]
 "tests/crud/test_autocrud_validation.py::TestAutoCRUDValidation::test_private_sort_query_alias_warns_and_delegates" = "the deprecated _sort_query alias is removed in 2.0; test_private_sort_query_alias_is_removed checks it is gone"
+"tests/crud/test_rbac_query_loading.py::TestBatchedRelationshipLoading::test_listing_users_reads_roles_in_constant_queries" = "pins lazy=selectin loading removed in 2.0; test_listing_users_loads_roles_explicitly_in_constant_statements counts the explicit load"
+"tests/crud/test_rbac_query_loading.py::TestBatchedRelationshipLoading::test_listing_roles_reads_permissions_in_constant_queries" = "pins lazy=selectin loading removed in 2.0; test_listing_roles_loads_permissions_explicitly_in_constant_statements counts the explicit load"
 
 [remove]
 

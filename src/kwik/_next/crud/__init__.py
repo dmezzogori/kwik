@@ -8,6 +8,8 @@ Every operation that touches the database is a coroutine.
 
 from .autocrud import AutoCRUD, NoDatabaseConnectionError, sort_query
 from .context import Context, MaybeUserCtx, NoUserCtx, UserCtx
+from .permissions import crud_permissions
+from .roles import crud_roles
 from .users import crud_users
 
 __all__ = [
@@ -17,6 +19,8 @@ __all__ = [
     "NoDatabaseConnectionError",
     "NoUserCtx",
     "UserCtx",
+    "crud_permissions",
+    "crud_roles",
     "crud_users",
     "sort_query",
 ]
