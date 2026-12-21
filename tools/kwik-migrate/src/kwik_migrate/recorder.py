@@ -44,7 +44,16 @@ OUT_PATH_INPUT = "kwik_recorder_out"
 UNKNOWN = "?"
 ORIGINAL_MARK = "__kwik_migrate_original__"
 # runs that list tests, fixtures, markers or the options but run no test: earlier recordings are kept
-INFORMATIONAL_OPTIONS = ("collectonly", "help", "showfixtures", "show_fixtures_per_test", "markers", "setupplan")
+INFORMATIONAL_OPTIONS = (
+    "collectonly",
+    "help",
+    "showfixtures",
+    "show_fixtures_per_test",
+    "markers",
+    "setupplan",
+    "setuponly",
+    "version",
+)
 INACTIVE = "inactive"
 
 
@@ -335,10 +344,10 @@ _install_class_patch()
 
 def _role(config: pytest.Config) -> str:
     """Return ``worker`` or ``controller`` (xdist), ``inactive`` (a run without tests) or ``single``."""
-    if hasattr(config, "workerinput"):
-        return "worker"
     if any(getattr(config.option, name, False) for name in INFORMATIONAL_OPTIONS):
         return INACTIVE
+    if hasattr(config, "workerinput"):
+        return "worker"
     dist = getattr(config.option, "dist", "no")
     if dist != "no" and getattr(config.option, "tx", None):
         return "controller"
@@ -417,7 +426,9 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest.hookimpl(optionalhook=True)
 def pytest_configure_node(node: Any) -> None:  # noqa: ANN401
-    """Hand the controller's resolved output path to each xdist worker."""
+    """Hand the controller's resolved output path to each xdist worker (nothing when the recorder is inactive)."""
+    if _OUT_KEY not in node.config.stash:
+        return
     node.workerinput[OUT_PATH_INPUT] = str(node.config.stash[_OUT_KEY])
 
 

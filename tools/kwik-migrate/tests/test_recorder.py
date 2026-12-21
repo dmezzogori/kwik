@@ -270,6 +270,21 @@ def test_informational_runs_keep_earlier_recordings(pytester: pytest.Pytester, o
     assert (out.exists(), worker.exists(), absent.exists()) == (True, True, False)
 
 
+@pytest.mark.parametrize("option", ["--collect-only", "--setup-plan", "--setup-only"])
+def test_informational_runs_under_xdist_neither_fail_nor_touch_files(pytester: pytest.Pytester, option: str) -> None:
+    """With xdist the controller and the workers are inactive: no internal error, no file written or removed."""
+    pytester.makepyfile(test_noop=NOOP_TESTS)
+    out = pytester.path / "rec.json"
+    out.write_text("[]\n", encoding="utf-8")
+    stale_worker = pytester.path / "rec.json.gw0"
+    stale_worker.write_text("[]\n", encoding="utf-8")
+    result = pytester.runpytest_subprocess(*PLUGIN, f"--kwik-recorder-out={out}", option, "-n", str(WORKERS))
+    assert result.ret != pytest.ExitCode.INTERNAL_ERROR
+    result.stdout.no_fnmatch_line("*INTERNALERROR*")
+    assert sorted(p.name for p in pytester.path.glob("rec.json*")) == ["rec.json", "rec.json.gw0"]
+    assert out.read_text(encoding="utf-8") == stale_worker.read_text(encoding="utf-8") == "[]\n"
+
+
 def test_xdist_workers_write_one_file_each(pytester: pytest.Pytester) -> None:
     """Under xdist each worker writes ``PATH.<workerid>`` and the controller writes nothing."""
     pytester.makeconftest(SQLITE_CONFTEST)
