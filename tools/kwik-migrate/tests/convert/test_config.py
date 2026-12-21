@@ -67,6 +67,15 @@ def test_overlays_are_read_from_the_root_and_add_their_blocking_names(tmp_path: 
     assert {"app.lib.render", "app.render"} <= set(cfg.blocking_modules)
 
 
+def test_an_overlay_named_twice_is_read_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same overlay in the file and on the command line is one overlay, however its path is written."""
+    write(tmp_path / "extra.toml", symbol_row("app.lib.render", blocking=True))
+    write(tmp_path / "pyproject.toml", TABLE + 'manifest_overlays = ["extra.toml"]\n')
+    monkeypatch.chdir(tmp_path)
+    cfg = Config.load(tmp_path, overrides={"manifest_overlays": ["extra.toml", tmp_path / "sub/../extra.toml"]})
+    assert cfg.manifest_overlays == [tmp_path / "extra.toml"]
+
+
 def test_default_excludes_skip_every_alembic_directory(tmp_path: Path) -> None:
     """Migration environments are not indexed, at the root or inside a package."""
     write(tmp_path / "alembic/env.py", "x = 1\n")
@@ -89,6 +98,18 @@ def test_default_excludes_skip_every_alembic_directory(tmp_path: Path) -> None:
 def test_invalid_configuration_raises(tmp_path: Path, text: str, message: str) -> None:
     """A misspelt key or a value of the wrong type is a ValueError."""
     write(tmp_path / "pyproject.toml", text)
+    with pytest.raises(ValueError, match=message):
+        Config.load(tmp_path)
+
+
+@pytest.mark.parametrize("setting", ["keep_sync", "async_roots"])
+@pytest.mark.parametrize("entry", ["", " ", "app.cli:", ":main", ":"])
+def test_an_entry_that_can_never_match_raises(tmp_path: Path, setting: str, entry: str) -> None:
+    """An incomplete entry is refused, from the file and from the command line, naming the setting and the entry."""
+    message = f"{setting}.*{entry!r}"
+    with pytest.raises(ValueError, match=message):
+        Config.load(tmp_path, overrides={setting: ["app.ok", entry]})
+    write(tmp_path / "pyproject.toml", TABLE + f'{setting} = ["{entry}"]\n')
     with pytest.raises(ValueError, match=message):
         Config.load(tmp_path)
 

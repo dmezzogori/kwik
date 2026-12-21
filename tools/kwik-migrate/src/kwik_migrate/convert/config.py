@@ -35,6 +35,7 @@ DEFAULT_EXCLUDE = ("alembic/**", "**/alembic/**")
 
 STRING_KEYS = ("tests_path", "runner")
 LIST_KEYS = ("keep_sync", "async_roots", "stores", "blocking_modules", "exclude", "manifest_overlays")
+FUNCTION_KEYS = ("keep_sync", "async_roots")  # entries read by _matches: "module" or "module:function"
 
 
 def _check(values: Mapping[str, object], where: str) -> None:
@@ -51,6 +52,10 @@ def _check(values: Mapping[str, object], where: str) -> None:
         if not isinstance(value, list | tuple) or not all(isinstance(item, item_types) for item in value):
             msg = f"{where}: {key} must be a list of strings"
             raise ValueError(msg)
+        for item in value if key in FUNCTION_KEYS else ():
+            if not all(part.strip() for part in item.split(":")):
+                msg = f"{where}: {key}: {item!r} is not a module or a module:function"
+                raise ValueError(msg)
 
 
 def _read_section(path: Path) -> dict[str, Any]:
@@ -118,8 +123,12 @@ class Config:
         given = {key: value for key, value in (overrides or {}).items() if value is not None}
         _check(given, "overrides")
         lists: dict[str, list[Any]] = {key: [*section.get(key, ()), *given.get(key, ())] for key in LIST_KEYS}
-        overlays = [root / item for item in section.get("manifest_overlays", ())]
-        overlays += [Path(item) for item in given.get("manifest_overlays", ())]
+        unique: dict[Path, Path] = {}
+        for path in [root / item for item in section.get("manifest_overlays", ())] + [
+            Path(item) for item in given.get("manifest_overlays", ())
+        ]:
+            unique.setdefault(path.resolve(), path)
+        overlays = list(unique.values())
         symbols = Manifest.load(overlays=overlays).symbols
         blocking = sorted(name for name, symbol in symbols.items() if symbol.blocking)
         return cls(

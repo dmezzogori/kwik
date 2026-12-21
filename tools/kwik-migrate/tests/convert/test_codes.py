@@ -6,8 +6,46 @@ from kwik_migrate.convert import codes
 from kwik_migrate.convert.codes import CODES, FAMILIES, SEVERITIES
 
 LINE = 7
-NUMBERS = {
-    "CV": [1, 10, 20, 21, 22, 23, 24, 25, 26, *range(30, 46), 50, 51, 52, 53, 54, 55, 56, 61, 70, 71, 72, 80, 81, 82]
+EXPECTED = {
+    "CV001": ("info", "conversion"),
+    "CV010": ("review", "conversion"),
+    "CV020": ("edit", "conversion"),
+    "CV021": ("review", "conversion"),
+    "CV022": ("edit", "conversion"),
+    "CV023": ("edit", "conversion"),
+    "CV024": ("edit", "conversion"),
+    "CV025": ("edit", "conversion"),
+    "CV026": ("edit", "conversion"),
+    "CV030": ("edit", "conversion"),
+    "CV031": ("edit", "conversion"),
+    "CV032": ("edit", "conversion"),
+    "CV033": ("review", "conversion"),
+    "CV034": ("edit", "conversion"),
+    "CV035": ("edit", "conversion"),
+    "CV036": ("review", "conversion"),
+    "CV037": ("review", "conversion"),
+    "CV038": ("review", "prepare"),
+    "CV039": ("edit", "prepare"),
+    "CV040": ("edit", "conversion"),
+    "CV041": ("edit", "conversion"),
+    "CV042": ("edit", "conversion"),
+    "CV043": ("edit", "conversion"),
+    "CV044": ("edit", "test"),
+    "CV045": ("edit", "prepare"),
+    "CV050": ("review", "test"),
+    "CV051": ("edit", "test"),
+    "CV052": ("edit", "test"),
+    "CV053": ("review", "test"),
+    "CV054": ("edit", "test"),
+    "CV055": ("edit", "test"),
+    "CV056": ("review", "test"),
+    "CV061": ("edit", "test"),
+    "CV070": ("edit", "blocking"),
+    "CV071": ("edit", "blocking"),
+    "CV072": ("edit", "conversion"),
+    "CV080": ("edit", "conversion"),
+    "CV081": ("edit", "test"),
+    "CV082": ("review", "test"),
 }
 
 
@@ -22,7 +60,12 @@ def test_every_code_has_severity_family_unit() -> None:
 
 def test_the_table_holds_exactly_the_known_codes() -> None:
     """No code is missing or added."""
-    assert list(CODES) == [f"{prefix}{number:03}" for prefix, numbers in NUMBERS.items() for number in numbers]
+    assert list(CODES) == list(EXPECTED)
+
+
+def test_each_code_has_its_severity_and_family() -> None:
+    """The severity decides what a user must do, the family how findings are counted."""
+    assert {code: (spec.severity, spec.family) for code, spec in CODES.items()} == EXPECTED
 
 
 def test_entry_takes_severity_and_family_from_the_table(tmp_path: Path) -> None:
