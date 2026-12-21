@@ -53,7 +53,9 @@ def _check(values: Mapping[str, object], where: str) -> None:
             msg = f"{where}: {key} must be a list of strings"
             raise ValueError(msg)
         for item in value if key in FUNCTION_KEYS else ():
-            if not all(part.strip() for part in item.split(":")):
+            module, colon, function = item.partition(":")
+            dotted = [module, function] if colon else [module]
+            if not all(name.isidentifier() for part in dotted for name in part.split(".")):
                 msg = f"{where}: {key}: {item!r} is not a module or a module:function"
                 raise ValueError(msg)
 

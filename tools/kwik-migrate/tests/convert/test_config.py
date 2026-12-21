@@ -103,7 +103,9 @@ def test_invalid_configuration_raises(tmp_path: Path, text: str, message: str) -
 
 
 @pytest.mark.parametrize("setting", ["keep_sync", "async_roots"])
-@pytest.mark.parametrize("entry", ["", " ", "app.cli:", ":main", ":"])
+@pytest.mark.parametrize(
+    "entry", ["", " ", "app.cli:", ":main", ":", "a:b:c", " app.cli", "app..x", "app.cli:main.", "app-x"]
+)
 def test_an_entry_that_can_never_match_raises(tmp_path: Path, setting: str, entry: str) -> None:
     """An incomplete entry is refused, from the file and from the command line, naming the setting and the entry."""
     message = f"{setting}.*{entry!r}"
