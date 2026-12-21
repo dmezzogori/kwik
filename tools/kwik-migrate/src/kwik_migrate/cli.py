@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 USAGE_ERROR = 2
 FORMATS = ("text", "json")
+HOOK_CODE = "QY017"
 
 
 def add_root_argument(parser: argparse.ArgumentParser) -> None:
@@ -58,6 +59,11 @@ def build_parser() -> argparse.ArgumentParser:
     query_command.add_argument("--format", choices=FORMATS, default="text", help="report format (default: text)")
     query_command.add_argument(
         "--diff-out", type=Path, metavar="FILE", help="write the diff to FILE instead of standard error"
+    )
+    query_command.add_argument(
+        "--allow-query-hooks",
+        action="store_true",
+        help="write the files even when legacy Query hooks (QY017) are found",
     )
     add_root_argument(query_command)
     query_command.set_defaults(handler=_run_query)
@@ -114,7 +120,13 @@ def _run_query(args: argparse.Namespace) -> int:
         print(f"kwik-migrate: no such path: {missing[0]}", file=sys.stderr)
         return USAGE_ERROR
     root = args.root if args.root is not None else default_root(args.paths)
-    report, diffs = query.run(args.paths, root=root, dry_run=args.dry_run)
+    report, diffs = query.run(args.paths, root=root, dry_run=args.dry_run, allow_query_hooks=args.allow_query_hooks)
+    if not args.dry_run and any(e.code == HOOK_CODE and e.severity == "edit" for e in report.entries):
+        print(
+            "kwik-migrate: no file written: legacy Query hooks (QY017) would no longer run for translated queries;"
+            " move them, or pass --allow-query-hooks to write anyway",
+            file=sys.stderr,
+        )
     diff = "".join(diffs[path] for path in sorted(diffs))
     if args.diff_out is not None:
         args.diff_out.write_text(diff, encoding="utf-8")

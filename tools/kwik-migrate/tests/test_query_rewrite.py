@@ -10,6 +10,8 @@ import pytest
 from kwik_migrate.cli import main
 from kwik_migrate.prepare import query
 from kwik_migrate.prepare.query import rewrite_module, run
+from libcst.codemod import CodemodContext
+from libcst.codemod.visitors import AddImportsVisitor
 
 from .conftest import write
 
@@ -143,6 +145,29 @@ def test_imports_added_only_when_used() -> None:
     assert "import" not in code
     code, _ = _rewrite("session.query(A).count()")
     assert code.startswith("from sqlalchemy import func, select\n")
+
+
+MODULE_SHAPES = [
+    "",
+    "x = 1\n",
+    '"""Doc."""\n',
+    '"""Doc."""\nfrom __future__ import annotations\n',
+    '"""Doc."""\n\nimport os\nfrom sqlalchemy import update\n# a comment\nx = 1\ndef f():\n    return 2\n',
+    "import os\nimport sys\n",
+    "from sqlalchemy.orm import Session\nif flag:\n    from sqlalchemy import select\ny = 2\n",
+    "__strict__ = True\nimport os\nx = 1\n",
+]
+
+
+@pytest.mark.parametrize("source", MODULE_SHAPES)
+def test_imports_land_where_the_whole_module_visitor_puts_them(source: str) -> None:
+    """Adding the imports on the head of the module gives the module libcst's visitor gives on the whole module."""
+    module = libcst.parse_module(source)
+    context = CodemodContext()
+    for name in ("func", "select"):
+        AddImportsVisitor.add_needed_import(context, "sqlalchemy", name)
+    expected = AddImportsVisitor(context).transform_module(module).code
+    assert query._add_imports(module, ["func", "select"]).code == expected
 
 
 def test_existing_import_is_reused() -> None:
@@ -511,17 +536,77 @@ HOOK_LINES = [5, 10, 11, 12, 13, 16, 17]
 
 
 def test_legacy_query_hooks_are_reported(tmp_path: Path) -> None:
-    """Every legacy Query hook and query_cls= gives one QY017 review entry; translation still runs."""
+    """Every legacy Query hook and query_cls= gives one QY017 entry; the translation is still computed."""
     write(tmp_path / "hooks.py", HOOKS_SOURCE)
     write(tmp_path / "m.py", "session.query(A).all()\n")
     report, diffs = run([tmp_path], root=tmp_path, dry_run=True)
     hooks = [e for e in report.entries if e.code == "QY017"]
     assert [e.line for e in hooks] == HOOK_LINES
-    assert {e.severity for e in hooks} == {"review"}
+    assert {e.severity for e in hooks} == {"edit"}
     assert all(e.path == tmp_path / "hooks.py" for e in hooks)
     assert "before_compile" in hooks[0].message
     assert "query_cls" in hooks[-1].message
     assert list(diffs) == [tmp_path / "m.py"]
+
+
+QUERY_CLASS_SOURCES = [
+    "Session.query_cls = BookQuery\n",
+    "class AppSession(Session):\n    query_cls = BookQuery\n",
+    "class AppSession(Session):\n    query_cls: type = BookQuery\n",
+]
+
+
+@pytest.mark.parametrize("source", QUERY_CLASS_SOURCES)
+def test_query_class_attribute_is_a_hook(tmp_path: Path, source: str) -> None:
+    """Setting ``query_cls`` on Session or on a Session subclass is a legacy Query hook."""
+    write(tmp_path / "hooks.py", source)
+    report, _ = run([tmp_path], root=tmp_path, dry_run=True)
+    assert report.counts() == {"QY017": 1}
+
+
+def test_hooks_found_anywhere_block_every_write(tmp_path: Path) -> None:
+    """A hook in any file makes QY017 an edit entry and no file is written; the diff is still returned."""
+    source = "session.query(A).all()\n"
+    write(tmp_path / "a.py", source)
+    write(tmp_path / "z_hooks.py", "factory = sessionmaker(query_cls=BookQuery)\n")
+    report, diffs = run([tmp_path], root=tmp_path, dry_run=False)
+    assert (tmp_path / "a.py").read_text() == source
+    assert [(e.code, e.severity) for e in report.entries if e.code == "QY017"] == [("QY017", "edit")]
+    assert list(diffs) == [tmp_path / "a.py"]
+
+
+def test_hooks_allowed_write_the_files(tmp_path: Path) -> None:
+    """With ``allow_query_hooks`` the files are written and QY017 stays a review entry."""
+    write(tmp_path / "a.py", "session.query(A).all()\n")
+    write(tmp_path / "z_hooks.py", "factory = sessionmaker(query_cls=BookQuery)\n")
+    report, _ = run([tmp_path], root=tmp_path, dry_run=False, allow_query_hooks=True)
+    assert "select(A)" in (tmp_path / "a.py").read_text()
+    assert [(e.code, e.severity) for e in report.entries if e.code == "QY017"] == [("QY017", "review")]
+
+
+def test_cli_hooks_block_writes_and_say_why(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The command line writes nothing when hooks are found and says so on stderr, unless --allow-query-hooks."""
+    source = "session.query(A).all()\n"
+    write(tmp_path / "a.py", source)
+    write(tmp_path / "hooks.py", "factory = sessionmaker(query_cls=BookQuery)\n")
+    args = ["prepare", "query", str(tmp_path), "--root", str(tmp_path), "--diff-out", str(tmp_path / "q.diff")]
+    assert main(args) == 0
+    assert (tmp_path / "a.py").read_text() == source
+    assert "--allow-query-hooks" in capsys.readouterr().err
+    assert main([*args, "--allow-query-hooks"]) == 0
+    assert "select(A)" in (tmp_path / "a.py").read_text()
+    assert capsys.readouterr().err == ""
+
+
+def test_duplicate_module_names_are_all_rewritten(tmp_path: Path) -> None:
+    """Files that map to the same module name are each rewritten; none is skipped."""
+    project = tmp_path / "project"
+    project.mkdir()
+    first = write(tmp_path / "one" / "m.py", "session.query(A).all()\n")
+    second = write(tmp_path / "two" / "m.py", "session.query(B).all()\n")
+    report, diffs = run([first, second], root=project, dry_run=False)
+    assert report.counts() == {"QY001": 2}
+    assert sorted(diffs) == [first, second]
 
 
 # -- diffs -----------------------------------------------------------------------------------------------------------

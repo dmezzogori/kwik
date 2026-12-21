@@ -83,12 +83,7 @@ class ProjectIndex:
         """Parse every Python file under ``paths``, skipping default and ``exclude`` (relative to ``root``) entries."""
         index = cls()
         root = root.resolve()
-        seen: set[Path] = set()
-        for file in _iter_files([p.resolve() for p in paths], root, exclude):
-            resolved = file.resolve()
-            if resolved in seen:
-                continue
-            seen.add(resolved)
+        for file in iter_python_files(paths, root=root, exclude=exclude):
             index._add(file, root)
         return index
 
@@ -110,6 +105,16 @@ class ProjectIndex:
             )
         else:
             self.modules[name] = ModuleInfo(name, path, wrapper)
+
+
+def iter_python_files(paths: Sequence[Path], *, root: Path, exclude: Sequence[str] = ()) -> Iterator[Path]:
+    """Yield every Python file under ``paths`` once, skipping default and ``exclude`` (relative to ``root``) entries."""
+    seen: set[Path] = set()
+    for file in _iter_files([p.resolve() for p in paths], root.resolve(), exclude):
+        resolved = file.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            yield file
 
 
 def _iter_files(paths: Sequence[Path], root: Path, exclude: Sequence[str]) -> Iterator[Path]:

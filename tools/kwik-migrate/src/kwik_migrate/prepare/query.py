@@ -2,14 +2,16 @@
 Translate ``session.query(...)`` chains to 2.0-style ``select(...)`` statements, and the ``prepare query`` run.
 
 Report codes, next to the matcher's (``QY010``-``QY014``, ``QY016``): ``QY001`` (info) a translated site; ``QY011``
-(edit) a chain left unchanged because its translation cannot be proven right; ``QY017`` (review) a legacy ``Query``
-hook (``before_compile*``, ``after_bulk_update``/``after_bulk_delete`` listeners, ``query_cls=``) that translated
-queries no longer pass through.
+(edit) a chain left unchanged because its translation cannot be proven right; ``QY017`` a legacy ``Query`` hook
+(``before_compile*``, ``after_bulk_update``/``after_bulk_delete`` listeners, ``query_cls``) that translated queries no
+longer pass through: ``edit`` and no file written, or ``review`` when the hooks are explicitly allowed.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
+import re
 from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -30,7 +32,7 @@ from libcst.metadata import (
     ScopeProvider,
 )
 
-from kwik_migrate.index import ProjectIndex
+from kwik_migrate.index import iter_python_files
 from kwik_migrate.prepare.query_match import Chain, match_chains
 from kwik_migrate.report import Entry, Report
 
@@ -55,6 +57,8 @@ LEGACY_HOOKS = frozenset(
 )
 LISTEN_FUNCTIONS = frozenset({"listen", "listens_for"})
 QUERY_CLASS = "query_cls"
+# a file without any of these cannot hold a query chain, a Query annotation or a legacy hook
+RELEVANT = re.compile(rb"(?i:query)|before_compile|after_bulk_")
 HOOK_FIX = "move the logic to a do_orm_execute session event or apply it to the select() statements"
 
 
@@ -424,12 +428,16 @@ def rewrite_module(module: libcst.Module, *, path: Path) -> tuple[libcst.Module,
     Returns the new module and the entries: the matcher's, one ``QY001`` (info) per translated site and one entry
     per chain left unchanged. Chains nested in the arguments of another chain are translated inside it.
     """
-    wrapper = MetadataWrapper(module)
+    return _rewrite(MetadataWrapper(module), path)
+
+
+def _rewrite(wrapper: MetadataWrapper, path: Path) -> tuple[libcst.Module, list[Entry]]:
+    """Translate the chains of ``wrapper.module``; see ``rewrite_module``."""
     planner = _Planner(wrapper, path)
     results = [r if isinstance(r, Entry) else planner.plan(r) for r in match_chains(wrapper, path=path)]
     plans = {id(r.chain.node): r for r in results if isinstance(r, _Plan)}
     if not plans:
-        return module, [r for r in results if isinstance(r, Entry)]
+        return wrapper.module, [r for r in results if isinstance(r, Entry)]
     rewriter = _Rewriter(plans)
     rewritten = wrapper.module.visit(rewriter)
     entries: list[Entry] = []
@@ -445,11 +453,29 @@ def rewrite_module(module: libcst.Module, *, path: Path) -> tuple[libcst.Module,
             entries.append(Entry("QY001", path, result.chain.line, TRANSLATED, None, "info"))
             imports.update(result.imports)
     if imports:
-        context = CodemodContext()
-        for name in sorted(imports):
-            AddImportsVisitor.add_needed_import(context, SQLALCHEMY, name)
-        rewritten = AddImportsVisitor(context).transform_module(rewritten)
+        rewritten = _add_imports(rewritten, sorted(imports))
     return rewritten, entries
+
+
+_TOP_IMPORT = m.SimpleStatementLine(body=[m.ImportFrom() | m.Import()])
+
+
+def _add_imports(module: libcst.Module, names: Sequence[str]) -> libcst.Module:
+    """
+    Import ``names`` from ``sqlalchemy`` with libcst's ``AddImportsVisitor``.
+
+    The visitor only reads and changes the statements up to the first one after the leading import block (after a
+    docstring), so it runs on that head of the module alone, without visiting and copying the rest of the module.
+    """
+    end = 1
+    while end < len(module.body) and m.matches(module.body[end], _TOP_IMPORT):
+        end += 1
+    head = module.with_changes(body=module.body[: end + 1])
+    context = CodemodContext()
+    for name in names:
+        AddImportsVisitor.add_needed_import(context, SQLALCHEMY, name)
+    head = AddImportsVisitor(context).transform_module(head)
+    return head.with_changes(body=(*head.body, *module.body[end + 1 :]))
 
 
 class _HookScanner(libcst.CSTVisitor):
@@ -459,10 +485,38 @@ class _HookScanner(libcst.CSTVisitor):
         super().__init__()
         self.path = path
         self.entries: list[Entry] = []
+        self.blocks: list[str] = []
 
     def _report(self, node: libcst.CSTNode, message: str) -> None:
         line = self.get_metadata(PositionProvider, node).start.line
         self.entries.append(Entry("QY017", self.path, line, message, HOOK_FIX, "review"))
+
+    def visit_ClassDef(self, node: libcst.ClassDef) -> None:  # noqa: ARG002
+        self.blocks.append("class")
+
+    def leave_ClassDef(self, original_node: libcst.ClassDef) -> None:  # noqa: ARG002
+        self.blocks.pop()
+
+    def visit_FunctionDef(self, node: libcst.FunctionDef) -> None:  # noqa: ARG002
+        self.blocks.append("function")
+
+    def leave_FunctionDef(self, original_node: libcst.FunctionDef) -> None:  # noqa: ARG002
+        self.blocks.pop()
+
+    def visit_Assign(self, node: libcst.Assign) -> None:
+        for target in node.targets:
+            self._query_class_target(target.target)
+
+    def visit_AnnAssign(self, node: libcst.AnnAssign) -> None:
+        if node.value is not None:
+            self._query_class_target(node.target)
+
+    def _query_class_target(self, target: libcst.BaseExpression) -> None:
+        """Report ``X.query_cls = ...`` anywhere and ``query_cls = ...`` in a class body."""
+        on_attribute = isinstance(target, libcst.Attribute) and target.attr.value == QUERY_CLASS
+        in_class = isinstance(target, libcst.Name) and target.value == QUERY_CLASS and self.blocks[-1:] == ["class"]
+        if on_attribute or in_class:
+            self._report(target, f"{QUERY_CLASS} set on a session class: translated queries no longer use it")
 
     def visit_Call(self, node: libcst.Call) -> None:
         name = (get_full_name_for_node(node.func) or "").rsplit(".", 1)[-1]
@@ -477,7 +531,7 @@ class _HookScanner(libcst.CSTVisitor):
 
 
 def scan_hooks(wrapper: MetadataWrapper, *, path: Path) -> list[Entry]:
-    """Return one ``QY017`` entry per legacy ``Query`` hook or ``query_cls=`` keyword in the module."""
+    """Return one ``QY017`` (review) entry per legacy ``Query`` hook or ``query_cls`` setting in the module."""
     scanner = _HookScanner(path)
     wrapper.visit(scanner)
     return scanner.entries
@@ -498,26 +552,52 @@ def _relative(path: Path, root: Path) -> str:
         return path.as_posix()
 
 
-def run(paths: Sequence[Path], *, root: Path, dry_run: bool) -> tuple[Report, dict[Path, str]]:
+def _parse(path: Path) -> tuple[bytes, libcst.Module] | Entry:
+    """Return the bytes and the parsed module of ``path``, or a ``PARSE`` entry."""
+    try:
+        source = path.read_bytes()
+        return source, libcst.parse_module(source)
+    except libcst.ParserSyntaxError as exc:
+        return Entry("PARSE", path, exc.raw_line, f"cannot parse file: {exc.message}")
+    except (OSError, UnicodeDecodeError, LookupError) as exc:
+        return Entry("PARSE", path, 1, f"cannot read file: {exc}")
+
+
+def run(
+    paths: Sequence[Path], *, root: Path, dry_run: bool, allow_query_hooks: bool = False
+) -> tuple[Report, dict[Path, str]]:
     """
     Translate the query chains of every Python file under ``paths``.
 
-    Returns the report and a unified diff per changed file; the files are written unless ``dry_run``. Files are read
-    and written as bytes, so their encoding and line endings are kept.
+    Returns the report and a unified diff per changed file. Every file is parsed once and scanned for legacy
+    ``Query`` hooks before anything is written. When a hook is found and ``allow_query_hooks`` is false, its ``QY017``
+    entries are ``edit`` and no file is written, as with ``dry_run``; otherwise they are ``review`` and the files are
+    written unless ``dry_run``. Files are read and written as bytes, so their encoding and line endings are kept.
     """
-    index = ProjectIndex.build(paths, root=root)
     report = Report()
-    report.extend(index.parse_errors)
     diffs: dict[Path, str] = {}
-    for info in index.iter_modules():
-        source = info.path.read_bytes()
-        module = libcst.parse_module(source)
-        rewritten, entries = rewrite_module(module, path=info.path)
-        report.extend(entries)
-        report.extend(scan_hooks(info.wrapper, path=info.path))
-        if rewritten.bytes == source:
+    pending: dict[Path, bytes] = {}
+    hooks: list[Entry] = []
+    for path in iter_python_files(paths, root=root):
+        parsed = _parse(path)
+        if isinstance(parsed, Entry):
+            report.add(parsed)
             continue
-        diffs[info.path] = _unified_diff(module.code, rewritten.code, _relative(info.path, root))
-        if not dry_run:
-            info.path.write_bytes(rewritten.bytes)
+        source, module = parsed
+        if not RELEVANT.search(source):
+            continue
+        wrapper = MetadataWrapper(module, unsafe_skip_copy=True)
+        rewritten, entries = _rewrite(wrapper, path)
+        report.extend(entries)
+        hooks.extend(scan_hooks(wrapper, path=path))
+        after = rewritten.code
+        data = after.encode(rewritten.encoding)
+        if data != source:
+            diffs[path] = _unified_diff(module.code, after, _relative(path, root))
+            pending[path] = data
+    blocked = bool(hooks) and not allow_query_hooks
+    report.extend(dataclasses.replace(e, severity="edit") if blocked else e for e in hooks)
+    if not dry_run and not blocked:
+        for path, data in pending.items():
+            path.write_bytes(data)
     return report, diffs
