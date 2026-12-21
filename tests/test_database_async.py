@@ -7,6 +7,7 @@ import time
 from typing import TYPE_CHECKING
 
 import anyio
+import anyio.lowlevel
 import pytest
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, AsyncSessionTransaction
@@ -45,6 +46,10 @@ SECOND = "second"
 THIRD = "third"
 CALLBACK_ERROR = "after-commit callback failure for the test"
 SYNC_RESULT = "sync result"
+POOL_RECYCLE_SECONDS = 3600
+DEADLINE_SECONDS = 0.05
+ROLLBACK = "rollback"
+CLOSE = "close"
 
 
 def _add_marker(session: Session | AsyncSession, admin_user: User, names: list[str]) -> None:
@@ -88,7 +93,8 @@ async def test_async_engine_uses_configured_pool(settings: BaseKwikSettings) -> 
         assert pool._max_overflow == MAX_OVERFLOW
         assert pool._timeout == POOL_TIMEOUT
         assert pool._pre_ping is True
-        assert pool._recycle == sync_engine.pool._recycle
+        assert pool._recycle == POOL_RECYCLE_SECONDS
+        assert sync_engine.pool._recycle == POOL_RECYCLE_SECONDS
         assert engine.dialect.is_async is True
         assert engine.url == sync_engine.url
         async with engine.connect() as connection:
@@ -516,11 +522,29 @@ async def test_session_scope_rolls_back_on_error(settings: BaseKwikSettings, adm
         await _cleanup(engine, names)
 
 
+class _RecordingSession(KwikAsyncSession):
+    """A session whose rollback and close yield to the loop first and record that they completed."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        self.completed: list[str] = []
+
+    async def rollback(self) -> None:
+        await anyio.lowlevel.checkpoint()
+        await super().rollback()
+        self.completed.append(ROLLBACK)
+
+    async def close(self) -> None:
+        await anyio.lowlevel.checkpoint()
+        await super().close()
+        self.completed.append(CLOSE)
+
+
 async def test_session_scope_rolls_back_on_cancellation(settings: BaseKwikSettings, admin_user: User) -> None:
-    """A cancelled scope rolls back and still closes the session."""
+    """A cancelled scope completes its rollback and its close, both shielded from the cancellation."""
     engine = create_async_engine(settings, poolclass=NullPool)
     names: list[str] = []
-    session = create_async_session(engine)
+    session = _RecordingSession(bind=engine, expire_on_commit=False)
     try:
         with anyio.CancelScope() as scope:
             async with async_session_scope(session=session, commit=True) as scoped:
@@ -529,7 +553,151 @@ async def test_session_scope_rolls_back_on_cancellation(settings: BaseKwikSettin
                 scope.cancel()
                 await anyio.sleep(BLOCKING_SECONDS)
         assert scope.cancelled_caught
+        assert session.completed == [ROLLBACK, CLOSE]
         assert not session.in_transaction()
         assert await _count_markers(engine, names) == 0
     finally:
         await _cleanup(engine, names)
+
+
+async def test_run_sync_drains_when_fn_raises_after_commit(settings: BaseKwikSettings, admin_user: User) -> None:
+    """A function that commits and then raises still has its callbacks run; the error propagates."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+
+    def work(sync_session: Session) -> None:
+        _add_marker(sync_session, admin_user, names)
+        after_commit(sync_session, calls.append, FIRST)
+        sync_session.commit()
+        raise KeyError(CALLBACK_ERROR)
+
+    try:
+        async with create_async_session(engine) as session:
+            with pytest.raises(KeyError, match=CALLBACK_ERROR):
+                await session.run_sync(work)
+            assert calls == [FIRST]
+        assert await _count_markers(engine, names) == len(names)
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_sync_callables_returning_awaitables_are_awaited(settings: BaseKwikSettings, admin_user: User) -> None:
+    """A lambda returning a coroutine and an object with an async `__call__` are awaited, in order."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+
+    async def record(value: str) -> None:
+        calls.append(value)
+
+    class AsyncCallable:
+        async def __call__(self, value: str) -> None:
+            calls.append(value)
+
+    try:
+        async with create_async_session(engine) as session:
+            _add_marker(session, admin_user, names)
+            after_commit(session, lambda: record(FIRST))
+            after_commit(session, AsyncCallable(), SECOND)
+            after_commit(session, calls.append, THIRD)
+            await session.commit()
+            assert calls == [FIRST, SECOND, THIRD]
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_drain_completes_when_the_caller_is_cancelled(settings: BaseKwikSettings, admin_user: User) -> None:
+    """Once the commit has happened, its callbacks run to completion past the caller's deadline."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+
+    async def slow() -> None:
+        await anyio.sleep(BLOCKING_SECONDS)
+        calls.append(FIRST)
+
+    try:
+        async with create_async_session(engine) as session:
+            _add_marker(session, admin_user, names)
+            await session.flush()
+            after_commit(session, slow)
+            after_commit(session, calls.append, SECOND)
+            with anyio.move_on_after(DEADLINE_SECONDS):
+                await session.commit()
+                await anyio.sleep(BLOCKING_SECONDS)
+            assert calls == [FIRST, SECOND]
+        assert await _count_markers(engine, names) == len(names)
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_callback_from_rolled_back_savepoint_runs_at_outer_commit(
+    settings: BaseKwikSettings,
+    admin_user: User,
+) -> None:
+    """The queue belongs to the session: rolling back a savepoint keeps callbacks registered inside it."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+    try:
+        async with create_async_session(engine) as session:
+            _add_marker(session, admin_user, names)
+            nested = await session.begin_nested()
+            after_commit(session, calls.append, FIRST)
+            await nested.rollback()
+            assert calls == []
+            await session.commit()
+            assert calls == [FIRST]
+    finally:
+        await _cleanup(engine, names)
+
+
+async def test_dropped_on_reset_and_invalidate(settings: BaseKwikSettings, admin_user: User) -> None:
+    """`reset()` and `invalidate()` drop the queue like `close()`, also when no transaction had begun."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    calls: list[str] = []
+    try:
+        session = create_async_session(engine)
+        after_commit(session, calls.append, FIRST)
+        await session.reset()
+        _add_marker(session, admin_user, names)
+        await session.commit()
+        assert calls == []
+        after_commit(session, calls.append, SECOND)
+        await session.invalidate()
+        _add_marker(session, admin_user, names)
+        await session.commit()
+        assert calls == []
+        await session.close()
+    finally:
+        await _cleanup(engine, names)
+
+
+def test_on_engine_created_refuses_coroutine_functions() -> None:
+    """A coroutine function would never be awaited, so registering one raises `TypeError`."""
+
+    async def callback(_engine: Engine | AsyncEngine) -> None:
+        return None
+
+    with pytest.raises(TypeError):
+        on_engine_created(callback)
+
+
+async def test_raising_engine_callback_propagates_and_skips_later_ones(settings: BaseKwikSettings) -> None:
+    """A callback that raises stops engine creation; the callbacks registered after it are not called."""
+    seen: list[Engine | AsyncEngine] = []
+
+    def failing(_engine: Engine | AsyncEngine) -> None:
+        raise RuntimeError(CALLBACK_ERROR)
+
+    unregister_failing = on_engine_created(failing)
+    unregister_seen = on_engine_created(seen.append)
+    try:
+        with pytest.raises(RuntimeError, match=CALLBACK_ERROR):
+            create_async_engine(settings, poolclass=NullPool)
+        assert seen == []
+    finally:
+        unregister_failing()
+        unregister_seen()

@@ -61,14 +61,24 @@ def on_engine_created(callback: Callable[[Engine | AsyncEngine], object]) -> Cal
 
     An async engine is passed as the ``AsyncEngine``; instrumentation that needs the sync engine
     reads ``engine.sync_engine``. Callbacks run in registration order, right after the engine is
-    created and before it is returned.
+    created and before it is returned. A callback that raises stops there: the exception propagates
+    out of the engine factory and the callbacks registered after it are not called.
 
     Returns
     -------
     Callable[[], None]
         A function that removes this registration. Calling it again does nothing.
 
+    Raises
+    ------
+    TypeError
+        When ``callback`` is a coroutine function: kwik calls it synchronously and would never
+        await it.
+
     """
+    if inspect.iscoroutinefunction(callback):
+        msg = "on_engine_created needs a sync callable, not a coroutine function"
+        raise TypeError(msg)
     token = object()
     _engine_created_callbacks[token] = callback
 
@@ -276,7 +286,7 @@ class KwikAsyncSession(AsyncSession):
     The callbacks run after the database commit, inside every commit of the session:
     ``await session.commit()``, a clean exit of ``async with session.begin():`` (also through
     ``async with factory.begin() as session:``), ``await (await session.begin()).commit()``, and a
-    sync ``commit()`` made inside ``run_sync``, drained when ``run_sync`` returns. The transaction
+    sync ``commit()`` made inside ``run_sync``, drained when ``run_sync`` returns or raises. The transaction
     returned by ``session.get_transaction()`` for a transaction the session began on its own is
     SQLAlchemy's type: its ``commit()`` leaves the callbacks queued until the next drain, and a
     close drops them.
@@ -297,16 +307,39 @@ class KwikAsyncSession(AsyncSession):
         *arg: P.args,
         **kw: P.kwargs,
     ) -> T:
-        """Run ``fn`` with the sync session; when it returns, run the callbacks a commit inside it made ready."""
-        result = await super().run_sync(fn, *arg, **kw)
+        """
+        Run ``fn`` with the sync session, then the callbacks a commit inside it made ready.
+
+        The callbacks also run when ``fn`` raises after committing; the exception then propagates.
+        """
+        try:
+            result = await super().run_sync(fn, *arg, **kw)
+        except Exception:
+            await drain_after_commit(self)
+            raise
         await drain_after_commit(self)
         return result
 
     async def close(self) -> None:
         """Close the session and drop the after-commit callbacks still queued."""
         await super().close()
-        for key in (_PENDING_KEY, _READY_KEY, _FLAG_KEY):
-            self.sync_session.info.pop(key, None)
+        _drop_after_commit_queue(self.sync_session)
+
+    async def reset(self) -> None:
+        """Reset the session and drop the after-commit callbacks still queued."""
+        await super().reset()
+        _drop_after_commit_queue(self.sync_session)
+
+    async def invalidate(self) -> None:
+        """Invalidate the session's connections and drop the after-commit callbacks still queued."""
+        await super().invalidate()
+        _drop_after_commit_queue(self.sync_session)
+
+
+def _drop_after_commit_queue(session: Session) -> None:
+    """Forget the callbacks queued on ``session``, ready or not."""
+    for key in (_PENDING_KEY, _READY_KEY, _FLAG_KEY):
+        session.info.pop(key, None)
 
 
 def _flag_commit(session: Session) -> None:
@@ -335,11 +368,17 @@ def after_commit[**P](
     """
     Run ``fn(*args, **kwargs)`` once the session's outermost transaction commits.
 
-    A released savepoint runs nothing; a rollback or a close drops the queue. Coroutine functions
-    are awaited, other callables run in a worker thread, in registration order. A failing callback
-    is logged with its traceback and the others still run. A callback registered while the
-    callbacks run waits for the next commit. Callbacks should close over plain data: ORM objects
-    may be detached by then.
+    The queue belongs to the session, not to a savepoint: releasing a savepoint runs nothing, and a
+    callback registered inside a savepoint that is rolled back still runs at the outer commit. A
+    rollback of the outermost transaction, ``close()``, ``reset()`` and ``invalidate()`` drop the
+    queue.
+
+    Callbacks run in registration order. Coroutine functions are awaited on the event loop; other
+    callables run in a worker thread, and an awaitable they return is awaited on the loop. A failing
+    callback is logged with its traceback and the others still run. Once the commit has happened,
+    its callbacks run to completion even if the caller is cancelled meanwhile; the cancellation is
+    delivered afterwards. A callback registered while the callbacks run waits for the next commit.
+    Callbacks should close over plain data: ORM objects may be detached by then.
 
     Parameters
     ----------
@@ -377,18 +416,24 @@ async def drain_after_commit(session: AsyncSession) -> None:
     Run the after-commit callbacks a commit of ``session`` made ready, in registration order.
 
     ``KwikAsyncSession`` calls it inside every commit; call it after committing in a way that
-    does not drain. Coroutine functions are awaited and other callables run in a worker thread.
-    A failing callback is logged with its traceback and the others still run.
+    does not drain. Coroutine functions are awaited; other callables run in a worker thread, and an
+    awaitable they return is awaited on the loop. A failing callback is logged with its traceback and
+    the others still run. The callbacks are shielded from cancellation: the commit has happened.
     """
     ready = session.sync_session.info.pop(_READY_KEY, None)
-    for fn, args, kwargs in ready or ():
-        try:
-            if inspect.iscoroutinefunction(fn):
-                await fn(*args, **kwargs)
-            else:
-                await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
-        except Exception:  # noqa: BLE001 - the commit happened; one failing callback must not stop the others
-            logger.exception("after-commit callback {} failed", getattr(fn, "__qualname__", repr(fn)))
+    if not ready:
+        return
+    with anyio.CancelScope(shield=True):
+        for fn, args, kwargs in ready:
+            try:
+                if inspect.iscoroutinefunction(fn):
+                    await fn(*args, **kwargs)
+                else:
+                    result = await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
+                    if inspect.isawaitable(result):
+                        await result
+            except Exception:  # noqa: BLE001 - the commit happened; one failing callback must not stop the others
+                logger.exception("after-commit callback {} failed", getattr(fn, "__qualname__", repr(fn)))
 
 
 def create_async_session_factory(engine: AsyncEngine) -> async_sessionmaker[KwikAsyncSession]:
