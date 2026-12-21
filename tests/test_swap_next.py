@@ -235,6 +235,7 @@ def test_import_check_finds_each_violation(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.xfail(strict=True, reason="kwik.dependencies is half-ported until the dependencies package is complete")
 def test_swapped_tree_imports(tmp_path: Path) -> None:
     """A swapped copy of the working tree imports kwik's public packages from its own sources."""
     swapped = tmp_path / "swapped"

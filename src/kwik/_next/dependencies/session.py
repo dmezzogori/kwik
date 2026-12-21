@@ -1,0 +1,71 @@
+"""
+Kwik dependency injection for database sessions.
+
+This module provides:
+- Session: Annotated dependency type for injecting async database sessions into Kwik endpoints
+- _commit_session: the function-scoped dependency ``Kwik`` installs app-wide so writes
+  are committed, and their after-commit callbacks run, before the response is sent
+"""
+
+from collections.abc import AsyncGenerator
+from typing import Annotated
+
+from fastapi import Depends, Request
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from kwik.database import async_session_scope
+from kwik.exceptions.auth import SessionRevokedError
+
+
+async def _get_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
+    """
+    Yield the request's session, owning its whole lifecycle.
+
+    Request-scoped: it closes after the response was sent. On the way out it rolls
+    back on error and otherwise commits whatever ``_commit_session`` did not see
+    (writes made while streaming a body or in background tasks).
+    """
+    session: AsyncSession = request.app.state.SessionLocal()
+    async with async_session_scope(session=session, commit=True) as session:
+        yield session
+
+
+async def _commit_session(session: Annotated[AsyncSession, Depends(_get_session)]) -> AsyncGenerator[None, None]:
+    """
+    Commit the request's session once the endpoint returns, before the response is sent.
+
+    Installed app-wide by ``Kwik`` with ``scope="function"``: FastAPI closes
+    function-scoped dependencies after the endpoint ran and its response was
+    serialized, but before the status line goes out, so a client that acts on
+    the response at once finds the write committed. The session is a
+    ``KwikAsyncSession``, so the commit also runs the callbacks registered with
+    ``kwik.database.after_commit`` before the response is sent. It shares the
+    request's cached session; ``_get_session`` still owns the session and closes
+    it after the response.
+
+    If the endpoint raised, the exception passes through this generator before
+    the commit line: nothing is committed and no after-commit callback runs. If
+    the commit fails, the client gets a server error instead of a success sent
+    before the failure.
+
+    The one exception is ``SessionRevokedError``: ``refresh_session`` raises it
+    right after ``store.revoke(...)``, and a store bound to the request's session
+    wrote the revocation into it. That error commits the session and is then
+    re-raised unchanged, so the client still gets the 401 and the revocation is
+    kept. Everything pending in the session is committed with it: on kwik's
+    ``POST /login/refresh`` the store's own writes are the only ones, but an
+    application route that writes other data and then calls ``refresh_session``
+    has those writes committed too. If that commit fails, its error propagates
+    and the client gets a server error.
+    """
+    try:
+        yield
+    except SessionRevokedError:
+        await session.commit()
+        raise
+    await session.commit()
+
+
+Session = Annotated[AsyncSession, Depends(_get_session)]
+
+__all__ = ["Session"]

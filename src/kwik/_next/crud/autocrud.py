@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Select
     from sqlalchemy.sql.base import ExecutableOption
 
-    from kwik.dependencies.sorting_query import ParsedSortingQuery
+    from kwik._next.dependencies.sorting_query import ParsedSortingQuery
 
 # The query helpers live in a module shared with the 1.x CRUD classes; they stay importable from here.
 __all__ = [
