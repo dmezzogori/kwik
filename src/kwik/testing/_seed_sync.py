@@ -1,8 +1,9 @@
 """
-The synchronous seed of the admin user, shared by every version of the testing fixtures.
+The synchronous seed of the admin and regular users, shared by every version of the testing fixtures.
 
-The synchronous fixtures export it as ``kwik.testing.fixtures.seed_admin_user``; the asynchronous ones run it through
-``AsyncSession.run_sync`` to seed their database.
+The synchronous fixtures export the admin seed as ``kwik.testing.fixtures.seed_admin_user``; the asynchronous ones run
+both seeds through ``AsyncSession.run_sync`` to seed their database. The CRUD objects are imported from their own
+modules, which the 2.0 CRUD package does not replace yet.
 """
 
 from __future__ import annotations
@@ -12,7 +13,9 @@ from typing import TYPE_CHECKING
 from sqlalchemy import insert
 
 from kwik.core.enum import Permissions
-from kwik.crud import Context, crud_roles, crud_users
+from kwik.crud.context import Context
+from kwik.crud.roles import crud_roles
+from kwik.crud.users import crud_users
 from kwik.models import Permission, RolePermission
 from kwik.schemas import RoleDefinition, UserRegistration
 
@@ -88,3 +91,18 @@ def seed_admin_user(*, session: Session, settings: BaseKwikSettings) -> User:
 
     session.refresh(admin_user)
     return admin_user
+
+
+def seed_regular_user(*, session: Session, email: str) -> User:
+    """Create an active regular user without roles, with the email ``email``. Idempotent."""
+    return crud_users.create_if_not_exist(
+        obj_in=UserRegistration(
+            name="regular",
+            surname="user",
+            email=email,
+            password="regularpassword123",  # noqa: S106 - a test user's password
+            is_active=True,
+        ),
+        context=Context(session=session, user=None),
+        filters={"email": email},
+    )

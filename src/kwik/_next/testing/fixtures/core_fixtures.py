@@ -25,12 +25,10 @@ from sqlalchemy.orm import selectinload
 from testcontainers.community.postgres import PostgresContainer
 
 from kwik._next.testing.fixtures.transactions import rolled_back_session
-from kwik.crud import Context, crud_users
 from kwik.database import async_session_scope, create_async_engine, create_async_session, on_engine_created
 from kwik.models import Base, Role, User
-from kwik.schemas import UserRegistration
 from kwik.settings import BaseKwikSettings
-from kwik.testing._seed_sync import seed_admin_user
+from kwik.testing._seed_sync import seed_admin_user, seed_regular_user
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator
@@ -123,18 +121,7 @@ def _seed_admin(session: Session, settings: BaseKwikSettings) -> int:
 
 def _seed_regular(session: Session) -> int:
     """Seed the regular user, and return its id."""
-    user = crud_users.create_if_not_exist(
-        obj_in=UserRegistration(
-            name="regular",
-            surname="user",
-            email=_REGULAR_EMAIL,
-            password="regularpassword123",  # noqa: S106 - a test user's password
-            is_active=True,
-        ),
-        context=Context(session=session, user=None),
-        filters={"email": _REGULAR_EMAIL},
-    )
-    return user.id
+    return seed_regular_user(session=session, email=_REGULAR_EMAIL).id
 
 
 async def _loaded_user(session: AsyncSession, user_id: int) -> User:

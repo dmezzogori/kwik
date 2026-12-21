@@ -1,0 +1,248 @@
+"""
+Complete CRUD operations class for database models.
+
+Every operation that touches the database is a coroutine. Objects are loaded explicitly: an object a write returns is
+reloaded with the class's ``select_options``, so what the options load (deferred columns they undefer, relationships
+they eager-load) and the database-generated columns are readable without another query.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, ClassVar, get_args
+
+from pydantic import BaseModel
+from sqlalchemy import func, inspect, select
+
+from kwik.crud._query import (
+    _SENSITIVE_COLUMN_NAME_PARTS,
+    NoDatabaseConnectionError,
+    _coerce_filter_value,
+    _is_sensitive_column,
+    sort_query,
+)
+from kwik.exceptions import DuplicatedEntityError, EntityNotFoundError
+from kwik.models import Base
+
+from .context import Context, UserCtx
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from sqlalchemy import Select
+    from sqlalchemy.sql.base import ExecutableOption
+
+    from kwik.dependencies.sorting_query import ParsedSortingQuery
+
+# The query helpers live in a module shared with the 1.x CRUD classes; they stay importable from here.
+__all__ = [
+    "_SENSITIVE_COLUMN_NAME_PARTS",
+    "AutoCRUD",
+    "NoDatabaseConnectionError",
+    "_coerce_filter_value",
+    "_is_sensitive_column",
+    "sort_query",
+]
+
+
+class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, UpdateSchemaType: BaseModel, PkType]:
+    """Complete CRUD implementation combining create, read, update, and delete operations."""
+
+    model: type[ModelType]
+    # Allowlist of fields exposed for list filtering/sorting. Unset, it is every mapped column
+    # whose name does not suggest a secret (password, secret, token, hash); set it to be exact.
+    list_allowed_fields: ClassVar[set[str] | None] = None
+    # Loader options applied to the read paths (get/get_if_exist/get_multi) and to the reload after
+    # create/update, e.g. undeferring column properties the read schema serializes.
+    select_options: ClassVar[tuple[ExecutableOption, ...]] = ()
+
+    def __init__(self) -> None:
+        """
+        CRUD object with default methods to Create, Read, Update, Delete (CRUD).
+
+        The model type is automatically extracted from the generic type parameters.
+        """
+        # Extract model type from generic parameters
+        bases = getattr(self, "__orig_bases__", None)
+        if bases is not None:
+            args = get_args(bases[0])
+            if args:
+                self.model = args[1]
+            else:
+                msg = "Model type must be specified via generic type parameters: AutoCRUD[Model, Create, Update]"
+                raise ValueError(msg)
+        else:
+            msg = "Model type must be specified via generic type parameters: AutoCRUD[Model, Create, Update]"
+            raise ValueError(msg)
+
+        # Check for audit trail fields using SQLAlchemy introspection
+        model_columns = inspect(self.model).columns
+        self.record_creator_user_id = "creator_user_id" in model_columns
+        self.record_modifier_user_id = "last_modifier_user_id" in model_columns
+
+        # Determine allowed fields for list queries
+        if self.list_allowed_fields is None:
+            # default to all mapped columns, minus the ones that look like secrets
+            self._list_allowed_fields = {name for name in model_columns.keys() if not _is_sensitive_column(name)}  # noqa: SIM118
+        else:
+            self._list_allowed_fields = set(self.list_allowed_fields)
+
+        # Validate consistency: if model has audit fields, Context must be UserCtx
+        if (self.record_creator_user_id or self.record_modifier_user_id) and bases is not None:
+            # Extract Context type from generic parameters to validate it's UserCtx
+            ctx_type = get_args(bases[0])[0] if get_args(bases[0]) else None
+            if ctx_type is not UserCtx:
+                msg = (
+                    f"Model {self.model.__name__} has audit trail fields (creator_user_id/last_modifier_user_id) "
+                    f"but Context parameter is {ctx_type.__name__ if ctx_type else 'unknown'}. "
+                    f"Use UserCtx as the first generic parameter: AutoCRUD[UserCtx, {self.model.__name__}, ...] "
+                    f"to ensure user information is available for audit trail functionality."
+                )
+                raise ValueError(msg)
+
+    def _reload_statement(self, primary_key: Sequence[object]) -> Select[tuple[ModelType]]:
+        """
+        Return a select of the row with `primary_key` that applies `select_options` and `populate_existing`.
+
+        `populate_existing` makes the options apply to an object the session already holds; it also overwrites that
+        object's pending changes when autoflush is off.
+        """
+        columns = inspect(self.model).primary_key
+        return (
+            select(self.model)
+            .where(*(column == value for column, value in zip(columns, primary_key, strict=True)))
+            .options(*self.select_options)
+            .execution_options(populate_existing=True)
+        )
+
+    async def _reload(self, db_obj: ModelType, context: Ctx) -> ModelType:
+        """Reload a flushed object with `select_options`, loading its database-generated columns."""
+        identity = inspect(db_obj).identity  # set by the flush
+        return (await context.session.scalars(self._reload_statement(identity))).one()  # type: ignore[arg-type]
+
+    async def get(self, *, entity_id: PkType, context: Ctx) -> ModelType | None:
+        """
+        Get single record by primary key entity ID.
+
+        Without ``select_options`` an object the session already holds is returned without a query. With them, the
+        row is selected with the options and ``populate_existing``, so they apply to a held object as well; with
+        autoflush off, that reload overwrites the held object's pending changes.
+        """
+        if not self.select_options:
+            return await context.session.get(self.model, entity_id)
+        # A composite key is a tuple of its values, as for `AsyncSession.get`.
+        statement = self._reload_statement(entity_id if isinstance(entity_id, tuple) else (entity_id,))
+        return (await context.session.scalars(statement)).one_or_none()
+
+    async def get_multi(
+        self,
+        *,
+        skip: int = 0,
+        limit: int = 100,
+        sort: ParsedSortingQuery | None = None,
+        context: Ctx,
+        **filters: str | float | bool,
+    ) -> tuple[int, list[ModelType]]:
+        """Get multiple records with pagination, filtering, and sorting: one statement counts, one reads the page."""
+        # Build base select statement
+        stmt = select(self.model)
+        if self.select_options:
+            stmt = stmt.options(*self.select_options)
+
+        # Apply filters if provided
+        if filters:
+            for key, value in filters.items():
+                if key not in self._list_allowed_fields:
+                    msg = f"Invalid filter field '{key}' for model {self.model.__name__}"
+                    raise ValueError(msg)
+                attribute = getattr(self.model, key)
+                stmt = stmt.where(attribute == _coerce_filter_value(attribute, value))
+
+        # Get count for pagination
+        count_stmt = select(func.count()).select_from(stmt.subquery())
+        count = (await context.session.execute(count_stmt)).scalar() or 0
+
+        # Apply sorting if provided, otherwise default to primary key(s) ascending for stable pagination
+        if sort:
+            # Validate sort fields against allowlist
+            for key, _ in sort:
+                if key not in self._list_allowed_fields:
+                    msg = f"Invalid sort field '{key}' for model {self.model.__name__}"
+                    raise ValueError(msg)
+            stmt = sort_query(model=self.model, stmt=stmt, sort=sort)
+        else:
+            pk_cols = inspect(self.model).primary_key
+            if pk_cols:
+                stmt = stmt.order_by(*[c.asc() for c in pk_cols])
+
+        # Apply pagination and execute
+        stmt = stmt.offset(skip).limit(limit)
+        result = (await context.session.scalars(stmt)).all()
+
+        return count, list(result)
+
+    async def get_if_exist(self, *, entity_id: PkType, context: Ctx) -> ModelType:
+        """Get record by entity ID or raise NotFound exception if it doesn't exist."""
+        r = await self.get(entity_id=entity_id, context=context)
+        if r is None:
+            raise EntityNotFoundError(detail=f"Entity [{self.model.__tablename__}] with id={entity_id} does not exist")
+        return r
+
+    async def create(self, *, obj_in: CreateSchemaType, context: Ctx) -> ModelType:
+        """Create new record from schema data, flush it, and return it reloaded with ``select_options``."""
+        obj_in_data = obj_in.model_dump()
+
+        if context.user is not None and self.record_creator_user_id:
+            obj_in_data["creator_user_id"] = context.user.id
+
+        db_obj = self.model(**obj_in_data)
+
+        context.session.add(db_obj)
+        await context.session.flush()
+
+        return await self._reload(db_obj, context)
+
+    async def create_if_not_exist(
+        self,
+        *,
+        obj_in: CreateSchemaType,
+        context: Ctx,
+        filters: dict[str, str],
+        raise_on_error: bool = False,
+    ) -> ModelType:
+        """Create record if it doesn't exist, or return existing record."""
+        stmt = select(self.model)
+        for key, value in filters.items():
+            attribute = getattr(self.model, key)
+            stmt = stmt.where(attribute == _coerce_filter_value(attribute, value))
+
+        obj_db: ModelType | None = (await context.session.execute(stmt)).scalar_one_or_none()
+        if obj_db is None:
+            obj_db = await self.create(obj_in=obj_in, context=context)
+        elif raise_on_error:
+            raise DuplicatedEntityError
+        return obj_db
+
+    async def update(self, *, entity_id: PkType, obj_in: UpdateSchemaType, context: Ctx) -> ModelType:
+        """Update existing record by entity ID, flush it, and return it reloaded with ``select_options``."""
+        db_obj = await self.get_if_exist(entity_id=entity_id, context=context)
+        update_data = obj_in.model_dump(exclude_unset=True)
+
+        if context.user is not None and self.record_modifier_user_id:
+            update_data["last_modifier_user_id"] = context.user.id
+
+        for field in update_data:
+            if hasattr(db_obj, field):
+                setattr(db_obj, field, update_data[field])
+
+        context.session.add(db_obj)
+        await context.session.flush()
+
+        return await self._reload(db_obj, context)
+
+    async def delete(self, *, entity_id: PkType, context: Ctx) -> ModelType:
+        """Delete record by entity ID and return the deleted object."""
+        obj = await self.get_if_exist(entity_id=entity_id, context=context)
+
+        await context.session.delete(obj)
+        await context.session.flush()
+        return obj

@@ -8,6 +8,9 @@ to a select of whole `ApiKey` rows, since that relationship stays joined in 2.0.
 installs the listener on every session, and it acts only on sessions bound to a database whose port is in
 `_TEST_DATABASE_PORTS`, which the database fixtures fill.
 
+`count_statements` counts the statements a test sends to the database through the `session` fixture's connection,
+leaving out the refresh statements (see `is_refresh`) and SAVEPOINT control.
+
 Known gaps: an object reloaded by `session.refresh(obj)` without attribute names keeps the loaders its mapping
 declares, since a refresh is a column load the listener leaves alone; relationship reads inside `run_sync` are not
 held to the 2.0 behaviour; after `commit()` on a session with `expire_on_commit=True`, the expired objects reload
@@ -28,14 +31,22 @@ from kwik._next.testing.fixtures.core_fixtures import _ADMIN_EMAIL, _TEST_DATABA
 from kwik.models import ApiKey, User
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
+    from sqlalchemy.engine import Connection, ExecutionContext
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import ORMExecuteState
 
-__all__ = ["kwik_lazy_raise"]
+    from kwik.database import KwikAsyncSession
+
+__all__ = ["count_statements", "kwik_lazy_raise"]
 
 _ORM_EXECUTE = "do_orm_execute"
+_BEFORE_CURSOR_EXECUTE = "before_cursor_execute"
+# The execution option that marks the statements reloading the objects a test holds after a request.
+REFRESH_OPTION = "kwik_refresh"
+# Transaction control the rolled-back `session` emits on its own, lazily and around each commit; not counted.
+_TRANSACTION_CONTROL_PREFIXES = ("SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT")
 
 
 async def admin_id(session: AsyncSession) -> int:
@@ -85,3 +96,37 @@ def kwik_lazy_raise() -> Generator[None, None, None]:
         yield
     finally:
         event.remove(Session, _ORM_EXECUTE, _lazy_raise_on_test_databases)
+
+
+def is_refresh(context: ExecutionContext | None) -> bool:
+    """Return whether the statement of `context` is a refresh statement, run with the `kwik_refresh` option."""
+    return context is not None and bool(context.execution_options.get(REFRESH_OPTION, False))
+
+
+@pytest.fixture
+def count_statements(session: KwikAsyncSession) -> Generator[Callable[[], int], None, None]:
+    """
+    Return a callable giving the number of statements sent on the connection of `session` since the fixture started.
+
+    Refresh statements and SAVEPOINT control are left out. The application's sessions that `bind_app_sessions` puts
+    on the same connection are counted too.
+    """
+    connection = session.bind.sync_connection
+    statements: list[str] = []
+
+    def capture(
+        _connection: Connection,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        context: ExecutionContext | None,
+        _executemany: bool,  # noqa: FBT001
+    ) -> None:
+        if not (is_refresh(context) or statement.lstrip().upper().startswith(_TRANSACTION_CONTROL_PREFIXES)):
+            statements.append(statement)
+
+    event.listen(connection, _BEFORE_CURSOR_EXECUTE, capture)
+    try:
+        yield lambda: len(statements)
+    finally:
+        event.remove(connection, _BEFORE_CURSOR_EXECUTE, capture)
