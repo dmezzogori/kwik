@@ -23,6 +23,7 @@ from kwik_migrate.convert.inference import (
     is_unknown,
     without_subscript,
 )
+from kwik_migrate.convert.origins import Origins
 from kwik_migrate.convert.scopes import Assigned, Defined, collect
 from kwik_migrate.convert.solver import NOTHING, join
 
@@ -106,6 +107,9 @@ class SymbolIndex(Inference):
         """The class of each module-level variable whose value is known to be an instance."""
         self.results_of: dict[str, str] = {}
         """The callee of each module-level variable assigned from a call, known to be a class or not."""
+        self.function_of: dict[Scope, FunctionInfo] = {}
+        """The function of each function scope: every definition, also of a name defined more than once."""
+        self.origins = Origins(self)
 
         self._fill(collected)
 
@@ -122,7 +126,8 @@ class SymbolIndex(Inference):
             positions = self.index.modules[name].wrapper.resolve(PositionProvider)
             found: dict[str, list[FunctionInfo | ClassInfo]] = {}
             for function in module.functions:
-                found.setdefault(function.name, []).append(self._function(function, positions))
+                info = self.function_of[function.scope] = self._function(function, positions)
+                found.setdefault(function.name, []).append(info)
             for cls in module.classes:
                 found.setdefault(cls.name, []).append(self._class(cls, positions))
             for qualified, infos in found.items():

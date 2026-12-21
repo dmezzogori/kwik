@@ -1,15 +1,28 @@
 """Shared helpers for the convert tests."""
 
 import json
+import shutil
+import tempfile
 from pathlib import Path
+from typing import override
 
+import libcst
 import pytest
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
+from kwik_migrate.convert.resolve import Resolved, Unresolved, resolve_call
 from kwik_migrate.convert.symbols import SymbolIndex
 from kwik_migrate.index import ProjectIndex
 
+from tests.conftest import write
+
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+PROBE_HEADER = (
+    "from kwik.crud import crud_users\n"
+    "from kwik.crud import crud_users as cu\n"
+    "from kwik.database import create_session\n"
+    "from app import crud\n"
+)
 
 
 def symbol_row(name: str, **changes: object) -> str:
@@ -40,6 +53,51 @@ def build(path: Path) -> SymbolIndex:
     index = ProjectIndex.build(paths, root=path, exclude=config.exclude)
     assert index.parse_errors == []
     return SymbolIndex.build(index, Manifest.load(overlays=config.manifest_overlays))
+
+
+def project(tmp_path: Path, files: dict[str, str]) -> SymbolIndex:
+    """Write ``files`` (the packages below ``src`` get an empty ``__init__.py``) and return their symbols."""
+    for name, text in files.items():
+        path = write(tmp_path / name, text)
+        for parent in path.relative_to(tmp_path).parents:
+            if parent.parts[:1] == ("src",) and len(parent.parts) > 1 and f"{parent}/__init__.py" not in files:
+                (tmp_path / parent / "__init__.py").touch()
+    return build(tmp_path)
+
+
+class _Calls(libcst.CSTVisitor):
+    def __init__(self) -> None:
+        super().__init__()
+        self.found: list[libcst.Call] = []
+
+    @override
+    def leave_Call(self, original_node: libcst.Call) -> None:
+        self.found.append(original_node)
+
+
+def last_call(node: libcst.CSTNode) -> libcst.Call:
+    """Return the call of ``node`` that ends last, the outer one of a chain."""
+    calls = _Calls()
+    node.visit(calls)
+    return calls.found[-1]
+
+
+def resolve_in(symbols: SymbolIndex, function: str, snippet: str | None = None) -> Resolved | Unresolved:
+    """Resolve the call ``snippet`` as if it were in ``function``, or the last call of ``function``."""
+    info = symbols.functions[function]
+    call = last_call(info.node.body if snippet is None else libcst.parse_expression(snippet))
+    return resolve_call(call, module=info.module, function=info, symbols=symbols, manifest=symbols.manifest)
+
+
+def resolve_snippet(path: Path, snippet: str, where: str | None) -> Resolved | Unresolved:
+    """Resolve ``snippet`` in the function ``where`` of a copy of a project; without it, in a function of its own."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(shutil.copytree(path, Path(directory) / path.name))
+        if where is not None:
+            return resolve_in(build(root), where, snippet)
+        body = "".join(f"    {line}\n" for line in snippet.splitlines())
+        write(root / "src/app/_probe.py", f"{PROBE_HEADER}def probe(ctx, context, engine, handler):\n{body}")
+        return resolve_in(build(root), "app._probe.probe")
 
 
 @pytest.fixture

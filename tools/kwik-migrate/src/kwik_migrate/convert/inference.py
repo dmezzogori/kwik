@@ -193,7 +193,7 @@ class Inference:
             for scope in (*self.module_scopes.values(), *(cls.scope for cls in self._raw_classes.values()))
             for name in scope.bindings
         }
-        self._context_aliases = frozenset(name for name in names.CONTEXT_ALIASES if name in manifest.symbols)
+        self._class_aliases = {name: cls for name, cls in names.CLASS_ALIASES.items() if name in manifest.symbols}
         self._manifest_modules: dict[str, set[str]] = {}
         for path, symbol in manifest.symbols.items():
             module, _, name = path.rpartition(".")
@@ -288,6 +288,20 @@ class Inference:
         """Return the class of the attribute ``name`` of the instances of ``cls``."""
         return self._attribute_type(cls, name) or None
 
+    def is_variable(self, name: str) -> bool:
+        """Tell whether ``name`` is a variable of a module or class of the project."""
+        return self._variable(name) is not None
+
+    def bindings_of(self, name: str, scope: Scope) -> tuple[Scope, Sequence[Binding]] | None:
+        """Return the scope whose binding of ``name`` the code of ``scope`` sees, with its bindings of the name."""
+        binder = None if name in scope.inner_names else self._binder(name, scope)
+        return None if binder is None else (binder, binder.bindings.get(name, []))
+
+    def attribute_bindings(self, cls: str, name: str) -> Sequence[Binding]:
+        """Return the bindings that say what the attribute ``name`` of the instances of ``cls`` is, if any."""
+        owner = self._search(self._order(cls), name, lambda raw: raw.name, lambda _: None)
+        return self._attribute_sources(self._raw_classes[owner], name) if owner else []
+
     def _attribute_type(self, cls: str, name: str) -> str | None:
         return self._search(
             self._order(cls),
@@ -368,7 +382,7 @@ class Inference:
 
     def _is_manifest_class(self, name: str) -> bool:
         symbol = self.manifest.symbols.get(name)
-        return name in self._context_aliases or (symbol is not None and symbol.kind == "class")
+        return name in self._class_aliases or (symbol is not None and symbol.kind == "class")
 
     def _is_class(self, name: str) -> bool:
         return name in self._raw_classes or name in names.EXTERNAL_CLASSES or self._is_manifest_class(name)
@@ -887,10 +901,16 @@ class Inference:
         bindings = raw.scope.bindings.get(name, [])
         if any(isinstance(b, Defined) for b in bindings):
             return None
-        chosen = [b for b in bindings if is_annotated(b)] or [*bindings, *raw.writes.get(name, [])]
+        chosen = self._attribute_sources(raw, name)
         return self._solve(
             ("attribute", raw, name), lambda: join([self._instance_attribute(binding) for binding in chosen])
         )
+
+    @staticmethod
+    def _attribute_sources(raw: RawClass, name: str) -> list[Binding]:
+        """Return the bindings that say what an attribute is: its annotations, else all its assignments."""
+        bindings = raw.scope.bindings.get(name, [])
+        return [b for b in bindings if is_annotated(b)] or [*bindings, *raw.writes.get(name, [])]
 
     def _instance_attribute(self, binding: Binding) -> str | None:
         """Return the type of an attribute read through an instance, where ``Mapped[X]`` gives an ``X``."""
@@ -1138,8 +1158,8 @@ class Inference:
             if cls not in self._bases_of:
                 self._bases_of[cls] = self._at(NAMES, lambda: self._class_bases(raw))
             return self._bases_of[cls]
-        if cls in self._context_aliases:
-            return (names.CONTEXT,)
+        if cls in self._class_aliases:
+            return (self._class_aliases[cls],)
         symbol = self.manifest.symbols.get(cls)
         return () if symbol is None else tuple(map(self.canonical, symbol.bases))
 

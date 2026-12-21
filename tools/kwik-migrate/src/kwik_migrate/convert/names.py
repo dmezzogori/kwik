@@ -21,6 +21,7 @@ ASYNC_RUNNER = "kwik.runner.AsyncRunner"
 MAPPED = "sqlalchemy.orm.Mapped"
 DECLARATIVE_BASE = "sqlalchemy.orm.declarative_base"
 CONTEXT = "kwik.crud.context.Context"
+SESSION_FACTORY = "kwik.database.create_session_factory"
 
 EXTERNAL_CLASSES = frozenset(
     {
@@ -64,7 +65,7 @@ SPELLINGS = {
 FACTORY_RESULTS = {
     "kwik.database.create_engine": ENGINE,
     "kwik.database.create_async_engine": ASYNC_ENGINE,
-    "kwik.database.create_session_factory": SESSIONMAKER,
+    SESSION_FACTORY: SESSIONMAKER,
     "kwik.database.create_async_session_factory": ASYNC_SESSIONMAKER,
     "kwik.database.create_session": SESSION,
     "kwik.database.create_async_session": ASYNC_SESSION,
@@ -99,15 +100,17 @@ ENTERED_RESULTS = {
 }
 """What ``with <instance>.<method>(...) as target`` binds."""
 
-CONTEXT_ALIASES = (
-    "kwik.crud.context.UserCtx",
-    "kwik.crud.context.MaybeUserCtx",
-    "kwik.crud.context.NoUserCtx",
-    "kwik.dependencies.context.UserContext",
-    "kwik.dependencies.context.NoUserContext",
-    "kwik.dependencies.api_key.ApiKeyContext",
-)
-"""Rows of the table that are ``Context`` under another name: they are taken as subclasses of it."""
+CLASS_ALIASES = {
+    "kwik.crud.context.UserCtx": CONTEXT,
+    "kwik.crud.context.MaybeUserCtx": CONTEXT,
+    "kwik.crud.context.NoUserCtx": CONTEXT,
+    "kwik.dependencies.context.UserContext": CONTEXT,
+    "kwik.dependencies.context.NoUserContext": CONTEXT,
+    "kwik.dependencies.api_key.ApiKeyContext": CONTEXT,
+    "kwik.dependencies.session.Session": ASYNC_SESSION,
+    "kwik.dependencies.token.AuthSessions": "kwik.auth.store.AuthSessionStore",
+}
+"""Rows of the table that are a class under another name in 2.0: they are taken as subclasses of it."""
 
 ATTRIBUTE_TYPES = {(CONTEXT, "session"): ASYNC_SESSION}
 """The types of attributes of kwik classes in 2.0."""
@@ -123,6 +126,12 @@ What ``with <call> as target`` binds, for each session context manager of kwik.
 ``rolled_back_session`` is a sync context manager in 1.x and an async one in 2.0: under ``async with`` it gives an
 ``AsyncSession``.
 """
+
+CONTEXT_NAMES = frozenset({"ctx", "context"})
+"""Names that hold a kwik context by convention, when nothing says what they are."""
+
+SYNC_FIXTURES = frozenset({"sync_session", "sync_engine"})
+"""The fixtures of kwik that stay sync in 2.0."""
 
 APP_SESSION_FACTORY = ("state", "SessionLocal")
 """The attributes that lead from the FastAPI application to the session factory ``Kwik`` creates."""

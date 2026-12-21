@@ -252,9 +252,12 @@ class Manifest:
         return cls(symbols, protocols, fixtures, session_methods)
 
     def is_coroutine(self, name: str) -> bool:
-        """Return whether ``name`` is a function or method that is a coroutine in 2.0."""
+        """Return whether ``name`` is a function or method that is a coroutine in 2.0, also a method of a protocol."""
         symbol = self.symbols.get(name)
-        return symbol is not None and symbol.fate == "coroutine"
+        if symbol is None:
+            owner, _, method = name.rpartition(".")
+            return method in self.protocols.get(owner, ())
+        return symbol.fate == "coroutine"
 
     def class_of_instance(self, name: str) -> str | None:
         """Return the class of the module-level instance ``name``, or None when ``name`` is not one."""

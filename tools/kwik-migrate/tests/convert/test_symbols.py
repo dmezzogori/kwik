@@ -14,9 +14,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.symbols import UNKNOWN, SymbolIndex
 
-from tests.conftest import write
-
-from .conftest import build
+from .conftest import build, project
 
 SESSION = "sqlalchemy.orm.Session"
 ASYNC_SESSION = "sqlalchemy.ext.asyncio.AsyncSession"
@@ -26,16 +24,6 @@ CHAIN = 40
 CHAIN_SECONDS = 1.0  # quadratic or worse growth takes minutes at this length
 AUTOCRUD = "kwik.crud.autocrud.AutoCRUD"
 STORE = "class Store:\n    def get(self, i): ...\n"
-
-
-def project(tmp_path: Path, files: dict[str, str]) -> SymbolIndex:
-    """Write ``files`` (the packages below ``src`` get an empty ``__init__.py``) and return their symbols."""
-    for name, text in files.items():
-        path = write(tmp_path / name, text)
-        for parent in path.relative_to(tmp_path).parents:
-            if parent.parts[:1] == ("src",) and len(parent.parts) > 1 and f"{parent}/__init__.py" not in files:
-                (tmp_path / parent / "__init__.py").touch()
-    return build(tmp_path)
 
 
 def expression(text: str) -> libcst.BaseExpression:
