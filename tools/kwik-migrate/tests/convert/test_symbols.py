@@ -1,9 +1,16 @@
 """Tests for the symbol index: names, types and class hierarchies of a project."""
 
+import json
+import os
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import libcst
 import pytest
+from kwik_migrate.convert import names
+from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.symbols import UNKNOWN, SymbolIndex
 
 from tests.conftest import write
@@ -13,6 +20,9 @@ from .conftest import build
 SESSION = "sqlalchemy.orm.Session"
 ASYNC_SESSION = "sqlalchemy.ext.asyncio.AsyncSession"
 SESSIONMAKER = "sqlalchemy.orm.sessionmaker"
+CONTEXT = "kwik.crud.context.Context"
+CHAIN = 40
+CHAIN_SECONDS = 1.0  # quadratic or worse growth takes minutes at this length
 AUTOCRUD = "kwik.crud.autocrud.AutoCRUD"
 STORE = "class Store:\n    def get(self, i): ...\n"
 
@@ -195,8 +205,10 @@ def test_aliases_and_attribute_chains(tmp_path: Path) -> None:
         {
             "src/app/crud/__init__.py": "from .books import books\n",
             "src/app/crud/books.py": "class Books:\n    def get(self): ...\nbooks = Books()\n",
+            "src/app/crud/other.py": "def run(): ...\n",
             "src/app/m.py": (
-                "import app.crud\nimport app.crud.books as module\nfrom app import crud as c\n"
+                "import app.crud\nimport app.crud.books as module\nimport app.crud.other as other\n"
+                "from app import crud as c\n"
                 "from kwik.crud import crud_users as cu\nimport kwik.crud\n"
                 "shelf = c.books\nget = shelf.get\nusers = kwik.crud.crud_users\n"
             ),
@@ -205,16 +217,20 @@ def test_aliases_and_attribute_chains(tmp_path: Path) -> None:
     )
     names = s.module_globals["app.m"]
     assert names["app"] == "app"
-    assert names["module"] == "app.crud.books"
+    # The package binds ``books`` to the object, so ``import app.crud.books as module`` gives the object.
+    assert names["module"] == "app.crud.books.books"
+    assert names["other"] == "app.crud.other"
     assert names["shelf"] == s.module_globals["app.n"]["again"] == "app.crud.books.books"
     assert names["get"] == "app.crud.books.Books.get"
     assert names["cu"] == names["users"] == "kwik.crud.users.crud_users"
     scope = s.module_scopes["app.m"]
     assert s.resolve(expression("app.crud.books.get"), scope) == "app.crud.books.Books.get"
-    assert s.resolve(expression("module.books.get"), scope) == "app.crud.books.Books.get"
+    assert s.resolve(expression("module.get"), scope) == "app.crud.books.Books.get"
+    assert s.type_of(expression("module"), scope) == "app.crud.books.Books"
+    assert s.resolve(expression("other.run"), scope) == "app.crud.other.run"
     assert s.resolve(expression("cu.get"), scope) == f"{AUTOCRUD}.get"
     assert s.resolve(expression("cu.get_by_email"), scope) == "kwik.crud.users._CRUDUsers.get_by_email"
-    assert s.resolve(expression("module.missing"), scope) is None
+    assert s.resolve(expression("other.missing"), scope) is None
 
 
 def test_star_imports(tmp_path: Path) -> None:
@@ -693,12 +709,16 @@ def test_a_local_with_several_assignments(tmp_path: Path) -> None:
                 "def outer(e):\n    session = create_session(e)\n    def inner():\n        copy = session\n"
                 "def changed(e):\n    session = create_session(e)\n    def inner():\n"
                 "        nonlocal session\n        session = e\n"
+                "def changed_later(e):\n    def inner():\n        nonlocal session\n        session = e\n"
+                "    session = create_session(e)\n"
+                "def changed_deeper(e):\n    def middle():\n        nonlocal session\n        def inner():\n"
+                "            nonlocal session\n            session = e\n    session = create_session(e)\n"
             )
         },
     )
     for function in ("agree", "later", "walrus", "either", "outer"):
         assert local(s, f"app.m.{function}", "session") == SESSION, function
-    for function in ("differ", "rebound", "changed"):
+    for function in ("differ", "rebound", "changed", "changed_later", "changed_deeper"):
         assert local(s, f"app.m.{function}", "session") is None, function
     assert (local(s, "app.m.cycle", "a"), local(s, "app.m.cycle", "b")) == (None, None)
     assert local(s, "app.m.outer.<locals>.inner", "copy") == SESSION
@@ -739,8 +759,8 @@ def test_parameters_named_like_a_kwik_fixture(tmp_path: Path) -> None:
     assert (factory.type, factory.fixture) == ("collections.abc.Callable", "user_factory")
     assert (thing.type, thing.fixture, client.type, client.fixture) == (None, None, None, None)
     session, client = s.functions["tests.test_m.test_annotated"].parameters
-    assert (session.type, session.annotation) == (kwik_session, SESSION)
-    assert (client.type, client.fixture) == ("tests.test_m.ApiClient", None)
+    assert (session.type, session.annotation, session.fixture) == (SESSION, SESSION, "session")
+    assert (client.type, client.fixture) == ("tests.test_m.ApiClient", "client")
     for name in ("test_given", "test_listed"):
         assert [p.fixture for p in s.functions[f"tests.test_m.{name}"].parameters] == [None, None, "session"]
     assert [p.fixture for p in s.functions["tests.test_m.test_patched"].parameters] == [None, "session"]
@@ -750,3 +770,287 @@ def test_parameters_named_like_a_kwik_fixture(tmp_path: Path) -> None:
     assert s.functions["tests.conftest.thing"].pytest_role == "fixture"
     assert s.functions["tests.test_m.TestApi.test_m"].pytest_role == "test"
     assert s.functions["tests.test_m.helper"].pytest_role is None
+
+
+MOCKED = "from unittest.mock import MagicMock\nimport pytest\n"
+TEST = "def test_f(session):\n    found = session.get(1)\n"
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"tests/test_m.py": f"{MOCKED}@pytest.fixture\ndef session():\n    return MagicMock()\n{TEST}"},
+        {
+            "tests/conftest.py": f"{MOCKED}@pytest.fixture\ndef session():\n    return MagicMock()\n",
+            "tests/test_m.py": TEST,
+        },
+        {
+            "tests/test_m.py": (
+                f"{MOCKED}class TestApi:\n    @pytest.fixture\n    def session(self):\n"
+                f"        return MagicMock()\n{TEST}"
+            )
+        },
+        {
+            "tests/conftest.py": f"{MOCKED}@pytest.fixture(name='session')\ndef fake():\n    return MagicMock()\n",
+            "tests/test_m.py": TEST,
+        },
+    ],
+)
+def test_a_project_fixture_hides_the_kwik_fixture_type(tmp_path: Path, files: dict[str, str]) -> None:
+    """When the project defines a fixture of the name, which one a test gets is decided later: the type is unknown."""
+    s = project(tmp_path, files)
+    (session,) = s.functions["tests.test_m.test_f"].parameters
+    assert (session.type, session.fixture) == (None, "session")
+    assert local(s, "tests.test_m.test_f", "session") is None
+    assert s.resolve(expression("session.get"), s.functions["tests.test_m.test_f"].scope) is None
+
+
+def test_the_annotation_of_a_fixture_parameter_wins(tmp_path: Path) -> None:
+    """A test's annotation decides the type of a parameter, also one named like a kwik fixture."""
+    s = project(
+        tmp_path,
+        {
+            "tests/conftest.py": f"{MOCKED}@pytest.fixture\ndef client():\n    return MagicMock()\n",
+            "tests/test_m.py": (
+                f"{MOCKED}def test_f(session: MagicMock, client):\n    found = session.get(1)\n    client.get('/')\n"
+            ),
+        },
+    )
+    session, client = s.functions["tests.test_m.test_f"].parameters
+    assert (session.type, session.fixture) == ("unittest.mock.MagicMock", "session")
+    assert (client.type, client.fixture) == (None, "client")
+    scope = s.functions["tests.test_m.test_f"].scope
+    assert s.resolve(expression("session.get"), scope) == "unittest.mock.MagicMock.get"
+    assert s.resolve(expression("client.get"), scope) is None
+
+
+def test_a_name_rebound_from_its_own_attribute_or_call_is_unknown(tmp_path: Path) -> None:
+    """``x = x.attr`` and ``x = x.method()`` may change the class of ``x``; ``x = x`` and ``x = x or y`` do not."""
+    s = project(
+        tmp_path,
+        {
+            "src/app/db.py": (
+                "from sqlalchemy.orm import Session\n"
+                "class Other:\n    def execute(self): ...\n"
+                "class Db:\n    session: Other\n    parent: Other\n"
+                "    def execute(self): ...\n    def child(self): ...\n"
+                "db = Db()\n"
+            ),
+            "src/app/m.py": (
+                "from sqlalchemy.orm import Session\nfrom .db import Db\n"
+                "def attribute(db: Db):\n    db = db.session\n    db.execute()\n"
+                "def call(db: Db):\n    db = db.child()\n"
+                "def chain(db: Db):\n    db = db.session.execute\n"
+                "def loop(db: Db):\n    while db:\n        db = db.parent\n"
+                "def connection(db: Session):\n    db = db.connection()\n"
+                "def same(db: Db):\n    db = db\n"
+                "def either(db: Db):\n    db = db or Db()\n"
+            ),
+            "src/app/n.py": "from .db import db\ndb = db.session\n",
+        },
+    )
+    for function in ("attribute", "call", "chain", "loop", "connection"):
+        assert local(s, f"app.m.{function}", "db") is None, function
+        assert s.resolve(expression("db.execute"), s.functions[f"app.m.{function}"].scope) is None, function
+    for function in ("same", "either"):
+        assert local(s, f"app.m.{function}", "db") == "app.db.Db", function
+    assert "db" not in s.module_globals["app.n"]
+    assert "app.n.db" not in s.instance_types
+
+
+def test_long_chains_are_typed_in_linear_time(tmp_path: Path) -> None:
+    """Each expression is typed once, however long the chain of calls or attributes."""
+    calls = "".join(f".where(c{number})" for number in range(CHAIN))
+    attributes = ".".join(f"a{number}" for number in range(CHAIN))
+    source = (
+        "from sqlalchemy import select\nfrom vendor import Book, x\n"
+        f"stmt = select(Book){calls}\ndeep = x.{attributes}\n"
+        f"def f(y):\n    stmt = select(Book){calls}\n    deep = y.{attributes}\n    deep.run()\n"
+    )
+    start = time.perf_counter()
+    s = project(tmp_path, {"src/app/m.py": source})
+    assert time.perf_counter() - start < CHAIN_SECONDS
+    assert local(s, "app.m.f", "stmt") is None
+
+
+def test_an_import_of_an_unknown_module_hides_earlier_names(tmp_path: Path) -> None:
+    """``from vendor import *`` may rebind any name bound before it."""
+    s = project(
+        tmp_path,
+        {
+            "src/app/models.py": "class Book: ...\n",
+            "src/app/before.py": "from app.models import Book\nfrom vendor import *\ndef f(b: Book): ...\n",
+            "src/app/after.py": "from vendor import *\nfrom app.models import Book\ndef f(b: Book): ...\n",
+            "src/app/star.py": "from vendor import *\nfrom app.models import *\ndef f(b: Book): ...\n",
+        },
+    )
+    assert "Book" not in s.module_globals["app.before"]
+    assert s.functions["app.before.f"].parameters[0].type is None
+    for module in ("after", "star"):
+        assert s.module_globals[f"app.{module}"]["Book"] == "app.models.Book", module
+        assert s.functions[f"app.{module}.f"].parameters[0].type == "app.models.Book", module
+
+
+def test_a_kwik_class_without_a_row_for_a_name_ends_the_search(tmp_path: Path) -> None:
+    """A kwik class may define a name the table does not list, so a later class of the order is not searched."""
+    s = project(
+        tmp_path,
+        {
+            "src/app/m.py": (
+                "from kwik.crud import AutoCRUD\n"
+                "class Mixin:\n    tag: int\n    def run(self): ...\n    def get(self): ...\n"
+                "class C(AutoCRUD, Mixin): ...\n"
+            )
+        },
+    )
+    assert s.find_method("app.m.C", "run") is None
+    assert s.attribute_type("app.m.C", "tag") is None
+    assert s.find_method("app.m.C", "get") == f"{AUTOCRUD}.get"
+    assert s.find_method("kwik.crud.users._CRUDUsers", "get") == f"{AUTOCRUD}.get"
+    assert s.find_method("app.m.Mixin", "run") == "app.m.Mixin.run"
+
+
+def test_mapped_attributes_have_the_type_of_their_value(tmp_path: Path) -> None:
+    """``Mapped[X]``, also optional, types the attribute ``X``; a collection stays unknown."""
+    s = project(
+        tmp_path,
+        {
+            "src/app/models.py": (
+                "from typing import Optional\nfrom sqlalchemy.orm import Mapped\n"
+                "class Shelf: ...\nclass Row: ...\n"
+                "class Book:\n"
+                "    shelf: Mapped[Shelf]\n    maybe: Mapped[Shelf | None]\n    other: Mapped[Optional[Shelf]]\n"
+                "    quoted: Mapped['Shelf']\n    count: Mapped[int]\n"
+                "    rows: Mapped[list[Row]]\n    quoted_rows: Mapped['list[Row]']\n"
+            )
+        },
+    )
+    info = s.classes["app.models.Book"]
+    shelf = "app.models.Shelf"
+    assert info.annotations == {
+        "shelf": shelf,
+        "maybe": shelf,
+        "other": shelf,
+        "quoted": shelf,
+        "count": "builtins.int",
+    }
+    assert info.unknown_attributes == {"rows", "quoted_rows"}
+
+
+def test_the_session_of_a_kwik_context_is_async(tmp_path: Path) -> None:
+    """The context types of kwik derive from ``Context``, whose session is an ``AsyncSession`` in 2.0."""
+    aliases = {
+        "b": "kwik.crud.context.UserCtx",
+        "c": "kwik.crud.context.MaybeUserCtx",
+        "d": "kwik.crud.context.NoUserCtx",
+        "e": "kwik.dependencies.context.UserContext",
+        "g": "kwik.dependencies.context.NoUserContext",
+        "h": "kwik.dependencies.api_key.ApiKeyContext",
+    }
+    reads = "".join(f"    s{name} = {name}.session\n" for name in ("a", *aliases))
+    s = project(
+        tmp_path,
+        {
+            "src/app/m.py": (
+                "from kwik.crud import Context, MaybeUserCtx, NoUserCtx, UserCtx\n"
+                "from kwik.dependencies import ApiKeyContext, NoUserContext, UserContext\n"
+                "def f(a: Context, b: UserCtx, c: MaybeUserCtx, d: NoUserCtx, e: UserContext, g: NoUserContext,"
+                f" h: ApiKeyContext):\n{reads}"
+            ),
+            "tests/test_m.py": "def test_f(admin_context):\n    session = admin_context.session\n",
+        },
+    )
+    for name in ("a", *aliases):
+        assert local(s, "app.m.f", f"s{name}") == ASYNC_SESSION, name
+    for alias in aliases.values():
+        assert s.is_subclass(alias, CONTEXT), alias
+    assert local(s, "tests.test_m.test_f", "session") == ASYNC_SESSION
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ("x = sqlalchemy.create_engine(url)", names.ENGINE),
+        ("x = create_async_engine(url)", names.ASYNC_ENGINE),
+        ("x = engine.connect()", names.CONNECTION),
+        ("with engine.connect() as x: ...", names.CONNECTION),
+        ("with engine.begin() as x: ...", names.CONNECTION),
+        ("x = engine.begin()", None),
+        ("x = session.connection()", names.CONNECTION),
+        ("x = aengine.connect()", names.ASYNC_CONNECTION),
+        ("x = await aengine.connect()", names.ASYNC_CONNECTION),
+        ("async with aengine.connect() as x: ...", names.ASYNC_CONNECTION),
+        ("async with aengine.begin() as x: ...", names.ASYNC_CONNECTION),
+        ("x = await asession.connection()", names.ASYNC_CONNECTION),
+        ("x = asession.connection()", None),
+        ("with other.connect() as x: ...", None),
+    ],
+)
+def test_engines_and_connections(tmp_path: Path, statement: str, expected: str | None) -> None:
+    """Engines made by SQLAlchemy, and the connections of engines and sessions."""
+    source = (
+        "import sqlalchemy\nfrom sqlalchemy import Engine\n"
+        "from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine\n"
+        "from sqlalchemy.orm import Session\n"
+        "async def f(url, engine: Engine, aengine: AsyncEngine, session: Session, asession: AsyncSession, other):\n"
+        f"    {statement}\n"
+    )
+    assert local(project(tmp_path, {"src/app/m.py": source}), "app.m.f", "x") == expected
+
+
+def test_the_factories_and_context_managers_are_rows_of_the_table() -> None:
+    """The kwik names whose results are known are names of the API table."""
+    assert {*names.FACTORY_RESULTS, *names.SESSION_CONTEXTS} <= Manifest.load().symbols.keys()
+
+
+SUMMARY = """
+import dataclasses, json, sys
+from pathlib import Path
+from tests.convert.conftest import build
+
+s = build(Path(sys.argv[1]))
+print(json.dumps({
+    "functions": [
+        [name, f.module, dataclasses.astuple(f.span), f.class_name, f.decorators, f.is_async, f.is_generator,
+         [dataclasses.astuple(p) for p in f.parameters], list(f.local_types.items()), f.pytest_role]
+        for name, f in s.functions.items()
+    ],
+    "classes": [
+        [name, c.bases, list(c.annotations.items()), list(c.attributes.items()), sorted(c.unknown_attributes)]
+        for name, c in s.classes.items()
+    ],
+    "module_globals": [[module, list(table.items())] for module, table in s.module_globals.items()],
+    "instance_types": list(s.instance_types.items()),
+    "results_of": list(s.results_of.items()),
+}))
+"""
+SEEDS = ("1", "2")
+
+
+def test_the_index_does_not_depend_on_the_hash_seed(tmp_path: Path, convert_index: Path) -> None:
+    """Two runs index a project identically, in the same order."""
+    exported = "".join(f"class Model{number}: ...\n" for number in range(CHAIN))
+    project(
+        tmp_path,
+        {
+            "src/app/models/__init__.py": "from .a import *\nfrom .b import *\n",
+            "src/app/models/a.py": exported,
+            "src/app/models/b.py": exported.replace("Model", "Other"),
+            "src/app/m.py": "from .models import *\ndef f(x: Model1, y: Other2):\n    z = Model3()\n",
+        },
+    )
+    tool = Path(__file__).resolve().parents[2]
+    for path in (tmp_path, convert_index):
+        outputs = {
+            subprocess.run(  # noqa: S603
+                [sys.executable, "-c", SUMMARY, str(path)],
+                cwd=tool,
+                env={**os.environ, "PYTHONHASHSEED": seed},
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            for seed in SEEDS
+        }
+        assert len(outputs) == 1
+        assert json.loads(outputs.pop())["functions"]

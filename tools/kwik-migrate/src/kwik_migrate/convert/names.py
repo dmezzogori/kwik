@@ -1,4 +1,9 @@
-"""Dotted names the conversion relies on that have no row in the API table: one name for each class or function."""
+"""
+Dotted names the conversion relies on, and what the API table says of them only in prose.
+
+The classes of SQLAlchemy and FastAPI have no row in the table: each has one name here, whatever path imports it. The
+factories and session context managers of kwik are rows of the table, but what they give is not.
+"""
 
 from __future__ import annotations
 
@@ -13,6 +18,8 @@ ASYNC_CONNECTION = "sqlalchemy.ext.asyncio.AsyncConnection"
 API_ROUTER = "fastapi.APIRouter"
 FASTAPI = "fastapi.FastAPI"
 ASYNC_RUNNER = "kwik.runner.AsyncRunner"
+MAPPED = "sqlalchemy.orm.Mapped"
+CONTEXT = "kwik.crud.context.Context"
 
 EXTERNAL_CLASSES = frozenset(
     {
@@ -44,6 +51,10 @@ SPELLINGS = {
     "sqlalchemy.ext.asyncio.engine.AsyncConnection": ASYNC_CONNECTION,
     "fastapi.routing.APIRouter": API_ROUTER,
     "fastapi.applications.FastAPI": FASTAPI,
+    "sqlalchemy.orm.base.Mapped": MAPPED,
+    "sqlalchemy.engine.create_engine": "sqlalchemy.create_engine",
+    "sqlalchemy.engine.create.create_engine": "sqlalchemy.create_engine",
+    "sqlalchemy.ext.asyncio.engine.create_async_engine": "sqlalchemy.ext.asyncio.create_async_engine",
 }
 """The other import paths of those classes."""
 
@@ -56,6 +67,46 @@ FACTORY_RESULTS = {
     "kwik.database.create_async_session": ASYNC_SESSION,
 }
 """What a call of each factory of kwik gives."""
+
+LIBRARY_FACTORIES = {
+    "sqlalchemy.create_engine": ENGINE,
+    "sqlalchemy.ext.asyncio.create_async_engine": ASYNC_ENGINE,
+}
+"""What a call of each factory of SQLAlchemy gives."""
+
+METHOD_RESULTS = {
+    (ENGINE, "connect"): CONNECTION,
+    (SESSION, "connection"): CONNECTION,
+    (ASYNC_ENGINE, "connect"): ASYNC_CONNECTION,
+}
+"""What a call of a method gives, by the class that defines it."""
+
+AWAITED_RESULTS = {
+    (ASYNC_ENGINE, "connect"): ASYNC_CONNECTION,
+    (ASYNC_SESSION, "connection"): ASYNC_CONNECTION,
+}
+"""What awaiting the call of a method gives."""
+
+ENTERED_RESULTS = {
+    (ENGINE, "connect"): CONNECTION,
+    (ENGINE, "begin"): CONNECTION,
+    (ASYNC_ENGINE, "connect"): ASYNC_CONNECTION,
+    (ASYNC_ENGINE, "begin"): ASYNC_CONNECTION,
+}
+"""What ``with <instance>.<method>(...) as target`` binds."""
+
+CONTEXT_ALIASES = (
+    "kwik.crud.context.UserCtx",
+    "kwik.crud.context.MaybeUserCtx",
+    "kwik.crud.context.NoUserCtx",
+    "kwik.dependencies.context.UserContext",
+    "kwik.dependencies.context.NoUserContext",
+    "kwik.dependencies.api_key.ApiKeyContext",
+)
+"""Rows of the table that are ``Context`` under another name: they are taken as subclasses of it."""
+
+ATTRIBUTE_TYPES = {(CONTEXT, "session"): ASYNC_SESSION}
+"""The types of attributes of kwik classes in 2.0."""
 
 SESSION_CONTEXTS = {
     "kwik.database.session_scope": SESSION,

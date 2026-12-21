@@ -96,6 +96,7 @@ class Scope:
     """Names bound by a comprehension or a lambda directly in this scope: inside it they may be another object."""
     redirects: dict[str, Scope] = field(default_factory=dict)
     """The scope of each name declared ``global`` or ``nonlocal``."""
+    nonlocals: set[str] = field(default_factory=set)
     stars: list[tuple[str | None, int]] = field(default_factory=list)
     """The module of each ``from module import *``, with its place in the order of the bindings."""
     last_bound: dict[str, int] = field(default_factory=dict)
@@ -159,7 +160,27 @@ def collect(info: ModuleInfo) -> ModuleScopes:
     """Collect the scopes of a module."""
     collector = _Collector(info)
     info.wrapper.module.visit(collector)
+    # A nonlocal name is the one an enclosing function binds anywhere in its body, also after the inner function.
+    for function in collector.functions:  # outer functions first
+        scope = function.scope
+        for name in sorted(scope.nonlocals):
+            target = _enclosing_binder(scope, name)
+            if target is not None:
+                target.bindings.setdefault(name, []).extend(scope.bindings.pop(name, []))
+                scope.redirects[name] = target
     return ModuleScopes(collector.module, collector.functions, collector.classes)
+
+
+def _enclosing_binder(scope: Scope, name: str) -> Scope | None:
+    current = scope.parent
+    while current is not None:
+        if current.kind == "function":
+            if name in current.redirects:
+                return current.redirects[name]
+            if name in current.bindings:
+                return current
+        current = current.parent
+    return None
 
 
 def _parameters(node: libcst.Parameters) -> Iterator[tuple[ParameterKind, libcst.Param]]:
@@ -253,12 +274,7 @@ class _Collector(libcst.CSTVisitor):
             self.scope.redirects.update((item.name.value, self.module) for item in node.names)
 
     def visit_Nonlocal(self, node: libcst.Nonlocal) -> None:
-        for item in node.names:
-            name, scope = item.name.value, self.scope.parent
-            while scope is not None and not (scope.kind == "function" and name in scope.bindings):
-                scope = scope.parent
-            if scope is not None:
-                self.scope.redirects[name] = scope
+        self.scope.nonlocals.update(item.name.value for item in node.names)
 
     # -- bindings ----------------------------------------------------------------------------------------------
 
