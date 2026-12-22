@@ -112,11 +112,15 @@ def test_a_thread_whose_result_goes_elsewhere(tmp_path: Path) -> None:
 
 
 def test_a_sync_session_that_only_a_thread_uses(tmp_path: Path) -> None:
-    """A function that stays sync makes it, and nothing asks for an async one: it works in the thread as before."""
+    """Code that stays sync makes it, and nothing asks for an async one: it works in the thread as before."""
     made = "def f(engine):\n    s = create_session(engine)\n    return asyncio.to_thread(s.commit)\n"
     calls = "async def g(engine):\n    await f(engine)\n"
     analysis = source_analysis(tmp_path / "session", f"{made}{calls}")
     assert (names(analysis), analysis.factory_sites, blocked(analysis)) == (set(), {}, [])
+    uses = "from app.kept import f\nasync def g(engine):\n    s = f(engine)\n    await asyncio.to_thread(s.commit)\n"
+    kept = "def f(engine):\n    return create_session(engine)\n"
+    analysis = source_analysis(tmp_path / "kept", uses, kept=kept)
+    assert (analysis.offload_sites, analysis.factory_sites, blocked(analysis)) == ({}, {}, [])
     # a coroutine of kwik cannot use it there
     given = "crud_users.get, context=Context(session=s)"
     analysis = source_analysis(tmp_path / "kwik", f"{made.replace('s.commit', given)}{calls}")
@@ -298,6 +302,7 @@ ADD = "async def add(session: Session, x=0):\n    session.add(x)\n"
         ("job = add(session)\n    asyncio.ensure_future(job)", [], []),
         ("jobs = [add(session)]\n    jobs.append(add(session, 1))\n    asyncio.gather(*jobs)", [], []),
         ("job = add(session)\n    async def later():\n        await job\n    return later", [], []),
+        ("job = add(session)\n    async def later():\n        await (job or made())\n    return later", [], []),
         ("job = add(session)\n    asyncio.run(job)\n    job = add(session, 1)\n    asyncio.run(job)", [], []),
         ("jobs = [add(session)]\n    for job in asyncio.as_completed(jobs):\n        asyncio.run(job)", [], []),
         ("jobs = [add(session)]\n    for job in jobs:\n        asyncio.create_task(job)", [], []),

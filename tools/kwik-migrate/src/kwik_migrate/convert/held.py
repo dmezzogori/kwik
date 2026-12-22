@@ -130,7 +130,7 @@ class Held:
             for arg in run_by(site.node, site.scope, self._symbols):
                 runner = self._symbols.resolve(func, site.scope) or func.attr.value  # type: ignore[attr-defined]
                 self._run[arg] = is_many = arg.star == "*" or runner in names.CONSUMERS_OF_MANY
-                for node in _coroutines(arg.value, is_many=is_many):
+                for node in coroutines_in(arg.value, is_many=is_many):
                     self.runners[node] = runner
                     if isinstance(node, libcst.Name):
                         pending.append((node, site.scope, runner, is_many))
@@ -139,7 +139,7 @@ class Held:
         while pending:
             node, scope, runner, is_many = pending.pop()
             for value, at, holds_many in self._held_by(node, scope, is_many=is_many):
-                for one in _coroutines(value, is_many=holds_many):
+                for one in coroutines_in(value, is_many=holds_many):
                     if isinstance(one, libcst.Name) and one not in seen:
                         seen.add(one)
                         pending.append((one, at, runner, holds_many))
@@ -482,7 +482,7 @@ def _items(node: libcst.BaseExpression, path: Sequence[int | None]) -> Iterator[
             yield node, True
 
 
-def _coroutines(node: libcst.BaseExpression, *, is_many: bool = False) -> Iterable[libcst.BaseExpression]:
+def coroutines_in(node: libcst.BaseExpression, *, is_many: bool = False) -> Iterable[libcst.BaseExpression]:
     """
     Yield the expressions that give the coroutines in an argument.
 
@@ -490,12 +490,12 @@ def _coroutines(node: libcst.BaseExpression, *, is_many: bool = False) -> Iterab
     """
     match node:
         case libcst.ListComp(elt=elt) | libcst.SetComp(elt=elt) | libcst.GeneratorExp(elt=elt):
-            yield from _coroutines(elt)
+            yield from coroutines_in(elt)
         case libcst.List(elements=elements) | libcst.Tuple(elements=elements) | libcst.Set(elements=elements):
             for element in elements:
-                yield from _coroutines(element.value, is_many=isinstance(element, libcst.StarredElement))
+                yield from coroutines_in(element.value, is_many=isinstance(element, libcst.StarredElement))
         case libcst.IfExp(body=left, orelse=right):
-            yield from _coroutines(left, is_many=is_many)
-            yield from _coroutines(right, is_many=is_many)
+            yield from coroutines_in(left, is_many=is_many)
+            yield from coroutines_in(right, is_many=is_many)
         case _ if not is_many or isinstance(node, libcst.Name):
             yield node

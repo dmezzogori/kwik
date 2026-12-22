@@ -38,6 +38,7 @@ from kwik_migrate.convert.findings import _names
 from kwik_migrate.convert.flow import END_OF_CONNECTIONS, PLAIN_ENTER, STARTS
 from kwik_migrate.convert.inference import argument, without_subscript
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, OWNERS, Resolved, method_of, resolve_call
+from kwik_migrate.convert.sites import parts_of
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.sync_sessions import BEGIN
 from kwik_migrate.convert.transform import CLOSE, OPEN, PRIMARIES, Hook
@@ -337,6 +338,8 @@ class SpecialRewrites(Hook):
         ended = found.ended.get(call) or (None if used is None else found.ended.get(used.node))
         if found.is_left(call):
             why = "does not enter it with `async with`"
+            if call in self._entered_with(call)[1:]:
+                return
         elif found.ends_in_vain(call):
             holder = "" if ended.owner is owner else f"`{ended.caller}` "
             why = f"{holder}calls `{self._shown(ended.node)}` without `await`"
@@ -358,6 +361,13 @@ class SpecialRewrites(Hook):
         else:
             fix = self._in_coroutine(owner, fix)
         self.context.report("CV032", call, f"{HAS.format(caller, self._shown(call))}, and {why}", fix)
+
+    def _entered_with(self, call: libcst.Call) -> list[libcst.BaseExpression]:
+        """Return the transactions of which a ``with`` enters one, such as ``call``: one ``async with`` mends them."""
+        found = self._transactions
+        item, _ = found.entered.get(call, (call, None))
+        held = [part for part in parts_of(item) if part in self._held and self._held[part][1] != ENTER_SCOPE]
+        return [part for part in held if found.is_left(part)]
 
     def _report_started(self, call: libcst.Call, owner: FunctionInfo | ClassInfo | None, fix: str) -> None:
         """Report what ``await`` starts where it is made, when a ``with`` enters it."""

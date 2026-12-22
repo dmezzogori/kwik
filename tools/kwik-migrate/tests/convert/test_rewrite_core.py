@@ -499,6 +499,7 @@ def test_an_offload_in_code_that_stays_sync(tmp_path: Path) -> None:
 
 ENTERED_LATER = [
     "c = engine.connect()\n    async with c:\n        await c.scalar(1)",
+    "c = engine.connect()\n    async with (c if stack else engine.connect()) as d:\n        await d.scalar(1)",
     "c = await stack.enter_async_context(engine.connect())\n    await c.scalar(1)",
     "c = await engine.connect()\n    await c.close()",
 ]

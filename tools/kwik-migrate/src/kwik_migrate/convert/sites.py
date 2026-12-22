@@ -15,7 +15,7 @@ from kwik_migrate.convert.scopes import bound_names, parameters_of
 from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.symbols import SymbolIndex
@@ -114,6 +114,17 @@ class Code:
                 case _:
                     return False
         return node in self.bound
+
+
+def parts_of(node: libcst.BaseExpression) -> Iterator[libcst.BaseExpression]:
+    """Yield an expression, and each part of it that may give its value."""
+    yield node
+    match node:
+        case libcst.IfExp(body=left, orelse=right) | libcst.BooleanOperation(left=left, right=right):
+            yield from parts_of(left)
+            yield from parts_of(right)
+        case libcst.NamedExpr(value=value):
+            yield from parts_of(value)
 
 
 TABLES = (libcst.List, libcst.Tuple, libcst.Set, libcst.Dict)
@@ -261,8 +272,8 @@ class _Collector(libcst.CSTVisitor):
 
     def visit_Await(self, node: libcst.Await) -> None:
         self._note_awaited(node.expression)
-        if isinstance(node.expression, libcst.Name):
-            self.code.awaited_names.append((node.expression, self.scope))
+        names = [part for part in parts_of(node.expression) if isinstance(part, libcst.Name)]
+        self.code.awaited_names += [(name, self.scope) for name in names]
 
     def visit_With(self, node: libcst.With) -> None:
         if node.asynchronous is not None:
@@ -271,14 +282,9 @@ class _Collector(libcst.CSTVisitor):
 
     def _note_awaited(self, node: libcst.BaseExpression) -> None:
         """Note what is awaited or entered, with each part of it that may give the value."""
-        self.code.awaited.add(node)
-        self.code.started.append(self._site(node))
-        match node:
-            case libcst.IfExp(body=left, orelse=right) | libcst.BooleanOperation(left=left, right=right):
-                self._note_awaited(left)
-                self._note_awaited(right)
-            case libcst.NamedExpr(value=value):
-                self._note_awaited(value)
+        for part in parts_of(node):
+            self.code.awaited.add(part)
+            self.code.started.append(self._site(part))
 
     def visit_WithItem(self, node: libcst.WithItem) -> None:
         self.code.entered.append(self._site(node.item))

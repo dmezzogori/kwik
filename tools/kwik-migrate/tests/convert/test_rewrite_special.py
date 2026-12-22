@@ -229,6 +229,13 @@ LEFT = [
     # an async context manager that no ``with`` enters
     ("with (t := session.begin()):\n        print(t)", ["CV032"]),
     ("with session.begin() if name else made():\n        print()", ["CV032"]),
+    # one ``async with`` enters whichever it is; another context manager has a new name, and one may be started
+    ("with session.begin_nested() if name else session.begin():\n        print()", ["CV032"]),
+    ("with (t := session.begin() if name else (made() or db.begin())), made():\n        print(t)", ["CV032"]),
+    ("with session.begin() if name else engine.begin():\n        print()", ["CV032"]),
+    ("with session.begin() if name else session_scope(session=db):\n        print()", ["CV032", "CV032"]),
+    ("with session.begin() if name else made(), session.begin_nested() or name:\n        print()", ["CV032", "CV032"]),
+    ("with (t := session.begin()) if name else session.begin_nested():\n        await t", ["CV032"]),
     ("print(session.begin())", ["CV032"]),
     ("with (t := session.begin()):\n        made(t)", ["CV032"]),
     ("def end(tx):\n        tx.rollback()\n    end(session.begin())", ["CV022", "CV032"]),
@@ -305,6 +312,14 @@ STARTED = [
     "c = old.connect()\n    with c:\n        t = c.begin()",
     "async with begun(session):\n        pass",
     "session.sync_session.begin()",
+    # by hand, or by a stack that gets it from a variable, also with the session of kwik
+    "t = db.begin()\n    await t.start()\n    await t.commit()",
+    "t = ctx.session.begin()\n    await t.__aenter__()\n    await t.commit()",
+    "stack = AsyncExitStack()\n    t = ctx.session.begin()\n    await stack.enter_async_context(t)",
+    "t = db.begin_nested()\n    async def go():\n        await t.start()\n    await go()",
+    "stack = AsyncExitStack()\n    c = engine.connect()\n    await stack.enter_async_context(c)",
+    "c = engine.connect()\n    await c.start()\n    await c.scalar(1)",
+    "await engine.connect().start()",
     # what the entries advise, carried out
     "event.listen(session.sync_session, 'after_transaction_end', x)",
     "after_commit(session, x, 1)",
@@ -335,6 +350,12 @@ AWAITED = [
     (
         "t = session.connection().begin_nested()\n    made(t)\n    t.close()",
         "t = await (await session.connection()).begin_nested()\n    made(t)\n    await t.close()",
+    ),
+    # a method of that name of what a coroutine gives starts no transaction
+    ("job = session.get(x, 1)\n    job.start()", "job = await session.get(x, 1)\n    job.start()"),
+    (
+        "job = session.get(x, 1)\n    made.enter_async_context(job)",
+        "job = await session.get(x, 1)\n    made.enter_async_context(job)",
     ),
 ]
 
@@ -422,6 +443,24 @@ def test_a_transaction_in_two_phases(tmp_path: Path, body: str, expected: str, c
     assert project.codes == codes
 
 
+ENTERED_BY_CALLERS = [
+    ("def begun(s: Db):\n    t = s.begin()\n    return t\n", "async with begun(db):"),
+    ("async def begun(s: Db):\n    t = s.begin()\n    return t\n", "async with await begun(db):"),
+    ("def begun(s: Db, x):\n    t = s.begin_nested()\n    return t if x else s.begin()\n", "async with begun(db, 1):"),
+    ("def begun(c: Context):\n    t = c.session.begin()\n    return t, 1\n", "async with begun(ctx)[0]:"),
+    ("def begun(c: Context):\n    t = c.session.begin()\n    return t\n", "t = begun(ctx)\n    async with t:"),
+]
+
+
+@pytest.mark.parametrize(("helper", "enters"), ENTERED_BY_CALLERS)
+def test_a_transaction_that_the_caller_enters(tmp_path: Path, helper: str, enters: str) -> None:
+    """What the entry for a returned transaction asks for stays as it is, whatever gives the session."""
+    source = f"{MODULE}{helper}{AFTER}{enters}\n        await db.flush()\n"
+    project = convert_files(tmp_path, {"src/app/m.py": source})
+    assert project.files["src/app/m.py"].endswith(source.removeprefix(MODULE))
+    assert project.codes == []
+
+
 OPENED = "def opened():\n    return engine.connect()\n"
 BEGUN_IN = "def begun(s: Session):\n    t = s.begin()\n    return t\n"
 STARTED_BEFORE = [
@@ -432,7 +471,7 @@ STARTED_BEFORE = [
     # and begins the transaction that a function keeps in a variable
     (BEGUN_IN, "with begun(session):\n        session.flush()", ["s.begin()"]),
     (BEGUN_IN.replace("begin()", "begin_nested()"), "with begun(session):\n        pass", ["s.begin_nested()"]),
-    (BEGUN_IN, "t = begun(session)\n    t.commit()", []),
+    (BEGUN_IN, "t = begun(session)\n    t.commit()", ["s.begin()"]),
 ]
 
 
@@ -1086,7 +1125,8 @@ ADVICE = [
     ),
     (BEGUN.format("t = s.begin()\n    t.commit()\n    return t"), "print()", BEGINS.format("s.begin()")),
     ("", "ctx.t = await session.begin()\n    ctx.t.commit()", AWAITS.format("ctx.t.commit()")),
-    (BEGUN_IN, CALLED, STARTS.format("s.begin()")),
+    (BEGUN_IN, CALLED, RESULT),
+    ("", "t = await session.begin()\n    with t:\n        print()", STARTS.format("session.begin()")),
     ("", "ctx.t = await session.begin()\n    ctx.t.close()", ENDS.format("ctx.t")),
     ("", "ctx.t = await (await engine.connect()).begin()\n    ctx.t.close()", AWAITS.format("ctx.t.close()")),
     ("", "t = await session.begin()\n    t.__enter__()", BEGINS.format("session.begin()")),

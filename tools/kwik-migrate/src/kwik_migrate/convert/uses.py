@@ -20,7 +20,8 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.calls import CallEdge
 from kwik_migrate.convert.decorators import Decorators
 from kwik_migrate.convert.families import is_store_session
-from kwik_migrate.convert.held import Held
+from kwik_migrate.convert.flow import STARTS
+from kwik_migrate.convert.held import Held, coroutines_in
 from kwik_migrate.convert.inference import argument, without_subscript
 from kwik_migrate.convert.resolve import (
     CONVERTED_OWNERS,
@@ -32,7 +33,7 @@ from kwik_migrate.convert.resolve import (
     run_sync_callback,
 )
 from kwik_migrate.convert.scopes import LOCALS, Assigned, Entered, Received
-from kwik_migrate.convert.sites import Site
+from kwik_migrate.convert.sites import Site, parts_of
 from kwik_migrate.convert.values import Handed as GivenByCallers
 from kwik_migrate.convert.values import Site as FactorySite
 from kwik_migrate.convert.values import State
@@ -400,11 +401,11 @@ class _Finder:
     def _read_session_method(self, site: Site[libcst.Call], owner: str, method: str) -> None:
         """Add the call of a method of a session, engine, connection or transaction that is async."""
         call = site.node
-        if call in self._opened or call in self._entered_later:
-            return  # ``async with`` opens it, itself or what gives it the options
         known = method_of(owner, method, self._symbols.manifest)
         if known is None or not isinstance(call.func, libcst.Attribute):
             return
+        if call in self._opened or (known.context_manager and call in self._entered_later):
+            return  # ``async with`` opens it, itself or what gives it the options
         target, values = f"{owner}.{method}", [self._symbols.origins.value(call.func.value, site.scope)]
         is_manager = known.context_manager or connection_with_options(call) is not None
         if is_manager and call in self._entered:
@@ -415,14 +416,27 @@ class _Finder:
             self._add(site, "await", "session", target, values=values)
 
     def _find_entered_later(self) -> Iterable[libcst.BaseExpression]:
-        """Yield what ``async with`` enters through a variable, or an ``AsyncExitStack``: it cannot be open by then."""
-        for site in self._code.entered:
-            if site.node in self._code.awaited and isinstance(site.node, libcst.Name):
-                _, bindings = self._symbols.possible_bindings(site.node.value, site.scope)
+        """
+        Yield what is started after it is made: it cannot be open by then.
+
+        ``async with`` enters it through a variable, an ``AsyncExitStack`` does, or a call of its method ``start``.
+        """
+        entered = [site for site in self._code.entered if site.node in self._code.awaited]
+        starts = [(part, site.scope) for site in entered for part in parts_of(site.node)]
+        for call, site in self._calls.items():
+            match call.func:
+                case libcst.Attribute(attr=libcst.Name(value=names.ENTER_ASYNC)):
+                    given = [arg.value for arg in call.args]
+                case libcst.Attribute(value=receiver, attr=libcst.Name(value=method)) if method in STARTS:
+                    given = [receiver]
+                case _:
+                    continue
+            yield from given
+            starts += [(node, site.scope) for node in given]
+        for node, scope in starts:
+            if isinstance(node, libcst.Name):
+                _, bindings = self._symbols.possible_bindings(node.value, scope)
                 yield from (one.value for one in bindings if isinstance(one, Assigned) and one.value is not None)
-        for call in self._calls:
-            if isinstance(call.func, libcst.Attribute) and call.func.attr.value == names.ENTER_ASYNC:
-                yield from (arg.value for arg in call.args)
 
     def _read_offload(self, site: Site[libcst.Call]) -> None:
         """
@@ -449,7 +463,7 @@ class _Finder:
         Tell whether a transaction is begun and dropped, or kept in a variable that ``with`` does not enter.
 
         An async one begins when it is awaited or entered. Code whose session is an async one already may do so in
-        another place.
+        another place, and so may what calls a function that returns the variable.
         """
         if site.node in self._code.statements:
             return True
@@ -457,9 +471,11 @@ class _Finder:
             return False
         items = [item.node for item in self._code.entered if item.scope is site.scope]
         items = [item.target if isinstance(item, libcst.NamedExpr) else item for item in items]
-        entered = {item.value for item in items if isinstance(item, libcst.Name)}
+        raw = self._symbols.raw_functions.get(site.scope)
+        items += [one for value in (raw.returned if raw is not None else ()) for one in coroutines_in(value)]
+        elsewhere = {item.value for item in items if isinstance(item, libcst.Name)}
         return any(
-            isinstance(binding, Assigned) and binding.value is site.node and name not in entered
+            isinstance(binding, Assigned) and binding.value is site.node and name not in elsewhere
             for name, bindings in site.scope.bindings.items()
             for binding in bindings
         )

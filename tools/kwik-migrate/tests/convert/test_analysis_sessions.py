@@ -989,6 +989,12 @@ STARTED_ELSEWHERE = [
     # ``await`` or ``async with`` gets one of several, or gives it a name
     ("t = await session.begin()\n    await (t.commit() if session else t.rollback())", 0),
     ("await (session and session.commit())", 0),
+    ("c = session.commit()\n    d = session.rollback()\n    await (c if session else d)", 0),
+    ("c = session.scalar(1)\n    await (c or made())", 0),
+    ("c = session.scalar(1)\n    await (session and c)", 0),
+    ("c = session.scalar(1)\n    await (d := c)", 0),
+    ("c = session.scalar(1)\n    await ((made() if session else c) or (d := made()))", 0),
+    ("c = session.scalar(1)\n    await (made(1) if c else made())", 1),  # which is no value of it
     ("async with (t := session.begin()):\n        await t.rollback()", 0),
     ("async with (c := engine.connect()):\n        await c.scalar(1)", 0),
     # what the code of an async session keeps may be started in another place; what it drops cannot be
