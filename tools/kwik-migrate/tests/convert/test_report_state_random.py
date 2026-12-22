@@ -124,7 +124,7 @@ class _Writer:
         return f"{name} = {cls}({self.rng.choice(given)})"
 
     def loop(self) -> list[str]:
-        """Return a loop over two books, which does something to each, and then a read of all."""
+        """Return a loop over two books, or some of them, which does something to each, and then a read of all."""
         rng, rows = self.rng, [next(self.rows), next(self.rows)]
         one, other, last = (rng.choice((*RELATIONSHIPS, "title")) for _ in range(3))
         actions = [f"use(item.{one})", f"use(item.{other})", "session.refresh(item, ['shelf'])", "session.expire_all()"]
@@ -138,8 +138,19 @@ class _Writer:
             )
         )
         body = [f"    {action}" for action in rng.sample(actions, rng.randint(1, 3))]
+        some = rng.choice(("found", "found", "found[:1]", "[book for book in found if book.id % 2]", "part"))
+        found += [f"part = {rng.choice(('found', 'found[1:]'))}"] if some == "part" else []
         condition = f" if item.{other}" if self.has_branches and rng.random() < 1 / 2 else ""
-        return [*found, "for item in found:", *body, f"use([item.{last} for item in found{condition}])"]
+        return [*found, f"for item in {some}:", *body, f"use([item.{last} for item in found{condition}])"]
+
+    def made(self) -> list[str]:
+        """Return a loop that makes books and puts them in a list, and a read of all after a flush."""
+        rng, one = self.rng, self.rng.choice(RELATIONSHIPS)
+        given = rng.sample(("item.pages = []", "item.shelf = None", "item.label = None"), rng.randint(0, 2))
+        body = ["session.add(item)", "made.append(item)", *given]
+        rng.shuffle(body)
+        lines = ["made = []", "for title in ('a', 'b'):", "    item = Book(title=title)"]
+        return [*lines, *(f"    {line}" for line in body), "session.flush()", f"use([book.{one} for book in made])"]
 
     def expression(self, name: str) -> str:
         """Return a statement of which a part does not always run."""
@@ -188,6 +199,7 @@ class _Writer:
             (2, lambda: [rng.choice((loaded, inverse))]),
             (1, self.back),
             (2, self.loop),
+            (1, self.made),
             (4 if self.has_branches else 0, lambda: [self.expression(name)]),
         ]
         [make] = rng.choices([make for _, make in statements], [weight for weight, _ in statements])

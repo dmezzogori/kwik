@@ -19,7 +19,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.contexts import WITH_SYNC_SESSION
 from kwik_migrate.convert.fixpoint import nearest
-from kwik_migrate.convert.loading import DELETED, dotted
+from kwik_migrate.convert.loading import dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE
 from kwik_migrate.convert.objects import WITH_QUERY, LazyRead, ObjectReader, StaleRead
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE
@@ -47,7 +47,7 @@ CHECK_FACTORY = "check what the session it makes is used for: `async with` enter
 LEFT_QUERY = "`{}(...)` in `{}`: the session becomes an `AsyncSession`, which has no `query`"
 TRANSLATE = "write it with `select(...)`, as `kwik-migrate prepare query` does, and convert again"
 OWN_SESSION = "give it a sync engine or session of its own: it cannot use one of the async code"
-NOTHING_TO_DO = "nothing has to change while it stays sync"
+NOTHING_TO_DO = "its session needs no change while it stays sync"
 ADD_ROOT = "add it to `async_roots` when async code runs it"
 REMOVE = "remove it, with what uses it"
 
@@ -68,12 +68,10 @@ CLASS_UNKNOWN = (
     "from line {} is not known"
 )
 LOAD_WITH = "load it with the object: {}"
-UNDER = "`.{}`, after the option that loads `{}`"
-OF_ALIAS = "{}, where `alias` is the `aliased(...)` that the statement selects,"
+UNDER = "`.{}` on the option that loads `{}`, repeated if that one goes on,"
 IN_OPTIONS = "the options of the statement or of `get`"
 LOAD_BEFORE = "load it before, by its name: `{}`"
-LOAD_BEFORE_DELETED = "load it before the object is deleted, by its name: `{}`"
-REFRESH = 'session.refresh({}, ["{}"])'
+REFRESH = '{}.refresh({}, ["{}"])'
 GET_PERMISSIONS = "get them with a query: `await crud_users.get_permissions(user={}, context={})`"
 LOAD_EACH = "load the roles before, and then what each has: `{}`, and for each `role` of `{}.roles` `{}`"
 CHECK_LOADED = "check that what loads the object loads `{}` with it"
@@ -227,22 +225,25 @@ class _Rules:
 
         A ``CV045`` can stand at a read that works: where the session has the related object already, after
         ``awaitable_attrs``, and where another function, a comprehension or a lambda loaded the relationship. So can a
-        ``CV037`` after ``refresh(x, ["shelf"])`` of an expired object, which loads its columns as well.
+        ``CV037`` after ``refresh(x, ["shelf"])`` of an expired object, which loads its columns as well. Where the
+        statement has ``lazyload(...)`` for a relationship, the option that the entry names has to replace it.
 
         Not seen: a relationship of the project on an object that comes from elsewhere, and ``user_count`` of such a
-        role. An object that is expired, or refreshed as a whole, under another name, or that is in a collection then;
-        one from ``session.merge``, ``partitions()`` or ``mappings()``, or that a relationship adds to the session; one
-        that ``get`` finds there, where its options do nothing. What ``model_validate(x)`` or a response model reads, an
-        attribute of a subclass on an object loaded as its base, deferred columns and ``load_only``, what ``lazyload``
-        switches off, association proxies, and any other property or method that reads an attribute, which ``prepare
-        lazy-loads`` lists; ``getattr`` and a collection that ``setattr`` assigns. What an insert leaves out where the
-        mapper has ``eager_defaults: False``. A model outside the project or inside a function, and a relationship made
-        by ``backref`` or ``declared_attr``. A flush by a query, a commit, another function or a method of kwik, the
-        expiration by ``rollback()``, and any with a sync session, after which what raises has to be loaded again. What
-        ``first, *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and ``+`` give, what is more than four
-        relationships away, and a variable that may hold very many different values. The defaults, decorators and base
-        classes of functions and classes inside the function, or what these read. What ``.query(...)`` gives has a code
-        of its own.
+        role. An object that is expired, or refreshed as a whole, under another name, or that is in a collection then; a
+        value that a flush leaves out of an object in a collection. The objects of a list that a loop leaves out, unless
+        a slice or the condition of a comprehension picked those it goes over. The way back over a one-to-one
+        relationship whose key is not called ``<name>_id``. An object from ``session.merge``, ``partitions()`` or
+        ``mappings()``, or that a relationship adds to the session; one that ``get`` finds there, where its options do
+        nothing. What ``model_validate(x)`` or a response model reads, an attribute of a subclass on an object loaded as
+        its base, deferred columns and ``load_only``, what ``lazyload`` switches off, association proxies, and any other
+        property or method that reads an attribute, which ``prepare lazy-loads`` lists; ``getattr`` and a collection
+        that ``setattr`` assigns. What an insert leaves out where the mapper has ``eager_defaults: False``. A model
+        outside the project or inside a function, and a relationship made by ``backref`` or ``declared_attr``. A flush
+        by a query, a commit, another function or a method of kwik, the expiration by ``rollback()``, and any with a
+        sync session, after which what raises has to be loaded again. What ``first, *rest = ...`` binds, what ``map``,
+        ``filter``, ``zip`` and ``+`` give, what is more than four relationships away, and a variable that may hold very
+        many different values. The defaults, decorators and base classes of functions and classes inside the function,
+        or what these read. What ``.query(...)`` gives has a code of its own.
         """
         reader = ObjectReader(self._sessions)
         for info in self._symbols.function_of.values():
@@ -251,19 +252,20 @@ class _Rules:
             is_test, is_async = self._facts.is_test_code(info.name), self._sessions.runs_in_loop(info.name)
             for read in reader.read(info):
                 if isinstance(read, StaleRead):
-                    yield self._stale_entry(info.module, read)
+                    yield self._stale_entry(info, read)
                 elif not is_test or read.missing[0].stage != "given":
-                    yield self._lazy_entry(info.module, read, is_async=is_async)
+                    yield self._lazy_entry(info, read, is_async=is_async)
 
-    def _stale_entry(self, module: str, read: StaleRead) -> Entry:
+    def _stale_entry(self, info: FunctionInfo, read: StaleRead) -> Entry:
+        module, name = info.module, dotted(read.node.value)
         effect, fix = (FLUSHED, LOAD_FLUSHED) if read.cause.is_flush else (EXPIRED, LOAD_AGAIN)
         message = STALE.format(self._shown(module, read.node), read.cause.code, read.cause.line, effect)
         line = self._line(module, read.node.attr)
-        call = REFRESH.format(dotted(read.node.value) or "...", read.node.attr.value)
+        call = REFRESH.format(self._session_to_load(info, {name}), name or "...", read.node.attr.value)
         return self._entry("CV037", module, line, message, fix.format(f"await {call}"))
 
-    def _lazy_entry(self, module: str, read: LazyRead, *, is_async: bool) -> Entry:
-        text, attribute = self._shown(module, read.node), read.node.attr.value
+    def _lazy_entry(self, info: FunctionInfo, read: LazyRead, *, is_async: bool) -> Entry:
+        module, text, attribute = info.module, self._shown(info.module, read.node), read.node.attr.value
         lines = " or ".join(map(str, sorted({one.at[0] for one in read.missing if one.stage != "given"})))
         if read.doubt == "class":
             message, fix = CLASS_UNKNOWN.format(text, lines), CHECK_LOADED.format(attribute)
@@ -271,28 +273,37 @@ class _Rules:
             certain, uncertain = (WITHOUT, UNCERTAIN) if lines else (OF_CONTEXT, OF_GIVEN)
             template = certain if read.doubt is None else uncertain
             message = template.format(READS.format(text, read.relationship), HOW_LOADED.get(read.lazy, LAZY), lines)
-            fix = QUERY_APART if read.lazy == DYNAMIC else self._load(read, is_async=is_async)
+            fix = QUERY_APART if read.lazy == DYNAMIC else self._load(info, read, is_async=is_async)
         code = "CV045" if read.doubt is None else "CV038"
         return self._entry(code, module, self._line(module, read.node.attr), message, fix)
 
-    @staticmethod
-    def _load(read: LazyRead, *, is_async: bool) -> str:
+    def _load(self, info: FunctionInfo, read: LazyRead, *, is_async: bool) -> str:
         """Return what loads a relationship: the options of each object that has some, or else a refresh by name."""
         # Options do nothing for an object that is given, or that is expired since.
         places = {None if one.stage == "given" or one.under == len(one.via) else one.place for one in read.missing}
-        holder, wait = dotted(read.node.value) or "...", "await " if is_async else ""
-        if places.isdisjoint({None, DELETED}):
-            # Of the statements of one line, that with the most options says after which one the others go.
-            objects = {(one.at, one.via): one for one in sorted(read.missing, key=lambda one: one.under)}
+        if None not in places:
+            # Of the statements of one line, that with the most options says on which one the others go.
+            known = [one for one in read.missing if not one.via[-1].startswith(".")]
+            objects = {(one.at, one.via): one for one in sorted(known, key=lambda one: one.under)}
             options = dict.fromkeys(_options_of(objects[key], read.lazy) for key in sorted(objects))
             return LOAD_WITH.format(" and ".join(options))
+        given = {one.place or "" if one.stage == "given" else "" for one in read.missing}
+        holder, session = dotted(read.node.value) or "...", self._session_to_load(info, given)
         if read.is_far and is_async:
-            return GET_PERMISSIONS.format(holder, holder.removesuffix(".user") if holder.endswith(".user") else "...")
+            return GET_PERMISSIONS.format(holder, session.rpartition(".")[0] or "...")
         if read.is_far:
-            return LOAD_EACH.format(REFRESH.format(holder, "roles"), holder, REFRESH.format("role", "permissions"))
-        if DELETED in places:
-            return LOAD_BEFORE_DELETED.format(wait + REFRESH.format("...", read.node.attr.value))
-        return LOAD_BEFORE.format(wait + REFRESH.format(holder, read.node.attr.value))
+            roles = REFRESH.format(session, holder, "roles")
+            return LOAD_EACH.format(roles, holder, REFRESH.format(session, "role", "permissions"))
+        call = REFRESH.format(session, holder, read.node.attr.value)
+        return LOAD_BEFORE.format(f"await {call}" if is_async else call)
+
+    def _session_to_load(self, info: FunctionInfo, given: set[str]) -> str:
+        """Return the session for an object with one of some names: that of the context when it is the user of one."""
+        context, _, attribute = min(given).rpartition(".")
+        if len(given) > 1 or not context or attribute != "user":
+            return "session"
+        cls = self._symbols.type_of(libcst.parse_expression(context), info.scope)
+        return f"{context}.session" if self._symbols.is_subclass(cls or "", names.CONTEXT) else "session"
 
     # -- legacy queries ----------------------------------------------------------------------------------------
 
@@ -437,10 +448,6 @@ def _options_of(missing: Entity, lazy: str) -> str:
     last = f"undefer({last})" if lazy == DEFERRED else f"selectinload({last})"
     text = ".".join([*(f"selectinload({step})" for step in way), last])
     text = UNDER.format(text, missing.via[missing.under - 1]) if missing.under else f"`{text}`"
-    if missing.is_alias:
-        text = OF_ALIAS.format(text)
-    elif missing.under:
-        text = f"{text},"
     return f"{text} in {missing.place or IN_OPTIONS}"
 
 

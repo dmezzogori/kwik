@@ -108,11 +108,11 @@ class Entity:
     An object of a model, which a query gave or the function makes.
 
     ``at`` is the line and column where the function gets it. ``place`` says where its loader options are, empty for
-    those of a statement or ``get``, None when there are none. ``via`` has the relationships that lead to it from the
-    object that the query names, as loader options name them, of which options load the first ``under``. ``back`` is
-    the one that leads back to an object which the session has, with that object. ``held`` has the attributes that got
-    a value since, by an assignment or a ``refresh`` that names them, with those of the objects that they lead to as
-    ``shelf.label``. ``expired`` is what removed all values since.
+    those of a statement or ``get``, None when there are none, or when they have to name an alias. ``via`` has the
+    relationships that lead to it from the object that the query names, as loader options name them, of which options
+    load the first ``under``. ``back`` is the one that leads back to an object which the session has, with that object.
+    ``held`` has the attributes that got a value since, by an assignment or a ``refresh`` that names them, with those of
+    the objects that they lead to as ``shelf.label``. ``expired`` is what removed all values since.
 
     One that the function makes is ``new`` until a flush has ``made`` its row: it has what it was given then, and none
     of the relationships that a query loads with an object. ``computed`` are the attributes that it was given as SQL.
@@ -128,7 +128,6 @@ class Entity:
     via: tuple[str, ...] = ()
     under: int = 0
     back: tuple[str, Entity] | None = None
-    is_alias: bool = False
     held: frozenset[str] = NAMES
     expired: Cause | None = None
     stage: Literal["new", "made", "loaded", "given"] = "loaded"
@@ -233,6 +232,11 @@ def change(values: Values, function: Callable[[Entity], Entity]) -> Values:
         return value
 
     return frozenset(map(one, values))
+
+
+def change_new(values: Values, keys: Collection[Key], function: Callable[[Entity], Entity]) -> Values:
+    """Return values with the objects replaced that have some ``keys`` and no row yet."""
+    return change(values, lambda one: function(one) if one.stage == "new" and one.key in keys else one)
 
 
 def load(values: Values, keys: Collection[Key], names: Iterable[str]) -> Values:
@@ -433,7 +437,11 @@ class State:
         return bool(objects) and all(one.stage == "new" for one in objects)
 
     def change(self, name: str, function: Callable[[Entity], Entity]) -> None:
-        """Replace each object under a name."""
+        """Replace each object under a name; what another name or a list has may be the same new one, or not."""
+        new = {one.key for one in self.objects(name) if one.stage == "new"}
+        for other, values in self.values.items() if new else ():
+            if other != name and not new.isdisjoint(keys_in(values)):
+                self.values[other] = united(values | change_new(values, new, function))
         if name in self.values:
             self.values[name] = change(self.values[name], function)
 

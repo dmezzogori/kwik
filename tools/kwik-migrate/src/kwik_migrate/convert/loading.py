@@ -35,9 +35,11 @@ from kwik_migrate.convert.loaded import (
     Statement,
     Track,
     change,
+    change_new,
     entities,
     fixed,
     iterate,
+    keys_in,
     load,
     many,
     merged,
@@ -90,11 +92,8 @@ RESULTS: dict[str, Callable[[Rows], Values]] = {
     "scalar": lambda rows: rows.first,
 }
 """What the methods of a session that run a statement take from its rows."""
-CRUD_DELETE = "delete"
-CRUD_ONE = frozenset({"get", "get_if_exist", "create", "create_if_not_exist", "update", CRUD_DELETE})
+CRUD_ONE = frozenset({"get", "get_if_exist", "create", "create_if_not_exist", "update"})
 CRUD_MANY = "get_multi"
-DELETED = "deleted"
-"""The place of an object that is not in its session any more, so that only what came before could load something."""
 SHARED = (
     "the `select_options` of `{}`, unless they have it, which the statement of `{}` has to apply: "
     "`.options(*self.select_options)`"
@@ -211,8 +210,10 @@ class CallReader(ABC):
 
     def _relate(self, nodes: Iterable[libcst.CSTNode]) -> None:
         """Note that new objects in ``nodes`` get related to another one, which may fill a relationship of theirs."""
-        for name in {name.value for node in nodes for name in findall(node, Name())}:
-            self.state.change(name, lambda one: replace(one, loads=UNSEEN) if one.stage == "new" else one)
+        named, values = {name.value for node in nodes for name in findall(node, Name())}, self.state.values
+        if keys := set().union(*(keys_in(values.get(name, NOTHING)) for name in named)):
+            for name in values:
+                values[name] = change_new(values[name], keys, lambda one: replace(one, loads=UNSEEN))
 
     def _defined(self, node: libcst.Name | libcst.Attribute) -> Values:
         """Return what a definition of the project or an import gives."""
@@ -312,7 +313,9 @@ class CallReader(ABC):
         """Return an object of each of some models."""
         at = self._at(node)
         return frozenset(
-            Entity(model.cls, at, loads, place, is_alias=model.is_alias) for model in models if isinstance(model, Model)
+            Entity(model.cls, at, loads, None if model.is_alias else place)
+            for model in models
+            if isinstance(model, Model)
         )
 
     def _rows(self, node: libcst.Call, values: Values) -> Iterator[Rows]:
@@ -324,19 +327,21 @@ class CallReader(ABC):
 
     def _flush(self, node: libcst.Call, *, is_async: bool) -> None:
         cause, state = self._cause(node, is_flush=True), self.state
+        values = [state.values.get(name, NOTHING) for name, track in state.tracks.items() if track.is_added]
+        added = set().union(*map(keys_in, values))
         for name, track in state.tracks.items():
-            is_new = state.is_new(name)
-            if is_new and not track.is_added:
+            is_new, is_added = state.is_new(name), track.is_added or not added.isdisjoint(state.keys(name))
+            if is_new and not is_added:
                 continue
             is_update = track.is_changed and not is_new
-            classes = self._classes_under(name) if track.is_added or is_update else ()
+            classes = self._classes_under(name) if is_added or is_update else ()
             made = frozenset().union(*(self._models.made_by_database(cls, is_update=is_update) for cls in classes))
             if is_async:
                 state.tracks[name] = track.flush(made, cause)
                 state.forget(state.keys(name), made | track.computed)
-            if track.is_added:
-                written = partial(replace, stage="made", on_access=not is_async)
-                state.change(name, lambda one, written=written: written(one) if one.stage == "new" else one)
+        # An object has its row under every name, and in a list.
+        written = partial(replace, stage="made", on_access=not is_async)
+        state.values = {name: change_new(values, added, written) for name, values in state.values.items()}
 
     def _classes_under(self, name: str) -> set[str | None]:
         """Return the classes of the objects that a name may hold, None among them for one that is not known."""
@@ -345,8 +350,10 @@ class CallReader(ABC):
 
     def _expire_all(self, node: libcst.Call) -> None:
         cause, state = self._cause(node), self.state
-        for name in state.values:
-            state.change(name, lambda one: one if one.stage == "new" else replace(one, held=NAMES, expired=cause))
+        for name, values in state.values.items():
+            state.values[name] = change(
+                values, lambda one: one if one.stage == "new" else replace(one, held=NAMES, expired=cause)
+            )
         for name in state.tracks:
             if not state.is_new(name):
                 state.tracks[name] = Track(expired=cause)
@@ -410,7 +417,8 @@ class CallReader(ABC):
             return NOTHING  # the call of a coroutine in sync code, which has an entry of its own
         if is_own:
             return self._method_call(node, target, cls) or None
-        if method not in {*CRUD_ONE, CRUD_MANY} and not (is_of_kwik and method in names.CRUD_READS):
+        role = argument(node, None, "role") if is_of_kwik and method in names.CRUD_KEEPS_ROLE else None
+        if not (role or method in {*CRUD_ONE, CRUD_MANY} or (is_of_kwik and method in names.CRUD_READS)):
             return None
         # Where it is not that of kwik, a base that is not known may have a method of that name.
         loads = self._select_options(cls) if is_of_kwik else UNSEEN
@@ -419,11 +427,10 @@ class CallReader(ABC):
             loads = Loads(is_open=loads != Loads() and model is None)
         elif cls in symbols.classes:
             place = f"the `{SELECT_OPTIONS}` of `{cls.rpartition('.')[2]}`"
-        elif method == CRUD_DELETE:
-            place, loads = DELETED, UNSEEN  # the session may have had it with everything loaded
-        one = self._objects(frozenset({Model(model or self._models.model_of(cls))}), loads, node, place)
+        models = frozenset({Model(model or self._models.model_of(cls))})
+        one = self.value(role) if role else self._objects(models, loads, node, place)
         if not names.CRUD_MODELS.keys().isdisjoint(symbols.mro(cls)):  # these load the deferred columns as well
-            one = change(one, lambda one: replace(one, held=frozenset(name for _, name in names.KWIK_DEFERRED)))
+            one = change(one, lambda one: replace(one, held=one.held.union(name for _, name in names.KWIK_DEFERRED)))
         if method == CRUD_MANY:
             return fixed((NOTHING, many(one)))
         return one if model is None else many(one)

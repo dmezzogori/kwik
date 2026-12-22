@@ -217,6 +217,14 @@ Without a class they give one object of the model, else a list of objects of tha
 ``select_options`` of the class.
 """
 
+CRUD_KEEPS_ROLE = frozenset(
+    {
+        *("assign_user", "assign_permission", "remove_user", "remove_permission"),
+        *("remove_all_users", "remove_all_permissions"),
+    }
+)
+"""Those that change the ``role`` they are given, and return it with the relationships that it had loaded."""
+
 KWIK_RELATIONSHIPS = {
     ("kwik.models.user.User", "roles"): ("kwik.models.user.Role", True),
     ("kwik.models.user.Role", "permissions"): ("kwik.models.user.Permission", True),

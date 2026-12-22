@@ -581,8 +581,8 @@ def test_message_on_a_function_that_stays_sync(tmp_path: Path, source: str, reas
     fixes = {
         "OWN": "give it a sync engine or session of its own: it cannot use one of the async code",
         "BOTH": "add it to `async_roots` when async code runs it, or give it a sync engine or session of its own",
-        "ROOT": "add it to `async_roots` when async code runs it: nothing has to change while it stays sync",
-        "NOTHING": "nothing has to change while it stays sync",
+        "ROOT": "add it to `async_roots` when async code runs it: its session needs no change while it stays sync",
+        "NOTHING": "its session needs no change while it stays sync",
     }
     kept = "" if "CV021" in source else "def main(session: Session):  # CV021\n    session.scalar(1)\n"
     [entry] = check(tmp_path, source, kept=kept)
@@ -752,6 +752,8 @@ def test_lazy_relationship_of_an_object_loaded_here(tmp_path: Path, loaded: str)
         "books.helper(context=ctx)",
         "given.get(entity_id=1, context=ctx)",
         "ctx.get(entity_id=1, context=ctx)",
+        # To delete an object, SQLAlchemy loads its collections.
+        "books.delete(entity_id=1, context=ctx)",
     ],
 )
 def test_relationship_that_is_loaded(tmp_path: Path, loaded: str) -> None:
@@ -1125,6 +1127,26 @@ FOUND = "found = session.scalars(select(Book)).all()\n"
             "return found[0].shelf.label"
         ),
         f"{FOUND}for book in found:\n    return book.title\nreturn found[0].shelf  # CV045",
+        # A loop over a part of a list says nothing of the others.
+        *(
+            f"{FOUND}for {target} in {part}:\n    {REFRESH}\nreturn [b.shelf for b in found]  # CV038"
+            for target, part in (
+                ("book", "[b for b in found if b.visits]"),
+                ("book", "found[:1]"),
+                ("i, book", "enumerate(found[1:])"),
+            )
+        ),
+        *(
+            f"{FOUND}two = {part}\nfor book in two:\n    {REFRESH}\nmade([b.shelf for b in two])\n"
+            "return [b.shelf for b in found]  # CV038"
+            for part in ("found[:1]", "[b for b in found if b.visits]")
+        ),
+        (
+            "found = session.scalars(select(Shelf).options(selectinload(Shelf.books))).all()\nfor shelf in found:\n"
+            "    for book in shelf.books[:1]:\n        session.refresh(book, ['other'])\n"
+            "return [b.other for shelf in found for b in shelf.books]  # CV038"
+        ),
+        f"{FOUND}two = [b for b in found]\nfor book in two:\n    {REFRESH}\nreturn [b.shelf for b in found]",
         f"{FOUND}for book in found:\n    made(book.title)\nelse:\n    return found[0].shelf  # CV045",
         # Another name may stand for the object, or for another one of the same list.
         f"{BOOK}other = book\n{REFRESH}\nreturn other.shelf  # CV038",
@@ -1223,6 +1245,23 @@ INSERT = "session.add(book)\nsession.flush()\n"
         "part.volume = volume\nsession.add(volume)\nsession.flush()\nreturn volume.parts  # CV038",
         "tag = Tag()\nvolume.tags.append(tag)\nsession.add(tag)\nsession.flush()\nreturn tag.volumes  # CV038",
         f"book = Book()\nfound = []\nfound.append(book)\n{INSERT}return book.labels  # CV045",
+        # The same object under another name, and in a list.
+        f"book = Book()\nfound = [book]\n{INSERT}return found[0].labels  # CV045",
+        (
+            "found = []\nfor i in given:\n    book = Book(title=i)\n    session.add(book)\n    found.append(book)\n"
+            "session.flush()\nreturn [b.labels for b in found]  # CV045"
+        ),
+        "found = [Book()]\nsession.add_all(found)\nsession.flush()\nreturn found[0].labels  # CV045",
+        f"book = Book()\nother = book\n{INSERT}return other.labels  # CV045",
+        f"book = Book(labels=given)\nother = book\n{INSERT}return other.labels",
+        f"book = Book()\nother = book\nbook.labels = given\n{INSERT}return other.labels  # CV038",
+        f"book = Book()\nfound = [book]\nbook.labels.append(given)\n{INSERT}return found[0].labels  # CV038",
+        f"book = Book()\nfound = [book]\nmade(Tag(books=[book]))\n{INSERT}return found[0].labels  # CV038",
+        (
+            "found = [Book()]\nmade(Tag(books=found))\nsession.add_all(found)\nsession.flush()\n"
+            "return found[0].labels  # CV038"
+        ),
+        f"book = Book()\nfound = [book, Book()]\n{INSERT}return found[1].labels",
         # One of two objects.
         "book = Book() if flag else session.get(Book, 1)\nsession.flush()\nreturn book.labels",
         (
@@ -1321,7 +1360,8 @@ def test_functions_with_many_paths(tmp_path: Path, body: str) -> None:
         "found: list[Book] = session.scalars(stmt).all()\nreturn found[0].shelf or found[0].books  # CV038",
         "stmt = made(select(Book))\nreturn session.scalar(stmt).shelf  # CV038",
         "return session.scalar(select(Book).of_vendor(1)).shelf  # CV038",
-        "return (session.scalar(stmt) or session.get(Book, 1)).shelf  # CV045",
+        "return (session.scalar(stmt) or session.get(Book, 1)).shelf  # CV038",
+        "return (session.get(given, 1) or session.get(Book, 1)).shelf  # CV038",
         "return session.get(given, 1).title",
         "return session.get(given, 1).shelf()",
         "return session.get(given, 1, options=[selectinload(given.shelf)]).shelf",
@@ -1441,13 +1481,13 @@ def test_messages_on_a_lazy_relationship(tmp_path: Path) -> None:
     )
     assert query.fix == "read the related objects with a `select(...)` of their own"
     assert nested.fix == (
-        "load it with the object: `.selectinload(Shelf.label)`, after the option that loads `Book.shelf`, "
-        "in the options of the statement or of `get`"
+        "load it with the object: `.selectinload(Shelf.label)` on the option that loads `Book.shelf`, repeated if that "
+        "one goes on, in the options of the statement or of `get`"
     )
 
 
 IN = "in the options of the statement or of `get`"
-UNDER = "`.{}`, after the option that loads `{}`, {}"
+UNDER = "`.{}` on the option that loads `{}`, repeated if that one goes on, {}"
 
 
 @pytest.mark.parametrize(
@@ -1498,21 +1538,6 @@ UNDER = "`.{}`, after the option that loads `{}`, {}"
             ),
             f"`selectinload(Volume.label)` {IN}",
         ),
-        # An alias has relationships of its own.
-        *(
-            (
-                f"book = aliased(Book)\nreturn session.scalar(select({alias}){options}).{read}  # CV045",
-                f"{code}, where `alias` is the `aliased(...)` that the statement selects, {IN}",
-            )
-            for alias, options, read, code in (
-                ("book", "", "shelf", "`selectinload(alias.shelf)`"),
-                ("aliased(Book)", "", "shelf", "`selectinload(alias.shelf)`"),
-                (
-                    *("book", ".options(joinedload(book.shelf))", "shelf.label"),
-                    "`.selectinload(Shelf.label)`, after the option that loads `alias.shelf`",
-                ),
-            )
-        ),
         # Two objects, each with the options of its own.
         (
             (
@@ -1528,10 +1553,8 @@ UNDER = "`.{}`, after the option that loads `{}`, {}"
             ),
             f"`selectinload(Book.shelf)` {IN} and `selectinload(Book.shelf)` in the `select_options` of `BooksCRUD`",
         ),
-        (
-            "return books.delete(entity_id=1, context=ctx).shelf  # CV045",
-            "`selectinload(Book.shelf)` in the `select_options` of `BooksCRUD`",
-        ),
+        # Where the class of one is not known, the option is that of the other.
+        ("return (session.scalar(stmt) or session.get(Book, 1)).shelf  # CV038", f"`selectinload(Book.shelf)` {IN}"),
     ],
 )
 def test_options_that_load_a_relationship(tmp_path: Path, body: str, fix: str) -> None:
@@ -1539,16 +1562,34 @@ def test_options_that_load_a_relationship(tmp_path: Path, body: str, fix: str) -
     assert f"load it with the object: {fix}" in [entry.fix for entry in check_body(tmp_path, body)]
 
 
+def test_messages_on_objects_of_an_alias(tmp_path: Path) -> None:
+    """An alias has relationships of its own, which the options have to name: a refresh loads them as well."""
+    source = (
+        "alias = aliased(Book)\nbook = session.scalar(select(alias))\nmade(book.shelf)  # CV045\n"
+        "made(session.scalar(select(aliased(Book)).options(joinedload(given.shelf))).shelf.label)  # CV045\n"
+        "book = session.scalar(select(alias).options(joinedload(alias.shelf)))\nmade(book.shelf.label)  # CV045"
+    )
+    fixes = [entry.fix for entry in check_body(tmp_path, source)]
+    calls = ('book, ["shelf"]', '..., ["label"]', 'book.shelf, ["label"]')
+    assert fixes == [f"load it before, by its name: `await session.refresh({call})`" for call in calls]
+
+
 def test_lines_of_several_objects(tmp_path: Path) -> None:
-    """A read of one of two objects names the lines of both."""
+    """A read of one of two objects names the lines of both, and is certain where it is for both."""
     first = OBJECTS.count("\n") + HEADER.count("\n") + ROUTE.count("\n") + 1
     source = (
         "one = session.get(Book, 1)\ntwo = session.get(Book, 2)\nthree = session.scalar(select(Book))\n"
-        "made((two if flag else one).shelf)  # CV045\nreturn (one or three).other  # CV045"
+        "made((two if flag else one).shelf)  # CV045\nmade((one or three).other)  # CV045\n"
+        "four = session.get(Book, 4)\nfive = session.get(Book, 5, options=given)\nmade((four or five).shelf)  # CV038\n"
+        "six = session.get(Book, 6)\nseven = session.scalar(stmt)\nmade((six or seven).shelf)  # CV038"
     )
-    both, known = check_body(tmp_path, source)
+    both, known, hidden, unknown = check_body(tmp_path, source)
     assert both.message.endswith(f"the object from line {first} or {first + 1} does not have it")
     assert known.message.endswith(f"the object from line {first} or {first + 2} does not have it")
+    doubt = "it is not certain that the object from line {} or {} has it"
+    assert hidden.message.endswith(doubt.format(first + 5, first + 6))
+    assert unknown.message.endswith(doubt.format(first + 8, first + 9))
+    assert unknown.message.startswith("`(six or seven).shelf` reads `Book.shelf`, which loads lazily")
 
 
 def test_messages_on_objects_that_no_query_gives(tmp_path: Path) -> None:
@@ -1605,11 +1646,27 @@ KWIK_MODELS = "from kwik.crud import crud_roles\nfrom kwik.models import ApiKey,
         "return crud_users.get_by_email(email='x', context=ctx).roles  # CV045",
         "return crud_roles.get_by_name(name='x', context=ctx).users  # CV045",
         "return crud_users.get_multi(context=ctx)[1][0].roles  # CV045",
-        "return crud_users.delete(entity_id=1, context=ctx).roles  # CV038",
+        "return crud_users.delete(entity_id=1, context=ctx).roles",
         "return crud_users.get_roles(user=given, context=ctx)[0].permissions  # CV045",
         "return [user.roles for user in crud_roles.get_users_with(role=given, context=ctx)]  # CV045",
         "return crud_users.get_permissions(user=given, context=ctx)[0].roles  # CV045",
         "return crud_users.is_active(given).roles",
+        # These give the role back that they get, with what it has.
+        *(
+            f"role = crud_roles.get(entity_id=1, context=ctx)\nrole = crud_roles.{method}(role=role, context=ctx)\n"
+            "return role.user_count, role.permissions  # CV045"
+            for method in (
+                *("assign_user", "assign_permission", "remove_user", "remove_permission"),
+                *("remove_all_users", "remove_all_permissions"),
+            )
+        ),
+        (
+            "role = session.get(Role, 1, options=[selectinload(Role.permissions)])\n"
+            "role = crud_roles.assign_user(role=role, user=given, context=ctx)\n"
+            "return role.permissions, role.user_count, role.users  # CV045"
+        ),
+        "return crud_roles.assign_user(role=given, user=given, context=ctx).users",
+        "return crud_roles.assign_user(**given).users",
         # The property of a user that reads its roles and their permissions.
         "return session.get(User, 1).permissions  # CV045",
         "return session.get(User, 1, options=[selectinload(User.roles)]).permissions  # CV045",
@@ -1896,7 +1953,7 @@ def test_messages_on_the_relationships_of_any_object(tmp_path: Path) -> None:
     )
     context = "kwik loads none of the relationships of the user of a context"
     assert own.message == f"`ctx.user.roles` reads `User.roles`, {raises}: {context}"
-    assert own.fix == 'load it before, by its name: `await session.refresh(ctx.user, ["roles"])`'
+    assert own.fix == 'load it before, by its name: `await ctx.session.refresh(ctx.user, ["roles"])`'
     assert (own.severity, own.family) == ("edit", "prepare")
     assert given.message == (
         f"`user.roles` reads `User.roles`, {raises}: it is not certain that the function gets the object with it"
@@ -1906,7 +1963,7 @@ def test_messages_on_the_relationships_of_any_object(tmp_path: Path) -> None:
     assert all_of_own.message == f"`ctx.user.permissions` reads `User.roles`, {raises}: {context}"
     assert all_of_own.fix == ("get them with a query: `await crud_users.get_permissions(user=ctx.user, context=ctx)`")
     assert all_of_given.fix == "get them with a query: `await crud_users.get_permissions(user=user, context=...)`"
-    assert nested.fix == 'load it before, by its name: `await session.refresh(role, ["permissions"])`'
+    assert nested.fix == 'load it before, by its name: `await ctx.session.refresh(role, ["permissions"])`'
     assert nested.message.endswith(context)
     assert mixed.message.endswith(f"the object from line {first} does not have it")
     assert mixed.fix == 'load it before, by its name: `await session.refresh(one, ["roles"])`'
@@ -1920,6 +1977,38 @@ def test_messages_on_the_relationships_of_any_object(tmp_path: Path) -> None:
     assert crud.fix == "get them with a query: `await crud_users.get_permissions(user=..., context=...)`"
 
 
+@pytest.mark.parametrize(
+    ("body", "user", "context"),
+    [
+        ("user = ctx.user", "user", "ctx"),
+        ("user = self.ctx.user", "user", "self.ctx"),
+        ("own = Context(session=given, user=given)", "own.user", "own"),
+        ("made()", "shared.user", "shared"),
+        ("made()", "self.ctx.user", "self.ctx"),
+        # A user of something else.
+        ("made()", "key.user", None),
+        ("made()", "self.user", None),
+        ("made()", "user", None),
+        ("user = ctx.user if flag else key.user", "user", None),
+    ],
+)
+def test_messages_on_the_user_of_a_context(tmp_path: Path, body: str, user: str, context: str | None) -> None:
+    """The calls that load what the user has take the context and its session, whatever name the user has."""
+    code = "CV045" if context and "ctx" in context else "CV038"
+    source = (
+        f"{KWIK_MODELS}shared = Context(session=made, user=made)\n{SERVICE}"
+        f"    async def run(self, ctx: Context, user: User, key: ApiKey, given, flag):\n        {body}\n"
+        f"        made({user}.roles)  # {code}\n        made({user}.permissions)  # {code}\n"
+        "        ctx.session.expire_all()\n        made(ctx.user.name)  # CV037\n"
+    )
+    one, every, expired = check(tmp_path, source)
+    session = f"{context}.session" if context else "session"
+    assert one.fix == f'load it before, by its name: `await {session}.refresh({user}, ["roles"])`'
+    call = f"crud_users.get_permissions(user={user}, context={context or '...'})"
+    assert every.fix == f"get them with a query: `await {call}`"
+    assert '`await ctx.session.refresh(ctx.user, ["name"])`' in expired.fix
+
+
 def test_messages_on_the_relationships_of_kwik_in_sync_code(tmp_path: Path) -> None:
     """Nothing is awaited there, and the methods of the CRUD classes are coroutines."""
     kept = (
@@ -1928,7 +2017,7 @@ def test_messages_on_the_relationships_of_kwik_in_sync_code(tmp_path: Path) -> N
         "    made(session.get(User, 1).permissions)  # CV045\n"
     )
     _, own, given, loaded = check(tmp_path, "", kept=kept, models=MODELS, crud=CRUD)
-    assert own.fix == 'load it before, by its name: `session.refresh(ctx.user, ["roles"])`'
+    assert own.fix == 'load it before, by its name: `ctx.session.refresh(ctx.user, ["roles"])`'
     assert given.fix == (
         'load the roles before, and then what each has: `session.refresh(user, ["roles"])`, and for each `role` of '
         '`user.roles` `session.refresh(role, ["permissions"])`'
@@ -1943,10 +2032,9 @@ def test_messages_on_the_relationships_of_kwik(tmp_path: Path) -> None:
     """The entry says that the read raises, and how to load what it reads."""
     source = (
         "made(session.get(User, 1).roles)  # CV045\nmade(crud_users.get(entity_id=1, context=ctx).roles)  # CV045\n"
-        "user = crud_users.delete(entity_id=1, context=ctx)\nmade(user.roles)  # CV038"
     )
     first = OBJECTS.count("\n") + HEADER.count("\n") + ROUTE.count("\n") + KWIK_MODELS.count("\n") + 1
-    loaded, crud, deleted = check_body(tmp_path, source, before=KWIK_MODELS)
+    loaded, crud = check_body(tmp_path, source, before=KWIK_MODELS)
     assert loaded.message == (
         '`session.get(User, 1).roles` reads `User.roles`, which is `lazy="raise"` in 2.0, so the read raises: '
         f"the object from line {first} does not have it"
@@ -1955,7 +2043,6 @@ def test_messages_on_the_relationships_of_kwik(tmp_path: Path) -> None:
         "load it with the object: `selectinload(User.roles)` in the options of the statement or of `get`"
     )
     assert crud.fix == 'load it before, by its name: `await session.refresh(..., ["roles"])`'
-    assert deleted.fix == ('load it before the object is deleted, by its name: `await session.refresh(..., ["roles"])`')
     assert (loaded.severity, loaded.family) == ("edit", "prepare")
 
 
@@ -1965,6 +2052,11 @@ def test_messages_on_the_relationships_of_kwik(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "body",
     [
+        # Under another name than the one it is added by.
+        (
+            "book = Book()\nother = book\nother.title = 'x'\nsession.add(book)\nsession.flush()\n"
+            "made(other.changed, other.upper)  # CV037\nsession.flush()\nreturn other.changed"
+        ),
         # A new object: an insert gives the values that the database makes back, but for these two kinds.
         (
             "book = Book(title='x', visits=func.random())\nsession.add(book)\nsession.flush()\n"

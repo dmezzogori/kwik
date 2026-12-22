@@ -67,6 +67,8 @@ MAX_STEPS = 4
 """How many relationships are followed from one to the other."""
 MAX_ROUNDS = 5
 """How often a loop is read: each time, what its end leaves is there at its start."""
+PART = matchers.Slice() | matchers.CompIf()
+"""What leaves items of a list out."""
 
 Doubt = Literal["class", "loads"]
 
@@ -274,11 +276,17 @@ class _Walker(CallReader):
         self._state = join([self._state, *breaks])
         if self._state is None or end is None or breaks or not items:
             return
-        # What the loop loaded for each item is there in the list that has them.
+        # What the loop loaded for each item is there in the list that has them. Another list may have more items.
         last = [one for bound in bound_names(node.target) for one in end.objects(bound.value)]
+        listed = {name.value for name in findall(node.iter, matchers.Name())}
+        bindings = [one for name in listed for one in self._scope.bindings.get(name, ()) if isinstance(one, Assigned)]
+        whole = set() if findall(node.iter, PART) else listed
+        is_part = not whole or any(one.value and findall(one.value, PART) for one in bindings)
         for key in {one.key for one in last}:
             names = frozenset.intersection(*(one.held for one in last if one.key == key))
-            self._state.values = {other: load(values, {key}, names) for other, values in self._state.values.items()}
+            for other, values in self._state.values.items():
+                after = load(values, {key}, names)
+                self._state.values[other] = united(values | after) if is_part and other not in whole else after
 
     def _start(self, node: libcst.For | libcst.While, items: str) -> State | None:
         """Begin a round of a loop over what the name ``items`` holds, and return what holds where it ends instead."""
@@ -561,20 +569,17 @@ class _Walker(CallReader):
     def _related(self, one: Entity, attribute: str) -> Entity:
         """Return the object that a relationship of another one gives."""
         target = None if one.cls is None else self._models.target(one.cls, attribute)
-        cls = None if target is None else target.cls
-        is_related, is_first = self._reader.is_related, not one.via
+        cls, is_related = None if target is None else target.cls, self._reader.is_related
         below = one.loads.below(one.cls, attribute, is_related)
         if attribute in one.held:
             below |= UNSEEN  # another object may have been assigned
         held = frozenset(name.removeprefix(f"{attribute}.") for name in one.held if name.startswith(f"{attribute}."))
         is_under = one.under == len(one.via) and one.loads.cover(one.cls, attribute, is_related)
-        via = (*one.via, f"{'alias' if one.is_alias and is_first else _last(one.cls)}.{attribute}")
+        via = (*one.via, f"{_last(one.cls)}.{attribute}")
         inverse = self._models.inverse(one.cls or "", attribute)
         back = None if inverse is None else (inverse, one)
         under, stage = one.under + is_under, "given" if one.stage == "given" else "loaded"
-        return Entity(
-            cls, one.at, below, one.place, via, under, back, one.is_alias, held, stage=stage, on_access=one.on_access
-        )
+        return Entity(cls, one.at, below, one.place, via, under, back, held, stage=stage, on_access=one.on_access)
 
     def _read(self, node: libcst.Attribute, objects: Sequence[Entity], method: str | None = None) -> None:
         """Note the read of an attribute that an object does not have, unless a read before it is noted for the same."""
@@ -613,9 +618,9 @@ class _Walker(CallReader):
         if not left:
             return None
         _, (one, name, lazy) = left[0]
-        is_doubtful = (
-            one.loads.is_open or len(left) < len(objects) or lazy not in PROVEN or self._may_be_none(one, name)
-        )
+        # Of an object that several statements may give, one is enough; of several objects, each has to lack it.
+        certain = {one.key for one, lack in left if not self._is_doubtful(*lack)}
+        is_doubtful = len(left) < len(objects) or any(one.key not in certain for one, _ in left)
         doubt: Doubt | None = "class" if one.cls is None else "loads" if is_doubtful else None
         missing = tuple(reduce(self._related, reads(one.cls, attribute), one) for one, _ in left)
         is_far = any(len(reads(one.cls, attribute)) > 1 for one, _ in left)
@@ -630,11 +635,16 @@ class _Walker(CallReader):
                 return holder, name, lazy
         return None
 
-    def _may_be_none(self, one: Entity, attribute: str) -> bool:
-        """Tell whether a relationship of an object made here may be None for want of a key, which takes no query."""
+    def _is_doubtful(self, one: Entity, attribute: str, lazy: str) -> bool:
+        """
+        Tell whether an object may have a relationship that nothing in sight loads.
+
+        In an object made here, it may be None for want of a key, which takes no query.
+        """
         target = None if one.cls is None else self._models.target(one.cls, attribute)
         is_one = target is not None and not target.is_many
-        return one.stage == "made" and is_one and f"{attribute}_id" not in one.held
+        may_be_none = one.stage == "made" and is_one and f"{attribute}_id" not in one.held
+        return one.cls is None or one.loads.is_open or lazy not in PROVEN or may_be_none
 
     def _how_loaded(self, one: Entity, attribute: str) -> str | None:
         """Return how a relationship is loaded when the object may not have it, None for any other attribute."""
