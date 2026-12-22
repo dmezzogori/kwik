@@ -114,6 +114,8 @@ LIBRARY_FACTORIES = {
 }
 """What a call of each factory of SQLAlchemy gives."""
 
+BEGINS = frozenset({"begin", "begin_nested", "begin_twophase"})
+"""The methods that begin a transaction; a session has no ``begin_twophase``."""
 TRANSACTIONS = {
     (cls, method): made
     for cls, made in (
@@ -122,7 +124,7 @@ TRANSACTIONS = {
         (ASYNC_SESSION, ASYNC_SESSION_TRANSACTION),
         (ASYNC_CONNECTION, ASYNC_TRANSACTION),
     )
-    for method in ("begin", "begin_nested")
+    for method in BEGINS
 }
 """The transactions that a call of a method, an ``await`` of it, and ``with`` all give."""
 TRANSACTION_METHODS = {

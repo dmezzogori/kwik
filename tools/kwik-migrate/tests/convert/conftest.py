@@ -17,7 +17,7 @@ from kwik_migrate.convert.analysis import Analysis, CallSite, analyse
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.pipeline import convert
-from kwik_migrate.convert.resolve import Resolved, Unresolved, resolve_call, run_sync_callback
+from kwik_migrate.convert.resolve import Resolved, Unresolved, method_of, resolve_call, run_sync_callback
 from kwik_migrate.convert.roots import ALREADY_ASYNC, BACKGROUND_TASK, Roots, find_roots
 from kwik_migrate.convert.scopes import Scope
 from kwik_migrate.convert.sites import Site
@@ -389,7 +389,7 @@ def _check_origins(a: Analysis, known: set[CallSite], rewritten: set[CallSite]) 
         value = symbols.origins.value(func.value, site.scope)
         # Without a known kind, the object may be any of them.
         kinds = [owners[value.kind]] if value.kind in owners else [*owners.values()]
-        methods = [symbols.manifest.session_methods.get((kind, func.attr.value)) for kind in kinds]
+        methods = [method_of(kind, func.attr.value, symbols.manifest) for kind in kinds]
         is_awaited = any(method is not None and method.awaitable for method in methods)
         if value.kind in transactions:
             is_awaited = func.attr.value in {"commit", "rollback"}

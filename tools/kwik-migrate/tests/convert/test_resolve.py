@@ -215,6 +215,7 @@ SESSION_HEADER = (
         ("e: AsyncEngine", "e.dispose()", Resolved("dispose", "session_awaitable"), ENGINE),
         ("e: AsyncEngine", "e.connect()", Resolved("connect", "session_awaitable"), ENGINE),
         ("e: AsyncEngine", "e.begin()", Resolved("begin", "session_sync"), ENGINE),
+        ("c: AsyncConnection", "c.begin_twophase()", Resolved("begin_twophase", "session_sync"), CONNECTION),
         ("x", "e = create_engine(x)\ne.dispose()", Resolved("dispose", "session_awaitable"), ENGINE),
         (
             "x",

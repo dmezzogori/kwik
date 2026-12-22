@@ -37,7 +37,7 @@ from kwik_migrate.convert.callables import CallableReader
 from kwik_migrate.convert.findings import _names
 from kwik_migrate.convert.flow import END_OF_CONNECTIONS, PLAIN_ENTER, STARTS
 from kwik_migrate.convert.inference import argument, without_subscript
-from kwik_migrate.convert.resolve import CONVERTED_OWNERS, OWNERS, Resolved, resolve_call
+from kwik_migrate.convert.resolve import CONVERTED_OWNERS, OWNERS, Resolved, method_of, resolve_call
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.sync_sessions import BEGIN
 from kwik_migrate.convert.transform import CLOSE, OPEN, PRIMARIES, Hook
@@ -54,7 +54,7 @@ QUERY = "query"
 AFTER_END = "after_transaction_end"
 BEGIN_NESTED = "begin_nested"
 CONNECT = "connect"
-STARTED_BY_AWAIT = frozenset({BEGIN, BEGIN_NESTED, CONNECT})
+STARTED_BY_AWAIT = names.BEGINS | {CONNECT}
 
 DOES = {
     names.EVENT_LISTEN: "listens for",
@@ -288,7 +288,7 @@ class SpecialRewrites(Hook):
         found = self._async_owner(call)
         if found is None:
             return
-        known = self.context.manifest.session_methods.get((found.owner or "", found.target))
+        known = method_of(found.owner or "", found.target, self.context.manifest)
         is_engine = found.owner == "AsyncEngine"
         if known is not None and known.context_manager and not known.awaitable:
             is_bare = isinstance(self.context.parents[-1], libcst.Expr)
@@ -435,7 +435,7 @@ class SpecialRewrites(Hook):
         if thing.kind != "outside":
             return thing.name in self._analysis.to_async
         manifest, (cls, _, method) = self.context.manifest, thing.name.rpartition(".")
-        known = manifest.session_methods.get((CONVERTED_OWNERS.get(cls) or OWNERS.get(cls, ""), method))
+        known = method_of(CONVERTED_OWNERS.get(cls) or OWNERS.get(cls, ""), method, manifest)
         return manifest.is_coroutine(thing.name) or (known is not None and known.awaitable and not self._stays)
 
 

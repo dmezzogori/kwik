@@ -386,6 +386,42 @@ def test_a_connection_in_a_variable(tmp_path: Path, body: str, expected: str, co
     assert convert_files(tmp_path / "again", {"src/app/m.py": source}).codes == codes
 
 
+TWO_PHASE = [
+    (
+        "with c.begin_twophase() as t:\n        t.prepare()",
+        "async with c.begin_twophase() as t:\n        await t.prepare()",
+        [],
+    ),
+    (
+        "t = c.begin_twophase()\n    t.prepare()\n    t.commit()",
+        "t = await c.begin_twophase()\n    await t.prepare()\n    await t.commit()",
+        [],
+    ),
+    ("c.begin_twophase(1)\n    c.scalar(1)", "await c.begin_twophase(1)\n    await c.scalar(1)", []),
+    # nothing starts it, as for the other transactions
+    (
+        "t = c.begin_twophase()\n    with t:\n        t.prepare()",
+        "t = c.begin_twophase()\n    with t:\n        await t.prepare()",
+        ["CV032"],
+    ),
+    (
+        "ctx.t = c.begin_twophase()\n    ctx.t.prepare()\n    ctx.t.commit()",
+        "ctx.t = c.begin_twophase()\n    ctx.t.prepare()\n    ctx.t.commit()",
+        ["CV032"],
+    ),
+]
+
+
+@pytest.mark.parametrize(("body", "expected", "codes"), TWO_PHASE)
+def test_a_transaction_in_two_phases(tmp_path: Path, body: str, expected: str, codes: list[str]) -> None:
+    """It is entered, or awaited with what is called on it, like the other transactions of a connection."""
+    header = f"{MODULE}def h(ctx: Context):\n    c = ctx.session.connection()\n    "
+    after = "async def h(ctx: Context):\n    c = await ctx.session.connection()\n    "
+    project = convert_files(tmp_path, {"src/app/m.py": f"{header}{body}\n"})
+    assert project.files["src/app/m.py"].partition(after)[2] == f"{expected}\n"
+    assert project.codes == codes
+
+
 OPENED = "def opened():\n    return engine.connect()\n"
 BEGUN_IN = "def begun(s: Session):\n    t = s.begin()\n    return t\n"
 STARTED_BEFORE = [
@@ -409,6 +445,9 @@ def test_what_is_started_before_a_with_enters_it(tmp_path: Path, helper: str, bo
     assert [entry.code for entry in again.entries] == ["CV032"] * len(made)
 
 
+CONNECTS = "c = await session.connection()\n    "
+
+
 @pytest.mark.parametrize(
     ("body", "codes"),
     [
@@ -418,6 +457,10 @@ def test_what_is_started_before_a_with_enters_it(tmp_path: Path, helper: str, bo
         ("async with await session.begin_nested():\n        pass", []),
         ("t = await session.begin_nested()\n    async with t:\n        pass", []),  # begins another savepoint
         ("t = session.begin()\n    async with t:\n        pass", []),
+        (f"{CONNECTS}t = await c.begin_twophase()\n    async with t:\n        pass", ["CV032"]),
+        (f"{CONNECTS}t = await c.begin_twophase()\n    await t.prepare()\n    await t.commit()", []),
+        (f"{CONNECTS}async with c.begin_twophase() as t:\n        await t.prepare()", []),
+        (f"{CONNECTS}t = c.begin_twophase()\n    await t.start()\n    await t.close()", []),
     ],
 )
 def test_transactions_of_kwik_2_that_are_started_before(tmp_path: Path, body: str, codes: list[str]) -> None:
@@ -898,6 +941,7 @@ QUESTIONS = [
     ("", ASKS.format("", "made"), None),
     ("", ASKS.format("", "lambda: 1"), None),
     ("", ASKS.format(", s: Session", "s.add"), None),
+    ("", ASKS.format(", s: Session", "s.begin"), None),
     (CALL.format("fn"), "X = call(k), call(None), call(str)\n", None),
     (SPEC.format("inspect.iscoroutinefunction(self)"), "", None),
     ("", "async def h(ctx):\n    return inspect.iscoroutinefunction()\n", None),

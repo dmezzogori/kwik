@@ -308,11 +308,16 @@ def _async_owner(cls: str, method: str, symbols: SymbolIndex, *, after: str | No
 
 
 def method_of(owner: str, method: str, manifest: Manifest) -> SessionMethod | None:
-    """Return what is known of a method of an async class of SQLAlchemy, None for one that is not known."""
+    """
+    Return what is known of a method of an async class of SQLAlchemy, None for one that is not known.
+
+    What begins a transaction gives a context manager here, although it can be awaited too: other code may do either.
+    """
     if owner in names.TRANSACTION_METHODS:
         is_known = method in names.TRANSACTION_METHODS[owner]
         return SessionMethod(awaitable=True, context_manager=False) if is_known else None
-    return manifest.session_methods.get((owner, method))
+    known = manifest.session_methods.get((owner, method))
+    return replace(known, awaitable=False) if known is not None and method in names.BEGINS else known
 
 
 def _session_method(method: str, owner: Owner, manifest: Manifest) -> Resolved | None:
