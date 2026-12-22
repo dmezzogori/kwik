@@ -238,6 +238,7 @@ SYNC_MAKERS = (SESSION, SESSIONMAKER)
 EVENT_DECORATOR = "sqlalchemy.event.listens_for"
 EVENT_LISTEN = "sqlalchemy.event.listen"
 CONTEXT_MANAGER = "contextlib.contextmanager"
+ASYNC_CONTEXT_MANAGER = "contextlib.asynccontextmanager"
 
 CACHES = frozenset({"functools.lru_cache", "functools.cache", "cachetools.cached"})
 """The decorators that keep what a function gives: a coroutine can only be awaited once."""

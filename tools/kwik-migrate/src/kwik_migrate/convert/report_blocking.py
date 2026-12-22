@@ -5,8 +5,8 @@ The blocking calls that run in the event loop (``CV070``), and the handlers of e
 The event loop runs, with all they call in the same thread:
 
 - the functions that are ``async def`` once the project is converted. Not those of ``keep_sync``, which count as any
-  other function does, when async code calls them; and not those that only tasks of Celery lead to, because a task has
-  the event loop of its worker for itself;
+  other function does, when async code calls them; and not those that only tasks of Celery are seen to lead to, because
+  a task has the event loop of its worker for itself;
 - the methods in the place of those of a library, which stay sync: nothing in sight calls them, and they count as run by
   async code. Not so for those that only the project calls (constructors, context managers of ``contextlib``), for
   those of a client that blocks, which run where it is used, for those that a library runs in a thread, a process or a
@@ -24,17 +24,22 @@ calls have no ``CV070``, and the entry says when other async code gets to them.
 **What is not seen**, and so not reported:
 
 - blocking code outside the setting ``blocking_modules``: its default has the usual clients and the methods of files,
-  and neither ``shutil`` and ``os`` nor work that keeps the processor busy;
+  and neither ``shutil`` and ``os`` nor work that keeps the processor busy, nor ``pool.submit(f).result()``;
 - the reads of an open file or of a response: the call that gave it is reported;
+- what an edit made by half leaves in the event loop, as in ``for y in await run_blocking(map, f, x)`` or in the reads
+  of ``await run_blocking(open, x)``;
 - a function or lambda that is given to another function of the project, or to one of a library that is not known to
-  call it at once; one that is kept in a table, or started by a scheduler; and ``partial(f)()``;
-- an object in a list or dictionary, one that a method of a client gives, one of an unpacked tuple, one of which an
-  attribute was set from outside its class, and what a library does with an object;
-- a method that is kept in a variable or an attribute, or read with ``getattr``, and what a parameter typed as a
-  ``Protocol`` stands for, when nothing shows what it gets;
+  call it at once, ``kwik.bridge.call_sync`` included; one that is a default argument, is kept in a table, or is
+  started by a scheduler; a lambda in a variable of a module; ``partial(f)()``, and ``(f if x else g)()`` for functions
+  of a library;
+- an object in a list, a dictionary or a ``ContextVar``, one that a method of a client gives, one of an unpacked tuple,
+  one of which an attribute was set from outside its class, and what a library does with an object;
+- what ``async with`` gives, unless a type says it or it enters a function under ``asynccontextmanager``;
+- a method that is kept in a variable or an attribute, or read with ``getattr``, one of the members of an enum, and what
+  a parameter typed as a ``Protocol`` stands for, when nothing shows what it gets;
 - special methods, other than those of ``with`` and ``__call__``, and the decorators of classes;
-- the functions that a library calls because of a decorator, such as the validators of Pydantic; handlers of events are
-  the exception;
+- the functions that a library calls because of a decorator or of their name, such as the validators and the
+  ``model_post_init`` of Pydantic; handlers of events are the exception;
 - a function of the project that the setting names, when ``run_sync`` runs it;
 - what runs once, at the import of a module or in a plain ``def`` handler of the startup;
 - functions with a parameter typed as a sync connection, which are those of migrations, unless they handle an event.
@@ -74,7 +79,8 @@ NOT_IN_THE_LOOP = (
     *("threading", "multiprocessing", "concurrent", "socketserver", "http.server"),  # threads and processes
     *("celery", "argparse", "click", "typer"),  # workers and commands
     *("contextlib", "pathlib"),  # only the project calls these
-    *("httpx.BaseTransport", *DEFAULT_BLOCKING_MODULES),  # a client calls them in the thread that uses it
+    *("httpx.BaseTransport", "httpx.HTTPTransport", "httpx.WSGITransport"),  # a client calls these where it is used
+    *DEFAULT_BLOCKING_MODULES,
 )
 """The modules, or classes, that do not call a method in the event loop unless the project does so."""
 
@@ -122,7 +128,7 @@ class _Report:
         self._code = analysis.facts.graph.code
         self._blocking = BlockingCalls(self._symbols, analysis.facts.graph, config)
         self._reach = Reach(analysis, self._blocking)
-        self._fixes = Fixes(self._symbols, self._code, self._reach)
+        self._fixes = Fixes(analysis, self._reach)
         self._hooks = frozenset(
             name
             for name, reason in self._facts.kept.items()
@@ -155,7 +161,7 @@ class _Report:
             line = int(name.rpartition("<lambda:")[2].partition(":")[0])
             yield _Handler(f"the lambda given to `listen` in `{site.caller}`", site.module, line, name)
         for site in self._code.calls:
-            if self._reach.how_given(site.node, site.scope) == LISTEN and (found := self._blocking.given(site)):
+            if self._reach.how_given(site.node, site.scope) == LISTEN and (found := self._reach.given(site)):
                 label = f"{_shown(found)}, given to `listen` in `{site.caller}`,"
                 yield _Handler(label, site.module, self._place(site)[0], given=(site, found))
 
@@ -205,7 +211,8 @@ class _Report:
         """Tell whether nothing says that a library knows a method: it is private, or the base is not known."""
         name = method.rpartition(".")[2]
         is_private = name.startswith("_") and not name.endswith("__")
-        return is_private or UNKNOWN in external_bases(self._symbols.functions[method].class_name or "", self._symbols)
+        bases = external_bases(self._symbols.functions[method].class_name or "", self._symbols)
+        return is_private or not bases or UNKNOWN in bases
 
     def _others(self, chain: Chain) -> list[str]:
         """Return the other functions from which the event loop gets to the last one of a chain: each needs an edit."""

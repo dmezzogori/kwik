@@ -248,12 +248,11 @@ class BlockingCalls:
         is_unconnected = not call.args and canonical(found or "") in MAILERS
         return None if is_unconnected else found
 
-    def given(self, site: Site[libcst.Call]) -> str | None:
-        """Return the name of a function of a library that blocks and is given to a call by its name."""
-        passed = (function for arg in site.node.args for function in self._passed(arg.value, site.scope))
-        return min(
-            filter(self._blocks, (name for func in passed for name in self._names(func, site.scope))), default=None
-        )
+    def named(self, node: libcst.BaseExpression, scope: Scope) -> str | None:
+        """Return the name of the function of a library that an argument names, also in ``partial``, when it blocks."""
+        while isinstance(node, libcst.Call) and self._symbols.resolve(node.func, scope) in GIVEN_BACK:
+            node = argument(node, 0) or node.func
+        return min(filter(self._blocks, self._names(node, scope)), default=None)
 
     def entered(self, site: Site[libcst.BaseExpression]) -> str | None:
         """Return the name of what made an object that blocks when ``with`` enters it, None for any other."""
@@ -282,16 +281,6 @@ class BlockingCalls:
         return is_known or method in names.COROUTINE_CONSUMER_METHODS
 
     # -- names -------------------------------------------------------------------------------------------------
-
-    def _passed(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[libcst.BaseExpression]:
-        """Yield the name of a function in an argument, also inside ``partial``."""
-        match node:
-            case libcst.Name() | libcst.Attribute():
-                yield node
-            case libcst.Call(func=func) if self._symbols.resolve(func, scope) in GIVEN_BACK:
-                function = argument(node, 0)
-                if function is not None:
-                    yield from self._passed(function, scope)
 
     def _names(self, func: libcst.BaseExpression, scope: Scope) -> Iterator[str]:
         """Yield the names of what a callee may be, without the functions and classes of the project."""
@@ -396,6 +385,10 @@ class BlockingCalls:
                     yield from self._made_by(value, scope, seen)
                 case Entered(context=context, scope=scope, is_async=False):
                     yield from self._given_by_with(context, scope, seen)
+                case Entered(context=libcst.Call(func=func), scope=scope):
+                    for info in self._symbols.functions_behind(func, scope):
+                        if names.ASYNC_CONTEXT_MANAGER in info.decorators:
+                            yield from self._returned(info.name, seen)
                 case Received():
                     yield from self._received(binding, seen)
 

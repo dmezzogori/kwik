@@ -6,7 +6,8 @@ The blocking work goes to a thread, with ``kwik.concurrency.run_blocking``. The 
 - a call that only makes an iterator, opens a file or takes a lock leaves the rest to the event loop, and the next run
   of the tool sees nothing. The thread gets a function with all the work then;
 - a function that has the session, or a context of kwik, cannot go: they belong to the event loop;
-- several calls of a function, or one in a loop, go together, to one thread.
+- several calls of a function, or one in a loop, go together, to one thread, unless the function has to wait between
+  them: for an ``await``, one that the conversion adds included, or for something that it does with the session.
 
 The ``await`` stands in the last ``async def`` on the way to the call. What the event loop, a signal, ``run_sync`` or a
 library calls has another way, because nothing awaits it. Each text here was tried on running code.
@@ -14,31 +15,37 @@ library calls has another way, because nothing awaits it. Each text here was tri
 
 from __future__ import annotations
 
+from dataclasses import astuple
 from typing import TYPE_CHECKING
 
 import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.blocking import canonical, external_bases, is_below
-from kwik_migrate.convert.blocking_reach import SETTER, Place, Step, calls_inside, plain
+from kwik_migrate.convert.blocking_reach import HOW, Place, Step, calls_inside, chains_from
 from kwik_migrate.convert.calls import CONSTRUCTORS
-from kwik_migrate.convert.inference import PROPERTIES
 from kwik_migrate.convert.scopes import Received
+from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Iterable, Iterator, Sequence
 
+    from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.blocking_reach import Blocker, Chain, Reach
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.sites import Code, Site
-    from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
+    from kwik_migrate.convert.symbols import FunctionInfo
 
 WITH_RUN_BLOCKING = f"with `{names.RUN_BLOCKING}`"
 THAT = "and `await run_blocking(...)` that"
 MOVE = f"move the code that needs it to a function of its own, {THAT}"
-STEP = f"move the whole step to one function without the session, so that one thread does all of it, {THAT}"
-IN_LOOP = "it is in a loop"
-SEVERAL = "it has several calls that block"
+ONE_THREAD = f"to one function without the session, so that one thread does all of it, {THAT}"
+STRETCH = f"move each stretch between two awaits, with all its calls that block, {ONE_THREAD}"
+LOOP = f"move the whole loop {ONE_THREAD}"
+SPLIT = (
+    "the loop also awaits: where a round needs the one before, `await run_blocking(...)` each call; "
+    f"otherwise load the data first, and move what blocks {ONE_THREAD}"
+)
 SESSION = f"the session or context has to stay in the event loop: move what blocks to a function without it, {THAT}"
 SESSION_IN = (
     "the session or context has to stay in the event loop: move what blocks out of `{}` to a function without it, "
@@ -47,7 +54,7 @@ SESSION_IN = (
 SQLITE = (
     f"a connection of `sqlite3` works only in the thread that made it: move all that uses it to one function, {THAT}"
 )
-LAZY = "`{}` gives its values one by one, and the thread has to read them"
+LAZY = "the values are made one by one, as they are read, and the thread has to read them"
 GENERATOR = f"a generator expression cannot await: give the thread a function that reads all of it, {THAT}"
 WRAPPER = "give the decorator an `async def` wrapper for coroutine functions, which can `await run_blocking(...)`"
 RUN_SYNC = "`run_sync` runs its function in the event loop: `await run_blocking(...)` before or after it"
@@ -85,12 +92,8 @@ STREAM = "stream"
 SQLITE_CONNECT = "sqlite3.connect"
 STAYS_IN_LOOP = (names.SESSION, names.ASYNC_SESSION, names.CONNECTION, names.ASYNC_CONNECTION, names.CONTEXT)
 
-REPEATED = (libcst.ListComp, libcst.SetComp, libcst.DictComp)
-ORDER = (
-    *("call", "implicit", "called", "finishes", "lazy", "kept", "generator"),
-    *("callback", "signal", "run_sync", "wrapper", "override"),
-)
-"""Of several places that run the same function, the first of these is told."""
+COMPREHENSIONS = (libcst.ListComp, libcst.SetComp, libcst.DictComp)
+LOOPS = (libcst.For, libcst.While, *COMPREHENSIONS)
 MAX_CALLEE = 60
 """How long the code of a callee may be to be repeated."""
 
@@ -98,20 +101,26 @@ MAX_CALLEE = 60
 class Fixes:
     """Says what to do about each call that blocks, given the way to it."""
 
-    def __init__(self, symbols: SymbolIndex, code: Code, reach: Reach) -> None:
+    def __init__(self, analysis: Analysis, reach: Reach) -> None:
         """Read the code of the functions of ``reach`` for what they do besides."""
-        self._symbols = symbols
+        self._symbols = analysis.facts.symbols
         self._reach = reach
+        code = analysis.facts.graph.code
         self._entered = {site.node for site in code.entered}
+        converted = analysis.await_sites.keys() | analysis.enter_sites.keys()
+        self._waits = code.awaited | {
+            site.node
+            for site in (*code.calls, *code.entered)
+            if CallSite(site.module, *astuple(self._symbols.span_of(site.module, site.anchor))) in converted
+        }
+        """Where a function awaits, once it is converted, or does something with a session."""
         self._shapes: dict[str, _Shape] = {}
         self._with_session = self._find_with_session(code)
-        self._leading = self._find_leading()
-        """The functions that a thread would have to run for what they, or those they call, block."""
 
     # -- what the functions do ---------------------------------------------------------------------------------
 
     def _find_with_session(self, code: Code) -> frozenset[str]:
-        """Return the functions that get a session or context, or use one that they did not make."""
+        """Return the functions that get a session or context, or use one not made there; each use is a wait."""
         symbols = self._symbols
         found = {
             name
@@ -123,8 +132,11 @@ class Fixes:
         used = [(site, site.node) for site in code.reads]
         used += [(site, site.node.func.value) for site in code.calls if isinstance(site.node.func, libcst.Attribute)]
         for site, node in used:
-            if self._is_session(symbols.type_of(node, site.scope)) and self._is_from_outside(node, site.scope):
-                found.add(site.caller)
+            if self._is_session(symbols.type_of(node, site.scope)):
+                self._waits.add(site.node)
+                if self._is_from_outside(node, site.scope):
+                    found.add(site.caller)
+        self._waits |= {site.node for site in code.calls if self._passes_session(site)}
         return frozenset(found)
 
     def _is_session(self, cls: str | None) -> bool:
@@ -138,49 +150,28 @@ class Fixes:
         bindings = scope.bindings.get(root.value, []) if isinstance(root, libcst.Name) else []
         return not bindings or any(isinstance(binding, Received) for binding in bindings)
 
-    def _find_leading(self) -> set[str]:
-        """Return the plain functions that block, or call one that does."""
-        reach = self._reach
-        found: set[str] = set()
-        pending = [name for name in {*reach.steps, *reach.functions} if reach.blockers(name)]
-        while pending:
-            name = pending.pop()
-            if name not in found and plain(name) not in reach.coroutines:
-                found.add(name)
-                pending += reach.callers.get(name, ())
-        return found
+    def _run_with(self, function: str) -> Collection[str]:
+        """Return the functions that a thread runs when it is given one, itself included; a coroutine is not run."""
+        return chains_from([function], self._reach.steps, self._reach.coroutines).keys()
 
-    def _keeps_session(self, function: str) -> bool:
-        """Tell whether a function, or one that it runs, has a session that it did not make."""
-        seen: set[str] = set()
-        pending = [function]
-        while pending:
-            name = pending.pop()
-            if name in seen or plain(name) in self._reach.coroutines:
-                continue
-            if plain(name) in self._with_session:
-                return True
-            seen.add(name)
-            pending += [step.callee for step in self._reach.steps.get(name, ())]
-        return False
+    def _together(self, function: str, callee: str | None, place: Place) -> str | None:
+        """
+        Return what to do with a call that should share a thread with other work of ``function``, None for any other.
 
-    def _reason_for_one_thread(self, function: str, callee: str | None, place: Place) -> str | None:
-        """Return why a call of a function should not have a thread of its own: of ``callee``, or one that blocks."""
+        It is a call of ``callee``, or one that blocks.
+        """
         if function not in self._shapes:
-            self._shapes[function] = shape = _Shape()
-            for info in self._symbols.redefinitions.get(plain(function), (self._info(function),)):
-                info.node.body.visit(shape)
+            definitions = self._symbols.redefinitions.get(function, (self._symbols.functions[function],))
+            self._shapes[function] = _Shape([info.node.body for info in definitions], self._waits)
         shape = self._shapes[function]
-        steps = [step for step in self._reach.steps.get(function, ()) if step.callee in self._leading]
-        steps = [step for step in steps if step.place.how not in {*APART, "override"}]
-        others = [step.place for step in steps] + [blocker.place for blocker in self._reach.blockers(function)]
-        others = [other for other in others if other.how not in APART]
+        steps = [step for step in self._reach.steps.get(function, ()) if step.place.how not in APART]
+        steps = [step for step in steps if any(map(self._reach.blockers, self._run_with(step.callee)))]
         places = [place] if callee is None else [step.place for step in steps if step.callee == callee]
-        for one in places:
-            if shape.repeats(one):
-                return IN_LOOP
-        is_several = any(shape.run_both(one, other) for one in places for other in others)
-        return SEVERAL if is_several else None
+        if loops := [loop for one in places if (loop := shape.loop_around(one)) is not None]:
+            return SPLIT if any(map(shape.waits_in, loops)) else LOOP
+        others = [blocker.place for blocker in self._reach.blockers(function) if blocker.place.how not in APART]
+        others += [step.place for step in steps]
+        return STRETCH if any(shape.is_one_stretch(one, other) for one in places for other in others) else None
 
     # -- the code for the thread -------------------------------------------------------------------------------
 
@@ -190,32 +181,22 @@ class Fixes:
 
         ``callee`` is the function that the place runs, None when it is the call that blocks.
         """
-        info = None if callee is None else self._info(callee)
-        if info is not None and place.how == "implicit" and not PROPERTIES.isdisjoint(info.decorators):
-            name = info.node.name.value
-            return f'setattr, ..., "{name}", ...' if (callee or "").endswith(SETTER) else f'getattr, ..., "{name}"'
-        is_whole = place.how != "kept"
-        if is_whole and place.how in {"call", "implicit"}:
+        call, info = place.call, None if callee is None else self._symbols.functions[callee]
+        if call is None or place.how == "kept":
+            return None
+        if place.how in {"call", "implicit"}:
             is_whole = self._is_whole(blocker) if info is None else self._gives_result(place, info)
-        source = self._source(place) if is_whole else None
-        if source is None or place.call is None:
+            if not is_whole:
+                return None
+        source = self._symbols.index.modules[place.module].wrapper.module.code_for_node(call.func)
+        if "\n" in source or len(source) > MAX_CALLEE:
             return None
         if place.how == "call" and info is not None and info.is_generator:
             return f"list, {source}(...)"
-        if self._is_lazy(blocker, place, callee):
+        is_lazy_method = place.how == "call" and info is None and blocker.target.endswith(LAZY_METHODS)
+        if place.how == "lazy" or is_lazy_method:
             return f"lambda: list({source}(...))"
-        return f"{source}, ..." if place.call.args else source
-
-    def _source(self, place: Place) -> str | None:
-        """Return the code of the callee of a place, None when it is too long to be repeated."""
-        if place.call is None:
-            return None
-        code = self._symbols.index.modules[place.module].wrapper.module.code_for_node(place.call.func)
-        return None if "\n" in code or len(code) > MAX_CALLEE else code
-
-    def _is_lazy(self, blocker: Blocker, place: Place, callee: str | None) -> bool:
-        is_method = place.how == "call" and callee is None and blocker.target.endswith(LAZY_METHODS)
-        return place.how == "lazy" or is_method
+        return f"{source}, ..." if call.args else source
 
     def _is_whole(self, blocker: Blocker) -> bool:
         """Tell whether nothing is left to do for a call that blocks once a thread has run it."""
@@ -226,7 +207,7 @@ class Fixes:
             arg.keyword is not None and arg.keyword.value == STREAM and getattr(arg.value, "value", "") == "True"
             for arg in call.args
         )
-        return not streams and self._reach.targets(blocker.function).keys().isdisjoint(calls_inside(call))
+        return not streams and self._reach.all_blockers(blocker.function).keys().isdisjoint(calls_inside(call))
 
     @staticmethod
     def _gives_result(place: Place, info: FunctionInfo) -> bool:
@@ -234,20 +215,17 @@ class Fixes:
         is_made = place.how == "implicit" and info.node.name.value in CONSTRUCTORS
         return names.CONTEXT_MANAGER not in info.decorators and (place.how == "call" or is_made)
 
-    def _info(self, function: str) -> FunctionInfo:
-        return self._symbols.functions[plain(function)]
-
     # -- the fixes ---------------------------------------------------------------------------------------------
 
     def for_async(self, chain: Chain, blocker: Blocker) -> str:
         """Return what to do about a call that an ``async def`` leads to."""
-        last = max(position for position, name in enumerate(chain) if plain(name) in self._reach.coroutines)
+        last = max(position for position, name in enumerate(chain) if name in self._reach.coroutines)
         return f"{self._advice(blocker, chain[last:])[1]}, {WITH_RUN_BLOCKING}"
 
     def for_hook(self, chain: Chain, blocker: Blocker) -> str:
         """Return what to do about a call in a method that a library calls, or in what this one calls."""
         first = chain[0]
-        bases = external_bases(self._info(first).class_name or "", self._symbols)
+        bases = external_bases(self._symbols.functions[first].class_name or "", self._symbols)
         if any(is_below(base, module) for base in bases for module in NOT_BRIDGED):
             return f"{OUTSIDE.format(first)}, {WITH_RUN_BLOCKING}"
         arguments, _ = self._advice(blocker, chain)
@@ -263,35 +241,32 @@ class Fixes:
         first, *others = chain
         callee, where = (others[0], f" in `{first}`") if others else (None, "")
         place = blocker.place if callee is None else self._step(first, callee).place
-        reason = self._reason_for_one_thread(first, callee, place)
         text = None
         if place.how in APART:
             text = APART[place.how]
         elif self._needs_connection(others or [first], blocker):
             text = SQLITE
-        elif callee is not None and self._keeps_session(callee):
-            return None, SESSION_IN.format(plain(callee), first, self._info(callee).node.name.value)
+        elif callee is not None and not self._with_session.isdisjoint(self._run_with(callee)):
+            return None, SESSION_IN.format(callee, first, callee.rpartition(".")[2])
         elif callee is None and self._passes_session(blocker.site):
             text = SESSION
-        elif reason is not None:
-            return None, f"{STEP}{where}: {reason}"
-        elif place.how == "generator":
-            text = GENERATOR
+        else:
+            text = self._together(first, callee, place) or (GENERATOR if place.how == "generator" else None)
         arguments = self._arguments(blocker, place, callee) if text is None else None
         if arguments is None:
             return None, f"{text or MOVE}{where}"
-        why = f": {LAZY.format(self._source(place))}" if self._is_lazy(blocker, place, callee) else ""
+        why = f": {LAZY}" if arguments.startswith("lambda") else ""
         return arguments, f"`await run_blocking({arguments})`{where}{why}"
 
     def _step(self, first: str, callee: str) -> Step:
         steps = [step for step in self._reach.steps[first] if step.callee == callee]
-        return min(steps, key=lambda step: ORDER.index(step.place.how))
+        return min(steps, key=lambda step: HOW.index(step.place.how))
 
     def _needs_connection(self, functions: Sequence[str], blocker: Blocker) -> bool:
         """Tell whether the ``functions`` do not both make and use the connection of ``sqlite3`` of a call."""
         if not is_below(canonical(blocker.target), SQLITE_CONNECT.partition(".")[0]):
             return False
-        made = {canonical(target) for name in functions for target in self._reach.targets(name).values()}
+        made = {canonical(other.target) for name in functions for other in self._reach.all_blockers(name).values()}
         return SQLITE_CONNECT not in made or made == {SQLITE_CONNECT}
 
     def _passes_session(self, site: Site[libcst.BaseExpression]) -> bool:
@@ -301,73 +276,49 @@ class Fixes:
         )
 
 
-class _Shape(libcst.CSTVisitor):
-    """Knows what a function runs again and again, and what it never runs both of."""
+class _Shape:
+    """Knows the order in which a function does its work, where it waits meanwhile, and what it does repeatedly."""
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._order: dict[libcst.CSTNode, int] = {}
-        self._repeated: set[libcst.CSTNode] = set()
-        self._depth = 0
-        self._branches: dict[libcst.CSTNode, dict[libcst.If, tuple[str, bool]]] = {}
-        """For each node, the branches it is in, and whether each leaves the function at its end."""
-        self._inside: dict[libcst.If, tuple[str, bool]] = {}
+    def __init__(self, bodies: Iterable[libcst.CSTNode], waits: Collection[libcst.CSTNode]) -> None:
+        self._order = {node: now for now, node in enumerate(node for body in bodies for node in _finished(body))}
+        self._waited = [
+            now
+            for node, now in self._order.items()
+            if node in waits or isinstance(node, libcst.Yield) or getattr(node, "asynchronous", None) is not None
+        ]
+        self._loops = {node: self._time_of(node) for node in self._order if isinstance(node, LOOPS)}
+        """When each loop runs, the inner ones first."""
+        self._waited += [end for loop in self._loops.values() if self.waits_in(loop) for end in (loop[0], loop[-1])]
 
-    def repeats(self, place: Place) -> bool:
-        """Tell whether a place is in a loop or a comprehension."""
-        in_comprehension = any(isinstance(node, REPEATED) for node in place.within)
-        return in_comprehension or place.node in self._repeated
+    def _time_of(self, loop: libcst.CSTNode) -> range:
+        """Return when a loop does what it repeats: what a plain ``for`` goes through is there before."""
+        is_plain = isinstance(loop, libcst.For) and loop.asynchronous is None
+        first, *_ = nodes = [*_finished(loop.body if is_plain else loop)]  # type: ignore[attr-defined]
+        return range(self._order[first], self._order[nodes[-1]] + 1)
 
-    def run_both(self, one: Place, other: Place) -> bool:
-        """Tell whether one call of the function may run two places."""
-        nodes = sorted((node for node in (one.node, other.node) if node is not None), key=self._order.__getitem__)
-        if one.node is other.node or len(nodes) == 1:
+    def loop_around(self, place: Place) -> range | None:
+        """Return when the innermost loop or comprehension runs that repeats a place."""
+        for node, loop in self._loops.items():
+            is_inside = node in place.within or not isinstance(node, COMPREHENSIONS)
+            if is_inside and self._order.get(place.node) in loop:
+                return loop
+        return None
+
+    def waits_in(self, time: range) -> bool:
+        """Tell whether the function waits for something meanwhile, so that a thread cannot do all of it."""
+        return any(moment in time for moment in self._waited)
+
+    def is_one_stretch(self, one: Place, other: Place) -> bool:
+        """Tell whether a function gets from one of two places to the other without waiting in between."""
+        if one.node is other.node or None in {one.node, other.node}:
             return False
-        first, second = (self._branches[node] for node in nodes)
-        return not any(
-            second[test][0] != branch if test in second else leaves for test, (branch, leaves) in first.items()
-        )
-
-    def on_visit(self, node: libcst.CSTNode) -> bool:
-        self._order[node] = len(self._order)
-        self._branches[node] = dict(self._inside)
-        if self._depth:
-            self._repeated.add(node)
-        return super().on_visit(node)
-
-    def visit_For_body(self, node: libcst.For) -> None:  # noqa: ARG002
-        self._depth += 1
-
-    def leave_For_body(self, node: libcst.For) -> None:  # noqa: ARG002
-        self._depth -= 1
-
-    def visit_While_test(self, node: libcst.While) -> None:  # noqa: ARG002
-        self._depth += 1
-
-    def leave_While_test(self, node: libcst.While) -> None:  # noqa: ARG002
-        self._depth -= 1
-
-    def visit_While_body(self, node: libcst.While) -> None:  # noqa: ARG002
-        self._depth += 1
-
-    def leave_While_body(self, node: libcst.While) -> None:  # noqa: ARG002
-        self._depth -= 1
-
-    def visit_If_body(self, node: libcst.If) -> None:
-        self._inside[node] = "body", _leaves(node.body)
-
-    def leave_If_body(self, node: libcst.If) -> None:
-        del self._inside[node]
-
-    def visit_If_orelse(self, node: libcst.If) -> None:
-        self._inside[node] = "orelse", isinstance(node.orelse, libcst.Else) and _leaves(node.orelse.body)
-
-    def leave_If_orelse(self, node: libcst.If) -> None:
-        del self._inside[node]
+        first, last = sorted(self._order.get(place.node, 0) for place in (one, other))
+        return not self.waits_in(range(first, last + 1))
 
 
-def _leaves(block: libcst.BaseSuite) -> bool:
-    """Tell whether a block ends by leaving the function."""
-    last = block.body[-1]
-    statement = last.body[-1] if isinstance(last, libcst.SimpleStatementLine) else last
-    return isinstance(statement, libcst.Return | libcst.Raise)
+def _finished(node: libcst.CSTNode) -> Iterator[libcst.CSTNode]:
+    """Yield the nodes of a piece of code as they are over, without the functions defined in it."""
+    if not isinstance(node, libcst.FunctionDef):
+        for child in node.children:
+            yield from _finished(child)
+        yield node
