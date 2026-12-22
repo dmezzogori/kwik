@@ -273,6 +273,21 @@ def test_a_coroutine_that_a_variable_holds(tmp_path: Path) -> None:
         assert (awaited(a), a.blocked) == ([KWIK, "load()"], ())
 
 
+@pytest.mark.parametrize("options", ["", ".execution_options(a=1)"])
+def test_sync_code_on_an_object_whose_class_is_converted_already(tmp_path: Path, options: str) -> None:
+    """The annotation of the class says that the session is async, also before anything calls the method."""
+    repo = "class Repo:\n    def __init__(self, session: Session):\n        self.session = session\n"
+    repo += f"    def go(self):\n        c = self.session.connection(){options}\n        c.execute(1)\n"
+    first = source_analysis(tmp_path / "one", f"{repo}{ROUTE}Repo(session)\n    session.flush()\n")
+    root = copy_converted(first, tmp_path / "two")
+    path = root / "src/app/m.py"
+    path.write_text(f"{path.read_text()}@router.get('/later')\ndef later(session: Session):\n    Repo(session).go()\n")
+    a = analyse_(root)
+    assert names(a) == {"Repo.go", "later"}
+    assert awaited(a)[-2:] == ["c.execute(1)", "Repo(session).go()"]
+    assert a.blocked == ()
+
+
 def test_a_function_that_is_added_after_a_conversion(tmp_path: Path) -> None:
     """Its calls of what the first run converted are awaited in the second one."""
     first = source_analysis(tmp_path / "one", f"{READ}{ROUTE}read(session)\n")

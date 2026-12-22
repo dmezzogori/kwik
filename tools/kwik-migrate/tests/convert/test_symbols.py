@@ -1485,6 +1485,14 @@ def test_engines_and_connections(tmp_path: Path, statement: str, expected: str |
     assert local(project(tmp_path, {"src/app/m.py": source}), "app.m.f", "x") == expected
 
 
+def test_a_connection_in_code_that_is_written_for_a_sync_session(tmp_path: Path) -> None:
+    """A plain function has the connection, and not a coroutine: it is to be converted yet."""
+    source = "from sqlalchemy.ext.asyncio import AsyncSession\ndef f(s: AsyncSession):\n    x = s.connection()\n"
+    source += "    y = x.execution_options(a=1)\n"
+    s = project(tmp_path, {"src/app/m.py": source})
+    assert [local(s, "app.m.f", name) for name in "xy"] == [names.ASYNC_CONNECTION, names.ASYNC_CONNECTION]
+
+
 def test_the_factories_and_context_managers_are_rows_of_the_table() -> None:
     """The kwik names whose results are known are names of the API table."""
     assert {*names.FACTORY_RESULTS, *names.SESSION_CONTEXTS} <= Manifest.load().symbols.keys()

@@ -1363,7 +1363,11 @@ class Inference:
             if cls is not None and self._is_class(cls):
                 return cls
         if isinstance(call.func, libcst.Attribute):
-            result = self._method_result(call.func, scope, names.METHOD_RESULTS)
+            raw = self.raw_functions.get(scope)
+            # A plain function on an async session was written for a sync one, and takes what a coroutine gives for it.
+            is_plain = raw is not None and raw.node.asynchronous is None
+            results = names.METHOD_RESULTS | (names.AWAITED_RESULTS if is_plain else {})
+            result = self._method_result(call.func, scope, results)
             if result is not None:
                 return result
         return self._session_from(self._type(call.func, scope))
