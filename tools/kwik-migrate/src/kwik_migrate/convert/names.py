@@ -287,3 +287,16 @@ STORE_SESSION = "session"
 CELERY = "celery."
 TASK = "task"
 SHARED_TASK = "shared_task"
+
+RUN_BLOCKING = "kwik.concurrency.run_blocking"
+AFTER_COMMIT = "kwik.database.after_commit"
+BRIDGE_WAIT = "kwik.bridge.wait"
+THREADS = THREAD_OFFLOADS | THREAD_CONSUMERS | {RUN_BLOCKING, AFTER_COMMIT, "starlette.background.BackgroundTask"}
+"""What calls a plain function it is given in another thread, those of kwik 2.0 included."""
+READ_IN_THREAD = (
+    *(f"{package}.responses.StreamingResponse" for package in ("starlette", "fastapi")),
+    *(f"{package}.concurrency.iterate_in_threadpool" for package in ("starlette", "fastapi")),
+)
+"""What reads a plain generator it is given in another thread."""
+THREAD_METHODS = THREAD_CONSUMER_METHODS | {"add_task"}
+"""The methods that do; ``add_task`` is that of background tasks."""
