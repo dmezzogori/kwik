@@ -374,7 +374,14 @@ class _Outcome:
     def _find_split(self) -> dict[str, tuple[str, str]]:
         """Return the functions that both sides need, each with its root on either side."""
         facts, found = self.facts, {}
-        for name in self.wanted:
+        # What may be a sync session is no reason to convert a function, but the async side has an async one there too.
+        unsure = {
+            use.holder
+            for use in facts.uses.uses
+            if (use.is_mixed or use.is_untold) and use.is_of_session and use.place == "body" and not use.needs
+            if use.takes.isdisjoint(facts.pinned)
+        }
+        for name in self.wanted | unsure:
             stay = self.final.stays.get(name)
             if stay is not None and stay.kind == "sync" and name not in facts.kept and name in self.async_labels:
                 found[name] = (self.async_labels[name], stay.detail)

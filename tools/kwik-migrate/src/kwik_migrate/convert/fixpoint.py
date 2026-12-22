@@ -141,6 +141,7 @@ class Facts:
             if (found := frozenset(self.uses.decorators.of(symbols.functions[name]).idle))
         }
         """For each function that may be converted, the variants of its wrappers that do not run once it is."""
+        self._sort_uses()
         self.on_both_sides: frozenset[str] = frozenset()
         """The pinned functions that async code leads to as well, among those whose closures use what they are given."""
         self.leads_to = self._find_leads()
@@ -148,7 +149,6 @@ class Facts:
         self.leads_directly_to = self.calls_that(lambda _: True, with_threads=False, with_idle=False)
         """What each function calls in its own thread, whatever it passes."""
 
-        self._sort_uses()
         self.needed_by_wrappers = frozenset(
             name for name in self.wrapped if (name in self.idle and self._idle_awaits(name)) or self._given_awaits(name)
         )
@@ -260,11 +260,30 @@ class Facts:
         owners = frozenset().union(*taken) & self.pinned.keys()
         while True:
             leads = self.calls_that(self.in_loop, with_idle=False)
-            starts = {name: name for name in (*self.loop_starts, *self.forced)}
-            found = owners & nearest(starts, leads, without=self.apart).keys()
+            found = owners & self._reached_by_async(leads) if owners else frozenset()
             if found == self.on_both_sides:
                 return leads
             self.on_both_sides = frozenset(found)
+
+    def _reached_by_async(self, leads: Mapping[str, Sequence[str]]) -> set[str]:
+        """
+        Return what async code leads to, when all that can be converted is: also what no root leads to.
+
+        A function that awaits something, or calls one that does, runs in the event loop once it is converted.
+        """
+        starts, awaiting = {*self.loop_starts, *self.forced}, set(self.await_kwik)
+        while True:
+            pending = list(awaiting)
+            while pending:
+                name = pending.pop()
+                if name in self.symbols.functions and name not in starts | self.outside and name not in self.pinned:
+                    starts.add(name)
+                    pending += self.callers.get(name, ())
+            reached = set(nearest({name: name for name in starts}, leads, without=self.apart))
+            more = {name for name in reached if name in self.session_uses} - awaiting
+            if not more:
+                return reached
+            awaiting |= more
 
     def passes_parameter(self, edge: CallEdge) -> bool:
         """

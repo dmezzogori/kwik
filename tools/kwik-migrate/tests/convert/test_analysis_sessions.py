@@ -102,6 +102,20 @@ def test_a_closure_with_the_session_of_a_sync_function(tmp_path: Path, keyword: 
     assert "client.<locals>.override" not in retyped(a)
 
 
+def test_a_closure_of_a_function_that_converted_code_calls(tmp_path: Path) -> None:
+    """The code is on the async side also when no root is known to lead to it."""
+    source = "def held(session: Session):\n    def inner():\n        return session.scalar(1)\n    return inner\n"
+    source += "def go():\n    held(Session(eng))()\n"
+    for body in (KWIK, "session.flush()"):
+        used = f"def f(session: Session):\n    {body}\n    held(session)()\n"
+        used += f"def g(session: Session):\n    {KWIK}\n    f(session)\n"
+        a = source_analysis(tmp_path, f"{source}{used}")
+        assert "f" in names(a)
+        assert a.split_needed["app.m.held"][1] == "app.m.go"
+        assert ("session.scalar(1)", "CV020") in blocked(a)
+    assert source_analysis(tmp_path, f"{source}{used.replace(KWIK, '1')}").blocked == ()
+
+
 def test_a_closure_that_gives_its_session_to_an_untyped_function(tmp_path: Path) -> None:
     """That one has a sync session then, and an async one when both sides call the function around the closure."""
     source = (
@@ -152,6 +166,18 @@ def test_a_session_in_a_container(tmp_path: Path, body: str) -> None:
     """An item is what was put in it."""
     a = source_analysis(tmp_path, f"@router.get('/')\ndef route(session: Session, other: Session):\n    {body}\n")
     assert (awaited(a), a.blocked) == (["s.flush()"], ())
+
+
+@pytest.mark.parametrize("item", ["Session(eng)", "made()"])
+def test_a_container_with_other_items_in_a_function_of_both_sides(tmp_path: Path, item: str) -> None:
+    """The function needs a version for each side, although no ``await`` in it is certain."""
+    source = f"def use(session: Session):\n    for s in (session, {item}):\n        s.flush()\n{ROUTE}use(session)\n"
+    kept = "from app.m import use\ndef report(session):\n    use(session)\n"
+    a = source_analysis(tmp_path, source, kept=kept)
+    assert a.split_needed == {"app.m.use": ("app.m.route", "app.kept.report")}
+    assert (blocked(a), codes(a)) == ([("s.flush()", "CV020")], ["CV020"])
+    a = source_analysis(tmp_path, source.replace("use(session)\n", "session.info\n"), kept=kept)
+    assert (a.split_needed, a.blocked) == ({}, ())
 
 
 @pytest.mark.parametrize(

@@ -75,8 +75,9 @@ def test_the_place_that_calls_what_is_in_a_table(tmp_path: Path, call: str) -> N
 def test_a_table_in_an_attribute_or_in_another_module(tmp_path: Path) -> None:
     """The variable is followed to where it is read."""
     source = f"{LOAD}class K:\n    def __init__(self):\n        self.table = {{'a': load}}\n"
-    a = source_analysis(tmp_path, f"{source}    def run(self, name):\n        return self.table[name]()\n")
-    assert "`app.m.K.run` calls what is in it" in a.entries[0].message
+    for body in ("return self.table[name]()", "table = self.table\n        return table[name]()"):
+        a = source_analysis(tmp_path, f"{source}    def run(self, name):\n        {body}\n")
+        assert "`app.m.K.run` calls what is in it" in a.entries[0].message
     other = "from app.m import TABLE\nfrom app import m\ndef run(name):\n    {}[name]()\n"
     for name in ("TABLE", "m.TABLE"):
         a = source_analysis(tmp_path, f"{LOAD}TABLE = {{'a': load}}\n", other=other.format(name))
