@@ -11,7 +11,7 @@ from datetime import datetime  # noqa: TC003 - SQLAlchemy resolves the mapped an
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Request
-from sqlalchemy import DateTime, String, delete, func, select, update
+from sqlalchemy import DateTime, String, delete, func, select, text, update
 from sqlalchemy.orm import Mapped, mapped_column
 
 from kwik._next.applications import Kwik
@@ -31,10 +31,14 @@ API = "/api/v1"
 HEALTH_PATH = f"{API}/health"
 ROLES_PATH = f"{API}/roles"
 CRASH_PATH = f"{API}/crash"
+HELD_PATH = f"{API}/held"
+ASLEEP_PATH = f"{API}/asleep"
 CALLER_PATH = f"{API}/caller"
 CRASH = "the endpoint failed after its commit"
 HEALTHY = {"status": "ok"}
 ID_LENGTH = 100
+# A statement that runs far longer than any test waits.
+SLEEP = "SELECT pg_sleep(60)"
 
 router = APIRouter()
 
@@ -128,6 +132,27 @@ async def rename_role(role_id: int, name: str, session: Session) -> None:
 async def delete_role(role_id: int, session: Session) -> None:
     """Delete the role."""
     await session.execute(delete(Role).where(Role.id == role_id))
+
+
+@router.put("/roles/{role_id}/deactivation")
+async def deactivate_role(role_id: int, session: Session) -> None:
+    """Deactivate the role."""
+    await session.execute(update(Role).where(Role.id == role_id).values(is_active=False))
+
+
+@router.put("/held/{role_id}")
+async def rename_role_and_wait(request: Request, role_id: int, name: str, session: Session) -> None:
+    """Give the role another name, commit, call the state's `reached`, and wait for its `release` event."""
+    await session.execute(update(Role).where(Role.id == role_id).values(name=name))
+    await session.commit()
+    request.app.state.reached()
+    await request.app.state.release.wait()
+
+
+@router.get("/asleep")
+async def sleep_in_the_database(session: Session) -> None:
+    """Wait for a statement that does not end."""
+    await session.execute(text(SLEEP))
 
 
 @router.put("/crash/{role_id}")

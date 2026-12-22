@@ -11,12 +11,25 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import ForeignKey, String, delete, event, inspect, select, update
+from sqlalchemy import JSON, ForeignKey, String, delete, event, inspect, literal, select, update
 from sqlalchemy.exc import InvalidRequestError
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, selectinload, undefer
+from sqlalchemy.ext.mutable import MutableDict
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    Session,
+    mapped_column,
+    query_expression,
+    relationship,
+    selectinload,
+    undefer,
+    with_expression,
+    with_loader_criteria,
+)
 from sqlalchemy.orm.exc import DetachedInstanceError
 
 from kwik._next.testing import is_refresh
+from kwik._next.testing.client import fail_on_pending_changes
 from kwik._next.testing.refresh import refresh_held_objects
 from kwik.models import Permission, Role
 from tests._next import support
@@ -26,6 +39,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator
 
     from sqlalchemy.engine import ExecutionContext
+    from sqlalchemy.orm import ORMExecuteState
 
     from kwik.database import KwikAsyncSession
     from kwik.models import User
@@ -37,6 +51,7 @@ NOTES = "some notes"
 FIRST_ROOM = 1
 SECOND_ROOM = 2
 NUMBER = 7
+SCORE = 9
 OLD_PAGES = 100
 NEW_PAGES = 200
 SAVEPOINT_WORDS = ("SAVEPOINT", "RELEASE", "ROLLBACK")
@@ -54,6 +69,27 @@ class Cabinet(LocalBase):
     room: Mapped[int] = mapped_column(primary_key=True)
     number: Mapped[int] = mapped_column(primary_key=True)
     label: Mapped[str] = mapped_column(String(20))
+    score: Mapped[int] = query_expression()
+
+
+class Tag(LocalBase):
+    """A row that is nothing but its primary key."""
+
+    __tablename__ = "kwik_test_next_refresh_tag"
+
+    text: Mapped[str] = mapped_column(String(20), primary_key=True)
+
+
+class Document(LocalBase):
+    """A row with values that can be changed in place: one the mapping tracks and one it does not."""
+
+    __tablename__ = "kwik_test_next_refresh_document"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(String(20))
+    body: Mapped[str] = mapped_column(String(20), deferred=True)
+    tracked: Mapped[dict[str, str]] = mapped_column(MutableDict.as_mutable(JSON))
+    untracked: Mapped[dict[str, str]] = mapped_column(JSON)
 
 
 class Writer(LocalBase):
@@ -123,6 +159,24 @@ def statements(session: KwikAsyncSession) -> Generator[list[tuple[str, bool]], N
         yield recorded
     finally:
         event.remove(connection, "before_cursor_execute", record)
+
+
+@pytest.fixture
+def soft_delete() -> Generator[None, None, None]:
+    """Hide inactive roles, and writers named `NEW`, from every query, as an application with soft deletes does."""
+
+    def hide(state: ORMExecuteState) -> None:
+        if state.is_select and not state.is_column_load and not state.is_relationship_load:
+            state.statement = state.statement.options(
+                with_loader_criteria(Role, Role.is_active.is_(True)),
+                with_loader_criteria(Writer, Writer.name != NEW),
+            )
+
+    event.listen(Session, "do_orm_execute", hide)
+    try:
+        yield
+    finally:
+        event.remove(Session, "do_orm_execute", hide)
 
 
 @pytest.fixture
@@ -211,10 +265,122 @@ async def test_composite_primary_keys(session: KwikAsyncSession, app_session: Kw
 
 
 @pytest.mark.usefixtures("local_tables")
+async def test_the_key_stays_readable_when_the_row_was_nothing_else(
+    session: KwikAsyncSession, app_session: KwikAsyncSession
+) -> None:
+    """A class without other columns is refreshed and dropped like any other."""
+    kept, gone = Tag(text=OLD), Tag(text=NEW)
+    session.add_all([kept, gone])
+    await session.flush()
+    await app_session.execute(delete(Tag).where(Tag.text == NEW))
+    await app_session.commit()
+
+    await refresh_held_objects(session)
+
+    assert (kept.text, gone.text) == (OLD, NEW)
+    assert kept in session
+    assert gone not in session
+
+
+@pytest.mark.usefixtures("soft_delete")
+async def test_an_object_that_a_filter_hides_stays(
+    session: KwikAsyncSession,
+    app_session: KwikAsyncSession,
+    role: Role,
+    admin_user: User,
+    statements: list[tuple[str, bool]],
+) -> None:
+    """Its row exists, so its columns are current; only an object without a row leaves the session."""
+    gone = Role(name=OTHER, is_active=True, creator_user_id=admin_user.id)
+    session.add(gone)
+    await session.flush()
+    await session.refresh(role, ["users"])
+    await app_session.execute(update(Role).where(Role.id == role.id).values(is_active=False, name=NEW))
+    await app_session.execute(delete(Role).where(Role.id == gone.id))
+    await app_session.commit()
+    statements.clear()
+
+    await refresh_held_objects(session)
+
+    assert role in session
+    assert (role.is_active, role.name) == (False, NEW)
+    assert "users" in inspect(role).unloaded
+    assert gone not in session
+    assert [statement for statement, refresh in statements if not refresh] == []
+
+
+@pytest.mark.usefixtures("local_tables", "soft_delete")
+async def test_a_hidden_parent_leaves_its_children_as_they_are(
+    session: KwikAsyncSession, app_session: KwikAsyncSession
+) -> None:
+    """Reading a hidden object again does not expire the objects its relationships cascade to."""
+    work = Work(title=OLD)
+    writer = Writer(name=OLD, works=[work])
+    session.add(writer)
+    await session.flush()
+    await app_session.execute(update(Writer).values(name=NEW))
+    await app_session.commit()
+
+    await refresh_held_objects(session)
+
+    assert writer.name == NEW
+    assert work.title == OLD
+
+
+@pytest.mark.usefixtures("local_tables")
+async def test_the_value_of_a_query_expression_is_expired(session: KwikAsyncSession) -> None:
+    """It came with the options of the query that loaded it, which the refresh does not know."""
+    session.add(Cabinet(room=FIRST_ROOM, number=NUMBER, label=OLD))
+    await session.flush()
+    session.expunge_all()
+    statement = select(Cabinet).options(with_expression(Cabinet.score, literal(SCORE)))
+    cabinet = (await session.scalars(statement)).one()
+    assert cabinet.score == SCORE
+
+    await refresh_held_objects(session)
+
+    assert cabinet.score is None
+    assert cabinet.label == OLD
+
+
+@pytest.mark.usefixtures("local_tables")
+async def test_what_counts_as_a_change(session: KwikAsyncSession) -> None:
+    """An assignment counts when the old value is not loaded, or the mapping tracks the value itself."""
+    values = {"key": OLD}
+    document = Document(title=OLD, body=OLD, tracked=dict(values), untracked=dict(values))
+    session.add(document)
+    await session.flush()
+    session.expunge_all()
+    document = (await session.scalars(select(Document))).one()
+
+    document.title = OLD
+    document.untracked["key"] = NEW
+    fail_on_pending_changes(session)
+    await refresh_held_objects(session)
+    assert document.untracked == values
+
+    def assign_expired_title() -> None:
+        session.expire(document, ["title"])
+        document.title = OLD
+
+    def assign_deferred_body() -> None:
+        document.body = OLD
+
+    def assign_tracked_key() -> None:
+        document.tracked["key"] = OLD
+
+    for change in (assign_expired_title, assign_deferred_body, assign_tracked_key):
+        change()
+        with pytest.raises(pytest.fail.Exception, match="modified: Document"):
+            fail_on_pending_changes(session)
+        await session.flush()
+
+
+@pytest.mark.usefixtures("local_tables")
 async def test_joined_table_inheritance(
     session: KwikAsyncSession, app_session: KwikAsyncSession, statements: list[tuple[str, bool]]
 ) -> None:
-    """Columns of both tables are read again, with one statement for the base class and one for the subclass."""
+    """Columns of both tables are read again: a statement per class, and one more for the object without a row."""
     work = Work(title=OLD)
     novel = Novel(title=OLD, pages=OLD_PAGES)
     gone = Novel(title=OLD, pages=OLD_PAGES)
@@ -231,7 +397,7 @@ async def test_joined_table_inheritance(
 
     await refresh_held_objects(session)
 
-    assert [refresh for _, refresh in statements] == [True, True]
+    assert [refresh for _, refresh in statements] == [True] * len((Work, Novel, gone))
     assert work.title == NEW
     assert (novel.title, novel.pages) == (NEW, NEW_PAGES)
     assert (gone.id, gone.novel_id) == (gone_id, gone_id)

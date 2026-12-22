@@ -12,23 +12,30 @@ override has to keep, and what it can rely on:
 |---|---|---|
 | `postgres` | session | Needs `get_container_host_ip()` and `get_exposed_port(5432)`, which `settings` reads. |
 | `settings` | session | Settings of the test database. An override without `postgres` starts no container. |
-| `engine` | session | A pooled `AsyncEngine` on the worker's database. |
+| `engine` | session | A pooled `AsyncEngine` on the worker's database. An override adds its engine to the \
+`engine_registry` fixture, the set of the engines on that database. |
 | `kwik_schema` | session | Creates the tables on `engine`; an override may do nothing when they exist. |
 | `admin_user`, `regular_user` | session | Seeded once, idempotently; an override may return any committed user. |
 | `session` | function | Rolled back after the test; an override makes it with `rolled_back_session(engine)`. The \
-application gets sessions of its own on the same connection. |
-| `kwik_app` | session | Any `Kwik`. Its lifespan starts once per worker, for the first test whose `client` uses it. |
+application gets sessions of its own on the same connection, so `session.rollback()` after a request also undoes what \
+the application committed there, when `session` was in a transaction before the request. A statement of either fails \
+when it waits more than five seconds for a lock. |
+| `kwik_app` | session | Any `Kwik`. Its lifespan starts once per worker, for the first test whose `client` uses it, \
+and stops at the end of the test session, where it must leave no thread or task running. When directories have a \
+`kwik_app` each, what the later ones request may be torn down before that: a shutdown must not need it. |
 | `auth_store` | session | The store of the default `kwik_app`, which alone requests it; an application that overrides \
 `kwik_app` with a store of its own, or one it builds per request, ignores it. |
 | `client` | function | Binds the application's sessions to the test, fails the test for changes that are not flushed \
-before a request, reads the held objects again after it, and checks for what the test left running. An override \
-extends it by requesting `client`. |
+before a request, reads the held objects again after it, and checks for what the test left running. It sends one \
+request at a time; `concurrent_client` is for tests of concurrency. An override extends it by requesting `client`. |
 | `kwik_allowed_thread_prefixes` | session | `DEFAULT_ALLOWED_THREAD_PREFIXES` plus the prefixes of the application's \
 own threads; `client` reads it for each test. |
 | `sync_engine` | session | A sync engine on the worker's database, for code that stays sync. |
 | `sync_session` | function | A sync session on its own rolled-back connection of `sync_engine`; it does not see what \
 `session` flushed. |
-| `sibling_session` | function | A second session on the test's connection, entered with `async with`. |
+| `sibling_session` | function | A second session on the test's connection, entered once with `async with`. While it \
+is in a transaction a request is refused, and what others write is lost unless it commits: the test fails at the end \
+of the block when that happened. |
 | `client.sibling` | method | `client.sibling(client_address=...)`: a second client of the same application and test, \
 with another peer address. |
 """

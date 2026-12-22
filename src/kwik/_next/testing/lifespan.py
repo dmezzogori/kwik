@@ -39,6 +39,11 @@ class LifespanTask:
         self._started = asyncio.Event()
         self._stopping = asyncio.Event()
 
+    @property
+    def ended(self) -> bool:
+        """Whether the lifespan started and ended although `stop` was not called: `stop` raises what made it end."""
+        return self._task is not None and self._task.done()
+
     async def _run(self) -> None:
         """Enter the lifespan, signal that it started, hold it until `stop`, and leave it."""
         async with self._app.router.lifespan_context(self._app):

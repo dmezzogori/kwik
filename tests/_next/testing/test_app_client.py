@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING
 
 import anyio
@@ -205,6 +205,152 @@ async def test_every_lifespan_is_stopped_when_one_fails() -> None:
     with pytest.raises(ExceptionGroup) as raised:
         await registry.stop_all()
     assert [str(error) for error in raised.value.exceptions] == [f"fourth {FAILURE}", f"third {FAILURE}"]
+
+
+async def test_a_lifespan_that_crashed_fails_the_next_client(bind: Bind) -> None:
+    """A lifespan that ended after its startup is not running: the crash comes out once, and then it starts anew."""
+    events: list[str] = []
+    crash = asyncio.Event()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+        async def fail_when_told() -> None:
+            await crash.wait()
+            raise ValueError(FAILURE)
+
+        events.append(STARTUP)
+        async with anyio.create_task_group() as group:
+            group.start_soon(fail_when_told)
+            yield
+            group.cancel_scope.cancel()
+
+    app = FastAPI(lifespan=lifespan)
+    async with bind(app):
+        crash.set()
+        await asyncio.sleep(0.01)
+
+    with pytest.raises(ExceptionGroup) as raised:
+        async with bind(app):
+            pytest.fail("the client must not be given")
+    assert [str(error) for error in raised.value.exceptions] == [FAILURE]
+
+    crash.clear()
+    async with bind(app) as client:
+        assert client.app is app
+    assert events == [STARTUP, STARTUP]
+
+
+async def test_a_lifespan_that_ended_by_itself_starts_anew(bind: Bind) -> None:
+    """A lifespan that swallows its crash has ended all the same, and the next client needs a running one."""
+    events: list[str] = []
+    crash = asyncio.Event()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+        async def fail_when_told() -> None:
+            await crash.wait()
+            raise ValueError(FAILURE)
+
+        events.append(STARTUP)
+        with suppress(ExceptionGroup):
+            async with anyio.create_task_group() as group:
+                group.start_soon(fail_when_told)
+                yield
+                group.cancel_scope.cancel()
+
+    app = FastAPI(lifespan=lifespan)
+    async with bind(app):
+        crash.set()
+        await asyncio.sleep(0.01)
+    crash.clear()
+
+    async with bind(app):
+        assert events == [STARTUP, STARTUP]
+
+
+def app_leaking_a_thread(start_thread: Callable[[str], threading.Thread], name: str, when: str) -> FastAPI:
+    """Return an application that starts a thread at `when`, its startup or its shutdown, which outlives it."""
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+        if when == STARTUP:
+            start_thread(name)
+        yield
+        if when == SHUTDOWN:
+            start_thread(name)
+
+    return FastAPI(lifespan=lifespan)
+
+
+async def test_exit_reports_the_threads_of_every_app(start_thread: Callable[[str], threading.Thread]) -> None:
+    """Each application's leaked thread is reported, not only the first one found."""
+    registry = LifespanRegistry()
+    await registry.start(app_leaking_a_thread(start_thread, "leaky-first", STARTUP))
+    await registry.start(app_leaking_a_thread(start_thread, "leaky-second", SHUTDOWN))
+
+    with pytest.raises(ExceptionGroup) as raised:
+        await registry.stop_all()
+
+    messages = [str(error) for error in raised.value.exceptions]
+    assert any("leaky-first" in message for message in messages)
+    assert any("leaky-second" in message for message in messages)
+
+
+async def test_exit_reports_and_cancels_the_tasks_of_an_application() -> None:
+    """A task that the lifespan started, or one of its tasks did, must end with it."""
+    tasks: list[asyncio.Task[object]] = []
+
+    async def outlive_the_lifespan() -> None:
+        await asyncio.Event().wait()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+        tasks.append(asyncio.create_task(outlive_the_lifespan()))
+        yield
+
+    registry = LifespanRegistry()
+    await registry.start(FastAPI(lifespan=lifespan))
+
+    with pytest.raises(AssertionError, match="outlive_the_lifespan"):
+        await registry.stop_all()
+
+    assert tasks[0].cancelled()
+
+
+async def test_exit_waits_for_what_is_about_to_end() -> None:
+    """A task that the shutdown cancelled, without waiting for it, may take its last step after the lifespan."""
+    tasks: list[asyncio.Task[object]] = []
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+        async def end_slowly() -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.02)
+
+        tasks.append(asyncio.create_task(end_slowly()))
+        await asyncio.sleep(0)
+        yield
+        tasks[0].cancel()
+
+    registry = LifespanRegistry()
+    await registry.start(FastAPI(lifespan=lifespan))
+
+    await registry.stop_all()
+
+    assert tasks[0].done()
+
+
+async def test_exit_allows_the_threads_the_tests_of_the_application_allow(
+    bind: Bind, lifespans: LifespanRegistry, start_thread: Callable[[str], threading.Thread]
+) -> None:
+    """The prefixes a client was made with hold for the end of the application's lifespan too."""
+    app = app_leaking_a_thread(start_thread, THREAD_NAME, STARTUP)
+    async with bind(app, allowed_thread_prefixes=(*DEFAULT_ALLOWED_THREAD_PREFIXES, "kwik-test")):
+        pass
+
+    await lifespans.stop_all()
 
 
 async def test_what_a_test_changes_on_the_application_is_put_back(bind: Bind, settings: BaseKwikSettings) -> None:
@@ -444,6 +590,17 @@ def test_sync_session_does_not_wait_for_a_lock_for_ever(sync_session: Session, s
 
     with sync_engine.connect() as connection:
         assert connection.scalar(show) != LOCK_TIMEOUT
+
+
+async def test_session_does_not_wait_for_a_lock_for_ever(session: KwikAsyncSession, engine: AsyncEngine) -> None:
+    """A row that `sync_session` holds makes a statement fail after five seconds, the application's included."""
+    show = text("SHOW lock_timeout")
+    assert await session.scalar(show) == LOCK_TIMEOUT
+    await session.rollback()
+    assert await session.scalar(show) == LOCK_TIMEOUT
+
+    async with engine.connect() as connection:
+        assert await connection.scalar(show) != LOCK_TIMEOUT
 
 
 def test_sync_session_sees_the_seeded_users(

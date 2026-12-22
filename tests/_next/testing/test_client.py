@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
+import anyio
 import httpx2
 import pytest
-from sqlalchemy import select, update
+from fastapi import FastAPI
+from sqlalchemy import event, select, text, update
+from sqlalchemy.exc import PendingRollbackError, StatementError
+from sqlalchemy.orm import Session, with_loader_criteria
 from sqlalchemy.orm.exc import DetachedInstanceError
 
 from kwik._next.auth import InMemoryAuthSessionStore
@@ -16,18 +21,24 @@ from kwik._next.testing import IdentityAwareTestClient
 from kwik._next.testing.client import CLIENT_ADDRESS, KwikClient
 from kwik.models import Role
 from tests._next.testing.role_app import (
+    ASLEEP_PATH,
     CALLER_PATH,
     CRASH,
     CRASH_PATH,
     HEALTH_PATH,
     HEALTHY,
+    HELD_PATH,
     ROLES_PATH,
+    SLEEP,
     count_roles,
     role_application,
 )
 
 if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
+    from collections.abc import Awaitable, Callable, Generator
+
+    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+    from sqlalchemy.orm import ORMExecuteState
 
     from kwik._next.applications import Kwik
     from kwik.database import KwikAsyncSession
@@ -38,6 +49,11 @@ OLD = "kwik-test-client-old"
 NEW = "kwik-test-client-new"
 ADDED = "kwik-test-client-added"
 UNFLUSHED = "not flushed"
+OVERLAPPING = "concurrent_client"
+CALLBACK_FAILURE = "the callback failed"
+LONG_ENOUGH_SECONDS = 60
+# A refusal comes at once; past this many seconds a request was sent that should have been refused.
+REFUSED_WITHIN_SECONDS = 10
 OTHER_ADDRESS = ("10.0.0.2", 4242)
 HEADER = "x-test"
 ONE_ROLE = 1
@@ -58,6 +74,57 @@ async def role(session: KwikAsyncSession, admin_user: User) -> Role:
     session.add(role)
     await session.flush()
     return role
+
+
+async def cancelled_by_asyncio(send: Callable[[], Awaitable[object]], state: object) -> BaseException | None:
+    """Send a request that `asyncio.timeout` cancels when the application calls `reached`; return its error."""
+    loop = asyncio.get_running_loop()
+    timeout = asyncio.timeout(LONG_ENOUGH_SECONDS)
+    state.reached = lambda: loop.call_soon(timeout.reschedule, loop.time())
+
+    async def send_with_timeout() -> None:
+        async with timeout:
+            await send()
+
+    with pytest.raises(TimeoutError) as raised:
+        await send_with_timeout()
+    return raised.value.__cause__
+
+
+async def cancelled_by_anyio(send: Callable[[], Awaitable[object]], state: object) -> None:
+    """Send a request that `anyio.move_on_after` cancels when the application calls `reached`."""
+    with anyio.move_on_after(LONG_ENOUGH_SECONDS) as scope:
+        state.reached = lambda: setattr(scope, "deadline", anyio.current_time())
+        await send()
+        pytest.fail("the request was not cancelled")
+    assert scope.cancelled_caught
+
+
+@pytest.fixture
+def soft_delete() -> Generator[None, None, None]:
+    """Hide inactive roles from every query, as an application with soft deletes does."""
+
+    def hide(state: ORMExecuteState) -> None:
+        if state.is_select and not state.is_column_load and not state.is_relationship_load:
+            state.statement = state.statement.options(with_loader_criteria(Role, Role.is_active.is_(True)))
+
+    event.listen(Session, "do_orm_execute", hide)
+    try:
+        yield
+    finally:
+        event.remove(Session, "do_orm_execute", hide)
+
+
+@pytest.fixture
+async def end_backend(session: KwikAsyncSession, engine: AsyncEngine) -> Callable[[], Awaitable[None]]:
+    """Return a function that ends the server's side of the test's connection, where a statement may still run."""
+    backend = await session.scalar(text("SELECT pg_backend_pid()"))
+
+    async def end() -> None:
+        async with engine.connect() as connection:
+            await connection.execute(text("SELECT pg_terminate_backend(:backend)"), {"backend": backend})
+
+    return end
 
 
 @pytest.fixture
@@ -266,6 +333,61 @@ class TestRefreshAfterRequests:
 
         assert role.name == NEW
 
+    @pytest.mark.usefixtures("soft_delete")
+    async def test_a_soft_deleted_object_can_still_be_read(self, client: KwikClient, role: Role) -> None:
+        """A filter hides the row from every query, but it exists: the held object shows what the request did."""
+        await client.put(f"{ROLES_PATH}/{role.id}/deactivation")
+
+        assert role.is_active is False
+        assert role.name == OLD
+
+    @pytest.mark.parametrize("cancelled", [cancelled_by_asyncio, cancelled_by_anyio])
+    async def test_objects_are_current_after_a_cancelled_request(
+        self, client: KwikClient, session: KwikAsyncSession, role: Role, cancelled: Callable[..., Awaitable[object]]
+    ) -> None:
+        """What the application committed before the cancellation shows, and the callbacks ran."""
+        ran: list[bool] = []
+
+        async def callback(_session: AsyncSession) -> None:
+            ran.append(True)
+
+        client.after_request(callback)
+        client.app.state.release = asyncio.Event()
+
+        await cancelled(lambda: client.put(f"{HELD_PATH}/{role.id}", params={"name": NEW}), client.app.state)
+
+        assert role.name == NEW
+        assert ran == [True]
+        assert await count_roles(session, NEW) == ONE_ROLE
+        assert (await client.get(HEALTH_PATH)).json() == HEALTHY
+
+    @pytest.mark.parametrize("cancelled", [cancelled_by_asyncio, cancelled_by_anyio])
+    async def test_a_cancellation_inside_a_statement_leaves_no_stale_value(
+        self,
+        client: KwikClient,
+        session: KwikAsyncSession,
+        role: Role,
+        end_backend: Callable[[], Awaitable[None]],
+        cancelled: Callable[..., Awaitable[object]],
+    ) -> None:
+        """The connection is lost with the statement: the cancellation comes out, and held objects cannot be read."""
+
+        def reached(*arguments: object) -> None:
+            if arguments[2] == SLEEP:
+                client.app.state.reached()
+
+        event.listen(session.get_bind(), "before_cursor_execute", reached)
+        error = await cancelled(lambda: client.get(ASLEEP_PATH), client.app.state)
+        await end_backend()
+
+        if error is not None:
+            assert isinstance(error, asyncio.CancelledError)
+            assert "could not be read again" in "".join(error.__notes__)
+        with pytest.raises(PendingRollbackError):
+            _ = role.name
+        with pytest.raises(PendingRollbackError):
+            await session.scalar(select(Role.name))
+
     async def test_a_streamed_response_refreshes_too(self, client: KwikClient, role: Role) -> None:
         """`stream` goes the same way: the application has finished when the block is entered."""
         async with client.stream("PUT", f"{ROLES_PATH}/{role.id}", params={"name": NEW}) as response:
@@ -317,6 +439,35 @@ class TestAfterRequest:
 
         assert ran == [True]
 
+    async def test_a_failing_callback_does_not_hide_the_failure_of_the_application(
+        self, client: KwikClient, role: Role
+    ) -> None:
+        """The application's exception comes out, with the callback's as a note; no held value is stale."""
+
+        async def callback(_session: AsyncSession) -> None:
+            raise ValueError(CALLBACK_FAILURE)
+
+        client.after_request(callback)
+        with pytest.raises(RuntimeError, match=CRASH) as raised:
+            await client.put(f"{CRASH_PATH}/{role.id}", params={"name": NEW})
+
+        assert CALLBACK_FAILURE in "".join(raised.value.__notes__)
+        with pytest.raises(StatementError, match="MissingGreenlet"):
+            _ = role.name
+
+    async def test_the_failure_of_a_callback_comes_out_of_the_request(self, client: KwikClient, role: Role) -> None:
+        """When the application succeeded the callback's exception is the request's; no held value is stale."""
+
+        async def callback(_session: AsyncSession) -> None:
+            pytest.fail(CALLBACK_FAILURE)
+
+        client.after_request(callback)
+        with pytest.raises(pytest.fail.Exception, match=CALLBACK_FAILURE):
+            await client.put(f"{ROLES_PATH}/{role.id}", params={"name": NEW})
+
+        with pytest.raises(StatementError, match="MissingGreenlet"):
+            _ = role.name
+
     async def test_a_client_without_a_session_takes_no_callbacks(self, role_app: Kwik) -> None:
         """Without a session there is nothing to call them with; the registration says so."""
 
@@ -327,6 +478,73 @@ class TestAfterRequest:
             assert unbound.kwik_session is None
             with pytest.raises(RuntimeError, match="client fixture"):
                 unbound.after_request(callback)
+
+
+class TestOverlappingRequests:
+    """The requests of a test share its connection, so the client refuses one while another is running."""
+
+    async def test_a_second_request_is_refused_while_one_runs(
+        self, client: KwikClient, session: KwikAsyncSession, role: Role, regular_user: User
+    ) -> None:
+        """Also from a sibling and as a user; the first one is not disturbed, and the next one is sent."""
+        reached = asyncio.Event()
+        client.app.state.reached = reached.set
+        client.app.state.release = asyncio.Event()
+        sibling = client.sibling(client_address=OTHER_ADDRESS)
+        running = asyncio.create_task(client.put(f"{HELD_PATH}/{role.id}", params={"name": NEW}))
+        await reached.wait()
+
+        for send in (
+            lambda: client.get(HEALTH_PATH),
+            lambda: sibling.get(HEALTH_PATH),
+            lambda: IdentityAwareTestClient(client).get_as(regular_user, CALLER_PATH),
+        ):
+            with pytest.raises(pytest.fail.Exception, match=rf"(?s)PUT {HELD_PATH}.*{OVERLAPPING}"):
+                await asyncio.wait_for(send(), REFUSED_WITHIN_SECONDS)
+
+        client.app.state.release.set()
+        assert (await running).status_code == HTTPStatus.OK
+        assert role.name == NEW
+        assert (await sibling.get(HEALTH_PATH)).json() == HEALTHY
+        assert await count_roles(session, NEW) == ONE_ROLE
+
+    async def test_making_a_token_counts_as_a_request(
+        self, client: KwikClient, admin_user: User, regular_user: User
+    ) -> None:
+        """Two requests as users overlap when the token of the first is still being made."""
+        reached, release = asyncio.Event(), asyncio.Event()
+
+        class SlowStore(InMemoryAuthSessionStore):
+            async def create(self, session: object) -> None:
+                reached.set()
+                await release.wait()
+                await super().create(session)
+
+        client.app.state.auth_session_store = SlowStore()
+        identity_client = IdentityAwareTestClient(client)
+        running = asyncio.create_task(identity_client.get_as(admin_user, CALLER_PATH))
+        await reached.wait()
+
+        with pytest.raises(pytest.fail.Exception, match=OVERLAPPING):
+            await asyncio.wait_for(identity_client.get_as(regular_user, CALLER_PATH), REFUSED_WITHIN_SECONDS)
+
+        release.set()
+        assert (await running).status_code == HTTPStatus.OK
+
+    async def test_a_client_without_a_session_takes_overlapping_requests(self) -> None:
+        """Without a shared connection nothing speaks against them."""
+        app = FastAPI()
+        both = asyncio.Barrier(2)
+
+        @app.get("/both")
+        async def wait_for_the_other() -> None:
+            await both.wait()
+
+        async with KwikClient(app) as client:
+            requests = asyncio.gather(client.get("/both"), client.get("/both"))
+            responses = await asyncio.wait_for(requests, REFUSED_WITHIN_SECONDS)
+
+        assert [response.status_code for response in responses] == [HTTPStatus.OK] * 2
 
 
 class TestSibling:

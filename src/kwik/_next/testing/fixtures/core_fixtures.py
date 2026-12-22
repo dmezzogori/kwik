@@ -148,6 +148,9 @@ async def session(
 
     The seeded users are requested so every database test sees the same baseline, whichever fixtures it asks for and
     in whatever order the tests run on a worker.
+
+    The application's sessions share its connection. When this session is in a transaction, which its first statement
+    or flush begins, what a request commits is inside it, and `rollback` undoes that too.
     """
     async with rolled_back_session(engine) as session:
         yield session

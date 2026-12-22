@@ -13,10 +13,37 @@ from kwik._next.testing.refresh import is_refresh
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-    from sqlalchemy.engine import Connection, ExecutionContext
+    from sqlalchemy.engine import Connection, Engine, ExecutionContext
     from sqlalchemy.ext.asyncio import AsyncSession
 
 _TRANSACTION_CONTROL_PREFIXES = ("SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT")
+
+
+@contextmanager
+def captured_statements(bind: Connection | Engine) -> Generator[list[str], None, None]:
+    """
+    Yield the live list of the statements sent to `bind` while the block runs.
+
+    Those that are no queries of the application are left out: SAVEPOINT control, and the refresh statements.
+    """
+    statements: list[str] = []
+
+    def _capture(
+        _connection: Connection,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        context: ExecutionContext | None,
+        _executemany: bool,  # noqa: FBT001
+    ) -> None:
+        if not (is_refresh(context) or statement.lstrip().upper().startswith(_TRANSACTION_CONTROL_PREFIXES)):
+            statements.append(statement)
+
+    event.listen(bind, "before_cursor_execute", _capture)
+    try:
+        yield statements
+    finally:
+        event.remove(bind, "before_cursor_execute", _capture)
 
 
 @contextmanager
@@ -48,25 +75,9 @@ def assert_max_queries(target: AsyncSession | AsyncEngine, max_queries: int) -> 
             await crud_resources.get_multi(context=context)
 
     """
-    statements: list[str] = []
     bind = target.sync_engine if isinstance(target, AsyncEngine) else target.get_bind()
-
-    def _capture(
-        _connection: Connection,
-        _cursor: object,
-        statement: str,
-        _parameters: object,
-        context: ExecutionContext | None,
-        _executemany: bool,  # noqa: FBT001
-    ) -> None:
-        if not (is_refresh(context) or statement.lstrip().upper().startswith(_TRANSACTION_CONTROL_PREFIXES)):
-            statements.append(statement)
-
-    event.listen(bind, "before_cursor_execute", _capture)
-    try:
+    with captured_statements(bind) as statements:
         yield statements
-    finally:
-        event.remove(bind, "before_cursor_execute", _capture)
 
     if len(statements) > max_queries:
         formatted = "\n".join(f"  {i}. {stmt}" for i, stmt in enumerate(statements, 1))
@@ -74,4 +85,4 @@ def assert_max_queries(target: AsyncSession | AsyncEngine, max_queries: int) -> 
         raise AssertionError(msg)
 
 
-__all__ = ["assert_max_queries"]
+__all__ = ["assert_max_queries", "captured_statements"]

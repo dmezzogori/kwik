@@ -11,8 +11,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import event, inspect, select, tuple_
+from sqlalchemy.exc import InvalidRequestError
+from sqlalchemy.orm.attributes import set_committed_value
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from sqlalchemy.engine import ExecutionContext
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import Mapper, ORMExecuteState
@@ -21,6 +25,10 @@ if TYPE_CHECKING:
 REFRESH_OPTION = "kwik_refresh"
 
 _ORM_EXECUTE = "do_orm_execute"
+# The values of `relationship(lazy=...)` with which every load of an object loads the relationship too.
+_EAGER = frozenset({"joined", False, "selectin", "subquery", "immediate"})
+# What SQLAlchemy puts into the strategy key of an attribute made with `query_expression()`.
+_QUERY_EXPRESSION = ("query_expression", True)
 
 
 def is_refresh(context: ExecutionContext | None) -> bool:
@@ -36,13 +44,17 @@ async def refresh_held_objects(session: AsyncSession) -> None:
     """
     Read every object `session` holds again, in place, with one statement per mapped class.
 
-    Changes that are not flushed yet are flushed first, so none is lost. Then:
+    Changes that are not flushed yet are flushed first, so none that the session knows of is lost. It does not know of
+    a change inside a plain JSON value (one without ``MutableDict`` or the like): that is overwritten. Then:
 
     - The columns of each object are current.
     - A relationship or deferred column that was loaded is unloaded, and must be loaded again before it is read. A
       relationship that the mapping itself loads eagerly is loaded again, by statements of its own.
-    - An object whose row the statement does not find leaves the session: its primary key stays readable, and any other
-      attribute raises when read.
+    - A ``query_expression()`` attribute is expired: its value came with an option of a query, so it reads None until
+      such a query loads the object again.
+    - An object the statement does not find is read by a statement of its own. A filter that the application adds to
+      its queries, such as one for soft deletes, may hide a row that exists, and that object is current too. Without a
+      row it leaves the session: its primary key stays readable, and any other attribute raises when read.
 
     A class without objects in the session gets no statement.
     """
@@ -68,25 +80,57 @@ def _mark_as_refresh(state: ORMExecuteState) -> None:
 
 async def _refresh_instances(session: AsyncSession, mapper: Mapper[Any], instances: list[object]) -> None:
     """Read `instances`, all of the class of `mapper`, again, and drop those without a row from the session."""
-    key = [getattr(mapper.class_, mapper.get_property_by_column(column).key) for column in mapper.primary_key]
+    key = [getattr(mapper.class_, name) for name in _key_names(mapper)]
     identities = [inspect(instance).identity for instance in instances]
     matches = tuple_(*key).in_(identities) if len(key) > 1 else key[0].in_([value for (value,) in identities])
     statement = select(mapper.class_).where(matches).execution_options(populate_existing=True, kwik_refresh=True)
     # `unique`: a relationship the mapping loads with a join repeats its parent's row.
     found = {id(instance) for instance in (await session.scalars(statement)).unique()}
+    query_expressions = [
+        attribute.key for attribute in mapper.column_attrs if _QUERY_EXPRESSION in attribute.strategy_key
+    ]
     for instance in instances:
-        if id(instance) not in found:
-            _drop(session, mapper, instance)
+        if id(instance) in found:
+            _expire(session, instance, query_expressions)
+        else:
+            await _refresh_or_drop(session, mapper, instance)
 
 
-def _drop(session: AsyncSession, mapper: Mapper[Any], instance: object) -> None:
-    """Expire all but the primary key of `instance` and take it out of the session."""
+async def _refresh_or_drop(session: AsyncSession, mapper: Mapper[Any], instance: object) -> None:
+    """Read `instance`, which a query did not find, by its key alone, or take it out of the session without a row."""
     # A table joined for inheritance has a primary key of its own, which may be mapped under another name.
     key = {column for table in mapper.tables for column in table.primary_key} | set(mapper.primary_key)
-    columns = [attribute.key for attribute in mapper.column_attrs if key.isdisjoint(attribute.columns)]
-    # The relationships go first: `expunge` would follow the loaded ones to objects that still have their row.
-    session.expire(instance, [*columns, *mapper.relationships.keys()])
-    session.expunge(instance)
+    loaded = [
+        attribute.key
+        for attribute in mapper.column_attrs
+        if not (attribute.deferred or _QUERY_EXPRESSION in attribute.strategy_key) and key.isdisjoint(attribute.columns)
+    ]
+    loaded += [name for name, relationship in mapper.relationships.items() if relationship.lazy in _EAGER]
+    kept = {attribute.key for attribute in mapper.column_attrs if not key.isdisjoint(attribute.columns)}
+    # All relationships go first: `refresh` and `expunge` would follow the loaded ones to objects of their own.
+    _expire(session, instance, {*mapper.column_attrs.keys(), *mapper.relationships.keys()} - kept)
+    identity = inspect(instance).identity
+    try:
+        # A column load, which filters for queries leave alone. It names what the mapping loads: without names it would
+        # also load what the query that loaded the object did, and expire the key.
+        await session.refresh(instance, loaded or _key_names(mapper))
+    except InvalidRequestError:
+        # Only a class that has nothing but its key was read, and expired, by that key.
+        for name, value in zip(_key_names(mapper), identity, strict=True):
+            set_committed_value(instance, name, value)
+        session.expunge(instance)
+
+
+def _key_names(mapper: Mapper[Any]) -> list[str]:
+    """Return the names of the attributes that hold the primary key, in its order."""
+    return [mapper.get_property_by_column(column).key for column in mapper.primary_key]
+
+
+def _expire(session: AsyncSession, instance: object, names: Iterable[str]) -> None:
+    """Expire the attributes `names` of `instance`; no names mean none, not all as for `Session.expire`."""
+    names = list(names)
+    if names:
+        session.expire(instance, names)
 
 
 __all__ = ["REFRESH_OPTION", "is_refresh", "refresh_held_objects"]

@@ -32,16 +32,15 @@ from sqlalchemy import event, select
 from sqlalchemy.exc import UnboundExecutionError
 from sqlalchemy.orm import Session, joinedload, raiseload
 
-from kwik._next.testing import is_refresh
 from kwik._next.testing.fixtures.core_fixtures import _ADMIN_EMAIL, _TEST_DATABASE_PORTS
 from kwik._next.testing.lifespan import LifespanTask
+from kwik._next.testing.query_counting import captured_statements
 from kwik.models import ApiKey, User
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Generator
 
     from fastapi import FastAPI
-    from sqlalchemy.engine import Connection, ExecutionContext
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import ORMExecuteState
 
@@ -51,9 +50,6 @@ if TYPE_CHECKING:
 __all__ = ["count_statements", "inactive_user", "kwik_lazy_raise"]
 
 _ORM_EXECUTE = "do_orm_execute"
-_BEFORE_CURSOR_EXECUTE = "before_cursor_execute"
-# Transaction control the rolled-back `session` emits on its own, lazily and around each commit; not counted.
-_TRANSACTION_CONTROL_PREFIXES = ("SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT")
 INACTIVE_EMAIL = "inactive-user@example.com"
 INACTIVE_PASSWORD = "inactivepassword123"
 
@@ -126,25 +122,8 @@ def count_statements(session: KwikAsyncSession) -> Generator[Callable[[], int], 
     Refresh statements and SAVEPOINT control are left out. The application's sessions that `bind_app_sessions` puts
     on the same connection are counted too.
     """
-    connection = session.bind.sync_connection
-    statements: list[str] = []
-
-    def capture(
-        _connection: Connection,
-        _cursor: object,
-        statement: str,
-        _parameters: object,
-        context: ExecutionContext | None,
-        _executemany: bool,  # noqa: FBT001
-    ) -> None:
-        if not (is_refresh(context) or statement.lstrip().upper().startswith(_TRANSACTION_CONTROL_PREFIXES)):
-            statements.append(statement)
-
-    event.listen(connection, _BEFORE_CURSOR_EXECUTE, capture)
-    try:
+    with captured_statements(session.get_bind()) as statements:
         yield lambda: len(statements)
-    finally:
-        event.remove(connection, _BEFORE_CURSOR_EXECUTE, capture)
 
 
 @pytest.fixture

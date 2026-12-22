@@ -9,7 +9,8 @@ The application and client fixtures of the kwik testing plugin, and the sync and
 - `sibling_session`: a second async session on the test's connection.
 
 An application's lifespan runs once per worker: `LifespanRegistry` starts it for the first test whose `client` uses the
-application, and stops it at the end of the test session, while the tables still exist.
+application, and stops it at the end of the test session, while the tables still exist. A thread or task of the
+lifespan that still runs then is an error.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import asyncio
 import threading
 from contextlib import aclosing, asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import pytest
@@ -33,8 +35,9 @@ from kwik.testing._threads import DEFAULT_ALLOWED_THREAD_PREFIXES
 
 if TYPE_CHECKING:
     import weakref
-    from collections.abc import AsyncGenerator, Generator
+    from collections.abc import AsyncGenerator, Callable, Collection, Generator
     from contextlib import AbstractAsyncContextManager
+    from types import TracebackType
 
     from fastapi import FastAPI
     from sqlalchemy.engine import Engine
@@ -45,59 +48,136 @@ if TYPE_CHECKING:
     from kwik.models import User
     from kwik.settings import BaseKwikSettings
 
-# How long a thread or task that a test started may still take to end after the test, and how often that is checked,
-# in seconds. Only a test that left something running waits.
+# How long a thread or task may still take to end after the test or the lifespan it belongs to, and how often that is
+# checked, in seconds. Only what was left running is waited for.
 _LEAK_GRACE = 0.2
 _LEAK_POLL = 0.01
 
-# True in a lifespan started by a `LifespanRegistry`, and so in every task the lifespan starts, at any time.
-_in_lifespan: ContextVar[bool] = ContextVar("kwik_in_lifespan", default=False)
+
+@dataclass(eq=False)
+class _RunningLifespan:
+    """The lifespan of an application, the threads its startup and shutdown started, and the prefixes it may leave."""
+
+    task: LifespanTask
+    threads: set[threading.Thread] = field(default_factory=set)
+    allowed_thread_prefixes: set[str] = field(default_factory=set)
+
+    def leftovers(self) -> tuple[list[threading.Thread], list[asyncio.Task[object]]]:
+        """Return the threads and tasks of the lifespan that still run, but for the threads it may leave."""
+        allowed = tuple(self.allowed_thread_prefixes)
+        threads = [thread for thread in self.threads if thread.is_alive() and not thread.name.startswith(allowed)]
+        return threads, [task for task in asyncio.all_tasks() if task.get_context().get(_lifespan) is self]
+
+
+# The lifespan that a `LifespanRegistry` started and that this code is part of: set in the context of the lifespan's
+# task, and so in that of every task the lifespan starts, at any time.
+_lifespan: ContextVar[_RunningLifespan | None] = ContextVar("kwik_lifespan", default=None)
 
 
 class LifespanRegistry:
-    """
-    The running lifespan of every application the tests of a worker used, started on first use.
-
-    `threads` holds the threads that were started while a lifespan started.
-    """
+    """The running lifespan of every application the tests of a worker used, started on first use."""
 
     def __init__(self) -> None:
         """Create a registry without lifespans."""
-        self._lifespans: dict[FastAPI, LifespanTask] = {}
-        self.threads: set[threading.Thread] = set()
+        self._running: dict[FastAPI, _RunningLifespan] = {}
+        self._ended: list[_RunningLifespan] = []
 
-    async def start(self, app: FastAPI) -> None:
-        """Run the startup of `app`, unless its lifespan runs already; one that failed is tried again."""
-        if app in self._lifespans:
-            return
-        lifespan = LifespanTask(app)
-        before = set(threading.enumerate())
-        token = _in_lifespan.set(True)
-        try:
-            await lifespan.start()
-        finally:
-            _in_lifespan.reset(token)
-            self.threads |= set(threading.enumerate()) - before
-        self._lifespans[app] = lifespan
+    @property
+    def threads(self) -> set[threading.Thread]:
+        """The threads that were started while a lifespan started."""
+        return {thread for lifespan in (*self._running.values(), *self._ended) for thread in lifespan.threads}
+
+    async def start(
+        self, app: FastAPI, *, allowed_thread_prefixes: tuple[str, ...] = DEFAULT_ALLOWED_THREAD_PREFIXES
+    ) -> None:
+        """
+        Run the startup of `app`, unless its lifespan runs already; one that failed is tried again.
+
+        When the lifespan has crashed since its startup, the crash is raised, and the next call starts it anew. One
+        that ended without an exception is started anew at once.
+        Threads whose name starts with one of `allowed_thread_prefixes`, of this call or another one for `app`, may
+        outlive the lifespan.
+        """
+        running = self._running.get(app)
+        if running is not None and running.task.ended:
+            self._ended.append(self._running.pop(app))
+            await running.task.stop()
+            running = None
+        if running is None:
+            running = _RunningLifespan(LifespanTask(app))
+            token = _lifespan.set(running)
+            try:
+                with _started_threads(running.threads):
+                    await running.task.start()
+            except BaseException:
+                self._ended.append(running)
+                raise
+            finally:
+                _lifespan.reset(token)
+            self._running[app] = running
+        running.allowed_thread_prefixes.update(allowed_thread_prefixes)
 
     async def stop_all(self) -> None:
         """
-        Run every shutdown, the last started first, and forget the lifespans.
+        Run every shutdown, the last started first, and check that each lifespan left no thread or task running.
 
         Every lifespan is stopped, also when one fails. One failure is raised as it is, several in an `ExceptionGroup`.
+        A task that is left is cancelled.
         """
         errors: list[Exception] = []
-        while self._lifespans:
-            _, lifespan = self._lifespans.popitem()
+        while self._running:
+            _, running = self._running.popitem()
+            self._ended.append(running)
             try:
-                await lifespan.stop()
+                with _started_threads(running.threads):
+                    await running.task.stop()
             except Exception as error:  # noqa: BLE001 - every lifespan is stopped before the failures are raised
                 errors.append(error)
+        ended, self._ended = self._ended, []
+        await _wait_until(lambda: not any(any(lifespan.leftovers()) for lifespan in ended))
+        for lifespan in ended:
+            problems = await _describe_leftovers("the lifespan of the application", *lifespan.leftovers())
+            errors.extend(AssertionError(problem) for problem in problems)
         if len(errors) == 1:
             raise errors[0]
         if errors:
             msg = "stopping the lifespans of the applications failed"
             raise ExceptionGroup(msg, errors)
+
+
+@contextmanager
+def _started_threads(threads: set[threading.Thread]) -> Generator[None, None, None]:
+    """Add the threads that are started while the block runs to `threads`."""
+    before = set(threading.enumerate())
+    try:
+        yield
+    finally:
+        threads |= set(threading.enumerate()) - before
+
+
+async def _wait_until(condition: Callable[[], bool]) -> None:
+    """Return when `condition` holds, or after the grace period."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _LEAK_GRACE
+    while not condition() and loop.time() < deadline:  # noqa: ASYNC110 - threads and tasks have no common event
+        await asyncio.sleep(_LEAK_POLL)
+
+
+async def _describe_leftovers(
+    owner: str, threads: Collection[threading.Thread], tasks: Collection[asyncio.Task[object]]
+) -> list[str]:
+    """Describe the threads and tasks that `owner` left running, and cancel the tasks."""
+    problems: list[str] = []
+    if threads:
+        names = sorted(thread.name for thread in threads)
+        problems.append(f"{owner} started threads that are still running: {names}")
+    if tasks:
+        names = sorted(f"{task.get_name()} ({_coroutine_name(task)})" for task in tasks)
+        problems.append(f"{owner} started asyncio tasks that are still pending: {names}")
+        for task in tasks:
+            task.cancel()
+        await asyncio.wait(tasks, timeout=_LEAK_GRACE)
+    return problems
 
 
 class _LeakCheck:
@@ -116,26 +196,8 @@ class _LeakCheck:
 
     async def problems(self) -> list[str]:
         """Describe what the test left running after a short grace period, and cancel its tasks."""
-        await self._wait(_LEAK_GRACE)
-        problems: list[str] = []
-        threads, tasks = self._running_threads(), self._running_tasks()
-        if threads:
-            names = sorted(thread.name for thread in threads)
-            problems.append(f"the test started threads that are still running: {names}")
-        if tasks:
-            names = sorted(f"{task.get_name()} ({_coroutine_name(task)})" for task in tasks)
-            problems.append(f"the test started asyncio tasks that are still pending: {names}")
-            for task in tasks:
-                task.cancel()
-            await asyncio.wait(tasks, timeout=_LEAK_GRACE)
-        return problems
-
-    async def _wait(self, seconds: float) -> None:
-        """Return when nothing the test started runs any more, or after `seconds`."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + seconds
-        while (self._running_threads() or self._running_tasks()) and loop.time() < deadline:  # noqa: ASYNC110 - no event
-            await asyncio.sleep(_LEAK_POLL)
+        await _wait_until(lambda: not (self._running_threads() or self._running_tasks()))
+        return await _describe_leftovers("the test", self._running_threads(), self._running_tasks())
 
     def _running_threads(self) -> list[threading.Thread]:
         """Return the threads that count and are alive."""
@@ -149,11 +211,7 @@ class _LeakCheck:
     def _running_tasks(self) -> list[asyncio.Task[object]]:
         """Return the tasks that count and are not done."""
         known = self._tasks | {asyncio.current_task()}
-        return [
-            task
-            for task in asyncio.all_tasks()
-            if task not in known and not task.get_context().get(_in_lifespan, False)
-        ]
+        return [task for task in asyncio.all_tasks() if task not in known and task.get_context().get(_lifespan) is None]
 
 
 def _coroutine_name(task: asyncio.Task[object]) -> str:
@@ -208,7 +266,7 @@ async def bound_client(
     """
     # Before the sessions are bound: the startup sets a session factory of its own, and with that one in place the
     # commits of the application would be real.
-    await lifespans.start(app)
+    await lifespans.start(app, allowed_thread_prefixes=allowed_thread_prefixes)
     problems: list[str] = []
     leaks = _LeakCheck(lifespans, allowed_thread_prefixes)
     with _restored(app, problems):
@@ -225,7 +283,7 @@ async def _kwik_lifespans(
     kwik_schema: None,  # noqa: ARG001 - so that the lifespans stop before the tables are dropped
     engine_registry: weakref.WeakSet[Engine | AsyncEngine],  # noqa: ARG001 - it has the engines the lifespans create
 ) -> AsyncGenerator[LifespanRegistry, None]:
-    """Hold the lifespans of the worker's applications, and stop them at the end of the test session."""
+    """Hold the lifespans of the worker's applications; at the end of the test session, stop and check them."""
     lifespans = LifespanRegistry()
     try:
         yield lifespans
@@ -267,9 +325,12 @@ async def client(
     Yield a client of `kwik_app` whose requests run on the connection of the test's `session`.
 
     The application has sessions of its own there: the test sees what a request committed, and all of it is rolled back
-    with `session`. Before each request the test fails if `session` has changes that are not flushed; after each, the
-    objects `session` holds are read again. What the test changes on the application is put back afterwards, and the
-    test fails if it leaves dependency overrides, threads or asyncio tasks behind.
+    with `session`. Before each request the test fails if `session` has changes that are not flushed; after each, also
+    a failed or cancelled one, the objects `session` holds are read again. Requests cannot overlap, as they share the
+    connection. A cancellation inside a running statement leaves `session` unusable. `KwikClient` has the details.
+
+    What the test changes on the application is put back afterwards, and the test fails if it leaves dependency
+    overrides, threads or asyncio tasks behind.
     """
     async with bound_client(
         kwik_app.app,
@@ -310,12 +371,49 @@ def sync_session(
         yield session
 
 
+class _SiblingBlock:
+    """The block of `sibling_session`: `joined_session`, with an error of its own for a second entry."""
+
+    def __init__(self, session: KwikAsyncSession) -> None:
+        """Prepare a sibling of `session`."""
+        self._block = joined_session(session)
+        self._entered = False
+
+    async def __aenter__(self) -> KwikAsyncSession:
+        """Return the sibling."""
+        if self._entered:
+            msg = (
+                "sibling_session can be entered once per test: keep to one block, and commit or roll back the "
+                "session between its steps"
+            )
+            raise RuntimeError(msg)
+        self._entered = True
+        return await self._block.__aenter__()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool | None:
+        """Close the sibling."""
+        return await self._block.__aexit__(exc_type, exc_value, traceback)
+
+
 @pytest.fixture
 def sibling_session(session: KwikAsyncSession) -> AbstractAsyncContextManager[KwikAsyncSession]:
     """
     Return a second session on the test's connection: ``async with sibling_session as other:``.
 
     It sees what `session` flushed, as the application's sessions do, and what it commits is rolled back with the
-    test. The block can be entered once.
+    test. What it has not committed when the block ends is discarded. The block can be entered once.
+
+    The two sessions share one connection, so the transaction of `other`, which its first statement begins, holds all
+    that others write until it ends. Commit or roll back `other` before `session` writes and before a request:
+
+    - `client` refuses to send a request while `other` has changes or is in a transaction. After a request, the
+      objects `other` holds are read again like those of `session`.
+    - The test fails at the end of the block when `session` or the application wrote inside a transaction of `other`
+      that was not committed: that work is gone.
     """
-    return joined_session(session)
+    return _SiblingBlock(session)
