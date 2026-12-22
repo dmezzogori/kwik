@@ -53,7 +53,7 @@ def tasks_to_leave(
     found: dict[str, Problem] = {}
     for site in facts.graph.code.calls:
         task = site.caller.partition(f".{LOCALS}.")[0]
-        if task not in facts.split_tasks or task in found or not _has_session(site, facts):
+        if task not in facts.split_tasks or task in found or not _has_session(given_to(site.node), site.scope, facts):
             continue
         callees = facts.symbols.definitions_behind(site.node.func, site.scope)
         if not callees and not facts.symbols.classes_named(site.node.func, site.scope):
@@ -67,13 +67,13 @@ def tasks_to_leave(
     return found
 
 
-def _has_session(call: Site[libcst.Call], facts: Facts) -> bool:
-    """Tell whether a call passes an async session, or an object with one, or is made on such an object."""
+def _has_session(nodes: Iterable[libcst.BaseExpression], scope: Scope, facts: Facts) -> bool:
+    """Tell whether one of some expressions gives an async session, or an object with one."""
     origins, type_of = facts.symbols.origins, facts.symbols.type_of
     return any(
         value.state == State.ASYNC
-        for node in given_to(call.node)
-        for _, value in origins.sessions_in(origins.value(node, call.scope), type_of(node, call.scope))
+        for node in nodes
+        for _, value in origins.sessions_in(origins.value(node, scope), type_of(node, scope))
     )
 
 
@@ -81,7 +81,8 @@ def _await_what_they_have(callees: Sequence[RawFunction], facts: Facts) -> bool:
     """
     Tell whether ``async def`` functions, with all that they call, await the calls of what they do not know by name.
 
-    That is what a parameter or another variable has, an item, or an attribute of the object of a method.
+    That is what a parameter or another variable has, an item, an attribute of the object of a method, or one of another
+    object that is given a session: the function that it has may come from the task.
     """
     if not callees or any(raw.node.asynchronous is None for raw in callees):
         return False
@@ -91,7 +92,8 @@ def _await_what_they_have(callees: Sequence[RawFunction], facts: Facts) -> bool:
         func = call.func
         if isinstance(func, libcst.Attribute):
             is_own = isinstance(func.value, libcst.Name) and func.value.value == scope.self_name
-            is_held = is_own and not symbols.definitions_behind(func, scope)
+            is_given = symbols.resolve(func, scope) is None and _has_session([a.value for a in call.args], scope, facts)
+            is_held = (is_own or is_given) and not symbols.definitions_behind(func, scope)
         else:
             is_held = symbols.resolve(func, scope) is None
         if is_held and call not in facts.graph.code.awaited and call not in facts.uses.run_by:

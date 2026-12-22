@@ -602,6 +602,7 @@ GIVEN = (
     "def put(session: Session, n):\n    session.delete(n)\nclass Keep:\n    def __init__(self, session: Session):\n"
     "        self.session = session\n    def put(self, n):\n        self.session.delete(n)\n"
 )
+STEP = "class Step:\n    def __init__(self, run):\n        self.run = run\n"
 GETS_BOTH = {
     "a function": ("def load(session: Session, keep):\n    add(session)\n    keep(session, 1)\n", "load(db, put)"),
     "a function under another name": (
@@ -649,6 +650,17 @@ GETS_BOTH = {
             "    def run(self, session: Session):\n        add(session)\n        self.function(session, 1)\n"
         ),
         "Step(put).run(db)",
+    ),
+    "an object that has the function": (
+        f"{STEP}def load(session: Session, step):\n    add(session)\n    step.run(session, 1)\n",
+        "load(db, Step(put))",
+    ),
+    "a list of such objects": (
+        (
+            f"{STEP}def load(session: Session, steps):\n    add(session)\n    for one in steps:\n"
+            "        one.run(session, 1)\n"
+        ),
+        "load(db, [Step(put)])",
     ),
 }
 
