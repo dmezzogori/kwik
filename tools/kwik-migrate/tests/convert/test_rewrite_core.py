@@ -8,7 +8,7 @@ from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.pipeline import convert
 
 from .conftest import convert_snippet
-from .snippets import convert_module
+from .snippets import convert_files, convert_module
 
 HEADER = (
     "from kwik.crud import crud_users\n"
@@ -380,6 +380,56 @@ def test_loops(tmp_path: Path, call: str, expected: str) -> None:
     changed = convert_module(tmp_path, f"{header}def f(ctx):\n    y = {call}\n    return y\n{footer}")
     comment = "# all\n    " if "# all" in call else ""
     assert changed.partition("async def f(ctx):\n    ")[2].startswith(f"{comment}y = {expected}\n    return y\n")
+
+
+HELD = [
+    # what runs the coroutine is in sight
+    ("y = schedule(notify(1))", "y = schedule(notify(1))", []),
+    ("y = schedule(coro=give(ctx))", "y = schedule(coro=give(ctx))", []),
+    ("job = notify(1)\n    y = schedule(job)", "job = notify(1)\n    y = schedule(job)", []),
+    ("y = [schedule(job) for job in [notify(1)]]", "y = [schedule(job) for job in [notify(1)]]", []),
+    ("job = give(ctx)\n    y = asyncio.run(job)", "job = give(ctx)\n    y = await job", []),
+    # it goes out of sight
+    ("y = made(notify(1))", "y = made(notify(1))", ["CV011"]),
+    ("y = made(give(ctx))", "y = made(give(ctx))", ["CV011"]),
+    ("y = Box()\n    y.coro = notify(1)", "y = Box()\n    y.coro = notify(1)", ["CV011"]),
+    ("y = asyncio.run(made(notify(1)))", "y = await made(notify(1))", ["CV011"]),
+    # the result is needed, there or for the coroutine
+    ("y = str(notify(1)) + 'a'", "y = str(await notify(1)) + 'a'", []),
+    ("y = schedule(notify(load(ctx)))", "y = schedule(notify(await load(ctx)))", []),
+    ("y = made(notify(load(ctx)))", "y = made(notify(await load(ctx)))", ["CV011"]),
+    ("y = schedule(asyncio.to_thread(load, ctx))", "y = schedule(load(ctx))", []),
+    # a function that is a coroutine now gives what is still to be awaited
+    ("y = schedule(start(ctx))", "y = schedule(await start(ctx))", []),
+    ("y = asyncio.gather(start(ctx), give(ctx))", "y = asyncio.gather(await start(ctx), give(ctx))", []),
+    ("y = asyncio.gather(*[start(ctx)])", "y = asyncio.gather(*[await start(ctx)])", []),
+    ("job = start(ctx)\n    y = asyncio.run(job)", "job = await start(ctx)\n    y = await job", []),
+    ("y = asyncio.run(start(ctx))", "y = await (await start(ctx))", []),
+    (
+        "y = asyncio.run(main=start(ctx) if ctx else give(ctx))",
+        "y = await (await start(ctx) if ctx else give(ctx))",
+        [],
+    ),
+]
+
+
+@pytest.mark.parametrize(("body", "expected", "codes"), HELD)
+def test_a_coroutine_that_is_not_awaited_where_it_is_made(
+    tmp_path: Path, body: str, expected: str, codes: list[str]
+) -> None:
+    """No ``await`` stands before one that something else runs, or may run; the second is reported."""
+    header = (
+        f"import asyncio\nfrom vendor import made\n{USERS}print(asyncio)\n"
+        "async def notify(n):\n    return n\ndef schedule(coro):\n    return asyncio.create_task(coro)\n"
+        f"class Box:\n    coro = None\ndef load(ctx):\n    return {GET}\n"
+        f"def start(ctx):\n    {GET}\n    return schedule(notify(1))\n"
+        f"def give(ctx):\n    {GET}\n    return notify(1)\n"
+    )
+    source = f"{header}def f(ctx):\n    {GET}\n    {body}\n    return y\n"
+    project = convert_files(tmp_path, {"src/app/m.py": source})
+    changed = project.files["src/app/m.py"].partition("async def f(ctx):\n")[2]
+    assert changed == f"    await {GET}\n    {expected}\n    return y\n"
+    assert project.codes == codes
 
 
 THREAD = "await asyncio.to_thread(load,  # {}\n                                ctx)"
