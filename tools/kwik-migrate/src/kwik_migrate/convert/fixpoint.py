@@ -93,7 +93,7 @@ class Facts:
             name: reason for name, reason in find_sync_only(symbols, roots).items() if name not in self.forced
         }
         self.excluded = find_excluded(symbols) - self.forced
-        self.uses = find_uses(symbols, graph, store_sessions(symbols, self.stores), more)
+        self.uses = find_uses(symbols, graph, store_sessions(symbols, self.stores), more, self.excluded)
         self.kept = {name: reason for name, reason in roots.sync_roots.items() if name not in self.forced}
         """The sync roots."""
         self.wrapped = {
@@ -158,7 +158,7 @@ class Facts:
         self.session_needs: dict[str, list[frozenset[CallSite]]] = {}
         for use in self.uses.uses:
             self.by_holder.setdefault(use.holder, []).append(use)
-            if use.place != "body" or use.is_done or use.is_untold or use.runner is not None:
+            if use.place != "body" or use.is_done or use.is_untold or use.is_mixed or use.runner is not None:
                 continue
             if use.kind == "session":
                 self.session_needs.setdefault(use.holder, []).append(use.needs)

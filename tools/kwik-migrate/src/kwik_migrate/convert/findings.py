@@ -35,6 +35,7 @@ KEPT_SYNC = "it stays sync for `{}`, and is given an async session"
 GIVEN_SYNC = "it is given a sync session, and becomes a coroutine that needs an async one"
 SHARED = "it is on the side of code that stays sync, and async code uses the same engine or session factory"
 NEEDS_SYNC = "it needs a sync engine, connection or session, and gets an async one"
+MIXED = "the object is a sync one from one of its sources, and an async one from another"
 MANAGES = "it is a context manager that makes a sync session, which async code would have to be able to await"
 ENTRY_POINT = "`pyproject.toml` names it as a script or entry point, which calls it without awaiting it"
 KEPT = "in a function that the `keep_sync` setting keeps sync"
@@ -79,6 +80,10 @@ SPLIT = "split it by hand: an async version for the first and a sync one for the
 OWN_SYNC = "give it a sync engine or session of its own"
 FIX_TEST = "make the test async, with the fixtures of kwik, or test a function that stays sync with `sync_session`"
 GIVE_SYNC = "call it through `run_sync`: `await connection.run_sync(...)`, or `await session.run_sync(...)`"
+MAKE_ASYNC = (
+    "make it with `async_sessionmaker` or `kwik.database.create_async_session_factory`, or give it a sync engine"
+)
+SEPARATE = "make both async, or keep the code of the sync one apart"
 MANAGE_ASYNC = "make it an `@asynccontextmanager`, or use `kwik.database.async_session_scope`"
 AWAIT_IN_WRAPPER = "add an `async def` wrapper that awaits it, chosen with `inspect.iscoroutinefunction`"
 AWAIT_IT_THERE = "await it in the wrapper"

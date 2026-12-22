@@ -360,7 +360,7 @@ class _Outcome:
         needed: set[CallSite] = set()
         for use in self.facts.uses.uses:
             owner = use.code.owner
-            if use.is_untold or use.place == "run_sync" or not self._runs_async(owner):
+            if use.is_untold or use.is_mixed or use.place == "run_sync" or not self._runs_async(owner):
                 continue
             is_coroutine = use.kind == "kwik" or (use.kind == "project" and use.target in self.converted)
             sites = use.needs if use.kind == "session" else use.passes if is_coroutine else frozenset()
@@ -437,15 +437,18 @@ class _Outcome:
     def _block_special(self, use: Use) -> bool:
         """Record what an ``await`` would not make right wherever it is, and tell whether ``use`` is of that kind."""
         facts = self.facts
-        if use.kind == "consumer":
+        if use.kind in {"consumer", "maker"}:
             code, reason, key = self._finding(use.code.owner, use.holder, use, module=use.code.module)
             if code == "CV022":
                 code, reason, key = "CV030", findings.NEEDS_SYNC, ("", use.holder)
-            blocked = Blocked(use.site, use.target, use.holder, code, reason, use.within, fix=findings.GIVE_SYNC)
+            fix = findings.GIVE_SYNC if use.kind == "consumer" else findings.MAKE_ASYNC
+            blocked = Blocked(use.site, use.target, use.holder, code, reason, use.within, fix=fix)
             self._record(blocked, key)
         elif facts.is_sync_test_call(use):
             blocked = Blocked(use.site, use.target, use.holder, "CV054", findings.GIVEN_SYNC)
             self._record(blocked, ("test", use.holder))
+        elif use.is_mixed:
+            self._block(use.code, use.target, use.site, use=use, detail=findings.MIXED, fix=findings.SEPARATE)
         elif use.is_untold:
             self._block(use.code, use.target, use.site, use=use, detail=findings.UNTOLD, fix=findings.ANNOTATE)
         elif use.kind == "project" and facts.symbols.functions[use.target].is_generator:
@@ -472,7 +475,13 @@ class _Outcome:
         if use.kind == "loop":
             # In a function that is ``async def`` already, it fails today.
             return use.holder in self.final.inside and use.holder not in self.facts.asynchronous
-        if use.kind == "consumer" and not use.needs and getattr(use.code.owner, "is_async", False):
+        if use.is_mixed:
+            is_awaited = use.target not in self.facts.symbols.functions or use.target in self.converted
+            is_async = (
+                not use.needs.isdisjoint(self.rewritten) if use.needs else self._has_async_session(use.code.owner)
+            )
+            return is_awaited and is_async
+        if use.kind in {"consumer", "maker"} and not use.needs and getattr(use.code.owner, "is_async", False):
             return False  # it is given one that is async already
         return use.needs <= self.rewritten if use.needs else self._has_async_session(use.code.owner)
 

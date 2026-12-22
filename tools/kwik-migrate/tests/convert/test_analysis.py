@@ -1062,6 +1062,10 @@ def test_what_kwik_awaits_and_cannot_be_a_coroutine(tmp_path: Path, body: str) -
         "sqlalchemy.inspect(engine)",
         "MigrationContext.configure(session.connection())",
         "MigrationContext.configure(engine.connect())",
+        "Base.metadata.reflect(engine)",
+        "sqlalchemy.MetaData().reflect(bind=engine)",
+        "sqlalchemy.Table('x', Base.metadata, autoload_with=engine)",
+        "sqlalchemy.Table('x', Base.metadata, autoload_with=session.connection())",
     ],
 )
 def test_a_function_that_needs_a_sync_object(tmp_path: Path, use: str) -> None:
@@ -1075,6 +1079,106 @@ def test_a_function_that_needs_a_sync_object(tmp_path: Path, use: str) -> None:
     assert "run_sync" in (a.blocked[0].fix or "")
     a = source_analysis(tmp_path, f"class Row: ...\n{ROUTE}session.flush()\n    sqlalchemy.inspect(Row)\n")
     assert blocked(a) == []
+
+
+@pytest.mark.parametrize(
+    ("made", "use"),
+    [
+        ("Session(engine)", "Session"),
+        ("Session(bind=engine)", "Session"),
+        ("sessionmaker(engine)", "sessionmaker"),
+        ("sessionmaker(bind=engine)", "sessionmaker"),
+        ("sessionmaker[Session](bind=engine)", "sessionmaker"),
+        ("Own(engine)", "Own"),
+    ],
+)
+def test_a_session_made_by_hand_of_an_engine_that_becomes_async(tmp_path: Path, made: str, use: str) -> None:
+    """It stays sync, so it needs an engine of its own or an async factory."""
+    source = (
+        f"from sqlalchemy.orm import sessionmaker\nclass Own(Session): ...\nengine = create_engine(1)\nx = {made}\n"
+    )
+    a = source_analysis(tmp_path, source)
+    assert (a.blocked, a.factory_sites) == ((), {})
+    a = source_analysis(tmp_path, f"{source}{ROUTE}create_session(engine).flush()\n")
+    [item] = a.blocked
+    assert (text_at(a, item.site), item.code, item.target) == (made, "CV030", use)
+    assert "async_sessionmaker" in (item.fix or "")
+    assert "kwik.database.create_async_session_factory" in (item.fix or "")
+    assert (
+        blocked(source_analysis(tmp_path, f"{source.replace('create_engine(1)', 'eng')}{ROUTE}session.flush()\n")) == []
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "left"),
+    [
+        ("up(session.connection())", ["up(session.connection())"]),
+        ("up(conn=session.connection())", ["up(conn=session.connection())"]),
+        ("conn = session.connection()\n    up(conn)", ["up(conn)"]),
+        ("with engine.begin() as conn:\n        up(conn)", ["up(conn)"]),
+        ("K(session.connection())", ["K(session.connection())"]),
+        ("session.connection().run_sync(up)", []),
+        ("up(eng.connect())", []),
+        ("up(made())", []),
+    ],
+)
+def test_an_async_connection_given_to_code_on_a_sync_one(tmp_path: Path, body: str, left: list[str]) -> None:
+    """The function is left alone, and the call has to go through ``run_sync``."""
+    source = (
+        "engine = create_engine(1)\ndef up(conn: sqlalchemy.Connection):\n    conn.execute(1)\n"
+        "class K:\n    def __init__(self, conn: sqlalchemy.Connection): ...\n"
+    )
+    a = source_analysis(tmp_path, f"{source}{ROUTE}create_session(engine).flush()\n    {body}\n")
+    # What the function itself does with the connection is not reported.
+    found = [item for item in a.blocked if item.code is not None]
+    assert [(text_at(a, item.site), item.code) for item in found] == [(text, "CV030") for text in left]
+    assert all("run_sync" in (item.fix or "") for item in found)
+    assert "app.m.up" in a.excluded
+
+
+MIXED = (
+    "engine = create_engine(1)\ndef legacy() -> Session:\n    return Session(eng)\n"
+    "def make() -> Session:\n    return create_session(engine)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "left"),
+    [
+        ("s = legacy() if flag else make()\n    s.scalar(1)", ["s.scalar(1)"]),
+        ("(legacy() if flag else make()).flush()", ["(legacy() if flag else make()).flush()"]),
+        ("s = legacy()\n    if flag:\n        s = make()\n    s.flush()\n    s.flush()", ["s.flush()"] * 2),
+        ("s: Session = legacy() if flag else make()\n    s.scalar(1)", ["s.scalar(1)"]),
+        ("s = legacy() if flag else session\n    s.scalar(1)", ["s.scalar(1)"]),
+        ("with (legacy() if flag else make()) as s:\n        s.info", ["legacy() if flag else make()"]),
+        ("with (legacy() if flag else make()).begin():\n        pass", ["(legacy() if flag else make()).begin()"]),
+        ("read(legacy() if flag else make())", ["legacy() if flag else make()"]),
+        ("s = legacy() if flag else make()\n    crud_users.get(entity_id=1, context=s)", ["s"]),
+        ("s = legacy() if flag else make()\n    s.add(1)", []),
+        ("s = legacy() if flag else made()\n    s.scalar(1)", []),
+        ("s = legacy()\n    s.scalar(1)", []),
+    ],
+)
+def test_an_object_that_is_sync_or_async(tmp_path: Path, body: str, left: list[str]) -> None:
+    """When one of its sources is certainly sync and another becomes async, no ``await`` is right for both."""
+    source = (
+        f"{MIXED}{READ}@router.get('/')\ndef route(session: Session, flag):\n    make().flush()\n    read(session)\n"
+    )
+    a = source_analysis(tmp_path, f"{source}    {body}\n")
+    assert "route" in names(a)
+    assert blocked(a) == [
+        (text.removeprefix("(") if "with" in body and "begin" not in body else text, "CV022") for text in left
+    ]
+    assert codes(a) == ["CV022"] * bool(left)
+    assert not left or "`app.m.route`" in a.entries[0].message
+
+
+def test_an_object_that_may_be_sync_when_no_factory_is_rewritten(tmp_path: Path) -> None:
+    """Both sources stay sync, then."""
+    a = source_analysis(
+        tmp_path, f"{MIXED}@router.get('/')\ndef route(flag):\n    (legacy() if flag else make()).flush()\n"
+    )
+    assert (a.to_async, a.blocked) == (frozenset(), ())
 
 
 def test_a_context_manager_of_the_project_is_one_finding(tmp_path: Path) -> None:

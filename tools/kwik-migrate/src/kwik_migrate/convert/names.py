@@ -228,8 +228,12 @@ SYNC_OBJECT_FUNCTIONS = frozenset(
     }
 )
 """The functions that need a sync engine, connection or session, whatever they do with other objects."""
-SYNC_OBJECT_METHODS = frozenset({"create_all", "drop_all"})
+SYNC_OBJECT_METHODS = frozenset({"create_all", "drop_all", "reflect"})
 """The methods of the metadata of SQLAlchemy that do."""
+SYNC_OBJECT_KEYWORD = "autoload_with"
+"""The argument of ``Table``, and of what reads tables from a database, that does."""
+SYNC_MAKERS = (SESSION, SESSIONMAKER)
+"""The classes of SQLAlchemy, with those that derive from them, that make a sync session of whatever engine."""
 
 EVENT_DECORATOR = "sqlalchemy.event.listens_for"
 EVENT_LISTEN = "sqlalchemy.event.listen"
