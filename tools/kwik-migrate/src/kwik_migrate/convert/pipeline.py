@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from kwik_migrate.convert import purity, rewrite_core
 from kwik_migrate.convert.analysis import analyse
 from kwik_migrate.convert.roots import find_roots
 from kwik_migrate.convert.symbols import SymbolIndex
-from kwik_migrate.convert.transform import ModuleTransformer
+from kwik_migrate.convert.transform import LINE_END, ModuleTransformer
 from kwik_migrate.index import SRC_DIR, ProjectIndex
 from kwik_migrate.report import Entry
 
@@ -29,6 +29,12 @@ HOOKS: tuple[Callable[[ModuleContext], Hook], ...] = (rewrite_core.CoreRewrites,
 
 REPORTS: tuple[Callable[[Analysis, Config], list[Entry]], ...] = (rewrite_core.report,)
 """What adds entries without an edit: each reads the original source, and returns its entries in the order of it."""
+
+CORRECT_IT = (
+    "other files expect the converted version of this one: correct it, restore the other files, and convert the "
+    "project again"
+)
+"""What to do about a file that was not converted: once the others are, a second run finds no call to await in it."""
 
 
 @dataclass(frozen=True)
@@ -60,7 +66,7 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
     analysis = analyse(symbols, find_roots(symbols, config, manifest), config, manifest)
     analysis, entries = purity.with_pure_dependencies(analysis, config)
     entries += [
-        *index.parse_errors,
+        *(replace(error, fix=CORRECT_IT, severity="edit") for error in index.parse_errors),
         *analysis.entries,
         *(found for report in REPORTS for found in report(analysis, config)),
     ]
@@ -73,7 +79,9 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
                 _check(module, source)
         except Exception as exc:  # noqa: BLE001 - whatever fails here is about this file alone
             reason = " ".join(f"{type(exc).__name__}: {exc}".split())
-            entries.append(Entry("PARSE", module.path, 1, f"the file was not converted: {reason}"))
+            entries[:] = [one for one in entries if (one.path, one.code) != (module.path, "CV001")]
+            message = f"the file was not converted: {reason}"
+            entries.append(Entry("PARSE", module.path, 1, message, CORRECT_IT, severity="edit"))
             continue
         entries += transformer.context.entries
         if source != module.code:
@@ -91,4 +99,10 @@ def _check(module: ModuleInfo, source: str) -> None:
         raise ValueError(msg)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # what the source has of them, it had before
-        compile(source, "the new source", "exec", dont_inherit=True)
+        try:
+            compile(source, "the new source", "exec", dont_inherit=True)
+        except SyntaxError as exc:
+            number = exc.lineno or 1
+            line = "".join(LINE_END.split(source)[number - 1 : number]).strip()
+            msg = f"{exc.msg}, in the line `{line}`"
+            raise SyntaxError(msg) from exc

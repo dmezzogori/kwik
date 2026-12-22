@@ -87,6 +87,8 @@ class ModuleContext:
         self.functions_converted = 0
         self.awaits_inserted = 0
         self._entered: set[libcst.WithItem] = set()
+        self._sorted: set[libcst.WithItem] = set()
+        """The items of the statements that the core has left."""
         self._lines: list[str] | None = None
 
     def at(self, original: libcst.CSTNode) -> CallSite:
@@ -97,13 +99,23 @@ class ModuleContext:
         """
         Have an original item entered with ``async with``, as those that the analysis lists.
 
-        A hook asks for it in ``visit_With``: the core sorts the items out when it leaves the statement.
+        A hook asks for it in ``visit_With``: the core sorts the items out when it leaves the statement, and it is a
+        ``RuntimeError`` to ask later.
         """
+        if item in self._sorted:
+            place = f"{self.module.name}, line {self.at(item).line}"
+            message = f"it is too late to enter an item with `async with` ({place}): ask for it in `visit_With`"
+            raise RuntimeError(message)
         self._entered.add(item)
 
     def is_entered(self, item: libcst.WithItem) -> bool:
         """Tell whether an original item is entered with ``async with``."""
         return item in self._entered or self.at(item.item) in self.analysis.enter_sites
+
+    def sort_out(self, node: libcst.With) -> list[bool]:
+        """Return which items of an original statement are entered with ``async with``, now that the core leaves it."""
+        self._sorted.update(node.items)
+        return [self.is_entered(item) for item in node.items]
 
     def _is_beside_a_word(self, original: libcst.CSTNode) -> bool:
         """Tell whether a word touches an original node, as in ``return(a or b).load()if c else d``."""
@@ -123,14 +135,16 @@ class ModuleContext:
         """
         Return ``await`` before a call, or before the ``value`` that takes its place.
 
-        It has the parentheses of the call, or new ones where the code around it needs them. A call that an earlier
-        hook awaits stays as it is.
+        It has the parentheses of the call, or new ones where the code around it needs them. The ``await`` of an
+        earlier hook stays as it is, before the ``value`` if there is one.
         """
-        if isinstance(updated, libcst.Await):
+        if isinstance(updated, libcst.Await) and value is None:
             return updated
         value = updated.with_changes(lpar=[], rpar=[]) if value is None else value
         if not isinstance(value, PRIMARIES) and not value.lpar:
             value = value.with_changes(lpar=[OPEN], rpar=[CLOSE])
+        if isinstance(updated, libcst.Await):
+            return updated.with_changes(expression=value)
         lpar, rpar = updated.lpar, updated.rpar
         if not lpar and (isinstance(self.parents[-1], OPERATORS) or self._is_beside_a_word(original)):
             lpar, rpar = [OPEN], [CLOSE]

@@ -21,6 +21,10 @@ CALL = "crud_users.get(entity_id=1, context=ctx)"
 LOAD = f"def load(ctx):\n    return {CALL}\n"
 LOADED = f"async def load(ctx):\n    return await {CALL}\n"
 ROOTS = '[tool.kwik-migrate]\nasync_roots = ["app.m"]\n'
+CORRECT_IT = (
+    "other files expect the converted version of this one: correct it, restore the other files, and convert the "
+    "project again"
+)
 
 
 def rewritten(tmp_path: Path, source: str, *hooks: type[Hook]) -> tuple[str, ModuleTransformer]:
@@ -111,6 +115,20 @@ def test_an_await_that_is_there(tmp_path: Path) -> None:
     assert transformer.stats == FileStats(functions_converted=1, awaits_inserted=1)
 
 
+@pytest.mark.parametrize(("value", "expected"), [("other", "await other"), ("a or b", "await (a or b)")])
+def test_another_value_for_an_await_that_is_there(tmp_path: Path, value: str, expected: str) -> None:
+    """It takes the place of the call, and the parentheses around the ``await`` stay."""
+
+    class Replaces(Hook):
+        def leave_Call(self, original: libcst.Call, updated: libcst.BaseExpression) -> libcst.BaseExpression:  # noqa: N802
+            return self.context.awaited(original, updated, libcst.parse_expression(value))
+
+    source = f"{USERS}def load(ctx):\n    return {CALL}.name\n"
+    changed, transformer = rewritten(tmp_path, source, CoreRewrites, Replaces)
+    assert changed == f"async def load(ctx):\n    return ({expected}).name\n"
+    assert transformer.stats == FileStats(functions_converted=1, awaits_inserted=1)
+
+
 class _Enters(Hook):
     """Enters what ``pool()`` gives with ``async with``, which no table of the analysis asks for."""
 
@@ -142,6 +160,26 @@ def test_an_item_that_a_hook_enters(tmp_path: Path, block: str, expected: str, h
     changed, _ = rewritten(tmp_path, f"{header}async def f():\n    {block}\n", *hooks)
     assert changed.partition("async def f():\n    ")[2] == f"{expected}\n"
     compile(changed, "m", "exec")
+
+
+class _EntersLate(_Enters):
+    """Asks for it when the statement is left."""
+
+    def visit_With(self, node: libcst.With) -> None:  # noqa: N802
+        """Do nothing yet."""
+
+    def leave_With(self, original: libcst.With, updated: libcst.With) -> libcst.With:  # noqa: N802
+        """Name the items."""
+        super().visit_With(original)
+        return updated
+
+
+def test_an_item_that_a_hook_enters_too_late(tmp_path: Path) -> None:
+    """Once the core has sorted the items out, the error says where to ask; a hook before the core is in time."""
+    source = "from vendor import pool\nasync def f():\n    with pool():\n        pass\n"
+    with pytest.raises(RuntimeError, match=r"app\.m, line 3.*`visit_With`"):
+        rewritten(tmp_path, source, CoreRewrites, _EntersLate)
+    assert "async with pool()" in rewritten(tmp_path, source, _EntersLate, CoreRewrites)[0]
 
 
 class _Removes(Hook):
@@ -224,6 +262,7 @@ def test_what_a_conversion_gives(tmp_path: Path) -> None:
         "test_m.py": FileStats(functions_converted=1, awaits_inserted=1),
     }
     assert [(entry.code, entry.path.name) for entry in done.entries] == [("PARSE", "broken.py"), ("CV023", "m.py")]
+    assert (done.entries[0].severity, done.entries[0].fix) == ("edit", CORRECT_IT)
     assert "async def test_load():\n    assert await load(1)\n" in done.files["tests/test_m.py"]
 
 
@@ -302,7 +341,7 @@ class _Breaks(Hook):
     [
         ("invalid", "CSTValidationError: Cannot have left paren without right paren"),
         ("unreadable", "SyntaxError: unterminated string literal"),
-        ("misplaced", "SyntaxError: 'await' outside function"),
+        ("misplaced", "SyntaxError: 'await' outside function, in the line `await sleep()`"),
         ("failing", "LookupError: no such name"),
     ],
 )
@@ -311,13 +350,14 @@ def test_a_file_that_cannot_be_converted(
 ) -> None:
     """It stays as it is and has one entry, also when it had others from the hooks; the other files are converted."""
     monkeypatch.setattr(pipeline, "HOOKS", (CoreRewrites, _Sleeps, _Breaks))
-    broken = f"{USERS}from vendor import pause\npause()\n{LOAD}{name}\n"
+    page = "from fastapi import Depends\ndef page():\n    return 1\ndef g(x=Depends(page)): ...\n"
+    broken = f"{USERS}from vendor import pause\npause()\n{LOAD}{page}{name}\n"
     files = {"src/app/m.py": f"{USERS}{LOAD}", "src/app/a.py": broken, "src/app/z.py": f"{USERS}{LOAD}"}
     write_files(tmp_path, files | {"pyproject.toml": ROOTS})
     result = convert(tmp_path, Config.load(tmp_path), Manifest.load())
     assert [path.name for path in result.sources] == [path.name for path in result.stats] == ["m.py", "z.py"]
     [entry] = [entry for entry in result.entries if entry.path.name == "a.py"]
-    assert (entry.code, entry.line) == ("PARSE", 1)
+    assert (entry.code, entry.line, entry.severity, entry.fix) == ("PARSE", 1, "edit", CORRECT_IT)
     assert entry.message.startswith("the file was not converted: ")
     assert reason in entry.message
     assert "\n" not in entry.message

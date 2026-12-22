@@ -276,7 +276,7 @@ class CoreRewrites(Hook):
         before it, so that an item still sees the names of those before.
         """
         updated = self._commented(original, updated)
-        kinds = [self.context.is_entered(item) for item in original.items]
+        kinds = self.context.sort_out(original)
         if not any(kinds):
             return updated
         places = [(kind, [place for place, _ in group]) for kind, group in groupby(enumerate(kinds), itemgetter(1))]
