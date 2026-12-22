@@ -71,7 +71,7 @@ async def rolled_back_session(engine: AsyncEngine) -> AsyncGenerator[KwikAsyncSe
             await connection.close()
 
 
-def joined_session_factory(session: AsyncSession) -> async_sessionmaker[KwikAsyncSession]:
+def joined_session_factory(session: AsyncSession, *, needed_by: str) -> async_sessionmaker[KwikAsyncSession]:
     """
     Return a factory of sessions that join the connection of `session`, a session from `rolled_back_session`.
 
@@ -80,18 +80,18 @@ def joined_session_factory(session: AsyncSession) -> async_sessionmaker[KwikAsyn
     Raises
     ------
     ValueError
-        When `session` was not made by `rolled_back_session`.
+        When `session` was not made by `rolled_back_session`. The message says what needed it, `needed_by`.
 
     """
     connection = session.info.get(_CONNECTION_KEY)
     if connection is None:
-        msg = "the session was not made by rolled_back_session, which records the connection for other sessions to join"
+        msg = f"{needed_by} needs a session made by rolled_back_session, which records the connection to join"
         raise ValueError(msg)
     return async_sessionmaker(
         bind=connection,
         class_=KwikAsyncSession,
         expire_on_commit=False,
-        join_transaction_mode="create_savepoint",
+        join_transaction_mode=_JOIN_MODE,
     )
 
 
@@ -110,7 +110,7 @@ async def bind_app_sessions(app: FastAPI, session: AsyncSession) -> AsyncGenerat
         When `session` was not made by `rolled_back_session`.
 
     """
-    factory = _joining_factory(session, needed_by="bind_app_sessions")
+    factory = joined_session_factory(session, needed_by="bind_app_sessions")
     previous = getattr(app.state, "SessionLocal", _MISSING)
     app.state.SessionLocal = factory
     try:
@@ -137,24 +137,10 @@ async def joined_session(session: AsyncSession) -> AsyncGenerator[KwikAsyncSessi
         When `session` was not made by `rolled_back_session`.
 
     """
-    sibling = _joining_factory(session, needed_by="a sibling session")()
+    sibling = joined_session_factory(session, needed_by="a sibling session")()
     with open_sibling(session, sibling):
         async with async_session_scope(session=sibling):
             yield sibling
-
-
-def _joining_factory(session: AsyncSession, *, needed_by: str) -> async_sessionmaker[KwikAsyncSession]:
-    """Return a factory of sessions that join the connection of `session`, made by `rolled_back_session`."""
-    connection = session.info.get(_CONNECTION_KEY)
-    if connection is None:
-        msg = f"{needed_by} needs a session made by rolled_back_session, which records the connection to join"
-        raise ValueError(msg)
-    return async_sessionmaker(
-        bind=connection,
-        class_=KwikAsyncSession,
-        expire_on_commit=False,
-        join_transaction_mode=_JOIN_MODE,
-    )
 
 
 @contextmanager

@@ -36,6 +36,7 @@ own threads; `client` reads it for each test. |
 `session` flushed. |
 | `sibling_session` | function | A second session on the test's connection, entered once with `async with`. While it \
 is in a transaction, the test fails at once when it sends a request or uses `session` on the connection. |
+| `task_runner` | function | Puts the transactions of every `AsyncRunner` on the test's connection. |
 | `client.sibling` | method | `client.sibling(client_address=...)`: a second client of the same application and test, \
 with another peer address. |
 """

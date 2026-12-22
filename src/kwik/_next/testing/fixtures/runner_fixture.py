@@ -40,5 +40,5 @@ def task_runner(session: KwikAsyncSession) -> Generator[None, None, None]:
     - A thread that the test starts without its context, as ``threading.Thread`` does, does not see the fixture. There
       `transaction` raises ``RuntimeError``, since it would commit for real.
     """
-    with _override_transactions(joined_session_factory(session)):
+    with _override_transactions(joined_session_factory(session, needed_by="task_runner")):
         yield
