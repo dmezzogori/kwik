@@ -44,6 +44,8 @@ ERRORS = frozenset(
     for name, value in vars(builtins).items()
     if isinstance(value, type) and issubclass(value, BaseException)
 ) | {"fastapi.HTTPException", "fastapi.exceptions.HTTPException", "starlette.exceptions.HTTPException"}
+STATUS_CODES = frozenset({"fastapi.status", "starlette.status"})
+"""The modules outside the project whose names are known: all of them are numbers."""
 OF_PLAIN = (
     *(libcst.BaseNumber, libcst.SimpleString, libcst.ConcatenatedString, libcst.FormattedString, libcst.Ellipsis),
     *(libcst.UnaryOperation, libcst.BinaryOperation, libcst.Comparison, libcst.Subscript, libcst.Set),
@@ -184,6 +186,11 @@ class _Code:
             case libcst.Name(value=name):  # a variable of the module, which has no path when it has several values
                 path = self._symbols.lookup(name, self._scope)
                 return not plain and (path is None or bool(self._symbols.variable_bindings(path)))
+            case libcst.Attribute(value=holder):  # the same of another module, by its name there
+                module = self._symbols.resolve(holder, self._scope)
+                path = self._symbols.resolve(node, self._scope)
+                is_variable = module in self._symbols.index.modules and bool(self._symbols.variable_bindings(path))
+                return module in STATUS_CODES or (is_variable and not plain)
             case libcst.Tuple() | libcst.List():
                 return all(self._reads(part, plain=plain) for part in _parts(node))
             case libcst.Dict(elements=items) if all(isinstance(item, libcst.DictElement) for item in items):

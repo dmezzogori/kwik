@@ -421,6 +421,55 @@ def test_a_name_of_the_module(tmp_path: Path, value: str, star: str, expected: b
     assert is_pure(symbols.functions["app.m.f"], symbols, symbols.manifest, Config.load(tmp_path)) is expected
 
 
+LIMITS = {
+    "src/app/base.py": "LOW = 1\n",
+    "src/app/limits.py": (
+        "from app.base import LOW\nfrom vendor import OTHER\nHIGH = 1\nTWO = 1\nTWO = 2\n"
+        "class Kind:\n    A = 1\nkind = Kind()\ndef helper():\n    return 1\n"
+    ),
+}
+MODULES = (
+    "import app.limits\nimport starlette.status\nfrom app import limits\nfrom app import limits as lim\n"
+    "from fastapi import HTTPException, status\nfrom vendor import settings\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # a variable of a module of the project, by each way to name the module
+        ("return limits.HIGH, [lim.HIGH], {'a': app.limits.HIGH}", True),
+        ("return limits.LOW, limits.TWO", True),
+        ("return limits.HIGH if x else limits.HIGH is x", True),
+        # it may be anything, as a name of the module itself
+        ("return limits.HIGH + 1", False),
+        ("return str(limits.HIGH)", False),
+        ("raise HTTPException(limits.HIGH)", False),
+        # the status codes are numbers
+        ("return x + status.HTTP_200_OK, f'{starlette.status.HTTP_200_OK}'", True),
+        (
+            "if x < 0:\n        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='x')\n    return x",
+            True,
+        ),
+        # no variable, or not of a module
+        ("return limits.helper", False),
+        ("return limits.Kind", False),
+        ("return limits.OTHER", False),
+        ("return limits.missing", False),
+        ("return limits.kind.A", False),
+        ("return limits.Kind.A", False),
+        # nothing shows that this is a module
+        ("return settings.LIMIT", False),
+        ("limits = settings\n    return limits.HIGH", False),
+        ("status = settings\n    return status.HTTP_200_OK", False),
+    ],
+)
+def test_an_attribute_of_a_module(tmp_path: Path, body: str, expected: bool) -> None:  # noqa: FBT001
+    """It is read as a name of the module is."""
+    symbols = project(tmp_path, LIMITS | {"src/app/m.py": f"{MODULES}def f(x: int):\n    {body}\n"})
+    assert is_pure(symbols.functions["app.m.f"], symbols, symbols.manifest, Config.load(tmp_path)) is expected
+
+
 def test_the_functions_that_block_by_the_setting(tmp_path: Path) -> None:
     """The project may name its own, one that is pure for the others, or a whole module."""
     write = {"src/app/m.py": f"{HEADER}def f(x):\n    return twice(x)\ndef g(x: int):\n    return sorted([x])\n"}
