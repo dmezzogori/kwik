@@ -254,7 +254,11 @@ def _with_async_sessions(
         scope = symbols.scope_named(edge.caller, edge.module)
         args = _passed(symbols, edge.node, scope) if isinstance(edge.node, libcst.Call) else []
         is_sync = any(symbols.origins.holds_sync(arg, scope) for arg in args)
-        found = [value for arg in args for _, value in symbols.origins.sessions_in(symbols.origins.value(arg, scope))]
+        found = [
+            value
+            for arg in args
+            for _, value in symbols.origins.sessions_in(symbols.origins.value(arg, scope), symbols.type_of(arg, scope))
+        ]
         is_async = any(value.state == State.ASYNC and _factories_of(symbols, value) <= rewritten for value in found)
         if edge.kind != "run_sync" and in_run_sync.isdisjoint(edge.within) and (is_async or not is_sync):
             givers = {_binder(symbols, arg, scope) for arg in args} if is_async else set()

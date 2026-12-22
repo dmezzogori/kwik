@@ -17,7 +17,7 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, method_of, resolve_call
-from kwik_migrate.convert.uses import CallSite, call_in_thread, handed_to
+from kwik_migrate.convert.uses import CallSite, call_in_thread, handed_to, is_mixed
 from kwik_migrate.convert.values import ASYNC, PLAIN, State, pack
 
 if TYPE_CHECKING:
@@ -41,11 +41,16 @@ MAX_READINGS = 32
 
 @dataclass(frozen=True, eq=False)
 class UntypedUse:
-    """A method of an async object that is called, or an async object that ``with`` enters, where no type shows it."""
+    """
+    A method of an async object that is called, or an async object that ``with`` enters, where no type shows it.
+
+    With ``is_mixed``, one source of the object is certainly sync, and others become async.
+    """
 
     site: CallSite
     code: Site[libcst.BaseExpression]
     target: str
+    is_mixed: bool
 
 
 def awaitable_name(method: str, kind: str | None, symbols: SymbolIndex, *, is_entered: bool) -> str | None:
@@ -152,7 +157,7 @@ class UntypedReader:
 
         ``given`` has functions with async objects that no call in sight gives them.
         """
-        found: dict[tuple[CallSite, str], UntypedUse] = {}
+        found: dict[tuple[CallSite, str, bool], UntypedUse] = {}
         read: dict[RawFunction, set[Given]] = {}
         pending = [*given, *(passed for scope in starts for passed in self._passed(scope, ()))]
         while pending:
@@ -162,7 +167,7 @@ class UntypedReader:
                 continue
             readings.add(values)
             for use in self._uses_in(function.scope, values):
-                found.setdefault((use.site, use.target), use)
+                found.setdefault((use.site, use.target, not use.is_mixed), use)
             pending += self._passed(function.scope, values)
         return [found[key] for key in sorted(found)]
 
@@ -201,8 +206,12 @@ class UntypedReader:
                     yield function, call.with_changes(args=[*first, *call.args]) if first else call
 
     def _bare(self, value: Value, scope: Scope) -> Value:
-        """Return a value without the factories it comes from, and as a plain one when nothing in it is async."""
-        if value.state == State.ASYNC:
+        """
+        Return a value without the factories it comes from, and as a plain one when nothing in it is async.
+
+        One that may be a sync object keeps saying so.
+        """
+        if value.state == State.ASYNC or is_mixed(value):
             sites = self._uses.sites_of(value)
             is_async = bool(sites) or handed_to(value, scope.name).isdisjoint(self._pinned)
             found = replace(value, conditions=frozenset(), cls=None, given=None, item=None)
@@ -229,16 +238,17 @@ class UntypedReader:
                 continue
             holder = self._value(func.value, scope, given)
             is_entered = any(item.node is site.node for item in self._entered.get(scope, ()))
-            if holder.state == State.ASYNC and self._is_unproven(site):
+            if (holder.state == State.ASYNC or is_mixed(holder)) and self._is_unproven(site):
                 target = awaitable_name(func.attr.value, holder.kind, self._symbols, is_entered=is_entered)
                 if target is not None:
-                    yield UntypedUse(self._at(site), site, target)
+                    yield UntypedUse(self._at(site), site, target, is_mixed(holder))
         for item in self._entered.get(scope, ()):
             if (item.node, "enter") in self._known or item.node in self._settled or isinstance(item.node, libcst.Call):
                 continue
             value = self._value(item.node, scope, given)
-            if value.state == State.ASYNC and value.kind in ENTERED:
-                yield UntypedUse(self._at(item), item, (value.kind or "").rpartition(".")[2])
+            if (value.state == State.ASYNC or is_mixed(value)) and value.kind in ENTERED:
+                target = (value.kind or "").rpartition(".")[2]
+                yield UntypedUse(self._at(item), item, target, is_mixed(value))
 
     def _value(self, node: libcst.BaseExpression, scope: Scope, given: Given) -> Value:
         return self._bare(self._symbols.origins.value_for(node, scope, given), scope)

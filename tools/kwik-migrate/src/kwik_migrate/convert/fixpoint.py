@@ -521,6 +521,8 @@ class Facts:
     def _makes(self, expression: libcst.BaseExpression, scope: Scope) -> frozenset[CallSite]:
         """Return the factories of a session, or of those in an object: not of the data that was read from one."""
         value = self.symbols.origins.value(expression, scope)
+        while value.item is not None and value.cls is None:
+            value = value.item  # a container is made for what is in it
         is_kept = value.state == State.ASYNC or value.cls is not None
         return self.uses.sites_of(value) if is_kept else frozenset()
 

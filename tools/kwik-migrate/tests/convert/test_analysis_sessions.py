@@ -83,6 +83,113 @@ def test_a_call_with_sessions_that_both_stay_sync(tmp_path: Path) -> None:
     assert (a.to_async, a.split_needed, a.blocked, a.entries) == (frozenset(), {}, (), ())
 
 
+KNOWN = (
+    "class Repo:\n    def __init__(self, session: Session):\n        self.session = session\n"
+    "    def copy_from(self, old: Session):\n        self.session.add(old.scalar(1))\n        self.session.commit()\n"
+)
+RUN = "    def run(self):\n        self.copy_from(Session(eng))\n"
+SERVICE = (
+    "class Service:\n    def __init__(self, {0}):\n        self.{1} = {1}\n    def copy_from(self, old: Session):\n"
+    "        old.flush()\n        self.{1}.session.commit()\n"
+)
+BOOKS = "class Books:\n    def copy(self, ctx: Context, old: Session):\n        ctx.session.add(old.scalar(1))\n"
+
+
+FROM_OLD = "{}.copy_from(Session(eng))\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "use", "name", "given"),
+    [
+        (f"{KNOWN}{RUN}", "r: Repo):\n    r.run()\n", "Repo.copy_from", "self.session"),
+        (KNOWN, f"r: Repo):\n    {FROM_OLD.format('r')}", "Repo.copy_from", "r.session"),
+        (f"{KNOWN}class More(Repo): ...\n", f"r: More):\n    {FROM_OLD.format('r')}", "Repo.copy_from", "r.session"),
+        (
+            f"{KNOWN}{RUN}".replace("def copy", "async def copy"),
+            "r: Repo):\n    r.run()\n",
+            "Repo.copy_from",
+            "self.session",
+        ),
+        (
+            f"{KNOWN}def copy(repo: Repo, old: Session):\n    repo.session.add(old.scalar(1))\n",
+            "r: Repo):\n    copy(r, old=Session(eng))\n",
+            "copy",
+            "r.session",
+        ),
+        (BOOKS, "ctx: Context):\n    Books().copy(ctx, Session(eng))\n", "Books.copy", "ctx.session"),
+        (
+            f"{KNOWN}{SERVICE.format('repo: Repo', 'repo')}",
+            f"s: Service):\n    {FROM_OLD.format('s')}",
+            "Service.copy_from",
+            "s.repo.session",
+        ),
+        (
+            SERVICE.format("ctx: Context", "ctx"),
+            f"s: Service):\n    {FROM_OLD.format('s')}",
+            "Service.copy_from",
+            "s.ctx.session",
+        ),
+        (
+            SERVICE.format("ctx: Context", "ctx"),
+            f"ctx: Context):\n    {FROM_OLD.format('Service(ctx)')}",
+            "Service.copy_from",
+            "Service(ctx).ctx.session",
+        ),
+    ],
+)
+def test_an_object_that_only_its_class_gives_an_async_session(
+    tmp_path: Path, source: str, use: str, name: str, given: str
+) -> None:
+    """It counts like one that is made in sight: with a sync session next to it, the call gives one of each."""
+    a = source_analysis(tmp_path, f"{source}def use({use}{ROUTE}use(made())\n")
+    assert f"app.m.{name}" in a.split_needed
+    [entry] = a.entries
+    assert (entry.code, "from one call in" in entry.message) == ("CV020", True)
+    assert f"`Session(eng)` is sync, and `{given}` is async" in entry.message
+    assert {code for _, code in blocked(a)} == {"CV020"}
+
+
+@pytest.mark.parametrize(
+    "init",
+    [
+        "        self.session = Session(eng)\n",
+        "        self.session = made()\n",
+        "        self.other: Other = made()\n        self.session = Session(eng)\nclass Other:\n    old: 'Repo'\n",
+    ],
+)
+def test_an_object_whose_class_has_no_async_session(tmp_path: Path, init: str) -> None:
+    """The function is on the sync side alone, also when the classes lead to each other."""
+    source = "class Repo:\n    def copy_from(self, old: Session):\n        self.session.add(old.scalar(1))\n"
+    source += f"    def __init__(self):\n{init}{ROUTE}session.flush()\n    use(made())\n"
+    a = source_analysis(tmp_path, f"{source}def use(repo: Repo):\n    repo.copy_from(Session(eng))\n")
+    assert (names(a), a.pinned) == ({"route"}, {"app.m.Repo.copy_from": "app.m.use"})
+    assert (a.blocked, a.entries) == ((), ())
+
+
+def test_classes_that_have_each_other(tmp_path: Path) -> None:
+    """The session of one of them is found from the other."""
+    source = f"{KNOWN}    def pair(self):\n        self.unit = Unit(self)\n"
+    source += "class Unit:\n    def __init__(self, repo: Repo):\n        self.repo = repo\n"
+    source += f"{ROUTE}use(made())\ndef copy(unit: Unit, old: Session):\n    unit.repo.session.commit()\n"
+    a = source_analysis(tmp_path, f"{source}def use(unit: Unit):\n    copy(unit, Session(eng))\n")
+    assert blocked(a) == [("unit.repo.session.commit()", "CV020")]
+    assert "`unit.repo.session` is async" in a.entries[0].message
+
+
+def test_a_closure_with_an_object_that_its_outer_function_gets(tmp_path: Path) -> None:
+    """What the callers of the outer function give decides whether the session of the object is async."""
+    source = "class Repo:\n    def __init__(self, session: Session):\n        self.session = session\n"
+    source += "    def go(self):\n        self.session.flush()\n"
+    source += "def outer(repo: Repo):\n    def inner():\n        repo.go()\n    return Depends(inner)\n"
+    sync, own = "def script():\n    outer(Repo(Session(eng)))\n", f"{ROUTE}outer(Repo(session))\n"
+    a = source_analysis(tmp_path, f"{source}{own}")
+    assert (names(a), a.blocked) == ({"Repo.go", "outer.<locals>.inner"}, ())
+    a = source_analysis(tmp_path, f"{source}{sync}")
+    assert (names(a), a.blocked) == (set(), ())
+    a = source_analysis(tmp_path, f"{source}{sync}{own}")
+    assert (names(a), blocked(a)) == (set(), [("self.session.flush()", "CV020")])
+
+
 CLIENT = "def client(app, session: Session):\n    {}def override() -> Session:\n{}    return override\n"
 USES = "        session.scalar(1)\n        read(session)\n        {} session\n"
 
@@ -232,6 +339,53 @@ def test_the_annotations_of_containers(tmp_path: Path) -> None:
     }
 
 
+PAIR = (
+    "from collections.abc import Iterator\nfrom sqlalchemy import Connection\n"
+    "class Box:\n    pair: tuple[Session, Engine]\n    def __init__(self, pair):\n        self.pair = pair\n"
+    "    def go(self):\n        self.pair[0].flush()\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("annotation", "is_listed"),
+    [
+        ("tuple[Session, Engine]", False),
+        ("tuple[Session, Connection]", False),
+        ("'tuple[Session, int, Engine] | None'", False),
+        ("tuple[Session, list[Engine]]", False),
+        ("tuple[tuple[Session, Engine], int]", False),
+        ("list[tuple[Session, Engine]]", False),
+        ("dict[str, Session] | list[Engine]", False),
+        ("dict[str, Session] | list[Session]", True),
+        ("tuple[Session, list[Session]]", True),
+        ("list[tuple[int, Session]]", True),
+    ],
+)
+def test_the_annotation_of_a_container_with_something_else(tmp_path: Path, annotation: str, *, is_listed: bool) -> None:
+    """It changes as a whole, so each object of one of the classes in it has to be async."""
+    body = "    first = both[0]\n    first.flush()\n    session.flush()\n"
+    source = f"{ENGINES}{PAIR}def use(both: {annotation}, session: Session):\n{body}{ROUTE}use(made(), session)\n"
+    a = source_analysis(tmp_path, source)
+    assert retyped(a)["use"] == (("both", "session") if is_listed else ("session",))
+
+
+@pytest.mark.parametrize(
+    ("engine", "is_listed"),
+    [("engine", True), ("eng", False), ("made()", False), ("session.get_bind()", False)],
+)
+def test_the_annotation_of_a_session_with_its_engine(tmp_path: Path, engine: str, *, is_listed: bool) -> None:
+    """What a function gives says of each what it is."""
+    body = "session = create_session(engine)\n   "
+    returned = f"def new() -> tuple[Session, Engine]:\n    {body} return session, {engine}\n"
+    yielded = f"def one() -> Iterator[tuple[Session, Engine]]:\n    {body} yield session, {engine}\n"
+    used = f"{ROUTE}s, e = new()\n    s.flush()\n    Box((session, {engine})).go()\n"
+    used += "@router.get('/two')\ndef two(both=Depends(one)):\n    both[0].flush()\n"
+    a = source_analysis(tmp_path, f"{ENGINES}{PAIR}{returned}{yielded}{USED}{used}")
+    assert {name for name, found in retyped(a).items() if "return" in found} == ({"new", "one"} if is_listed else set())
+    # That of the attribute is all that says what other objects of the class have.
+    assert a.retyped_attributes == {}
+
+
 # -- functions that are passed on ------------------------------------------------------------------------------
 
 
@@ -272,6 +426,44 @@ def test_an_untyped_function_that_is_passed_on_with_a_session(tmp_path: Path, us
     # With a sync one, there is nothing to say.
     a = source_analysis(tmp_path, f"{source}{use.format('loose', 'Session(eng)')}\n    session.flush()\n")
     assert a.blocked == ()
+
+
+@pytest.mark.parametrize(
+    ("source", "use"),
+    [
+        ("def go(x):\n    x.commit()\n", "for s in (session, Session(eng)):\n        go(s)"),
+        ("def go(x):\n    x.commit()\n", "go(session if made() else Session(eng))"),
+        ("def go(all):\n    for x in all:\n        x.commit()\n", "go([session, Session(eng)])"),
+        ("def go(all):\n    x = all['a']\n    x.commit()\n", "go({'a': session, 'b': Session(eng)})"),
+        # The method of the dictionary has the name of one of a session.
+        ("def go(all):\n    x = all.get('a')\n    x.commit()\n", "go({'a': session, 'b': Session(eng)})"),
+        ("def go(**all):\n    x = all['a']\n    x.commit()\n", "go(a=session, b=Session(eng))"),
+        ("def go(x=None):\n    x = x or Session(eng)\n    x.commit()\n", "go(session)"),
+        ("def go(x):\n    x.commit()\n", "for s in (session, Session(eng)):\n        go(s)\n    go(session)"),
+        ("def go(y):\n    then(y)\ndef then(x):\n    x.commit()\n", "go(session or Session(eng))"),
+    ],
+)
+def test_an_untyped_function_that_gets_an_object_of_either_kind(tmp_path: Path, source: str, use: str) -> None:
+    """No ``await`` is right for both, and a type would not make it so: the finding says what the object is."""
+    a = source_analysis(tmp_path, f"{source}{ROUTE}{use}\n")
+    assert blocked(a) == [("x.commit()", "CV022")]
+    [entry] = a.entries
+    assert "a sync one from one of its sources, and an async one from another" in entry.message
+    assert "keep the code of the sync one apart" in (entry.fix or "")
+
+
+def test_an_untyped_function_that_enters_an_object_of_either_kind(tmp_path: Path) -> None:
+    """The ``with`` and what it gives have one finding."""
+    source = f"def go(x):\n    with x as s:\n        s.commit()\n{ROUTE}go(session if made() else Session(eng))\n"
+    a = source_analysis(tmp_path, source)
+    assert (blocked(a), codes(a)) == ([("x", "CV022"), ("s.commit()", "CV022")], ["CV022"])
+
+
+def test_an_untyped_function_that_gets_an_object_that_stays_sync(tmp_path: Path) -> None:
+    """Of an engine that is not rewritten, neither one is async."""
+    source = "def go(x):\n    x.connect()\nengine = create_engine(1)\n"
+    a = source_analysis(tmp_path, f"{source}{ROUTE}go(engine if made() else eng)\n")
+    assert (a.blocked, a.entries) == ((), ())
 
 
 @pytest.mark.parametrize("use", ["{}, 1", "partial({}, 1)", "{}, args=(1,)"])
@@ -469,6 +661,17 @@ def test_a_sync_object_made_in_code_that_is_async_already(tmp_path: Path, source
             "def opened(e: Engine):\n    def new():\n        return create_session(e)\n    return new()\n",
             "opened(engine).flush()",
             {"opened": ("e",)},
+        ),
+        # What gives several, or one in a container, makes them as well.
+        *(
+            (f"def opened(e: Engine){returns}:\n    return {made}\n", f"{use}.flush()", {"opened": ("e", *names)})
+            for returns, made, use, names in (
+                (" -> list[Session]", "[create_session(e)]", "opened(engine)[0]", ["return"]),
+                ("", "[create_session(e) for _ in 'ab']", "opened(engine)[0]", []),
+                (" -> dict[str, Session]", "{'a': create_session(e)}", "opened(engine)['a']", ["return"]),
+                (" -> 'tuple[Session]'", "(create_session(e),)", "opened(engine)[0]", ["return"]),
+                ("", "[[create_session(e)]]", "opened(engine)[0][0]", []),
+            )
         ),
         # Nothing here says that the engine is async, or a sync one is given too.
         ("def opened(e: Engine):\n    return e\n", "opened(engine)", {}),

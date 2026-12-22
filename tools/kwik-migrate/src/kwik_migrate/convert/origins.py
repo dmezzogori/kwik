@@ -69,6 +69,8 @@ The sets that come first count, so past the limit an answer may depend on the qu
 one or "not proven", and ``holds_sync`` may miss a sync object. Ask in a fixed order to get the same answers each time.
 """
 
+CONTEXT_SESSION = "session"
+"""The attribute of a context of kwik that is its session."""
 OTHERS = "*"
 """Stands for the parameter of what a call passes by position, or unpacked, to a constructor that is generated."""
 
@@ -133,7 +135,7 @@ class Origins:
         self._symbols = symbols
         self._solver = Solver(NONE, rise)
         self._kinds: dict[RawFunction, set[Given]] = {}
-        self._having: dict[str, bool] = {}
+        self._leading: dict[str, str | None] = {}
 
     # -- the questions -----------------------------------------------------------------------------------------
 
@@ -220,32 +222,68 @@ class Origins:
         return replace(PLAIN, cls=cls)
 
     def may_have_session(self, cls: str) -> bool:
-        """Tell whether an object of a class has a session or the like that becomes async, for what is known of it."""
-        if cls not in self._having:
-            known = dict.fromkeys([*self._symbols.declared_fields(cls), *self._symbols.written_attributes(cls)])
-            self._having[cls] = self._symbols.is_subclass(cls, names.CONTEXT) or any(
-                self.attribute(cls, name).state == State.ASYNC for name in known
-            )
-        return self._having[cls]
+        """
+        Tell whether an object of a class has a session or the like that becomes async, for what is known of it.
 
-    def sessions_in(self, value: Value, path: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], Value]]:
-        """Yield the sessions, engines and the like that a value is or has, each with the attributes that lead to it."""
+        It may be that of another object it has, such as a context.
+        """
+        return self._towards_session(cls) is not None
+
+    def _towards_session(self, cls: str) -> str | None:
+        """Return the attribute of an object of a class that is an async session, or the first of the fewest to one."""
+        if cls in self._leading:
+            return self._leading[cls]
+        pending: list[tuple[str, str | None]] = [(cls, None)]
+        seen = {cls}
+        for current, first in pending:  # it grows
+            known = dict.fromkeys([*self._symbols.declared_fields(current), *self._symbols.written_attributes(current)])
+            own = (name for name in known if self.attribute(current, name).state == State.ASYNC)
+            found = CONTEXT_SESSION if self._symbols.is_subclass(current, names.CONTEXT) else next(own, None)
+            if found is not None:
+                self._leading[cls] = first or found
+                return self._leading[cls]
+            for name in known:
+                type_ = self._symbols.attribute_type(current, name)
+                if type_ is not None and type_ not in seen:
+                    seen.add(type_)
+                    pending.append((type_, first or name))
+        self._leading.update(dict.fromkeys(seen))
+        return None
+
+    def sessions_in(self, value: Value, type_: str | None = None) -> Iterator[tuple[tuple[str, ...], Value]]:
+        """
+        Yield the sessions, engines and the like that a value is or has, each with the attributes that lead to it.
+
+        Of an object whose construction is not in sight, that is the async one its class has, when there is one: the
+        class is ``type_`` when the value does not say it.
+        """
+        return self._sessions_in(value, type_, (), frozenset())
+
+    def _sessions_in(
+        self, value: Value, type_: str | None, path: tuple[str, ...], around: frozenset[str]
+    ) -> Iterator[tuple[tuple[str, ...], Value]]:
+        """Yield them for a value at ``path``, inside objects that only their classes, ``around`` it, describe."""
+        cls = value.cls or type_
         if value.state in {State.ASYNC, State.SYNC} or (value.state == State.DOUBT and value.kind in KINDS):
             yield path, value
         elif value.cls == TUPLE:
             for place, inner in value.given or ():
-                yield from self.sessions_in(inner, (*path, place))
+                yield from self._sessions_in(inner, None, (*path, place), around)
         elif value.item is not None:
-            yield from self.sessions_in(value.item, (*path, ITEM))
+            yield from self._sessions_in(value.item, None, (*path, ITEM), around)
         elif value.cls is not None and value.given is not None:
             known = [*self._symbols.declared_fields(value.cls), *self._symbols.written_attributes(value.cls)]
             for name in dict.fromkeys(
                 [*known, *dict(value.given)] if value.cls not in self._symbols.classes else known
             ):
-                type_ = self._followed(self._symbols.attribute_type(value.cls, name))
-                inner = self._attribute_of(value, name, type_, value.cls)
+                own = self._symbols.attribute_type(value.cls, name)
+                inner = self._attribute_of(value, name, self._followed(own), value.cls)
                 if inner.depth < value.depth or inner.kind in KINDS:
-                    yield from self.sessions_in(inner, (*path, name))
+                    yield from self._sessions_in(inner, own, (*path, name), around)
+        elif cls is not None and cls not in around and (name := self._towards_session(cls)) is not None:
+            own = self._symbols.attribute_type(cls, name)
+            inner = self._typed(self._attribute_of(value, name, self._followed(own), cls), own)
+            yield from self._sessions_in(inner, own, (*path, name), around | {cls})
 
     def attribute(self, cls: str, name: str) -> Value:
         """Return what is known of an attribute of an object that is known to be a ``cls``."""
@@ -308,10 +346,11 @@ class Origins:
             found = self._variable(expression.value, scope, given)
         else:
             found = self._solve(("value", expression, scope, given), lambda: self._compute(expression, scope, given))
-        if found.state != State.PLAIN:
-            return found
-        type_ = self._type(expression, scope)
-        return self._declared(found, type_) if type_ and self._is_async(type_) else found
+        return found if found.state != State.PLAIN else self._typed(found, self._type(expression, scope))
+
+    def _typed(self, value: Value, type_: str | None) -> Value:
+        """Return a value whose type is known: one of an async class decides when nothing else is known of it."""
+        return self._declared(value, type_) if type_ and self._is_async(type_) else value
 
     def _values(self, expressions: Iterable[libcst.BaseExpression], scope: Scope, given: Given) -> list[Value]:
         return [self._value(expression, scope, given) for expression in expressions]
@@ -940,7 +979,11 @@ class Origins:
             return NONE
         if instance.given is None or instance.cls is None:
             if cls is None and instance.cls is not None:  # only what a caller passes says what it is
-                cls, type_ = instance.cls, self._followed(self._symbols.attribute_type(instance.cls, name))
+                own = self._symbols.attribute_type(instance.cls, name)
+                found = self._read(name, self._followed(own), instance, self._symbols.family(instance.cls))
+                found = self._typed(found, own)
+                is_open = found.state == State.PLAIN and found.cls is None and found.item is None
+                return replace(found, cls=own) if is_open else found
             return self._read(name, type_, instance, () if cls is None else self._symbols.family(cls))
         passed = dict(instance.given)
         if name in passed and self._constructor(instance.cls) is None:

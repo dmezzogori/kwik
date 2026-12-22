@@ -454,6 +454,12 @@ class Inference:
             return self._yielded(annotation, function, ITEM_TYPES) or None
         return self._annotated(annotation, function.outer) or None
 
+    def yielded_by(self, annotation: libcst.BaseExpression) -> libcst.BaseExpression:
+        """Return the annotation of the items of an iterator or generator, from that of the function that gives it."""
+        parsed = self.parse(annotation) if isinstance(annotation, libcst.SimpleString) else annotation
+        elements = _elements(parsed) if isinstance(parsed, libcst.Subscript) else []
+        return elements[0] if elements else annotation
+
     def attribute_type(self, cls: str, name: str) -> str | None:
         """Return the class of the attribute ``name`` of the instances of ``cls``."""
         return self._attribute_type(cls, name) or None

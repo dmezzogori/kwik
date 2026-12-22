@@ -656,10 +656,11 @@ class _Finder:
                 self.sync_calls.add(site.node)
         if found:
             self.passes[site.node] = frozenset(found)
-        if taken := frozenset().union(*(self._taken(value, site) for value in values.values())):
+        types = {node: self._symbols.type_of(node, site.scope) for node in values}
+        if taken := frozenset().union(*(self._taken(value, site, types[node]) for node, value in values.items())):
             self.taken[site.node] = taken
         if site.node in self.sync_calls:
-            parts = [part for node, value in values.items() for part in self._parts_of(node, value, site.scope)]
+            parts = [part for node, value in values.items() for part in self._parts_of(node, value, types[node], site)]
             if not all(part.kind == "sync" for part in parts):
                 self.both[site.node] = tuple(parts)
         for callee in callees:
@@ -667,18 +668,20 @@ class _Finder:
         if (sync := next((callee for callee in callees if callee in self._excluded), None)) is not None:
             self._add_consumer(site, "consumer", sync, [arg.value for arg in call.args])
 
-    def _taken(self, value: Value, site: Site[libcst.CSTNode]) -> frozenset[str]:
+    def _taken(self, value: Value, site: Site[libcst.CSTNode], type_: str | None = None) -> frozenset[str]:
         """Return the functions around some code whose callers give a session it uses, or one that an object has."""
         if not handed_to(value, site.caller):
             return frozenset()
-        parts = [part for _, part in self._symbols.origins.sessions_in(value) if part.state == State.ASYNC]
+        parts = [part for _, part in self._symbols.origins.sessions_in(value, type_) if part.state == State.ASYNC]
         return frozenset().union(*(handed_to(part, site.caller) for part in parts if not self._sites(part)))
 
-    def _parts_of(self, node: libcst.BaseExpression, value: Value, scope: Scope) -> Iterator[Part]:
+    def _parts_of(
+        self, node: libcst.BaseExpression, value: Value, type_: str | None, site: Site[libcst.CSTNode]
+    ) -> Iterator[Part]:
         """Yield the sessions and the like that an argument is or has, in the order of the attributes."""
-        for path, part in self._symbols.origins.sessions_in(value):
+        for path, part in self._symbols.origins.sessions_in(value, type_):
             text = code_of(node) + "".join(name if name.startswith("[") else f".{name}" for name in path)
-            made, place = self._source_of(value, path) if path else self._source(node, scope)
+            made, place = self._source_of(value.cls or type_, path) if path else self._source(node, site.scope)
             yield Part(text, KINDS_OF_PARTS[part.state], self._sites(part), made, place)
 
     def _source(self, node: libcst.BaseExpression, scope: Scope) -> tuple[str, str]:
@@ -688,11 +691,11 @@ class _Finder:
         _, bindings = self._symbols.possible_bindings(node.value, scope)
         return _made_by(bindings)
 
-    def _source_of(self, value: Value, path: Sequence[str]) -> tuple[str, str]:
-        """Return the same for an attribute of an object."""
-        if value.cls not in self._symbols.classes or len(path) > 1:
+    def _source_of(self, cls: str | None, path: Sequence[str]) -> tuple[str, str]:
+        """Return the same for an attribute of an object of a class."""
+        if cls not in self._symbols.classes or len(path) > 1:
             return "", ""
-        return _made_by([binding for binding, _ in self._symbols.attribute_bindings(value.cls or "", path[0])])
+        return _made_by([binding for binding, _ in self._symbols.attribute_bindings(cls or "", path[0])])
 
     def _passed(self, call: libcst.Call, scope: Scope) -> frozenset[CallSite]:
         """Return the factories of the sessions that a call of a coroutine passes."""

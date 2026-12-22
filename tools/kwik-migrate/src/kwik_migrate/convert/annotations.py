@@ -2,8 +2,9 @@
 The annotations that name a sync session, engine, connection or session factory where the object becomes async.
 
 Each is decided by where its object comes from, also in a function that is not converted: one with two sessions may have
-one of either kind. What is sync for certain, or not proven to be async, keeps its annotation, and so does a container
-with such an item. An attribute is decided by all objects of the class that are made in sight.
+one of either kind. What is sync for certain, or not proven to be async, keeps its annotation. One that names several of
+the classes, as ``tuple[Session, Engine]`` does, changes as a whole, so each of its objects has to be async. An
+attribute is decided by all objects of the class that are made in sight.
 
 A function that a finding asks to change keeps its annotations: its author has to choose, and a new annotation would
 make the next run convert it. A finding about something else, such as a function that is only named there, does not.
@@ -22,7 +23,7 @@ from kwik_migrate.convert.origins import OTHERS
 from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.uses import CallSite, handed_to
-from kwik_migrate.convert.values import PLAIN, State
+from kwik_migrate.convert.values import PLAIN, State, item_of
 
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
@@ -90,12 +91,23 @@ class Annotations:
                 found[name] = tuple(sorted(changed - kept))
         return found
 
-    def _annotated(self, info: FunctionInfo) -> list[str]:
-        """Return the parameters of a function, and ``RETURN``, whose annotation has one of the classes in it."""
+    def _annotated(self, info: FunctionInfo) -> dict[str, libcst.BaseExpression]:
+        """
+        Return the annotations of a function that have one of the classes in them, by parameter or ``RETURN``.
+
+        That of what a generator returns is the one of the items it yields.
+        """
         raw = self._facts.symbols.raw_functions[info.scope]
         annotated = [(param.name.value, param.annotation) for _, param in raw.parameters]
         annotated.append((RETURN, raw.node.returns))
-        return [name for name, node in annotated if node is not None and self._has_class(node.annotation, raw.outer)]
+        found = {
+            name: node.annotation
+            for name, node in annotated
+            if node is not None and self._has_class(node.annotation, raw.outer)
+        }
+        if RETURN in found and raw.is_generator:
+            found[RETURN] = self._facts.symbols.yielded_by(found[RETURN])
+        return found
 
     def _has_class(self, annotation: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether an annotation names one of the classes for the value or its items, and not by an alias."""
@@ -104,17 +116,27 @@ class Annotations:
     def _of(self, info: FunctionInfo) -> set[str]:
         origins = self._facts.symbols.origins
         is_running = info.name in self._running
+        raw = self._facts.symbols.raw_functions[info.scope]
         found = set()
-        for name in self._annotated(info):
-            if name == RETURN:
-                value = origins.result(self._facts.symbols.raw_functions[info.scope])
-                # What it makes is async whoever calls it; what it is given, only in the event loop.
-                is_async = self._is_async(value, info.name) and (is_running or bool(self._facts.uses.sites_of(value)))
-            else:
-                is_async = is_running and self._is_async(origins.value(libcst.Name(name), info.scope), info.name)
-            if is_async:
+        for name, annotation in self._annotated(info).items():
+            value = origins.result(raw) if name == RETURN else origins.value(libcst.Name(name), info.scope)
+            # What it makes is async whoever calls it; what it is given, only in the event loop.
+            may_change = is_running or (name == RETURN and bool(self._facts.uses.sites_of(value)))
+            if may_change and self._all_async(value, annotation, raw.outer, info.name):
                 found.add(name)
         return found
+
+    def _all_async(self, value: Value, annotation: libcst.BaseExpression, scope: Scope, holder: str) -> bool:
+        """Tell whether each object that an annotation names by one of the classes is async, in the value it is of."""
+        items, is_fixed = self._facts.symbols.annotated_items(annotation, scope)
+        named = [(place, item, at) for place, (item, at) in enumerate(items) if self._has_class(item, at)]
+        if not named:
+            return self._is_async(value, holder)
+        if not is_fixed and len({self._facts.symbols.classes_in(item, at) & RETYPED for _, item, at in named}) > 1:
+            return False  # it is not known which of them an item is
+        return all(
+            self._all_async(item_of(value, place if is_fixed else None), item, at, holder) for place, item, at in named
+        )
 
     def _is_async(self, value: Value, holder: str) -> bool:
         """
@@ -149,12 +171,18 @@ class Annotations:
         }
         found = {}
         for cls in sorted(used & symbols.classes.keys()):
-            attributes = [name for name in symbols.classes[cls].annotations if self._names_class(cls, name)]
+            attributes = [name for name in symbols.classes[cls].annotations if self._annotations_of(cls, name)]
             kept = [name for name in sorted(attributes) if not {(cls, name), (cls, OTHERS)} & sync]
-            changed = tuple(name for name in kept if self._is_async(symbols.origins.attribute(cls, name), cls))
+            changed = tuple(name for name in kept if self._changes(cls, name))
             if changed:
                 found[cls] = changed
         return found
+
+    def _changes(self, cls: str, attribute: str) -> bool:
+        """Tell whether an attribute is async as each of its annotations says it."""
+        symbols = self._facts.symbols
+        value, scope = symbols.origins.attribute(cls, attribute), symbols.classes[cls].scope
+        return all(self._all_async(value, one, scope, cls) for one in self._annotations_of(cls, attribute))
 
     def refused(self) -> list[tuple[CallSite, str, str]]:
         """
@@ -208,12 +236,12 @@ class Annotations:
             found.append(_Object(place, value.cls, site.caller, sync, is_of_test=is_of_test))
         return found
 
-    def _names_class(self, cls: str, attribute: str) -> bool:
-        """Tell whether the annotation of an attribute has the name of one of the classes, and not of an alias."""
+    def _annotations_of(self, cls: str, attribute: str) -> list[libcst.BaseExpression]:
+        """Return the annotations of an attribute that have the name of one of the classes, and not of an alias."""
         scope = self._facts.symbols.classes[cls].scope
-        annotations = [
+        return [
             binding.annotation
             for binding in scope.bindings[attribute]
             if isinstance(binding, Assigned) and binding.annotation is not None
+            if self._has_class(binding.annotation, scope)
         ]
-        return any(self._has_class(annotation, scope) for annotation in annotations)

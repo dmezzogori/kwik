@@ -329,6 +329,24 @@ def test_a_wrapper_that_uses_the_session_of_an_object(
     assert "`AsyncSession.commit`" in entry.message
 
 
+def test_a_wrapper_that_uses_the_session_of_the_context_of_an_object(tmp_path: Path) -> None:
+    """The class says what the attributes in between are."""
+    wrapper = "def deco(fn):\n    def inner(self, *args):\n        r = fn(self, *args)\n        {}.commit()\n"
+    service = (
+        "class Service:\n    def __init__(self, {0}):\n        self.{1} = {1}\n    @deco\n    def idle(self): ...\n"
+    )
+    for use, given in (("self.ctx.session", "ctx: Context"), ("self.repo.ctx.session", "repo: Repo")):
+        source = (
+            f"{wrapper.format(use)}        return r\n    return inner\n{service.format(given, given.partition(':')[0])}"
+        )
+        source += "class Repo:\n    def __init__(self, ctx: Context):\n        self.ctx = ctx\n"
+        a = source_analysis(tmp_path, f"{source}{ROUTE}use(made())\ndef use(service: Service):\n    service.idle()\n")
+        assert "Service.idle" in names(a)
+        assert blocked(a) == [("fn(self, *args)", "CV022"), (f"{use}.commit()", "CV022")]
+        [entry] = a.entries
+        assert "`AsyncSession.commit`" in entry.message
+
+
 def test_a_wrapper_that_uses_an_object_without_a_session(tmp_path: Path) -> None:
     """There is nothing to await on it, nor on one that is given a sync session."""
     wrapper = "def deco(fn):\n    def inner(self):\n        self.session.commit()\n        return fn(self)\n"
