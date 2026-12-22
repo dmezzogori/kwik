@@ -33,6 +33,12 @@ class Shelf(Base):
     label_id: Mapped[int | None] = mapped_column(ForeignKey("labels.id"))
     label: Mapped[Label | None] = relationship()
     books: Mapped[list["Book"]] = relationship(back_populates="shelf")
+    card: Mapped["Card"] = relationship(back_populates="shelf")
+class Card(Base):
+    __tablename__ = "cards"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    shelf_id: Mapped[int] = mapped_column(ForeignKey("shelves.id"))
+    shelf: Mapped[Shelf] = relationship(back_populates="card")
 class Page(Base):
     __tablename__ = "pages"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -66,11 +72,11 @@ class Book(Columns, Base):
 HEADER = (
     "from fastapi import APIRouter\nfrom sqlalchemy import func, select\n"
     "from sqlalchemy.orm import Session, defaultload, joinedload, selectinload\n"
-    "from vendor import use\nfrom app.models import Book, Draft, Note, Shelf\nrouter = APIRouter()\n"
+    "from vendor import use\nfrom app.models import Book, Card, Draft, Note, Shelf\nrouter = APIRouter()\n"
 )
 SEEDS = 4
 FUNCTIONS = 50
-ROWS = 40
+ROWS = 80
 NAMES = ("one", "two")
 COLUMNS = ("id", "title", "visits", "created", "inserted", "updated", "marked", "size", "upper")
 RELATIONSHIPS = ("shelf", "label", "pages")
@@ -91,8 +97,9 @@ Read = tuple[int, int, str]
 class _Writer:
     """Writes random functions that load, change, expire and read books."""
 
-    def __init__(self, rng: random.Random) -> None:
+    def __init__(self, rng: random.Random, *, has_branches: bool) -> None:
         self.rng = rng
+        self.has_branches = has_branches
         self.rows = iter(range(1, ROWS))
 
     def load(self) -> str:
@@ -117,16 +124,45 @@ class _Writer:
         return f"{name} = {cls}({self.rng.choice(given)})"
 
     def loop(self) -> list[str]:
-        """Return a loop over two books, which reads one attribute of each, and then the same or another one."""
+        """Return a loop over two books, which does something to each, and then a read of all."""
         rng, rows = self.rng, [next(self.rows), next(self.rows)]
-        first, second = rng.choice(RELATIONSHIPS), rng.choice(RELATIONSHIPS)
-        body = rng.choice((["    if flag:", f"        use(item.{first})"], [f"    use(item.{first})"]))
-        return [
-            f"found = session.scalars(select(Book).where(Book.id.in_({rows}))).all()",
-            "for item in found:",
-            *body,
-            f"use([item.{second} for item in found])",
-        ]
+        one, other, last = (rng.choice((*RELATIONSHIPS, "title")) for _ in range(3))
+        actions = [f"use(item.{one})", f"use(item.{other})", "session.refresh(item, ['shelf'])", "session.expire_all()"]
+        if self.has_branches:
+            actions += [f"if flag: use(item.{one})", "if flag: break", "if other: continue"]
+            actions += [f"flag and use(item.{one})", "session.refresh(item, ['shelf']) if flag else None"]
+        found = rng.choice(
+            (
+                [f"found = session.scalars(select(Book).where(Book.id.in_({rows}))).all()"],
+                ["found = []", f"for row in {rows}:", "    found.append(session.get(Book, row))"],
+            )
+        )
+        body = [f"    {action}" for action in rng.sample(actions, rng.randint(1, 3))]
+        condition = f" if item.{other}" if self.has_branches and rng.random() < 1 / 2 else ""
+        return [*found, "for item in found:", *body, f"use([item.{last} for item in found{condition}])"]
+
+    def expression(self, name: str) -> str:
+        """Return a statement of which a part does not always run."""
+        rng, other = self.rng, self.rng.choice(NAMES)
+        one, two = (rng.choice((*RELATIONSHIPS, "title")) for _ in range(2))
+        return rng.choice(
+            (
+                f"use({name}.{one} if flag else {other}.{two})",
+                f"use(({name} if flag else {other}).{one})",
+                f"use({name}.{one} and {name}.{two})",
+                f"use(flag and {name}.{one} or {other}.{two})",
+                f"session.refresh({name}, ['shelf']) if flag else {name}.{one}",
+                f"flag and session.refresh({name}, ['shelf'])",
+                f"use([1 for _ in (1, 2) if {name}.{one} and flag])",
+            )
+        )
+
+    def back(self) -> list[str]:
+        """Return statements that go from an object to another one and back; the session has it while a name does."""
+        one, other = self.rng.sample(("Card", "Shelf"), 2)
+        options = f"options=[selectinload({one}.{other.lower()})]"
+        load = f"held = session.get({one}, {next(self.rows)}, {options})"
+        return [load, f"use(held.{other.lower()}.{one.lower()})"]
 
     def statement(self) -> list[str]:
         rng, name = self.rng, self.rng.choice(NAMES)
@@ -150,7 +186,9 @@ class _Writer:
             (1, lambda: [f"session.refresh({name}, ['shelf'])"]),
             (9, lambda: [f"use({name}.{rng.choice((*COLUMNS, *RELATIONSHIPS))})"]),
             (2, lambda: [rng.choice((loaded, inverse))]),
-            (1, self.loop),
+            (1, self.back),
+            (2, self.loop),
+            (4 if self.has_branches else 0, lambda: [self.expression(name)]),
         ]
         [make] = rng.choices([make for _, make in statements], [weight for weight, _ in statements])
         return make()
@@ -168,9 +206,9 @@ class _Writer:
     def inner(self, depth: int) -> list[str]:
         return [f"    {line}" for line in self.block(self.rng.randint(1, 3), depth - 1)]
 
-    def function(self, *, has_branches: bool) -> list[str]:
+    def function(self) -> list[str]:
         start = [f"{name} = {self.load()}" for name in NAMES]
-        return [*start, *self.block(self.rng.randint(4, 9), 2 if has_branches else 0)]
+        return [*start, *self.block(self.rng.randint(4, 9), 2 if self.has_branches else 0)]
 
 
 class _Stop(Exception):  # noqa: N818
@@ -209,6 +247,7 @@ class _Database:
             for row in range(1, ROWS):
                 session.add_all([self.models["Label"](id=row), self.models["Label"](id=row + ROWS)])
                 session.add(self.models["Shelf"](id=row, label_id=row))
+                session.add(self.models["Card"](id=row, shelf_id=row))
                 session.add(self.models["Book"](id=row, title="old", shelf_id=row, label_id=row + ROWS))
                 session.add_all([self.models["Draft"](id=row, title="old"), self.models["Note"](id=row, title="old")])
             session.commit()
@@ -249,7 +288,7 @@ class _Database:
         with orm.Session(self.engine, autoflush=False, expire_on_commit=False) as session:
             try:
                 scope["function"](session, flag, other)  # type: ignore[operator]
-            except (_Stop, AttributeError, KeyError, sa.exc.SQLAlchemyError):
+            except (_Stop, AttributeError, KeyError, TypeError, sa.exc.SQLAlchemyError):
                 pass
             finally:
                 session.rollback()
@@ -287,7 +326,7 @@ def _reported(tmp_path: Path, functions: list[list[str]]) -> list[dict[Read, Laz
 def test_reads_that_send_a_query_are_reported(tmp_path: Path, database: _Database, seed: int) -> None:
     """Whatever the branches do, a read that sends a query is in the report."""
     writer = random.Random(seed)
-    functions = [_Writer(writer).function(has_branches=True) for _ in range(FUNCTIONS)]
+    functions = [_Writer(writer, has_branches=True).function() for _ in range(FUNCTIONS)]
     count = 0
     for lines, reported in zip(functions, _reported(tmp_path, functions), strict=True):
         for flag, other in product((True, False), repeat=2):
@@ -302,11 +341,13 @@ def test_reads_that_send_a_query_are_reported(tmp_path: Path, database: _Databas
 def test_reads_that_send_no_query_are_not_reported(tmp_path: Path, database: _Database, seed: int) -> None:
     """In a function without branches, each read that is reported for certain and is reached sends a query."""
     writer = random.Random(-seed - 1)
-    functions = [_Writer(writer).function(has_branches=False) for _ in range(FUNCTIONS)]
+    functions = [_Writer(writer, has_branches=False).function() for _ in range(FUNCTIONS)]
     for lines, reported in zip(functions, _reported(tmp_path, functions), strict=True):
-        done, _ = database.run(lines, flag=True, other=True)
+        done, failed = database.run(lines, flag=True, other=True)
         code = "\n".join(lines)
         if "expire" in code and "['shelf']" in code:
             continue  # to load the relationship of an expired object, SQLAlchemy loads its columns as well
         for read in set(done) & reported.keys():
+            if failed is not None and lines[read[0] - 1].startswith("    "):
+                continue  # the loop ended before the item whose attribute is not there
             assert getattr(reported[read], "doubt", None) is not None, f"{read}\n{code}"

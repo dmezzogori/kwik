@@ -163,9 +163,14 @@ class Models:
         return next((Target(*target) for target in found if target is not None), None)
 
     def inverse(self, cls: str, attribute: str) -> str | None:
-        """Return the relationship that leads back from what a relationship gives, when it leads to one object."""
+        """
+        Return the relationship that leads back from what a relationship gives, when it takes no query.
+
+        It leads to one object then, by a key that is not on the side of ``cls``: the session has the object already.
+        """
         info, target = self._definition(cls, attribute), self.target(cls, attribute)
-        if info is None or target is None or target.cls is None:
+        has_key = not (target and target.is_many) and self._definition(cls, f"{attribute}_id") is not None
+        if info is None or target is None or target.cls is None or has_key:
             return None
         for call, _ in self._calls_of(info.scope.bindings[attribute]):
             named = _string(argument(call, None, "back_populates"))

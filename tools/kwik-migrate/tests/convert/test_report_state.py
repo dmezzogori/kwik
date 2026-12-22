@@ -6,6 +6,7 @@ compares all the entries of its project with all the comments, so a line without
 """
 
 import re
+import time
 from pathlib import Path
 from textwrap import indent
 
@@ -593,7 +594,7 @@ def test_message_on_a_function_that_stays_sync(tmp_path: Path, source: str, reas
 # -- relationships that load lazily ----------------------------------------------------------------------------
 
 MODELS = (
-    "from kwik.models import Base, TimeStampsMixin\nfrom sqlalchemy import Computed, FetchedValue, func\n"
+    "from kwik.models import Base, TimeStampsMixin\nfrom sqlalchemy import Computed, FetchedValue, ForeignKey, func\n"
     "from sqlalchemy.orm import DynamicMapped, Mapped, WriteOnlyMapped, column_property, mapped_column, relationship\n"
     "class Label(Base):\n    id: Mapped[int] = mapped_column(primary_key=True)\n    text: Mapped[str]\n"
     "    book: Mapped['Book'] = relationship(lazy=made)\n"
@@ -615,6 +616,14 @@ MODELS = (
     "    tags: Mapped[list['Tag']] = relationship(back_populates='volumes')\n    extra = relationship(made())\n"
     "class Part(Base):\n    volume: Mapped[Volume] = relationship(back_populates='parts')\n"
     "class Tag(Base):\n    volumes: Mapped[list[Volume]] = relationship(back_populates='tags')\n"
+    "class Case(Base):\n    label: Mapped[Label] = relationship()\n"
+    "    card: Mapped['Card'] = relationship(back_populates='case')\n"
+    "class Card(Base):\n    case_id: Mapped[int] = mapped_column(ForeignKey('cases.id'))\n"
+    "    case: Mapped[Case] = relationship(back_populates='card')\n"
+    "class Node(Base):\n    key: Mapped[int] = mapped_column(primary_key=True)\n"
+    + "".join(f"    {name}: Mapped['Node'] = relationship()\n" for name in ("left", "right", "up"))
+    + "class Link(Base):\n"
+    + "".join(f"    to{i}: Mapped['Link'] = relationship()\n" for i in range(9))
 )
 CRUD = (
     "from kwik.crud import AutoCRUD, UserCtx\nfrom sqlalchemy.orm import selectinload\n"
@@ -636,7 +645,8 @@ OBJECTS = (
     "from sqlalchemy import insert, select, text\nfrom sqlalchemy.orm import (\n"
     "    aliased, contains_eager, defaultload,\n"
     "    immediateload, joinedload, load_only, selectinload, subqueryload, Load\n)\n"
-    "from app.crud import books, loaded, plain\nfrom app.models import Book, Label, Novel, Shelf, Tale, Volume\n"
+    "from app.crud import books, loaded, plain\n"
+    "from app.models import Book, Card, Case, Label, Link, Node, Novel, Shelf, Tale, Volume\n"
 )
 ROUTE = f"{GET}def route(session: Session, ctx: Context, flag: bool, given, stmt):\n    "
 
@@ -801,6 +811,10 @@ def test_relationship_that_is_loaded(tmp_path: Path, loaded: str) -> None:
         "return [part.volume for part in session.get(Volume, 1, options=[selectinload(Volume.parts)]).parts]",
         "return [part.volume.parts for part in session.get(Volume, 1).parts]  # CV045",
         "return [part.volume.label for part in session.get(Volume, 1).parts]  # CV045 CV045",
+        # Between two that give one object each, only the side that has the key finds the other in the session.
+        "return session.get(Card, 1, options=[selectinload(Card.case)]).case.card  # CV045",
+        "return session.get(Case, 1, options=[selectinload(Case.card)]).card.case",
+        "return session.get(Case, 1, options=[selectinload(Case.card)]).card.case.label  # CV045",
         # A write is no read, and what is written is there.
         "book = session.get(Book, 1)\nbook.shelf = given\nreturn book.shelf",
         "book = session.get(Book, 1)\nbook.shelf, given.x = given, 1",
@@ -936,6 +950,15 @@ SHELF = "shelf = session.get(Shelf, 1)\n"
         "one, two = session.get(Book, 1), session.get(Book, 2)\nreturn one.shelf, two.shelf  # CV045 CV045",
         "return session.get(Book, 1).shelf or session.get(Book, 1).shelf  # CV045 CV045",
         "for i in given:\n    book = session.get(Book, i)\n    made(book.shelf)  # CV045\n    made(book.shelf)",
+        # A read of one of two objects is no read of the other one.
+        (
+            "one, two = session.get(Book, 1), session.get(Book, 2)\nmade((one if flag else two).shelf)  # CV045\n"
+            "return two.shelf  # CV045"
+        ),
+        (
+            "one, two = session.get(Book, 1), session.get(Book, 2)\nbook = one if flag else two\n"
+            "return book.shelf, book.shelf  # CV045"
+        ),
         # Where a loop does not run, its items are not there.
         (
             "found = session.scalars(select(Book)).all()\nfor book in found:\n    made(book.shelf)  # CV045\n"
@@ -948,6 +971,10 @@ SHELF = "shelf = session.get(Shelf, 1)\n"
         (
             "found = session.scalars(select(Book)).all()\nfor book in found:\n    if flag:\n"
             "        made(book.shelf)  # CV045\nreturn found[0].shelf  # CV045"
+        ),
+        (
+            "found = session.scalars(select(Book)).all()\nfor book in found:\n    if flag:\n        break\n"
+            "    made(book.shelf)  # CV045\nreturn found[0].shelf  # CV045"
         ),
         # What removes the value again needs another load.
         f"{BOOK}made(book.shelf)  # CV045\nsession.refresh(book)\nreturn book.shelf  # CV045",
@@ -978,6 +1005,113 @@ SHELF = "shelf = session.get(Shelf, 1)\n"
 )
 def test_one_entry_for_each_missing_load(tmp_path: Path, body: str) -> None:
     """What an object lacks is reported once, at the first read on each path, with the call that explains it best."""
+    check_body(tmp_path, body)
+
+
+REFRESH = "session.refresh(book, ['shelf'])"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # What a part that may not run loads or reads.
+        f"{BOOK}{REFRESH} if flag else None\nreturn book.shelf  # CV038",
+        f"{BOOK}None if flag else {REFRESH}\nreturn book.shelf  # CV038",
+        f"{BOOK}flag and {REFRESH}\nreturn book.shelf  # CV038",
+        f"{BOOK}flag or {REFRESH}\nreturn book.shelf  # CV038",
+        f"{BOOK}{REFRESH} or flag\nreturn book.shelf",
+        f"{BOOK}{REFRESH} if {REFRESH} else flag\nreturn book.shelf",
+        f"{BOOK}made(flag and book.shelf)  # CV045\nreturn book.shelf  # CV045",
+        f"{BOOK}made(book.shelf and flag)  # CV045\nreturn book.shelf",
+        f"{BOOK}made(book.shelf if flag else book.shelf)  # CV045 CV045\nreturn book.shelf",
+        f"{BOOK}made(flag and (book := given))\nreturn book.shelf  # CV045",
+        f"{BOOK}made((book := given) and flag)\nreturn book.shelf",
+        f"{BOOK}made([i for i in given if book.shelf])  # CV045\nreturn book.shelf  # CV045",
+        f"{BOOK}made(lambda: book.shelf)  # CV045\nreturn book.shelf  # CV045",
+        # What a condition has read is read where it was true or false.
+        f"{BOOK}if flag and book.shelf:  # CV045\n    return book.shelf",
+        f"{BOOK}if flag and book.shelf:  # CV045\n    return None\nreturn book.shelf  # CV045",
+        f"{BOOK}if flag or book.shelf:  # CV045\n    return book.shelf  # CV045\nreturn book.shelf",
+        f"{BOOK}if not (flag and book.shelf):  # CV045\n    return book.shelf  # CV045\nreturn book.shelf",
+        f"{BOOK}return book.shelf.name if flag and book.shelf else None  # CV045",
+        f"{BOOK}while flag and book.shelf:  # CV045\n    made(book.shelf)",
+        f"{BOOK}while book.shelf:  # CV045\n    made(book.shelf)\nreturn book.shelf",
+        # The items of a comprehension: each comes to the first condition, and not to what follows.
+        (
+            "found = session.scalars(select(Book)).all()\nmade([b.title for b in found if b.shelf])  # CV045\n"
+            "return [b.shelf for b in found]"
+        ),
+        (
+            "found = session.scalars(select(Book)).all()\nmade([b.shelf for b in found if b.title])  # CV045\n"
+            "return [b.shelf for b in found]  # CV045"
+        ),
+        (
+            "found = session.scalars(select(Book)).all()\nmade([b for b in found if flag if b.shelf])  # CV045\n"
+            "return [b.shelf for b in found]  # CV045"
+        ),
+        (
+            "found = session.scalars(select(Book)).all()\n"
+            "return [b.shelf.name for b in found if b.title and b.shelf]  # CV045"
+        ),
+        f"{SHELF}return [b.title for b in shelf.books], shelf.books  # CV045",
+    ],
+)
+def test_expressions_that_do_not_always_run(tmp_path: Path, body: str) -> None:
+    """What stands behind a condition of an expression counts on the path where it runs, and there alone."""
+    check_body(tmp_path, body)
+
+
+FOUND = "found = session.scalars(select(Book)).all()\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # The items are there before the loop runs, and what expires all objects expires those that follow too.
+        f"{FOUND}for book in found:\n    made(book.title)  # CV037\n    session.expire_all()",
+        "for book in session.scalars(select(Book)):\n    made(book.title)  # CV037\n    session.expire_all()",
+        f"{FOUND}for i, book in enumerate(found):\n    made(book.title)  # CV037\n    session.expire_all()",
+        f"{FOUND}for book in found:\n    made(book.title)\n    session.expire(book)",
+        f"{FOUND}for book in found:\n    made(book.title)\n    session.expire_all()\n    break",
+        (f"{FOUND}for book in found:\n    session.refresh(book)\n    made(book.title)\n    session.expire_all()"),
+        # What a loop loads of each item is there in the list.
+        f"{FOUND}for book in found:\n    {REFRESH}\nreturn [b.shelf for b in found], found[0].other  # CV045",
+        f"{FOUND}for i, book in enumerate(found):\n    {REFRESH}\nreturn found[0].shelf",
+        f"{FOUND}for book in found:\n    if flag:\n        {REFRESH}\nreturn found[0].shelf  # CV038",
+        f"{FOUND}for book in found:\n    {REFRESH}\n    if flag:\n        break\nreturn found[0].shelf  # CV038",
+        f"{FOUND}for book in found:\n    if flag:\n        continue\n    {REFRESH}\nreturn found[0].shelf  # CV038",
+        f"{FOUND}for book in found:\n    made(book.shelf)  # CV045\n    {REFRESH}",
+        f"{FOUND}for book in found:\n    book = given\n    {REFRESH}\nreturn found[0].shelf  # CV045",
+        # Another name may stand for the object, or for another one of the same list.
+        f"{BOOK}other = book\n{REFRESH}\nreturn other.shelf  # CV038",
+        f"{FOUND}book = found[0]\n{REFRESH}\nreturn found[1].shelf  # CV038",
+        f"{FOUND}session.refresh(found[0], ['shelf'])\nreturn found[0].shelf  # CV038",
+        # A list that is filled.
+        "found = []\nfound.append(session.get(Book, 1))\nreturn found[0].shelf  # CV045",
+        (
+            "found = []\nfor i in given:\n    found.append(session.get(Book, i))\n"
+            "return [b.shelf for b in found]  # CV045"
+        ),
+        (
+            f"found = []\nfor i in given:\n    book = session.get(Book, i)\n    {REFRESH}\n    found.append(book)\n"
+            "return [b.shelf for b in found]"
+        ),
+        "found = set()\nfound.add(session.get(Book, 1))\nreturn [b.shelf for b in found]  # CV045",
+        "found = []\nfound.extend(session.scalars(select(Book)))\nreturn found[0].shelf  # CV045",
+        "found = []\nfound.insert(0, session.get(Book, 1))\nreturn found[0].shelf  # CV045",
+        "given.append(session.get(Book, 1))\nreturn given[0].shelf",
+        f"{BOOK}found = []\nfound.append(given)\nreturn found[0].shelf, book.shelf  # CV045",
+        "opts = []\nopts.append(selectinload(Book.shelf))\nreturn session.get(Book, 1, options=opts).shelf",
+        "opts = []\nopts.append(joinedload(Book.other))\nreturn session.get(Book, 1, options=opts).shelf  # CV045",
+        "opts = []\nopts.append(given)\nreturn session.get(Book, 1, options=opts).shelf  # CV038",
+        (
+            "opts = []\nif flag:\n    opts.append(joinedload(Book.other))\nopts.append(joinedload(Book.shelf))\n"
+            "book = session.get(Book, 1, options=opts)\nreturn book.shelf, book.other  # CV038"
+        ),
+    ],
+)
+def test_items_of_a_list(tmp_path: Path, body: str) -> None:
+    """An item has what became of it in a loop, and a list what was put into it."""
     check_body(tmp_path, body)
 
 
@@ -1064,6 +1198,60 @@ def test_many_conditional_assignments(tmp_path: Path) -> None:
     check_body(
         tmp_path, f"{BOOK}{changes}if flag:\n    book.shelf = given\nreturn book.shelf, book.other  # CV038 CV045"
     )
+
+
+MANY = 24
+LIMIT = 4
+"""How many seconds of CPU time the report may take for one of the functions below, which take less than one."""
+TREE = "node = session.get(Node, 1)\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Each step along a relationship gives another object.
+        (
+            f"{TREE}for key in given:\n    while node.key != key:\n        if key < node.key:\n"
+            "            node = node.left  # CV045\n        else:\n            node = node.right  # CV045"
+        ),
+        (
+            f"{TREE}while flag:\n    while given:\n        if flag:\n            node = node.left  # CV045\n"
+            "        elif given:\n            node = node.right  # CV045\n        else:\n"
+            "            node = node.up  # CV045"
+        ),
+        "link = session.get(Link, 1)\nwhile flag:\n"
+        + "".join(f"    if given == {i}:\n        link = link.to{i}  # CV045\n" for i in range(9)),
+        # Each condition gives another statement, list of options or row.
+        *(
+            f"stmt, opts = select(Book), []\n{lines}return session.scalar(stmt.options(*opts)).shelf{code}"
+            for code, lines in (
+                (code, "".join(line.format(i) for i in range(MANY)))
+                for line, code in (
+                    ("if given.a{0}:\n    stmt = stmt.options(joinedload(Book.a{0}))\n", "  # CV045"),
+                    ("if given.a{0}:\n    opts = [*opts, joinedload(Book.a{0})]\n", "  # CV038"),
+                    ("if given.a{0}:\n    opts.append(joinedload(Book.a{0}))\n", "  # CV038"),
+                    ("stmt = stmt.options(joinedload(Book.a{0})) if given.a{0} else stmt\n", "  # CV045"),
+                    ("if given.a{0}:\n    stmt = stmt.add_columns(Shelf)\n", "  # CV045"),
+                )
+            )
+        ),
+        (
+            "stmt = select(Book)\n"
+            + "".join(
+                f"if given.a{i}:\n    stmt = stmt.add_columns({('Shelf', 'Label')[i % 2]})\n" for i in range(MANY)
+            )
+            + "return session.scalar(stmt).shelf  # CV038"
+        ),
+    ],
+)
+def test_functions_with_many_paths(tmp_path: Path, body: str) -> None:
+    """The time to read a function does not grow with the number of ways through it."""
+    source = f"{OBJECTS}{ROUTE}{indent(body, '    ').strip()}\n"
+    analysis = analysed(tmp_path, source, models=MODELS, crud=CRUD)
+    before = time.process_time()
+    entries = entries_of(analysis)
+    assert time.process_time() - before < LIMIT
+    assert [entry.code for entry in entries] == EXPECTED_CODE.findall(body)
 
 
 @pytest.mark.parametrize(

@@ -21,10 +21,10 @@ from libcst import matchers
 from libcst.matchers import findall
 
 from kwik_migrate.convert.loaded import (
+    ITEMS,
     NOTHING,
     UNSEEN,
     Entity,
-    Loads,
     Many,
     Option,
     State,
@@ -35,17 +35,21 @@ from kwik_migrate.convert.loaded import (
     item_at,
     iterate,
     join,
+    keys_in,
+    load,
     many,
     started,
+    united,
 )
 from kwik_migrate.convert.loading import MAX_DEPTH, WITHOUT_LOADING, CallReader
 from kwik_migrate.convert.models import DYNAMIC, RAISE, UNMAPPED, Models
 from kwik_migrate.convert.scopes import Assigned, bound_names, parameters_of
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Callable, Sequence
+    from collections.abc import Set as AbstractSet
 
-    from kwik_migrate.convert.loaded import Cause, Key, Step, Value, Values
+    from kwik_migrate.convert.loaded import Cause, Key, Note, Value, Values
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.session_calls import SessionCalls
     from kwik_migrate.convert.symbols import FunctionInfo
@@ -55,6 +59,8 @@ WITH_QUERY = "with a query"
 PROVEN = frozenset({"select", "True", DYNAMIC, RAISE, WITH_QUERY})
 """The values of ``lazy`` with which a relationship is not there; any other is one that cannot be read."""
 
+MAX_STEPS = 4
+"""How many relationships are followed from one to the other."""
 MAX_ROUNDS = 5
 """How often a loop is read: each time, what its end leaves is there at its start."""
 
@@ -170,18 +176,16 @@ class _Walker(CallReader):
                     if self._state is not None:
                         self._simple(part)
             case libcst.If(test=test, body=body, orelse=orelse):
-                self.value(test)
-                before = self.state.copy()
+                _, self._state, false = self._test(test)
                 self._run(body)
-                end, self._state = self._state, before
+                end, self._state = self._state, false
                 if orelse is not None:
                     self._statement(orelse) if isinstance(orelse, libcst.If) else self._run(orelse)
                 self._state = join([end, self._state])
-            case libcst.For(target=target, iter=source):
-                items = iterate(self.value(source))
-                self._loop(node, lambda: self._store(target, items), {one.key for one in entities(items)})
+            case libcst.For(iter=source):
+                self._for(node, iterate(self.value(source)))
             case libcst.While(test=test):
-                self._loop(node, lambda: self.value(test))
+                self._loop(node, lambda: self._test(test)[1:])
             case libcst.Try() | libcst.TryStar():
                 self._try(node)
             case libcst.With(items=items, body=body):
@@ -231,26 +235,59 @@ class _Walker(CallReader):
             case _:
                 self._visit(node)
 
-    def _loop(self, node: libcst.For | libcst.While, start: Callable[[], object], items: Collection[Key] = ()) -> None:
+    def _for(self, node: libcst.For, items: Values) -> None:
+        """Read a loop over ``items``, which are there before it runs: what expires all objects expires them as well."""
+        name = f"{ITEMS}{self._at(node)}"
+        self.state.values[name] = items
+
+        def start() -> tuple[State, State]:
+            left = self.state.copy()
+            self._store(node.target, self.state.values[name])
+            return self.state, left
+
+        keys = keys_in(items)
+        end = self._loop(node, start, keys)
+        if self._state is None:
+            return
+        del self._state.values[name]
+        # What the loop loaded for each item is there in the list that has them.
+        last = [] if end is None else [one for bound in bound_names(node.target) for one in end.objects(bound.value)]
+        for key in keys & {one.key for one in last}:
+            names = frozenset.intersection(*(one.held for one in last if one.key == key))
+            self._state.values = {other: load(values, {key}, names) for other, values in self._state.values.items()}
+
+    def _loop(
+        self,
+        node: libcst.For | libcst.While,
+        start: Callable[[], tuple[State | None, ...]],
+        items: AbstractSet[Key] = frozenset(),
+    ) -> State | None:
+        """
+        Read a loop, and return what holds at the end of its body, None when something else may end the loop.
+
+        ``start`` gives what holds where the body runs, and where the loop ends before it.
+        """
         head, breaks = self.state, []
         for _ in range(MAX_ROUNDS):
             self._state = head.copy()
-            start()
+            self._state, _ = start()
             self._breaks.append([])
             self._continues.append([])
             self._run(node.body)
-            breaks = self._breaks.pop()
+            breaks += self._breaks.pop()
             end = join([self._state, *self._continues.pop()])
             following = join([head, end])
             if end is None or following == head:
                 break
             # Where the loop does not run there are no items, so what is noted of them is so on each path.
-            noted = frozenset(note for note in end.noted if note[0] in items)
+            noted = frozenset(note for note in end.noted if note[0] <= items)
             head = replace(following, noted=following.noted | noted)
         self._state = head.copy()
+        _, self._state = start()
         if node.orelse is not None:
             self._run(node.orelse)
         self._state = join([self._state, *breaks])
+        return None if breaks else end
 
     def _try(self, node: libcst.Try | libcst.TryStar) -> None:
         raised: State | None = self.state.copy()
@@ -367,11 +404,16 @@ class _Walker(CallReader):
                 self._store(target, values, inner)
                 return values
             case libcst.IfExp(test=test, body=body, orelse=orelse):
-                self.value(test)
-                return self.value(body) | self.value(orelse)
-            case libcst.BooleanOperation(left=left, operator=operator, right=right):
-                first, second = self.value(left), self.value(right)
-                return first | second if isinstance(operator, libcst.Or) else second
+                _, self._state, false = self._test(test)
+                values, end = self.value(body), self._state
+                self._state = false
+                values |= self.value(orelse)
+                self._state = join([end, self._state])
+                return united(values)
+            case libcst.BooleanOperation():
+                values, *states = self._test(node)
+                self._state = join(states)
+                return values
             case libcst.Tuple(elements=elements) | libcst.List(elements=elements) | libcst.Set(elements=elements):
                 return self._collection(node, elements)
             case libcst.ListComp(elt=elt) | libcst.SetComp(elt=elt) | libcst.GeneratorExp(elt=elt):
@@ -387,6 +429,21 @@ class _Walker(CallReader):
             case _:
                 self._visit(node)
                 return NOTHING
+
+    def _test(self, node: libcst.BaseExpression) -> tuple[Values, State | None, State | None]:
+        """Read a condition, and return what it may give, and what holds where it is true and where it is false."""
+        match node:
+            case libcst.BooleanOperation(left=left, operator=operator, right=right):
+                is_and = isinstance(operator, libcst.And)
+                first, true, false = self._test(left)
+                self._state = true if is_and else false
+                second, yes, no = self._test(right)
+                return (second, yes, join([false, no])) if is_and else (united(first | second), join([true, yes]), no)
+            case libcst.UnaryOperation(operator=libcst.Not(), expression=inner):
+                _, true, false = self._test(inner)
+                return NOTHING, false, true
+        values = self.value(node)
+        return values, self.state, self.state.copy()
 
     def _visit(self, node: libcst.CSTNode) -> None:
         """Read the expressions in a node that gives nothing of interest."""
@@ -411,21 +468,27 @@ class _Walker(CallReader):
 
     def _comprehension(self, node: libcst.BaseComp, parts: Sequence[libcst.BaseExpression]) -> Values:
         """Read a comprehension, whose names are its own, and return what the last of ``parts`` gives."""
+        loop: libcst.CompFor | None = node.for_in
+        items, found, noted = iterate(self.value(node.for_in.iter)), NOTHING, None
         outer = self.state
         self._state = outer.copy()
-        loop: libcst.CompFor | None = node.for_in
         while loop is not None:
-            self._store(loop.target, iterate(self.value(loop.iter)))
+            found |= items
+            self._store(loop.target, items)
             for condition in loop.ifs:
-                self.value(condition.test)
+                _, self._state, false = self._test(condition.test)
+                # Each item comes to the first condition, and not to what follows it.
+                noted = self.state.noted & false.noted if noted is None else noted
             loop = loop.inner_for_in
+            items = NOTHING if loop is None else iterate(self.value(loop.iter))
         values = [self.value(part) for part in parts]
-        self._leave(outer)
+        self._leave(outer, found, self.state.noted if noted is None else noted)
         return values[-1]
 
-    def _leave(self, outer: State) -> None:
-        """Go back to the state around an expression with names of its own."""
-        outer.noted = self.state.noted
+    def _leave(self, outer: State, items: Values, noted: frozenset[Note]) -> None:
+        """Go back to the state around an expression that has names of its own, and runs where there are ``items``."""
+        keys = keys_in(items)
+        outer.noted |= {note for note in noted if note[0] <= keys}
         self._state = outer
 
     def _lambda(self, node: libcst.Lambda, first: Values = NOTHING) -> Values:
@@ -435,7 +498,7 @@ class _Walker(CallReader):
         for position, (_, param) in enumerate(parameters_of(node.params)):
             self._bind(param.name.value, NOTHING if position else first)
         values = self.value(node.body)
-        self._leave(outer)
+        self._leave(outer, first, self.state.noted)
         return values
 
     def _subscript(self, node: libcst.Subscript) -> Values:
@@ -462,18 +525,19 @@ class _Walker(CallReader):
             self._hold(node.value.value, attribute)
         found: set[Value] = set()
         for one in objects:
+            if one.back is not None and one.back[0] == attribute:
+                found.add(one.back[1])
+                continue
             target = None if one.cls is None else self._models.target(one.cls, attribute)
-            if target is None:
+            if target is None or len(one.via) == MAX_STEPS:
                 continue
             below = one.loads.below(one.cls, attribute, self._reader.is_related)
             if attribute in one.held:
                 below |= UNSEEN  # another object may have been assigned
-            if (back := self._models.inverse(one.cls or "", attribute)) is not None:
-                # The session has the object already, so what leads back to it sends no query.
-                step: tuple[Step, ...] = ((target.cls, back),)
-                below |= one.loads.after(step) | Loads(frozenset({step, (*step, (one.cls, attribute))}))
             name = f"{(one.cls or '').rpartition('.')[2]}.{attribute}"
-            given = Entity(target.cls, one.at, below, one.place, (*one.via, name))
+            inverse = self._models.inverse(one.cls or "", attribute)
+            back = None if inverse is None else (inverse, one)
+            given = Entity(target.cls, one.at, below, one.place, (*one.via, name), back)
             if target.is_many is not False:
                 found.add(Many(frozenset({given})))
             if not target.is_many:
@@ -484,8 +548,9 @@ class _Walker(CallReader):
         """Note the read of an attribute that an object does not have, unless a read before it is noted for the same."""
         attribute, state = node.attr.value, self.state
         name = node.value.value if isinstance(node.value, libcst.Name) else ""
-        left = [one for one in objects if (one.key, attribute) not in state.noted]
-        if (objects and not left) or (name, attribute) in state.noted:
+        keys = frozenset(one.key for one in objects) or frozenset({name})
+        left = [one for one in objects if (frozenset({one.key}), attribute) not in state.noted]
+        if (objects and not left) or (keys, attribute) in state.noted:
             return
         found: LazyRead | StaleRead | None
         if (cause := self._stale(node, name, left)) is not None:
@@ -494,7 +559,7 @@ class _Walker(CallReader):
             found = self._lazy(node, left, method)
         if found is not None:
             self.found[node] = found
-            state.noted |= {(key, attribute) for key in ({one.key for one in left} or {name})}
+            state.noted |= {(keys, attribute)}
 
     def _stale(self, node: libcst.Attribute, name: str, objects: Sequence[Entity]) -> Cause | None:
         """Return the flush or expiration that removed the value of an attribute."""

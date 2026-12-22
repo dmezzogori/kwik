@@ -19,6 +19,7 @@ from libcst.matchers import Name, findall
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import _string, _strings, argument, is_none
 from kwik_migrate.convert.loaded import (
+    ITEMS,
     NAMES,
     NOTHING,
     UNSEEN,
@@ -36,8 +37,11 @@ from kwik_migrate.convert.loaded import (
     change,
     fixed,
     iterate,
+    keys_in,
+    load,
     many,
     merged,
+    united,
     without_entities,
 )
 from kwik_migrate.convert.models import MODEL, SELECT_OPTIONS, SQLALCHEMY
@@ -91,6 +95,8 @@ SAME = frozenset({"unique", "yield_per", "tuples"})
 ALL = frozenset({"all", "fetchall", "fetchmany", "copy"})
 ONE = frozenset({"one", "one_or_none", "first", "fetchone", "pop"})
 SCALAR = frozenset({"scalar", "scalar_one", "scalar_one_or_none"})
+FILLS = frozenset({"append", "add", "insert", "extend"})
+"""The methods that put something into a list or set."""
 LISTS = frozenset({"list", "tuple", "set", "frozenset", "reversed", "iter"})
 CHOOSERS = frozenset({"sorted", "min", "max"})
 """The functions that give a ``key`` each item."""
@@ -156,6 +162,8 @@ class CallReader(ABC):
                 self._relate(node.args)
             if not all(isinstance(value, Model) for value in holder):
                 given = self._arguments(node, iterate(holder))
+                if method in FILLS and isinstance(func.value, libcst.Name):
+                    self._fill(func.value.value, method, given)
                 known = self._method(node, method, holder, given)
                 return self._passed_on(given) if known is None else known
         return self._function_call(node, func)
@@ -265,7 +273,7 @@ class CallReader(ABC):
             case "flush":
                 self._flush(node)
             case "expire" | "refresh":
-                self._reload(node, is_refresh=method == "refresh")
+                self._reload(node, given, is_refresh=method == "refresh")
             case "expire_all":
                 self._expire_all(node)
         return NOTHING
@@ -340,12 +348,19 @@ class CallReader(ABC):
                 state.tracks[name] = Track(expired=cause)
         state.noted = frozenset()
 
-    def _reload(self, node: libcst.Call, *, is_refresh: bool) -> None:
+    def _reload(self, node: libcst.Call, given: dict[libcst.CSTNode, Values], *, is_refresh: bool) -> None:
         """Read ``refresh(x)`` or ``expire(x)``, of some attributes or of all."""
         holder, attributes = argument(node, 0, "instance"), argument(node, 1, "attribute_names")
+        names, state, cause = _strings(attributes), self.state, self._cause(node)
+        if is_refresh and names is not None and holder is not None:
+            keys = keys_in(given.get(holder, NOTHING))
+            for other, values in state.values.items():
+                # Another name may stand for the object, or for another one that the same place gives.
+                if not other.startswith(ITEMS):
+                    state.values[other] = united(values | load(values, keys, names))
         if not isinstance(holder, libcst.Name):
             return
-        name, names, state, cause = holder.value, _strings(attributes), self.state, self._cause(node)
+        name = holder.value
         # Names that are not in sight may be those of relationships.
         loads = Loads(is_open=attributes is not None)
 
@@ -520,6 +535,15 @@ class CallReader(ABC):
             return replace(statement, items=(*(before or ()), *added) if is_known else None)
         return None
 
+    def _fill(self, name: str, method: str, given: dict[libcst.CSTNode, Values]) -> None:
+        """Put what ``append`` and the like are given into a list that is followed under a name."""
+        *_, added = (NOTHING, *given.values())
+        # What is not known may be a loader option.
+        added = (iterate(added) if method == "extend" else added) or frozenset({Option(UNSEEN)})
+        lists = [one for one in self.state.values.get(name, NOTHING) if isinstance(one, Many | Fixed)]
+        if lists:
+            self.state.values[name] = united(NOTHING.union(*(many(iterate(frozenset({one})) | added) for one in lists)))
+
     # Functions of Python.
 
     def _builtin(self, node: libcst.Call, name: str) -> Values:
@@ -531,7 +555,7 @@ class CallReader(ABC):
         values = list(self._arguments(node).values())
         first = values[0] if values else NOTHING
         if name in LISTS:
-            return many(iterate(first))
+            return many(iterate(first)) if values else fixed(())
         if name == "next":
             return iterate(first) | NOTHING.union(*values[1:])
         if name == "enumerate":

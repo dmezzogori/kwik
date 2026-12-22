@@ -13,7 +13,7 @@ from functools import reduce
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Mapping
 
 Step = tuple[str | None, str]
 """An attribute that a loader option names, with its class when it is known."""
@@ -43,6 +43,10 @@ class Loads:
     def __or__(self, other: Loads) -> Loads:
         """Return what both load together."""
         return Loads(self.paths | other.paths, self.has_all or other.has_all, self.is_open or other.is_open)
+
+    def __and__(self, other: Loads) -> Loads:
+        """Return what each of the two loads."""
+        return Loads(self.paths & other.paths, self.has_all and other.has_all, self.is_open and other.is_open)
 
     def cover(self, cls: str | None, attribute: str, is_related: Callable[[str, str], bool]) -> bool:
         """Tell whether a relationship of ``cls`` is loaded; ``is_related`` tells whether an object may be of both."""
@@ -92,6 +96,8 @@ class Statement:
 
 Key = str | tuple[object, ...]
 """What tells one object from another: where the function gets it and how, or its name when that is not known."""
+Note = tuple[frozenset[Key], str]
+"""An attribute that is reported as missing: that of an object, or of one of several when it is not known which."""
 NAMES: frozenset[str] = frozenset()
 
 
@@ -102,8 +108,9 @@ class Entity:
 
     ``at`` is the line and column where the function gets it. ``place`` says where its loader options are, empty for
     those of a statement or ``get``, None when there are none. ``via`` has the relationships that lead to it from the
-    object that the query names. ``held`` has the attributes that got a value since, by an assignment or a ``refresh``
-    that names them, and ``expired`` is what removed all values since.
+    object that the query names, and ``back`` the one that leads back to an object which the session has, with that
+    object. ``held`` has the attributes that got a value since, by an assignment or a ``refresh`` that names them, and
+    ``expired`` is what removed all values since.
 
     One that the function makes is ``new`` until a flush has ``made`` its row: it has what it was given then, and none
     of the relationships that a query loads with an object. ``computed`` are the attributes that it was given as SQL.
@@ -114,6 +121,7 @@ class Entity:
     loads: Loads = field(default_factory=Loads)
     place: str | None = ""
     via: tuple[str, ...] = ()
+    back: tuple[str, Entity] | None = None
     held: frozenset[str] = NAMES
     expired: Cause | None = None
     stage: Literal["new", "made", "loaded"] = "loaded"
@@ -126,7 +134,8 @@ class Entity:
 
     def has(self, attribute: str, is_related: Callable[[str, str], bool]) -> bool:
         """Tell whether a relationship is loaded."""
-        return attribute in self.held or self.loads.cover(self.cls, attribute, is_related)
+        leads_back = self.back is not None and self.back[0] == attribute
+        return leads_back or attribute in self.held or self.loads.cover(self.cls, attribute, is_related)
 
 
 @dataclass(frozen=True)
@@ -168,8 +177,12 @@ Value = Model | Statement | Option | Entity | Many | Fixed | Rows
 Values = frozenset[Value]
 NOTHING: Values = frozenset()
 
+ITEMS = "items of "
+"""How the name begins under which the items of a loop are kept: that of no variable does."""
 MAX_NESTING = 4
 """How many collections inside each other are followed."""
+MAX_VALUES = 200
+"""How many values one variable may have at one point: with more, nothing is said of it."""
 
 
 def many(items: Values) -> Values:
@@ -214,23 +227,31 @@ def change(values: Values, function: Callable[[Entity], Entity]) -> Values:
     return frozenset(map(one, values))
 
 
+def load(values: Values, keys: Collection[Key], names: Iterable[str]) -> Values:
+    """Return values in which the objects with some ``keys`` have the attributes ``names``."""
+    return change(values, lambda one: replace(one, held=one.held.union(names)) if one.key in keys else one)
+
+
 def entities(values: Values) -> list[Entity]:
     """Return the objects among some values, the one that most is known of first."""
     found = [value for value in values if isinstance(value, Entity)]
-    return sorted(
-        found, key=lambda one: (one.cls is None, one.loads.is_open, one.at, one.cls or "", one.place or "", one.via)
-    )
+
+    def rank(one: Entity) -> tuple[object, ...]:
+        return one.cls is None, one.loads.is_open, one.at, one.cls or "", one.place or "", one.via, sorted(one.held)
+
+    return sorted(found, key=rank)
+
+
+def keys_in(values: Values) -> set[Key]:
+    """Return what tells the objects in some values from others, also those in collections."""
+    found: set[Key] = set()
+    change(values, lambda one: found.add(one.key) or one)
+    return found
 
 
 def without_entities(values: Values) -> Values:
     """Return the values that have no object in them, as statements and loader options."""
-
-    def is_without(value: Value) -> bool:
-        found: list[Entity] = []
-        change(frozenset({value}), lambda one: found.append(one) or one)
-        return not found
-
-    return frozenset(filter(is_without, values))
+    return frozenset(value for value in values if not keys_in(frozenset({value})))
 
 
 def merged(values: Values) -> Loads:
@@ -368,12 +389,12 @@ class State:
     """
     What the names of a function may hold at one point of it, and what became of the objects under them.
 
-    ``noted`` has the attributes that are reported as missing already, each with its object.
+    ``noted`` has what is reported already.
     """
 
     values: dict[str, Values] = field(default_factory=dict)
     tracks: dict[str, Track] = field(default_factory=dict)
-    noted: frozenset[tuple[Key, str]] = frozenset()
+    noted: frozenset[Note] = frozenset()
 
     def copy(self) -> State:
         """Return a state that changes on its own."""
@@ -404,7 +425,7 @@ class State:
     def forget(self, keys: set[Key], names: Iterable[str] | None = None) -> None:
         """Forget that attributes of some objects are reported, all or those with ``names``: they changed since."""
         self.noted = frozenset(
-            (key, name) for key, name in self.noted if key not in keys or (names is not None and name not in names)
+            (of, name) for of, name in self.noted if of.isdisjoint(keys) or (names is not None and name not in names)
         )
 
 
@@ -422,23 +443,35 @@ def join(states: Iterable[State | None]) -> State | None:
             both = [one.tracks.get(name, Track()) for one in (joined, state) if one.has(name)]
             joined.tracks[name] = reduce(Track.__or__, both)
         for name, values in state.values.items():
-            joined.values[name] = _united(joined.values.get(name, NOTHING) | values)
+            joined.values[name] = united(joined.values.get(name, NOTHING) | values)
         joined.noted &= state.noted
     return joined
 
 
-def _united(values: Values) -> Values:
+def united(values: Values) -> Values:
     """
-    Return values with at most two of each object: with what it holds on every path, and with what it does on any.
+    Return values with at most two of each object, statement and list: with what it has on every path, and on any.
 
-    That tells all there is to know of one attribute, where an object for each path would be too many.
+    That tells all there is to know of one attribute, where a value for each path would be too many.
     """
-    held: dict[Entity, list[frozenset[str]]] = {}
-    for one in entities(values):
-        held.setdefault(replace(one, held=NAMES), []).append(one.held)
-    united = {
-        replace(one, held=function(*found))
-        for one, found in held.items()
-        for function in (frozenset.intersection, frozenset.union)
-    }
-    return frozenset(value for value in values if not isinstance(value, Entity)) | united
+    objects: dict[Entity, list[frozenset[str]]] = {}
+    statements: dict[tuple[Values, ...] | None, list[Loads]] = {}
+    lists: list[Values] = []
+    found: set[Value] = set()
+    for value in values:
+        match value:
+            case Entity(held=held):
+                objects.setdefault(replace(value, held=NAMES), []).append(held)
+            case Statement(items=items, loads=loads):
+                statements.setdefault(items, []).append(loads)
+            case Many(items=inside):
+                lists.append(inside)
+            case _:
+                found.add(value)
+    for one, names in objects.items():
+        found |= {replace(one, held=reduce(both, names)) for both in (frozenset.__and__, frozenset.__or__)}
+    for items, options in statements.items():
+        found |= {Statement(items, reduce(both, options)) for both in (Loads.__and__, Loads.__or__)}
+    if lists:
+        found |= {Many(reduce(frozenset.__and__, lists)), Many(united(reduce(frozenset.__or__, lists)))}
+    return frozenset(found) if len(found) <= MAX_VALUES else NOTHING
