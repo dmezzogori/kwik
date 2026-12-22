@@ -299,6 +299,10 @@ async def give_async(): return 1
             patch("app.services.Gateway", return_value=gateway)
             patch("app.services.Gateway", return_value=MagicMock(spec=Gateway))
             patch("app.services.Gateway", return_value=None)
+            patch("app.services.Gateway", spec=True, return_value=MagicMock())
+            patch("app.services.Gateway", spec_set=True, return_value=Worse())
+            patch("app.services.Gateway", MagicMock(return_value=Other()))
+            monkeypatch.setattr(services, "Gateway", MagicMock(return_value=MagicMock(spec=Gateway)))
             """,
             None,
         ),
@@ -333,8 +337,10 @@ async def give_async(): return 1
             monkeypatch.setattr(services, "Gateway", Worst)
             patch("app.services.gateway", return_value=MagicMock())
             patch("app.services.Gateway", return_value=MagicMock())
-            patch("app.services.Gateway", spec=True, return_value=MagicMock())
             patch("app.services.Gateway", return_value=unknown)
+            patch("app.services.Gateway", autospec=True, return_value=MagicMock())
+            patch("app.services.Gateway", MagicMock(return_value=MagicMock()))
+            monkeypatch.setattr(services, "Gateway", Mock(return_value=json.JSONDecoder()))
             """,
             "CV050",
         ),
@@ -432,6 +438,7 @@ def test_what_a_patched_class_gives(tmp_path: Path) -> None:
             patch("app.services.gateway", return_value=MagicMock())
             patch("app.services.Gateway", return_value=MagicMock())
             patch("app.services.Gateway", return_value=Fake())
+            patch("app.services.Gateway", MagicMock(return_value=MagicMock()))
             patch("kwik.testing.Scenario", return_value=FakeScenario())
     """
     found = converted(tmp_path, test_a=source).entries
@@ -440,14 +447,19 @@ def test_what_a_patched_class_gives(tmp_path: Path) -> None:
         "`app.services.gateway` (`send`), and the mock in its place has none",
         "`app.services.Gateway()`, and the mock in its place has none for `send`",
         "`app.services.Gateway()`, and the `Fake` in its place has a plain function for `send`",
+        "`app.services.Gateway()`, and the mock in its place has none for `send`",
         "`kwik.testing.Scenario()`, and the `FakeScenario` in its place has a plain function for `build`",
     ]
     fixes = [entry.fix or "" for entry in found]
     assert [fix.partition("`")[0] for fix in fixes] == [
         *("pass ", "pass ", "give the mock the class whose place it takes as "),
-        *("make it an ", "make it an "),
+        *("make it an ", "give the mock the class whose place it takes as ", "make it an "),
     ]
-    assert [OF_A_RESULT in fix for fix in fixes] == [True, True, True, False, False]
+    assert [OF_A_RESULT in fix for fix in fixes] == [True, True, True, False, True, False]
+    assert ["What the test gives a class as its `return_value` needs them itself" in fix for fix in fixes] == [
+        *(True, True),
+        *[False] * 4,
+    ]
 
 
 MOCKS_BEFORE = """
@@ -1161,6 +1173,31 @@ def test_uses_of_the_client(tmp_path: Path, uses: str, code: str | None) -> None
         # Each request is awaited, but for those of the two sync clients, and what only builds one.
         others = ("other.get", "mine.get", "build_request")
         assert found.files["tests/test_a.py"].count("await ") == uses.count('"/")') - len(others)
+
+
+@pytest.mark.parametrize("request_", ['api.client.get("/")', 'getattr(api.client, "get")("/")'])
+def test_a_client_that_is_kwiks_for_some_callers(tmp_path: Path, request_: str) -> None:
+    """Nothing shows that the requests are coroutines for all of them, so they stay, with one entry in a function."""
+    source = f"""
+        import pytest
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        class Api:
+            def __init__(self, client): self.client = client
+        @pytest.fixture
+        def api(client): return Api(client)
+        @pytest.fixture
+        def other(): return Api(TestClient(FastAPI()))
+        def test_a(api):
+            assert {request_}
+            assert {request_}
+    """
+    found = converted(tmp_path, test_a=source)
+    assert [(entry.code, "`api.client` is kwik's" in entry.message) for entry in found.entries] == [
+        ("CV061", False),
+        ("CV061", True),
+    ]
+    assert found.files["tests/test_a.py"] == dedent(source).lstrip()
 
 
 CLIENTS_BEFORE = """

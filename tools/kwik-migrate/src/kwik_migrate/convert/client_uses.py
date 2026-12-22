@@ -171,8 +171,10 @@ class ClientUses:
             call, func = site.node, site.node.func
             if call in self._awaited or outer.get(call) in self._awaited:
                 continue
-            if call in self._clients.mixed and isinstance(func, libcst.Attribute):
-                key = (site.caller, code_of(func.value))
+            if call in self._clients.mixed:
+                # ``x.get(...)``, or ``getattr(x, "get")(...)``.
+                holder = func.value if isinstance(func, libcst.Attribute) else cast("libcst.Call", func).args[0].value
+                key = (site.caller, code_of(holder))
                 if key not in mixed:
                     mixed.add(key)
                     yield Finding("CV061", call, MIXED.format(key[1]), SEPARATE)

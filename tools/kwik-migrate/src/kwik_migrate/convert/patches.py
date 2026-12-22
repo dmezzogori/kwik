@@ -114,7 +114,10 @@ CHAINED = (
     ". What these return is one too: where the test sets a method of what `shelf.first()` returns, set "
     "`shelf.first.return_value = MagicMock()` first"
 )
-WITH_SPEC = f"pass `spec=True`: the methods that are coroutines are an `AsyncMock` then{CHAINED}"
+WITH_SPEC = (
+    f"pass `spec=True`: the methods that are coroutines are an `AsyncMock` then{CHAINED}. What the test gives a class "
+    "as its `return_value` needs them itself: a mock its own `spec=...`, a fake `async def` methods"
+)
 MAKE_GENERATOR = "put an `async def` with a `yield` in its place"
 CHECK_EACH = "make sure that each coroutine among them gets an `AsyncMock` or an `async def`"
 
@@ -740,8 +743,13 @@ class Patches:
 
     def _decide_holder(self, one: _Replaced, coroutines: list[str], *, is_class: bool) -> None:
         kind = self.kind_of(one.value, one.site.scope)
-        given = argument(one.call, None, "return_value") if is_class and one.call is not None else None
-        if kind == "default" and given is not None:
+        given = None
+        if is_class and kind == "mock" and isinstance(one.value, libcst.Call):
+            given = argument(one.value, None, "return_value")
+        elif is_class and kind == "default" and not (self._option(one, "spec") or self._option(one, "spec_set")):
+            # With a ``spec``, ``patch`` makes the object itself.
+            given = argument(cast("libcst.Call", one.call), None, "return_value")
+        if given is not None:
             # A call of the class gives that, whatever the mock in its place is.
             self._decide_holder(replace(one, text=f"{one.text}()", value=given), coroutines, is_class=False)
         elif kind == "default":

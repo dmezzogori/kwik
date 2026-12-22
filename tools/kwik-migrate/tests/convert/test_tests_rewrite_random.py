@@ -100,9 +100,7 @@ class _Writer:
         forms = [f"{c}.get('/')", f"{c}.request('GET', '/')", f"read({c})", f"read_twice({c})[1]", f"Api({c}).read()"]
         forms += [f"[{c}.get('/') for _ in range(2)][0]", f"{c}.get(Api({c}).index)", f"Base0().fetch({c})"]
         forms += [f"IdentityAwareTestClient({c}).get_as(None, '/')", f"read_as(IdentityAwareTestClient({c}))"]
-        forms += [f"getattr(IdentityAwareTestClient({c}), 'get_as')(None, '/')"]
-        # Of an object that keeps another client as well, this has no entry.
-        forms += [f"getattr({c}, 'get')('/')"] if c == "client" else []
+        forms += [f"getattr({c}, 'get')('/')", f"getattr(IdentityAwareTestClient({c}), 'get_as')(None, '/')"]
         if self.happens(0.1):  # these are reported
             forms = [f"(lambda: {c}.get('/'))()", f"next({c}.get('/') for _ in range(2))", f"[{c}][0].get('/')"]
             forms += [f"functools.partial({c}.get, '/')()"]

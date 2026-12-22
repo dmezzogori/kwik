@@ -1017,6 +1017,15 @@ def test_objects_that_are_given(tmp_path: Path) -> None:
                 def test_mock_of_a_class():
                     fake = Mock(**{"send.return_value": 10})
                     with patch("app.shelves.Mailer", return_value=fake): assert announce() == 10
+                def test_mock_that_gives_a_mock(monkeypatch):
+                    given = MagicMock(**{"send.return_value": 12})
+                    monkeypatch.setattr("app.shelves.Mailer", MagicMock(return_value=given))
+                    assert announce() == 12
+                def test_result_of_a_class():
+                    with patch("app.shelves.Mailer") as made:
+                        made.return_value = given = Mock()
+                        given.send.return_value = 13
+                        assert announce() == 13
                 def test_assigned():
                     sender = Sender(Mailer())
                     sender.by = Mock()
@@ -1036,6 +1045,7 @@ def test_objects_that_are_given(tmp_path: Path) -> None:
                 *("test_context", "test_mock_of_a_context", "test_dependency", "test_function_for_a_dependency"),
                 *("test_mock_of_a_session", "test_result_of_a_method", "test_result_of_an_object"),
                 *("test_object_of_a_class", "test_mock_of_a_class", "test_assigned"),
+                *("test_mock_that_gives_a_mock", "test_result_of_a_class"),
             ],
             "CV050",
         )
@@ -1063,6 +1073,7 @@ def test_objects_that_are_given(tmp_path: Path) -> None:
                 "        made.return_value.send.return_value = MagicMock()"
             ),
             'fake = Mock(**{"send': 'fake = Mock(spec=Mailer, **{"send',
+            "made.return_value = given = Mock()": "made.return_value = given = Mock(spec=Mailer)",
             "sender.by = Mock()": "sender.by = Mock(spec=Mailer)",
         },
         "CV050",  # nothing shows that `test_unused` calls no method that awaits
