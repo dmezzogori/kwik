@@ -19,7 +19,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from datetime import datetime
 
-    from fastapi import FastAPI, Request
+    from fastapi import FastAPI
+    from fastapi.requests import HTTPConnection
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from kwik.settings import BaseKwikSettings
@@ -134,7 +135,7 @@ def _describe_result(result: object, missing: list[str]) -> str:
 
 
 def _application_store(
-    app: FastAPI, *, request: Request | None, session: AsyncSession, settings: BaseKwikSettings | None = None
+    app: FastAPI, *, request: HTTPConnection | None, session: AsyncSession, settings: BaseKwikSettings | None = None
 ) -> AuthSessionStore | None:
     """
     Return the store instance of ``app``, else the store its factory builds, else None.

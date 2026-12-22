@@ -17,6 +17,7 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import Depends, Request
+from fastapi.requests import HTTPConnection  # noqa: TC002 - FastAPI resolves annotations at runtime
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from kwik._next.auth import AuthSessionStore, require_active_session
@@ -32,12 +33,14 @@ from .settings import Settings  # noqa: TC001
 bearer_scheme = HTTPBearer(auto_error=False, scheme_name="bearer")
 
 
-async def _get_auth_session_store(request: Request, session: Session, settings: Settings) -> AuthSessionStore | None:
+async def _get_auth_session_store(
+    request: HTTPConnection, session: Session, settings: Settings
+) -> AuthSessionStore | None:
     """
     Return the application's auth session store, or None when it configured none.
 
     The store instance in ``app.state.auth_session_store`` wins. Otherwise the factory in
-    ``app.state.auth_session_store_factory`` builds one from the request, the request's
+    ``app.state.auth_session_store_factory`` builds one from the request or WebSocket, its
     database session and the settings, so a store bound to that session needs no
     dependency override.
     """

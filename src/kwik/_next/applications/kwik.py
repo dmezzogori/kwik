@@ -38,7 +38,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable
     from contextlib import AbstractAsyncContextManager
 
-    from fastapi import APIRouter, Request
+    from fastapi import APIRouter
+    from fastapi.requests import HTTPConnection
     from fastapi.telemetry import TelemetryConfig
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,7 +48,7 @@ if TYPE_CHECKING:
     from kwik.settings import BaseKwikSettings
 
     type SeedDb = Callable[[KwikAsyncSession, BaseKwikSettings], Awaitable[None]]
-    type AuthSessionStoreFactory = Callable[[Request | None, AsyncSession, BaseKwikSettings], AuthSessionStore]
+    type AuthSessionStoreFactory = Callable[[HTTPConnection | None, AsyncSession, BaseKwikSettings], AuthSessionStore]
 
 # What the lifespan puts on the application's state, and removes when it ends.
 _LIFESPAN_STATE = ("settings", "SessionLocal")
@@ -157,9 +158,9 @@ class Kwik:
         `seed_db` is a coroutine function called with a database session and the settings at every
         start-up; the session is committed when it returns and rolled back when it raises.
 
-        `auth_session_store_factory` is called with the request, its database session and the
-        settings, and returns the store, so a store bound to that session needs no dependency
-        override. Outside a request (`kwik.auth.store_for`) it gets None as the request. It is a
+        `auth_session_store_factory` is called with the request or WebSocket, its database session
+        and the settings, and returns the store, so a store bound to that session needs no dependency
+        override. Outside both (`kwik.auth.store_for`) it gets None instead of the request. It is a
         plain function that always returns a store, an object with every method of
         `AuthSessionStore`: whatever else it returns, None included, fails the request with a
         `TypeError`. An application without a store passes neither argument. The store

@@ -11,26 +11,55 @@ This module provides:
 from collections.abc import AsyncGenerator
 from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends
+from fastapi.requests import HTTPConnection
+from sqlalchemy.exc import PendingRollbackError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from kwik.database import async_session_scope
 from kwik.exceptions.auth import SessionRevokedError
+from kwik.logging import logger
 
 
-async def _get_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
+async def _get_session(request: HTTPConnection) -> AsyncGenerator[AsyncSession, None]:
     """
-    Yield the request's session, owning its whole lifecycle.
+    Yield the session of a request or of a WebSocket, owning its whole lifecycle.
 
     Request-scoped: it closes after the response was sent. On the way out it rolls
     back on error and otherwise commits whatever ``_commit_session`` did not see
     (writes made while streaming a body or in background tasks). That commit comes
     after the response, so the after-commit callbacks those writes registered run
     after the response as well.
+
+    A streaming response must itself commit what it has to keep: a client that leaves
+    ends the body at any point without an error. If that interrupts a statement, or if
+    the body or a background task ignored a failed one, the transaction is lost and that
+    last commit cannot succeed. The session is then rolled back with a warning in the log.
+    ``_commit_session`` has reported a transaction that was lost before the response.
+
+    A WebSocket has one session for as long as it is open. Its route commits what it has
+    to keep, and commits or rolls back before it waits for the client, since the session
+    keeps its database connection until then. What is left is committed when the route
+    returns, and rolled back when it raises, which includes a ``WebSocketDisconnect`` that
+    it does not catch. The bearer and API key dependencies need an HTTP request: a socket
+    authenticates by passing the token that the client sends, ``Session``, ``Settings`` and
+    ``AuthSessions`` to ``kwik.security.authenticate_from_token``.
     """
     session: AsyncSession = request.app.state.SessionLocal()
-    async with async_session_scope(session=session, commit=True) as session:
-        yield session
+    is_last_commit = False
+    try:
+        async with async_session_scope(session=session, commit=True) as session:
+            yield session
+            is_last_commit = True
+    except PendingRollbackError:
+        if not is_last_commit:
+            raise
+        # Without the error, whose text may hold statement parameters.
+        logger.warning(
+            "Nothing was committed after the response to {}: the client left during a statement, "
+            "or the error of a statement was ignored",
+            request.url.path,
+        )
 
 
 async def _commit_session(session: Annotated[AsyncSession, Depends(_get_session)]) -> AsyncGenerator[None, None]:
