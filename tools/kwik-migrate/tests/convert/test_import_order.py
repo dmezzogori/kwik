@@ -69,10 +69,17 @@ ANNOTATED = [
     ),
     # what may give the old name is no import alone
     f"from app.tools import *\nif 0:\n    {SESSION}{READ}",
+    f"from sqlalchemy.orm import *\nif 0:\n    {SESSION}{READ}",
     f"from app.tools import S1\n{READ.replace('Session', 'S1')}",
     f"def load():\n    global Session\n    {SESSION}load()\n{READ}",
     f"x = 1; {SESSION.strip()}; y: Session | None = None\n{READ}",
     f"# types\n{SESSION.strip()}; y: Session | None = None\n{READ}",
+    # a star import that gives neither name, of the project or of a library, and one that gives the new one or not yet
+    f"from app.models import *\n{SESSION}{READ}",
+    f"from os.path import *\n{SESSION}{READ}",
+    f"{SESSION}from app.models import *\n{READ}",
+    f"from app.live import *\n{SESSION}{READ}",
+    f"{SESSION}{READ}from app.live import *\n",
     # a class that has the name, or gets it for itself
     f"{SESSION}class A:\n    AsyncSession = 1\n    def f(self, s: Session):\n        s.commit()\nf = A().f\n",
     (  # it sees the name of the module when its own import does not run
@@ -87,7 +94,8 @@ ANNOTATED = [
 @pytest.mark.parametrize("source", ANNOTATED)
 def test_a_name_that_an_annotation_needs(tmp_path: Path, source: str) -> None:
     """The module can be imported, and the annotation is the async class, which the stand-in makes by its name."""
-    convert_module(tmp_path, source, tools=f"{TOOLS}__all__ = ['Session']\n" if "import *" in source else TOOLS)
+    tools = f"{TOOLS}__all__ = ['Session']\n" if "tools import *" in source else TOOLS
+    convert_module(tmp_path, source, tools=tools, models="class Book: ...\n", live=ASYNC_SESSION)
     with imported(tmp_path) as module:
         assert [cls.__name__ for cls in module.f.__annotations__.values()] == ["AsyncSession"]
         asyncio.run(module.f(AsyncStandIn()))
@@ -99,6 +107,12 @@ MAKE_AS = "from kwik.database import create_session as make\n"
 USE = "        with make(1) as s:\n            s.commit()\n"
 # Each module has a function ``f`` that makes a session, and is run with each of the two arguments.
 MADE = [
+    # None stands for the new name, before or after the import of the old one
+    f"create_async_session = None\nif 0:\n    {MAKE_ASYNC}{MAKE}{JOB}",
+    f"{MAKE}create_async_session = None\nif 0:\n    {MAKE_ASYNC}{JOB}",
+    f"{MAKE}try:\n    {MAKE_ASYNC}except ImportError:\n    create_async_session = None\n{JOB}",
+    f"from app.models import *\n{MAKE}{JOB}",
+    f"from os.path import *\ndef f(x):\n    {MAKE}{BODY}",
     f"def f(x):\n    if x:\n        {MAKE}{indented(BODY)}    {MAKE}{BODY}",
     *(f"import sys\ndef f(x):\n    if {test}:\n        {MAKE}    else:\n        {MAKE}{BODY}" for test in (NEW, OLD)),
     f"def f(x):\n    try:\n        {MAKE}    except ImportError:\n        raise\n{BODY}",
@@ -126,7 +140,7 @@ MADE = [
 @pytest.mark.parametrize("source", MADE)
 def test_a_name_that_the_body_of_a_function_needs(tmp_path: Path, source: str) -> None:
     """The function has it on each of its ways."""
-    convert_module(tmp_path, source)
+    convert_module(tmp_path, source, models="class Book: ...\n")
     with imported(tmp_path) as module:
         for x in (0, 1):
             assert asyncio.run(module.f(x)).log == ["enter", "commit", "exit"]
@@ -156,7 +170,7 @@ DOTTED = [
     (
         "import sqlalchemy\nimport sqlalchemy.orm\n",
         "X = sqlalchemy.Integer\n",
-        f"import sqlalchemy\n{ASYNC_SESSION}",
+        f"import sqlalchemy\n{ASYNC_SESSION}import sqlalchemy.orm\n",
     ),
     (
         "import sqlalchemy.orm\nimport sqlalchemy.event\n",
@@ -267,8 +281,11 @@ FACTORIES = {
 """How the old names are imported, each with what the code calls them."""
 NEW_ONES = (
     *(ASYNC_SESSION, MAKE_ASYNC, "from vendor import AsyncSession\n"),
-    *("import sqlalchemy.event\n", "import kwik.crud\n"),
+    *("import sqlalchemy.event\n", "import kwik.crud\n", "AsyncSession = None\n", "create_async_session = None\n"),
 )
+OFFERED = {"models": "class Book: ...\n", "old": f"{SESSION}{MAKE}", "live": f"{ASYNC_SESSION}{MAKE_ASYNC}"}
+"""The modules of the project that a star import may read, which give no name, those of 1.x, or those of 2.0."""
+STARS = (*(f"from app.{name} import *\n" for name in OFFERED), "from os.path import *\n")
 SHARE = 0.1
 """How often a name of 2.0 is deleted."""
 AROUND = (
@@ -297,7 +314,7 @@ def random_module(seed: int) -> str:
     rng = random.Random(seed)
     classes, factories = (dict(rng.sample(sorted(names.items()), 2)) for names in (CLASSES, FACTORIES))
     statements = [*classes, *factories]
-    code = [_imports(rng, [*statements, *statements, *NEW_ONES]) for _ in range(rng.randint(2, 6))]
+    code = [_imports(rng, [*statements, *statements, *NEW_ONES, *STARS]) for _ in range(rng.randint(2, 6))]
     for number in range(rng.randint(2, 4)):
         used, make = rng.choice([*classes.values()]), rng.choice([*factories.values()])
         inner = "".join(indented(_imports(rng, [*factories, *NEW_ONES])) for _ in range(rng.choice([0, 0, 1, 2])))
@@ -318,7 +335,7 @@ def random_module(seed: int) -> str:
     if rng.random() < SHARE:
         code.append("del AsyncSession\n")
     rng.shuffle(code)
-    return "".join(code)
+    return "".join([rng.choice(["", "", *STARS]), *code])
 
 
 def outcomes(root: Path) -> dict[str, str]:
@@ -337,7 +354,7 @@ def outcomes(root: Path) -> dict[str, str]:
                     found[name] = ""
                 except (AttributeError, NameError, TypeError) as error:
                     found[name] = type(error).__name__
-    except (AttributeError, NameError) as error:
+    except (AttributeError, NameError, TypeError) as error:
         found["import"] = type(error).__name__
     return found
 
@@ -345,11 +362,11 @@ def outcomes(root: Path) -> dict[str, str]:
 def check_random_module(root: Path, seed: int) -> bool:
     """Assert that what works in a module does so once it is converted; tell whether the module can be imported."""
     source = random_module(seed)
-    write_files(root / "before", {"src/app/m.py": source})
+    write_files(root / "before", {"src/app/m.py": source} | {f"src/app/{one}.py": it for one, it in OFFERED.items()})
     before = outcomes(root / "before")
     if "import" in before:
         return False
-    changed = convert_module(root / "after", source)
+    changed = convert_module(root / "after", source, **OFFERED)
     after = outcomes(root / "after")
     failing = {name: error for name, error in after.items() if error and not before.get(name)}
     assert not failing, f"{failing}\n--- before\n{source}\n--- after\n{changed}"

@@ -1,4 +1,4 @@
-"""Where the statements of a module are that give a name its value, and whether one has run when some code runs."""
+"""Where the imports of a module are, and whether one has run when some code runs."""
 
 from __future__ import annotations
 
@@ -79,43 +79,38 @@ class ImportedName:
 
 
 class Bindings(libcst.CSTVisitor):
-    """The imports of a module, and the places of all statements that bind a name to something with a name."""
+    """The imports of a module, and their places."""
 
     def __init__(self, symbols: SymbolIndex, module: str) -> None:
         """Start with an empty module: it has to be visited."""
         super().__init__()
         self.imports: list[ImportedName] = []
-        self.places: dict[tuple[Scope, str], list[Place]] = {}
         self.stars: list[Place] = []
-        self.deleted: set[str] = set()
-        """The names that a ``del`` takes away, in any scope."""
+        self.taken_away: set[str] = set()
+        """The names that a ``del`` or ``= None`` takes away, in any scope."""
         self._symbols = symbols
         self._top = symbols.module_scopes[module]
         self._chain: list[libcst.CSTNode] = []
 
     def places_of(self, scope: Scope, name: str) -> list[Place]:
-        """Return the places of the statements that bind a name in a scope, the only ``import *`` among them."""
+        """Return the places of the imports of a name in a scope, or that of the only ``import *``, if it gives it."""
         if name in scope.bindings:
-            return self.places.get((scope, name), [])
-        return self.stars if len(self.stars) == 1 else []
+            return [item.place for item in self.imports if (item.scope, item.local) == (scope, name)]
+        is_given = name in self._symbols.names_from_stars(scope) and self._symbols.lookup(name, scope) is not None
+        return self.stars if is_given and len(self.stars) == 1 else []
 
     def on_visit(self, node: libcst.CSTNode) -> bool:
         """Note what a statement binds."""
         self._chain.append(node)
         match node:
-            case libcst.FunctionDef(name=name) | libcst.ClassDef(name=name):
-                self._bind(name.value)
             case libcst.Import(names=aliases) | libcst.ImportFrom(names=[*aliases]):
                 self._add(node, aliases)  # type: ignore[arg-type]
             case libcst.ImportFrom():
                 self.stars.append(place_of(self._chain))
-            case libcst.Assign(targets=targets):
-                for target in targets:
-                    self._assign(target.target)
-            case libcst.AnnAssign(target=target, value=value) if value is not None:
-                self._assign(target)
             case libcst.Del(target=target):
-                self.deleted.update(name.value for name in bound_names(target))
+                self.taken_away.update(name.value for name in bound_names(target))
+            case libcst.Assign(value=libcst.Name(value="None"), targets=targets):
+                self.taken_away.update(name.value for one in targets for name in bound_names(one.target))
         return not isinstance(node, WITHOUT_STATEMENTS)
 
     def on_leave(self, original_node: libcst.CSTNode) -> None:  # noqa: ARG002
@@ -126,13 +121,6 @@ class Bindings(libcst.CSTVisitor):
         """Return the scope of the current statement: that of the body that it is in."""
         owner = next((node for node in reversed(self._chain[:-1]) if isinstance(node, DEFINITIONS)), None)
         return self._top if owner is None else self._symbols.owners[owner].scope
-
-    def _bind(self, name: str) -> None:
-        self.places.setdefault((self._scope(), name), []).append(place_of(self._chain))
-
-    def _assign(self, target: libcst.BaseExpression) -> None:
-        if isinstance(target, libcst.Name):
-            self._bind(target.value)
 
     def _add(self, node: Statement, aliases: Sequence[libcst.ImportAlias]) -> None:
         scope, place = self._scope(), place_of(self._chain)
@@ -145,5 +133,4 @@ class Bindings(libcst.CSTVisitor):
         for alias in aliases:
             path = alias.evaluated_alias or alias.evaluated_name
             local = path.partition(".")[0]
-            self.places.setdefault((scope, local), []).append(place)
             self.imports.append(ImportedName(node, alias, local, path, scope, place, is_typing))

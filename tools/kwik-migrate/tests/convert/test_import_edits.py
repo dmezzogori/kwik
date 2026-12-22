@@ -70,7 +70,7 @@ IMPORTS = [
     (
         f"from sqlalchemy.ext import asyncio as aio\nAsyncSession = aio.AsyncSession\n{SESSION}",
         READ,
-        "from sqlalchemy.ext import asyncio as aio\nAsyncSession = aio.AsyncSession\n",
+        f"from sqlalchemy.ext import asyncio as aio\nAsyncSession = aio.AsyncSession\n{ASYNC_SESSION}",
         READ_AFTER,
     ),
     (f"from app.live import *\n{SESSION}", READ, "from app.live import *\n", READ_AFTER),
@@ -213,6 +213,32 @@ IMPORTS = [
         READ.replace("Session", '"Session"'),
         f"import typing as t\n{ASYNC_SESSION}if t.TYPE_CHECKING: pass\n",
         READ_AFTER.replace("AsyncSession", '"AsyncSession"'),
+    ),
+    # an import that may not run, beside a star import that does not give the name
+    *(
+        (
+            f"from __future__ import annotations\n{TYPED}{star}if TYPE_CHECKING:\n    {SESSION}",
+            READ,
+            f"from __future__ import annotations\n{TYPED}{star}if TYPE_CHECKING:\n    {ASYNC_SESSION}",
+            READ_AFTER,
+        )
+        for star in ("from app.models import *\n", "from os.path import *\n")
+    ),
+    # one with None in the place of what is missing
+    *(
+        (
+            (
+                f"{star}try:\n    from kwik.database import create_session\n"
+                "except ImportError:\n    create_session = None\n"
+            ),
+            JOB,
+            (
+                f"{star}try:\n    from kwik.database import create_async_session\n"
+                "    from kwik.database import create_session\nexcept ImportError:\n    create_session = None\n"
+            ),
+            JOB_AFTER,
+        )
+        for star in ("", "from app.models import *\n")
     ),
     # one name of a statement, and a class that imports for itself
     (
@@ -373,7 +399,7 @@ TOOLS = (
 @pytest.mark.parametrize(("header", "body", "new_header", "new_body"), IMPORTS)
 def test_imports(tmp_path: Path, header: str, body: str, new_header: str, new_body: str) -> None:
     """A new name is imported where the old one was, which goes with its last use."""
-    changed = convert_module(tmp_path, header + body, tools=TOOLS, live=ASYNC_SESSION)
+    changed = convert_module(tmp_path, header + body, tools=TOOLS, live=ASYNC_SESSION, models="class Book: ...\n")
     assert changed == new_header + new_body
     with imported(tmp_path) as module:
         assert module

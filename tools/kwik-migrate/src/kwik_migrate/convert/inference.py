@@ -261,7 +261,8 @@ def is_declaration(binding: Binding) -> bool:
     return isinstance(binding, Assigned) and binding.value is None
 
 
-def _binds_none(binding: Binding) -> bool:
+def binds_none(binding: Binding) -> bool:
+    """Tell whether a binding is ``name = None``."""
     return isinstance(binding, Assigned) and binding.annotation is None and is_none(binding.value)
 
 
@@ -859,7 +860,8 @@ class Inference:
 
     # Star imports.
 
-    def _names_from_stars(self, scope: Scope) -> frozenset[str]:
+    def names_from_stars(self, scope: Scope) -> frozenset[str]:
+        """Return the names that the star imports of a module are known to give it."""
         if not scope.stars:
             return frozenset()
         if scope.name not in self._star_names:
@@ -921,7 +923,7 @@ class Inference:
 
     def _stars_with(self, scope: Scope, name: str) -> list[str]:
         """Return the modules whose star import gives ``name`` its value in ``scope``, unless it is rebound later."""
-        if name not in self._names_from_stars(scope):
+        if name not in self.names_from_stars(scope):
             return []
         last = scope.last_bound.get(name, 0)
         return [
@@ -942,7 +944,7 @@ class Inference:
     # Names.
 
     def _binds(self, scope: Scope, name: str) -> bool:
-        return name in scope.bindings or name in self._names_from_stars(scope)
+        return name in scope.bindings or name in self.names_from_stars(scope)
 
     def _binder(self, name: str, scope: Scope) -> Scope | None:
         """Return the scope whose binding of ``name`` the code of ``scope`` sees."""
@@ -977,7 +979,7 @@ class Inference:
             return None
         bindings = scope.bindings.get(name, [])
         stars = self._stars_with(scope, name)
-        if bindings and not stars and all(map(_binds_none, bindings)):
+        if bindings and not stars and all(map(binds_none, bindings)):
             return self._own_name(scope, name)
         return join(
             [
@@ -1933,7 +1935,7 @@ class Inference:
                 for binding in bindings
                 if isinstance(binding, Imported) and binding.name in last_names
             }
-            imported |= {name: name for name in self._names_from_stars(scope) & last_names}
+            imported |= {name: name for name in self.names_from_stars(scope) & last_names}
             for name, origin in imported.items():
                 target = self._name_in(scope, name) or ""
                 raw = functions.get(target)

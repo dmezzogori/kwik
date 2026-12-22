@@ -2,11 +2,11 @@
 The names that new code uses, and the imports that go with them.
 
 A name of 2.0 is reached through the module object where the old one was, as in ``db.create_session``. Otherwise the
-module may have it already, which counts when the statement that binds it has always run before the code that needs it.
-If not, it is imported beside the import of the old name, and beside each of them when it is not certain which one has
-run: in the same function or branch, and under the same ``if TYPE_CHECKING``. When there is none, or the old name comes
-from anywhere else, the new one is imported at the top of the module, beside an import from the same module if there is
-one, or at the start of the function that binds the old one. What the finished module does not use is not imported.
+module may have it already, which counts when an import of it has always run before the code that needs it. If not, it
+is imported beside the import of the old name, and beside each of them when it is not certain which one has run: in the
+same function or branch, and under the same ``if TYPE_CHECKING``. When there is none, or the old name comes from
+anywhere else, the new one is imported at the top of the module, beside an import from the same module if there is one,
+or at the start of the function that binds the old one. What the finished module does not use is not imported.
 
 The old import goes when the rewrite took the last use of its name in the module, and nothing else needs it: it stays
 in an ``__init__.py``, when ``__all__`` lists it, and when another module of the project takes the name from this one.
@@ -26,6 +26,7 @@ import libcst.matchers as m
 from libcst.helpers import get_absolute_module_from_package_for_import, get_full_name_for_node
 
 from kwik_migrate.convert.import_blocks import Change, ImportEditor, NewImport, new_statements, with_imports
+from kwik_migrate.convert.inference import binds_none
 from kwik_migrate.convert.mentions import NameReader, names_taken
 from kwik_migrate.convert.places import IMPORTS, WITHOUT_STATEMENTS, Bindings, place_of, run_together, runs_before
 from kwik_migrate.convert.scopes import TypeAliased
@@ -138,14 +139,16 @@ class ImportEdits:
     def _beside(self, module: str, here: Place, scope: Scope) -> list[ImportedName]:
         """Return a name that the module imports from ``module`` at its top, before the code that needs another."""
         for item in self._bindings.imports:
-            is_from = isinstance(item.statement, libcst.ImportFrom) and _is_direct(item.place)
-            if is_from and self._has_run(item.place, here, scope, self._top) and self._path_of(item) == module:
+            is_there = _is_direct(item.place) and self._has_run(item.place, here, scope, self._top)
+            if is_there and self._path_of(item) == module:
                 return [item]
         return []
 
     def _path_of(self, item: ImportedName) -> str | None:
-        """Return the module that a name is imported from."""
-        return get_absolute_module_from_package_for_import(self._package, item.statement)  # type: ignore[arg-type]
+        """Return the module that a name is imported from, None for ``import a.b``."""
+        if isinstance(item.statement, libcst.Import):
+            return None
+        return get_absolute_module_from_package_for_import(self._package, item.statement)
 
     def _has_run(self, place: Place, here: Place, scope: Scope, binder: Scope) -> bool:
         """Tell whether a statement that binds a name in ``binder`` has always run before the code of ``scope``."""
@@ -156,13 +159,19 @@ class ImportEdits:
         """
         Return the imports that may give a scope the first word of ``old``, those of the longest path first.
 
-        The second value tells whether nothing else may. In a class body, a name of the module may take the place of one
-        that the class does not have yet.
+        The second value tells whether nothing else may: ``name = None``, for an import that fails, gives nothing. In a
+        class body, a name of the module may take the place of one that the class does not have yet.
         """
         local = old.partition(".")[0]
         binder, bindings = self._symbols.possible_bindings(local, scope)
         found = [item for item in self._bindings.imports if item.local == local and item.scope is binder]
-        are_all = 0 < len(found) == len(bindings) and not (binder is None or binder.stars or binder.kind == "class")
+        modules = {self._path_of(item) for item in found}
+        is_offered = binder is not None and (
+            # All that is known of a library is that it has what this module imports from it.
+            local in self._symbols.names_from_stars(binder) or any(path in modules for path, _ in binder.stars)
+        )
+        is_only = len(found) == sum(not binds_none(binding) for binding in bindings) and not is_offered
+        are_all = bool(found) and is_only and binder.kind != "class"
         return sorted(found, key=lambda item: -len(item.path) * f"{old}.".startswith(f"{item.path}.")), are_all
 
     def _known(self, new: str, scope: Scope, here: Place, homes: Sequence[ImportedName]) -> str | None:
@@ -171,7 +180,7 @@ class ImportEdits:
         locals_ = [
             local
             for local in dict.fromkeys([name, *(item.local for item in self._bindings.imports)])
-            if self._symbols.lookup(local, scope) == self._meaning(new) and local not in self._bindings.deleted
+            if self._symbols.lookup(local, scope) == self._meaning(new) and local not in self._bindings.taken_away
         ]
         if module == self._module.name and name in locals_:
             return name  # which it cannot import from itself
@@ -209,7 +218,7 @@ class ImportEdits:
     def _is_taken(self, name: str, new: str, scope: Scope, target: Scope) -> bool:
         """Tell whether a name in ``target`` may be anything but ``new``, for the code of ``scope`` or any other."""
         lookup, meaning = self._symbols.lookup, self._meaning(new)
-        if name in self._bindings.deleted or self._is_hidden(name, scope, target):
+        if name in self._bindings.taken_away or self._is_hidden(name, scope, target):
             return True
         others = {**self._inside, **{key: self._meaning(added.new) for key, added in self._added.items()}}
         if any(local == name and other != meaning for (_, local), other in others.items()):
@@ -296,23 +305,13 @@ class ImportEdits:
         self._module.wrapper.module.visit(before)
         after = _Uses(self._symbols, fewer, self._left)
         module.visit(after)
-        gone: list[ImportedName] = []
-        for item in fewer:
-            is_unused = before.count[item] and not after.count[item]
-            # ``import a.b`` binds ``a``, which other code may need.
-            if is_unused and not self._is_needed(item) and (not after.first[item] or self._has_another(item, gone)):
-                gone.append(item)
-        return gone
-
-    def _has_another(self, item: ImportedName, gone: Sequence[ImportedName]) -> bool:
-        """Tell whether an ``import a.c`` before ``import a.b`` stays, so that code after both has ``a``."""
-        same = [other for other in self._bindings.imports if (other.scope, other.local) == (item.scope, item.local)]
-        return any(runs_before(other.place, item.place) for other in same if other not in gone)
+        # ``import a.b`` binds ``a``, which other code may need.
+        return [item for item in fewer if before.count[item] and not after.first[item] and not self._is_needed(item)]
 
     def _stale(self, without: Iterable[ImportedName]) -> Iterator[tuple[ImportedName, str]]:
         """Yield the other imports of a name that has a new one, which the module still uses or offers as the old."""
         for item in self._bindings.imports if self.renamed else ():
-            if item in without or item.statement not in self._left or not isinstance(item.statement, libcst.ImportFrom):
+            if item in without or item.statement not in self._left:
                 continue
             new = self.renamed.get(f"{self._path_of(item)}.{item.alias.evaluated_name}")
             if new is not None:

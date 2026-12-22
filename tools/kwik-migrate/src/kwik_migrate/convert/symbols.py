@@ -174,7 +174,7 @@ class SymbolIndex(Inference):
 
     def _fill_module(self, module: str, scope: Scope) -> None:
         table = self.module_globals[module] = {}
-        for name in dict.fromkeys([*scope.bindings, *sorted(self._names_from_stars(scope))]):
+        for name in dict.fromkeys([*scope.bindings, *sorted(self.names_from_stars(scope))]):
             target = self._definition(scope, name)
             if not target:
                 continue
