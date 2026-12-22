@@ -70,6 +70,8 @@ class Code:
     """The calls that are a statement, whose result is dropped."""
     aliases: list[tuple[libcst.BaseExpression, str]] = field(default_factory=list)
     """What ``with`` enters, with the name that it gives it."""
+    declared: list[Site[libcst.AnnAssign]] = field(default_factory=list)
+    """The variables and attributes that are annotated."""
     decorators: list[tuple[Site[libcst.BaseExpression], FunctionInfo]] = field(default_factory=list)
     """Each decorator with the function it is written on."""
     stored: list[tuple[libcst.BaseExpression, Site[libcst.BaseExpression]]] = field(default_factory=list)
@@ -116,14 +118,9 @@ TABLES = (libcst.List, libcst.Tuple, libcst.Set, libcst.Dict)
 
 def collect_code(symbols: SymbolIndex) -> Code:
     """Collect the sites of every module of a project."""
-    owners: dict[libcst.CSTNode, FunctionInfo | ClassInfo] = {
-        info.node: info
-        for infos in (symbols.function_of.values(), symbols.classes.values(), *symbols.redefinitions.values())
-        for info in infos
-    }
     code = Code()
     for module in symbols.index.iter_modules():
-        module.wrapper.module.visit(_Collector(symbols, module.name, owners, code))
+        module.wrapper.module.visit(_Collector(symbols, module.name, code))
     return code
 
 
@@ -132,13 +129,12 @@ class _Collector(libcst.CSTVisitor):
         self,
         symbols: SymbolIndex,
         module: str,
-        owners: dict[libcst.CSTNode, FunctionInfo | ClassInfo],
         code: Code,
     ) -> None:
         super().__init__()
         self.symbols = symbols
         self.module = module
-        self.owners = owners
+        self.owners = symbols.owners
         self.code = code
         self.scope = symbols.module_scopes[module]
         self.owner: FunctionInfo | ClassInfo | None = None
@@ -224,6 +220,7 @@ class _Collector(libcst.CSTVisitor):
                 self._visit_quoted(right)
 
     def visit_AnnAssign(self, node: libcst.AnnAssign) -> None:
+        self.code.declared.append(self._site(node))
         if isinstance(node.value, libcst.Call):
             self.code.annotations[node.value, self.scope] = (node.annotation.annotation, self.scope)
         self._refer(node.value)

@@ -72,6 +72,7 @@ from typing import TYPE_CHECKING, Protocol
 import libcst
 
 from kwik_migrate.convert import findings, names
+from kwik_migrate.convert.aliases import retyped_elsewhere
 from kwik_migrate.convert.annotations import RETYPED, Annotations
 from kwik_migrate.convert.contexts import CALLBACK, GENERATOR, RUN_SYNC, WRAPPER, consumer_of
 from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
@@ -181,6 +182,11 @@ class Analysis:
     """
     retyped_attributes: dict[str, tuple[str, ...]]
     """The attributes in the body of a class that are annotated as a session or the like and hold an async one."""
+    retyped_elsewhere: tuple[CallSite, ...]
+    """
+    The other annotations that change, by the place of the expression: of local and module variables, and of attributes
+    that a method sets, and the values of type aliases that stand for async objects wherever they are used.
+    """
     sync_only: dict[str, str]
     """The functions that cannot await because of what they are, with the reason."""
     pinned: dict[str, str]
@@ -263,6 +269,7 @@ def _analyse(facts: Facts) -> Analysis:
         sync_tests=outcome.sync_tests(),
         retyped_functions=annotations.functions(),
         retyped_attributes=annotations.attributes(),
+        retyped_elsewhere=retyped_elsewhere(facts.symbols, facts.graph, annotations),
         sync_only=facts.sync_only,
         pinned=dict(sorted(facts.pinned.items())),
         in_event_loop=outcome.final.running - facts.pinned.keys(),

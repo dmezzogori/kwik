@@ -115,17 +115,47 @@ class Annotations:
         return not self._facts.symbols.classes_in(annotation, scope).isdisjoint(RETYPED)
 
     def _of(self, info: FunctionInfo) -> set[str]:
-        origins = self._facts.symbols.origins
-        is_running = info.name in self._running
-        raw = self._facts.symbols.raw_functions[info.scope]
-        found = set()
-        for name, annotation in self._annotated(info).items():
-            value = origins.result(raw) if name == RETURN else origins.value(libcst.Name(name), info.scope)
-            # What it makes is async whoever calls it; what it is given, only in the event loop.
-            may_change = is_running or (name == RETURN and bool(self._facts.uses.sites_of(value)))
-            if may_change and self._all_async(value, annotation, raw.outer, info.name):
-                found.add(name)
-        return found
+        scope = self._facts.symbols.raw_functions[info.scope].outer
+        return {
+            name
+            for name, annotation in self._annotated(info).items()
+            if (value := self._changing(info, name)) is not None
+            and self._all_async(value, annotation, scope, info.name)
+        }
+
+    def _changing(self, info: FunctionInfo, name: str) -> Value | None:
+        """
+        Return the value of a parameter of a function, or of what it returns or yields for ``RETURN``.
+
+        None when the conversion leaves it as it is, whatever it may be.
+        """
+        origins, raw = self._facts.symbols.origins, self._facts.symbols.raw_functions[info.scope]
+        value = origins.result(raw) if name == RETURN else origins.value(libcst.Name(name), info.scope)
+        # What it makes is async whoever calls it; what it is given, only in the event loop.
+        may_change = info.name in self._running or (name == RETURN and bool(self._facts.uses.sites_of(value)))
+        return value if may_change and info.name not in self._left else None
+
+    def is_async(self, info: FunctionInfo, name: str) -> bool:
+        """Tell whether a parameter of a function, or ``RETURN``, is async, or has only async sessions in it."""
+        value = self._changing(info, name)
+        return value is not None and self._is_async(value, info.name)
+
+    def holds_async(self, variable: libcst.BaseExpression, scope: Scope, holder: str) -> bool:
+        """Tell the same of a variable in the code of ``holder``, a function or module."""
+        value = self._variable(variable, scope, holder)
+        return value is not None and self._is_async(value, holder)
+
+    def changes(
+        self, annotation: libcst.BaseExpression, variable: libcst.BaseExpression, scope: Scope, holder: str
+    ) -> bool:
+        """Tell whether the annotation of such a variable changes, which names one of the classes."""
+        value = self._variable(variable, scope, holder)
+        return value is not None and self._all_async(value, annotation, scope, holder)
+
+    def _variable(self, variable: libcst.BaseExpression, scope: Scope, holder: str) -> Value | None:
+        value = self._facts.symbols.origins.value(variable, scope)
+        may_change = holder in self._running or bool(self._facts.uses.sites_of(value))
+        return value if may_change and holder not in self._left else None
 
     def _all_async(self, value: Value, annotation: libcst.BaseExpression, scope: Scope, holder: str) -> bool:
         """Tell whether each object that an annotation names by one of the classes is async, in the value it is of."""
@@ -158,26 +188,45 @@ class Annotations:
 
         Only the classes that code in the event loop uses count, and no attribute that is a sync session in some object.
         """
+        found = {}
+        for cls in sorted(self._used):
+            changed = tuple(
+                name
+                for name in sorted(self._facts.symbols.classes[cls].annotations)
+                if self._annotations_of(cls, name) and self._is_never_sync(cls, name) and self._changes(cls, name)
+            )
+            if changed:
+                found[cls] = changed
+        return found
+
+    def has_async(self, cls: str, attribute: str) -> bool:
+        """Tell whether an attribute is async in every object of a class, whatever its annotation is."""
+        is_known = cls in self._used and self._is_never_sync(cls, attribute)
+        return is_known and self._is_async(self._facts.symbols.origins.attribute(cls, attribute), cls)
+
+    @cached_property
+    def _used(self) -> set[str]:
+        """The classes of the project that code in the event loop uses."""
         symbols = self._facts.symbols
         in_loop = [symbols.functions[name] for name in self._running]
         used = {cls for info in in_loop for cls in (info.class_name, *info.local_types.values()) if cls}
         used |= {one.cls for one in self._objects if one.holder in self._running and self._counts(one)}
         used |= {base for cls in used if cls in symbols.classes for base in symbols.order_behind(cls)}
-        sync = {
+        return used & symbols.classes.keys()
+
+    def _is_never_sync(self, cls: str, attribute: str) -> bool:
+        return self._sync.isdisjoint({(cls, attribute), (cls, OTHERS)})
+
+    @cached_property
+    def _sync(self) -> set[tuple[str, str]]:
+        """The attributes that are a sync session in some object, each with the class of the object and its bases."""
+        return {
             (cls, name)
             for one in self._objects
             if self._counts(one)
             for name in one.sync
-            for cls in symbols.order_behind(one.cls)
+            for cls in self._facts.symbols.order_behind(one.cls)
         }
-        found = {}
-        for cls in sorted(used & symbols.classes.keys()):
-            attributes = [name for name in symbols.classes[cls].annotations if self._annotations_of(cls, name)]
-            kept = [name for name in sorted(attributes) if not {(cls, name), (cls, OTHERS)} & sync]
-            changed = tuple(name for name in kept if self._changes(cls, name))
-            if changed:
-                found[cls] = changed
-        return found
 
     def _changes(self, cls: str, attribute: str) -> bool:
         """Tell whether an attribute is async as each of its annotations says it."""

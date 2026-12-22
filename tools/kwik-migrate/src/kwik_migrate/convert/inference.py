@@ -85,7 +85,10 @@ YIELDED_TYPES = {
     ),
 }
 """For each decorator that makes a context manager, the generic types whose first argument is what ``with`` binds."""
-ITEM_TYPES = frozenset().union(*YIELDED_TYPES.values())
+ITEM_TYPES = frozenset().union(*YIELDED_TYPES.values()) | {
+    f"{module}.{name}" for module in ("typing", "collections.abc") for name in ("Iterable", "AsyncIterable")
+}
+"""The generic types that say what a generator yields, by their first argument."""
 CONTAINER_MODULES = frozenset({"builtins", "collections", *TYPING})
 MAPPING_TYPES = frozenset({"dict", "defaultdict", "ordereddict", "mapping", "mutablemapping"})
 CONTAINER_TYPES = MAPPING_TYPES | {
@@ -190,6 +193,11 @@ def argument(call: libcst.Call, position: int | None, *keywords: str) -> libcst.
         elif not arg.star and (index == position if arg.keyword is None else arg.keyword.value in keywords):
             return arg.value
     return None
+
+
+def is_container(name: str) -> bool:
+    """Tell whether a generic type, by its name, is one whose arguments are those of its items."""
+    return name.partition(".")[0] in CONTAINER_MODULES and name.rpartition(".")[2].lower() in CONTAINER_TYPES
 
 
 def parametrized_names(call: libcst.Call) -> list[str] | None:
@@ -440,7 +448,7 @@ class Inference:
                     kind = name.rpartition(".")[2].lower()
                     if name in WRAPPERS or name in UNIONS:
                         pending += [(element, at) for element in elements[: None if name in UNIONS else 1]]
-                    elif name.partition(".")[0] in CONTAINER_MODULES and kind in CONTAINER_TYPES:
+                    elif is_container(name):
                         is_open = any(isinstance(element, libcst.Ellipsis) for element in elements)
                         is_fixed = kind == "tuple" and not is_open and not found
                         given = elements[1:] if kind in MAPPING_TYPES else elements

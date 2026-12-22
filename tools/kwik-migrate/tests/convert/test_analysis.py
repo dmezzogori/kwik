@@ -1719,6 +1719,123 @@ def test_the_annotations_that_change(tmp_path: Path) -> None:
     assert a.retyped_attributes == {"app.m.Repo": ("session",)}
 
 
+def changing(analysis: Analysis) -> list[str]:
+    """Return the annotations of variables and the values of aliases that change."""
+    return [text_at(analysis, site) for site in analysis.retyped_elsewhere]
+
+
+def test_an_iterable_that_a_generator_gives(tmp_path: Path) -> None:
+    """It says as much of its items as an iterator."""
+    source = (
+        f"{ENGINE}from collections.abc import Iterable\ndef get_db() -> Iterable[Session]:\n"
+        f"    s = Local()\n    yield s\n    s.close()\n{ROUTE}pass\n"
+        "@router.get('/x')\ndef other(s: Session = Depends(get_db)):\n    s.flush()\n"
+    )
+    assert source_analysis(tmp_path, source).retyped_functions["app.m.get_db"] == ("return",)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # a variable of a function: a session that the rewrite makes, one of its own, what nothing is known of
+        (f"{ROUTE}s: Session = Local()\n    s.flush()\n", ["Session"]),
+        (f"{ROUTE}s: Session | None = None\n    s = Local()\n    s.flush()\n", ["Session | None"]),
+        (f"{ROUTE}s: Session = Session(eng)\n    s.flush()\n", []),
+        (f"{ROUTE}s: Session = made()\n    s.flush()\n", ["Session"]),
+        (f"{ROUTE}s: Session\n    s = session\n    s.flush()\n", ["Session"]),
+        (f"{ROUTE}s: list[Session] = [session]\n    session.flush()\n", ["list[Session]"]),
+        (f"{ROUTE}s: list[Session] = [session, Session(eng)]\n    session.flush()\n", []),
+        (f"{ROUTE}s: tuple[Session, Session] = session, Session(eng)\n    session.flush()\n", []),
+        (f"{ROUTE}s: tuple[Session, int] = session, 1\n    session.flush()\n", ["tuple[Session, int]"]),
+        (f"def new():\n    s: Session = Local()\n    return s\n{ROUTE}new().flush()\n", ["Session"]),
+        (f"def f():\n    s: Session = made()\n    s.flush()\n{ROUTE}session.flush()\n", []),
+        # one of a module, by what it is given
+        (f"new: Session = Local()\n{ROUTE}new.flush()\n", ["Session"]),
+        (f"new: 'Session' = Local()\n{ROUTE}new.flush()\n", ["'Session'"]),
+        (f"new: Session = made()\n{ROUTE}session.flush()\n", []),
+        (f"new: Session = Session(eng)\n{ROUTE}session.flush()\n", []),
+        # an attribute that a method sets
+        (
+            (
+                f"class A:\n    def __init__(self, s: Session):\n        self.s: Session = s\n"
+                f"{ROUTE}A(session).s.flush()\n"
+            ),
+            ["Session"],
+        ),
+        (f"class A:\n    def __init__(self):\n        self.s: Session = Session(eng)\n{ROUTE}A().s.info\n", []),
+        # one in the body of a class has a table of its own
+        (f"class A:\n    s: Session\n{ROUTE}a = A()\n    a.s.flush()\n", []),
+    ],
+)
+def test_the_annotations_of_variables_that_change(tmp_path: Path, body: str, expected: list[str]) -> None:
+    """They follow what the variable holds, as those of parameters do."""
+    assert changing(source_analysis(tmp_path, f"{ENGINE}{body}")) == expected
+
+
+ALIAS = "from typing import Annotated, Optional, TypeAlias, cast\ndef get_db():\n    yield Local()\n"
+DEP = "Annotated[Session, Depends(get_db)]"
+USE = "@router.get('/')\ndef route(s: Dep):\n    s.flush()\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (f"Dep = {DEP}\n{USE}", [DEP]),
+        (f"type Dep = {DEP}\n{USE}", [DEP]),
+        (f"Dep: TypeAlias = {DEP}\n{USE}", [DEP]),
+        (f"Dep: TypeAlias = Session\n{USE}", ["Session"]),
+        (f"Dep = {DEP}\n{USE.replace('Dep', 'Dep | None')}", [DEP]),
+        (f"Dep = {DEP}\n{USE.replace('Dep', '"Dep"')}", [DEP]),
+        (f"Dep = {DEP}\n{USE}def new() -> Dep:\n    return Local()\n", [DEP]),
+        (f"Dep = {DEP}\n{USE}    x: Dep = Local()\n", [DEP]),
+        (f"Dep = {DEP}\nclass A:\n    s: Dep\n{USE}    a = A()\n    a.s.flush()\n", [DEP]),
+        (
+            (
+                f"Dep = {DEP}\nclass A:\n    s: Dep\n    t: Dep\n"
+                "    def __init__(self, t: Session):\n        self.s = Session(eng)\n"
+                f"        self.t = t\n{USE}    a = A(s)\n    a.t.flush()\n"
+            ),
+            [],
+        ),
+        # another alias, which has to change as well
+        (f"Dep = {DEP}\nMaybe = Optional[Dep]\n{USE.replace('Dep', 'Maybe')}", [DEP]),
+        (f"Dep = {DEP}\nMaybe = Optional[Dep]\n{USE}", []),
+        # both kinds, or something that says nothing
+        (f"Dep = {DEP}\n{USE}def old(s: Dep): ...\nold(Session(eng))\n", []),
+        (f"Dep = {DEP}\n{USE}def idle(s: Dep): ...\n", []),
+        (f"Dep = {DEP}\n{USE}    x: Dep = Session(eng)\n", []),
+        (f"Dep = {DEP}\n{USE}    cast(Dep, 1)\n", []),
+        (f"Dep = {DEP}\n{USE}def f(x: list[Dep]): ...\n", []),
+        (f"Dep = {DEP}\n{USE}def f(x: 'list[Dep]'): ...\n", []),
+        (f"Dep = {DEP}\n{USE}    x: list[Dep] = [s]\n", [DEP]),
+        (f"Dep = {DEP}\n{USE}    x: tuple[Session, Dep] = s, Session(eng)\n", ["tuple[Session, Dep]"]),
+        (f"Dep = {DEP}\n", []),
+        (f"Dep = {DEP}\nDep = {DEP}\n{USE}", []),
+        # of the class itself: it is replaced where it is used
+        (f"Dep = Session\n{USE}", []),
+    ],
+)
+def test_the_aliases_that_change(tmp_path: Path, body: str, expected: list[str]) -> None:
+    """One does when all that is annotated with it is async."""
+    assert changing(source_analysis(tmp_path, f"{ENGINE}{ALIAS}{body}")) == expected
+
+
+@pytest.mark.parametrize(
+    ("other", "expected"),
+    [
+        ("from app.m import Dep\n@router.get('/')\ndef other(s: Dep):\n    s.flush()\n", [DEP]),
+        ("from app.m import Dep as D\ndef other(s: D):\n    print(s)\n", []),
+        ("from app import m\ndef other(s: m.Dep):\n    print(s)\n", []),
+        ("def other(s):\n    from app.m import Dep\n    return Dep\n", []),
+        ("from app.m import Dep\n", [DEP]),
+    ],
+)
+def test_an_alias_that_other_modules_use(tmp_path: Path, other: str, expected: list[str]) -> None:
+    """They count, under any name."""
+    a = source_analysis(tmp_path, f"{ENGINE}{ALIAS}Dep = {DEP}\n{USE}", other=other)
+    assert changing(a) == expected
+
+
 @pytest.mark.parametrize(
     ("source", "expected"),
     [

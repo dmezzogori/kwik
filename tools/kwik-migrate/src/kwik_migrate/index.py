@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import os
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,11 @@ class ModuleInfo:
     name: str
     path: Path
     wrapper: MetadataWrapper
+
+    @cached_property
+    def code(self) -> str:
+        """The source, generated once."""
+        return self.wrapper.module.code
 
 
 def _relative_parts(path: Path, root: Path, base: Path) -> tuple[str, ...]:

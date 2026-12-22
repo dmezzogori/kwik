@@ -7,6 +7,7 @@ A name or a type that is not certain is absent from the tables; ``inference`` sa
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import libcst
@@ -137,6 +138,12 @@ class SymbolIndex(Inference):
         """Return the scope of the function or class ``name``, or that of ``module`` when it is neither."""
         info = self.functions.get(name) or self.classes.get(name)
         return self.module_scopes[module] if info is None else info.scope
+
+    @cached_property
+    def owners(self) -> dict[libcst.CSTNode, FunctionInfo | ClassInfo]:
+        """Every definition of a function or class, by its node."""
+        infos = (self.function_of.values(), self.classes.values(), *self.redefinitions.values())
+        return {info.node: info for found in infos for info in found}
 
     def span_of(self, module: str, node: libcst.CSTNode) -> Span:
         """Return where a node of an indexed module is."""

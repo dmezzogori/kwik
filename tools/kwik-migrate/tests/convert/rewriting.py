@@ -30,7 +30,7 @@ from sqlalchemy.ext.asyncio import {", ".join(CLASSES.values())}
 """
 EDITS = (
     *("to_async", "await_sites", "enter_sites", "factory_sites", "loop_sites", "offload_sites"),
-    *("retyped_functions", "retyped_attributes"),
+    *("retyped_functions", "retyped_attributes", "retyped_elsewhere"),
 )
 """The tables of an analysis that change the source."""
 
@@ -123,6 +123,25 @@ class Rewrite(libcst.CSTTransformer):
             return updated_node
         attributes = _Attributes(changed, _Types(self.symbols, info.scope))
         return updated_node.with_changes(body=updated_node.body.visit(attributes))
+
+    @override
+    def leave_AnnAssign(self, original_node: libcst.AnnAssign, updated_node: libcst.AnnAssign) -> libcst.AnnAssign:
+        """Change the annotation of a variable, or the value of an alias."""
+        if self.at(original_node.annotation.annotation) in self.a.retyped_elsewhere:
+            updated_node = updated_node.with_changes(annotation=updated_node.annotation.visit(self._types()))
+        return self._alias(original_node, updated_node)
+
+    def _alias[Node: libcst.CSTNode](self, original_node: Node, updated_node: Node) -> Node:
+        """Change the value of an alias."""
+        value = original_node.value
+        if value is None or self.at(value) not in self.a.retyped_elsewhere:
+            return updated_node
+        return updated_node.with_changes(value=value.visit(self._types()))
+
+    leave_Assign = leave_TypeAlias = _alias  # noqa: N815
+
+    def _types(self) -> "_Types":
+        return _Types(self.symbols, self.symbols.module_scopes[self.module])
 
     @override
     def leave_With(self, original_node: libcst.With, updated_node: libcst.With) -> libcst.With:
