@@ -34,7 +34,6 @@ def questions(analysis: Analysis) -> list[tuple[str, str]]:
         ("print(isinstance(session, Session | None))", "print(isinstance(session, AsyncSession | None))"),
         ("print(not isinstance(engine, Engine))", "print(not isinstance(engine, AsyncEngine))"),
         ("print(type(session) is Session)", "print(type(session) is AsyncSession)"),
-        ("print(Session != session.__class__)", "print(AsyncSession != session.__class__)"),
         ("print(type(session) in (Session, int))", "print(type(session) in (AsyncSession, int))"),
         ("x = cast(Session, session)", "x = cast(AsyncSession, session)"),
         ("x = cast('Session | None', ctx.state)", "x = cast('AsyncSession | None', ctx.state)"),
@@ -46,10 +45,6 @@ def questions(analysis: Analysis) -> list[tuple[str, str]]:
         (
             "match session:\n        case None | Session():\n            pass",
             "match session:\n        case None | AsyncSession():\n            pass",
-        ),
-        (
-            "match (session, 1):\n        case (Session(), int()):\n            pass",
-            "match (session, 1):\n        case (AsyncSession(), int()):\n            pass",
         ),
     ],
 )
@@ -70,6 +65,8 @@ def test_the_class_of_an_async_object(tmp_path: Path, code: str, changed: str) -
         "print(isinstance(session, Engine), isinstance(ctx, Session))",
         "print(issubclass(type(session), int), isinstance(session, int))",
         "KINDS = {Session: 1}\n    print(KINDS[Session])",
+        "KINDS = (Session, Async)\n    print(isinstance(session, KINDS))",
+        "KINDS = (Session, int)\n    print(isinstance(eng, KINDS))",
     ],
 )
 def test_a_class_that_stays(tmp_path: Path, code: str) -> None:
@@ -107,6 +104,12 @@ def test_a_class_that_stays(tmp_path: Path, code: str) -> None:
         (
             f"def go(x):\n    return x.scalar(1) if isinstance(x, Session) else x\n{ROUTE}go(session)\n    {GOES}",
             [("Session", "Session")],
+        ),
+        # The variable may be used for other objects too.
+        (f"KINDS = (Session, Engine)\n{ROUTE}print(isinstance(session, KINDS))\n    {GOES}", [("KINDS", "Session")]),
+        (
+            f"{ROUTE}kinds = Session | None\n    print(isinstance(session, (int, kinds)))\n    {GOES}",
+            [("kinds", "Session")],
         ),
         (
             f"{ROUTE}x = session if ctx else Session(eng)\n    print(isinstance(x, Session))\n    {GOES}",

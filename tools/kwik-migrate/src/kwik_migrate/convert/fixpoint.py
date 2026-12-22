@@ -31,6 +31,7 @@ from kwik_migrate.convert.runners import find_runner
 from kwik_migrate.convert.scopes import LOCALS, parameters_of
 from kwik_migrate.convert.shared_engines import SharedEngines, names_in
 from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.sync_objects import value_behind
 from kwik_migrate.convert.tasks import Surroundings, classify_tasks, find_tasks
 from kwik_migrate.convert.untyped import SyncReader, UntypedReader, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, find_uses, given_to
@@ -663,7 +664,7 @@ class Facts:
         failing = {
             site: label
             for site, factory in self.uses.factories.items()
-            if (label := self._keeps_sync(factory, by_roots)) is not None
+            if site not in self.generic and (label := self._keeps_sync(factory, by_roots)) is not None
         }
         failing = {site: calls[0].caller for site, calls in self.given_sync[False].items()} | failing
         shares = {
@@ -788,6 +789,23 @@ class Facts:
         raw = self.symbols.raw_functions[owner.scope]
         return any(factory.site in self.makes(node, owner.scope) for node in (*raw.returned, *raw.yielded))
 
+    @cached_property
+    def generic(self) -> frozenset[CallSite]:
+        """
+        The calls of what a function is given, as in ``return function()``, that only a caller shows to make a session.
+
+        It is of the kind that this caller needs, so they never fail, and none of them has to be rewritten.
+        """
+        found = set()
+        for site, factory in self.uses.factories.items():
+            raw = self.symbols.raw_functions.get(factory.code.scope)
+            node, scope = factory.code.node, factory.code.scope
+            if raw is None or self.symbols.origins.value(node, scope).state == State.ASYNC:
+                continue
+            if any(value_behind(one, scope, self.symbols) is node for one in (*raw.returned, *raw.yielded)):
+                found.add(site)
+        return frozenset(found)
+
     def makes(self, expression: libcst.BaseExpression, scope: Scope) -> frozenset[CallSite]:
         """Return the factories of a session, or of those in an object: not of the data that was read from one."""
         value = self.symbols.origins.value(expression, scope)
@@ -859,7 +877,8 @@ def solve(facts: Facts, *, with_pins: bool) -> Solution:
         pending = [
             site
             for site, factory in facts.uses.factories.items()
-            if site not in failed and (not is_made_for_async(facts, factory, converted) or factory.needs & failed)
+            if site not in failed and site not in facts.generic
+            if not is_made_for_async(facts, factory, converted) or factory.needs & failed
         ]
         if not pending:
             sets = (frozenset(found) for found in (converted, running, inside, failed))

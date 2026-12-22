@@ -113,6 +113,10 @@ ON_SYNC = (
     "listen on the sync object inside it: its `sync_session`, `sync_engine` or `sync_connection`; in the place of the "
     "`bind` of a session, `session.get_bind()` gives the sync engine or connection"
 )
+ON_CLASS = (
+    "listen on the class `sqlalchemy.orm.Session`, whose events fire for the sync session inside every async one, or "
+    "on the `sync_session` of each session"
+)
 OF_HANDLER = "it runs in an event handler, which cannot await, and the session is the async one around it"
 CALL_SYNC = "call a sync version of it, and give that what the handler is given, `{}`"
 USE_GIVEN = "use what the handler is given, `{}`: it is, or has, the sync session or connection of the event"

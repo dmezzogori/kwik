@@ -11,21 +11,20 @@ from __future__ import annotations
 
 from dataclasses import astuple, dataclass, replace
 from functools import cached_property
-from itertools import islice
 from typing import TYPE_CHECKING
 
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.inference import argument
+from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, method_of, resolve_call
 from kwik_migrate.convert.sync_objects import SyncNeed, listened, sync_need
 from kwik_migrate.convert.uses import CallSite, call_in_thread, handed_to, is_mixed
-from kwik_migrate.convert.values import ASYNC, PLAIN, Handed, State, pack
+from kwik_migrate.convert.values import ASYNC, LITERAL_NONE, PLAIN, Handed, State, pack
 from kwik_migrate.convert.values import Site as FactorySite
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Iterator
+    from collections.abc import Collection, Iterable, Iterator, Mapping
     from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.calls import CallGraph
@@ -108,6 +107,15 @@ def _declared(function: FunctionInfo, position: int, symbols: SymbolIndex) -> Va
     is_self = position == 0 and function.scope.self_name is not None and function.scope.receiver == "instance"
     cls = function.class_name if is_self else parameter.type
     return symbols.origins.object_of(cls) if cls is not None and symbols.origins.may_have_session(cls) else PLAIN
+
+
+def _left_out(call: libcst.Call, function: RawFunction) -> set[str]:
+    """Return the parameters of a function to which a call certainly leaves their default, None."""
+    if any(arg.star for arg in call.args):
+        return set()
+    named = {arg.keyword.value for arg in call.args if arg.keyword is not None}
+    others = function.parameters[len(call.args) - len(named) + (function.scope.self_name is not None) :]
+    return {param.name.value for _, param in others if param.default is not None and is_none(param.default)} - named
 
 
 class UntypedReader:
@@ -313,7 +321,7 @@ class UntypedReader:
         target = listened(site.node, scope, self._symbols)
         value = PLAIN if target is None or self._code.is_bound(target) else self._value(target, scope, given)
         if value.state == State.ASYNC or is_mixed(value):
-            cls = CONVERTED_OWNERS.get(value.kind or "", "")
+            cls = names.ASYNC_CLASSES.get(value.kind or "", "").rpartition(".")[2]
             yield UntypedUse(self._at(site), site, cls, is_mixed(value), listened=target)
 
     @cached_property
@@ -335,33 +343,64 @@ class UntypedReader:
         ``starts`` are the functions that run in the event loop, and other code calls the ``roots``.
         """
         function = self._symbols.raw_functions[use.code.scope]
-        given = [*islice(self._given_by_all(function, starts, roots, ()), MAX_READINGS + 1)]
-        values = [self._value(use.listened, function.scope, one) for one in given] if use.listened is not None else []
+        found = [
+            value
+            for given in (self._given_by_all(function, starts, roots) if use.listened is not None else ())
+            if (value := self._symbols.origins.value_for(use.listened, function.scope, given)).state != State.NONE
+        ]
+        values = [self._bare(value, function.scope) for value in found]
         owners = {CONVERTED_OWNERS.get(value.kind or "") if value.state == State.ASYNC else None for value in values}
-        return owners == {use.target} and len(given) <= MAX_READINGS
+        return owners == {use.target}
 
     def _given_by_all(
-        self, function: RawFunction, starts: Collection[Scope], roots: Collection[str], within: tuple[RawFunction, ...]
+        self, function: RawFunction, starts: Collection[Scope], roots: Collection[str]
+    ) -> Collection[Given]:
+        """
+        Return what the calls in sight give a function, each kind of values once.
+
+        Of functions that call each other in a circle, what one gives on is followed around it once: there may be no
+        end of the values that they make of it.
+        """
+        leading = [*self._leading_to(function, set())]
+        found: dict[RawFunction, Collection[Given]] = dict.fromkeys(leading, ())
+        for one in leading * 2:
+            found[one] = dict.fromkeys(self._given_by_calls(one, found, starts, roots))
+        return found[function]
+
+    def _leading_to(self, function: RawFunction, seen: set[RawFunction]) -> Iterator[RawFunction]:
+        """Yield the functions that lead to one, each after those that call it, and at last the function itself."""
+        seen.add(function)
+        for scope, _ in self._callers.get(function, ()):
+            caller = self._symbols.raw_functions.get(scope)
+            if caller is not None and caller not in seen:
+                yield from self._leading_to(caller, seen)
+        yield function
+
+    def _given_by_calls(
+        self,
+        function: RawFunction,
+        known: Mapping[RawFunction, Collection[Given]],
+        starts: Collection[Scope],
+        roots: Collection[str],
     ) -> Iterator[Given]:
-        """Yield what each call in sight gives a function, and nothing at all for code that is not."""
+        """Yield what each call of a function gives it, and nothing at all for one that is not in sight."""
         calls = self._callers.get(function, ())
         if not calls or function.name in self._named or function.name in roots:
             yield ()
         for scope, call in calls:
-            outer = self._symbols.raw_functions.get(scope)
-            if outer in within:
-                continue
-            around = [()] if outer is None else self._given_by_all(outer, starts, roots, (*within, function))
-            for given in around:
-                yield tuple(
-                    (name, self._bare(value, scope) if self._is_async_there(value, scope, starts) else PLAIN)
-                    for name, value in self._symbols.origins.passed(function, call, scope, given)
-                )
+            caller = self._symbols.raw_functions.get(scope)
+            left_out = _left_out(call, function)
+            for given in [()] if caller is None else known[caller]:
+                passed = self._symbols.origins.passed(function, call, scope, given)
+                values = ((name, LITERAL_NONE if name in left_out else value) for name, value in passed)
+                yield tuple((name, self._given_there(value, scope, starts)) for name, value in values)
 
-    @staticmethod
-    def _is_async_there(value: Value, scope: Scope, starts: Collection[Scope]) -> bool:
-        """Tell whether a value may be async in some code: what its callers give is not outside the event loop."""
-        return scope in starts or Handed(scope.name) not in value.conditions
+    def _given_there(self, value: Value, scope: Scope, starts: Collection[Scope]) -> Value:
+        """Return a value that some code passes on: what its callers give is not async outside the event loop."""
+        if value.state == State.NONE:
+            return value
+        is_async = scope in starts or Handed(scope.name) not in value.conditions
+        return self._bare(value, scope) if is_async else PLAIN
 
     def _value(self, node: libcst.BaseExpression, scope: Scope, given: Given) -> Value:
         return self._bare(self._symbols.origins.value_for(node, scope, given), scope)

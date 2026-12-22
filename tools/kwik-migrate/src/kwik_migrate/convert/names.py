@@ -134,8 +134,6 @@ ANY_OBJECT = frozenset({None, "builtins.object", "typing.Any"})
 CAST = "typing.cast"
 CONTEXT_MANAGER_TYPES = frozenset({"contextlib.AbstractContextManager", "typing.ContextManager"})
 """The annotations that say of an object only that ``with`` enters it."""
-ENTER_CONTEXT = "enter_context"
-"""The method of a stack of context managers that enters one, and gives what it gives."""
 CALLABLES = frozenset({"collections.abc.Callable", "typing.Callable"})
 MAKERS = {SESSION: SESSIONMAKER, ASYNC_SESSION: ASYNC_SESSIONMAKER}
 """The class of the factories of each class of sessions: also of a function or lambda that gives one."""
@@ -489,9 +487,9 @@ AFTER_COMMIT_EVENTS = frozenset({"after_commit", "after_transaction_end"})
 """The events of a session that ``kwik.database.after_commit`` is for."""
 CONTEXT_MANAGER = "contextlib.contextmanager"
 ASYNC_CONTEXT_MANAGER = "contextlib.asynccontextmanager"
-CLOSING = "contextlib.closing"
 ENTER_ASYNC = "enter_async_context"
 """The method of ``contextlib.AsyncExitStack`` that does what ``async with`` does."""
+CLOSING = "contextlib.closing"
 NULL_CONTEXT = "contextlib.nullcontext"
 """A context manager for ``with`` and for ``async with``."""
 GIVE_THEIR_ARGUMENT = frozenset({CLOSING, NULL_CONTEXT})

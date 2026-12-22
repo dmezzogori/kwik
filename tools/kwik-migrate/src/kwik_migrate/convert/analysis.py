@@ -593,7 +593,11 @@ class _Outcome:
         return found, needed
 
     def _find_rewritten(self, needed: set[CallSite]) -> frozenset[CallSite]:
-        """Return the ``needed`` factories with all they depend on, and all that depends on them."""
+        """
+        Return the ``needed`` factories with all they depend on, and all that depends on them.
+
+        The calls that make what their callers give them count as rewritten, once anything is.
+        """
         found: set[CallSite] = set()
         pending = list(needed)
         while pending:
@@ -602,7 +606,7 @@ class _Outcome:
                 found.add(site)
                 pending += self.facts.uses.factories[site].needs
                 pending += [other for other in self.facts.dependents.get(site, ()) if other not in self.final.failed]
-        return frozenset(found)
+        return frozenset(found | self.facts.generic if found else found)
 
     def _rewrite_stale(self) -> None:
         """Add the factories that are given what becomes async by a caller, where that is all their function makes."""
@@ -761,7 +765,7 @@ class _Outcome:
         if use.kind == "started":
             self._place_started(use)
         elif use.kind in {"consumer", "maker"}:
-            self._place_need(use.code, use.site, use.target, use.kind, use.fix)
+            self._place_need(use.code, use.site, use.target, use.kind)
         elif facts.is_sync_test_call(use):
             blocked = Blocked(use.site, use.target, use.holder, "CV054", findings.GIVEN_SYNC)
             self._record(blocked, ("test", use.holder))
@@ -775,13 +779,13 @@ class _Outcome:
             return False
         return True
 
-    def _place_need(self, code: Site[libcst.CSTNode], site: CallSite, target: str, kind: str, fix: str | None) -> None:
+    def _place_need(self, code: Site[libcst.CSTNode], site: CallSite, target: str, kind: str) -> None:
         """Record a call that needs a sync object, and gets an async one."""
         # An ``await`` would not help, so it does not matter whether one can stand there.
         found, reason, key = self._finding(code.owner, code.caller, None, module=code.module)
         if found in {"CV022", "CV030"}:
             found, reason, key = "CV030", findings.NEEDS_SYNC, ("", code.caller)
-        fix = fix or (findings.GIVE_SYNC if kind == "consumer" else findings.MAKE_ASYNC)
+        fix = findings.GIVE_SYNC if kind == "consumer" else findings.MAKE_ASYNC
         self._record(Blocked(site, target, code.caller, found, reason, fix=fix), key)
 
     def _place_started(self, use: Use) -> None:
@@ -846,7 +850,7 @@ class _Outcome:
         passed = self.facts.uses.passes.get(code.node, frozenset())
         is_inside = self._runs_async(code.owner)
         is_used = callee in self.facts.reaching or any(
-            self.facts.uses.factories[site].code.caller == callee for site in self.stale
+            self.facts.uses.factories[site].code.caller == callee for site in self.stale - self.causes.keys()
         )
         return not is_inside and is_used and not passed.isdisjoint(self.rewritten)
 
@@ -1079,7 +1083,7 @@ class _Outcome:
                 self._place_in_handler(use.site, use.target, use.code.caller)
                 continue
             if use.need is not None and not use.is_mixed:
-                self._place_need(use.code, use.site, use.target, use.need.kind, use.need.fix)
+                self._place_need(use.code, use.site, use.target, use.need.kind)
                 continue
             # In a function that cannot await, a type would not help.
             code, _, _ = self._finding(use.code.owner, use.code.caller, None, module=use.code.module)
@@ -1094,11 +1098,13 @@ class _Outcome:
     def place_listeners(self) -> None:
         """Decide for each listener on what may be an async object whether it belongs on the sync one inside."""
         shared = self.facts.pinned.keys() & self.async_labels.keys()
+        # A test that gives one of them a sync object does not keep the function sync.
+        given_sync = {edge.callee for edge in self.facts.graph.edges if edge.node in self.facts.uses.sync_calls}
         for use in self.facts.uses.listeners:
             is_async = self._gives_coroutine(use)
             if use.needs and self._stays(use.code):
                 continue  # it gets an object of its own, as the finding for what it shares says
-            if is_async and not use.is_mixed and use.target:
+            if is_async and not use.is_mixed and use.target and (use.needs or use.holder not in given_sync):
                 self.listened[use.site] = use.target
             elif is_async or (use.holder in shared and not use.needs):  # code that stays sync gives it another one
                 self._place_listener(use.code, use.target)
@@ -1114,7 +1120,9 @@ class _Outcome:
         target = listened(code.node, code.scope, self.facts.symbols) if isinstance(code.node, libcst.Call) else None
         found, _, key = self._finding(code.owner, code.caller, None, module=code.module)
         reason, fix = findings.LISTENED_ASYNC, findings.ON_SYNC
-        if cls and target is not None:
+        if cls == names.ASYNC_CLASSES[names.SESSIONMAKER].rpartition(".")[2]:
+            fix = findings.ON_CLASS
+        elif cls and target is not None:
             reason = findings.LISTENED_BOTH
             fix = findings.ON_EITHER.format(findings.shown(target), names.SYNC_MEMBERS[cls])
         name = findings.shortened(code.node).removesuffix("(...)")

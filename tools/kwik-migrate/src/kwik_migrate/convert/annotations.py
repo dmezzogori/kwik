@@ -140,11 +140,16 @@ class Annotations:
         return {name for one in found if (name := symbols.resolve(one, scope)) in RETYPED}
 
     def _of(self, info: FunctionInfo) -> set[str]:
-        scope = self._facts.symbols.raw_functions[info.scope].outer
+        raw = self._facts.symbols.raw_functions[info.scope]
+        scope = raw.outer
+        given_back = [node.value if isinstance(node, libcst.Name) else "" for node in raw.returned]
+        always = {name for function, name in self._always if function == info.name}
+        if given_back and always.issuperset(given_back):
+            always.add(RETURN)
         return {
             name
             for name, annotation in self._annotated(info).items()
-            if (info.name, name) in self._always
+            if name in always
             or (
                 (value := self._changing(info, name)) is not None
                 and self._all_async(value, annotation, scope, info.name)

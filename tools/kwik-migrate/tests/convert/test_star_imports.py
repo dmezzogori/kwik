@@ -67,7 +67,9 @@ def test_the_finding_of_a_star_import_is_followed(tmp_path: Path) -> None:
     assert found.codes == []
 
 
-@pytest.mark.parametrize("module", ["sqlalchemy", "sqlalchemy.orm", "sqlalchemy.types", "typing", "datetime"])
+@pytest.mark.parametrize(
+    "module", ["sqlalchemy", "sqlalchemy.orm", "sqlalchemy.types", "typing", "datetime", "json", "logging", "uuid"]
+)
 def test_the_names_that_a_library_gives(module: str) -> None:
     """They are those of the installed version."""
     code = f"given = {{}}\nexec('from {module} import *', given)\nprint(*given)"

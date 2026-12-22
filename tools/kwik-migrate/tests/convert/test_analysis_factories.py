@@ -17,11 +17,12 @@ from .snippets import (
     copy_converted,
     names,
     source_analysis,
+    text_at,
 )
 
 IMPORTS = (
     "from collections.abc import Callable\nfrom contextlib import (\n"
-    "    AbstractContextManager, ExitStack, closing, nullcontext\n)\nfrom dataclasses import dataclass\n"
+    "    AbstractContextManager, closing, nullcontext\n)\nfrom dataclasses import dataclass\n"
     "from typing import cast\nfrom kwik import bridge\nfrom sqlalchemy import Engine\n"
     "from sqlalchemy.orm import sessionmaker\nengine = create_engine(1)\n"
 )
@@ -160,30 +161,6 @@ def test_partial_with_a_factory_that_is_not_followed(tmp_path: Path, factory: st
     a = source_analysis(tmp_path, f"{IMPORTS}{USED}make = partial({factory}, engine)\n")
     [item] = a.blocked
     assert (item.code, item.target, item.holder, item.cause) == ("CV030", target, "app.m", None)
-
-
-def test_a_session_that_an_exit_stack_enters(tmp_path: Path) -> None:
-    """Only the stack has to change, and its session is awaited."""
-    body = "with ExitStack() as stack:\n        s = stack.enter_context(create_session(engine))\n        s.commit()\n"
-    a = source_analysis(tmp_path, f"{IMPORTS}{ROUTE}{body}")
-    assert "await s.commit()" in converted(a)
-    [item] = a.blocked
-    assert (item.code, item.target) == ("CV030", "enter_context")
-    assert item.fix is not None
-    assert "enter_async_context" in item.fix
-
-
-def test_a_session_that_an_async_exit_stack_enters(tmp_path: Path) -> None:
-    """The same once the finding is followed."""
-    body = (
-        "async with AsyncExitStack() as stack:\n        s = await stack.enter_async_context(create_session(engine))\n"
-        "        s.commit()\n"
-    )
-    route = ROUTE.replace("def route", "async def route")
-    a = source_analysis(tmp_path, f"from contextlib import AsyncExitStack\n{IMPORTS}{route}{body}")
-    source = converted(a)
-    assert "await stack.enter_async_context(create_async_session(engine))\n        await s.commit()" in source
-    assert blocked(a) == []
 
 
 # -- context managers and the bridge ---------------------------------------------------------------------------
@@ -368,6 +345,94 @@ def test_a_factory_that_gets_engines_of_both_kinds(
     assert names(a) == ({"used"} if is_async_anyway else set())
     [again] = analyse_(copy_converted(a, tmp_path / "again")).entries
     assert re.sub(r"line \d+", "", again.message) == re.sub(r"line \d+", "", entry.message)
+
+
+@pytest.mark.parametrize(
+    ("source", "code"),
+    [
+        (
+            (
+                "class Db:\n    def __init__(self, e: Engine):\n        self.new = create_session_factory(e)\n"
+                f"    def make(self):\n        return self.new()\ndb = Db(engine)\n{ROUTE}db.make().commit()\n"
+            ),
+            "CV030",
+        ),
+        (
+            (
+                "def factory_for(e: Engine):\n    return create_session_factory(e)\n"
+                f"Local = factory_for(engine)\nOld = factory_for(eng)\n{ROUTE}Local().commit()\n"
+            ),
+            "CV020",
+        ),
+    ],
+)
+def test_a_module_that_makes_the_object_of_a_factory_that_stays(tmp_path: Path, source: str, code: str) -> None:
+    """The one entry is where the factory is called, and not where the module gives it the engine."""
+    more = USED.replace("def route", "def used")
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}{more}")
+    causes = [item for item in a.blocked if item.cause is None]
+    assert [(text_at(a, item.site), item.code) for item in causes] == [("create_session_factory(e)", code)]
+
+
+def test_the_engine_that_a_factory_is_called_with(tmp_path: Path) -> None:
+    """What makes the session needs an async one, although nothing else in the code says so."""
+    source = f"def go(new: Callable[[Engine], Session]):\n    new(engine).commit()\n{ROUTE}go(ctx.state.new)\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}")
+    assert "engine = create_async_engine(1)" in converted(a)
+    assert "await new(engine).commit()" in converted(a)
+
+
+CALLS_BACK = "Local = create_session_factory(engine)\ndef opened():\n    return Local()\n"
+
+
+@pytest.mark.parametrize(
+    "helper",
+    [
+        "def retry(fn):\n    return fn()\n",
+        "def retry(fn):\n    result = fn()\n    return result\n",
+        "def retry(fn):\n    try:\n        return fn()\n    except OSError:\n        return fn()\n",
+    ],
+)
+def test_a_helper_that_gives_what_it_calls(tmp_path: Path, helper: str) -> None:
+    """It has nothing to await itself: the session is used where it goes."""
+    source = f"{CALLS_BACK}{helper}{ROUTE}s = retry(opened)\n    s.commit()\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}")
+    assert names(a) == {"route"}
+    assert "await s.commit()" in converted(a)
+    assert blocked(a) == []
+
+
+def test_a_helper_that_gives_a_session_to_sync_code(tmp_path: Path) -> None:
+    """That code is reported, although no async code uses the helper."""
+    helper = "def retry(fn):\n    return fn()\n"
+    script = "def script():\n    with retry(opened) as s:\n        s.commit()\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{CALLS_BACK}{helper}{script}{ROUTE}opened().commit()\n")
+    assert names(a) == {"route"}
+    assert blocked(a) == [("retry(opened)", "CV022"), ("s.commit()", "CV022")]
+
+
+def test_a_helper_that_code_on_both_sides_uses(tmp_path: Path) -> None:
+    """It gives each of them what that one gives it."""
+    helper = "def retry(fn):\n    return fn()\n"
+    kept = "from app.m import retry\ndef script():\n    retry(lambda: Session(eng)).commit()\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{CALLS_BACK}{helper}{ROUTE}retry(opened).commit()\n", kept=kept)
+    assert "await retry(opened).commit()" in converted(a)
+    assert blocked(a) == []
+
+
+def test_a_helper_that_fills_a_list(tmp_path: Path) -> None:
+    """What it adds to the variable that it gives back is what it makes."""
+    helper = "def several():\n    made = []\n    made.append(create_session(engine))\n    return made\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{helper}{ROUTE}several()[0].commit()\n")
+    assert "made.append(create_async_session(engine))" in converted(a)
+    assert blocked(a) == []
+
+
+def test_a_helper_that_uses_what_it_calls(tmp_path: Path) -> None:
+    """The session is one that it would have to await."""
+    helper = "def retry(fn):\n    result = fn()\n    result.flush()\n    return result\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{CALLS_BACK}{helper}{ROUTE}s = retry(opened)\n    s.commit()\n")
+    assert ("result.flush()", "CV022") in blocked(a)
 
 
 def test_a_module_that_gives_a_factory_a_sync_engine(tmp_path: Path) -> None:

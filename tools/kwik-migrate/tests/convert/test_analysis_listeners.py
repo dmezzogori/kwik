@@ -1,22 +1,27 @@
 """Tests for the listeners of SQLAlchemy: on which object they are put, and which session their handlers use."""
 
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
 from kwik_migrate.convert.analysis import Analysis
 from kwik_migrate.convert.findings import OF_HANDLER
 
-from .conftest import analyse_
-from .snippets import ROUTE, blocked, copy_converted, source_analysis, text_at
+from .conftest import analyse_, check_invariants, project
+from .snippets import HEADER, ROUTE, assert_nothing_left, blocked, copy_converted, source_analysis, text_at
 
 IMPORTS = (
     "from sqlalchemy import Engine\nfrom sqlalchemy.event import listen, listens_for\nengine = create_engine(1)\n"
     "def log(*args): ...\n"
 )
+MANY = 40
+"""More routes than kinds of values that a function is read for."""
 GOES = "session.flush()\n    create_session(engine).flush()\n"
 """It makes the engine an async one."""
 ON = "event.listen({}, 'before_flush', log)\n"
 SCRIPT = "def script():\n    "
+EITHER = "e.sync_engine if hasattr(e, 'sync_engine') else e"
+"""What a finding asks for, written out."""
 
 
 def targets(analysis: Analysis) -> dict[str, str]:
@@ -70,6 +75,17 @@ def targets(analysis: Analysis) -> dict[str, str]:
             "self.e",
             "AsyncEngine",
         ),
+        # a call that gives nothing leaves the parameter without an engine
+        (
+            f"def install(*, e: Engine = None):\n    {ON.format('e')}install(e=engine)\ninstall()\n{ROUTE}{GOES}",
+            "e",
+            "AsyncEngine",
+        ),
+        (
+            f"def install(e=None):\n    {ON.format('e')}install(engine)\ninstall(None)\n{ROUTE}{GOES}",
+            "e",
+            "AsyncEngine",
+        ),
     ],
 )
 def test_an_async_target(tmp_path: Path, source: str, target: str, cls: str) -> None:
@@ -89,6 +105,9 @@ def test_an_async_target(tmp_path: Path, source: str, target: str, cls: str) -> 
         f"def install(s):\n    {ON.format('s')}{ROUTE}{GOES}",
         f"{ROUTE}{ON.format('session.sync_session')}    {ON.format('session.get_bind()')}    {GOES}",
         f"{ROUTE}s = session\n    if ctx:\n        s = session.sync_session\n    {ON.format('s')}    {GOES}",
+        f"def install(e):\n    {ON.format(EITHER)}install(engine)\ninstall(eng)\n{ROUTE}{GOES}",
+        f"def install(e):\n    x = {EITHER}\n    {ON.format('x')}install(engine)\ninstall(eng)\n{ROUTE}{GOES}",
+        f"def install(e: Engine):\n    {ON.format(EITHER)}install(engine)\n{ROUTE}{GOES}",
     ],
 )
 def test_a_sync_target(tmp_path: Path, source: str) -> None:
@@ -128,6 +147,10 @@ def test_a_sync_target(tmp_path: Path, source: str) -> None:
             "getattr(s, 'sync_session', s)",
         ),
         (
+            f"def install(n, e=None):\n    {ON.format('e')}install(1, engine)\ninstall(*made())\n{ROUTE}{GOES}",
+            "getattr(e, 'sync_engine', e)",
+        ),
+        (
             f"{ROUTE}for s in (session, Session(eng)):\n        {ON.format('s')}    {GOES}",
             "getattr(s, 'sync_session', s)",
         ),
@@ -148,6 +171,70 @@ def test_a_target_that_is_not_certain(tmp_path: Path, source: str, member: str) 
     assert member in item.fix
 
 
+@pytest.mark.parametrize("levels", [0, 1, 2])
+def test_a_target_with_many_callers(tmp_path: Path, levels: int) -> None:
+    """Each of them gives an async session, through whatever other functions it calls."""
+    names = ["install", *(f"by{level}" for level in range(levels))]
+    helpers = "".join(f"def {two}(s):\n    {one}(s)\n    {one}(s)\n" for one, two in pairwise(names))
+    route = ROUTE.replace("'/'", "'/{0}'").replace("def route", "def route{0}")
+    routes = "".join(f"{route.format(number)}{names[-1]}(session)\n    session.flush()\n" for number in range(MANY))
+    a = source_analysis(tmp_path, f"{IMPORTS}def install(s):\n    {ON.format('s')}{helpers}{routes}")
+    assert targets(a) == {"s": "AsyncSession"}
+    assert blocked(a) == []
+
+
+@pytest.mark.parametrize(("given", "is_certain"), [("s, [a], b", True), ("s, a, (b, s)", True), ("a, s, b", False)])
+def test_a_target_in_a_function_that_calls_itself(tmp_path: Path, given: str, *, is_certain: bool) -> None:
+    """What it gives itself counts, and there may be no end of the values that it makes."""
+    walk = f"def walk(s, a, b):\n    {ON.format('s')}    walk({given})\n    walk(s, b, [a])\n    walk(s, (a, b), a)\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{walk}{ROUTE}walk(session, 1, session)\n    {GOES}")
+    assert (targets(a), blocked(a) == []) == ({"s": "AsyncSession"} if is_certain else {}, is_certain)
+
+
+TRACKER = f"class Tracker:\n    def __init__(self, s: Session):\n        {ON.format('s')}"
+
+
+@pytest.mark.parametrize("given", ["Session(eng)", "sync_session"])
+def test_a_target_that_a_test_gives_a_sync_session(tmp_path: Path, given: str) -> None:
+    """The application gives an async one, so the finding says what is right for both."""
+    files = {
+        "src/app/m.py": f"{HEADER}{IMPORTS}{TRACKER}{ROUTE}Tracker(session)\n    {GOES}",
+        "tests/test_m.py": f"{HEADER}from app.m import Tracker\ndef test_it(sync_session):\n    Tracker({given})\n",
+    }
+    a = analyse_(tmp_path, project(tmp_path, files))
+    check_invariants(a)
+    assert a.listener_targets == {}
+    [item] = a.blocked
+    assert item.code == "CV030"
+    assert "getattr(s, 'sync_session', s)" in (item.fix or "")
+    assert_nothing_left(a)
+
+
+def test_a_target_beside_a_sync_session(tmp_path: Path) -> None:
+    """What a test gives the function is not what the listener is put on."""
+    files = {
+        "src/app/m.py": f"{HEADER}{IMPORTS}def install(s: Session):\n    {ON.format('engine')}{ROUTE}{GOES}",
+        "tests/test_m.py": f"{HEADER}from app.m import install\ndef test_it():\n    install(Session(eng))\n",
+    }
+    a = analyse_(tmp_path, project(tmp_path, files))
+    assert targets(a) == {"engine": "AsyncEngine"}
+
+
+@pytest.mark.parametrize("annotation", ["", ": sessionmaker"])
+def test_a_session_factory_as_the_target(tmp_path: Path, annotation: str) -> None:
+    """It has no sync object inside, so the finding names the class whose events every session has."""
+    source = (
+        f"from sqlalchemy.orm import sessionmaker\nLocal = create_session_factory(engine)\n"
+        f"def track(f{annotation}):\n    {ON.format('f')}track(Local)\n{ROUTE}Local().commit()\n"
+    )
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}")
+    [item] = a.blocked
+    assert (text_at(a, item.site), item.code) == ("event.listen(f, 'before_flush', log)", "CV030")
+    assert item.fix is not None
+    assert "`sqlalchemy.orm.Session`" in item.fix
+    assert "sync_engine" not in item.fix
+
+
 def test_a_handler_that_uses_the_engine_of_a_module(tmp_path: Path) -> None:
     """The finding has the fix of the others."""
     handler = "@event.listens_for(engine, 'connect')\ndef write(c, r):\n    engine.connect()\n"
@@ -165,10 +252,18 @@ def test_a_session_that_a_lambda_gets(tmp_path: Path, code: str) -> None:
     assert (a.listener_targets, blocked(a)) == ({}, [])
 
 
-def test_the_annotation_of_a_target(tmp_path: Path) -> None:
-    """The engine that every caller gives is async, and so is what the parameter says."""
-    source = f"def install(e: Engine):\n    {ON.format('e')}install(engine)\n{ROUTE}{GOES}"
-    assert source_analysis(tmp_path, f"{IMPORTS}{source}").retyped_functions["app.m.install"] == ("e",)
+@pytest.mark.parametrize(
+    ("result", "end", "changed"),
+    [
+        ("", "", ("e",)),
+        (" -> Engine", "    return e\n", ("e", "return")),
+        (" -> Engine", "    return eng\n", ("e",)),
+    ],
+)
+def test_the_annotation_of_a_target(tmp_path: Path, result: str, end: str, changed: tuple[str, ...]) -> None:
+    """The engine that every caller gives is async, and so is what the parameter says, and what is given back."""
+    source = f"def install(e: Engine){result}:\n    {ON.format('e')}{end}install(engine)\n{ROUTE}{GOES}"
+    assert source_analysis(tmp_path, f"{IMPORTS}{source}").retyped_functions["app.m.install"] == changed
 
 
 def test_code_on_the_sync_side_of_a_shared_engine(tmp_path: Path) -> None:

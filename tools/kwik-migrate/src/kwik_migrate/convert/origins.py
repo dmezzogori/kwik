@@ -772,16 +772,12 @@ class Origins:
     def _given_back(self, call: libcst.Call, callee: str, scope: Scope, given: Given) -> Value | None:
         """Return what a function of Python gives that gives back what it gets, or a part of it; else None."""
         args = [arg.value for arg in call.args]
-        method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
-        is_enter = method in {names.ENTER_CONTEXT, names.ENTER_ASYNC}
         match args:
             case [type_, value] if callee == names.CAST:
                 cls = self._followed(self._symbols.annotated_type(type_, scope))
                 return self._with_items(self._declared(self._value(value, scope, given), cls), type_, scope)
             case [value] if callee == names.NULL_CONTEXT:
                 return self._value(value, scope, given)
-            case [value] if is_enter and callee not in self._symbols.functions:
-                return self._entered(value, scope, given, is_async=method == names.ENTER_ASYNC)
             case [factory, *_] if callee == names.PARTIAL:
                 name = self._symbols.resolve(factory, scope) or ""
                 kind = names.FACTORY_RESULTS.get(name)

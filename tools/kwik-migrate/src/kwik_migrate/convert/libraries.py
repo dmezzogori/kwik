@@ -11,7 +11,7 @@ PACKAGED_NAMES = Path(__file__).resolve().parents[1] / "data" / "star_names.toml
 STANDARD = frozenset(
     {
         *("collections", "collections.abc", "contextlib", "dataclasses", "datetime", "decimal", "enum", "functools"),
-        *("itertools", "math", "os", "os.path", "pathlib", "re", "string", "time", "typing"),
+        *("itertools", "json", "logging", "math", "os", "os.path", "pathlib", "re", "string", "time", "typing", "uuid"),
     }
 )
 """The modules of Python that are imported to see their names; the import of another one might do something."""

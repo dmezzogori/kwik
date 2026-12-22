@@ -544,16 +544,10 @@ class _Finder:
         """Add a call of a library that needs a sync engine, connection or session and is given another one."""
         need = sync_need(site.node, site.scope, self._symbols)
         if need is not None:
-            self._add_consumer(site, need.kind, need.target, need.given, fix=need.fix)
+            self._add_consumer(site, need.kind, need.target, need.given)
 
     def _add_consumer(
-        self,
-        site: Site[libcst.Call],
-        kind: Target,
-        target: str,
-        given: Iterable[libcst.BaseExpression],
-        *,
-        fix: str | None = None,
+        self, site: Site[libcst.Call], kind: Target, target: str, given: Iterable[libcst.BaseExpression]
     ) -> None:
         """Add a call that needs a sync object, when one of those it is ``given`` is async, or becomes it."""
         given = (node for node in given if not self._code.is_bound(node))
@@ -564,7 +558,7 @@ class _Finder:
             self._is_async_today(n, site.scope) for n in found
         )
         if found and is_new:
-            self._add(site, "await", kind, target, values=[values[node] for node in found], fix=fix)
+            self._add(site, "await", kind, target, values=[values[node] for node in found])
 
     def _is_async_today(self, node: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether the source annotates an object as one of an async class, or makes it by one."""

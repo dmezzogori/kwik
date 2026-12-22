@@ -2,7 +2,8 @@
 The places that ask whether an object is of a sync class of SQLAlchemy, or say it with ``cast``.
 
 ``isinstance(x, Session)``, ``type(x) is Session`` and ``case Session():`` ask it. Once ``x`` is async, the same code
-runs as before only when the class is the async one too.
+runs as before only when the class is the async one too. Not seen are ``x.__class__``, the parts of a tuple or list in
+``match``, and classes in a variable of another module or in one that gets more than one value.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.annotations import RETYPED
+from kwik_migrate.convert.sync_objects import value_behind
 from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
@@ -64,13 +66,14 @@ def class_checks(
                 if annotations.changes(type_, site.node, site.scope, site.caller):
                     changed.append(at(site, type_))
     for site, subject, classes in _checks(symbols, code):
-        named = {node: symbols.resolve(node, site.scope) or "" for node in classes}
-        for node, cls in named.items():
-            if cls not in RETYPED or names.ASYNC_CLASSES[cls] in named.values():
+        asked = [(node, cls) for node in classes for cls in _classes_of(node, site.scope, symbols)]
+        for node, cls in asked:
+            if cls not in RETYPED or names.ASYNC_CLASSES[cls] in {one for _, one in asked}:
                 continue
             verdict = annotations.is_of(subject, cls, site.scope, site.caller)
-            # What a lambda gets may have the name of an async object around it.
-            if verdict is None or (verdict and code.is_bound(subject)):
+            # What a lambda gets may have the name of an async object around it, and a variable may be used elsewhere.
+            is_certain = not code.is_bound(subject) and symbols.resolve(node, site.scope) == cls
+            if verdict is None or (verdict and not is_certain):
                 open_[at(site, node)] = cls
             elif verdict:
                 changed.append(at(site, node))
@@ -98,11 +101,16 @@ def _checks(symbols: SymbolIndex, code: Code) -> Iterator[Check]:
             yield from ((site, subject, classes) for subject, classes in found.items())
 
 
+def _classes_of(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> list[str]:
+    """Return the class that a node names, or those in the tuple or ``A | B`` that is the only value of a variable."""
+    value = value_behind(node, scope, symbols)
+    named = [node] if isinstance(value, libcst.Name | libcst.Attribute) else classes_named(value)
+    return [symbols.resolve(one, scope) or "" for one in named]
+
+
 def _whose_class(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> libcst.BaseExpression | None:
-    """Return ``x`` for ``type(x)`` and ``x.__class__``."""
+    """Return ``x`` for ``type(x)``."""
     match node:
-        case libcst.Attribute(value=subject, attr=libcst.Name(value="__class__")):
-            return subject
         case libcst.Call(func=func, args=[libcst.Arg(value=subject)]) if (
             symbols.resolve(func, scope) == "builtins.type"
         ):
@@ -122,9 +130,3 @@ def _in_pattern(
         case libcst.MatchOr(patterns=patterns):
             for one in patterns:
                 yield from _in_pattern(one.pattern, subject)
-        case libcst.MatchTuple(patterns=patterns) | libcst.MatchList(patterns=patterns):
-            parts = subject.elements if isinstance(subject, libcst.Tuple | libcst.List) else ()
-            if len(parts) == len(patterns):
-                for one, part in zip(patterns, parts, strict=True):
-                    if isinstance(one, libcst.MatchSequenceElement):
-                        yield from _in_pattern(one.value, part.value)

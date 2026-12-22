@@ -18,9 +18,6 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.symbols import SymbolIndex
 
-ENTER_ASYNC = "use an `AsyncExitStack`, and write `await stack.enter_async_context(...)`"
-"""What to do about a session that a stack of context managers enters."""
-
 
 @dataclass(frozen=True)
 class SyncNeed:
@@ -28,13 +25,12 @@ class SyncNeed:
     What a call needs a sync object for.
 
     A ``maker`` makes a sync session, or a factory of them, of whatever it is given; a ``consumer`` uses it. ``given``
-    has the expressions that may be the object, and ``fix`` what to do about an async one, when its kind does not say.
+    has the expressions that may be the object.
     """
 
     kind: Literal["consumer", "maker"]
     target: str
     given: tuple[libcst.BaseExpression, ...]
-    fix: str | None = None
 
 
 def sync_need(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> SyncNeed | None:
@@ -59,16 +55,22 @@ def listened(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> libcst.Ba
     """
     Return the object that a call of a function for listeners is about, None for any other call.
 
-    None also for a variable that some code gives the sync object inside an async one: it knows of both.
+    None also when the target may be the sync object inside an async one, as in ``e.sync_engine if x else e``, also
+    through a variable: the code knows of both.
     """
     if symbols.resolve(call.func, scope) not in names.LISTENER_FUNCTIONS:
         return None
     target = argument(call, 0, "target")
+    values = [target]
     if isinstance(target, libcst.Name):
         _, bindings = symbols.possible_bindings(target.value, scope)
-        values = [binding.value for binding in bindings if isinstance(binding, Assigned)]
-        if any(isinstance(one, libcst.Attribute) and one.attr.value in names.SYNC_LINKS for one in values):
-            return None
+        values += [binding.value for binding in bindings if isinstance(binding, Assigned)]
+    for one in values:  # it grows
+        match one:
+            case libcst.IfExp(body=left, orelse=right):
+                values += [left, right]
+            case libcst.Attribute(attr=libcst.Name(value=name)) if name in names.SYNC_LINKS:
+                return None
     return target
 
 
@@ -84,9 +86,6 @@ def _need_of_method(
         return SyncNeed("consumer", method, sessions)
     if method == names.CONFIGURE and _makes_sync_sessions(holder, scope, symbols):
         return SyncNeed("maker", method, given)
-    if method == names.ENTER_CONTEXT:
-        sessions = tuple(one for one in given if symbols.origins.value(one, scope).kind == names.SESSION)
-        return SyncNeed("consumer", method, sessions, ENTER_ASYNC)
     return None
 
 
@@ -106,7 +105,7 @@ def _makes_sync_sessions(node: libcst.BaseExpression, scope: Scope, symbols: Sym
     return value.state == State.SYNC and value.kind == names.SESSIONMAKER
 
 
-def _assigned(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> libcst.BaseExpression:
+def value_behind(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> libcst.BaseExpression:
     """Return the only value that a variable has, and any other expression itself."""
     if isinstance(node, libcst.Name):
         _, bindings = symbols.possible_bindings(node.value, scope)
@@ -118,7 +117,7 @@ def _assigned(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -
 
 def _is_table(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> bool:
     """Tell whether an expression is a table of SQLAlchemy: that of a model, or a variable with one."""
-    match _assigned(node, scope, symbols):
+    match value_behind(node, scope, symbols):
         case libcst.Attribute(attr=libcst.Name(value=names.MODEL_TABLE)):
             return True
         case libcst.Call(func=func):
@@ -133,6 +132,6 @@ def _objects(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) ->
     ``get_bind()`` of an async session gives a sync engine, but one that connects only inside ``run_sync``.
     """
     yield node
-    match _assigned(node, scope, symbols):
+    match value_behind(node, scope, symbols):
         case libcst.Call(func=libcst.Attribute(value=session, attr=libcst.Name(value="get_bind"))):
             yield session
