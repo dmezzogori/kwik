@@ -1,0 +1,444 @@
+"""
+What the variables of a function may hold, as far as objects of models go.
+
+A value is a statement, a result, an object of a model or a collection of these. An expression has several when they
+depend on the path through the function, and none when nothing is known: what is not known is left out, so the values
+are those that an expression *may* have.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from functools import reduce
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Mapping
+
+Step = tuple[str | None, str]
+"""An attribute that a loader option names, with its class when it is known."""
+
+
+@dataclass(frozen=True)
+class Cause:
+    """The call that left attributes without a value, and its line: a flush, or an expiration."""
+
+    code: str
+    line: int
+    is_flush: bool = False
+
+
+@dataclass(frozen=True)
+class Loads:
+    """
+    The relationships that loader options load, by the path of attributes that leads to each.
+
+    With ``has_all`` they load every relationship. Options that ``is_open`` are not all in sight.
+    """
+
+    paths: frozenset[tuple[Step, ...]] = frozenset()
+    has_all: bool = False
+    is_open: bool = False
+
+    def __or__(self, other: Loads) -> Loads:
+        """Return what both load together."""
+        return Loads(self.paths | other.paths, self.has_all or other.has_all, self.is_open or other.is_open)
+
+    def cover(self, cls: str | None, attribute: str, is_related: Callable[[str, str], bool]) -> bool:
+        """Tell whether a relationship of ``cls`` is loaded; ``is_related`` tells whether an object may be of both."""
+        return self.has_all or any(len(path) == 1 and _fits(path[0], cls, attribute, is_related) for path in self.paths)
+
+    def below(self, cls: str | None, attribute: str, is_related: Callable[[str, str], bool]) -> Loads:
+        """Return what is loaded of the objects that a relationship gives."""
+        paths = {path[1:] for path in self.paths if len(path) > 1 and _fits(path[0], cls, attribute, is_related)}
+        return Loads(frozenset(paths), self.has_all, self.is_open)
+
+    def after(self, prefix: tuple[Step, ...]) -> Loads:
+        """Return the same options for the objects at the end of ``prefix``."""
+        return replace(self, paths=frozenset((*prefix, *path) for path in self.paths))
+
+
+def _fits(step: Step, cls: str | None, attribute: str, is_related: Callable[[str, str], bool]) -> bool:
+    owner, name = step
+    return name == attribute and (owner is None or cls is None or is_related(owner, cls))
+
+
+UNSEEN = Loads(is_open=True)
+"""Options that are not in sight."""
+
+
+@dataclass(frozen=True)
+class Option:
+    """A loader option, with the path that the next one in its chain continues."""
+
+    loads: Loads
+    path: tuple[Step, ...] = ()
+
+
+@dataclass(frozen=True)
+class Model:
+    """A class that is loaded; None when nothing says which."""
+
+    cls: str | None
+
+
+@dataclass(frozen=True)
+class Statement:
+    """A statement with what each column of its rows is: a ``Model``, or nothing for a value. None when not known."""
+
+    items: tuple[Values, ...] | None
+    loads: Loads = field(default_factory=Loads)
+
+
+Key = str | tuple[object, ...]
+"""What tells one object from another: where the function gets it and how, or its name when that is not known."""
+NAMES: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class Entity:
+    """
+    An object of a model, which a query gave or the function makes.
+
+    ``at`` is the line and column where the function gets it. ``place`` says where its loader options are, empty for
+    those of a statement or ``get``, None when there are none. ``via`` has the relationships that lead to it from the
+    object that the query names. ``held`` has the attributes that got a value since, by an assignment or a ``refresh``
+    that names them, and ``expired`` is what removed all values since.
+
+    One that the function makes is ``new`` until a flush has ``made`` its row: it has what it was given then, and none
+    of the relationships that a query loads with an object. ``computed`` are the attributes that it was given as SQL.
+    """
+
+    cls: str | None
+    at: tuple[int, int]
+    loads: Loads = field(default_factory=Loads)
+    place: str | None = ""
+    via: tuple[str, ...] = ()
+    held: frozenset[str] = NAMES
+    expired: Cause | None = None
+    stage: Literal["new", "made", "loaded"] = "loaded"
+    computed: frozenset[str] = NAMES
+
+    @property
+    def key(self) -> Key:
+        """What tells the object from others."""
+        return (self.at, self.via)
+
+    def has(self, attribute: str, is_related: Callable[[str, str], bool]) -> bool:
+        """Tell whether a relationship is loaded."""
+        return attribute in self.held or self.loads.cover(self.cls, attribute, is_related)
+
+
+@dataclass(frozen=True)
+class Many:
+    """Something that gives ``items`` when it is iterated: a list, or a result of one column."""
+
+    items: Values
+
+
+@dataclass(frozen=True)
+class Fixed:
+    """A row or tuple, with what is at each position."""
+
+    items: tuple[Values, ...]
+
+
+@dataclass(frozen=True)
+class Rows:
+    """The result of a statement, before a method picks columns or rows; None when the statement is not known."""
+
+    items: tuple[Values, ...] | None
+    unknown: Values = frozenset()
+    """What the first column gives then."""
+
+    @property
+    def first(self) -> Values:
+        """What the first column has."""
+        if self.items is None:
+            return self.unknown
+        return self.items[0] if self.items else NOTHING
+
+    @property
+    def row(self) -> Values:
+        """What a row is."""
+        return NOTHING if self.items is None else fixed(self.items)
+
+
+Value = Model | Statement | Option | Entity | Many | Fixed | Rows
+Values = frozenset[Value]
+NOTHING: Values = frozenset()
+
+MAX_NESTING = 4
+"""How many collections inside each other are followed."""
+
+
+def many(items: Values) -> Values:
+    """Return a collection of ``items``: nothing when nothing is known of them."""
+    return frozenset({Many(items)}) if items and _depth(items) < MAX_NESTING else NOTHING
+
+
+def fixed(items: tuple[Values, ...]) -> Values:
+    """Return a row or tuple: nothing when nothing is known of what it has, but for an empty one."""
+    is_known = not items or any(items)
+    return frozenset({Fixed(items)}) if is_known and max(map(_depth, items), default=0) < MAX_NESTING else NOTHING
+
+
+def _depth(values: Values) -> int:
+    """Return how many collections are inside each other in some values."""
+    found = 0
+    for value in values:
+        match value:
+            case Fixed(items=parts):
+                found = max(found, 1 + max(map(_depth, parts), default=0))
+            case Many(items=items):
+                found = max(found, 1 + _depth(items))
+    return found
+
+
+def change(values: Values, function: Callable[[Entity], Entity]) -> Values:
+    """Return values with each object in them replaced."""
+
+    def one(value: Value) -> Value:
+        match value:
+            case Entity():
+                return function(value)
+            case Many(items=items):
+                return Many(change(items, function))
+            case Fixed(items=items):
+                return Fixed(tuple(change(item, function) for item in items))
+            case Rows(items=items, unknown=unknown):
+                known = None if items is None else tuple(change(item, function) for item in items)
+                return Rows(known, change(unknown, function))
+        return value
+
+    return frozenset(map(one, values))
+
+
+def entities(values: Values) -> list[Entity]:
+    """Return the objects among some values, the one that most is known of first."""
+    found = [value for value in values if isinstance(value, Entity)]
+    return sorted(
+        found, key=lambda one: (one.cls is None, one.loads.is_open, one.at, one.cls or "", one.place or "", one.via)
+    )
+
+
+def without_entities(values: Values) -> Values:
+    """Return the values that have no object in them, as statements and loader options."""
+
+    def is_without(value: Value) -> bool:
+        found: list[Entity] = []
+        change(frozenset({value}), lambda one: found.append(one) or one)
+        return not found
+
+    return frozenset(filter(is_without, values))
+
+
+def merged(values: Values) -> Loads:
+    """Return what the loader options in some values load: for several values, what each of them does."""
+    found: list[Loads] = []
+    for value in values:
+        match value:
+            case Option(loads=loads):
+                found.append(loads)
+            case Fixed(items=parts):
+                found.append(reduce(Loads.__or__, map(merged, parts), Loads()))
+            case Many(items=items):
+                found.append(reduce(Loads.__or__, (merged(frozenset({one})) for one in items), Loads()))
+            case _:
+                found.append(UNSEEN)
+    if len(found) == 1:
+        return found[0]
+    common = frozenset.intersection(*(loads.paths for loads in found)) if found else frozenset()
+    return Loads(common, bool(found) and all(loads.has_all for loads in found), is_open=True)
+
+
+def item_at(values: Values, position: int) -> Values:
+    """Return what is at a position of some values."""
+    found: set[Value] = set()
+    for value in values:
+        match value:
+            case Fixed(items=items) if -len(items) <= position < len(items):
+                found |= items[position]
+            case Many(items=inside):
+                found |= inside
+    return frozenset(found)
+
+
+def iterate(values: Values) -> Values:
+    """Return what iterating some values gives."""
+    found: set[Value] = set()
+    for value in values:
+        match value:
+            case Many(items=items):
+                found |= items
+            case Rows():
+                found |= value.row
+            case Fixed(items=parts):
+                found |= frozenset().union(*parts)
+    return frozenset(found)
+
+
+# -- what became of an object -----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Track:
+    """
+    What a function did to the object under a name.
+
+    ``written`` has the attributes that got a value since the last flush, ``computed`` those that got a SQL expression.
+    ``stale`` has the attributes without a value, each with the call that did it. ``expired`` is the call that removed
+    every value, but for those ``kept`` since.
+    """
+
+    is_added: bool = False
+    is_changed: bool = False
+    written: frozenset[str] = NAMES
+    computed: frozenset[str] = NAMES
+    stale: Mapping[str, Cause] = field(default_factory=dict)
+    expired: Cause | None = None
+    kept: frozenset[str] = NAMES
+
+    def __or__(self, other: Track) -> Track:
+        """Return what may be so on either of two paths."""
+        expired = [track for track in (self, other) if track.expired is not None]
+        return Track(
+            self.is_added or other.is_added,
+            # A flush loads an expired object again when it was changed, and not when that was on the other path.
+            all(track.is_changed for track in expired) if expired else self.is_changed or other.is_changed,
+            self.written & other.written,
+            self.computed | other.computed,
+            {**other.stale, **self.stale},
+            self.expired or other.expired,
+            frozenset.intersection(*(track.kept for track in expired or (self, other))),
+        )
+
+    def cause(self, name: str) -> Cause | None:
+        """Return what left an attribute without a value, None when it has one."""
+        return self.stale.get(name) or (None if name in self.kept else self.expired)
+
+    def write(self, name: str, *, is_sql: bool) -> Track:
+        """Return the track after an assignment to an attribute."""
+        track = self.refresh({name})
+        computed = track.computed | {name} if is_sql else track.computed
+        return replace(track, is_changed=True, written=track.written | {name}, computed=computed)
+
+    def expire(self, names: Iterable[str] | None, cause: Cause) -> Track:
+        """Return the track after an expiration of some attributes, or of all, which drops what was assigned to them."""
+        if names is None:
+            return Track(expired=cause)
+        track = self.refresh(names)
+        return replace(track, stale={**track.stale, **dict.fromkeys(names, cause)})
+
+    def refresh(self, names: Iterable[str] | None) -> Track:
+        """Return the track after some attributes, or all, are loaded again, over what was assigned to them."""
+        if names is None:
+            return Track()
+        return replace(
+            self,
+            written=self.written.difference(names),
+            computed=self.computed.difference(names),
+            stale={name: cause for name, cause in self.stale.items() if name not in names},
+            kept=self.kept.union(names),
+        )
+
+    def flush(self, made: frozenset[str], cause: Cause) -> Track:
+        """
+        Return the track after a flush that writes the object, when the database has ``made`` the value of attributes.
+
+        To write a changed object that is expired as a whole, SQLAlchemy loads it again.
+        """
+        is_loaded = self.expired is not None and self.is_changed
+        before = Track() if is_loaded else self
+        left = (made - self.written) | self.computed
+        return Track(stale={**before.stale, **dict.fromkeys(left, cause)}, expired=before.expired, kept=before.kept)
+
+
+def started(values: Values) -> Track | None:
+    """Return the track of a name that gets some values, None when there is no object among them."""
+    tracks = [
+        Track(written=one.held, computed=one.computed) if one.stage == "new" else Track(expired=one.expired)
+        for one in entities(values)
+    ]
+    return reduce(Track.__or__, tracks) if tracks else None
+
+
+@dataclass
+class State:
+    """
+    What the names of a function may hold at one point of it, and what became of the objects under them.
+
+    ``noted`` has the attributes that are reported as missing already, each with its object.
+    """
+
+    values: dict[str, Values] = field(default_factory=dict)
+    tracks: dict[str, Track] = field(default_factory=dict)
+    noted: frozenset[tuple[Key, str]] = frozenset()
+
+    def copy(self) -> State:
+        """Return a state that changes on its own."""
+        return State(dict(self.values), dict(self.tracks), self.noted)
+
+    def has(self, name: str) -> bool:
+        """Tell whether a name is known to be bound at this point."""
+        return name in self.values or name in self.tracks
+
+    def objects(self, name: str) -> list[Entity]:
+        """Return the objects that a name may hold."""
+        return entities(self.values.get(name, NOTHING))
+
+    def is_new(self, name: str) -> bool:
+        """Tell whether a name holds an object that has no row yet, whatever the path."""
+        objects = self.objects(name)
+        return bool(objects) and all(one.stage == "new" for one in objects)
+
+    def change(self, name: str, function: Callable[[Entity], Entity]) -> None:
+        """Replace each object under a name."""
+        if name in self.values:
+            self.values[name] = change(self.values[name], function)
+
+    def keys(self, name: str) -> set[Key]:
+        """Return what tells the objects under a name from others."""
+        return {one.key for one in self.objects(name)} or {name}
+
+    def forget(self, keys: set[Key], names: Iterable[str] | None = None) -> None:
+        """Forget that attributes of some objects are reported, all or those with ``names``: they changed since."""
+        self.noted = frozenset(
+            (key, name) for key, name in self.noted if key not in keys or (names is not None and name not in names)
+        )
+
+
+def join(states: Iterable[State | None]) -> State | None:
+    """Return what may be so after any of several paths; None when none of them gets there."""
+    joined: State | None = None
+    for state in states:
+        if state is None:
+            continue
+        if joined is None:
+            joined = state.copy()
+            continue
+        for name in sorted(joined.tracks.keys() | state.tracks.keys()):
+            # Nothing became of an object without a track; a name that is not bound yet has no object.
+            both = [one.tracks.get(name, Track()) for one in (joined, state) if one.has(name)]
+            joined.tracks[name] = reduce(Track.__or__, both)
+        for name, values in state.values.items():
+            joined.values[name] = _united(joined.values.get(name, NOTHING) | values)
+        joined.noted &= state.noted
+    return joined
+
+
+def _united(values: Values) -> Values:
+    """
+    Return values with at most two of each object: with what it holds on every path, and with what it does on any.
+
+    That tells all there is to know of one attribute, where an object for each path would be too many.
+    """
+    held: dict[Entity, list[frozenset[str]]] = {}
+    for one in entities(values):
+        held.setdefault(replace(one, held=NAMES), []).append(one.held)
+    united = {
+        replace(one, held=function(*found))
+        for one, found in held.items()
+        for function in (frozenset.intersection, frozenset.union)
+    }
+    return frozenset(value for value in values if not isinstance(value, Entity)) | united

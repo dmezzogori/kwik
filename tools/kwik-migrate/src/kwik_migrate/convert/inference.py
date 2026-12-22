@@ -480,6 +480,10 @@ class Inference:
         """Return the class of the attribute ``name`` of the instances of ``cls``."""
         return self._attribute_type(cls, name) or None
 
+    def is_app_session_factory(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether an expression is the session factory that kwik keeps in the state of an application."""
+        return isinstance(expression, libcst.Attribute) and self._is_app_session_factory(expression, scope)
+
     def is_protocol(self, cls: str) -> bool:
         """Tell whether a class of the project is itself a protocol, not only one that names a protocol as a base."""
         return not PROTOCOLS.isdisjoint(self._bases(cls))

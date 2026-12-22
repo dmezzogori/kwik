@@ -1,0 +1,1851 @@
+"""
+Tests for the reports on session state, removed names and code that stays sync.
+
+A comment ``# CV039`` at the end of a line of a snippet says that this line has an entry with that code: each test
+compares all the entries of its project with all the comments, so a line without one is a negative case.
+"""
+
+import re
+from pathlib import Path
+from textwrap import indent
+
+import pytest
+from kwik_migrate.convert.analysis import Analysis
+from kwik_migrate.convert.config import Config
+from kwik_migrate.convert.report_state import report
+from kwik_migrate.report import Entry
+
+from tests.conftest import write
+
+from .conftest import analyse_, check_invariants, project, symbol_row
+from .snippets import HEADER, KWIK, LOAD
+
+EXPECTED_CODE = re.compile(r"CV\d{3}")
+EXPECTED = re.compile(r"#((?: CV\d{3})+)$")
+TOOL = '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n'
+GET = "@router.get('/')\n"
+
+
+def analysed(tmp_path: Path, source: str, tests: str = "", *, tool: str = TOOL, **files: str) -> Analysis:
+    """Analyse the module ``app.m``, the other ``files`` of ``app`` and one of ``tests``, with the usual imports."""
+    write(tmp_path / "pyproject.toml", tool)
+    sources = {f"src/app/{name}.py": HEADER + text for name, text in {"m": source, **files}.items()}
+    if tests:
+        sources["tests/test_m.py"] = HEADER + tests
+    analysis = analyse_(tmp_path, project(tmp_path, sources))
+    check_invariants(analysis)
+    return analysis
+
+
+def entries_of(analysis: Analysis) -> list[Entry]:
+    """Return what is reported of a project."""
+    return report(analysis, Config.load(analysis.facts.config.root))
+
+
+def check(tmp_path: Path, source: str, tests: str = "", *, tool: str = TOOL, **files: str) -> list[Entry]:
+    """Assert that the entries of a project are those its comments announce, in the order of the source."""
+    analysis = analysed(tmp_path, source, tests, tool=tool, **files)
+    entries = entries_of(analysis)
+    expected = [
+        (module.path, number, code)
+        for module in sorted(analysis.facts.symbols.index.iter_modules(), key=lambda module: str(module.path))
+        for number, line in enumerate(module.wrapper.module.code.splitlines(), start=1)
+        if (found := EXPECTED.search(line))
+        for code in found[1].split()
+    ]
+    assert [(entry.path, entry.line, entry.code) for entry in entries] == expected
+    return entries
+
+
+# -- the session factory of the application --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return request.app.state.SessionLocal  # CV036",
+        "make = request.app.state.SessionLocal  # CV036",
+        "with request.app.state.SessionLocal() as session:  # CV036\n        return session.scalar(1)",
+        "return made(lambda: request.app.state.SessionLocal())  # CV036",
+        "return made(\n        request.app.state\n        .SessionLocal,  # CV036\n    )",
+        "return request.app.state.SessionLocal or request.app.state.SessionLocal  # CV036 CV036",
+        # The form of 2.0, writes, and what is not the factory of the application.
+        (
+            "async def inner():\n        async with request.app.state.SessionLocal() as session:\n"
+            "            made(session)"
+        ),
+        (
+            "async def inner():\n        async with request.app.state.SessionLocal.begin() as session:\n"
+            "            made(session)"
+        ),
+        "with request.app.state.SessionLocal.begin() as session:  # CV036\n        return session.scalar(1)",
+        "request.app.state.SessionLocal = made",
+        "return request.app.state.settings",
+        "return request.state.SessionLocal",
+        "return made.SessionLocal",
+    ],
+)
+def test_read_of_the_session_factory_of_the_application(tmp_path: Path, body: str) -> None:
+    """Each read of ``app.state.SessionLocal`` is reported, called or not, and no write."""
+    check(tmp_path, f"from fastapi import Request\n{GET}def route(request: Request):\n    {body}\n")
+
+
+def test_session_factory_of_an_object_that_is_no_application(tmp_path: Path) -> None:
+    """An attribute of that name of a class of the project is another one."""
+    source = (
+        "from sqlalchemy.orm import sessionmaker\nclass State:\n    SessionLocal: sessionmaker\n"
+        "class Holder:\n    state: State\ndef read(app: Holder):\n    return app.state.SessionLocal\n"
+        "def other(application: FastAPI):\n    return application.state.SessionLocal  # CV036\n"
+    )
+    check(tmp_path, f"from fastapi import FastAPI\n{source}")
+
+
+def test_message_on_the_session_factory(tmp_path: Path) -> None:
+    """The entry says what the factory makes in 2.0."""
+    source = f"{GET}def route(app):\n    return app.state.SessionLocal  # CV036\n"
+    [entry] = check(tmp_path, source)
+    assert entry.message == (
+        "`app.state.SessionLocal` is an `async_sessionmaker` in 2.0: what it makes is an `AsyncSession`"
+    )
+    assert (entry.severity, entry.family) == ("review", "conversion")
+    assert entry.fix == (
+        "check what the session it makes is used for: `async with` enters it, and its methods are awaited"
+    )
+
+
+def test_code_in_a_message(tmp_path: Path) -> None:
+    """A message shows an expression on one line, without the comments in it."""
+    source = (
+        "book = session.get(Book, 1)\nsession.expire(  # all of it\n    book,\n)\n"
+        "made(\n    book  # which one\n    # and what\n    .title,  # CV037\n)"
+    )
+    [entry] = check_body(tmp_path, source)
+    assert entry.message.startswith("`book.title` is read after `session.expire(book)` on line ")
+
+
+# -- removed names ---------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from kwik.crud.autocrud import _sort_query  # CV080\n",
+        "from kwik.crud.autocrud import AutoCRUD, _sort_query as sort  # CV080\nsort()\n",
+        "from kwik.crud.autocrud import (\n    AutoCRUD,\n    _sort_query,  # CV080\n)\n",
+        "def f():\n    from kwik.crud.autocrud import _sort_query  # CV080\n",
+        "from kwik.testing.fixtures import WorkerClient  # CV080\nWorkerClient.request\n",
+        "from kwik.testing.fixtures import worker_client\nworker_client.WorkerClient.request  # CV080\n",
+        "from kwik.crud import autocrud\nautocrud._sort_query()  # CV080\n",
+        "import kwik.crud.autocrud\nkwik.crud.autocrud._sort_query  # CV080\n",
+        (
+            "import kwik.crud.autocrud as ac\ndef f(x: ac.AutoCRUD, y=ac._sort_query):  # CV080\n"
+            "    ac._sort_query  # CV080\n"
+        ),
+        "from kwik.testing import fixtures\nclass Client(fixtures.WorkerClient): ...  # CV080\n",
+        # Names that stay, and names of the project.
+        "from kwik.crud.autocrud import AutoCRUD, sort_query\n",
+        "from kwik.crud import autocrud\nautocrud.sort_query()\n",
+        "class WorkerClient: ...\nWorkerClient()\n",
+        "from kwik.testing.fixtures import *\ndef f(c: WorkerClient): ...\n",
+        "class Tools:\n    _sort_query = 1\nTools._sort_query\n",
+    ],
+)
+def test_removed_name(tmp_path: Path, source: str) -> None:
+    """A removed name is reported where it is imported, or where a module gives it."""
+    check(tmp_path, source)
+
+
+def test_function_that_works_on_a_sync_connection(tmp_path: Path) -> None:
+    """Nothing is reported of it, as of the scripts of a migration."""
+    source = (
+        "from kwik.crud import autocrud\ndef upgrade(connection: sqlalchemy.Connection, app):\n"
+        "    return app.state.SessionLocal, autocrud._sort_query\n"
+    )
+    check(tmp_path, source)
+
+
+def test_removed_name_that_a_module_of_the_project_passes_on(tmp_path: Path) -> None:
+    """The import from kwik is reported, and not those of the module that has it."""
+    check(
+        tmp_path,
+        "from app.compat import _sort_query\n_sort_query()\n",
+        compat="from kwik.crud.autocrud import _sort_query  # CV080\n",
+    )
+
+
+def test_message_on_a_removed_name(tmp_path: Path) -> None:
+    """The message names the replacement, or says what the table does when there is none."""
+    source = (
+        "from kwik.crud.autocrud import _sort_query  # CV080\nfrom kwik.testing.fixtures import WorkerClient  # CV080\n"
+    )
+    replaced, gone = check(tmp_path, source)
+    assert replaced.message == "`kwik.crud.autocrud._sort_query` is removed in 2.0: `kwik.crud.sort_query` replaces it"
+    assert replaced.fix == "use `kwik.crud.sort_query`"
+    assert (replaced.severity, replaced.family) == ("edit", "conversion")
+    assert gone.message == (
+        "`kwik.testing.fixtures.WorkerClient` is removed in 2.0: Replaced by the checks the client fixture runs"
+    )
+    assert gone.fix == "remove it, with what uses it"
+
+
+def test_removed_names_of_an_overlay(tmp_path: Path) -> None:
+    """An overlay of the table may remove modules and methods too."""
+    rows = [
+        symbol_row("lib.old", kind="module", fate="removed", replacement="lib.new"),
+        symbol_row("lib.tools.Tool", kind="class", fate="unchanged"),
+        symbol_row("lib.tools.Tool.run", kind="method", fate="removed"),
+    ]
+    write(tmp_path / "lib.toml", "".join(rows))
+    source = (
+        "import lib.old  # CV080\nimport lib.older\nfrom lib import old, other  # CV080\n"
+        "from lib.old import one, two  # CV080\nfrom lib.old.deep import three  # CV080\n"
+        "from lib.tools import Tool\ndef f(tool: Tool):\n    tool.run()  # CV080\n    tool.walk()\n"
+    )
+    entries = check(tmp_path, source, tool=f'{TOOL}manifest_overlays = ["lib.toml"]\n')
+    assert [entry.message for entry in entries][-1] == "`lib.tools.Tool.run` is removed in 2.0"
+
+
+def test_kwik_itself_has_its_own_names(tmp_path: Path) -> None:
+    """In a project that defines the names of kwik, its definitions count and not the table."""
+    write(tmp_path / "src/kwik/crud/autocrud.py", "def _sort_query(): ...\n")
+    for package in ("kwik", "kwik/crud"):
+        write(tmp_path / f"src/{package}/__init__.py", "")
+    check(
+        tmp_path, "from kwik.crud import autocrud\nfrom kwik.crud.autocrud import _sort_query\nautocrud._sort_query()\n"
+    )
+
+
+# -- legacy queries --------------------------------------------------------------------------------------------
+
+DB = "def get_db():\n    session = create_session(eng2)\n    yield session\neng2 = create_engine()\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"{GET}def route(session: Session):\n    return session.query(1).all()  # CV039\n",
+        f"{GET}def route(session: Session):\n    session.scalar(1)\n    return session.query(1).all()  # CV039\n",
+        (
+            f"{GET}def route(ctx: Context):\n    return (\n        ctx.session\n        .query(1)  # CV039\n"
+            "        .all()\n    )\n"
+        ),
+        (
+            f"def find(session: Session):\n    return session.query(1)  # CV039\n{GET}def route(session: Session):\n"
+            "    return find(session)\n"
+        ),
+        f"{GET}def route(session: Session):\n    return [session.query(i) for i in (1, 2)]  # CV039\n",
+        f"{GET}async def route(session: Session):\n    return session.query(1)  # CV039\n",
+        # The query is what keeps the function, and with it the factory, from being converted.
+        f"{DB}{GET}def route(session: Session = Depends(get_db)):\n    return session.query(1).all()  # CV039\n",
+        (
+            f"{DB}{GET}def route(session: Session = Depends(get_db)):\n    session.scalar(1)\n"
+            "    session.query(1)  # CV039\n"
+        ),
+        f"{GET}def route():\n    session = create_session(create_engine())\n    return session.query(1)  # CV039\n",
+        (
+            f"local = create_session_factory(create_engine())\n{GET}def route():\n    with local() as session:\n"
+            "        session.scalar(1)\n        session.query(1)  # CV039\n"
+        ),
+        # Outside of any function, or where nothing leads to it, on what becomes async.
+        (
+            f"local = create_session_factory(create_engine())\n{GET}def route():\n    return local().scalar(1)\n"
+            "local().query(1)  # CV039\n"
+        ),
+        # The session is a sync one, or nothing says that it is a session.
+        f"{GET}def route():  # CV021\n    with Session(eng) as session:\n        return session.query(1)\n",
+        (
+            f"{GET}async def route(session: Session):\n    await session.run_sync(lambda session: session.query(1))\n"
+            "    await session.run_sync(lambda s: s.query(1))\n"
+        ),
+        (
+            f"def read(session: Session):\n    return session.query(1)\n{GET}async def route(session: Session):\n"
+            "    return await session.run_sync(read)\n"
+        ),
+        f"{GET}def route(data):\n    return data.query(1)\n",
+        f"class Search:\n    def query(self, x): ...\n{GET}def route(data: Search):\n    return data.query(1)\n",
+        f"{GET}def route(session: Session):\n    return session.query\n",
+        "def upgrade(connection: sqlalchemy.Connection, session: Session):\n    return session.query(1)\n",
+    ],
+)
+def test_query_on_a_session_that_becomes_async(tmp_path: Path, source: str) -> None:
+    """``.query(...)`` is reported on the sessions of what runs in the event loop, converted or not."""
+    check(tmp_path, source)
+
+
+def test_query_in_a_function_that_stays_sync(tmp_path: Path) -> None:
+    """In code of the sync side the query still works, and the function is reported as one that stays sync."""
+    kept = "def main(session: Session):  # CV021\n    return session.query(1).all()\n"
+    check(tmp_path, "from app.kept import main\n", kept=kept)
+
+
+def test_query_on_what_code_that_stays_sync_shares(tmp_path: Path) -> None:
+    """The analysis reports that such code uses the session of async code; a task of Celery has rules of its own."""
+    source = (
+        f"shared = create_session(create_engine())\n{GET}def route():\n    shared.scalar(1)\n"
+        "    return shared.query(1)  # CV039\n"
+        "from celery import shared_task\n@shared_task\ndef task():\n    return shared.query(1)\n"
+    )
+    kept = "from app.m import shared\ndef main():\n    return shared.query(1)\n"
+    check(tmp_path, source, kept=kept)
+
+
+@pytest.mark.parametrize(
+    ("route", "codes"),
+    [
+        ("route():  # CV021\n    return make().query(1)", []),
+        # The analysis reports the factory for this one.
+        ("route():\n    session = make()\n    session.query(1)\n    return session.get(Book, 1).shelf", ["CV020"]),
+    ],
+)
+def test_session_that_code_which_stays_sync_makes(tmp_path: Path, route: str, codes: list[str]) -> None:
+    """Its factory is not rewritten, so the session of the route that gets it stays a sync one."""
+    source = f"from app.kept import make\nfrom app.models import Book\n{GET}def {route}\n"
+    kept = "def make() -> Session:\n    return create_session(create_engine())\ndef main():\n    make()\n"
+    analysis = analysed(tmp_path, source, kept=kept, models=MODELS)
+    assert [entry.code for entry in analysis.entries] == codes
+    assert [entry.code for entry in entries_of(analysis)] == EXPECTED_CODE.findall(source)
+
+
+def test_query_in_a_test(tmp_path: Path) -> None:
+    """The session of kwik's fixture becomes async too; the sync one does not."""
+    tests = (
+        "def test_one(session):\n    assert session.query(1).all()  # CV039\n"
+        "def test_two(sync_session):\n    assert sync_session.query(1).all()\n"
+    )
+    check(tmp_path, LOAD, tests)
+
+
+def test_message_on_a_query(tmp_path: Path) -> None:
+    """The entry names the session, and the command that translates queries."""
+    [entry] = check(tmp_path, f"{GET}def route(session: Session):\n    return session.query(1).all()  # CV039\n")
+    assert (
+        entry.message
+        == "`session.query(...)` in `app.m.route`: the session becomes an `AsyncSession`, which has no `query`"
+    )
+    assert entry.fix == "write it with `select(...)`, as `kwik-migrate prepare query` does, and convert again"
+    assert (entry.severity, entry.family) == ("edit", "prepare")
+
+
+# -- functions that stay sync ----------------------------------------------------------------------------------
+
+BODIES = [
+    "session.scalar(1)",
+    "session.commit()",
+    "session.query(1)",
+    "session.bulk_save_objects([])",
+    "return [session.get(1, i) for i in (1, 2)]",
+    "return made(lambda: session.scalar(1))",
+    "with session.begin():\n        ...",
+    "with session:\n        ...",
+    "with create_session(eng) as other:\n        made(other)",
+    "with session_scope(session=session):\n        ...",
+    "with Session(eng) as other:\n        made(other)",
+]
+
+
+@pytest.mark.parametrize("body", BODIES)
+def test_function_that_stays_sync_and_uses_a_session(tmp_path: Path, body: str) -> None:
+    """A function kept sync is reported once when it does with a session what an async one would await."""
+    kept = f"def main(session: Session):  # CV021\n    {body}\n    session.flush()\n"
+    check(tmp_path, "", kept=kept, table=f"def one(session: Session):  # CV021\n    {body}\n")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return 1",
+        "session.add(1)",
+        "return session.info",
+        "session = create_session(create_engine())\n    helper(session)",
+        "with open('x') as session:\n        session.read()",
+        "with eng.connect() as connection:\n        connection.execute(1)",
+        "engine = create_engine()\n    with engine.connect() as connection:\n        connection.execute(1)",
+        "made(lambda session: session.scalar(1))",
+    ],
+)
+def test_function_that_stays_sync_and_awaits_nothing_of_a_session(tmp_path: Path, body: str) -> None:
+    """What works with either session is not reported, nor what is no session."""
+    check(tmp_path, "", kept=f"def helper(session: Session): ...\ndef main(session: Session):\n    {body}\n")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Reached only through a table or a variable, or by nothing.
+        "def one(session: Session):  # CV021\n    session.scalar(1)\nSTEPS = (one,)\n",
+        "def one(ctx: Context):  # CV021\n    ctx.session.scalar(1)\nstep = one\ndef run():\n    step()\n",
+        (
+            "class Job:\n    def __init__(self, session: Session):\n        self.session = session\n"
+            "    def run(self):  # CV021\n        self.session.scalar(1)\n"
+        ),
+        "def outer(session: Session):\n    def inner():  # CV021\n        session.scalar(1)\n    return inner\n",
+        # The session is a sync one for certain.
+        "def one():  # CV021\n    session = Session(eng)\n    session.scalar(1)\n",
+        f"{GET}def route():  # CV021\n    with Session(eng) as session:\n        session.scalar(1)\n",
+        "def given(session: Session):  # CV021\n    session.scalar(1)\ndef one():\n    given(Session(eng))\n",
+        # What is given a session of ``run_sync`` or of an event is as it has to be.
+        (
+            "def read(session: Session):\n    return helper(session)\ndef helper(session: Session):\n"
+            "    return session.scalar(1)\nasync def go(session: Session):\n    await session.run_sync(read)\n"
+        ),
+        "@event.listens_for(Session, 'after_flush')\ndef after(session: Session, ctx):\n    session.scalar(1)\n",
+        (
+            "@event.listens_for(Session, 'after_flush')\ndef after(session, ctx):  # CV021\n"
+            "    with Session(eng) as other:\n"
+            "        other.scalar(1)\n"
+        ),
+        (
+            "async def go(session: Session):\n    await session.run_sync(lambda lent: helper(lent))\n"
+            "def helper(session: Session):\n    return session.scalar(1)\n"
+        ),
+        # The same helper, which code that stays sync calls too.
+        (
+            "from app.kept import main\ndef read(session: Session):\n    return helper(session)\n"
+            "async def go(session: Session):\n    await session.run_sync(read)\n"
+            "def helper(session: Session):  # CV021\n    return session.scalar(1)\n"
+        ),
+        # Converted, or async already.
+        f"{GET}def route(session: Session):\n    session.scalar(1)\n",
+        "async def one(session: Session):\n    await session.scalar(1)\n",
+        "async def one():\n    with Session(eng) as session:\n        session.scalar(1)\n",
+        # It works on a sync connection.
+        (
+            "def upgrade(connection: sqlalchemy.Connection, session: Session):\n    session.scalar(1)\n"
+            "    def inner():\n        session.scalar(2)\n"
+        ),
+        # Not in a function.
+        "with Session(eng) as session:\n    session.scalar(1)\n",
+    ],
+)
+def test_which_functions_stay_sync(tmp_path: Path, source: str) -> None:
+    """The functions that are neither converted nor async, unless what they get is a sync session as it has to be."""
+    kept = "def main():\n    from app.m import helper\n    helper(create_session(create_engine()))\n"
+    check(tmp_path, source, kept=kept if "app.kept" in source else "")
+
+
+def test_function_that_a_module_which_stays_sync_calls(tmp_path: Path) -> None:
+    """Code of a module that stays sync counts as a caller, also outside of any function."""
+    source = (
+        "async def go(session: Session):\n    await session.run_sync(helper)\n"
+        "def helper(session: Session):  # CV021\n    return session.scalar(1)\n"
+    )
+    check(tmp_path, source, kept="from app.m import helper\nhelper(create_session(create_engine()))\n")
+
+
+@pytest.mark.parametrize(
+    ("source", "codes"),
+    [
+        (
+            (
+                f"def shared(session: Session):\n    session.scalar(1)\n{GET}def route(session: Session):\n"
+                "    shared(session)\n"
+            ),
+            ["CV020"],
+        ),
+        (
+            (
+                f"{LOAD}def main(session: Session):\n    session.scalar(1)\n    load()\n"
+                "if __name__ == '__main__':\n    main()\n"
+                "if __name__ == '__main__':\n    load()\n"
+            ),
+            ["CV022"],
+        ),
+        (
+            (f"class H(Hook):\n    def emit(self, session: Session):\n        session.scalar(1)\n        {KWIK}\n"),
+            ["CV031"],
+        ),
+        (
+            (
+                f"class Item:\n    @property\n    def size(self):\n        {KWIK}\n"
+                "        return self.session.scalar(1)\n"
+                "    session: Session\n"
+            ),
+            [],
+        ),
+        (
+            (
+                "local = create_session_factory(create_engine())\n"
+                f"{GET}def route():\n    return local().scalar(1)\ndef go():\n    return local().scalar(1)\n"
+            ),
+            ["CV022"],
+        ),
+    ],
+)
+def test_function_with_a_finding_of_the_analysis(tmp_path: Path, source: str, codes: list[str]) -> None:
+    """A function has one finding: the analysis says more of these, or a call in them is reported as ``CV030``."""
+    kept = "from app.m import shared\ndef main():\n    shared(create_session(create_engine()))\n"
+    analysis = analysed(tmp_path, source, kept=kept if "shared" in source else "")
+    assert [entry.code for entry in analysis.entries] == codes
+    assert entries_of(analysis) == []
+
+
+def test_tasks_of_celery(tmp_path: Path) -> None:
+    """A task is reported by its own rules, and what only a task leads to stays sync with it."""
+    source = (
+        "from celery import shared_task\n@shared_task\ndef task(i):\n"
+        "    with create_session(create_engine()) as session:\n"
+        "        helper(session)\n        session.commit()\ndef helper(session: Session):  # CV021\n"
+        "    session.scalar(1)\n"
+    )
+    [entry] = check(tmp_path, source)
+    assert entry.message.endswith("only tasks of Celery that stay sync lead to it")
+
+
+def test_sync_test_of_what_run_sync_runs(tmp_path: Path) -> None:
+    """A test that stays sync says nothing of the function that it calls."""
+    source = (
+        "def read(session: Session):\n    return session.scalar(1)\n"
+        "async def go(session: Session):\n    await session.run_sync(read)\n"
+    )
+    tests = (
+        "import unittest\nfrom app.m import read\nclass ReadTest(unittest.TestCase):\n"
+        "    def test_read(self):\n        read(Session(eng))\n"
+    )
+    check(tmp_path, source, tests)
+
+
+def test_code_of_tests_that_stays_sync(tmp_path: Path) -> None:
+    """A test with a sync session is as it has to be; a helper that nothing calls is not."""
+    tests = (
+        "def count(session: Session):\n    return session.scalar(1)\n"
+        "def test_one(sync_session):\n    assert count(sync_session)\n    sync_session.commit()\n"
+        "def test_two(sync_engine):\n    with Session(sync_engine) as session:\n        session.scalar(1)\n"
+        "def test_three(session):\n    session.scalar(1)\n"
+        "def left(session: Session):  # CV021\n    session.scalar(1)\n"
+    )
+    check(tmp_path, LOAD, tests)
+
+
+@pytest.mark.parametrize(
+    ("source", "reason", "fix"),
+    [
+        ("", "the `keep_sync` setting keeps it sync", "OWN"),
+        ("from app.kept import main\nhelper = main\n", "the `keep_sync` setting keeps it sync", "OWN"),
+        # A session of its own, with an engine of SQLAlchemy or of kwik; and one given besides it.
+        *(
+            (
+                f"class H(Hook):\n    def emit(self, given: Session):  # CV021\n        {body}\n",
+                "a library calls it without awaiting it",
+                fix,
+            )
+            for body, fix in (
+                ("Session(eng).scalar(1)", "NOTHING"),
+                ("with Session(eng) as session:\n            session.scalar(1)", "NOTHING"),
+                ("create_session(create_engine()).scalar(1)", "NOTHING"),
+                ("with create_session(create_engine()) as session:\n            made(session)", "NOTHING"),
+                ("Session(eng).scalar(1)\n        given.scalar(1)", "OWN"),
+            )
+        ),
+        (
+            "class H(Hook):\n    def emit(self, session: Session):  # CV021\n        session.scalar(1)\n",
+            "a library calls it without awaiting it",
+            "OWN",
+        ),
+        (
+            (
+                "class H(Hook):\n    def emit(self, session: Session):\n        go(session)\n"
+                "def go(session: Session):  # CV021\n    session.scalar(1)\n"
+            ),
+            "it is reached from `app.m.H.emit`, which stays sync",
+            "OWN",
+        ),
+        (
+            "def go(session: Session):  # CV021\n    session.scalar(1)\ndef by_hand():\n    go(Session(eng))\n",
+            "`app.m.by_hand` gives it, or what calls it, a sync session",
+            "NOTHING",
+        ),
+        (
+            (
+                "class Item:\n    session: Session\n    @property\n    def size(self):  # CV021\n"
+                "        return self.session.scalar(1)\n"
+            ),
+            "it cannot await (property)",
+            "OWN",
+        ),
+        (f"{GET}def route():  # CV021\n    Session(eng).scalar(1)\n", "its session is a sync one", "NOTHING"),
+        (
+            "def one(session: Session):  # CV021\n    session.scalar(1)\n",
+            "nothing in sight runs it in the event loop",
+            "BOTH",
+        ),
+        (
+            "def one():  # CV021\n    Session(eng).scalar(1)\n",
+            "nothing in sight runs it in the event loop",
+            "ROOT",
+        ),
+    ],
+)
+def test_message_on_a_function_that_stays_sync(tmp_path: Path, source: str, reason: str, fix: str) -> None:
+    """The entry says what the function does with the session, and why it stays sync."""
+    fixes = {
+        "OWN": "give it a sync engine or session of its own: it cannot use one of the async code",
+        "BOTH": "add it to `async_roots` when async code runs it, or give it a sync engine or session of its own",
+        "ROOT": "add it to `async_roots` when async code runs it: nothing has to change while it stays sync",
+        "NOTHING": "nothing has to change while it stays sync",
+    }
+    kept = "" if "CV021" in source else "def main(session: Session):  # CV021\n    session.scalar(1)\n"
+    [entry] = check(tmp_path, source, kept=kept)
+    assert entry.message.endswith(f": {reason}")
+    assert entry.fix == fixes[fix]
+    assert (entry.severity, entry.family) == ("review", "conversion")
+
+
+# -- relationships that load lazily ----------------------------------------------------------------------------
+
+MODELS = (
+    "from kwik.models import Base, TimeStampsMixin\nfrom sqlalchemy import Computed, FetchedValue, func\n"
+    "from sqlalchemy.orm import DynamicMapped, Mapped, WriteOnlyMapped, column_property, mapped_column, relationship\n"
+    "class Label(Base):\n    id: Mapped[int] = mapped_column(primary_key=True)\n    text: Mapped[str]\n"
+    "    book: Mapped['Book'] = relationship(lazy=made)\n"
+    "class Shelf(Base):\n    id: Mapped[int] = mapped_column(primary_key=True)\n    name: Mapped[str]\n"
+    "    books: Mapped[list['Book']] = relationship()\n    label: Mapped[Label | None] = relationship()\n"
+    "    log: DynamicMapped['Book'] = relationship()\n    archive: WriteOnlyMapped['Book'] = relationship()\n"
+    "class Book(TimeStampsMixin, Base):\n    id: Mapped[int] = mapped_column(primary_key=True)\n"
+    "    title: Mapped[str]\n"
+    "    visits: Mapped[int]\n    shelf: Mapped[Shelf] = relationship()\n"
+    "    labels: Mapped[list[Label]] = relationship(lazy='selectin')\n    other = relationship('Shelf')\n"
+    "    added: Mapped[str] = mapped_column(default=func.now())\n"
+    "    changed: Mapped[str] = mapped_column(onupdate=func.now())\n"
+    "    marked: Mapped[str] = mapped_column(server_onupdate=FetchedValue())\n"
+    "    size: Mapped[int] = mapped_column(Computed('1'))\n    upper = column_property(func.upper('title'))\n"
+    "    plain: Mapped[str] = mapped_column(default=made)\n    LIMIT = 3\n    def text(self): ...\n"
+    "class Novel(Book):\n    shelf: Mapped[Shelf] = relationship(lazy='joined')\n"
+    "class Tale(Book): ...\nclass Volume(Base):\n    label: Mapped[Label] = relationship()\n"
+    "    parts: Mapped[list['Part']] = relationship(back_populates='volume')\n"
+    "    tags: Mapped[list['Tag']] = relationship(back_populates='volumes')\n    extra = relationship(made())\n"
+    "class Part(Base):\n    volume: Mapped[Volume] = relationship(back_populates='parts')\n"
+    "class Tag(Base):\n    volumes: Mapped[list[Volume]] = relationship(back_populates='tags')\n"
+)
+CRUD = (
+    "from kwik.crud import AutoCRUD, UserCtx\nfrom sqlalchemy.orm import selectinload\n"
+    "from app.models import Book, Shelf\n"
+    "from sqlalchemy import select\n"
+    "class BooksCRUD(AutoCRUD[UserCtx, Book, BaseModel, BaseModel, int]):\n"
+    "    def get_titled(self, *, title, context: UserCtx):\n"
+    "        return context.session.scalar(select(self.model).where(Book.title == title))\n"
+    "    def get_with_shelf(self, *, context: UserCtx):\n"
+    "        return context.session.scalars(select(Book).options(selectinload(Book.shelf))).all()\n"
+    "    def get_cached(self) -> Book: ...\n"
+    "class LoadedCRUD(BooksCRUD):\n    select_options = (selectinload(Book.shelf),)\n"
+    "class PlainCRUD(LoadedCRUD):\n    select_options = made()\n"
+    "books = BooksCRUD()\nloaded = LoadedCRUD()\nplain = PlainCRUD()\n"
+    "@router.get('/all')\ndef use_all(ctx: UserCtx):\n    books.get_titled(title='x', context=ctx)\n"
+    "    books.get_with_shelf(context=ctx)\n"
+)
+OBJECTS = (
+    "from sqlalchemy import insert, select, text\nfrom sqlalchemy.orm import (\n"
+    "    aliased, contains_eager, defaultload,\n"
+    "    immediateload, joinedload, load_only, selectinload, subqueryload, Load\n)\n"
+    "from app.crud import books, loaded, plain\nfrom app.models import Book, Label, Novel, Shelf, Tale, Volume\n"
+)
+ROUTE = f"{GET}def route(session: Session, ctx: Context, flag: bool, given, stmt):\n    "
+
+
+def check_body(tmp_path: Path, body: str, before: str = "") -> list[Entry]:
+    """Assert that a route with this body has the entries its comments announce."""
+    return check(tmp_path, f"{OBJECTS}{before}{ROUTE}{indent(body, '    ').strip()}\n", models=MODELS, crud=CRUD)
+
+
+@pytest.mark.parametrize(
+    "loaded",
+    [
+        "session.get(Book, 1)",
+        "session.get(entity=Book, ident=1)",
+        "session.get_one(Book, 1)",
+        "session.scalar(select(Book))",
+        "session.scalars(select(Book).where(Book.id == 1).order_by(Book.id)).one()",
+        "session.scalars(statement=select(Book)).unique().first()",
+        "session.scalars(select(Book)).all()[0]",
+        "session.scalars(select(Book)).all()[1:][0]",
+        "session.execute(select(Book)).scalar_one()",
+        "session.execute(select(Book)).scalar_one_or_none()",
+        "session.execute(select(Book)).scalars().one_or_none()",
+        "session.execute(select(Book)).one()[0]",
+        "session.execute(select(Shelf, Book)).one()[1]",
+        "session.execute(select(Shelf, Book)).first().Book",
+        "session.execute(select(Shelf).add_columns(Book)).all()[0][1]",
+        "session.scalar(insert(Book).values(title='x').returning(Book))",
+        "session.scalar(select(aliased(Book)))",
+        "session.scalar(sqlalchemy.select(Book))",
+        "session.scalar(select(Book).options(sqlalchemy.orm.with_loader_criteria(Book, True)))",
+        "session.scalar(select(Book).options(selectinload(Book.other, recursion_depth=1)))",
+        "ctx.session.get(Book, 1)",
+        "books.get(entity_id=1, context=ctx)",
+        "books.get_if_exist(entity_id=1, context=ctx)",
+        "books.get_multi(context=ctx)[1][0]",
+        "books.create(obj_in=1, context=ctx)",
+        "books.update(entity_id=1, obj_in=1, context=ctx)",
+        "books.get_titled(title='x', context=ctx)",
+        "session.get(Book, 1) or given",
+        "[*session.scalars(select(Book)), given][0]",
+        "[book for book in {session.get(Book, 1)}][0]",
+        "session.get(Book, 1) if flag else None",
+        "next(iter(session.scalars(select(Book))))",
+        "next((b for b in session.scalars(select(Book)) if b.title), None)",
+        "next(iter(given), session.get(Book, 1))",
+        "session.execute(select(Book)).unique().scalar_one()",
+        "sorted(session.scalars(select(Book)), key=made)[0]",
+        "max(session.scalars(select(Book)), key=made)",
+        "max(session.get(Book, 1), session.get(Book, 2), key=made)",
+        "list(session.scalars(select(Book)))[-1]",
+        # With loader options that do not load the relationship.
+        "session.get(Book, 1, options=[selectinload(Book.other)])",
+        "session.scalar(select(Book).options(joinedload(Book.labels), load_only(Book.title)))",
+        "session.scalar(select(Book).options(defaultload(Book.shelf).selectinload(Shelf.books)))",
+        "session.scalar(select(Shelf, Book).options(selectinload(Shelf.books))) and session.get(Book, 1)",
+    ],
+)
+def test_lazy_relationship_of_an_object_loaded_here(tmp_path: Path, loaded: str) -> None:
+    """A read of a lazy relationship is reported wherever the object is loaded, when nothing loads the relationship."""
+    check_body(tmp_path, f"book = {loaded}\nmade(book.title, book.labels)\nreturn book.shelf  # CV045")
+    (tmp_path / "direct").mkdir()
+    check_body(tmp_path / "direct", f"return ({loaded}).shelf  # CV045")
+
+
+@pytest.mark.parametrize(
+    "loaded",
+    [
+        "session.get(Book, 1, options=[selectinload(Book.shelf)])",
+        "session.get(Book, 1, options=[selectinload(given.shelf)])",
+        "session.get(Book, 1, options=[selectinload(Book.shelf)], **given)",
+        "session.scalar(select(Book).options(joinedload('*'), joinedload(Book.other)))",
+        "session.scalar(select(Book).options(joinedload(Book.other), joinedload('*')))",
+        "session.get(Book, 1, options=(joinedload(Book.labels), joinedload(Book.shelf)))",
+        "session.scalar(select(Book).options(joinedload(Book.shelf)))",
+        "session.scalar(select(Book).options(selectinload(Book.labels)).options(subqueryload(Book.shelf)).where(1))",
+        "session.scalar(select(Book).join(Book.shelf).options(contains_eager(Book.shelf)))",
+        "session.scalar(select(Book).options(immediateload(Book.shelf)))",
+        "session.scalar(select(Book).options(sqlalchemy.orm.raiseload(Book.shelf)))",
+        "session.scalar(select(Book).options(Load(Book).selectinload(Book.shelf)))",
+        "session.scalar(select(Book).options(selectinload(Book.shelf.and_(Shelf.id > 1))))",
+        "session.scalar(select(Book).options(selectinload(Book.shelf).options(joinedload(Shelf.books))))",
+        "session.scalar(select(Book).options(selectinload(Book.shelf).selectinload(Shelf.books)))",
+        "session.scalar(select(Book).options(*[selectinload(Book.shelf)]))",
+        "session.scalar(select(Book).options(joinedload('*')))",
+        "session.execute(select(Book).options(joinedload(Book.shelf))).unique().scalars().all()[0]",
+        "session.scalar(select(Novel))",
+        # Written on a base or a subclass, which the object may be of.
+        "session.scalar(select(Tale).options(joinedload(Book.shelf)))",
+        "session.scalar(select(Book).options(selectinload(Novel.shelf)))",
+        "loaded.get(entity_id=1, context=ctx)",
+        "loaded.get_multi(context=ctx)[1][0]",
+        "books.get_with_shelf(context=ctx)[0]",
+        # Not loaded here, or no object of the project.
+        "given",
+        "Book()",
+        "session.scalar(select(Book.shelf_id))",
+        "session.scalar(select(sqlalchemy.func.max(Book.id)))",
+        "session.scalar(select(Label))",
+        "made(session.get(Book, 1))",
+        "books.helper(context=ctx)",
+        "given.get(entity_id=1, context=ctx)",
+        "ctx.get(entity_id=1, context=ctx)",
+    ],
+)
+def test_relationship_that_is_loaded(tmp_path: Path, loaded: str) -> None:
+    """Every form of a loader option counts, and what is not loaded here is not reported."""
+    check_body(tmp_path, f"book = {loaded}\nreturn book.shelf")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "book: Tale = session.get(Book, 1)\nreturn book.shelf  # CV045",
+        # Statements, options and objects under names.
+        "stmt = select(Book)\nstmt = stmt.where(1)\nreturn session.scalar(stmt).shelf  # CV045",
+        "stmt = select(Book)\nstmt = stmt.options(selectinload(Book.shelf))\nreturn session.scalar(stmt).shelf",
+        "found = session.scalars(select(Book))\nfound = found.all()\nreturn found[0].shelf  # CV045",
+        "opts = [selectinload(Book.shelf)]\nreturn session.get(Book, 1, options=opts).shelf",
+        "book = session.get(Book, 1)\nother = book\nreturn other.shelf  # CV045",
+        "book = session.get(Book, 1)\nbook = given\nreturn book.shelf",
+        "if (book := session.get(Book, 1)) is not None:\n    return book.shelf  # CV045",
+        # Iteration.
+        "for book in session.scalars(select(Book)):\n    made(book.shelf)  # CV045",
+        "for row in session.execute(select(Book, Label)):\n    made(row[0].shelf, row.Label.text)  # CV045",
+        "for book, label in session.execute(select(Book, Label)):\n    made(book.shelf, label.text)  # CV045",
+        "count, found = books.get_multi(context=ctx)\nreturn [book.shelf for book in found]  # CV045",
+        "found = session.scalars(select(Book)).all()\nreturn {b.id: b.shelf for b in found if b.shelf}  # CV045",
+        "found = session.scalars(select(Book)).all()\nreturn any(b.shelf for b in found)  # CV045",
+        "for i, book in enumerate(session.scalars(select(Book))):\n    made(book.shelf)  # CV045",
+        "found = [b for b in session.scalars(select(Book)) if b.id]\nreturn found[0].shelf  # CV045",
+        "return sorted(session.scalars(select(Book)), key=lambda b: b.shelf.name)  # CV045",
+        "return list(map(made, session.scalars(select(Book))))[0].shelf",
+        "found = session.scalars(select(Book)).all()\nreturn [b.shelf for b in given]",
+        "found = session.scalars(select(Book)).all()\nfound.sort(key=lambda b: b.shelf.name)  # CV045",
+        "book = session.get(Book, 1)\nreturn f'{book.title} on {book.shelf!r}'  # CV045",
+        "book = session.get(Book, 1)\nyield book\nmade(book.shelf)  # CV045",
+        (
+            "found = session.get(Book, 1)\nfor i in given:\n    for j in given:\n        for k in given:\n"
+            "            found = (found, found)\nreturn found"
+        ),
+        (
+            "book = session.get(Book, 1)\nfound = made()\nfor i in given:\n    while flag:\n"
+            "        found = (found, [found, book])\nreturn found[1][1].shelf  # CV045"
+        ),
+        # Each access, and those of the objects that a relationship gives.
+        "book = session.get(Book, 1)\nif book.shelf:  # CV045\n    return book.shelf.name",
+        "return session.get(Book, 1).shelf.label  # CV045 CV045",
+        "return session.get(Book, 1, options=[selectinload(Book.shelf)]).shelf.label  # CV045",
+        "return session.get(Book, 1, options=[selectinload(Book.shelf).joinedload(Shelf.label)]).shelf.label",
+        "return session.get(Book, 1, options=[selectinload(Book.shelf).options(joinedload(Shelf.label))]).shelf.label",
+        "return session.get(Book, 1).other.label  # CV045 CV045",
+        (
+            "shelf = session.get(Shelf, 1, options=[selectinload(Shelf.books)])\n"
+            "return [book.shelf for book in shelf.books]  # CV045"
+        ),
+        (
+            "shelf = session.get(Shelf, 1, options=[selectinload(Shelf.books).selectinload(Book.shelf)])\n"
+            "return [book.shelf for book in shelf.books]"
+        ),
+        # What leads back to an object that the session has sends no query, and leads to what was loaded with it.
+        "return [part.volume for part in session.get(Volume, 1, options=[selectinload(Volume.parts)]).parts]",
+        "return [part.volume.parts for part in session.get(Volume, 1).parts]  # CV045",
+        "return [part.volume.label for part in session.get(Volume, 1).parts]  # CV045 CV045",
+        # A write is no read, and what is written is there.
+        "book = session.get(Book, 1)\nbook.shelf = given\nreturn book.shelf",
+        "book = session.get(Book, 1)\nbook.shelf, given.x = given, 1",
+        "shelf = session.get(Shelf, 1)\nshelf.books += [given]  # CV045",
+        "shelf = session.get(Shelf, 1)\nshelf.books.append(given)  # CV045",
+        "book = session.get(Book, 1)\ndel book.shelf",
+        # Loaded afterwards, or read where that is right.
+        "book = session.get(Book, 1)\nsession.refresh(book, ['shelf'])\nreturn book.shelf",
+        "book = session.get(Book, 1)\nsession.refresh(book, attribute_names=['labels'])\nreturn book.shelf  # CV045",
+        "book = session.get(Book, 1)\nsession.refresh(book)\nreturn book.shelf  # CV045",
+        "book = session.get(Book, 1)\nbook.shelf = given\nsession.refresh(book)\nreturn book.shelf  # CV045",
+        (
+            "book = session.get(Book, 1)\nsession.refresh(book, ['shelf'])\nsession.refresh(book)\n"
+            "return book.shelf  # CV045"
+        ),
+        "book = session.get(Book, 1, options=[selectinload(Book.shelf)])\nsession.refresh(book)\nreturn book.shelf",
+        "book = session.get(Book, 1)\nsession.refresh(book, given)\nreturn book.shelf  # CV038",
+        "book = session.get(Book, 1)\nsession.run_sync(lambda _: book.shelf)",
+        "book = session.get(Book, 1)\ngiven.run_sync(lambda _: book.shelf)",
+        "book = session.get(Book, 1)\nreturn made(lambda: book.shelf)  # CV045",
+        "book = session.get(Book, 1)\ngiven.best = book\nreturn book.shelf  # CV045",
+        "book = session.get(Book, 1)\nreturn book.awaitable_attrs.shelf",
+        "return Book.shelf, select(Book.shelf)",
+        # Options of one of two classes, and what leads back to several objects.
+        (
+            "row = session.execute(select(Shelf, Volume).options(selectinload(Shelf.label))).one()\n"
+            "return row[0].label, row[1].label  # CV045"
+        ),
+        "return [tag.volumes for tag in session.get(Volume, 1, options=[selectinload(Volume.tags)]).tags]  # CV045",
+        (
+            "opts = (selectinload(Volume.label).selectinload(Label.book), selectinload(Shelf.label))\n"
+            "row = session.execute(select(Shelf, Volume).options(*opts)).one()\n"
+            "return row[1].label.book, row[0].label.book  # CV038"
+        ),
+        # Collections that are queries.
+        "shelf = session.get(Shelf, 1)\nreturn shelf.log.all()  # CV045",
+        "shelf = session.get(Shelf, 1)\nshelf.log.append(given)",
+        "shelf = session.get(Shelf, 1)\nshelf.archive.add(given)\nreturn session.scalars(shelf.archive.select())",
+        # Paths through the function.
+        "if flag:\n    book = session.get(Book, 1)\nelse:\n    book = given\nreturn book.shelf  # CV045",
+        (
+            "if flag:\n    stmt = select(Book)\nelse:\n    stmt = select(Book).options(selectinload(Book.shelf))\n"
+            "return session.scalar(stmt).shelf  # CV038"
+        ),
+        "book = session.get(Book, 1)\nif flag:\n    session.refresh(book, ['shelf'])\nreturn book.shelf  # CV038",
+        ("book = session.get(Book, 1)\nif flag:\n    book = given\n    return book.shelf\nreturn book.shelf  # CV045"),
+        "book = None\nwhile flag:\n    if book:\n        made(book.shelf)  # CV045\n    book = session.get(Book, 1)",
+        (
+            "book = None\nfor i in given:\n    if i:\n        continue\n    book = session.get(Book, i)\n"
+            "    break\nreturn book.shelf  # CV045"
+        ),
+        (
+            "book = given\nfor i in given:\n    if i:\n        book = session.get(Book, i)\n        continue\n"
+            "    book = given\n"
+            "return book.shelf  # CV045"
+        ),
+        (
+            "opts = [selectinload(Book.shelf)] if flag else (joinedload(Book.shelf), joinedload(Book.other))\n"
+            "book = session.get(Book, 1, options=opts)\nreturn book.shelf, book.other  # CV038"
+        ),
+        "try:\n    book = session.get(Book, 1)\nexcept ValueError:\n    book = given\nreturn book.shelf  # CV045",
+        (
+            "try:\n    book = session.get(Book, 1)\n    made()\nexcept ValueError:\n    return book.shelf  # CV045\n"
+            "finally:\n    made(book.shelf)  # CV045"
+        ),
+        "book = session.get(Book, 1)\nif flag:\n    return\nelif given:\n    made(book.shelf)  # CV045\nmade()",
+        "book = session.get(Book, 1)\nfor i in given:\n    return i\nreturn book.shelf  # CV045",
+        "book = session.get(Book, 1)\nfor i in given:\n    made(i)\nelse:\n    return book.shelf  # CV045",
+        # What ``break`` leaves is not there when the loop goes on, and what ``continue`` does is.
+        *(
+            (
+                "book = session.get(Book, 1)\nfor i in given:\n"
+                f"    made(book.title){code}\n    if i:\n        session.expire(book)\n        {leave}\n    made()"
+            )
+            for leave, code in (("break", ""), ("continue", "  # CV037"))
+        ),
+        *(
+            f"book = session.get(Book, 1)\nmatch given:\n    case {pattern}:\n        return book.shelf"
+            for pattern in ("[book]", "[1, *book]", "{'one': 1, **book}")
+        ),
+        "book = session.get(Book, 1)\nmatch given:\n    case 1 if book.shelf:  # CV045\n        made()",
+        "book = session.get(Book, 1)\ntry:\n    made()\nexcept ValueError as book:\n    return book.shelf",
+        (
+            "book = session.get(Book, 1)\ntry:\n    made()\nexcept ValueError:\n    raise\nelse:\n"
+            "    return book.shelf  # CV045"
+        ),
+        # Any statement of a ``try`` may be the last one before the handlers and ``finally``.
+        *(
+            f"book = session.get(Book, 1)\ntry:\n    made(1)\n    session.refresh(book, ['shelf'])\n{after}"
+            for after in (
+                "except ValueError:\n    made(book.shelf)  # CV038",
+                "finally:\n    made(book.shelf)  # CV038",
+                "except ValueError:\n    raise\nreturn book.shelf",
+            )
+        ),
+        "with made() as book:\n    book = session.get(Book, 1)\nreturn book.shelf  # CV045",
+        "book = session.get(Book, 1)\nwith made():\n    return book.shelf  # CV045",
+        *(
+            (
+                "book = session.get(Book, 1)\nmatch given:\n    case 1:\n        session.refresh(book, ['shelf'])\n"
+                f"    case {last}:\n        session.refresh(book, ['shelf'])\nreturn book.shelf  # CV038"
+            )
+            for last in ("_", "2")
+        ),
+        (
+            "match given:\n    case 1:\n        book = session.get(Book, 1)\n    case _:\n        return None\n"
+            "return book.shelf  # CV045"
+        ),
+        "book = session.get(Book, 1)\ndef inner():\n    return book.shelf\nreturn inner",
+        "book = session.get(Book, 1)\nreturn lambda: book.shelf  # CV045",
+        "book = session.get(Book, 1)\nreturn lambda book: book.shelf",
+        "book = session.get(Book, 1)\nreturn [book.shelf for book in given]",
+    ],
+)
+def test_paths_of_an_object(tmp_path: Path, body: str) -> None:
+    """The object is followed through names, iteration, branches and relationships."""
+    check_body(tmp_path, body)
+
+
+BOOK = "book = session.get(Book, 1)\n"
+SHELF = "shelf = session.get(Shelf, 1)\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"{BOOK}made(book.shelf)  # CV045\nother = book\nreturn other.shelf, book.shelf",
+        f"{BOOK}made(book.other)  # CV045\nreturn book.shelf  # CV045",
+        f"{BOOK}if flag:\n    made(book.shelf)  # CV045\nelse:\n    made(book.shelf)  # CV045\nreturn book.shelf",
+        f"{BOOK}if flag:\n    made(book.shelf)  # CV045\nreturn book.shelf  # CV045",
+        f"{BOOK}for i in given:\n    made(book.shelf)  # CV045\nreturn book.shelf  # CV045",
+        # Objects of their own, though one line loads both.
+        "one, two = session.get(Book, 1), session.get(Book, 2)\nreturn one.shelf, two.shelf  # CV045 CV045",
+        "return session.get(Book, 1).shelf or session.get(Book, 1).shelf  # CV045 CV045",
+        "for i in given:\n    book = session.get(Book, i)\n    made(book.shelf)  # CV045\n    made(book.shelf)",
+        # Where a loop does not run, its items are not there.
+        (
+            "found = session.scalars(select(Book)).all()\nfor book in found:\n    made(book.shelf)  # CV045\n"
+            "return [book.shelf for book in found], found[0].shelf"
+        ),
+        (
+            "found = session.scalars(select(Book)).all()\nmade(sorted(found, key=lambda b: b.shelf.name))  # CV045\n"
+            "for book in found:\n    made(book.shelf)"
+        ),
+        (
+            "found = session.scalars(select(Book)).all()\nfor book in found:\n    if flag:\n"
+            "        made(book.shelf)  # CV045\nreturn found[0].shelf  # CV045"
+        ),
+        # What removes the value again needs another load.
+        f"{BOOK}made(book.shelf)  # CV045\nsession.refresh(book)\nreturn book.shelf  # CV045",
+        f"{BOOK}session.expire(book)\nmade(book.title)  # CV037\nreturn book.title",
+        (
+            f"{BOOK}session.expire(book)\nmade(book.title)  # CV037\nsession.expire(book, ['title'])\n"
+            "return book.title  # CV037"
+        ),
+        (
+            f"{BOOK}book.title = 'x'\nsession.flush()\nmade(book.size)  # CV037\nbook.title = 'y'\n"
+            "session.flush()\nreturn book.size, book.size  # CV037"
+        ),
+        "session.expire(given)\nmade(given.name)  # CV037\nmade(given.name)\ngiven = made()\nreturn given.name",
+        (
+            "found = session.scalars(select(Book)).all()\nsession.expire_all()\n"
+            "made([b.title for b in found])  # CV037\nreturn found[0].title"
+        ),
+        "session.expire(given)\nmade(given.name)  # CV037\nsession.expire(given)\nreturn given.name  # CV037",
+        (
+            f"{BOOK}session.expire(book)\nmade(book.title, book.visits)  # CV037 CV037\n"
+            "session.expire(book, ['title'])\nreturn book.title, book.visits  # CV037"
+        ),
+        # An expiration is the reason why a relationship is not there.
+        f"{BOOK}session.expire(book)\nmade(book.shelf)  # CV037\nreturn book.shelf",
+        f"{BOOK}if flag:\n    session.expire(book)\nreturn book.shelf  # CV037",
+        f"{BOOK}session.expire(book, ['title'])\nreturn book.shelf  # CV045",
+    ],
+)
+def test_one_entry_for_each_missing_load(tmp_path: Path, body: str) -> None:
+    """What an object lacks is reported once, at the first read on each path, with the call that explains it best."""
+    check_body(tmp_path, body)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"{SHELF}shelf.books = [given]  # CV045\nreturn shelf.books",
+        f"{SHELF}shelf.books = given  # CV045",
+        f"{SHELF}shelf.log = [given]  # CV045",
+        f"{SHELF}made(shelf.books)  # CV045\nshelf.books = []",
+        "session.scalars(select(Shelf)).all()[0].books = []  # CV045",
+        "shelf = session.get(Shelf, 1, options=[selectinload(Shelf.books)])\nshelf.books = []",
+        f"{SHELF}session.expire(shelf)\nshelf.name = 'x'\nshelf.books = []  # CV037",
+        "shelf = Shelf()\nshelf.books = []\nsession.add(shelf)\nsession.flush()\nshelf.books = []",
+        "shelf = Shelf()\nsession.add(shelf)\nsession.flush()\nshelf.books = []  # CV045",
+        f"{BOOK}session.expire(book)\nbook.visits = [1]",
+        # One object, also where only the value tells.
+        f"{SHELF}shelf.label = given\nshelf.label = None",
+        f"{BOOK}book.other = given",
+        f"{BOOK}book.other = [given]  # CV045",
+        "found = session.scalar(stmt)\nfound.shelf = given\nfound.books = [i for i in given]  # CV038",
+        f"{SHELF}del shelf.books",
+    ],
+)
+def test_assignment_to_a_collection(tmp_path: Path, body: str) -> None:
+    """To replace the collection of an object, SQLAlchemy loads the old one."""
+    check_body(tmp_path, body)
+
+
+INSERT = "session.add(book)\nsession.flush()\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # What a query would load with the object is not there either.
+        f"book = Book(shelf_id=1)\n{INSERT}return book.shelf, book.labels  # CV045 CV045",
+        f"book = Book(shelf_id=1)\n{INSERT}session.refresh(book)\nreturn book.shelf, book.labels  # CV045",
+        # Without the key that leads to it, one object is None, which takes no query.
+        f"book = Book(title='x')\n{INSERT}return book.shelf  # CV038",
+        f"book = Book()\nbook.shelf_id = 1\n{INSERT}return book.shelf  # CV045",
+        f"book = Book()\n{INSERT}session.refresh(book, ['labels'])\nreturn book.labels, book.other  # CV038",
+        "book = Book()\nsession.add(book)\nmade(book.labels)\nsession.flush()\nreturn book.labels  # CV045",
+        "book = Book()\nif flag:\n    session.add(book)\nsession.flush()\nreturn book.labels  # CV045",
+        # Given before the flush.
+        f"book = Book(shelf=given)\n{INSERT}return book.shelf",
+        f"book = Book()\nbook.shelf = given\n{INSERT}return book.shelf",
+        f"book = Book()\nbook.labels.append(given)\n{INSERT}return book.labels",
+        f"book = Book()\nbook.labels += [given]\n{INSERT}return book.labels",
+        f"book = Book(**given)\n{INSERT}return book.labels  # CV038",
+        # The other side of a relationship may fill it.
+        "part = Part(volume=volume)\nsession.add_all([volume, part])\nsession.flush()\nreturn volume.parts  # CV038",
+        "volume.parts.append(part)\nsession.add(part)\nsession.flush()\nreturn part.volume  # CV038",
+        "part.volume = volume\nsession.add(volume)\nsession.flush()\nreturn volume.parts  # CV038",
+        "tag = Tag()\nvolume.tags.append(tag)\nsession.add(tag)\nsession.flush()\nreturn tag.volumes  # CV038",
+        f"book = Book()\nfound = []\nfound.append(book)\n{INSERT}return book.labels  # CV045",
+        # One of two objects.
+        "book = Book() if flag else session.get(Book, 1)\nsession.flush()\nreturn book.labels",
+        (
+            "book = session.get(Book, 1)\nif flag:\n    book = Book()\n    session.add_all((book,))\n"
+            "session.flush()\nreturn book.labels  # CV038"
+        ),
+        f"book = Book(shelf=given)\nsession.expire_all()\n{INSERT}return book.shelf",
+        "session.add_all({book, Book()})\nsession.flush()\nreturn book.labels",
+        # Never written.
+        "book = Book()\nsession.flush()\nreturn book.shelf",
+        "book = Book()\nsession.add(book)\nreturn book.shelf",
+    ],
+)
+def test_relationship_of_an_object_made_here(tmp_path: Path, body: str) -> None:
+    """A flush writes an object and loads none of the relationships that it was not given."""
+    first = "from app.models import Part, Tag\n"
+    check_body(tmp_path, f"volume = Volume()\npart = Part()\n{body}" if "volume" in body else body, before=first)
+
+
+def test_relationship_of_an_object_that_was_assigned(tmp_path: Path) -> None:
+    """What the assigned object has itself is not known."""
+    check_body(tmp_path, f"{BOOK}book.shelf = given\nreturn book.shelf.label  # CV038")
+
+
+def test_many_conditional_assignments(tmp_path: Path) -> None:
+    """What may be so on each of many paths does not grow with their number."""
+    changes = "".join(f"if given.a{i}:\n    book.a{i} = given.a{i}\n" for i in range(60))
+    check_body(
+        tmp_path, f"{BOOK}{changes}if flag:\n    book.shelf = given\nreturn book.shelf, book.other  # CV038 CV045"
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Nothing says the class.
+        "return session.get(given, 1).shelf  # CV038",
+        "return session.scalar(stmt).shelf  # CV038",
+        "return session.scalars(select(given)).one().shelf  # CV038",
+        "return [b.shelf for b in session.scalars(stmt)]  # CV038",
+        "book: Book = session.scalar(stmt)\nreturn book.shelf  # CV038",
+        "found: list[Book] = session.scalars(stmt).all()\nreturn found[0].shelf or found[0].books  # CV038",
+        "stmt = made(select(Book))\nreturn session.scalar(stmt).shelf  # CV038",
+        "return session.scalar(select(Book).of_vendor(1)).shelf  # CV038",
+        "return session.get(given, 1).title",
+        "return session.get(given, 1).shelf()",
+        "return session.get(given, 1, options=[selectinload(given.shelf)]).shelf",
+        "return session.scalar(text('x')).shelf",
+        "return session.get(Label, 1).book  # CV038",
+        # The class is known, and not what the options load.
+        "return session.get(Book, 1, options=given).shelf  # CV038",
+        "return session.get(Book, 1, options=[sqlalchemy.orm.of_vendor(Book.shelf)]).shelf  # CV038",
+        "return session.get(Book, 1, options=[*given, joinedload(Book.other)]).shelf  # CV038",
+        "return session.get(Book, 1, options=[joinedload(Book.other), *given]).shelf  # CV038",
+        "return session.get(Book, 1, **given).shelf  # CV038",
+        "return session.scalar(select(*given)).shelf  # CV038",
+        "return session.execute(select(*given, Book)).one()[1].shelf",
+        "return session.execute(select(Book).add_columns(*given, Shelf)).one()[1].label",
+        "return session.get(Book, 1, options=[selectinload(made.shelf_of(Book))]).shelf  # CV038",
+        "return session.scalar(select(Book).options(*given)).shelf  # CV038",
+        "return session.scalar(select(Book).options(made(Book))).shelf  # CV038",
+        "stmt = made(select(Book).options(selectinload(Book.shelf)))\nreturn session.scalar(stmt).shelf",
+        "return plain.get(entity_id=1, context=ctx).shelf  # CV038",
+        "return books.get_cached().shelf  # CV038",
+    ],
+)
+def test_lazy_relationship_that_is_not_proven(tmp_path: Path, body: str) -> None:
+    """Without the class, or with a statement or options that are not in sight, the entry is one to review."""
+    check_body(tmp_path, body)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Statements and options of the module, and a function that is async already.
+        f"BOOKS = select(Book)\n{ROUTE}return session.scalar(BOOKS).shelf  # CV045\n",
+        f"OPTIONS = [*OPTIONS]\n{ROUTE}return session.get(Book, 1, options=OPTIONS).shelf  # CV038\n",
+        f"OPTIONS = (selectinload(Book.shelf),)\n{ROUTE}return session.scalar(select(Book).options(*OPTIONS)).shelf\n",
+        "async def go(session: Session):\n    book = await session.get(Book, 1)\n    return book.shelf  # CV045\n",
+        (
+            "async def go(session: Session):\n    async for book in await session.stream_scalars(select(Book)):\n"
+            "        made(book.shelf)  # CV045\n"
+        ),
+        # Where the session stays sync, the relationship loads on access as before.
+        f"{GET}def route():  # CV021\n    with Session(eng) as session:\n        return session.get(Book, 1).shelf\n",
+        "def one(session: Session):  # CV021\n    return session.get(Book, 1).shelf\n",
+        (
+            "def read(session: Session):\n    return session.get(Book, 1).shelf\n"
+            "async def go(session: Session):\n    return await session.run_sync(read)\n"
+        ),
+        (
+            "def upgrade(connection: sqlalchemy.Connection, session: Session):\n    async def inner():\n"
+            "        book = await session.get(Book, 1)\n        return book.shelf\n    return inner\n"
+        ),
+        # In a class of kwik or of the project that loads its own model.
+        (
+            "from kwik.crud import AutoCRUD, UserCtx\n"
+            "class Books(AutoCRUD[UserCtx, Book, BaseModel, BaseModel, int]):\n"
+            "    def name(self, context: UserCtx):\n        book = self.get(entity_id=1, context=context)\n"
+            "        return book.shelf  # CV045\n    def get(self, *, entity_id, context):\n"
+            "        book = super().get(entity_id=entity_id, context=context)\n        made(book.shelf)  # CV045\n"
+            "        return book\n"
+            "    def first(self, context: UserCtx):\n"
+            "        return context.session.scalar(select(self.model)).shelf  # CV045\n"
+            f"{ROUTE}Books().name(ctx)\n    Books().first(ctx)\n"
+        ),
+        (
+            "from app import models\nclass Shop:\n    model = models.Book\n    options = (joinedload(Book.other),)\n"
+            "    def find(self, session: Session):\n"
+            "        found = session.get(self.model, 1, options=self.options)\n"
+            "        return found.other, found.shelf  # CV045\n"
+            f"{GET}def route(session: Session):\n    return Shop().find(session)\n"
+        ),
+        (
+            "class Repo[M]:\n    model: type[M]\n    def find(self, session: Session):\n"
+            f"        return session.get(self.model, 1).shelf  # CV038\n{GET}def route(session: Session):\n"
+            "    return Repo().find(session)\n"
+        ),
+    ],
+)
+def test_where_lazy_relationships_are_reported(tmp_path: Path, source: str) -> None:
+    """Only what an async session loads is reported, in any function that runs in the event loop."""
+    check(tmp_path, OBJECTS + source, models=MODELS, crud=CRUD)
+
+
+def test_object_of_a_crud_class_in_code_that_stays_sync(tmp_path: Path) -> None:
+    """The analysis reports the call there; what its object lacks would be a second finding for it."""
+    kept = "from app.crud import books\ndef main(ctx: Context):\n    return books.get(entity_id=1, context=ctx).shelf\n"
+    check(tmp_path, "", kept=kept, models=MODELS, crud=CRUD)
+
+
+def test_messages_on_a_lazy_relationship(tmp_path: Path) -> None:
+    """The entry names the relationship, where the object was loaded and what loads the relationship with it."""
+    source = (
+        "book = session.get(Book, 1)\nmade(book.shelf)  # CV045\n"
+        "made(session.scalar(stmt).shelf)  # CV038\nmade(books.get(entity_id=1, context=ctx).shelf)  # CV045\n"
+        "made(session.get(Book, 1, options=given).shelf)  # CV038\n"
+        "made(session.get(Shelf, 1).log)  # CV045\n"
+        "made(session.get(Book, 1, options=[selectinload(Book.shelf)]).shelf.label)  # CV045"
+    )
+    first = OBJECTS.count("\n") + HEADER.count("\n") + ROUTE.count("\n") + 1
+    known, unknown, crud, hidden, query, nested = check_body(tmp_path, source)
+    lazy = "loads lazily, which an async session cannot do"
+    assert (
+        known.message == f"`book.shelf` reads `Book.shelf`, which {lazy}: the object from line {first} does not have it"
+    )
+    assert (
+        known.fix == "load it with the object: `selectinload(Book.shelf)` in the options of the statement or of `get`"
+    )
+    assert (known.severity, known.family) == ("edit", "prepare")
+    assert unknown.message == (
+        f"`session.scalar(stmt).shelf` may read a relationship that is not loaded: some model has one of that name, "
+        f"and the class of the object from line {first + 2} is not known"
+    )
+    assert (unknown.severity, unknown.family) == ("review", "prepare")
+    assert unknown.fix == "check that what loads the object loads `shelf` with it"
+    assert crud.fix == "load it with the object: `selectinload(Book.shelf)` in the `select_options` of `BooksCRUD`"
+    assert hidden.message == (
+        f"`session.get(Book, 1, options=given).shelf` reads `Book.shelf`, which {lazy}: "
+        f"it is not certain that the object from line {first + 4} has it"
+    )
+    assert query.fix == "read the related objects with a `select(...)` of their own"
+    assert nested.fix == (
+        "load it with the object: `selectinload(Book.shelf).selectinload(Shelf.label)` "
+        "in the options of the statement or of `get`"
+    )
+
+
+def test_messages_on_objects_that_no_query_gives(tmp_path: Path) -> None:
+    """They have to be loaded by name after the flush, and the assignment of a collection is a read."""
+    source = (
+        "book = Book()\nsession.add(book)\nsession.flush()\nmade(book.labels)  # CV045\n"
+        "session.get(Shelf, 1).books = []  # CV045\nbook.title = 'x'\nsession.expire(book)\nbook.shelf  # CV037\n"
+        "book.labels = []  # CV037\nbook.title = 'y'\nsession.flush()\nbook.size  # CV037"
+    )
+    first = OBJECTS.count("\n") + HEADER.count("\n") + ROUTE.count("\n") + 1
+    eager, assigned, expired, replaced, flushed = check_body(tmp_path, source)
+    assert eager.message == (
+        "`book.labels` reads `Book.labels`, which only a query loads, and an async session sends none on access: "
+        f"the object from line {first} does not have it"
+    )
+    assert eager.fix == 'load it before, by its name: `await session.refresh(..., ["labels"])`'
+    assert assigned.message == (
+        "`session.get(Shelf, 1).books` reads `Shelf.books`, which loads lazily, which an async session cannot do: "
+        f"the object from line {first + 4} does not have it"
+    )
+    assert expired.fix == (
+        'load it again before it is read, as with `await session.refresh(..., ["shelf"])`, '
+        "or keep the value in a variable from before"
+    )
+    assert expired.message == (
+        f"`book.shelf` is read after `session.expire(book)` on line {first + 6}, which may have removed its value: "
+        "an async session cannot load it on access"
+    )
+    assert replaced.message == expired.message.replace("book.shelf", "book.labels")
+    assert flushed.message == (
+        f"`book.size` is read after `session.flush()` on line {first + 10}, which may leave the value that the "
+        "database made there: an async session cannot load it on access"
+    )
+    assert flushed.fix == 'load it after the flush, as with `await session.refresh(..., ["size"])`'
+
+
+KWIK_MODELS = "from kwik.crud import crud_roles\nfrom kwik.models import ApiKey, Permission, Role, User\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "user = session.get(User, 1)\nreturn user.name, user.roles  # CV045",
+        "return [role.permissions for role in session.get(User, 1).roles]  # CV045 CV045",
+        "return session.get(Role, 1).users, session.get(Permission, 1).roles  # CV045 CV045",
+        "return session.get(User, 1, options=[selectinload(User.roles)]).roles",
+        "return session.get(User, 1, options=[selectinload(User.roles)]).roles[0].permissions  # CV045",
+        "return session.get(ApiKey, 1).user.roles  # CV045",
+        "return session.scalar(stmt).permissions, session.scalar(stmt).user  # CV038",
+        "user = User(name='x')\nsession.add(user)\nsession.flush()\nreturn user.roles  # CV045",
+        "session.get(User, 1).roles = []  # CV045",
+        "return crud_users.get(entity_id=1, context=ctx).roles  # CV045",
+        "return crud_users.create(obj_in=1, context=ctx).roles  # CV045",
+        "return crud_users.get_by_email(email='x', context=ctx).roles  # CV045",
+        "return crud_roles.get_by_name(name='x', context=ctx).users  # CV045",
+        "return crud_users.get_multi(context=ctx)[1][0].roles  # CV045",
+        "return crud_users.is_active(given).roles",
+    ],
+)
+def test_relationships_of_the_models_of_kwik(tmp_path: Path, body: str) -> None:
+    """In 2.0 they are loaded only by who asks for them, and each read of another one raises."""
+    check_body(tmp_path, body, before=KWIK_MODELS)
+
+
+def test_messages_on_the_relationships_of_kwik(tmp_path: Path) -> None:
+    """The entry says that the read raises, and how to load what it reads."""
+    source = "made(session.get(User, 1).roles)  # CV045\nmade(crud_users.get(entity_id=1, context=ctx).roles)  # CV045"
+    first = OBJECTS.count("\n") + HEADER.count("\n") + ROUTE.count("\n") + KWIK_MODELS.count("\n") + 1
+    loaded, crud = check_body(tmp_path, source, before=KWIK_MODELS)
+    assert loaded.message == (
+        '`session.get(User, 1).roles` reads `User.roles`, which is `lazy="raise"` in 2.0, so the read raises: '
+        f"the object from line {first} does not have it"
+    )
+    assert loaded.fix == (
+        "load it with the object: `selectinload(User.roles)` in the options of the statement or of `get`"
+    )
+    assert crud.fix == 'load it before, by its name: `await session.refresh(..., ["roles"])`'
+    assert (loaded.severity, loaded.family) == ("edit", "prepare")
+
+
+# -- attributes that are read after flush() or expire() --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # A new object: an insert gives the values that the database makes back, but for these two kinds.
+        (
+            "book = Book(title='x', visits=func.random())\nsession.add(book)\nsession.flush()\n"
+            "made(book.upper, book.visits)  # CV037 CV037\n"
+            "made(book.creation_time, book.added, book.size, book.id, book.title, book.changed, book.marked)\n"
+            "made(book.plain, book.LIMIT, book.text(), book.text, book.awaitable_attrs, book.__tablename__)"
+        ),
+        (
+            "book = Book(title='x')\nbook.visits = func.random()\nsession.add_all([book])\nsession.flush()\n"
+            "return book.visits  # CV037"
+        ),
+        (
+            "book = session.get(Book, 1)\nbook.visits = func.random()\nsession.flush()\nmade(book.visits)  # CV037\n"
+            "book.visits = func.random()\nsession.flush()\nreturn book.visits  # CV037"
+        ),
+        "book = Book(title='x')\nsession.flush()\nreturn book.upper",
+        "book = Book(title='x')\nsession.add(book)\nreturn book.upper",
+        "book = Book(title='x')\nsession.add(book)\nmade(book.upper)\nsession.flush()",
+        # A changed one: those that it makes on update.
+        (
+            "book = session.get(Book, 1)\nbook.title = 'x'\nsession.flush()\n"
+            "made(book.changed, book.marked)  # CV037 CV037\nmade(book.size, book.upper)  # CV037 CV037\n"
+            "made(book.id, book.title, book.creation_time, book.added, book.plain)"
+        ),
+        "book = session.get(Book, 1)\nsetattr(book, given, 1)\nsession.flush()\nreturn book.changed  # CV037",
+        "book = session.get(Book, 1)\nsetattr(book, 'changed', 1)\nsession.flush()\nreturn book.changed",
+        "book = session.get(Book, 1)\nbook.visits += 1\nsession.flush()\nreturn book.changed  # CV037",
+        "book = session.get(Book, 1)\nsession.flush()\nreturn book.changed",
+        "book = Book()\nbook.title = 'x'\nsession.add(book)\nsession.flush()\nreturn book.changed",
+        "book = Book(visits=func.random())\nsession.flush()\nreturn book.visits",
+        (
+            "book = session.get(Book, 1)\nbook.visits = Book.visits + 1\nsession.refresh(book, ['visits'])\n"
+            "session.flush()\n"
+            "return book.visits"
+        ),
+        # Paths: what one of them leaves may be so.
+        (
+            "book = Book() if flag else session.get(Book, 1)\nbook.title = 'x'\nsession.flush()\n"
+            "return book.changed  # CV037"
+        ),
+        (
+            "if flag:\n    book = Book()\nelse:\n    book = session.get(Book, 1)\nbook.title = 'x'\nsession.flush()\n"
+            "return book.changed  # CV037"
+        ),
+        (
+            "book = session.get(Book, 1)\nif flag:\n    book.title = 'x'\nelse:\n    session.expire(book)\n"
+            "session.flush()\nreturn book.visits  # CV037"
+        ),
+        (
+            "book = Book()\nif flag:\n    book.visits = func.random()\nsession.add(book)\nsession.flush()\n"
+            "return book.visits  # CV037"
+        ),
+        "book = session.get(Book, 1)\nsession.add(book)\nsession.flush()\nreturn book.changed, book.upper",
+        "book = session.get(Book, 1)\nbook.title = 'x'\nsession.flush()\nbook = given\nreturn book.changed",
+        # A value that the statement computes.
+        "book = session.get(Book, 1)\nbook.visits = Book.visits + 1\nsession.flush()\nreturn book.visits  # CV037",
+        "book = session.get(Book, 1)\nbook.visits = func.random()\nsession.flush()\nreturn book.visits  # CV037",
+        "book = session.get(Book, 1)\nbook.visits = Book.LIMIT + 1\nsession.flush()\nreturn book.visits",
+        "book = session.get(Book, 1)\nbook.visits = BooksCRUD.LIMIT\nsession.flush()\nreturn book.visits",
+        (
+            "book = session.get(Book, 1)\nbook.visits = Book.visits + 1\nbook.visits = 1\nsession.flush()\n"
+            "return book.visits"
+        ),
+        # What loads the values again.
+        "book = Book()\nsession.add(book)\nsession.flush()\nsession.refresh(book)\nreturn book.upper",
+        (
+            "book = session.get(Book, 1)\nbook.title = 'x'\nsession.flush()\nsession.refresh(book, ['changed'])\n"
+            "return book.changed, book.size  # CV037"
+        ),
+        "book = session.get(Book, 1)\nbook.changed = 'x'\nsession.flush()\nreturn book.changed, book.marked  # CV037",
+        # An object whose class is not known: the names that some model has with such a value.
+        "session.add(given)\nsession.flush()\nreturn given.name, given.id, given.changed, given.upper  # CV037",
+        "given.name = 'x'\nsession.flush()\nreturn given.name, given.other, given.changed  # CV037",
+        "data = made()\ndata.name = 'x'\nsession.flush()\nreturn data.other, data.size  # CV037",
+        "session.flush()\nreturn given.changed",
+        # An object of a class that is none of a model.
+        "ctx.name = 'x'\nsession.flush()\nreturn ctx.changed",
+        # Another function that flushes, or another session.
+        "book = Book()\nsession.add(book)\nmade.flush()\nreturn book.upper",
+    ],
+)
+def test_attribute_read_after_flush(tmp_path: Path, body: str) -> None:
+    """After a flush, only what the database made of an object that the function added or changed is reported."""
+    check_body(tmp_path, body, before="from sqlalchemy import func\nfrom app.crud import BooksCRUD\n")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        (
+            "book = session.get(Book, 1)\nsession.expire(book)\n"
+            "made(book.title, book.labels, book.id)  # CV037 CV037 CV037\n"
+            "made(book.text(), book.LIMIT, Book.title, book.awaitable_attrs, book.__tablename__)"
+        ),
+        "session.expire(given)\nreturn given.name, given.id  # CV037 CV037",
+        "book = session.get(Book, 1)\nsession.expire(book, ['title'])\nreturn book.title, book.visits  # CV037",
+        (
+            "book = session.get(Book, 1)\nsession.expire(book, attribute_names=['title', 'visits'])\n"
+            "return book.title, book.visits  # CV037 CV037"
+        ),
+        "book = session.get(Book, 1)\nsession.expire(book, given)\nreturn book.title  # CV037",
+        "book = session.get(Book, 1)\nsession.expire_all()\nreturn book.title  # CV037",
+        "found = session.scalars(select(Book)).all()\nsession.expire_all()\nreturn [b.title for b in found]  # CV037",
+        "found = session.scalars(select(Book)).all()\nsession.expire_all()\nreturn found[0].LIMIT, found[0].text",
+        "session.expire_all()\nreturn given.name, ctx.user",
+        "found = session.scalars(select(Book)).all()\nsession.expire(found[0])\nreturn found[0].title",
+        "book = session.get(Book, 1)\nsession.expire(book)\nfound = [book, given]\nreturn found[0].title  # CV037",
+        "book = Book()\nsession.expire_all()\nreturn book.title",
+        "book = Book()\nsession.add(book)\nsession.flush()\nsession.expire_all()\nreturn book.title  # CV037",
+        # What a relationship gives is loaded with it, once it is there again.
+        *(
+            (
+                "shelf = session.get(Shelf, 1, options=[selectinload(Shelf.books)])\n"
+                f"{expire}\nreturn [book.title for book in shelf.books]{code}"
+            )
+            for expire, code in (
+                ("session.expire(shelf)", "  # CV037"),
+                ("session.expire_all()", "  # CV037"),
+                ("session.expire_all()\nsession.refresh(shelf, ['books'])", ""),
+            )
+        ),
+        (
+            "book = session.get(Book, 1, options=[selectinload(Book.shelf)])\nshelf = book.shelf\n"
+            "session.expire_all()\nreturn shelf.name  # CV037"
+        ),
+        # What brings the values back.
+        "book = session.get(Book, 1)\nsession.expire(book)\nsession.refresh(book)\nreturn book.title",
+        (
+            "book = session.get(Book, 1)\nsession.expire(book)\nsession.refresh(book, ['title'])\n"
+            "return book.title, book.visits  # CV037"
+        ),
+        "book = session.get(Book, 1)\nsession.expire(book)\nsession.refresh(book, given)\nreturn book.title",
+        "book = session.get(Book, 1)\nsession.expire(book)\nbook.title = 'x'\nreturn book.title",
+        "book = session.get(Book, 1)\nsession.expire(book)\nbook = session.get(Book, 1)\nreturn book.title",
+        "book = session.get(Book, 1)\nsession.expire(book)\nsession.run_sync(lambda _: book.title)",
+        (
+            "book = session.get(Book, 1)\nsession.expire(book)\nbook.title = 'x'\nsession.flush()\n"
+            "return book.visits, book.changed  # CV037"
+        ),
+        (
+            "book = session.get(Book, 1)\nbook.title = 'x'\nsession.expire(book)\nsession.flush()\n"
+            "return book.visits  # CV037"
+        ),
+        (
+            "book = session.get(Book, 1)\nbook.visits = Book.visits + 1\nsession.refresh(book)\nsession.flush()\n"
+            "return book.visits, book.changed"
+        ),
+        # Paths.
+        "book = session.get(Book, 1)\nif flag:\n    session.expire(book)\nreturn book.title  # CV037",
+        "book = session.get(Book, 1)\nif flag:\n    session.expire(book)\n    return None\nreturn book.title",
+        "book = session.get(Book, 1)\nwhile flag:\n    made(book.title)  # CV037\n    session.expire(book)",
+        (
+            "book = session.get(Book, 1)\nsession.expire(book)\nif flag:\n    session.refresh(book)\n"
+            "return book.title  # CV037"
+        ),
+    ],
+)
+def test_attribute_read_after_expire(tmp_path: Path, body: str) -> None:
+    """After an expiration, every attribute that it may concern is reported, until something loads it."""
+    check_body(tmp_path, body)
+
+
+# -- the definitions of models ---------------------------------------------------------------------------------
+
+ITEM = (
+    "import vendor\nfrom typing import Annotated\nfrom kwik.models import Base, Permission, RecordInfoMixin, User\n"
+    "from sqlalchemy import Column, Computed, FetchedValue, Identity, Integer, Sequence, func, text\n"
+    "from sqlalchemy.orm import DeclarativeBase, Mapped, declarative_base, declared_attr, mapped_column, relationship\n"
+    "from sqlalchemy.orm import column_property\n"
+)
+ADDED = "session.add(item)\nsession.flush()\n"
+CHANGED = "item.title = 'x'\nsession.flush()\n"
+
+
+@pytest.mark.parametrize(
+    ("models", "body"),
+    [
+        # Where the database makes a value on update.
+        *(
+            (f"class Item(Base):\n    at{at}\n", f"{CHANGED}return item.at{code}")
+            for at, code in (
+                (" = Column(Integer, onupdate=text('1'))", "  # CV037"),
+                (" = Column(Integer, Computed('1'))", "  # CV037"),
+                (": Mapped[int] = mapped_column(server_onupdate=FetchedValue())", "  # CV037"),
+                (": Mapped[int] = mapped_column(server_onupdate=None)", ""),
+                (": Mapped[int] = mapped_column(onupdate=made)", ""),
+                (" = Column(Integer, FetchedValue(), server_default=text('1'))", ""),
+                (": Mapped[int] = mapped_column(Identity())", ""),
+                (": Mapped[int] = mapped_column(insert_default=Sequence('x'))", ""),
+            )
+        ),
+        (
+            ("Stamp = Annotated[str, mapped_column(onupdate=func.now())]\nclass Item(Base):\n    at: Mapped[Stamp]\n"),
+            f"{CHANGED}return item.at  # CV037",
+        ),
+        (
+            (
+                "class Mixin:\n    @declared_attr\n    def at(cls) -> Mapped[str]:\n"
+                "        return mapped_column(onupdate=func.now())\nclass Item(Mixin, Base): ...\n"
+            ),
+            f"{CHANGED}return item.at  # CV037",
+        ),
+        # An insert gives such a value back, and nothing is said of a mapper that has it do otherwise.
+        *(
+            (
+                f"class Item(RecordInfoMixin, Base):\n{arguments}    at: Mapped[int] = mapped_column(Computed('1'))\n",
+                body,
+            )
+            for arguments in ("", "    __mapper_args__ = {'confirm_deleted_rows': True, 'eager_defaults': False}\n")
+            for body in (
+                f"{ADDED}return item.last_modification_time, item.creator_user_id, item.creation_time, item.at",
+                f"{CHANGED}return item.at, item.creation_time  # CV037",
+            )
+        ),
+        # Every value is read back, but that of a query in the mapping.
+        (
+            (
+                "class Item(Base):\n    __mapper_args__ = {'eager_defaults': True}\n    title: Mapped[str]\n"
+                "    at = Column(Integer, onupdate=text('1'))\n    upper = column_property(func.upper(title))\n"
+            ),
+            "item.title = 'x'\nsession.flush()\nreturn item.at, item.upper  # CV037",
+        ),
+        # A name of another model counts where a base is not known, and where nothing in the class has it.
+        *(
+            (
+                (
+                    "class Other(Base):\n    at = Column(Integer, onupdate=text('1'))\n"
+                    f"class Item({base}):\n    own: Mapped[int]\n{at}"
+                ),
+                f"item.own = 1\nsession.flush()\nreturn item.own, item.at{code}",
+            )
+            for base, at, code in (
+                ("vendor.Mixin, Base", "", "  # CV037"),
+                ("vendor.Mixin, Base", "    at: Mapped[int]\n", ""),
+                ("Base", "", ""),
+            )
+        ),
+        ("Own = declarative_base()\nclass Item(Own):\n    size: Mapped[int]\n", f"{ADDED}return item.extra"),
+        # What makes a class a model.
+        *(
+            (f"{base}class Item(Own):\n    size: Mapped[int]\n", "session.expire_all()\nreturn item.size  # CV037")
+            for base in ("class Own(DeclarativeBase): ...\n", "Own = declarative_base()\n", "Own = vendor.Base\n")
+        ),
+        *(
+            (f"{base}class Item(vendor.Mixin, Own): ...\n", f"session.expire_all()\nreturn item.size{code}")
+            for base, code in (
+                ("class Own(DeclarativeBase): ...\n", "  # CV037"),
+                ("Own = declarative_base()\n", "  # CV037"),
+                ("class Own: ...\n", ""),
+            )
+        ),
+        ("class Item(Permission): ...\n", "session.expire_all()\nreturn item.name  # CV037"),
+        ("class Item:\n    size: int\n", "session.expire_all()\nreturn item.size"),
+        ("class Item(Permission): ...\n", "item = None\nsession.expire_all()\nreturn item.name"),
+        ("class Item(Permission): ...\n", "session.expire_all()\nitem = made()\nreturn item.name"),
+        # What a relationship gives.
+        *(
+            (
+                f"class Part(Base):\n    item: Mapped['Item'] = relationship()\nclass Item(Base):\n    part{part}\n",
+                "return [one.item for one in session.get(Item, 1).part]  # CV045 CV045",
+            )
+            for part in (
+                " = relationship('Part')",
+                " = relationship('app.models.Part')\ndef local():\n    class Part(Base): ...",
+                " = relationship(Part)",
+                " = relationship(lambda: Part)",
+                ": 'Mapped[list[Part]]' = relationship()",
+                ": Mapped['set[Part]'] = relationship()",
+                ": 'list[Part]' = relationship('Part')",
+                ": Mapped[list['Part']] = relationship('Part', uselist=True)",
+            )
+        ),
+        (
+            (
+                "class Part(Base):\n    item: Mapped['Item'] = relationship()\nclass Item(Base):\n"
+                "    part = relationship(vendor.made())\n"
+            ),
+            "return session.get(Item, 1).part.item  # CV038 CV045",
+        ),
+        *(
+            (f"class Item(Base):\n    owner{owner}\n", "return session.get(Item, 1).owner.roles  # CV045 CV045")
+            for owner in (" = relationship('User')", " = relationship(User)", ": Mapped[User | None] = relationship()")
+        ),
+        # Relationships of a base, and one that a class replaces, or that a base may which is not known.
+        *(
+            (
+                (
+                    "import abc\nfrom sqlalchemy.ext.asyncio import AsyncAttrs\nOwn = declarative_base()\n"
+                    f"class Top:\n    part: Mapped['Item'] = relationship()\nclass Item({bases}, Top): ...\n"
+                ),
+                f"return session.get(Item, 1).part{code}",
+            )
+            for bases, code in (
+                *((base, "  # CV045") for base in ("abc.ABC", "AsyncAttrs", "Own", "RecordInfoMixin")),
+                ("vendor.Mixin", ""),
+            )
+        ),
+        (
+            "class Top(Base):\n    part: Mapped['Item'] = relationship()\nclass Item(Top): ...\n",
+            "return session.get(Item, 1).part  # CV045",
+        ),
+        (
+            "class Top(Base):\n    part: Mapped['Item'] = relationship()\nclass Item(Top):\n    part = None\n",
+            "return session.get(Item, 1).part",
+        ),
+        ("class Item(User):\n    part: Mapped['Item'] = relationship()\n", "return session.get(Item, 1).part  # CV045"),
+        ("class Item(User):\n    part: Mapped['Item'] = relationship()\n", "return session.get(User, 1).part"),
+    ],
+)
+def test_definitions_of_models(tmp_path: Path, models: str, body: str) -> None:
+    """The definition of an attribute is read in the class or a base, in every form that SQLAlchemy knows."""
+    source = (
+        f"from app.models import Item, User\n{GET}def route(session: Session, item: Item):\n{indent(body, '    ')}\n"
+    )
+    check(tmp_path, source, models=ITEM + models)
+
+
+@pytest.mark.parametrize(
+    ("crud", "body"),
+    [
+        ("class Items(AutoCRUD[UserCtx, Item, BaseModel, BaseModel, int]): ...\n", "items.get({}).part  # CV045"),
+        ("class Items(AutoCRUD[Item, BaseModel, BaseModel]): ...\n", "items.get({}).part  # CV045"),
+        (
+            "class Top(AutoCRUD[UserCtx, Item, BaseModel, BaseModel, int]): ...\nclass Items(Top): ...\n",
+            "items.get({}).part  # CV045",
+        ),
+        ("class Items(AutoCRUD): ...\n", "items.get({}).part  # CV038"),
+        (
+            "class Items(AutoCRUD[UserCtx, Item, BaseModel, BaseModel, int]):\n    select_options = ()\n",
+            "items.get({}).part  # CV045",
+        ),
+        (
+            (
+                "class Items(AutoCRUD[UserCtx, Item, BaseModel, BaseModel, int]):\n"
+                "    if made:\n        select_options = ()\n    else:\n        select_options = made()\n"
+            ),
+            "items.get({}).part  # CV038",
+        ),
+        (
+            "class Items(Hook, AutoCRUD[UserCtx, Item, BaseModel, BaseModel, int]): ...\n",
+            "items.get({}).part  # CV038",
+        ),
+        (
+            "class Top[M](AutoCRUD[UserCtx, M, BaseModel, BaseModel, int]): ...\nclass Items(Top[Item]): ...\n",
+            "items.get({}).part  # CV045",
+        ),
+        ("from kwik.crud.users import _CRUDUsers\nclass Items(_CRUDUsers): ...\n", "items.get({}).part"),
+        ("Items = made\n", "items.get({}).part"),
+        (
+            "class Items(AutoCRUD[UserCtx, Item, BaseModel, BaseModel, int]):\n    def fetch(self) -> Item: ...\n",
+            "items.fetch().part  # CV038",
+        ),
+        # A base that is not known may have the method.
+        (
+            "class Items(Hook, AutoCRUD[UserCtx, Item, BaseModel, BaseModel, int]): ...\n",
+            "items.create(obj_in=1, context=ctx).part  # CV038",
+        ),
+        (
+            "class Items(Hook, AutoCRUD[UserCtx, Item, BaseModel, BaseModel, int]):\n    select_options = ()\n",
+            "items.get({}).part  # CV038",
+        ),
+        (
+            "class Items(Hook, AutoCRUD[UserCtx, Item, BaseModel, BaseModel, int]): ...\n",
+            "items.authenticate({}).part",
+        ),
+        ("class Items(AutoCRUD):\n    def fetch(self) -> Item: ...\n", "items.fetch().part  # CV038"),
+    ],
+)
+def test_model_of_a_crud_class(tmp_path: Path, crud: str, body: str) -> None:
+    """The model is a type argument of the class or of one of its bases."""
+    source = (
+        "from kwik.crud import AutoCRUD, UserCtx\nfrom app.models import Item\n"
+        f"{crud}items = Items()\n{GET}def route(ctx: Context):\n    return {body.format('entity_id=1, context=ctx')}\n"
+    )
+    models = "class Item(Base):\n    part: Mapped['Item'] = relationship()\n"
+    check(tmp_path, source, models=ITEM + models)
+
+
+STORE = (
+    "from kwik.crud import AutoCRUD, UserCtx\nfrom kwik.models import Base\nfrom sqlalchemy import select\n"
+    "from sqlalchemy.orm import joinedload, selectinload\nfrom app.crud import books\n"
+    "from app.models import Book, Shelf, Volume\n"
+    "def with_books():\n    return select(Shelf).options(joinedload(Shelf.books))\n"
+    "def books_too():\n    return [selectinload(Shelf.books)]\n"
+    "def any_shelf():\n    return select(Shelf)\n"
+    "class Top[M: Base](AutoCRUD[UserCtx, M, BaseModel, BaseModel, int]):\n"
+    "    def get_or_404(self, entity_id, context: UserCtx) -> M:\n"
+    "        found = self.get(entity_id=entity_id, context=context)\n        if found is None:\n"
+    "            raise KeyError(entity_id)\n        return found\n"
+    "    def get_if_exist(self, *, entity_id, context: UserCtx):\n"
+    "        return super().get_if_exist(entity_id=entity_id, context=context)\n"
+    "    def get_loose(self, context: UserCtx) -> M:\n        return context.session.scalar(context.stmt)\n"
+    "    def newest(self, context: UserCtx):\n        return context.session.scalar(self._ordered())\n"
+    "    def _ordered(self):\n        return select(self.model).options(*self.select_options).order_by(self.model.id)\n"
+    "class Shelves(AutoCRUD[UserCtx, Shelf, BaseModel, BaseModel, int]):\n"
+    "    def _select(self):\n        return select(Shelf).options(selectinload(Shelf.books))\n"
+    "    def get_full(self, context: UserCtx):\n        return context.session.scalars(self._select()).all()\n"
+    "    def get_one_full(self, context: UserCtx):\n        return context.session.scalar(with_books())\n"
+    "    def get_raw(self, context: UserCtx) -> object:\n        return context.session.scalar(context.stmt)\n"
+    "    def get_ids(self, context: UserCtx) -> list[int]:\n"
+    "        return context.session.scalars(select(Shelf.id)).all()\n"
+    "    def get_book(self, context: UserCtx) -> Book | None:\n"
+    "        return context.session.scalar(context.stmt)\n"
+    "    def get_books(self, context: UserCtx) -> 'list[Book] | None':\n"
+    "        return context.session.scalars(context.stmt).all()\n"
+    "    def create(self, *, obj_in, context: UserCtx):\n"
+    "        shelf = super().create(obj_in=obj_in, context=context)\n"
+    "        context.session.refresh(shelf, ['label'])\n        return shelf\n"
+    "    def update(self, *, entity_id, obj_in, context: UserCtx):\n"
+    "        return super().update(entity_id=entity_id, obj_in=obj_in, context=context)\n"
+    "    def put(self, context: UserCtx):\n        shelf = Shelf(name='x')\n        context.session.add(shelf)\n"
+    "        context.session.flush()\n        return shelf\n"
+    "    def touch(self, shelf: Shelf) -> Shelf:\n        made(shelf)\n        return shelf\n"
+    "    def rows(self, context: UserCtx):\n        return context.session.execute(select(Book, Shelf))\n"
+    "    def book_of(self, context: UserCtx):\n        return books.get(entity_id=1, context=context)\n"
+    "    def get_extra(self, context: UserCtx):\n        return context.session.get(Volume, 1).extra  # CV045\n"
+    "    def get_kept(self) -> list[Shelf]:\n        return made.shelves\n"
+    "    def get_again(self, context: UserCtx):\n        return self.get_again(context)\n"
+    "    def count(self, context: UserCtx) -> int:\n        return context.session.scalar(select(Shelf.id))\n"
+    "class Bare(Top[Book]): ...\n"
+    "class Eager(Top[Book]):\n    select_options = (selectinload(Book.shelf),)\n"
+    "class Older(Eager):\n    def get(self, *, entity_id, context: UserCtx):\n"
+    "        return super().get(entity_id=entity_id, context=context)\n"
+    "shelves = Shelves()\nbare = Bare()\neager = Eager()\nolder = Older()\n"
+)
+USES = "from app.store import eager, older, bare, shelves\n" + "".join(
+    f"{GET}def use{i}(ctx: Context):\n    {call}\n"
+    for i, call in enumerate(
+        (
+            *(f"shelves.{name}(ctx)" for name in ("get_full", "get_one_full", "get_raw", "get_book", "get_books")),
+            *(
+                f"shelves.{name}(ctx)"
+                for name in ("put", "count", "get_ids", "get_again", "rows", "book_of", "get_extra")
+            ),
+            *("bare.get_or_404(1, ctx)", "bare.get_loose(ctx)", "eager.newest(ctx)"),
+            *("shelves.create(obj_in=1, context=ctx)", "shelves.update(entity_id=1, obj_in=1, context=ctx)"),
+            "older.get(entity_id=1, context=ctx)",
+            "eager.get_if_exist(entity_id=1, context=ctx)",
+        )
+    )
+)
+"""Routes that bring the methods into the event loop."""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Statements and options that other functions make.
+        "return session.scalar(with_books()).books",
+        "return session.scalar(with_books()).label  # CV045",
+        "return session.scalar(select(Shelf).options(*books_too())).books",
+        "return session.scalar(any_shelf().options(selectinload(Shelf.label))).label",
+        "return session.scalar(any_shelf()).label  # CV045",
+        "return shelves.get_full(ctx)[0].books",
+        "return shelves.get_full(ctx)[0].label  # CV045",
+        "return shelves.get_one_full(ctx).books, shelves.get_one_full(ctx).label  # CV045",
+        # The class is that of the annotation, else the model of the class.
+        "return shelves.get_raw(ctx).books, shelves.get_raw(ctx).shelf  # CV038",
+        "return shelves.get_book(ctx).books, shelves.get_book(ctx).shelf  # CV038",
+        "return [book.shelf or book.books for book in shelves.get_books(ctx)]  # CV038",
+        # A base with a type parameter works with the model and the options of the class it is called on.
+        "return bare.get_or_404(1, ctx).shelf  # CV045",
+        "return bare.get_or_404(1, ctx).books",
+        "return eager.get_or_404(1, ctx).shelf",
+        "return eager.get_or_404(1, ctx).other  # CV045",
+        "return bare.newest(ctx).shelf  # CV045",
+        "return eager.newest(ctx).shelf, eager.newest(ctx).other  # CV045",
+        "return older.get(entity_id=1, context=ctx).shelf, older.get_or_404(1, ctx).shelf",
+        # Every method is read, also one that takes the place of that of kwik.
+        "return shelves.create(obj_in=1, context=ctx).label",
+        "return shelves.create(obj_in=1, context=ctx).books  # CV045",
+        "return shelves.update(entity_id=1, obj_in=1, context=ctx).books  # CV045",
+        "return shelves.put(ctx).books  # CV045",
+        "return shelves.rows(ctx).first()[1].label  # CV045",
+        "return bare.get_loose(ctx).shelf  # CV038",
+        "return [shelf.label for shelf in shelves.get_kept()]  # CV038",
+        "return shelves.get_extra(ctx).label  # CV038",
+        "return shelves.book_of(ctx).shelf, shelves.book_of(ctx).books  # CV045",
+        "return eager.get_if_exist(entity_id=1, context=ctx).shelf",
+        "return bare.get_if_exist(entity_id=1, context=ctx).shelf  # CV045",
+        "return shelves.touch(given).books",
+        "return shelves.count(ctx).books, shelves.get_ids(ctx)[0].books, shelves.get_again(ctx).books",
+    ],
+)
+def test_methods_of_a_crud_class(tmp_path: Path, body: str) -> None:
+    """The methods of the project are read for what they load, with the functions that make their statements."""
+    source = f"{OBJECTS}from app.store import any_shelf, books_too, eager, older, bare, shelves, with_books\n"
+    body = indent(body, "    ").strip()
+    check(tmp_path, f"{source}{ROUTE}{body}\n", models=MODELS, crud=CRUD, store=STORE, uses=USES)
+
+
+def test_message_on_what_a_method_loads(tmp_path: Path) -> None:
+    """The entry names the model that is loaded, and where its options are."""
+    body = (
+        "made(shelves.get_full(ctx)[0].label)  # CV045\nmade(bare.get_or_404(1, ctx).shelf)  # CV045\n"
+        "made(shelves.put(ctx).books)  # CV045\nmade(shelves.get_raw(ctx).label)  # CV038"
+    )
+    source = f"{OBJECTS}from app.store import bare, shelves\n{ROUTE}{indent(body, '    ').strip()}\n"
+    files = {"models": MODELS, "crud": CRUD, "store": STORE, "uses": USES}
+    statement, options, new, unseen, _ = check(tmp_path, source, **files)
+    load = "load it with the object: `selectinload({})` in {}"
+    assert statement.fix == load.format("Shelf.label", "the statement of `app.store.Shelves.get_full`")
+    assert options.fix == load.format("Book.shelf", "the `select_options` of `Bare`")
+    assert new.fix == 'load it before, by its name: `await session.refresh(..., ["books"])`'
+    assert unseen.fix == load.format("Shelf.label", "the statement of `app.store.Shelves.get_raw`")
+    assert "`Shelf.label`" in unseen.message
+
+
+# -- a project with all of it ----------------------------------------------------------------------------------
+
+
+def test_project_with_every_kind_of_entry(tmp_path: Path) -> None:
+    """All rules together, in several modules and the tests: these entries and no others, in a stable order."""
+    api = (
+        "from sqlalchemy import select\nfrom sqlalchemy.orm import selectinload\nfrom fastapi import Request\n"
+        "from kwik.crud.autocrud import _sort_query, sort_query  # CV080\n"
+        "from app.crud import books, loaded\nfrom app.models import Book, Shelf\nfrom app import steps\n"
+        "def find(session: Session, title):\n    stmt = select(Book).where(Book.title == title)\n"
+        "    return session.scalars(stmt).all()\n"
+        "@router.get('/one')\ndef one(session: Session, ctx: Context):\n"
+        "    book = books.get(entity_id=1, context=ctx)\n    book.title = 'x'\n    session.flush()\n"
+        "    made(book.changed, book.title)  # CV037\n    return book.shelf.name  # CV045\n"
+        "@router.get('/two')\ndef two(session: Session, request: Request):\n"
+        "    with request.app.state.SessionLocal() as other:  # CV036\n        other.scalar(1)\n"
+        "    count = session.query(Book).count()  # CV039\n    return count, [b.title for b in find(session, 'x')]\n"
+        "@router.get('/three')\ndef three(session: Session, stmt):\n    for item in session.scalars(stmt):\n"
+        "        made(item.shelf)  # CV038\n    book = session.scalar(select(Book).options(selectinload(Book.shelf)))\n"
+        "    session.expire(book, ['title'])\n    return book.title, book.shelf.books  # CV037 CV045\n"
+        "@router.get('/four')\ndef four(ctx: Context):\n    return loaded.get(entity_id=1, context=ctx).shelf\n"
+    )
+    steps = (
+        "from kwik.testing import fixtures\ndef clean(session: Session):  # CV021\n    session.execute(1)\n"
+        "def count(session: Session):  # CV021\n    return session.query(1).count()\nSTEPS = (clean, count)\n"
+        "client = fixtures.WorkerClient  # CV080\n"
+    )
+    kept = (
+        "from app.models import Book\ndef main():  # CV021\n    with create_session(create_engine()) as session:\n"
+        "        book = session.get(Book, 1)\n        session.expire(book)\n        print(book.title, book.shelf)\n"
+    )
+    tests = (
+        "from app.models import Book\nfrom app.crud import books\n"
+        "def test_one(session, admin_context):\n    book = books.get_if_exist(entity_id=1, context=admin_context)\n"
+        "    session.expire_all()\n    assert book.title\n    assert session.query(Book).count()\n"
+        "    assert book.shelf\n"
+        "def test_two(sync_session):\n    book = sync_session.get(Book, 1)\n    assert book.shelf\n"
+    )
+    tests = (
+        tests.replace("assert book.title\n", "assert book.title  # CV037\n")
+        .replace("count()\n", "count()  # CV039\n")
+        .replace("assert book.shelf\ndef", "assert book.shelf  # CV037\ndef")
+    )
+    files = {"steps": steps, "kept": kept, "models": MODELS, "crud": CRUD}
+    first = check(tmp_path, api, tests, **files)
+    assert {entry.code for entry in first} == {"CV021", "CV036", "CV037", "CV038", "CV039", "CV045", "CV080"}
+    assert first == sorted(first)
+
+
+def test_reading_changes_nothing(tmp_path: Path) -> None:
+    """The entries are the same each time, and those of the analysis stay as they are."""
+    analysis = analysed(tmp_path, f"{GET}def route(session: Session):\n    return session.query(1)\n")
+    before = analysis.entries
+    assert entries_of(analysis) == entries_of(analysis)
+    assert analysis.entries == before

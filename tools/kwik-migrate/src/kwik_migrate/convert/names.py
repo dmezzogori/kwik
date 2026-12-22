@@ -27,6 +27,8 @@ ASYNC_RUNNER = "kwik.runner.AsyncRunner"
 MAPPED = "sqlalchemy.orm.Mapped"
 DECLARATIVE_BASE = "sqlalchemy.orm.declarative_base"
 CONTEXT = "kwik.crud.context.Context"
+AUTO_CRUD = "kwik.crud.autocrud.AutoCRUD"
+KWIK_BASE = "kwik.models.base.Base"
 SESSION_FACTORY = "kwik.database.create_session_factory"
 
 EXTERNAL_CLASSES = frozenset(
@@ -187,6 +189,34 @@ ATTRIBUTE_TYPES = {
     (FASTAPI, "router"): API_ROUTER,
 }
 """The types of attributes of the classes of kwik, in 2.0, and of FastAPI."""
+
+CRUD_MODELS = {
+    "kwik.crud.users._CRUDUsers": "kwik.models.user.User",
+    "kwik.crud.roles.CRUDRole": "kwik.models.user.Role",
+    "kwik.crud.permissions.CRUDPermission": "kwik.models.user.Permission",
+}
+"""The model of each CRUD class of kwik."""
+
+CRUD_READS = frozenset(
+    {
+        *("get_by_email", "get_by_name", "authenticate"),
+        *("change_password", "reset_password", "admin_reset_password"),
+    }
+)
+"""The methods of these classes, besides those of ``AutoCRUD``, that load an object of the model and return it."""
+
+KWIK_RELATIONSHIPS = {
+    ("kwik.models.user.User", "roles"): ("kwik.models.user.Role", True),
+    ("kwik.models.user.Role", "permissions"): ("kwik.models.user.Permission", True),
+    ("kwik.models.user.Role", "users"): ("kwik.models.user.User", True),
+    ("kwik.models.user.Permission", "roles"): ("kwik.models.user.Role", True),
+    ("kwik.models.api_key.ApiKey", "user"): ("kwik.models.user.User", False),
+}
+"""
+What each relationship of the models of kwik gives, and whether it gives many.
+
+Those that give many are ``lazy="raise"`` in 2.0; the user of a key is loaded with it.
+"""
 
 SESSION_CONTEXTS = {
     "kwik.database.session_scope": SESSION,

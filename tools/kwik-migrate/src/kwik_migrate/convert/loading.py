@@ -1,0 +1,555 @@
+"""
+What the calls in a function give, as far as they load objects of models.
+
+A session gets objects and runs statements, a CRUD class does both with its ``select_options``, and functions of
+SQLAlchemy make the statements and their loader options. Results and collections give what is in them. ``objects`` reads
+everything else in a function.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import replace
+from functools import reduce
+from typing import TYPE_CHECKING
+
+import libcst
+from libcst.matchers import Name, findall
+
+from kwik_migrate.convert import names
+from kwik_migrate.convert.inference import _string, _strings, argument, is_none
+from kwik_migrate.convert.loaded import (
+    NAMES,
+    NOTHING,
+    UNSEEN,
+    Cause,
+    Entity,
+    Fixed,
+    Loads,
+    Many,
+    Model,
+    Option,
+    Rows,
+    State,
+    Statement,
+    Track,
+    change,
+    fixed,
+    iterate,
+    many,
+    merged,
+    without_entities,
+)
+from kwik_migrate.convert.models import MODEL, SELECT_OPTIONS, SQLALCHEMY
+from kwik_migrate.convert.session_calls import shown
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
+    from kwik_migrate.convert.loaded import Step, Value, Values
+    from kwik_migrate.convert.objects import ObjectReader
+    from kwik_migrate.convert.scopes import Scope
+
+SELECT = "select"
+WRITES = frozenset({"insert", "update", "delete"})
+"""The statements that give objects only with ``returning``."""
+WITHOUT_OBJECTS = frozenset({"text", "union", "union_all", "intersect", "except_"})
+"""The functions that make a statement whose rows are no objects."""
+ALIASED = "aliased"
+KEEP_ROWS = frozenset(
+    {
+        *("where", "filter", "filter_by", "order_by", "group_by", "having", "limit", "offset", "distinct", "fetch"),
+        *("join", "outerjoin", "join_from", "outerjoin_from", "select_from", "from_statement", "with_for_update"),
+        *("execution_options", "correlate", "correlate_except", "prefix_with", "suffix_with", "with_hint", "slice"),
+        *("params", "values", "on_conflict_do_update", "on_conflict_do_nothing", "add_cte"),
+    }
+)
+"""The methods of a statement after which its rows have the same columns."""
+
+LOADERS = frozenset({"selectinload", "joinedload", "subqueryload", "contains_eager", "immediateload"})
+NOT_LOADING = frozenset({"defaultload", "lazyload"})
+"""Options for a relationship that do not load it."""
+REFUSING = frozenset({"raiseload", "noload"})
+"""Those after which reading it loads nothing either: it fails or is empty today, too."""
+OTHER_OPTIONS = frozenset(
+    {
+        *("load_only", "defer", "undefer", "undefer_group", "with_expression", "with_loader_criteria"),
+        *("selectin_polymorphic", "Load"),
+    }
+)
+
+SESSION_GETS = frozenset({"get", "get_one"})
+SESSION_COLUMNS = frozenset({"scalars", "stream_scalars"})
+SESSION_ROWS = frozenset({"execute", "stream"})
+CRUD_ONE = frozenset({"get", "get_if_exist", "create", "create_if_not_exist", "update"})
+CRUD_MANY = "get_multi"
+
+WITHOUT_LOADING = frozenset({"append", "add", "extend", "add_all", "remove"})
+"""The methods of a relationship with ``lazy="dynamic"`` that send no query."""
+
+SAME = frozenset({"unique", "yield_per", "tuples"})
+ALL = frozenset({"all", "fetchall", "fetchmany", "copy"})
+ONE = frozenset({"one", "one_or_none", "first", "fetchone", "pop"})
+SCALAR = frozenset({"scalar", "scalar_one", "scalar_one_or_none"})
+LISTS = frozenset({"list", "tuple", "set", "frozenset", "reversed", "iter"})
+CHOOSERS = frozenset({"sorted", "min", "max"})
+"""The functions that give a ``key`` each item."""
+
+MAX_DEPTH = 3
+"""How many functions and constants are followed from one to the other."""
+
+
+class CallReader(ABC):
+    """Reads the calls of one function; the expressions in them are for the class that derives from it."""
+
+    def __init__(self, reader: ObjectReader, scope: Scope, depth: int, receiver: str | None = None) -> None:
+        """
+        Read a function of the project of ``reader``, or code of a module when ``scope`` is that of one.
+
+        ``receiver`` is the class of the object that a method is called on.
+        """
+        self._reader = reader
+        self._sessions = reader.sessions
+        self._symbols = reader.symbols
+        self._models = reader.models
+        self._scope = scope
+        self._depth = depth
+        self._receiver = receiver
+        self._state: State | None = State()
+        """None where the function does not get."""
+
+    @property
+    def state(self) -> State:
+        """What holds at this point; what comes after a ``return`` is not read."""
+        return self._state or State()
+
+    @abstractmethod
+    def value(self, node: libcst.BaseExpression) -> Values:
+        """Read an expression, and return what it may give."""
+
+    @abstractmethod
+    def _attribute(self, node: libcst.Attribute, method: str | None = None) -> Values: ...
+
+    @abstractmethod
+    def _lambda(self, node: libcst.Lambda, first: Values = NOTHING) -> Values: ...
+
+    @abstractmethod
+    def _write(self, holder: libcst.Name, attribute: str | None, value: libcst.BaseExpression | None) -> None: ...
+
+    # -- calls -------------------------------------------------------------------------------------------------
+
+    def _call(self, node: libcst.Call) -> Values:
+        func = node.func
+        session = self._sessions.read(node)
+        if session is not None:
+            self.value(func.value)  # type: ignore[attr-defined]
+            given = self._arguments(node, skip_lambdas=session.method == names.RUN_SYNC)
+            return self._session_call(node, session.method, given) if session.state == "async" else NOTHING
+        if isinstance(func, libcst.Attribute):
+            method = func.attr.value
+            if (found := self._crud_call(node, func)) is not None:
+                self._arguments(node)
+                return found
+            is_attribute = isinstance(func.value, libcst.Attribute)
+            holder = self._attribute(func.value, method) if is_attribute else self.value(func.value)
+            if is_attribute and method in WITHOUT_LOADING:
+                self._relate(node.args)
+            if not all(isinstance(value, Model) for value in holder):
+                given = self._arguments(node, iterate(holder))
+                known = self._method(node, method, holder, given)
+                return self._passed_on(given) if known is None else known
+        return self._function_call(node, func)
+
+    def _function_call(self, node: libcst.Call, func: libcst.BaseExpression) -> Values:
+        """Return what a function or class gives that is no method of a value which is followed."""
+        name = self._symbols.resolve(func, self._scope) or ""
+        if name.startswith("builtins."):
+            return self._builtin(node, name.removeprefix("builtins."))
+        is_run_sync = isinstance(func, libcst.Attribute) and func.attr.value == names.RUN_SYNC
+        given = self._arguments(node, skip_lambdas=is_run_sync)
+        if name in self._symbols.functions:
+            return without_entities(self._reader.given_by(name, self._depth)) or self._passed_on(given)
+        if name.startswith(SQLALCHEMY):
+            found = self._sqlalchemy(node, name, given)
+            return self._passed_on(given) if found is None else found
+        for one in self._other_attribute(func, NOTHING) if isinstance(func, libcst.Attribute) else self.value(func):
+            if isinstance(one, Model) and (one.cls is None or self._models.is_mapped(one.cls)):
+                return frozenset({self._made(node, one.cls)})
+        return self._passed_on(given)
+
+    def _made(self, node: libcst.Call, cls: str | None) -> Entity:
+        """Return the object that the call of a model makes."""
+        self._relate(node.args)
+        given = {arg.keyword.value: arg.value for arg in node.args if arg.keyword is not None}
+        computed = frozenset(name for name, value in given.items() if self._models.is_sql(value, self._scope))
+        loads = Loads(is_open=any(arg.star for arg in node.args))
+        return Entity(cls, self._at(node), loads, None, held=frozenset(given), stage="new", computed=computed)
+
+    def _relate(self, nodes: Iterable[libcst.CSTNode]) -> None:
+        """Note that new objects in ``nodes`` get related to another one, which may fill a relationship of theirs."""
+        for name in {name.value for node in nodes for name in findall(node, Name())}:
+            self.state.change(name, lambda one: replace(one, loads=UNSEEN) if one.stage == "new" else one)
+
+    def _defined(self, node: libcst.Name | libcst.Attribute) -> Values:
+        """Return what a definition of the project or an import gives."""
+        name = self._symbols.resolve(node, self._scope)
+        if name is None:
+            return NOTHING
+        if self._symbols.variable_bindings(name):
+            return self._reader.constant(name, self._depth)
+        return frozenset({Model(name)})
+
+    def _other_attribute(self, node: libcst.Attribute, values: Values) -> Values:
+        """Return what an attribute of anything but a loaded object gives: an entity of a row, a class, a constant."""
+        name = node.attr.value
+        rows = [value for value in values if isinstance(value, Fixed)]
+        if rows:
+            return frozenset(
+                one
+                for row in rows
+                for item in row.items
+                for one in item
+                if isinstance(one, Entity) and (one.cls or "").rpartition(".")[2] == name
+            )
+        holder = self._type(node.value)
+        if name in {MODEL, SELECT_OPTIONS} and self._models.is_crud(holder):
+            given = Model(self._models.model_of(holder)) if name == MODEL else Option(self._select_options(holder))
+            return frozenset({given})
+        if found := self._defined(node):
+            return found
+        value = None if holder is None or self._depth >= MAX_DEPTH else self._models.value_of(holder, name)
+        return NOTHING if value is None else self._reader.evaluate(*value, self._depth)
+
+    def _arguments(
+        self, node: libcst.Call, first: Values = NOTHING, *, skip_lambdas: bool = False
+    ) -> dict[libcst.CSTNode, Values]:
+        """Read the arguments of a call; a lambda comes last, and gets ``first``."""
+        given = {arg.value: self.value(arg.value) for arg in node.args if not isinstance(arg.value, libcst.Lambda)}
+        for arg in node.args if not skip_lambdas else ():
+            if isinstance(arg.value, libcst.Lambda):
+                given[arg.value] = self._lambda(arg.value, first)
+        return given
+
+    @staticmethod
+    def _passed_on(given: dict[libcst.CSTNode, Values]) -> Values:
+        """Return what a function that is not known gives: with a statement, another one, with at least its options."""
+        loads = [value.loads for values in given.values() for value in values if isinstance(value, Statement)]
+        return frozenset({Statement(None, reduce(Loads.__or__, loads, UNSEEN))}) if loads else NOTHING
+
+    def _at(self, node: libcst.CSTNode) -> tuple[int, int]:
+        span = self._symbols.span_of(self._scope.module, node)
+        return (span.line, span.column)
+
+    def _cause(self, node: libcst.Call, *, is_flush: bool = False) -> Cause:
+        return Cause(shown(self._symbols.index.modules[self._scope.module], node), self._at(node)[0], is_flush)
+
+    # Sessions.
+
+    def _session_call(self, node: libcst.Call, method: str, given: dict[libcst.CSTNode, Values]) -> Values:
+        if method in SESSION_GETS:
+            options = argument(node, None, "options")
+            is_unpacked = any(arg.star for arg in node.args)
+            loads = UNSEEN if options is None and is_unpacked else self._options([options], given)
+            entity = argument(node, 0, "entity")
+            return self._objects(self._model(entity, given), loads, node)
+        statement = argument(node, 0, "statement")
+        if method in SESSION_COLUMNS:
+            return self._each_statement(statement, given, node, lambda rows: many(rows.first))
+        if method in SESSION_ROWS:
+            return self._each_statement(statement, given, node, lambda rows: frozenset({rows}))
+        if method == "scalar":
+            return self._each_statement(statement, given, node, lambda rows: rows.first)
+        match method:
+            case "add" | "add_all":
+                self._add(node)
+            case "flush":
+                self._flush(node)
+            case "expire" | "refresh":
+                self._reload(node, is_refresh=method == "refresh")
+            case "expire_all":
+                self._expire_all(node)
+        return NOTHING
+
+    def _model(self, node: libcst.BaseExpression | None, given: dict[libcst.CSTNode, Values]) -> Values:
+        """Return the model that ``node`` loads: nothing for a column, and one that is not known for a variable."""
+        if node is None:
+            return frozenset({Model(None)})
+        found = frozenset(value for value in given.get(node, NOTHING) if isinstance(value, Model))
+        if found or not isinstance(node, libcst.Name | libcst.Attribute):
+            return found
+        if isinstance(node, libcst.Attribute):
+            holder = self._symbols.resolve(node.value, self._scope)
+            if holder is not None and self._models.is_mapped(holder):
+                return NOTHING
+        return frozenset({Model(None)})
+
+    def _objects(self, models: Values, loads: Loads, node: libcst.Call, place: str | None = "") -> Values:
+        """Return an object of each of some models."""
+        at = self._at(node)
+        return frozenset(Entity(model.cls, at, loads, place) for model in models if isinstance(model, Model))
+
+    def _each_statement(
+        self,
+        node: libcst.BaseExpression | None,
+        given: dict[libcst.CSTNode, Values],
+        call: libcst.Call,
+        give: Callable[[Rows], Values],
+    ) -> Values:
+        """Return what ``give`` takes from the rows of each statement that is run."""
+        values = given.get(node, NOTHING) if node is not None else NOTHING
+        statements = [value for value in values if isinstance(value, Statement)] or [Statement(None, UNSEEN)]
+        found: set[Value] = set()
+        for statement in statements:
+            unknown = self._objects(frozenset({Model(None)}), statement.loads, call)
+            items = statement.items
+            known = None if items is None else tuple(self._objects(item, statement.loads, call) for item in items)
+            found |= give(Rows(known, unknown))
+        return frozenset(found)
+
+    def _flush(self, node: libcst.Call) -> None:
+        cause, state = self._cause(node, is_flush=True), self.state
+        for name, track in state.tracks.items():
+            is_new = state.is_new(name)
+            if is_new and not track.is_added:
+                continue
+            is_update = track.is_changed and not is_new
+            classes = self._classes_under(name) if track.is_added or is_update else ()
+            made = frozenset().union(*(self._models.made_by_database(cls, is_update=is_update) for cls in classes))
+            state.tracks[name] = track.flush(made, cause)
+            state.forget(state.keys(name), made | track.computed)
+            if track.is_added:
+                state.change(name, lambda one: replace(one, stage="made") if one.stage == "new" else one)
+
+    def _classes_under(self, name: str) -> set[str | None]:
+        """Return the classes of the objects that a name may hold, None among them for one that is not known."""
+        known = {one.cls for one in self.state.objects(name)}
+        return known or {self._symbols.type_of(libcst.Name(name), self._scope)}
+
+    def _expire_all(self, node: libcst.Call) -> None:
+        cause, state = self._cause(node), self.state
+        # A name that is bound later is there too, and what happened to it is forgotten then.
+        given = {
+            name
+            for name in self._scope.bindings.keys() - state.values.keys()
+            if any(cls and self._models.is_mapped(cls) for cls in self._classes_under(name))
+        }
+        for name in state.values:
+            state.change(name, lambda one: one if one.stage == "new" else replace(one, held=NAMES, expired=cause))
+        for name in given | state.tracks.keys():
+            if not state.is_new(name):
+                state.tracks[name] = Track(expired=cause)
+        state.noted = frozenset()
+
+    def _reload(self, node: libcst.Call, *, is_refresh: bool) -> None:
+        """Read ``refresh(x)`` or ``expire(x)``, of some attributes or of all."""
+        holder, attributes = argument(node, 0, "instance"), argument(node, 1, "attribute_names")
+        if not isinstance(holder, libcst.Name):
+            return
+        name, names, state, cause = holder.value, _strings(attributes), self.state, self._cause(node)
+        # Names that are not in sight may be those of relationships.
+        loads = Loads(is_open=attributes is not None)
+
+        def changed(one: Entity) -> Entity:
+            if names is not None:
+                return replace(one, held=one.held.union(names) if is_refresh else one.held.difference(names))
+            expired = None if is_refresh else cause
+            return replace(one, loads=one.loads | loads, held=NAMES, expired=expired, stage="loaded")
+
+        state.forget(state.keys(name), names)
+        state.change(name, changed)
+        track = state.tracks.get(name, Track())
+        state.tracks[name] = track.refresh(names) if is_refresh else track.expire(names, cause)
+
+    def _add(self, node: libcst.Call) -> None:
+        given, state = argument(node, 0, "instance", "instances"), self.state
+        is_many = isinstance(given, libcst.List | libcst.Tuple | libcst.Set)
+        for one in [element.value for element in given.elements] if is_many else [given]:
+            if isinstance(one, libcst.Name) and all(item.stage != "loaded" for item in state.objects(one.value)):
+                state.tracks[one.value] = replace(state.tracks.get(one.value, Track()), is_added=True)
+
+    # CRUD classes.
+
+    def _type(self, node: libcst.BaseExpression) -> str | None:
+        """Return the class of an expression: that of ``self`` is the one that the method is called on."""
+        is_self = self._receiver is not None and isinstance(node, libcst.Name) and node.value == self._scope.self_name
+        return self._receiver if is_self else self._symbols.type_of(node, self._scope)
+
+    def _crud_call(self, node: libcst.Call, func: libcst.Attribute) -> Values | None:
+        """Return what a method of a CRUD class gives, None when that is nothing of interest, and for any other call."""
+        method, symbols = func.attr.value, self._symbols
+        parent = symbols.super_class(func.value, self._scope)
+        cls = self._type(func.value) if parent is None else self._receiver or parent
+        if not self._models.is_crud(cls):
+            return None
+        target = symbols.find_method(cls, method, after=parent) or ""
+        if target in symbols.functions:
+            return self._method_call(node, target, cls) or None
+        is_of_kwik = target.startswith("kwik.")
+        if method not in {*CRUD_ONE, CRUD_MANY} and not (is_of_kwik and method in names.CRUD_READS):
+            return None
+        # Where it is not that of kwik, a base that is not known may have a method of that name.
+        place = f"the `{SELECT_OPTIONS}` of `{cls.rpartition('.')[2]}`" if cls in symbols.classes else None
+        loads = self._select_options(cls) if is_of_kwik else UNSEEN
+        one = self._objects(frozenset({Model(self._models.model_of(cls))}), loads, node, place)
+        return fixed((NOTHING, many(one))) if method == CRUD_MANY else one
+
+    def _method_call(self, node: libcst.Call, method: str, cls: str) -> Values:
+        """
+        Return what a method of the project gives when it is called on a CRUD object of ``cls``.
+
+        Where its code does not say the class of an object, its annotation does, or else the model of ``cls``: also when
+        that is a class of the annotated one, which may be the bound of a type parameter.
+        """
+        info, at, place = self._symbols.functions[method], self._at(node), f"the statement of `{method}`"
+        declared, model = self._models.declared(info), self._models.model_of(cls)
+        if declared is not None and (model is None or not self._symbols.is_subclass(model, declared.cls or "")):
+            model = declared.cls
+        made = self._reader.given_by(method, self._depth, cls)
+        given = frozenset(value for value in made if not isinstance(value, Model))
+        parameters = {info.local_types.get(parameter.name) for parameter in info.parameters}
+        if not given and declared is not None and declared.cls not in parameters:
+            one = self._objects(frozenset({Model(model)}), UNSEEN, node)
+            given = many(one) if declared.is_many else one
+        return change(
+            given,
+            lambda one: replace(
+                one, cls=one.cls if one.cls or one.via else model, at=at, place=place if one.place == "" else one.place
+            ),
+        )
+
+    def _select_options(self, cls: str) -> Loads:
+        value = self._models.value_of(cls, SELECT_OPTIONS)
+        if value is not None and self._depth < MAX_DEPTH:
+            return merged(self._reader.evaluate(*value, self._depth))
+        return UNSEEN if self._symbols.attribute_bindings(cls, SELECT_OPTIONS) else Loads()
+
+    # SQLAlchemy.
+
+    def _sqlalchemy(self, node: libcst.Call, name: str, given: dict[libcst.CSTNode, Values]) -> Values | None:
+        """Return what a function of SQLAlchemy gives: a statement, a loader option, or None for any other."""
+        last = name.rpartition(".")[2]
+        if last == SELECT:
+            if any(arg.star for arg in node.args):
+                return frozenset({Statement(None)})
+            return frozenset({Statement(tuple(self._model(arg.value, given) for arg in node.args))})
+        if last == ALIASED:
+            return self._model(argument(node, 0, "element"), given)
+        if last in WRITES | WITHOUT_OBJECTS:
+            return frozenset({Statement(())})
+        if last in LOADERS | NOT_LOADING | REFUSING | OTHER_OPTIONS:
+            return self._loader(node, last, Loads(), ())
+        return None
+
+    def _loader(self, node: libcst.Call, option: str, before: Loads, prefix: tuple[Step, ...]) -> Values:
+        """Return the options after ``option(...)``, which stands on its own or follows those for ``prefix``."""
+        if option not in LOADERS | NOT_LOADING | REFUSING:
+            return frozenset({Option(before, prefix)})
+        loads, path = before, prefix
+        for arg in node.args:
+            if arg.keyword is not None:
+                continue
+            if isinstance(arg.value, libcst.SimpleString):
+                return frozenset({Option(replace(loads, has_all=option not in NOT_LOADING), path)})
+            step = self._step(arg.value)
+            if step is None:
+                return frozenset({Option(replace(loads, is_open=True), path)})
+            path = (*path, step)
+        if option not in NOT_LOADING:
+            loads |= Loads(frozenset({path}))
+        return frozenset({Option(loads, path)})
+
+    def _step(self, node: libcst.BaseExpression) -> Step | None:
+        """Return the attribute that a loader option is given: ``Book.shelf``, also with ``and_`` or ``of_type``."""
+        while isinstance(node, libcst.Call) and isinstance(node.func, libcst.Attribute):
+            node = node.func.value
+        if not isinstance(node, libcst.Attribute):
+            return None
+        models = [value.cls for value in self.value(node.value) if isinstance(value, Model)]
+        return (models[0] if len(models) == 1 else None, node.attr.value)
+
+    def _options(self, nodes: Iterable[libcst.BaseExpression | None], given: dict[libcst.CSTNode, Values]) -> Loads:
+        """Return what the loader options in some arguments load together."""
+        loads = Loads()
+        for node in nodes:
+            if node is not None and not is_none(node):
+                loads |= merged(given.get(node, NOTHING))
+        return loads
+
+    # Methods of what is followed.
+
+    def _method(  # noqa: C901
+        self, node: libcst.Call, method: str, holder: Values, given: dict[libcst.CSTNode, Values]
+    ) -> Values | None:
+        """Return what a method of a statement, an option, a result or a collection gives; None for any other."""
+        found: set[Value] = set()
+        for value in holder:
+            match value:
+                case Statement():
+                    after = self._statement_method(node, method, value, given)
+                    if after is None:
+                        return None
+                    found.add(after)
+                case Option(loads=loads, path=path):
+                    if method == "options":
+                        inner = [merged(values) for values in given.values()]
+                        for one in inner:
+                            loads |= one.after(path)
+                        found.add(Option(loads, path))
+                    else:
+                        found |= self._loader(node, method, loads, path)
+                case Rows():
+                    found |= _of_rows(value, method)
+                case Many(items=items):
+                    if method in ALL | SAME:
+                        found.add(value)
+                    elif method in ONE:
+                        found |= items
+        return frozenset(found)
+
+    def _statement_method(
+        self, node: libcst.Call, method: str, statement: Statement, given: dict[libcst.CSTNode, Values]
+    ) -> Statement | None:
+        if method == "options":
+            return replace(statement, loads=statement.loads | self._options([arg.value for arg in node.args], given))
+        if method in KEEP_ROWS:
+            return statement
+        if method in {"add_columns", "with_only_columns", "returning"}:
+            added = tuple(self._model(arg.value, given) for arg in node.args if arg.keyword is None)
+            before = statement.items if method == "add_columns" else ()
+            is_known = before is not None and not any(arg.star for arg in node.args)
+            return replace(statement, items=(*(before or ()), *added) if is_known else None)
+        return None
+
+    # Functions of Python.
+
+    def _builtin(self, node: libcst.Call, name: str) -> Values:
+        if name in CHOOSERS:
+            values = [self.value(arg.value) for arg in node.args if arg.keyword is None]
+            source = iterate(values[0]) if len(values) == 1 else NOTHING.union(*values)
+            self._arguments(node, source)
+            return many(source) if name == "sorted" else source
+        values = list(self._arguments(node).values())
+        first = values[0] if values else NOTHING
+        if name in LISTS:
+            return many(iterate(first))
+        if name == "next":
+            return iterate(first) | NOTHING.union(*values[1:])
+        if name == "enumerate":
+            return many(fixed((NOTHING, iterate(first))))
+        if name == "setattr" and node.args and isinstance(node.args[0].value, libcst.Name):
+            named, value = argument(node, 1), argument(node, 2)
+            self._write(node.args[0].value, None if named is None else _string(named), value)
+        return NOTHING
+
+
+def _of_rows(rows: Rows, method: str) -> Values:
+    """Return what a method of a result gives."""
+    if method in SAME:
+        return frozenset({rows})
+    if method == "scalars":
+        return many(rows.first)
+    if method in ALL:
+        return many(rows.row)
+    if method in ONE:
+        return rows.row
+    return rows.first if method in SCALAR else NOTHING
