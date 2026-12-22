@@ -607,3 +607,21 @@ def test_a_decorator_in_another_module(tmp_path: Path) -> None:
     )
     assert {"load", "more", "f", "g"} <= names(a)
     assert a.entries == ()
+
+
+def test_the_sync_variant_of_a_function_that_is_async_already(tmp_path: Path) -> None:
+    """It does not run for that function, so nothing async leads to what a library makes run in it."""
+    source = (
+        "import inspect\nfrom sqlalchemy.ext.asyncio import AsyncSession\ndef guard(function):\n"
+        "    if inspect.iscoroutinefunction(function):\n        async def async_wrapper(session: AsyncSession):\n"
+        "            return await session.scalar(3) + await function(session)\n        return async_wrapper\n"
+        "    def sync_wrapper(session: Session):\n        return session.scalar(3) + function(session)\n"
+        "    return sync_wrapper\n"
+        "@guard\ndef old(session: Session):\n    pass\n@guard\nasync def new(session: AsyncSession):\n    pass\n"
+        "def script():\n    def inner():\n        return old(s)\n    copied(Session(eng), s)\n    return inner()\n"
+        "class Own(Hook):\n    def check(self, session: Session):\n        return old(session)\n"
+        "def copied(src: Session, dst: Session):\n    return dst.scalar(src.scalar(1))\n"
+        "async def both(session: AsyncSession):\n    copied(session, session)\n"
+    )
+    a = source_analysis(tmp_path, source)
+    assert [entry.message.split("`")[1] for entry in a.entries] == ["app.m.copied"]

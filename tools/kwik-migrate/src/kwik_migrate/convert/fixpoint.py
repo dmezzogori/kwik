@@ -136,11 +136,11 @@ class Facts:
         self.idle = {
             name: found
             for name in self.wrapped
-            if name not in self.asynchronous
-            if all(own_stay(self, member, self.pinned) is None for member in self.families.of(name))
+            if name in self.asynchronous
+            or all(own_stay(self, member, self.pinned) is None for member in self.families.of(name))
             if (found := frozenset(self.uses.decorators.of(symbols.functions[name]).idle))
         }
-        """For each function that may be converted, the variants of its wrappers that do not run once it is."""
+        """For each function that is or may become ``async def``, the variants of its wrappers that do not run then."""
         self._sort_uses()
         self.on_both_sides: frozenset[str] = frozenset()
         """The pinned functions that async code leads to as well, among those whose closures use what they are given."""
