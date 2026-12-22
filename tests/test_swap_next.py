@@ -10,6 +10,7 @@ replaces at the swap (its own 1.x counterpart included), climb out of `_next` wi
 from __future__ import annotations
 
 import ast
+import json
 import os
 import shutil
 import signal
@@ -19,6 +20,8 @@ import time
 from pathlib import Path
 
 import pytest
+
+import kwik
 
 ROOT = Path(__file__).resolve().parents[1]
 SWAP_SCRIPT = ROOT / "scripts" / "swap_next.py"
@@ -235,22 +238,42 @@ def test_import_check_finds_each_violation(tmp_path: Path) -> None:
     ]
 
 
-def test_swapped_tree_imports(tmp_path: Path) -> None:
-    """A swapped copy of the working tree imports kwik's public packages from its own sources."""
-    swapped = tmp_path / "swapped"
-    run_swap("--into", str(swapped), cwd=ROOT)
-    source = swapped / "src"
-    environment = {**os.environ, "PYTHONPATH": str(source)}
-    script = f"import {', '.join(SWAPPED_IMPORTS)}; print(kwik.__file__)"
-    result = subprocess.run(  # noqa: S603 - the interpreter and the import list are this test's own
+def output_in_copy(copy: Path, script: str) -> str:
+    """Run the Python `script` in the swapped tree at `copy`, on its own sources, and return what it prints."""
+    result = subprocess.run(  # noqa: S603 - the interpreter and the scripts are these tests' own
         [sys.executable, "-c", script],
-        cwd=swapped,
-        env=environment,
+        cwd=copy,
+        env={**os.environ, "PYTHONPATH": str(copy / "src")},
         capture_output=True,
         text=True,
         check=True,
     )
-    assert Path(result.stdout.strip()).is_relative_to(source)
+    return result.stdout.strip()
+
+
+def test_swapped_tree_imports(tmp_path: Path) -> None:
+    """A swapped copy of the working tree imports kwik's public packages from its own sources."""
+    swapped = tmp_path / "swapped"
+    run_swap("--into", str(swapped), cwd=ROOT)
+
+    origin = output_in_copy(swapped, f"import {', '.join(SWAPPED_IMPORTS)}; print(kwik.__file__)")
+
+    assert Path(origin).is_relative_to(swapped / "src")
+
+
+def test_swapped_root_package(tmp_path: Path) -> None:
+    """In a swapped copy `kwik` exports the names it exports in 1.x, and the command line's module imports."""
+    swapped = tmp_path / "swapped"
+    run_swap("--into", str(swapped), cwd=ROOT)
+    script = (
+        "import json, kwik, kwik.__main__; "
+        "print(json.dumps([kwik.__all__, [name for name in kwik.__all__ if not hasattr(kwik, name)]]))"
+    )
+
+    exported, missing = json.loads(output_in_copy(swapped, script))
+
+    assert exported == kwik.__all__
+    assert missing == []
 
 
 def child_environment() -> dict[str, str]:
