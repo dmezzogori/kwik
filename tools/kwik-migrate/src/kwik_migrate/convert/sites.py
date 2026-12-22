@@ -86,6 +86,8 @@ class Code:
     """The names in a lambda or comprehension that it binds itself, whatever the scope around it binds them to."""
     loops: dict[libcst.Name, libcst.BaseExpression] = field(default_factory=dict)
     """For each name in a loop or comprehension that binds it, what that one goes over: the innermost, if several do."""
+    words: dict[str, set[str]] = field(default_factory=dict)
+    """All names in the code of each module, also those of attributes and of what it imports."""
     compared: set[libcst.BaseExpression] = field(default_factory=set)
     """The containers that are written out in a comparison."""
     awaited: set[libcst.CSTNode] = field(default_factory=set)
@@ -136,6 +138,7 @@ class _Collector(libcst.CSTVisitor):
         self.module = module
         self.owners = symbols.owners
         self.code = code
+        self.words = code.words.setdefault(module, set())
         self.scope = symbols.module_scopes[module]
         self.owner: FunctionInfo | ClassInfo | None = None
         self.anchor: libcst.CSTNode | None = None
@@ -329,6 +332,7 @@ class _Collector(libcst.CSTVisitor):
     # -- lambdas and comprehensions ----------------------------------------------------------------------------
 
     def visit_Name(self, node: libcst.Name) -> None:
+        self.words.add(node.value)
         if node.value in self.bound:
             self.code.bound.add(node)
         if node.value in self.loops:

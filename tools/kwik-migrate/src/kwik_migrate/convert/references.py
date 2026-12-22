@@ -8,7 +8,7 @@ code in sight calls it from (``tables``). What a library does with it is not kno
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
@@ -22,6 +22,7 @@ from kwik_migrate.convert.wrappers import calls_function, calls_of, without_awai
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.calls import CallGraph, ValueReference
     from kwik_migrate.convert.scopes import RawFunction, Scope
@@ -47,20 +48,28 @@ class Given:
     handling: Handling
 
 
+KeptHandling = Literal["awaited", "called", "threaded", "given", "unknown", "alone"]
+
+
 @dataclass(frozen=True)
 class Kept:
     """
     What is done with a function that is kept in a table, an object or a variable.
 
     ``awaited``: each call of it from there is awaited, or its function asks whether it has a coroutine function.
-    ``called``: the call at ``site`` is not. ``given``: they are, and it also goes to code that is not in sight at
-    ``node``, in the code of ``scope``. ``alone``: no call of it is in sight.
+    ``called``: that at ``node`` is not, or what gets it there calls it. ``threaded``: a thread gets it at ``node``.
+    ``given``: the calls are awaited, and it also goes to code that is not in sight at ``node``. ``unknown``: ``node``
+    uses the ``attribute`` of an object of which nothing says what it is, and that may be the function. ``alone``: no
+    call of it is in sight.
+
+    ``holder`` is the function around ``node``, or its module.
     """
 
-    handling: Literal["awaited", "called", "given", "alone"]
-    site: Site[libcst.Call] | None = None
-    scope: Scope | None = None
+    handling: KeptHandling
+    holder: str = ""
+    module: str = ""
     node: libcst.BaseExpression | None = None
+    attribute: str = ""
 
 
 class References:
@@ -72,6 +81,7 @@ class References:
         self._graph = graph
         self._handled: dict[tuple[RawFunction, str], Handling] = {}
         self._others: dict[tuple[str, str | None], list[RawFunction]] = {}
+        self._sites: dict[tuple[libcst.BaseExpression, ...], list[Site[libcst.Call]]] = {}
 
     def _scope(self, reference: ValueReference) -> Scope:
         return self._symbols.scope_named(reference.holder, reference.module)
@@ -213,11 +223,18 @@ class References:
             lost = [call for call in without_await(function, name, self._symbols) if call not in uses.in_lambda]
             found |= {"called"} if lost else set()
             for call, node in uses.given:
-                if self._symbols.resolve(call.func, function.scope) not in names.ASKS_FOR_COROUTINE:
+                if not self._asks(call, function.scope):
                     found.add(self._handling_of(call, node, function.scope))
                 elif len(lost) < len(calls_of(function, name)):
                     return "awaited"  # there is another way for one that is none
         return next(handling for handling in FIRST if handling in found)
+
+    def _asks(self, call: libcst.Call | None, scope: Scope) -> bool:
+        """Tell whether a call asks if its argument is a coroutine function, also about what it is a wrapper of."""
+        name = None if call is None else self._symbols.resolve(call.func, scope)
+        if call is not None and name == names.UNWRAP:
+            return self._asks(self._graph.code.receivers.get(call), scope)
+        return name in names.ASKS_FOR_COROUTINE
 
     def _handling_of(self, call: libcst.Call, node: libcst.BaseExpression, scope: Scope) -> Handling:
         """Return what a call does with a function that is one of its arguments."""
@@ -244,21 +261,61 @@ class References:
         Return what is done with a function where the source keeps it.
 
         ``is_run`` tells whether a call is awaited, or its coroutine given to something that runs it. One that is not
-        may be the way for a plain function, where its own function asks and awaits another one.
+        may be the way for a plain function, where its own function asks and awaits another one; so may a thread.
         """
-        sites = self.tables.calls_of(reference.node)
-        in_way = {site.caller for site in sites if is_run(site)} & self.tables.asked_by(reference.node)
-        lost = [site for site in sites if not is_run(site) and site.caller not in in_way]
-        if lost:
-            return Kept("called", min(lost, key=self._place))
-        if not sites:
-            return Kept("alone")
-        gone = self.tables.given_away(reference.node)
-        return Kept("awaited") if gone is None else Kept("given", scope=gone[0], node=gone[1])
+        own, call = set(), reference.call
+        while call is not None:  # what a function of the project does with it here is read by ``given_to``
+            own.add(call)
+            call = self._graph.code.receivers.get(call)
+        found = self._kept([reference.node], is_run, own)
+        for attribute in self.tables.attributes_with(reference.node) if found.handling in {"awaited", "alone"} else ():
+            other = self._kept(self.tables.unknown_reads(attribute), is_run)
+            if other.node is not None and not other.handling == found.handling == "awaited":
+                return replace(other, handling="unknown", attribute=attribute)
+        return found
 
-    def _place(self, site: Site[libcst.Call]) -> tuple[str, int, int]:
-        span = self._symbols.span_of(site.module, site.node)
-        return site.module, span.line, span.column
+    def _kept(
+        self,
+        nodes: Sequence[libcst.BaseExpression],
+        is_run: Callable[[Site[libcst.Call]], bool],
+        own: AbstractSet[libcst.Call] = frozenset(),
+    ) -> Kept:
+        """Return the same for one place that names a function, or for the reads of an attribute that may have it."""
+        sites = self._calls_of(nodes)
+        asking = {name for node in nodes for name in self.tables.asked_by(node)}
+        in_way = {site.caller for site in sites if is_run(site)} & asking if asking else asking
+        lost = next((site for site in sites if not is_run(site) and site.caller not in in_way), None)
+        if lost is not None:
+            return Kept("called", lost.caller, lost.module, lost.node)
+        first = next(iter(sites), None)
+        gone = min(
+            (gone for node in nodes if (gone := self.tables.given_away(node, without=in_way)) is not None),
+            key=lambda gone: self._place(gone.scope.module, gone.node),
+            default=None,
+        )
+        if gone is None:
+            return Kept("alone") if first is None else Kept("awaited", first.caller, first.module, first.node)
+        handling: KeptHandling = "alone" if first is None else "given"
+        if (
+            gone.call is not None
+            and gone.call not in own
+            and any(self.tables.gives(gone.node, gone.scope, node) for node in nodes)
+        ):
+            found = self._handling_of(gone.call, gone.node, gone.scope)
+            handling = found if found in {"called", "threaded"} else handling  # type: ignore[assignment]
+        return Kept(handling, gone.scope.name, gone.scope.module, gone.node)
+
+    def _calls_of(self, nodes: Sequence[libcst.BaseExpression]) -> Sequence[Site[libcst.Call]]:
+        """Return the calls from these places in the order of the source."""
+        key = tuple(nodes)
+        if key not in self._sites:
+            sites = [site for node in nodes for site in self.tables.calls_of(node)]
+            self._sites[key] = sorted(sites, key=lambda site: self._place(site.module, site.node))
+        return self._sites[key]
+
+    def _place(self, module: str, node: libcst.CSTNode | None) -> tuple[str, int, int]:
+        span = self._symbols.span_of(module, node)  # type: ignore[arg-type]
+        return module, span.line, span.column
 
 
 def _keyword(call: libcst.Call, node: libcst.BaseExpression) -> str | None:

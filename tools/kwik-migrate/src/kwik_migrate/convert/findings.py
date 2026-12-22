@@ -63,10 +63,18 @@ IN_WRAPPER = "in the wrapper `{}`, which has to await what it is around as well"
 LIBRARY_AROUND = "`{}` takes the plain wrapper `{}` for a sync function, and is done before the coroutine has run"
 IN_TABLE = "it is named here and not called, and nothing in sight calls it"
 IN_TABLE_ALONE = "nothing in sight calls what is in it"
-CALLED_FROM_TABLE = "`{}` calls what is in it without awaiting, in line {}"
-GIVEN_FROM_TABLE = "`{}` gives what is in it to other code in line {}: what calls it from there must await it"
-CALLED_FROM_OBJECT = "it is kept: `{}` calls it from there without awaiting, in line {}"
-GIVEN_FROM_OBJECT = "it is kept: `{}` gives it to other code in line {}, and what calls it from there must await it"
+KEPT_IN_TABLE = {
+    "called": "`{}` calls what is in it without awaiting, in line {}",
+    "threaded": "`{}` runs what is in it in a thread, in line {}, where nothing awaits it",
+    "given": "`{}` gives what is in it to other code in line {}: what calls it from there must await it",
+    "unknown": "`{0}` uses the `{2}` of an object that is not known, in line {1}: that may be it, and must be awaited",
+}
+KEPT_IN_OBJECT = {
+    "called": "it is kept: `{}` calls it from there without awaiting, in line {}",
+    "threaded": "it is kept: `{}` runs it in a thread, in line {}, where nothing awaits it",
+    "given": "it is kept: `{}` gives it to other code in line {}, and what calls it from there must await it",
+    "unknown": "it is kept: " + KEPT_IN_TABLE["unknown"],
+}
 HANDLED = {
     "called": "`{}`, which gets it, calls it without awaiting it",
     "threaded": "`{}`, which gets it, runs it in a thread, where nothing awaits it",

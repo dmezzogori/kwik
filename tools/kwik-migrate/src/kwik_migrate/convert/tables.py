@@ -9,12 +9,13 @@ that are made in sight. So a call of ``spec.handler`` is one of ``load``, and a 
 A function may also leave the code that is in sight, when a table is given to something, returned or read in a way that
 is not known here. What looks at a table, or awaits what it takes out of it, does not count. An object of the project
 may go anywhere, since its class shows what reads it; only a parameter without a type, of a function of the project,
-hides that.
+hides that. An object of which nothing says what it is may be any: what reads ``handler`` of one may have ``load``.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
+from functools import cache, cached_property
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -26,9 +27,10 @@ from kwik_migrate.convert.sites import TABLES
 from kwik_migrate.convert.solver import Solver
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
+    from collections.abc import Set as AbstractSet
 
-    from kwik_migrate.convert.calls import CallGraph
+    from kwik_migrate.convert.calls import CallGraph, ValueReference
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import SymbolIndex
@@ -51,6 +53,15 @@ class Thing:
     node: libcst.BaseExpression
     scope: Scope
     view: View = ""
+
+
+@dataclass(frozen=True, eq=False)
+class Gone:
+    """A place in the code of ``scope`` where ``node`` gives a function to code that is not in sight: to a ``call``."""
+
+    scope: Scope
+    node: libcst.BaseExpression
+    call: libcst.Call | None
 
 
 Things = frozenset[Thing]
@@ -100,23 +111,41 @@ class Tables:
         self._code = graph.code
         self._only_awaits = only_awaits
         self._solver: Solver[Things] = Solver(NOTHING, _all)
-        self._named = {reference.node for reference in graph.references}
+        self._named = {reference.node: reference.module for reference in graph.references}
+        self._callers = graph.callers
+        self._under = {
+            reference.node: found for reference in graph.references if (found := self._attributes_with(reference))
+        }
+        """For the functions that an object has, the attributes that may have them."""
+        self._read_as = frozenset().union(*self._under.values())
+        self._unknown: dict[libcst.Attribute, Scope] = {}
+        """The reads of such an attribute where no type says what the object is, each with its scope."""
+        self._reads_of: dict[str, list[libcst.Attribute]] | None = None
         self._made: dict[str, list[Site[libcst.Call]]] = {}
         for site in graph.code.calls:
             if not site.is_quoted and (cls := self._class_of(site.node, site.scope)) is not None:
                 self._made.setdefault(cls, []).append(site)
         self._calls: dict[libcst.BaseExpression, list[Site[libcst.Call]]] = {}
         self._asking: dict[libcst.BaseExpression, set[str]] = {}
-        for site in graph.code.calls:
+        self._read_calls()
+        self._gone: dict[libcst.BaseExpression, dict[str, Gone]] = {}
+        self._walked: set[str] = set()
+        """The modules that have been read for what leaves them."""
+
+    def _read_calls(self) -> None:
+        """Note what each call of the project calls, and what it asks about."""
+        for site in self._code.calls:
             if site.is_quoted:
                 continue
             for thing in self._read(site.node.func, site.scope):
-                if thing.node in self._named:
+                if isinstance(thing.node, libcst.Name | libcst.Attribute):
                     self._calls.setdefault(thing.node, []).append(site)
             if self._symbols.resolve(site.node.func, site.scope) in names.ASKS_FOR_COROUTINE:
                 for thing in _all(self._read(arg.value, site.scope) for arg in site.node.args):
                     self._asking.setdefault(thing.node, set()).add(site.caller)
-        self._gone: dict[libcst.BaseExpression, tuple[Scope, libcst.BaseExpression]] | None = None
+        for read in self._code.reads:
+            if read.node.attr.value in self._read_as:
+                self._read(read.node, read.scope)
 
     # -- the questions -----------------------------------------------------------------------------------------
 
@@ -128,12 +157,95 @@ class Tables:
         """Return the functions that ask whether it is a coroutine function."""
         return self._asking.get(name, set())
 
-    def given_away(self, name: libcst.BaseExpression) -> tuple[Scope, libcst.BaseExpression] | None:
-        """Return the first place where it goes to code that is not in sight, with the scope of the place."""
-        if self._gone is None:
-            self._gone = {}
-            _Uses(self, self._gone).read()
-        return self._gone.get(name)
+    def given_away(self, name: libcst.BaseExpression, *, without: AbstractSet[str]) -> Gone | None:
+        """Return the first place where it goes to code that is not in sight, but for the functions ``without``."""
+        modules = self._modules_with(name) - self._walked
+        self._walked |= modules
+        _Uses(self, self._gone).read(modules)
+        found = [gone for holder, gone in self._gone.get(name, {}).items() if holder not in without]
+        return min(found, key=self._place, default=None)
+
+    def _place(self, gone: Gone) -> tuple[str, int, int]:
+        span = self._symbols.span_of(gone.scope.module, gone.node)
+        return gone.scope.module, span.line, span.column
+
+    def attributes_with(self, name: libcst.BaseExpression) -> Sequence[str]:
+        """Return the attributes that an object has the function under which ``name`` gives it."""
+        return sorted(self._under.get(name, ()))
+
+    def unknown_reads(self, attribute: str) -> Sequence[libcst.Attribute]:
+        """Return the reads of an attribute of objects of which nothing says what they are."""
+        if self._reads_of is None:
+            self._reads_of = {}
+            for node, scope in self._unknown.items():
+                if not self._is_in_sight(node, scope):
+                    self._reads_of.setdefault(node.attr.value, []).append(node)
+        return self._reads_of.get(attribute, ())
+
+    def _is_in_sight(self, node: libcst.Attribute, scope: Scope) -> bool:
+        """Tell whether an attribute is one of an object whose construction gives it, in sight."""
+        return any(
+            node.attr.value in self._attributes_of(thing.node, arg, thing.scope)
+            for thing in self._read(node.value, scope)
+            if isinstance(thing.node, libcst.Call) and not thing.view
+            for arg in thing.node.args
+        )
+
+    def _attributes_with(self, reference: ValueReference) -> frozenset[str]:
+        """Return the attributes that have a function which is given to the constructor of an object."""
+        scope = self._symbols.scope_named(reference.holder, reference.module)
+        node, call = reference.node, reference.call
+        while call is not None and self._passed_through(call, scope) is node:
+            node, call = call, self._code.receivers.get(call)
+        if call is None or self.is_open(call, scope):
+            return frozenset()
+        return frozenset(
+            name for arg in call.args if _gives(arg.value, node) for name in self._attributes_of(call, arg, scope)
+        )
+
+    def _modules_with(self, name: libcst.BaseExpression) -> set[str]:
+        """
+        Return the modules that may give a function away which ``name`` puts somewhere.
+
+        These are its own, those that have the name of an attribute or of a variable with it, and those with a function
+        that gets a table with it.
+        """
+        unknown = self._unknown.get(name)  # type: ignore[call-overload]
+        own = self._named[name] if unknown is None else unknown.module
+        words = {*self._under.get(name, ()), *self._variables.get(name, ())}
+        return {own, *self._getting.get(name, ())} | {
+            module for module, others in self._code.words.items() if not words.isdisjoint(others)
+        }
+
+    @cached_property
+    def _variables(self) -> dict[libcst.BaseExpression, set[str]]:
+        """The names of the variables of modules and classes, and of attributes, that have what is put somewhere."""
+        scopes = [*self._symbols.module_scopes.values(), *(cls.scope for cls in self._symbols.classes.values())]
+        bindings = [(name, binding) for scope in scopes for name, own in scope.bindings.items() for binding in own]
+        for cls in self._symbols.classes:
+            for name in self._symbols.written_attributes(cls):
+                bindings += [(name, binding) for binding, _ in self._symbols.attribute_bindings(cls, name)]
+        given = [(name, self._bound(binding)) for name, binding in bindings]
+        for sites in self._made.values():
+            for site in sites:
+                for arg in site.node.args:
+                    names_ = self._attributes_of(site.node, arg, site.scope)
+                    given += [(name, self._read(arg.value, site.scope)) for name in names_]
+        found: dict[libcst.BaseExpression, set[str]] = {}
+        for name, things in given:
+            for thing in self.all_in(things, with_objects=True):
+                found.setdefault(thing.node, set()).add(name)
+        return found
+
+    @cached_property
+    def _getting(self) -> dict[libcst.BaseExpression, set[str]]:
+        """The modules with functions that get a table with what is put somewhere."""
+        found: dict[libcst.BaseExpression, set[str]] = {}
+        for function in self._callers:
+            for position in range(len(function.parameters)):
+                for thing in self.all_in(self._from_callers(function, position), with_objects=True):
+                    found.setdefault(thing.node, set()).add(function.scope.module)
+        return found
 
     # -- what an expression gives ------------------------------------------------------------------------------
 
@@ -192,7 +304,16 @@ class Tables:
         if (cls := self._symbols.type_of(node.value, scope)) in self._symbols.classes and cls is not None:
             bindings += [binding for binding, _ in self._symbols.attribute_bindings(cls, name)]
             found |= self._solver.solve((cls, name), lambda: self._of_objects(cls, name))
+        elif name in self._read_as and self._is_unknown(node, scope):
+            self._unknown[node] = scope
+            found |= {Thing(node, scope)}
         return found | _all(map(self._bound, bindings))
+
+    def _is_unknown(self, node: libcst.Attribute, scope: Scope) -> bool:
+        """Tell whether nothing says what an attribute is read of: it is no module or class either."""
+        holder = self._symbols.resolve(node.value, scope)
+        is_object = holder is None or bool(self._symbols.variable_bindings(holder))
+        return is_object and node not in self._named and self._symbols.type_of(node.value, scope) is None
 
     def _of_objects(self, cls: str, name: str) -> Things:
         """Return what an attribute may be of an object of a class, by all that are made in sight."""
@@ -233,14 +354,36 @@ class Tables:
                     found = _all(self._each(thing, place) for thing in found)
                 return found
             case Received(function=function, position=position):
-                return self._parametrized(function, position)
+                return self._parametrized(function, position) | self._from_callers(function, position)
         return NOTHING
 
+    def _from_callers(self, function: RawFunction, position: int) -> Things:
+        """Return the tables that the calls in sight give a parameter."""
+
+        def compute() -> Things:
+            name = function.parameters[position][1].name.value
+            given = [
+                self._read(arg.value, passing.scope)
+                for passing in self._callers.get(function, ())
+                for arg in (() if passing.call is None else passing.call.args)
+                if passing.call is not None and self._parameter(function, passing.call, arg.value) == name
+            ]
+            return frozenset(thing for thing in _all(given) if isinstance(thing.node, CONTAINERS))
+
+        return self._solver.solve(("given", function, position), compute)
+
+    def _parameter(self, function: RawFunction, call: libcst.Call, node: libcst.BaseExpression) -> str | None:
+        is_bound = function.scope.owner is not None and isinstance(call.func, libcst.Attribute)
+        return parameter_of(function, call, node, is_bound=is_bound)
+
     def _parametrized(self, function: RawFunction, position: int) -> Things:
-        """Return what ``pytest.mark.parametrize`` gives a parameter of a test."""
+        """Return what ``pytest.mark.parametrize`` gives a parameter of a test, also through its class."""
         name, scope = function.parameters[position][1].name.value, function.enclosing
         found = NOTHING
-        for decorator in function.node.decorators:
+        marks = [*function.node.decorators]
+        if (cls := self._symbols.classes.get(scope.name)) is not None and cls.scope is scope:
+            marks += cls.node.decorators
+        for decorator in marks:
             call = decorator.decorator
             if not isinstance(call, libcst.Call) or self._symbols.resolve(call.func, scope) != PARAMETRIZE:
                 continue
@@ -275,6 +418,8 @@ class Tables:
                 return self._each(replace(thing, view="values"), None)
             case libcst.List() | libcst.Set() | libcst.Tuple() | libcst.ListComp():
                 return self._each(thing, place if isinstance(thing.node, libcst.Tuple) else None)
+            case libcst.Call() if self._fields(thing):
+                return self._each(thing, place)
             case libcst.Call(args=args) if not thing.view:  # what is made of another table, as ``dict(...)`` is
                 named = [arg for arg in args if arg.keyword is not None and self._copies(thing.node, thing.scope)]
                 return _all(self._read(arg.value, thing.scope) for arg in named) | _all(
@@ -301,8 +446,20 @@ class Tables:
                 chosen = elements[place : place + 1] if is_fixed and place is not None else elements
                 return _all(self._element(element, scope) for element in chosen)
             case libcst.Call():
-                return self._each_of_call(node, thing, place)
+                fields = self._fields(thing)
+                chosen = fields if place is None else fields[place:][:1]
+                return (
+                    _all(self._attribute(thing, name) for name in chosen)
+                    if fields
+                    else self._each_of_call(node, thing, place)
+                )
         return NOTHING
+
+    def _fields(self, thing: Thing) -> list[str]:
+        """Return the fields of a named tuple of the project, in the order of its items."""
+        cls = self._class_of(thing.node, thing.scope) if isinstance(thing.node, libcst.Call) else None
+        is_tuple = cls is not None and not thing.view and self._symbols.is_subclass(cls, names.NAMED_TUPLE)
+        return self._symbols.declared_fields(cls) if is_tuple and cls is not None else []
 
     def _each_of_call(self, call: libcst.Call, thing: Thing, place: int | None) -> Things:
         """Return the same for ``enumerate(table)``, ``zip(table, table)``, ``sorted(table)`` and the like."""
@@ -361,9 +518,7 @@ class Tables:
             ]
         if keyword is None:
             place = next(place for place, one in enumerate(call.args) if one is arg)
-            is_named_tuple = self._symbols.is_subclass(cls, names.NAMED_TUPLE)
-            fields = self._symbols.declared_fields(cls) if is_named_tuple else []
-            return (fields or self._symbols.origins.fields_by_place(cls))[place:][:1]
+            return (self._fields(Thing(call, scope)) or self._symbols.origins.fields_by_place(cls))[place:][:1]
         return [keyword]
 
     # -- for the uses ------------------------------------------------------------------------------------------
@@ -376,6 +531,20 @@ class Tables:
     def read(self, node: libcst.BaseExpression, scope: Scope) -> Things:
         """Return everything that an expression may give."""
         return self._read(node, scope)
+
+    def gives(self, node: libcst.BaseExpression, scope: Scope, name: libcst.BaseExpression) -> bool:
+        """Tell whether an expression gives the function that ``name`` puts somewhere, and not something with it."""
+        return any(thing.node is name for thing in self._read(node, scope))
+
+    def all_in(self, things: Iterable[Thing], *, with_objects: bool) -> Iterator[Thing]:
+        """Yield some things and all that is in them, also what their objects have ``with_objects``."""
+        pending, seen = [*things], set()
+        while pending:
+            thing = pending.pop()
+            if thing not in seen:
+                seen.add(thing)
+                yield thing
+                pending += self.inside(thing) | (self.had_by(thing) if with_objects else NOTHING)
 
     def inside(self, thing: Thing) -> Things:
         """Return all that is in a table."""
@@ -415,7 +584,7 @@ class Tables:
         Tell whether it is known what a call does with an argument, or that it only looks at it.
 
         That is so for what an object of the project has as an attribute, for what a test is parametrized with, and for
-        a function of the project that has the class of an object as the type of its parameter, or that awaits.
+        a function of the project that gets a table, has the class of an object as the type of its parameter, or awaits.
         """
         symbols, callee = self._symbols, self._symbols.resolve(without_subscript(call.func), scope) or ""
         is_given_back = arg.value is self._passed_through(call, scope) or (callee in FIRST_ITEM and arg is call.args[0])
@@ -428,12 +597,13 @@ class Tables:
         if not found or self._only_awaits(call, arg.value, scope):
             return True
         definitions = symbols.definitions_behind(call.func, scope)
-        if len(definitions) != 1 or not all(isinstance(thing.node, libcst.Call) for thing in found):
+        if len(definitions) != 1:
             return False
-        is_bound = definitions[0].scope.owner is not None and isinstance(call.func, libcst.Attribute)
-        parameter = parameter_of(definitions[0], call, arg.value, is_bound=is_bound)
-        info = symbols.function_of[definitions[0].scope]
-        return any(one.name == parameter and one.type in symbols.classes for one in info.parameters)
+        parameter, info = self._parameter(definitions[0], call, arg.value), symbols.function_of[definitions[0].scope]
+        if all(isinstance(thing.node, CONTAINERS) for thing in found):
+            return parameter is not None and not info.decorators
+        is_object = all(isinstance(thing.node, libcst.Call) for thing in found)
+        return is_object and any(one.name == parameter and one.type in symbols.classes for one in info.parameters)
 
 
 READ = (
@@ -444,10 +614,36 @@ READ = (
 """The expressions that are followed."""
 
 
+@cache
+def _fields_of(kind: type[libcst.CSTNode]) -> tuple[str, ...]:
+    """Return the fields of a kind of nodes that may have code in them, and not only spaces or signs."""
+    others = ("whitespace", "trailing", "leading", "lines_", "lpar", "rpar", "comma", "header", "footer")
+    return tuple(field.name for field in fields(kind) if not field.name.startswith(others))
+
+
+def _parts(node: libcst.CSTNode) -> Iterator[libcst.CSTNode]:
+    """Yield the code that is directly in some other: like ``node.children``, which copies each node for it."""
+    for name in _fields_of(type(node)):
+        value = getattr(node, name)
+        for part in value if isinstance(value, list | tuple) else (value,):
+            if isinstance(part, libcst.CSTNode):
+                yield part
+
+
+def _gives(value: libcst.BaseExpression, node: libcst.BaseExpression) -> bool:
+    """Tell whether an expression is another one, or gives it as one of several."""
+    match value:
+        case libcst.IfExp(body=left, orelse=right) | libcst.BooleanOperation(left=left, right=right):
+            return _gives(left, node) or _gives(right, node)
+        case libcst.NamedExpr(value=inner):
+            return _gives(inner, node)
+    return value is node
+
+
 class _Uses:
     """Goes through the code of a project for what leaves it."""
 
-    def __init__(self, tables: Tables, gone: dict[libcst.BaseExpression, tuple[Scope, libcst.BaseExpression]]) -> None:
+    def __init__(self, tables: Tables, gone: dict[libcst.BaseExpression, dict[str, Gone]]) -> None:
         self._tables = tables
         self._symbols = tables.symbols
         self._gone = gone
@@ -458,20 +654,23 @@ class _Uses:
         )
         self._scopes = {info.node: info.scope for some in infos for info in some}
 
-    def read(self) -> None:
-        """Fill the table of what is given away."""
+    def read(self, modules: AbstractSet[str]) -> None:
+        """Fill the table of what is given away, by the code of some modules."""
         for module in self._symbols.index.iter_modules():
-            self._visit(module.wrapper.module, self._symbols.module_scopes[module.name])
+            if module.name in modules:
+                self._visit(module.wrapper.module, self._symbols.module_scopes[module.name])
 
-    def _leaves(self, node: libcst.BaseExpression, scope: Scope, *, with_objects: bool = False) -> None:
+    def _leaves(
+        self,
+        node: libcst.BaseExpression,
+        scope: Scope,
+        *,
+        with_objects: bool = False,
+        call: libcst.Call | None = None,
+    ) -> None:
         """Note all that an expression gives, and what is in it, as given away here; also what its objects have."""
-        pending, seen = [*self._tables.read(node, scope)], set()
-        while pending:
-            thing = pending.pop()
-            if thing not in seen:
-                seen.add(thing)
-                self._gone.setdefault(thing.node, (scope, node))
-                pending += self._tables.inside(thing) | (self._tables.had_by(thing) if with_objects else NOTHING)
+        for thing in self._tables.all_in(self._tables.read(node, scope), with_objects=with_objects):
+            self._gone.setdefault(thing.node, {}).setdefault(scope.name, Gone(scope, node, call))
 
     def _visit(self, node: libcst.CSTNode, scope: Scope, *, is_known: bool = False) -> None:  # noqa: C901, PLR0912
         """Read some code; with ``is_known``, what an expression gives is followed, or only looked at."""
@@ -514,7 +713,7 @@ class _Uses:
                 self._visit_all(node, scope, is_known=True)
             case libcst.If(test=test) | libcst.While(test=test) | libcst.IfExp(test=test) | libcst.CompIf(test=test):
                 self._visit(test, scope, is_known=True)
-                for part in node.children:
+                for part in _parts(node):
                     if part is not test:
                         self._visit(part, scope, is_known=is_known)
             case libcst.BooleanOperation() | libcst.NamedExpr() | libcst.StarredElement():
@@ -531,7 +730,7 @@ class _Uses:
                 self._visit_all(node, scope, is_known=is_known)
 
     def _visit_all(self, node: libcst.CSTNode, scope: Scope, *, is_known: bool = False) -> None:
-        for part in node.children:
+        for part in _parts(node):
             self._visit(part, scope, is_known=is_known)
 
     def _visit_definition(self, node: libcst.FunctionDef | libcst.ClassDef, scope: Scope) -> None:
@@ -580,8 +779,8 @@ class _Uses:
         self._visit(func, scope, is_known=True)
         for arg in call.args:
             is_known = self._tables.is_followed(call, arg, scope)
-            if not is_known and self._tables.is_open(call, scope):
-                self._leaves(arg.value, scope, with_objects=True)
+            if not is_known:
+                self._leaves(arg.value, scope, with_objects=self._tables.is_open(call, scope), call=call)
             self._visit(arg.value, scope, is_known=is_known)
 
     def _is_followed(self, target: libcst.BaseExpression, scope: Scope) -> bool:

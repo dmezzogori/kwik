@@ -389,7 +389,8 @@ ONLY_WARN = frozenset({"typing_extensions.deprecated", "warnings.deprecated"})
 ASKS_FOR_COROUTINE = frozenset(
     {"inspect.iscoroutinefunction", "asyncio.iscoroutinefunction", "asgiref.sync.iscoroutinefunction"}
 )
-WRAPPER_ARGUMENTS = {"functools.update_wrapper": 0, "typing.cast": 1}
+UNWRAP = "inspect.unwrap"
+WRAPPER_ARGUMENTS = {"functools.update_wrapper": 0, UNWRAP: 0, "typing.cast": 1}
 """The functions that give back one of their arguments, with its position."""
 
 SAME_ITEMS = {

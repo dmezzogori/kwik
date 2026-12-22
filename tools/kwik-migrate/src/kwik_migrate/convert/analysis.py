@@ -915,9 +915,9 @@ class _Outcome:
                 continue
             if not with_values or not self._is_unrooted(function):
                 continue
-            is_reported = self._place_in_table(reference, reference.table) if reference.table else None
-            if reference.table is None:
-                is_reported = self._place_in_object(reference)
+            # What a function of the project makes of another one is in the table, and not that one.
+            table = None if facts.references.given_to(reference) is not None else reference.table
+            is_reported = self._place_in_object(reference) if table is None else self._place_in_table(reference, table)
             if is_reported is not None:
                 kept.add(function)
                 seen |= {function} if is_reported else set()
@@ -959,7 +959,7 @@ class _Outcome:
         if kept.handling == "awaited":
             return False
         site = CallSite(reference.module, *astuple(self.facts.symbols.span_of(reference.module, table)))
-        code, reason = self._why_kept(kept, findings.CALLED_FROM_TABLE, findings.GIVEN_FROM_TABLE)
+        code, reason = self._why_kept(kept, findings.KEPT_IN_TABLE)
         blocked = Blocked(_place_of(reference), reference.function, reference.holder, code, reason)
         self._record(blocked, ("table", (site, code, reason)))
         return True
@@ -975,19 +975,18 @@ class _Outcome:
         is_right = kept.handling == "awaited" or (kept.handling == "given" and reference.use != "argument")
         if kept.handling == "alone" or is_right:
             return False if is_right else None
-        code, reason = self._why_kept(kept, findings.CALLED_FROM_OBJECT, findings.GIVEN_FROM_OBJECT)
+        code, reason = self._why_kept(kept, findings.KEPT_IN_OBJECT)
         site, fix = _place_of(reference), findings.AWAIT_ATTRIBUTE
         self._record(Blocked(site, reference.function, reference.holder, code, reason, fix=fix), ("value", site))
         return True
 
-    def _why_kept(self, kept: Kept, called: str, given: str) -> tuple[str, str]:
+    def _why_kept(self, kept: Kept, texts: Mapping[str, str]) -> tuple[str, str]:
         """Return the code and the reason of a finding for a function that a table or an object has."""
-        if kept.site is not None:
-            return "CV022", called.format(kept.site.caller, _at(self.facts, kept.site).line)
-        if kept.scope is None or kept.node is None:
+        if kept.handling == "alone" or kept.node is None:
             return "CV022", findings.IN_TABLE_ALONE
-        line = self.facts.symbols.span_of(kept.scope.module, kept.node).line
-        return "CV011", given.format(kept.scope.name, line)
+        line = self.facts.symbols.span_of(kept.module, kept.node).line
+        code = "CV022" if kept.handling in {"called", "threaded"} else "CV011"
+        return code, texts[kept.handling].format(kept.holder, line, kept.attribute)
 
     def _place_received(self, reference: ValueReference) -> bool:
         """
