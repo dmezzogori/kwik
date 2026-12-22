@@ -491,30 +491,37 @@ class _Registrations:
 
     def _register_items(self, kind: str, value: libcst.BaseExpression, site: Site[libcst.CSTNode]) -> None:
         """Add the functions in a list, or those that are the values of a dictionary."""
-        for item in self._items(value, site.scope):
+        for item in self._items(value, site.scope, set()):
             if item is None:
                 self._report(kind, UNKNOWN_TARGET, site)
             else:
                 self._register(kind, item[0], site, item[1])
 
     def _items(
-        self, value: libcst.BaseExpression, scope: Scope
+        self, value: libcst.BaseExpression, scope: Scope, seen: set[object]
     ) -> Iterator[tuple[libcst.BaseExpression, Scope] | None]:
-        """Yield the items of a list, or the values of a dictionary, and None for what is not known."""
+        """
+        Yield the items of a list, or the values of a dictionary, and None for what is not known.
+
+        One that is made of itself, as in ``row = [*row, f]``, is read once: ``seen`` has what was.
+        """
+        if (value, scope) in seen:
+            return
+        seen.add((value, scope))
         match value:
             case libcst.List(elements=elements) | libcst.Tuple(elements=elements) | libcst.Dict(elements=elements):
                 for element in elements:
                     if isinstance(element, libcst.Element | libcst.DictElement):
                         yield element.value, scope
                     else:
-                        yield from self._items(element.value, scope)
+                        yield from self._items(element.value, scope, seen)
                 return
             case libcst.Name(value="None"):
                 return
             case libcst.Name() | libcst.Attribute():
                 match self._assigned(value, scope):
                     case [(libcst.List() | libcst.Tuple() | libcst.Dict() as items, evaluated)]:
-                        yield from self._items(items, evaluated)
+                        yield from self._items(items, evaluated, seen)
                         return
         if not self._is_overrides(value, scope):  # what is put back was registered where it was put in
             yield None

@@ -337,6 +337,12 @@ def test_a_dictionary_that_is_made_of_itself_many_times(tmp_path: Path, value: s
     assert time.process_time() - start < ROOT_SECONDS
 
 
+def test_a_list_that_is_made_of_itself(tmp_path: Path) -> None:
+    """What is known of it is read once."""
+    roots = source_roots(tmp_path, "row = [*row, f]\na = FastAPI(on_startup=row)\n")
+    assert (roots.async_roots, roots.unfollowed) == ({"app.m.f": kinds.EVENT_HANDLER}, ())
+
+
 def test_overrides_that_are_made_of_themselves(tmp_path: Path) -> None:
     """They are found after a variable that was read before in the same question."""
     source = "def e():\n    old = {}\n    old = {**old}\n    old = {**old, **app.dependency_overrides}\n    made(old)\n"

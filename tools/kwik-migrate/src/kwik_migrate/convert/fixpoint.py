@@ -104,7 +104,7 @@ class Facts:
         self.asynchronous = frozenset(
             name
             for name, info in symbols.functions.items()
-            if all(getattr(one, "is_async", False) for one in symbols.redefinitions.get(name, (info,)))
+            if all(getattr(one, "is_async", True) for one in symbols.redefinitions.get(name, (info,)))
         )
         self.test_modules = frozenset(name for name in symbols.module_scopes if is_in_tests(name, symbols, config))
         self.families = Families.build(graph)

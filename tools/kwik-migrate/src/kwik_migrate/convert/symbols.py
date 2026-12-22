@@ -104,6 +104,7 @@ class SymbolIndex(Inference):
         super().__init__(collected, manifest)
         self.index = index
         self.functions: dict[str, FunctionInfo] = {}
+        """The last definition of each function; one that shares its name with a class is here and in ``classes``."""
         self.classes: dict[str, ClassInfo] = {}
         self.redefinitions: dict[str, tuple[FunctionInfo | ClassInfo, ...]] = {}
         """Every definition, in source order, of each function or class defined more than once."""
@@ -169,11 +170,11 @@ class SymbolIndex(Inference):
             for cls in module.classes:
                 found.setdefault(cls.name, []).append(self._class(cls, positions))
             for qualified, infos in found.items():
-                last = infos[0] if is_accessor(infos[-1].node) else infos[-1]
-                if isinstance(last, FunctionInfo):
-                    self.functions[qualified] = last
-                else:
-                    self.classes[qualified] = last
+                for info in infos:  # the last one of each kind stays
+                    if isinstance(info, ClassInfo):
+                        self.classes[qualified] = info
+                    elif info is infos[0] or not is_accessor(info.node):
+                        self.functions[qualified] = info
                 if len(infos) > 1:
                     self.redefinitions[qualified] = tuple(infos)
 

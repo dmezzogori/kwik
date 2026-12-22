@@ -14,6 +14,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.decorators import inner_functions
 from kwik_migrate.convert.inference import PROPERTIES, argument, is_accessor
 from kwik_migrate.convert.roots import DEPENDENCY, FIXTURE
+from kwik_migrate.convert.symbols import FunctionInfo
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.calls import ValueReference
     from kwik_migrate.convert.roots import Roots
     from kwik_migrate.convert.scopes import Scope
-    from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
+    from kwik_migrate.convert.symbols import SymbolIndex
 
 SPECIAL_METHOD = "special method that Python calls without awaiting it"
 PROPERTY = "property"
@@ -151,7 +152,7 @@ def _variants(symbols: SymbolIndex) -> set[str]:
     """
     found: set[str] = set()
     for name, infos in symbols.redefinitions.items():
-        if len({getattr(info, "is_async", None) for info in infos}) > 1:
+        if len({info.is_async for info in infos if isinstance(info, FunctionInfo)}) > 1:
             found.add(name)
     inner: dict[Scope, list[bool]] = {}
     for raw in symbols.raw_functions.values():
