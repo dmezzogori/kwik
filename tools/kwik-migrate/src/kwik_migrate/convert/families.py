@@ -38,6 +38,15 @@ class MissingParameters:
 
 
 @dataclass(frozen=True)
+class Unfit:
+    """A method that kwik awaits, in the place of ``overridden``; ``member`` of its family gives no coroutine."""
+
+    function: str
+    overridden: str
+    member: str
+
+
+@dataclass(frozen=True)
 class Families:
     """The families of a project; a function that is alone in its family is not listed."""
 
@@ -70,15 +79,15 @@ class Families:
 
 def find_forced(
     symbols: SymbolIndex, manifest: Manifest, families: Families, stores: frozenset[str]
-) -> tuple[frozenset[str], tuple[MissingParameters, ...]]:
+) -> tuple[frozenset[str], tuple[MissingParameters, ...], tuple[Unfit, ...]]:
     """
-    Return the functions that must be coroutines, and those of them that miss a parameter added in 2.0.
+    Return the functions that must be coroutines, those that miss a parameter added in 2.0, and those that cannot be.
 
     They are the methods that override a coroutine of kwik, those of a store that kwik calls, the functions of kwik
     itself when it is the project, and their families. A family with a property or a generator is left out: neither
     can be awaited.
     """
-    first: set[str] = {name for name in symbols.functions if manifest.is_coroutine(name)}
+    first: dict[str, str] = {name: name for name in symbols.functions if manifest.is_coroutine(name)}
     missing: list[MissingParameters] = []
     for name, info in symbols.functions.items():
         if info.class_name is None:
@@ -88,7 +97,7 @@ def find_forced(
             overridden = f"{base}.{method}"
             if base in symbols.classes or not manifest.is_coroutine(overridden):
                 continue
-            first.add(name)
+            first.setdefault(name, overridden)
             given = {parameter.name for parameter in info.parameters}
             is_open = any(parameter.kind == "var_keyword" for parameter in info.parameters)
             lacking = tuple(param for param in manifest.added_params(overridden) if param not in given)
@@ -96,16 +105,25 @@ def find_forced(
                 missing.append(MissingParameters(name, overridden, lacking))
             break  # the one it takes the place of
     for store in stores:
-        found = (symbols.find_method(store, method) for method in manifest.protocols.get(names.STORE_PROTOCOL, ()))
-        first.update(name for name in found if name in symbols.functions)
+        for method in manifest.protocols.get(names.STORE_PROTOCOL, ()):
+            if (found := symbols.find_method(store, method)) in symbols.functions:
+                first.setdefault(found or "", f"{names.STORE_PROTOCOL}.{method}")
+    unfit = {
+        name: next((other for other in families.of(name) if _gives_no_coroutine(other, symbols)), None)
+        for name in first
+    }
     forced = {
         member
         for name in first
-        if not any(_gives_no_coroutine(other, symbols) for other in families.of(name))
+        if unfit[name] is None
         for member in families.of(name)
         if not symbols.functions[member].is_async
     }
-    return frozenset(forced), tuple(sorted(missing, key=lambda item: item.function))
+    return (
+        frozenset(forced),
+        tuple(sorted(missing, key=lambda item: item.function)),
+        tuple(Unfit(name, first[name], member) for name, member in sorted(unfit.items()) if member is not None),
+    )
 
 
 def _gives_no_coroutine(function: str, symbols: SymbolIndex) -> bool:

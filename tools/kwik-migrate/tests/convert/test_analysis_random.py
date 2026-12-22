@@ -7,12 +7,14 @@ value instead, as if it had been corrected by hand. So a project that runs has n
 """
 
 import asyncio
+import inspect
 import random
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Self, override
 
 import libcst
@@ -23,9 +25,11 @@ from .conftest import analyse_, analyse_backwards, check_invariants, project
 
 HEADER = """
 import asyncio
+import inspect
 from contextlib import contextmanager
 from functools import partial
-from fastapi import APIRouter
+from celery import Celery
+from fastapi import APIRouter, Depends
 from kwik.crud import crud_users
 from kwik.database import create_engine, create_session, session_scope
 from kwik.database import async_session_scope, create_async_engine, create_async_session
@@ -36,7 +40,8 @@ from vendor import Hook, stop
 SEEDS = 40
 CLASSES = ("Base", "Left", "Right")
 BUDGET = 60
-MODULES = ("engines", "wrap", "two", "one", "three", "api", "script", "kept", "others")
+ROUTES = ("session: Session", "session: Session = Depends(get_db)")
+MODULES = ("engines", "wrap", "two", "one", "three", "api", "script", "kept", "others", "jobs", "checks")
 """In an order in which they can be run."""
 ASYNC_NAMES = {
     "create_engine": "create_async_engine",
@@ -72,6 +77,11 @@ STATEMENTS = (
     "t += sum(map({f}, [{s}]))",
     "t += TABLE[0]({s})",
     "t += asyncio.run(alone())",
+    "s7 = raw_session()\n    t += s7.execute(1)\n    t += {f}(s7)",
+    "with raw_session() as s8:\n        t += s8.execute(1)",
+    "t += loose({s})",
+    "t += chain({s})",
+    "t += Loose({s}).run()",
 )
 DEFINITIONS = (("\ndef ", "("), ("\nasync def ", "("), ("\nclass ", ""), ("\n", " = ["))
 IN_ASYNC = (
@@ -87,6 +97,22 @@ def new_session() -> Session:
 def work():
     with create_session(engine) as s:
         yield s
+
+def raw_session():
+    return create_session(engine)
+
+def loose(db):
+    return db.execute(1)
+
+def chain(x):
+    return loose(x)
+
+class Loose:
+    def __init__(self, db):
+        self.db = db
+    def run(self):
+        with self.db as s:
+            return s.execute(1)
 
 class Holder:
     def __init__(self):
@@ -105,12 +131,47 @@ async def alone():
 TABLE = [{f}]
 """
 WRAP = """
+def get_db():
+    s = create_session(engine)
+    yield s
+    s.close()
+
 def audit(function):
     def wrapper(*args):
         return function(*args)
     return wrapper
+
+def measure(name):
+    def decorate(function):
+        def wrapper(*args):
+            result = function(*args)
+            return result
+        return wrapper
+    return decorate
+
+def register(function):
+    function.tag = 1
+    return function
+
+def both(function):
+    async def async_wrapper(*args):
+        return 0 + await function(*args)
+    def sync_wrapper(*args):
+        return 0 + function(*args)
+    if inspect.iscoroutinefunction(function):
+        wrapper = async_wrapper
+    else:
+        wrapper = sync_wrapper
+    return wrapper
+
+def hidden(function):
+    def wrapper(*args):
+        return 0 + function(*args)
+    return wrapper
 """
-NAMES = ("leaf", "Base", "Left", "Right", "new_session", "work", "Holder", "pick", "audit", "aleaf", "alone", "TABLE")
+DECORATORS = ("@audit\n", "@measure('x')\n", "@register\n", "@both\n", "@hidden\n")
+NAMES = ("leaf", "Base", "Left", "Right", "new_session", "work", "Holder", "pick", "aleaf", "alone", "TABLE")
+NAMES += ("audit", "measure", "register", "both", "hidden", "raw_session", "get_db", "loose", "chain", "Loose")
 
 
 def _indented(text: str) -> str:
@@ -130,14 +191,18 @@ class _Writer:
         """Return True for that share of the times."""
         return self.rng.random() < share
 
-    def function(self, name: str, signature: str = "session: Session", *, is_async: bool = False) -> str:
+    def function(
+        self, name: str, signature: str = "session: Session", *, is_async: bool = False, of_test: bool = False
+    ) -> str:
         """Return a function with a few random statements; without parameters, it makes its session."""
         lines = ["t = 0", "if stop():\n        return 0"]
-        session = "self.session" if signature == "self" else "session"
-        if not signature:
+        session = "self.session" if signature == "self" and not of_test else "session"
+        if not signature or of_test:
             lines.append(self.rng.choice(["session = Session(archive)", "session = create_session(engine)"]))
         # A sync session that is passed on pins what gets it, so most functions have none.
         choices = [s for s in STATEMENTS if self.left_out not in s and ("archive" not in s or self.happens(0.15))]
+        if name.startswith("test"):
+            choices = [s for s in choices if "map(" not in s and "TABLE" not in s]
         if is_async:
             choices = [*(s for s in choices if "asyncio.run" not in s), *IN_ASYNC, *IN_ASYNC]
         for _ in range(self.rng.randint(1, 3)):
@@ -145,6 +210,17 @@ class _Writer:
             lines.append(self.rng.choice(choices).format(**names))
         body = "\n    ".join([*lines, "return t"])
         return f"{'async ' if is_async else ''}def {name}({signature}):\n    {body}\n"
+
+    def task(self) -> str:
+        """Return a task of Celery with functions in it."""
+        inner = _indented(self.function("inner", "")) + _indented(self.function("started", "", is_async=True))
+        body = "    return inner() + asyncio.run(started())\n"
+        return f"@queue.task\ndef task0():\n{inner}{body}"
+
+    def tests(self) -> str:
+        """Return a test that stays sync, one with a session of its own, and one that may be converted."""
+        case = f"class TestCase0(unittest.TestCase):\n{_indented(self.function('test_case', 'self', of_test=True))}"
+        return f"import unittest\n{case}{self.function('test_own', '')}{self.function('test_given')}"
 
     def hierarchy(self) -> str:
         """Return a class with a method, which one or two subclasses override, and a property."""
@@ -160,7 +236,7 @@ def random_project(seed: int) -> dict[str, str]:
     rng = writer.rng
     sources = dict.fromkeys(("one", "two", "three"), "")
     for name in writer.functions:
-        decorator = "@audit\n" if writer.happens(0.05) else ""
+        decorator = rng.choice(DECORATORS) if writer.happens(0.2) else ""
         sources[rng.choice(sorted(sources))] += decorator + writer.function(name)
     sources["three"] += "".join(writer.function(f"already{n}", is_async=True) for n in range(rng.randint(0, 2)))
     sources["one"] += "def leaf(session: Session):\n    return session.execute(1)\n"
@@ -168,12 +244,16 @@ def random_project(seed: int) -> dict[str, str]:
     sources["others"] = OTHERS.format(f=rng.choice(writer.functions))
     sources["wrap"] = WRAP
     sources["api"] = "router = APIRouter()\n" + "".join(
-        f"@router.get('/{n}')\n{writer.function(f'route{n}')}" for n in range(rng.randint(1, 3))
+        f"@router.get('/{n}')\n{writer.function(f'route{n}', rng.choice(ROUTES))}" for n in range(rng.randint(1, 3))
     )
     sources["script"] = writer.function("script0", "") if writer.happens(0.5) else ""
     if writer.happens(0.2):
         sources["script"] += f"class Own(Hook):\n{_indented(writer.function('check'))}"
     sources["kept"] = writer.function("kept0", "") if writer.happens(0.3) else ""
+    # A function in a task that is ``async def`` already could not start an event loop before.
+    has_task = writer.left_out == "asyncio.run" and writer.happens(0.6)
+    sources["jobs"] = "queue = Celery('x')\n" + writer.task() if has_task else ""
+    sources["checks"] = writer.tests() if writer.happens(0.4) else ""
     files = {"src/app/engines.py": f"{HEADER}engine = create_engine(1)\narchive = plain_engine('x')\n"}
     for name, source in sources.items():
         imports = "".join(
@@ -182,7 +262,8 @@ def random_project(seed: int) -> dict[str, str]:
             for other, given in sources.items()
             if other != name and any(f"{start}{target}{end}" in f"\n{given}" for start, end in DEFINITIONS)
         )
-        files[f"src/app/{name}.py"] = f"{HEADER}from app.engines import engine, archive\n{imports}{source}"
+        path = "tests/test_checks.py" if name == "checks" else f"src/app/{name}.py"
+        files[path] = f"{HEADER}from app.engines import engine, archive\n{imports}{source}"
     files["pyproject.toml"] = '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n'
     return files
 
@@ -200,7 +281,9 @@ class Rewrite(libcst.CSTTransformer):
         self.symbols = analysis.facts.symbols
         self.converted = {info.node for info in self.symbols.function_of.values() if info.name in analysis.to_async}
         self.to_run = to_run
-        self.neutral = {blocked.site for blocked in analysis.blocked if to_run and blocked.cause is None}
+        # What a factory that is reported makes is sync for its users, but nothing works in a reported function.
+        factories = analysis.facts.uses.factories
+        self.neutral = {item.site for item in analysis.blocked if to_run and item.cause not in factories}
 
     def at(self, node: libcst.CSTNode) -> CallSite:
         """Return the place of a node."""
@@ -243,6 +326,12 @@ class Rewrite(libcst.CSTTransformer):
         return libcst.Await(updated_node, lpar=[libcst.LeftParen()], rpar=[libcst.RightParen()])
 
     @override
+    def leave_WithItem(self, original_node: libcst.WithItem, updated_node: libcst.WithItem) -> libcst.WithItem:
+        """Leave out an object that is entered in a way that is reported."""
+        is_left = self.at(original_node.item) in self.neutral
+        return updated_node.with_changes(item=libcst.parse_expression("Neutral()")) if is_left else updated_node
+
+    @override
     def leave_Element(self, original_node: libcst.Element, updated_node: libcst.Element) -> libcst.Element:
         """Leave out a function in a table, when it is reported or nothing says that async code calls it."""
         name = self.symbols.resolve(original_node.value, self.symbols.module_scopes[self.module])
@@ -265,7 +354,7 @@ class Neutral(int):
         """Return zero."""
         return self
 
-    run = begin = lambda self: self
+    close = run = begin = lambda self: self
 
     def __call__(self, *_: object) -> "Neutral":
         """Return zero."""
@@ -304,6 +393,9 @@ class SyncSession:
         """Return a number."""
         return 1
 
+    def close(self) -> None:
+        """Do nothing."""
+
     def begin(self) -> "SyncSession":
         """Return what ``with`` enters."""
         return self
@@ -325,6 +417,9 @@ class AsyncSession:
     async def execute(self, _: object) -> int:
         """Return a number."""
         return 1
+
+    async def close(self) -> None:
+        """Do nothing."""
 
     def begin(self) -> "AsyncSession":
         """Return what ``async with`` enters."""
@@ -388,7 +483,10 @@ def namespace() -> dict[str, object]:
     calls = iter(range(BUDGET))
     return {
         "asyncio": _Asyncio,
+        "Celery": lambda _: SimpleNamespace(task=lambda function: function),
+        "Depends": lambda function: function,
         "contextmanager": contextmanager,
+        "inspect": inspect,
         "partial": partial,
         "APIRouter": Router,
         "crud_users": Users(),
@@ -402,16 +500,25 @@ def namespace() -> dict[str, object]:
         "create_async_session": _maker(AsyncSession),
         "session_scope": _scope(SyncSession),
         "async_session_scope": _scope(AsyncSession),
+        "unittest": SimpleNamespace(TestCase=object),
         "stop": lambda: next(calls, None) is None,
         "__name__": "app",
     }
 
 
+def _path(name: str) -> str:
+    return "tests.test_checks" if name == "checks" else f"app.{name}"
+
+
 def rewritten(analysis: Analysis, *, to_run: bool = False) -> dict[str, str]:
     """Return the sources of a converted project, by module."""
     modules = analysis.facts.symbols.index.modules
-    rewrites = {name: Rewrite(analysis, f"app.{name}", to_run=to_run) for name in MODULES}
-    return {name: modules[f"app.{name}"].wrapper.module.visit(rewrite).code for name, rewrite in rewrites.items()}
+    rewrites = {name: Rewrite(analysis, _path(name), to_run=to_run) for name in MODULES}
+    return {name: modules[_path(name)].wrapper.module.visit(rewrite).code for name, rewrite in rewrites.items()}
+
+
+async def _last(items: AsyncIterator[object]) -> int:
+    return len([item async for item in items])
 
 
 def run(analysis: Analysis) -> None:
@@ -422,17 +529,22 @@ def run(analysis: Analysis) -> None:
         for code in rewritten(analysis, to_run=True).values()
     ]
     for name, info in symbols.functions.items():
-        if info.class_name is not None or "<locals>" in name or info.module in {"app.others", "app.wrap"}:
+        is_case = info.node.name.value == "test_case"
+        is_helper = info.module in {"app.others", "app.wrap"} and not name.endswith(".get_db")
+        if is_helper or (info.class_name is not None and not is_case) or "<locals>" in name:
             continue
         given = namespace()
         for source in sources:
             exec(compile(source, "app", "exec"), given)  # noqa: S102
         # What nothing is known to call in the event loop keeps the sync session it had.
         is_async = name in analysis.in_event_loop
-        args = [(AsyncSession if is_async else SyncSession)(Engine(is_async=is_async))] if info.parameters else []
-        result = given[info.node.name.value](*args)
-        if (info.is_async or name in analysis.to_async) and not isinstance(result, Neutral):
-            result = asyncio.run(result)
+        takes_session = any(parameter.name == "session" for parameter in info.parameters)
+        args = [(AsyncSession if is_async else SyncSession)(Engine(is_async=is_async))] if takes_session else []
+        result = (given["TestCase0"]().test_case if is_case else given[info.node.name.value])(*args)
+        if info.is_generator:
+            result = _last(result) if name in analysis.to_async else len(list(result))
+        # A wrapper that is reported gives a number, and no coroutine.
+        result = asyncio.run(result) if inspect.iscoroutine(result) else result
         assert isinstance(result, int), name
 
 
@@ -448,7 +560,10 @@ def test_a_random_project(tmp_path: Path, seed: int) -> None:
         warnings.simplefilter("error")
         run(analysis)
 
-    converted = {f"src/app/{name}.py": source for name, source in rewritten(analysis).items()}
+    converted = {
+        "tests/test_checks.py" if name == "checks" else f"src/app/{name}.py": source
+        for name, source in rewritten(analysis).items()
+    }
     again = analyse_(second, project(second, files | converted))
     assert (again.to_async, again.await_sites, again.enter_sites) == (frozenset(), {}, {})
     assert (again.loop_sites, again.offload_sites) == ({}, {})

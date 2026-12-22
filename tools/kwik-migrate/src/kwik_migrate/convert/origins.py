@@ -191,6 +191,11 @@ class Origins:
         """Return what is known of the value of ``expression`` when a call has ``given`` the function these values."""
         return self._value(expression, scope, given)
 
+    def attribute(self, cls: str, name: str) -> Value:
+        """Return what is known of an attribute of an object that is known to be a ``cls``."""
+        type_ = self._followed(self._symbols.attribute_type(cls, name))
+        return self._attribute_of(PLAIN, name, type_, cls)
+
     def entered(self, context: libcst.BaseExpression, scope: Scope) -> Value:
         """Return what is known of what ``with context`` gives, which needs the rewrite of a context manager of kwik."""
         return self._entered(context, scope, (), is_async=False)

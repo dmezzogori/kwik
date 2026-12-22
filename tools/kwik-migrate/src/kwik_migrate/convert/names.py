@@ -217,6 +217,20 @@ THREAD_CONSUMERS = frozenset({"threading.Thread", "threading.Timer"})
 THREAD_CONSUMER_METHODS = frozenset({"submit", "run_in_executor"})
 """The methods that do."""
 
+THREAD_ONLY_KEYWORDS = {THREAD_RUN_SYNC: frozenset({"abandon_on_cancel", "cancellable", "limiter"})}
+"""The arguments of these functions that are for the thread; all the others go to the function that runs in it."""
+
+SYNC_OBJECT_FUNCTIONS = frozenset(
+    {
+        "sqlalchemy.inspect",
+        "alembic.migration.MigrationContext.configure",
+        "alembic.runtime.migration.MigrationContext.configure",
+    }
+)
+"""The functions that need a sync engine, connection or session, whatever they do with other objects."""
+SYNC_OBJECT_METHODS = frozenset({"create_all", "drop_all"})
+"""The methods of the metadata of SQLAlchemy that do."""
+
 EVENT_DECORATOR = "sqlalchemy.event.listens_for"
 EVENT_LISTEN = "sqlalchemy.event.listen"
 CONTEXT_MANAGER = "contextlib.contextmanager"

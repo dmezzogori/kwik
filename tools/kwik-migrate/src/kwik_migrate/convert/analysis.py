@@ -55,18 +55,19 @@ from typing import TYPE_CHECKING, Protocol
 import libcst
 
 from kwik_migrate.convert import findings, names
-from kwik_migrate.convert.contexts import CALLBACK, RUN_SYNC, consumer_of
+from kwik_migrate.convert.contexts import CALLBACK, GENERATOR, RUN_SYNC, consumer_of
 from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
 from kwik_migrate.convert.resolve import is_transparent
-from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, TEST
+from kwik_migrate.convert.roots import ALREADY_ASYNC, EXTERNAL_OVERRIDE, FIXTURE, TEST
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.untyped import UntypedReader
 from kwik_migrate.convert.uses import CallSite, direct_offload
+from kwik_migrate.convert.values import State
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
-    from kwik_migrate.convert.calls import ValueReference
+    from kwik_migrate.convert.calls import CallEdge, ValueReference
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.fixpoint import Solution
     from kwik_migrate.convert.manifest import Manifest
@@ -87,10 +88,10 @@ class Blocked:
     A place where a coroutine is called, or a session is used or made, that is left as it is.
 
     ``code`` is that of the finding that covers it: ``entry`` when it is made here, and None when a later rule makes it
-    from this data (``CV010``, ``CV030``, ``CV034``). Without a code nothing is reported: the ``holder`` is a task of
-    Celery, which has findings of its own, or works on a sync connection. ``within`` is the lambda or generator
-    expression that cannot await. ``cause`` is the call of a factory that is not rewritten, for a session that
-    therefore stays sync.
+    from this data (``CV030``, ``CV034``). Without a code nothing is reported: the ``holder`` is a task of Celery or a
+    function in it, which has findings of its own, or works on a sync connection. ``within`` is the lambda or generator
+    expression that cannot await. ``cause`` is the place that is covered instead, and then there is no entry: the call
+    of a factory that is not rewritten, for a session that therefore stays sync, or a context manager of the project.
     """
 
     site: CallSite
@@ -122,11 +123,28 @@ class Analysis:
     loop_sites: dict[CallSite, str]
     """The calls of ``asyncio.run`` in converted functions, which an ``await`` of what they are given replaces."""
     offload_sites: dict[CallSite, str]
-    """The calls that run a converted function in a thread, which a call of the function replaces."""
+    """
+    The calls that run a converted function in a thread, which a call of the function replaces.
+
+    ``names.THREAD_ONLY_KEYWORDS`` has the arguments that are for the thread and not for the function.
+    """
     factory_sites: dict[CallSite, str]
     """The calls of factories of kwik that become calls of their async counterpart, in any function or module."""
+    maker_calls: dict[CallSite, str]
+    """The calls of a session factory that give an async session once it is rewritten: they need no edit."""
     split_needed: dict[str, tuple[str, str]]
     """The functions that both sides need: each with an async root and a sync root that lead to it."""
+    sync_tests: dict[str, tuple[str, ...]]
+    """The tests, or modules of tests, that stay sync in some place, with what they use there that becomes async."""
+    retyped_functions: dict[str, tuple[str, ...]]
+    """
+    The functions that are not converted and whose annotations change, because what they have is async.
+
+    Constructors, functions that only make a session, and those that pass one on. The names are those of parameters,
+    and ``return``.
+    """
+    retyped_attributes: dict[str, tuple[str, ...]]
+    """The attributes in the body of a class that are annotated as a session or the like and hold an async one."""
     sync_only: dict[str, str]
     """The functions that cannot await because of what they are, with the reason."""
     pinned: dict[str, str]
@@ -186,11 +204,13 @@ def extend_with_fixtures(analysis: Analysis, graph: FixtureCalls) -> Analysis:
 
 def _analyse(facts: Facts) -> Analysis:
     outcome = _Outcome(facts, solve(facts, with_pins=True), solve(facts, with_pins=False))
+    outcome.place_shared()
     outcome.place_factories()
     outcome.place_uses()
     outcome.place_edges()
     outcome.place_untyped()
     outcome.place_references()
+    outcome.place_entry_points()
     blocked, entries = outcome.findings()
     return Analysis(
         to_async=outcome.converted,
@@ -200,8 +220,12 @@ def _analyse(facts: Facts) -> Analysis:
         run_sites=_in_order(outcome.run),
         loop_sites=_in_order(outcome.loops),
         offload_sites=_in_order(outcome.offloaded),
-        factory_sites={site: facts.uses.factories[site].name for site in sorted(outcome.rewritten)},
+        factory_sites=outcome.factories(of_maker=False),
+        maker_calls=outcome.factories(of_maker=True),
         split_needed=dict(sorted(outcome.split.items())),
+        sync_tests=outcome.sync_tests(),
+        retyped_functions=outcome.retyped_functions(),
+        retyped_attributes=outcome.retyped_attributes(),
         sync_only=facts.sync_only,
         pinned=dict(sorted(facts.pinned.items())),
         in_event_loop=outcome.final.running - facts.pinned.keys(),
@@ -221,6 +245,8 @@ def _in_order(sites: Mapping[CallSite, str]) -> dict[CallSite, str]:
 
 
 Key = tuple[str, object]
+RETYPED = frozenset({names.SESSION, names.SESSIONMAKER, names.ENGINE, names.CONNECTION})
+"""The classes whose annotations change when the object becomes async."""
 
 
 class _Outcome:
@@ -241,16 +267,24 @@ class _Outcome:
         """With each, what stands for its finding: all that have the same key are covered by one entry."""
         self.causes: dict[CallSite, tuple[Blocked, Key]] = {}
         """The factories that stay sync."""
+        self.managers = self._find_managers()
         self.async_labels = self._async_labels()
         self.split = self._find_split()
         self.demanded, needed = self._find_demanded()
         self.rewritten = self._find_rewritten(needed)
+        self.sharing = {
+            name: min(places, key=lambda place: place.site)
+            for name, found in facts.shares.items()
+            if (places := [place for place in found if place.factories & self.rewritten])
+        }
+        """The code on the sync side that uses what a module makes and becomes async, with the first place."""
 
     # -- which side --------------------------------------------------------------------------------------------
 
     def _awaits(self, owner: FunctionInfo | ClassInfo | None) -> bool:
         """Tell whether the body of a function may have an ``await`` once the project is converted."""
-        if not isinstance(owner, FunctionInfo) or owner.name in self.facts.kept:
+        facts = self.facts
+        if not isinstance(owner, FunctionInfo) or owner.name in facts.kept or owner.name in facts.in_task:
             return False
         return owner.is_async or owner.name in self.converted or owner.name in self.facts.split_tasks
 
@@ -344,6 +378,19 @@ class _Outcome:
                 pending += [other for other in self.facts.dependents.get(site, ()) if other not in self.final.failed]
         return frozenset(found)
 
+    def factories(self, *, of_maker: bool) -> dict[CallSite, str]:
+        """Return the rewritten factories, or the calls of a session factory, which only its own rewrite changes."""
+        found = {site: self.facts.uses.factories[site].name for site in sorted(self.rewritten)}
+        return {site: name for site, name in found.items() if (name == names.SESSIONMAKER) == of_maker}
+
+    def place_shared(self) -> None:
+        """Record the code of the sync side that shares an engine or a session factory with async code."""
+        facts = self.facts
+        for name, place in self.sharing.items():
+            info = facts.symbols.functions.get(name)
+            code, _, key = self._finding(info, name, None, module=place.site.module)
+            self._record(Blocked(place.site, place.name, name, code, findings.SHARED), key)
+
     def place_factories(self) -> None:
         """Record the factories that stay sync although async code uses what they make, or what they are given."""
         facts = self.facts
@@ -351,7 +398,7 @@ class _Outcome:
             if site not in self.final.failed or factory.needs & self.final.failed:
                 continue  # it is as it has to be, or only fails with one that is reported
             is_cause = site in self.demanded
-            if is_cause and site in facts.failing:
+            if is_cause and site in facts.failing and factory.code.caller not in self.managers:
                 self._block_shared(factory, facts.failing[site])
             elif is_cause:
                 self._block(factory.code, factory.name, site, detail=findings.SESSION_FOR.format(self.demanded[site]))
@@ -372,32 +419,45 @@ class _Outcome:
 
     def place_uses(self) -> None:
         """Decide for each use whether it is awaited, run by something else, or left and why."""
-        facts = self.facts
-        for use in facts.uses.uses:
+        for use in self.facts.uses.uses:
             owner = use.code.owner
             if use.is_done or (use.place == "run_sync" and use.kind == "session"):
                 continue
             if use.kind == "session" and use.holder in self.split and not (use.needs and self._awaits(owner)):
                 self._block(use.code, use.target, use.site)
-                continue
-            if use.kind == "session" and use.needs & self.final.failed:
+            elif use.kind == "session" and use.needs & self.final.failed:
                 self._leave(use)
-                continue
-            if not self._gives_coroutine(use):
-                continue
-            if use.is_untold:
-                self._block(use.code, use.target, use.site, use=use, detail=findings.UNTOLD, fix=findings.ANNOTATE)
-                continue
-            is_generator = use.kind == "project" and facts.symbols.functions[use.target].is_generator
-            if is_generator:
-                self._block(use.code, use.target, use.site, use=use, detail=findings.ITERATED)
-            elif use.runner is not None:
-                self.run[use.site] = use.target
-            elif use.place == "body" and self._awaits(owner):
-                sites = self.loops if use.kind == "loop" else self.awaited if use.form == "await" else self.entered
-                sites[use.site] = use.target
-            else:
-                self._block(use.code, use.target, use.site, use=use)
+            elif self._gives_coroutine(use) and not self._block_special(use):
+                self._place_coroutine(use)
+
+    def _block_special(self, use: Use) -> bool:
+        """Record what an ``await`` would not make right wherever it is, and tell whether ``use`` is of that kind."""
+        facts = self.facts
+        if use.kind == "consumer":
+            code, reason, key = self._finding(use.code.owner, use.holder, use, module=use.code.module)
+            if code == "CV022":
+                code, reason, key = "CV030", findings.NEEDS_SYNC, ("", use.holder)
+            blocked = Blocked(use.site, use.target, use.holder, code, reason, use.within, fix=findings.GIVE_SYNC)
+            self._record(blocked, key)
+        elif facts.is_sync_test_call(use):
+            blocked = Blocked(use.site, use.target, use.holder, "CV054", findings.GIVEN_SYNC)
+            self._record(blocked, ("test", use.holder))
+        elif use.is_untold:
+            self._block(use.code, use.target, use.site, use=use, detail=findings.UNTOLD, fix=findings.ANNOTATE)
+        elif use.kind == "project" and facts.symbols.functions[use.target].is_generator:
+            self._block(use.code, use.target, use.site, use=use, detail=findings.ITERATED)
+        else:
+            return False
+        return True
+
+    def _place_coroutine(self, use: Use) -> None:
+        if use.runner is not None:
+            self.run[use.site] = use.target
+        elif use.place == "body" and self._awaits(use.code.owner):
+            sites = self.loops if use.kind == "loop" else self.awaited if use.form == "await" else self.entered
+            sites[use.site] = use.target
+        else:
+            self._block(use.code, use.target, use.site, use=use)
 
     def _gives_coroutine(self, use: Use) -> bool:
         """Tell whether what is called or entered is async once the project is converted."""
@@ -408,6 +468,8 @@ class _Outcome:
         if use.kind == "loop":
             # In a function that is ``async def`` already, it fails today.
             return use.holder in self.final.inside and use.holder not in self.facts.asynchronous
+        if use.kind == "consumer" and not use.needs and getattr(use.code.owner, "is_async", False):
+            return False  # it is given one that is async already
         return use.needs <= self.rewritten if use.needs else self._has_async_session(use.code.owner)
 
     def _passes_async_session(self, code: Site[libcst.Call], callee: str) -> bool:
@@ -448,34 +510,41 @@ class _Outcome:
     ) -> None:
         """Record a coroutine that is not awaited; without ``use``, the function around it is what counts."""
         within = None if use is None else use.within
-        found, reason, key = self._finding(code.owner, code.caller, use)
+        found, reason, key = self._finding(code.owner, code.caller, use, module=code.module)
         self._record(Blocked(site, target, code.caller, found, detail or reason, within=within, fix=fix), key)
 
-    def _finding(  # noqa: PLR0911
-        self, owner: FunctionInfo | ClassInfo | None, holder: str, use: Use | None
+    def _finding(  # noqa: C901, PLR0911
+        self, owner: FunctionInfo | ClassInfo | None, holder: str, use: Use | None, *, module: str
     ) -> tuple[str | None, str, Key]:
         """Return the code, the reason and the key of the finding for a coroutine in the code of ``holder``."""
         facts = self.facts
         is_function = isinstance(owner, FunctionInfo)
+        is_test = module in facts.test_modules
+        if holder in facts.in_task or holder in facts.split_tasks:
+            return None, findings.TASK, ("", holder)
         if is_function and holder in facts.excluded:
             return None, findings.EXCLUDED, ("", holder)
-        if is_function and holder in facts.tasks:
-            return None, findings.TASK, ("", holder)
         if use is not None and use.place != "body":
             code = "CV034" if use.consumer is not None else "CV030"
             return code, findings.PLACES[use.place], ("", holder)
-        if not is_function:
-            return "CV022", findings.OUTSIDE, ("holder", holder)
-        own = own_stay(facts, holder, facts.pinned)
-        stay = own if holder in facts.asynchronous else self.final.stays.get(holder)
+        own = own_stay(facts, holder, facts.pinned) if is_function else None
         if own is not None and own.kind == "context":
             return "CV030", own.detail, ("", holder)
         if holder in self.split:
             return "CV020", findings.PINNED.format(self.split[holder][1]), self._family_key("CV020", holder)
+        stay = own if holder in facts.asynchronous else self.final.stays.get(holder)
+        is_sync_test = is_test and (not is_function or (stay is not None and stay.kind in {"external", "sync"}))
+        if is_sync_test:
+            return "CV054", findings.OF_TEST, ("test", holder)
+        if holder in self.sharing:
+            return "CV020", findings.SHARED, ("own", holder)
+        if not is_function:
+            return "CV022", findings.OUTSIDE, ("holder", holder)
         if stay is None:
             return "CV022", findings.NOT_CONVERTED, ("holder", holder)
-        if stay.kind == "external":
-            return "CV031", findings.EXTERNAL, ("external", stay.function)
+        root = facts.sole_roots.get(holder, "") if own is not None else ""
+        if stay.kind == "external" or facts.kept.get(root) == EXTERNAL_OVERRIDE:
+            return "CV031", findings.EXTERNAL, ("external", stay.function if stay.kind == "external" else root)
         if own is None:
             reason = findings.FAMILY.format(stay.function, findings.describe(stay))
             return "CV022", reason, self._family_key("CV022", holder)
@@ -500,11 +569,10 @@ class _Outcome:
             code = calls[edge.node]
             site = CallSite(edge.module, *astuple(edge.span))
             if edge.callee not in self.converted:
-                if edge.kind in {"call", "unproven"} and self._passes_async_session(code, edge.callee):
-                    self._block(code, edge.callee, site, detail=findings.PASSES_ASYNC)
+                self._place_given(edge, code, site)
                 continue
             if edge.kind == "thread":
-                is_kept = code.caller in facts.kept or code.caller in facts.tasks or code.caller in facts.excluded
+                is_kept = code.caller in {*facts.kept, *facts.in_task, *facts.excluded}
                 if not is_kept and direct_offload(edge.node, code.scope, facts.symbols) == edge.callee:
                     self.offloaded[site] = edge.callee
                 else:
@@ -514,17 +582,35 @@ class _Outcome:
             elif edge.kind == "unproven" and edge.node not in settled:
                 if isinstance(edge.node.func, libcst.Call) and self._makes_manager(edge.node.func, code.scope):
                     continue  # the function is reported where ``contextmanager`` gets it
-                self._block(code, edge.callee, site, detail=self._why_hidden(edge.callee), fix=findings.AWAIT_HIDDEN)
+                detail, fix = self._why_hidden(edge.callee)
+                self._block(code, edge.callee, site, detail=detail, fix=fix)
         self._place_wrappers()
 
-    def _why_hidden(self, function: str) -> str:
-        """Return why a call that leads to a function does not prove that it gives its coroutine."""
+    def _place_given(self, edge: CallEdge, code: Site[libcst.Call], site: CallSite) -> None:
+        """Record a call of a function that is not converted, when it gets an async session."""
+        if edge.kind not in {"call", "unproven"}:
+            return
+        if self._passes_async_session(code, edge.callee):
+            self._block(code, edge.callee, site, detail=findings.PASSES_ASYNC)
+        elif self._tests_sync_code(code, edge.callee):
+            reason = findings.KEPT_SYNC.format(self.facts.pinned[edge.callee])
+            self._record(Blocked(site, edge.callee, edge.caller, "CV054", reason), ("test", edge.caller))
+
+    def _tests_sync_code(self, code: Site[libcst.Call], callee: str) -> bool:
+        """Tell whether a test gives an async session to code that stays sync, and that no other async code uses."""
+        facts = self.facts
+        is_test = code.module in facts.test_modules and facts.symbols.functions[callee].module not in facts.test_modules
+        is_sync = callee in facts.pinned and callee in facts.reaching and callee not in self.async_labels
+        return is_test and is_sync and code.node in facts.uses.async_calls and self._runs_async(code.owner)
+
+    def _why_hidden(self, function: str) -> tuple[str, str]:
+        """Return why a call that leads to a function does not prove that it gives its coroutine, and what to do."""
         symbols = self.facts.symbols
         info = symbols.functions[function]
         if info.class_name is not None and symbols.is_protocol(info.class_name):
-            return findings.OF_PROTOCOL.format(info.class_name)
+            return findings.OF_PROTOCOL.format(info.class_name), findings.AWAIT_PROTOCOL
         unknown = [f"`{name}`" for name in info.decorators if not is_transparent(name, symbols)]
-        return findings.HIDDEN.format(", ".join(unknown)) if unknown else findings.UNPROVEN
+        return findings.HIDDEN.format(", ".join(unknown)) if unknown else findings.UNPROVEN, findings.AWAIT_HIDDEN
 
     def place_untyped(self) -> None:
         """Record what functions await on an async object that only the calls of async code show them to have."""
@@ -556,53 +642,92 @@ class _Outcome:
                     func = site.node.func
                     is_given = isinstance(func, libcst.Name) and func.value in given - site.scope.bindings.keys()
                     if is_given and site.node not in facts.graph.code.awaited:
-                        self._block(site, function, _at(facts, site), detail=findings.DECORATED)
+                        self._block(
+                            site,
+                            function,
+                            _at(facts, site),
+                            detail=findings.DECORATED,
+                            fix=findings.AWAIT_IN_WRAPPER,
+                        )
 
     def place_references(self) -> None:
         """Record the converted functions that are passed on or kept in a table, where nothing says who calls them."""
-        facts, symbols = self.facts, self.facts.symbols
+        facts = self.facts
         in_threads = {(edge.node, edge.callee) for edge in facts.graph.edges if edge.kind in {"thread", "run_sync"}}
-        called = {
-            facts.families.of(use.target)[0]
-            for use in facts.uses.uses
-            if use.kind == "project" and self._awaits(use.code.owner) and use.holder != use.target
-        }
-        unproven = {
-            facts.families.of(edge.callee)[0]
-            for edge in facts.graph.edges
-            if edge.kind == "unproven" and edge.caller != edge.callee
-        }
-        called |= unproven
+        called = self._called_families()
         given = set(facts.more.values())
         seen: set[str] = set()
         for reference in facts.graph.references:
             function = reference.function
             if function not in self.converted or (reference.receiver, function) in in_threads:
                 continue
-            if function in given and reference.use == "value":
-                continue  # a fixture gives it to the calls that are known
-            site = CallSite(reference.module, *astuple(reference.span))
-            scope = symbols.scope_named(reference.holder, reference.module)
-            if consumer_of(reference, symbols) is not None:
-                self._record(Blocked(site, function, reference.holder, "CV030", CALLBACK), ("", reference.holder))
-            elif self._is_managed(reference, scope):
-                key = ("holder", reference.holder)
-                self._record(Blocked(site, function, reference.holder, "CV022", findings.MANAGED), key)
-            elif self._is_unrooted(function) and function not in seen:
+            # A fixture gives its closure to the calls that are known.
+            if (function in given and reference.use == "value") or self._place_passed(reference):
+                continue
+            if self._is_unrooted(function) and function not in seen:
                 seen.add(function)
                 is_called = facts.families.of(function)[0] in called
                 code, reason = ("CV011", findings.PASSED_ON) if is_called else ("CV022", findings.IN_TABLE)
-                self._record(Blocked(site, function, reference.holder, code, reason), ("value", function))
+                blocked = Blocked(_place_of(reference), function, reference.holder, code, reason)
+                self._record(blocked, ("value", function))
         for name in sorted(self.converted - seen):
-            info = symbols.functions[name]
-            is_open = facts.families.of(name)[0] in called or facts.uses.decorators.give_coroutine(info)
-            # A fixture outside the tests is a registration that was not followed.
-            if self._is_unrooted(name) and not is_open and info.pytest_role is None:
-                unknown = [found for found in info.decorators if not is_transparent(found, symbols)]
-                # What a decorator of the project does with it is known.
-                if len(unknown) > (name in facts.graph.wrappers):
-                    site = CallSite(info.module, *astuple(info.span))
-                    self._record(Blocked(site, name, name, "CV022", findings.UNDER_DECORATOR), ("value", name))
+            self._place_decorated(name, called)
+
+    def _called_families(self) -> set[str]:
+        """Return the families, by their first member, of the functions that something in sight calls."""
+        facts = self.facts
+        called = {
+            facts.families.of(use.target)[0]
+            for use in facts.uses.uses
+            if use.kind == "project" and self._awaits(use.code.owner) and use.holder != use.target
+        }
+        return called | {
+            facts.families.of(edge.callee)[0]
+            for edge in facts.graph.edges
+            if edge.kind == "unproven" and edge.caller != edge.callee
+        }
+
+    def _place_passed(self, reference: ValueReference) -> bool:
+        """Record a function where it is given to what is known, and tell whether that is so."""
+        facts, function, holder = self.facts, reference.function, reference.holder
+        scope = facts.symbols.scope_named(holder, reference.module)
+        site = _place_of(reference)
+        if holder in facts.in_task or holder in facts.excluded:
+            self._record(Blocked(site, function, holder, None, findings.TASK), ("", holder))
+        elif consumer_of(reference, facts.symbols) is not None:
+            self._record(Blocked(site, function, holder, "CV030", CALLBACK), ("", holder))
+        elif self._is_managed(reference, scope):
+            self._record(Blocked(site, function, holder, "CV022", findings.MANAGED), ("holder", holder))
+        else:
+            return False
+        return True
+
+    def _place_decorated(self, name: str, called: set[str]) -> None:
+        """Record a function that only its decorator may call."""
+        facts, info = self.facts, self.facts.symbols.functions[name]
+        is_open = facts.families.of(name)[0] in called or facts.uses.decorators.give_coroutine(info)
+        # A fixture outside the tests is a registration that was not followed.
+        if not self._is_unrooted(name) or is_open or info.pytest_role is not None:
+            return
+        unknown = [found for found in info.decorators if not is_transparent(found, facts.symbols)]
+        # What a decorator of the project does with it is known.
+        if len(unknown) > (name in facts.graph.wrappers):
+            site = CallSite(info.module, *astuple(info.span))
+            self._record(Blocked(site, name, name, "CV022", findings.UNDER_DECORATOR), ("value", name))
+
+    def place_entry_points(self) -> None:
+        """Record the converted functions that a script or entry point of the project starts."""
+        symbols = self.facts.symbols
+        for entry_point in self.facts.config.entry_points:
+            module, _, path = entry_point.partition(":")
+            if module not in symbols.module_scopes or not all(part.isidentifier() for part in path.split(".")):
+                continue
+            name = symbols.resolve(libcst.parse_expression(path), symbols.module_scopes[module])
+            if name in self.converted and name not in self.facts.roots.async_roots:
+                info = symbols.functions[name]
+                site = CallSite(info.module, *astuple(info.span))
+                fix = findings.RUN.format(info.node.name.value)
+                self._record(Blocked(site, name, name, "CV022", findings.ENTRY_POINT, fix=fix), ("script", name))
 
     def _is_unrooted(self, function: str) -> bool:
         return function not in self.facts.roots.async_roots and function not in self.facts.forced
@@ -626,8 +751,32 @@ class _Outcome:
 
     # -- findings ----------------------------------------------------------------------------------------------
 
+    def _find_managers(self) -> dict[str, CallSite]:
+        """Return the context managers of the project that make a session, with their place."""
+        facts, functions = self.facts, self.facts.symbols.functions
+        makes = {factory.code.caller for factory in facts.uses.factories.values()}
+        return {
+            name: CallSite(functions[name].module, *astuple(functions[name].span))
+            for name, reason in facts.sync_only.items()
+            if reason == GENERATOR and name in makes and names.CONTEXT_MANAGER in functions[name].decorators
+        }
+
+    def _join_managers(self) -> None:
+        """Make one finding of a context manager of the project and of all that is done with its session."""
+        facts, managers = self.facts, self.managers
+        for key, (item, group) in list(self.blocked.items()):
+            holder = item.holder
+            if item.cause is not None and item.cause in facts.uses.factories:
+                holder = facts.uses.factories[item.cause].code.caller
+            if holder not in managers or item.code != "CV030" or item.within is not None:
+                continue
+            self.blocked[key] = replace(item, cause=managers[holder], reason=findings.MANAGES), group
+            whole = Blocked(managers[holder], holder, holder, "CV030", findings.MANAGES, fix=findings.MANAGE_ASYNC)
+            self._record(whole, group)
+
     def findings(self) -> tuple[tuple[Blocked, ...], tuple[Entry, ...]]:
         """Return what is not awaited, each with the entry that covers it, and all entries."""
+        self._join_managers()
         report = findings.Findings(self.facts)
         by_key: dict[Key, list[Blocked]] = {}
         for blocked, key in self.blocked.values():
@@ -637,20 +786,112 @@ class _Outcome:
             by_key.setdefault(self._family_key("CV020", name), [])
         for name in self._reaching_from_outside() - self.split.keys():
             by_key.setdefault(("external", name), [])
-        made = {key: report.entry_for(key, sorted(items, key=_place), self.split) for key, items in by_key.items()}
-        blocked = [replace(item, entry=made.get(key)) for item, key in self.blocked.values()]
-        others = (*report.unfollowed(), *report.missing_parameters())
+        made = {}
+        for key, items in by_key.items():
+            path: list[str] = []
+            if key[0] == "external":
+                path, items = self._behind(str(key[1]), items)  # noqa: PLW2901
+            made[key] = report.entry_for(key, sorted(items, key=_place), self.split, path)
+        blocked = [
+            replace(item, entry=made.get(key) if item.cause is None else None) for item, key in self.blocked.values()
+        ]
+        others = (*report.unfollowed(), *report.missing_parameters(), *report.unfit())
         return tuple(sorted(blocked, key=_place)), tuple(sorted({*made.values(), *others}))
+
+    def _behind(self, method: str, items: list[Blocked]) -> tuple[list[str], list[Blocked]]:
+        """
+        Return the functions through which a method that a library calls reaches a coroutine, and what it calls there.
+
+        That is none for a coroutine that the method, or one of its family, calls itself.
+        """
+        own = [item for item in items if item.holder in self.facts.families.of(method)]
+        if own:
+            return [], items
+        by_holder: dict[str, list[Blocked]] = {}
+        for item, _ in self.blocked.values():
+            by_holder.setdefault(item.holder, []).append(item)
+        before: dict[str, str] = {method: ""}
+        level = [method]
+        while level:
+            following: list[str] = []
+            for name in level:
+                for callee in sorted(set(self.facts.called.get(name, ())) - before.keys()):
+                    before[callee] = name
+                    following.append(callee)
+                    if callee in by_holder:
+                        path = [callee]
+                        while (caller := before[path[-1]]) != method:
+                            path.append(caller)
+                        return path[::-1], items or by_holder[callee]
+            level = following
+        return [], items
 
     def _reaching_from_outside(self) -> set[str]:
         """Return the methods a library calls that lead to a coroutine through functions they keep sync."""
         facts = self.facts
-        external = {name for name in facts.kept if (stay := own_stay(facts, name, {})) and stay.kind == "external"}
+        external = {
+            name
+            for name in facts.kept
+            if (stay := own_stay(facts, name, {})) is not None
+            and stay.kind == "external"
+            and facts.symbols.functions[name].module not in facts.test_modules
+        }
         return {edge.caller for edge in facts.graph.edges if edge.caller in external and edge.callee in self.wanted}
+
+    def sync_tests(self) -> dict[str, tuple[str, ...]]:
+        """Return the tests that are reported because they stay sync, with what they use."""
+        found: dict[str, set[str]] = {}
+        for item, _ in self.blocked.values():
+            if item.code == "CV054":
+                found.setdefault(item.holder, set()).add(item.target)
+        return {name: tuple(sorted(targets)) for name, targets in sorted(found.items())}
+
+    # -- annotations -------------------------------------------------------------------------------------------
+
+    def retyped_functions(self) -> dict[str, tuple[str, ...]]:
+        """Return the functions that are not converted and have an async object, with the annotations that name it."""
+        facts, symbols = self.facts, self.facts.symbols
+        found: dict[str, set[str]] = {}
+        in_loop = self.final.running - facts.pinned.keys() - self.converted - facts.asynchronous
+        for name in in_loop:
+            for parameter in symbols.functions[name].parameters:
+                if parameter.annotation in RETYPED:
+                    found.setdefault(name, set()).add(parameter.name)
+        for site in facts.makers & self.rewritten:
+            owner = facts.uses.factories[site].code.owner
+            if isinstance(owner, FunctionInfo) and owner.name not in self.converted and owner.node.returns is not None:
+                found.setdefault(owner.name, set()).add("return")
+        return {name: tuple(sorted(own)) for name, own in sorted(found.items()) if name not in facts.asynchronous}
+
+    def retyped_attributes(self) -> dict[str, tuple[str, ...]]:
+        """Return the annotated attributes that hold an async object, for the classes that code in the loop uses."""
+        facts, symbols = self.facts, self.facts.symbols
+        in_loop = [symbols.functions[name] for name in self.final.running - facts.pinned.keys()]
+        used = {
+            cls for info in in_loop for cls in (info.class_name, *info.local_types.values()) if cls in symbols.classes
+        }
+        used |= {base for cls in used for base in symbols.order_behind(cls or "") if base in symbols.classes}
+        found = {}
+        for cls in sorted(filter(None, used)):
+            info = symbols.classes[cls]
+            attributes = [name for name, type_ in info.annotations.items() if type_ in RETYPED]
+            kept = tuple(name for name in sorted(attributes) if not self._holds_sync(cls, name))
+            if kept:
+                found[cls] = kept
+        return found
+
+    def _holds_sync(self, cls: str, attribute: str) -> bool:
+        """Tell whether an attribute of the objects of a class is, or may be, given a sync session."""
+        value = self.facts.symbols.origins.attribute(cls, attribute)
+        return value.state != State.ASYNC or not self.facts.uses.sites_of(value).isdisjoint(self.final.failed)
 
 
 def _at(facts: Facts, site: Site[libcst.Call]) -> CallSite:
     return CallSite(site.module, *astuple(facts.symbols.span_of(site.module, site.node)))
+
+
+def _place_of(reference: ValueReference) -> CallSite:
+    return CallSite(reference.module, *astuple(reference.span))
 
 
 def _place(blocked: Blocked) -> tuple[CallSite, str]:

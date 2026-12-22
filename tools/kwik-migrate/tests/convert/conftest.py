@@ -15,6 +15,8 @@ from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.resolve import Resolved, Unresolved, resolve_call
 from kwik_migrate.convert.roots import Roots, find_roots
 from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
+from kwik_migrate.convert.untyped import awaitable_name
+from kwik_migrate.convert.values import State
 from kwik_migrate.index import ProjectIndex
 
 from tests.conftest import write
@@ -162,11 +164,15 @@ def check_invariants(a: Analysis) -> None:
             assert not any(isinstance(node, libcst.Lambda | libcst.GeneratorExp) for node in site.within), place
             assert site.node not in graph.code.awaited, place
     # Each call of a coroutine is awaited, run by something else, or covered by one entry.
+    rewritten = a.factory_sites.keys() | a.maker_calls.keys()
+    causes = {item.site for item in a.blocked if item.cause is None}
     by_place: dict[CallSite, list[str | None]] = {}
     for item in a.blocked:
         by_place.setdefault(item.site, []).append(item.code)
-        assert (item.entry in a.entries) == (item.code in {"CV011", "CV020", "CV022", "CV031"}), item
-        assert item.code is not None or item.holder in {*a.excluded, *a.tasks}, item
+        assert item.cause is None or item.cause in causes, item
+        is_made_here = item.code in {"CV011", "CV020", "CV022", "CV031", "CV054"} and item.cause is None
+        assert (item.entry in a.entries) == is_made_here, item
+        assert item.code is not None or item.holder in a.excluded or item.holder.partition(".<locals>")[0] in a.tasks
     for site in graph.code.calls:
         found = resolve_call(
             site.node, module=site.module, function=site.owner, symbols=symbols, manifest=symbols.manifest
@@ -181,9 +187,10 @@ def check_invariants(a: Analysis) -> None:
         elif place in a.await_sites or place in a.enter_sites:
             # The session of an ``await`` is async: the factories it comes from are rewritten.
             needs = {CallSite(item.module, *astuple(item.span)) for item in found.conditions}
-            assert needs <= a.factory_sites.keys(), place
-    for place in a.factory_sites:
-        assert a.facts.uses.factories[place].needs <= a.factory_sites.keys(), place
+            assert needs <= rewritten, place
+    for place in rewritten:
+        assert a.facts.uses.factories[place].needs <= rewritten, place
+    _check_origins(a, {*a.await_sites, *a.enter_sites, *a.run_sites, *by_place}, rewritten)
     # Methods that override each other are converted together.
     for method, others in graph.overrides.items():
         family = [name for name in (method, *others) if not symbols.functions[name].is_async]
@@ -193,3 +200,23 @@ def check_invariants(a: Analysis) -> None:
     assert not callers & a.split_needed.keys()
     assert a.forced <= a.to_async
     assert not a.to_async & (a.pinned.keys() | a.sync_only.keys() | a.tasks.keys() | a.excluded)
+
+
+def _check_origins(a: Analysis, known: set[CallSite], rewritten: set[CallSite]) -> None:
+    """Assert that nothing is silent about a method that is awaited, of an object that comes from an async one."""
+    symbols, graph = a.facts.symbols, a.facts.graph
+    for site in graph.code.calls:
+        func = site.node.func
+        if site.is_quoted or site.node in graph.code.awaited or not isinstance(func, libcst.Attribute):
+            continue
+        value = symbols.origins.value(func.value, site.scope)
+        name = awaitable_name(func.attr.value, value.kind, symbols, is_entered=False)
+        if value.state != State.ASYNC or name is None or site.node in a.facts.uses.in_run_sync:
+            continue
+        needs = a.facts.uses.sites_of(value)
+        awaits = isinstance(site.owner, FunctionInfo) and (site.owner.is_async or site.owner.name in a.to_async)
+        is_async = (
+            needs <= rewritten if needs else site.caller in a.in_event_loop or (awaits and site.caller not in a.pinned)
+        )
+        if is_async and site.caller not in a.excluded:
+            assert CallSite(site.module, *astuple(symbols.span_of(site.module, site.node))) in known, site.node

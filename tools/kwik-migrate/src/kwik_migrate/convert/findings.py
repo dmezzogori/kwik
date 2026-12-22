@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.uses import CallSite
     from kwik_migrate.report import Entry
 
-MADE_HERE = frozenset({"CV011", "CV020", "CV022", "CV031"})
+MADE_HERE = frozenset({"CV011", "CV020", "CV022", "CV031", "CV054"})
 """The codes whose entries are made with the analysis, for what is not awaited."""
 
 EXCLUDED = "in a function that works on a sync connection"
@@ -30,6 +30,13 @@ PLACES = {
 }
 OUTSIDE = "outside any function, where nothing can await"
 NOT_CONVERTED = "in a function that stays sync"
+OF_TEST = "in a test that stays sync"
+KEPT_SYNC = "it stays sync for `{}`, and is given an async session"
+GIVEN_SYNC = "it is given a sync session, and becomes a coroutine that needs an async one"
+SHARED = "it is on the side of code that stays sync, and async code uses the same engine or session factory"
+NEEDS_SYNC = "it needs a sync engine, connection or session, and gets an async one"
+MANAGES = "it is a context manager that makes a sync session, which async code would have to be able to await"
+ENTRY_POINT = "`pyproject.toml` names it as a script or entry point, which calls it without awaiting it"
 KEPT = "in a function that the `keep_sync` setting keeps sync"
 PINNED = "in a function kept sync for `{}`"
 FAMILY = "in a method that stays sync with `{}`, {}"
@@ -59,12 +66,19 @@ KINDS = {
     "excluded": "which works on a sync connection",
 }
 
-RUN_MAIN = "start it with `runner.script(main)`"
+RUN = "start it with `runner.script({})`"
 AWAIT_IT = "await it in the event loop, or add the function that calls it to `async_roots`"
 ANNOTATE = "annotate the object with its async class, as in `db: AsyncSession`, and convert again"
+AWAIT_PROTOCOL = "await the call, and make the method a coroutine in every class that takes the place of the protocol"
 AWAIT_HIDDEN = "await the call, once what is between it and the function gives the coroutine"
 ADD_ROOT = "add it to `async_roots` when what calls it awaits it"
 SPLIT = "split it by hand: an async version for the first and a sync one for the second"
+OWN_SYNC = "give it a sync engine or session of its own"
+FIX_TEST = "make the test async, with the fixtures of kwik, or test a function that stays sync with `sync_session`"
+GIVE_SYNC = "call it through `run_sync`: `await connection.run_sync(...)`, or `await session.run_sync(...)`"
+MANAGE_ASYNC = "make it an `@asynccontextmanager`, or use `kwik.database.async_session_scope`"
+AWAIT_IN_WRAPPER = "add an `async def` wrapper that awaits it, chosen with `inspect.iscoroutinefunction`"
+UNFIT = "give it another name, or make it a coroutine"
 SPLIT_FACTORY = "make a sync one of its own for the code that stays sync"
 BRIDGE = "run the coroutine through `kwik.bridge`, or keep a sync version of what it needs"
 FOLLOW = "check by hand what it runs, or add that function to `async_roots`"
@@ -97,22 +111,41 @@ class Findings:
         info = self._facts.symbols.functions[function]
         return self._entry(code, info.module, info.span.line, message, fix)
 
-    def entry_for(
-        self, key: tuple[str, object], items: Sequence[Blocked], split: Mapping[str, tuple[str, str]]
+    def entry_for(  # noqa: PLR0911
+        self,
+        key: tuple[str, object],
+        items: Sequence[Blocked],
+        split: Mapping[str, tuple[str, str]],
+        path: Sequence[str],
     ) -> Entry:
-        """Return the entry that covers ``items``, which all have ``key``; ``split`` has the functions to split."""
+        """
+        Return the entry that covers ``items``, which all have ``key``.
+
+        ``split`` has the functions to split. ``path`` has the functions through which a method that a library calls
+        reaches the coroutine of ``items``.
+        """
         kind, subject = key
         if kind == "CV020":
             return self._split(subject if isinstance(subject, tuple) else (), split)
         if kind == "external":
-            return self._external(str(subject), items)
+            return self._external(str(subject), items, path)
         first = next((item for item in items if item.cause is None), items[0])
-        if kind == "factory":
-            message = f"`{first.target}` stays sync: {first.reason}"
-            return self._entry("CV020", first.site.module, first.site.line, message, SPLIT_FACTORY)
-        if kind == "value":
-            message = f"`{first.target}` becomes a coroutine, and in `{first.holder}` {first.reason}"
-            return self._entry(first.code or "", first.site.module, first.site.line, message, ADD_ROOT)
+        targets = _names([item.target for item in items])
+        place = (first.site.module, first.site.line)
+        match kind:
+            case "factory":
+                return self._entry("CV020", *place, f"`{first.target}` stays sync: {first.reason}", SPLIT_FACTORY)
+            case "own":
+                return self._entry("CV020", *place, f"`{first.holder}` uses {targets}: {SHARED}", OWN_SYNC)
+            case "test":
+                message = f"`{first.holder}` uses {targets}, which becomes async: {first.reason}"
+                return self._entry("CV054", *place, message, FIX_TEST)
+            case "script":
+                message = f"`{first.target}` becomes a coroutine, and {first.reason}"
+                return self._entry("CV022", *place, message, first.fix or "")
+            case "value":
+                message = f"`{first.target}` becomes a coroutine, and in `{first.holder}` {first.reason}"
+                return self._entry(first.code or "", *place, message, ADD_ROOT)
         return self._caller(first, items)
 
     def _split(self, functions: Sequence[str], split: Mapping[str, tuple[str, str]]) -> Entry:
@@ -126,12 +159,12 @@ class Findings:
             message += f"; the same goes for {_names(others)}, which it overrides or is overridden by"
         return self._at_function("CV020", first, message, SPLIT)
 
-    def _external(self, method: str, items: Sequence[Blocked]) -> Entry:
+    def _external(self, method: str, items: Sequence[Blocked], path: Sequence[str]) -> Entry:
         message = f"`{method}` is called by a library, which does not await it, and reaches a coroutine"
         if items:
             message += f": {_names([item.target for item in items])}"
-        if others := sorted({item.holder for item in items} - {method}):
-            message += f", in {_names(others)}"
+        if path:
+            message += f", through {_names(path)}"
         return self._at_function("CV031", method, message, BRIDGE)
 
     def _caller(self, first: Blocked, items: Sequence[Blocked]) -> Entry:
@@ -140,7 +173,10 @@ class Findings:
         others = sorted({item.holder for item in items} - {first.holder})
         if others:
             message += f"; also {_names(others)}"
-        fix = first.fix or (RUN_MAIN if self._is_in_main(first.site) else AWAIT_IT)
+        fix = first.fix or AWAIT_IT
+        if first.fix is None and self._is_in_main(first.site):
+            started = next((item.target for item in items if item.target in self._facts.symbols.functions), "main")
+            fix = RUN.format(started.rpartition(".")[2])
         return self._entry("CV022", first.site.module, first.site.line, message, fix)
 
     def _is_in_main(self, site: CallSite) -> bool:
@@ -159,6 +195,13 @@ class Findings:
             lacking = _names(item.parameters)
             message = f"`{item.function}` overrides `{item.overridden}` without {lacking}, which 2.0 passes to it"
             yield self._at_function("CV026", item.function, message, f"add {lacking} to its parameters")
+
+    def unfit(self) -> Iterator[Entry]:
+        """Yield an entry for each method that kwik awaits and that cannot be a coroutine."""
+        for item in self._facts.unfit:
+            message = f"`{item.function}` takes the place of `{item.overridden}`, which kwik awaits in 2.0, and "
+            message += "it" if item.member == item.function else f"`{item.member}`, of its family,"
+            yield self._at_function("CV031", item.function, f"{message} is a generator or a property", UNFIT)
 
     def unfollowed(self) -> Iterator[Entry]:
         """Yield an entry for each registration that did not lead to a function."""

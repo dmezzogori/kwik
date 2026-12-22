@@ -116,6 +116,11 @@ class Value:
         return self if kind is None or kind == self.kind or self.state < State.ASYNC else replace(self, kind=kind)
 
 
+def has_async(value: Value) -> bool:
+    """Tell whether a value is an async session, engine or connection, or an object made with one."""
+    return value.state == State.ASYNC or any(has_async(inner) for _, inner in value.given or ())
+
+
 NONE = Value(State.NONE, Holds.NONE)
 LITERAL_NONE = Value(State.NONE)
 """The literal None: it is no session, and an object made with it holds none because of it."""

@@ -65,6 +65,7 @@ class UntypedReader:
         self._symbols = symbols
         self._failed = failed
         self._uses = uses
+        self._overrides = graph.overrides
         self._callees: dict[libcst.CSTNode, list[str]] = {}
         for edge in graph.edges:
             if edge.kind in {"call", "unproven"}:
@@ -98,7 +99,9 @@ class UntypedReader:
     def _passed(self, scope: Scope, given: Given) -> Iterator[tuple[RawFunction, Given]]:
         """Yield the functions that the code of a function gives async objects to, with what they are given."""
         for site in self._calls.get(scope, ()):
-            for callee in self._callees.get(site.node, ()):
+            callees = self._callees.get(site.node, ())
+            # The object may be of a class that overrides the method.
+            for callee in dict.fromkeys(name for one in callees for name in (one, *self._overrides.get(one, ()))):
                 for function in self._symbols.definitions_of(callee, rebound=True):
                     values = self._symbols.origins.passed(function, site.node, scope, given)
                     bare = ((name, self._bare(value)) for name, value in values)

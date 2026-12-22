@@ -11,6 +11,8 @@ from kwik_migrate.convert import tasks
 from kwik_migrate.convert.analysis import Analysis, CallSite, extend_with_fixtures
 from kwik_migrate.convert.tasks import Task
 
+from tests.conftest import write
+
 from .conftest import FIXTURES, analyse_, analyse_backwards, check_invariants, last_call, project
 
 
@@ -86,7 +88,7 @@ ROUTE = "@router.get('/')\ndef route(session: Session, ctx: Context):\n    "
 
 def source_analysis(tmp_path: Path, source: str, **files: str) -> Analysis:
     """Analyse a module ``app.m`` with the usual imports before ``source``; ``app.kept`` stays sync."""
-    (tmp_path / "pyproject.toml").write_text('[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n', encoding="utf-8")
+    write(tmp_path / "pyproject.toml", '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n')
     others = {f"src/app/{name}.py": HEADER + text for name, text in files.items()}
     a = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": HEADER + source, **others}))
     check_invariants(a)
@@ -274,21 +276,45 @@ def test_the_factories_of_a_session_are_rewritten_with_it(tmp_path: Path) -> Non
     """Those that nothing async needs are not."""
     a = source_analysis(tmp_path, f"{USES_DB}other = create_engine(2)\n")
     assert (names(a), awaited(a)) == ({"get_db", "route"}, ["db.close()", "db.flush()"])
-    assert factories(a) == ["create_engine(1)", "create_session_factory(engine)", "Local()"]
+    assert factories(a) == ["create_engine(1)", "create_session_factory(engine)"]
+    # A call of a session factory is not edited: what it calls is.
+    assert [text_at(a, site) for site in a.maker_calls] == ["Local()"]
 
 
-def test_a_factory_that_a_sync_root_needs(tmp_path: Path) -> None:
-    """All that depends on it stays sync, which is reported once, where it is made."""
-    kept = "from app.m import Local\ndef report():\n    with Local() as s:\n        s.flush()\n"
+def test_a_factory_that_a_sync_root_shares(tmp_path: Path) -> None:
+    """Async code wins: each function of the sync side that uses it needs one of its own."""
+    kept = (
+        "from app.m import Local, engine\ndef report():\n    with Local() as s:\n        s.flush()\n        s.flush()\n"
+        "def other():\n    return helper()\ndef helper():\n    return Session(engine)\n"
+    )
     a = source_analysis(tmp_path, USES_DB, kept=kept)
-    assert (a.to_async, a.await_sites, a.factory_sites) == (frozenset(), {}, {})
-    assert codes(a) == ["CV020"]
-    assert "app.kept.report" in a.entries[0].message
-    assert "app.m.get_db" in a.entries[0].message
-    assert {item.entry for item in a.blocked} == set(a.entries)
+    assert names(a) == {"get_db", "route"}
+    assert factories(a) == ["create_engine(1)", "create_session_factory(engine)"]
+    assert codes(a) == ["CV020", "CV020"]
+    assert [("app.kept.report" in e.message, "app.kept.helper" in e.message) for e in a.entries] == [
+        (True, False),
+        (False, True),
+    ]
+    assert all("sync engine or session of its own" in (e.fix or "") for e in a.entries)
     # A name that is passed on, as to ``Depends``, reads nothing.
     a = source_analysis(tmp_path, USES_DB, kept="from app.m import get_db\ndef report():\n    return Depends(get_db)\n")
-    assert names(a) == {"get_db", "route"}
+    assert (names(a), a.entries) == ({"get_db", "route"}, ())
+
+
+def test_a_factory_in_a_module_that_stays_sync(tmp_path: Path) -> None:
+    """The setting covers it too, so what async code makes with it stays sync."""
+    source = f"from app.kept import engine\n{ROUTE}return create_session(engine).scalar(1)\n"
+    a = source_analysis(tmp_path, source, kept="engine = create_engine(1)\n")
+    assert (a.to_async, factories(a), codes(a)) == (frozenset(), [], ["CV020"])
+    assert a.entries[0].path.name == "kept.py"
+
+
+def test_a_maker_on_the_side_of_a_sync_root(tmp_path: Path) -> None:
+    """Its sessions stay sync for async code too, which is one finding."""
+    source = f"def new() -> Session:\n    return create_session(1)\n{ROUTE}return new().scalar(1)\n"
+    a = source_analysis(tmp_path, source, kept="from app.m import new\ndef report():\n    new().flush()\n")
+    assert (a.to_async, factories(a), codes(a)) == (frozenset(), [], ["CV020"])
+    assert blocked(a) == [("create_session(1)", "CV020"), ("new().scalar(1)", "CV020")]
 
 
 @pytest.mark.parametrize(
@@ -312,7 +338,7 @@ def test_a_factory_that_a_sync_root_needs(tmp_path: Path) -> None:
                 "def new() -> Session:\n    with work() as s:\n        return s\n"
             ),
             False,
-            [("create_session(engine)", "CV030")],
+            [("def work():", "CV030"), ("create_session(engine)", "CV030")],
         ),
     ],
 )
@@ -371,9 +397,10 @@ def test_a_test_is_no_reason_to_split(tmp_path: Path) -> None:
         "from app.m import read\nfrom sqlalchemy.orm import Session\ndef test_x(session: Session):\n    read(session)\n"
     )
     files = {"tests/test_m.py": test, "src/app/m.py": HEADER + READ, "src/app/kept.py": HEADER + KEPT_READ}
-    (tmp_path / "pyproject.toml").write_text('[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n', encoding="utf-8")
+    write(tmp_path / "pyproject.toml", '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n')
     a = analyse_(tmp_path, project(tmp_path, files))
-    assert (a.to_async, a.split_needed, a.entries) == (frozenset(), {}, ())
+    assert (a.to_async, a.split_needed, codes(a)) == (frozenset(), {}, ["CV054"])
+    assert a.sync_tests == {"tests.test_m.test_x": ("app.m.read",)}
 
 
 def test_the_code_of_a_module_that_stays_sync(tmp_path: Path) -> None:
@@ -618,7 +645,7 @@ def test_the_fix_of_a_main_block(tmp_path: Path) -> None:
         tmp_path, f"{LOAD}if __name__ == '__main__':\n    load()\n", other="from app.m import load\nload()\n"
     )
     fixes = {e.path.name: e.fix or "" for e in a.entries}
-    assert "runner.script(main)" in fixes["m.py"]
+    assert "runner.script(load)" in fixes["m.py"]
     assert "runner.script" not in fixes["other.py"]
 
 
@@ -790,6 +817,11 @@ def test_an_object_that_may_be_a_session(tmp_path: Path) -> None:
             "K(session).go()",
             {"K.go": ["self.db.get(1, 2)"]},
         ),
+        (
+            "class A:\n    def go(self, db): ...\nclass B(A):\n    def go(self, db):\n        db.flush()\n",
+            "a: A = made()\n    a.go(session)",
+            {"B.go": ["db.flush()"]},
+        ),
         # A converted function has the same problem.
         (f"def helper(db):\n    {KWIK}\n    db.flush()\n", "helper(session)", {"helper": ["db.flush()"]}),
         ("def helper(db):\n    db.add(1)\n    db.other()\n", "helper(session)", {}),
@@ -926,3 +958,259 @@ def test_a_cached_function_is_not_converted(tmp_path: Path, decorator: str) -> N
     """The cache would keep a coroutine, which can be awaited once."""
     a = source_analysis(tmp_path, f"{LOAD}@{decorator}\ndef f():\n    return load()\ndef g():\n    return f()\n")
     assert (names(a), blocked(a)) == ({"load"}, [("load()", "CV030")])
+
+
+# -- tests that stay sync --------------------------------------------------------------------------------------
+
+
+UNITTEST = "import unittest\nclass TestX(unittest.TestCase):\n    def test_a(self):\n        {}\n"
+IN_TESTS = (
+    "import sqlalchemy\nfrom app.m import Local, app_load, read\nfrom sqlalchemy.orm import Session\n"
+    "eng = sqlalchemy.create_engine('x')\n"
+)
+APP = f"{USES_DB}{READ}def app_load():\n    return {KWIK}\n{ROUTE}return read(session), app_load()\n"
+
+
+@pytest.mark.parametrize(
+    ("test", "name", "uses"),
+    [
+        (UNITTEST.format("app_load()"), "TestX.test_a", ("app.m.app_load",)),
+        (UNITTEST.format("read(Session(eng))"), "TestX.test_a", ("app.m.read",)),
+        (UNITTEST.format("Local().flush()"), "TestX.test_a", ("app.m.Local", "sqlalchemy.orm.sessionmaker")),
+        ("def test_a():\n    read(Session(eng))\n", "test_a", ("app.m.read",)),
+        (
+            "def helper(s):\n    return read(s)\ndef test_a(sync_session):\n    read(sync_session)\n",
+            "test_a",
+            ("app.m.read",),
+        ),
+        ("app_load()\ndef test_a(): ...\n", "", ("app.m.app_load",)),
+    ],
+)
+def test_a_test_does_not_keep_the_application_sync(tmp_path: Path, test: str, name: str, uses: tuple[str, ...]) -> None:
+    """The application is converted as if the test were not there, and the test is reported."""
+    files = {"src/app/m.py": HEADER + APP, "tests/test_m.py": IN_TESTS + test}
+    a = analyse_(tmp_path, project(tmp_path, files))
+    check_invariants(a)
+    alone = source_analysis(tmp_path / "alone", APP)
+    assert {name for name in a.to_async if name.startswith("app.")} == alone.to_async
+    assert a.factory_sites == alone.factory_sites
+    assert a.sync_tests == {f"tests.test_m.{name}".removesuffix("."): uses}
+    [entry] = a.entries
+    assert (entry.code, entry.family, entry.path.name) == ("CV054", "test", "test_m.py")
+
+
+def test_a_test_of_code_that_nothing_converts(tmp_path: Path) -> None:
+    """There is nothing to say of a test with a sync session then."""
+    files = {
+        "src/app/m.py": HEADER + READ,
+        "tests/test_m.py": "from app.m import read\ndef test_a(sync_session):\n    read(sync_session)\n",
+    }
+    a = analyse_(tmp_path, project(tmp_path, files))
+    assert (a.to_async, a.sync_tests, a.entries) == (frozenset(), {}, ())
+
+
+def test_a_sync_test_and_an_async_one(tmp_path: Path) -> None:
+    """A call with a sync session is left alone also in a test that is converted."""
+    test = "def test_a(session: Session):\n    session.flush()\n    read(Session(eng))\n    read(session)\n"
+    a = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": HEADER + APP, "tests/test_m.py": IN_TESTS + test}))
+    assert "tests.test_m.test_a" in a.to_async
+    assert [text for text in awaited(a) if "read" in text] == ["read(session)", "read(session)"]
+    assert [item for item in blocked(a) if item[1] == "CV054"] == [("read(Session(eng))", "CV054")]
+
+
+# -- entry points ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "table", ["project.scripts", "project.gui-scripts", 'project.entry-points."some.group"', "project.entry-points.x"]
+)
+def test_an_entry_point_is_a_sync_caller(tmp_path: Path, table: str) -> None:
+    """What installs the project calls the function without awaiting it."""
+    write(tmp_path / "pyproject.toml", f'[{table}]\nrun = "app:start"\nother = "app.m:load"\nnone = "vendor:x"\n')
+    source = f"{LOAD}def start():\n    load()\ndef unused():\n    load()\n"
+    files = {"src/app/__init__.py": "from app.m import start\n", "src/app/m.py": HEADER + source}
+    a = analyse_(tmp_path, project(tmp_path, files))
+    assert [(e.code, e.fix) for e in a.entries] == [
+        ("CV022", "start it with `runner.script(load)`"),
+        ("CV022", "start it with `runner.script(start)`"),
+    ]
+    assert a.uncalled == ("app.m.unused",)
+    assert names(a) == {"load", "start", "unused"}
+
+
+# -- one cause, one entry --------------------------------------------------------------------------------------
+
+
+def test_the_closures_of_a_task_are_left_with_it(tmp_path: Path) -> None:
+    """They are a part of its source, which does not change."""
+    source = (
+        f"{TASKS}@queue.task\ndef nested():\n    engine = create_engine(1)\n    async def body():\n"
+        "        with session_scope(session=create_session(engine)) as s:\n            s.flush()\n        load()\n"
+        "        await asyncio.to_thread(load)\n    def local():\n        load()\n        return [load]\n"
+        "    local()\n    asyncio.run(body())\n"
+    )
+    a = source_analysis(tmp_path, source)
+    assert (names(a), a.factory_sites, a.enter_sites, a.offload_sites, a.entries) == ({"load"}, {}, {}, {}, ())
+    assert awaited(a) == [KWIK]
+    assert {code for _, code in blocked(a)} == {None}
+
+
+HOOK = "class Own(Hook):\n    def go(self, session: Session):\n        return first(session)\n"
+HELPERS = f"def first(s: Session):\n    return second(s)\ndef second(s: Session):\n    return {KWIK}\n"
+
+
+def test_an_external_override_and_its_helpers(tmp_path: Path) -> None:
+    """The helpers that only it leads to are one finding with it."""
+    a = source_analysis(tmp_path, HOOK + HELPERS)
+    assert codes(a) == ["CV031"]
+    assert all(name in a.entries[0].message for name in ("app.m.Own.go", "app.m.second", "AutoCRUD.get"))
+    assert blocked(a) == [(KWIK, "CV031")]
+    # A helper of both sides is split, and the method still has to reach the coroutine in another way.
+    a = source_analysis(tmp_path, f"{HOOK}{HELPERS}{ROUTE}return first(session)\n")
+    assert codes(a) == ["CV031", "CV020", "CV020"]
+    assert all(name in a.entries[0].message for name in ("app.m.Own.go", "app.m.first", "AutoCRUD.get"))
+    # So has a helper of another method, which would not know which of them to name.
+    a = source_analysis(tmp_path, f"{HOOK}{HOOK.replace('Own', 'Two')}{HELPERS}")
+    assert codes(a) == ["CV031", "CV031", "CV022"]
+
+
+@pytest.mark.parametrize("body", ["        yield 1\n", "        return 1\n"])
+def test_what_kwik_awaits_and_cannot_be_a_coroutine(tmp_path: Path, body: str) -> None:
+    """A generator or a property in the place of a coroutine of kwik has to change by hand."""
+    mark = "" if "yield" in body else "    @property\n"
+    source = f"from kwik.crud import AutoCRUD\nclass Books(AutoCRUD):\n{mark}    def get_multi(self):\n{body}"
+    a = source_analysis(tmp_path, source)
+    assert (a.forced, codes(a)) == (frozenset(), ["CV031"])
+    assert "app.m.Books.get_multi" in a.entries[0].message
+    assert "AutoCRUD.get_multi" in a.entries[0].message
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "Base.metadata.create_all(engine)",
+        "Base.metadata.drop_all(bind=engine)",
+        "sqlalchemy.inspect(engine)",
+        "MigrationContext.configure(session.connection())",
+        "MigrationContext.configure(engine.connect())",
+    ],
+)
+def test_a_function_that_needs_a_sync_object(tmp_path: Path, use: str) -> None:
+    """What becomes async cannot be given to it: ``run_sync`` gives it the sync one."""
+    source = (
+        "from alembic.migration import MigrationContext\nfrom app.models import Base\nengine = create_engine(1)\n"
+        f"{ROUTE}create_session(engine).flush()\n    {use}\n"
+    )
+    a = source_analysis(tmp_path, source)
+    assert blocked(a) == [(use, "CV030")]
+    assert "run_sync" in (a.blocked[0].fix or "")
+    a = source_analysis(tmp_path, f"class Row: ...\n{ROUTE}session.flush()\n    sqlalchemy.inspect(Row)\n")
+    assert blocked(a) == []
+
+
+def test_a_context_manager_of_the_project_is_one_finding(tmp_path: Path) -> None:
+    """Whatever it and its users do with the session has the same cause."""
+    source = (
+        "engine = create_engine(1)\n@contextmanager\ndef work():\n    with create_session(engine) as s:\n"
+        "        yield s\n        s.commit()\n"
+        f"{ROUTE}with work() as s:\n        s.flush()\n    create_session(engine).flush()\n"
+    )
+    a = source_analysis(tmp_path, source)
+    [cause] = [item for item in a.blocked if item.cause is None]
+    assert (cause.code, cause.target, cause.site.line) == ("CV030", "app.m.work", source_line(a, "def work"))
+    assert "asynccontextmanager" in (cause.fix or "")
+    assert {item.cause for item in a.blocked} == {None, cause.site}
+    assert ("s.flush()", "CV030") in blocked(a)
+
+
+def source_line(analysis: Analysis, text: str) -> int:
+    """Return the line of ``app.m`` that has some text."""
+    lines = analysis.facts.symbols.index.modules["app.m"].wrapper.module.code.splitlines()
+    return next(number for number, line in enumerate(lines, 1) if text in line)
+
+
+# -- what else the rewrite needs -------------------------------------------------------------------------------
+
+
+def test_annotations_outside_converted_functions(tmp_path: Path) -> None:
+    """Functions that only hold or pass on an async session are not converted, but their annotations change."""
+    source = (
+        f"{ENGINE}class Repo:\n    session: Session\n    other: int\n"
+        "    def __init__(self, session: Session, name: str):\n        self.session = session\n"
+        "    def load(self):\n        return self.session.scalar(1)\n"
+        "class Archive:\n    session: Session\n    def __init__(self):\n        self.session = Session(eng)\n"
+        "def new() -> Session:\n    return Local()\n"
+        "def make_repo(session: Session = Depends(new)) -> Repo:\n    return Repo(session, '')\n"
+        "def idle(session: Session): ...\n"
+        "@router.get('/')\ndef route(repo: Repo = Depends(make_repo)):\n    Archive()\n    return repo.load()\n"
+    )
+    a = source_analysis(tmp_path, source)
+    assert names(a) == {"Repo.load", "route"}
+    assert a.retyped_functions == {
+        "app.m.Repo.__init__": ("session",),
+        "app.m.make_repo": ("session",),
+        "app.m.new": ("return",),
+    }
+    assert a.retyped_attributes == {"app.m.Repo": ("session",)}
+
+
+# -- conditions that only some tests would notice ----------------------------------------------------------------
+
+
+def test_a_generator_read_in_code_that_awaits(tmp_path: Path) -> None:
+    """A call of an async generator is not awaited, also where an ``await`` could stand."""
+    a = source_analysis(tmp_path, f"def dep():\n    yield {KWIK}\nx = Depends(dep)\nasync def f():\n    next(dep())\n")
+    assert (awaited(a), blocked(a)) == ([KWIK], [("dep()", "CV022")])
+
+
+def test_the_event_loop_has_no_pinned_function(tmp_path: Path) -> None:
+    """What both sides reach is pinned, and has no async session."""
+    a = source_analysis(tmp_path, f"{READ}{ROUTE}return read(session)\n", kept=KEPT_READ)
+    assert "app.m.read" in a.pinned
+    assert a.in_event_loop == {"app.m.route"}
+    # It still runs in the thread of async code that calls it.
+    a = source_analysis(tmp_path, f"{READ}async def f(session: Session):\n    read(session)\n", kept=KEPT_READ)
+    assert (a.in_event_loop, a.in_async_code) == ({"app.m.f"}, {"app.m.f", "app.m.read"})
+
+
+def test_code_in_a_module_that_stays_sync_is_never_edited(tmp_path: Path) -> None:
+    """Not even in its coroutines, and not where it runs a forced method in a thread."""
+    kept = (
+        "from kwik.crud import AutoCRUD\nclass Books(AutoCRUD):\n    def get(self, **_): ...\nbooks = Books()\n"
+        f"async def f():\n    {KWIK}\n    await asyncio.to_thread(books.get)\n"
+    )
+    a = source_analysis(tmp_path, "", kept=kept)
+    assert (a.await_sites, a.offload_sites) == ({}, {})
+    assert blocked(a) == [(KWIK, "CV022"), ("asyncio.to_thread(books.get)", "CV022")]
+
+
+def test_asyncio_run_in_a_thread(tmp_path: Path) -> None:
+    """A thread has no event loop, so what runs in it may start one."""
+    fetch = "async def fetch(): ...\ndef get():\n    return asyncio.run(fetch())\n"
+    a = source_analysis(tmp_path, f"{fetch}async def f():\n    await asyncio.to_thread(get)\n")
+    assert (a.to_async, a.loop_sites, a.blocked) == (frozenset(), {}, ())
+    assert "app.m.get" not in a.in_async_code
+
+
+def test_a_name_with_a_sync_and_an_async_definition(tmp_path: Path) -> None:
+    """Which of them a call runs is not known, so neither changes."""
+    source = f"if made():\n    async def f(): ...\nelse:\n    def f():\n        {KWIK}\n"
+    for text in (source, f"if made():\n    def f():\n        {KWIK}\nelse:\n    async def f(): ...\n"):
+        a = source_analysis(tmp_path, text)
+        assert (a.to_async, blocked(a)) == (frozenset(), [(KWIK, "CV030")])
+
+
+def test_the_first_root_by_name_is_reported(tmp_path: Path) -> None:
+    """Of several that are as near, whatever their order in the source."""
+    routes = "".join(f"@router.get('/{n}')\ndef {n}(session: Session):\n    read(session)\n" for n in ("zeta", "alpha"))
+    kept = "".join(f"def {n}():\n    read(Session(eng))\n" for n in ("second", "first"))
+    a = source_analysis(tmp_path, READ + routes, kept=f"from app.m import read\n{kept}")
+    assert a.split_needed == {"app.m.read": ("app.m.alpha", "app.kept.first")}
+
+
+def test_a_forced_method_given_as_a_callback(tmp_path: Path) -> None:
+    """Kwik awaits it, so it is converted, and the place that calls it without awaiting is reported."""
+    source = "from kwik.crud import AutoCRUD\nclass Books(AutoCRUD):\n    def get(self, **_): ...\n"
+    a = source_analysis(tmp_path, f"{source}x = map(Books().get, 'ab')\n")
+    assert (names(a), a.sync_only) == ({"Books.get"}, {})
+    assert blocked(a) == [("Books().get", "CV030")]

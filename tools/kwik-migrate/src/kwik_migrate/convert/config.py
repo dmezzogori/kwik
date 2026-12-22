@@ -60,15 +60,34 @@ def _check(values: Mapping[str, object], where: str) -> None:
                 raise ValueError(msg)
 
 
-def _read_section(path: Path) -> dict[str, Any]:
-    """Return ``[tool.kwik-migrate]`` of a ``pyproject.toml``; empty when the file or the table is missing."""
+def _read_project(path: Path) -> dict[str, Any]:
+    """Return the content of a ``pyproject.toml``; empty when the file is missing."""
     if not path.is_file():
         return {}
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        return tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         msg = f"{path}: cannot read the configuration: {exc}"
         raise ValueError(msg) from exc
+
+
+def _entry_points(data: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return the functions that the scripts and entry points of a project call, as ``module:function``."""
+    project = data.get("project")
+    if not isinstance(project, dict):
+        return ()
+    groups = project.get("entry-points", {})
+    tables = [
+        project.get("scripts"),
+        project.get("gui-scripts"),
+        *(groups.values() if isinstance(groups, dict) else ()),
+    ]
+    named = [value for table in tables if isinstance(table, dict) for value in table.values() if isinstance(value, str)]
+    return _unique(sorted(value.partition("[")[0].replace(" ", "") for value in named if ":" in value))
+
+
+def _section_of(data: Mapping[str, Any], path: Path) -> dict[str, Any]:
+    """Return ``[tool.kwik-migrate]``; empty when the table is missing."""
     tool = data.get("tool")
     section = tool.get(SECTION, {}) if isinstance(tool, dict) else {}
     if not isinstance(section, dict):
@@ -116,6 +135,8 @@ class Config:
     blocking_modules: tuple[str, ...] = DEFAULT_BLOCKING_MODULES
     exclude: tuple[str, ...] = DEFAULT_EXCLUDE
     manifest_overlays: list[Path] = field(default_factory=list)
+    entry_points: tuple[str, ...] = ()
+    """What the scripts and entry points of the project call, as ``module:function``."""
 
     @classmethod
     def load(cls, root: Path, overrides: Mapping[str, object] | None = None) -> Config:
@@ -131,15 +152,17 @@ class Config:
                 outside ``root``.
 
         """
-        section = _read_section(root / "pyproject.toml")
+        path = root / "pyproject.toml"
+        data = _read_project(path)
+        section = _section_of(data, path)
         given = {key: value for key, value in (overrides or {}).items() if value is not None}
         _check(given, "overrides")
         lists: dict[str, list[Any]] = {key: [*section.get(key, ()), *given.get(key, ())] for key in LIST_KEYS}
         unique: dict[Path, Path] = {}
-        for path in [root / item for item in section.get("manifest_overlays", ())] + [
+        for overlay in [root / item for item in section.get("manifest_overlays", ())] + [
             Path(item) for item in given.get("manifest_overlays", ())
         ]:
-            unique.setdefault(path.resolve(), path)
+            unique.setdefault(overlay.resolve(), overlay)
         overlays = list(unique.values())
         symbols = Manifest.load(overlays=overlays).symbols
         blocking = sorted(name for name, symbol in symbols.items() if symbol.blocking)
@@ -154,6 +177,7 @@ class Config:
             blocking_modules=_unique(DEFAULT_BLOCKING_MODULES, blocking, lists["blocking_modules"]),
             exclude=_unique(DEFAULT_EXCLUDE, lists["exclude"]),
             manifest_overlays=overlays,
+            entry_points=_entry_points(data),
             **single,
         )
 
