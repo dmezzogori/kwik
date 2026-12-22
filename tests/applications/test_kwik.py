@@ -442,9 +442,9 @@ class TestDatabaseTimeZoneCheck:
         self, settings: BaseKwikSettings, loguru_messages: list[str], monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A check that does not answer within its bound is abandoned, logged at debug level, and start-up continues."""
-        monkeypatch.setattr("kwik.applications.kwik.TIME_ZONE_CHECK_TIMEOUT_SECONDS", SHORT_BOUND_SECONDS)
+        monkeypatch.setattr("kwik.applications._time_zone.TIME_ZONE_CHECK_TIMEOUT_SECONDS", SHORT_BOUND_SECONDS)
         monkeypatch.setattr(
-            "kwik.applications.kwik._read_database_time_zone",
+            "kwik.applications._time_zone._read_database_time_zone",
             lambda _engine: time.sleep(SLOW_CHECK_SECONDS),
         )
         started = time.monotonic()
@@ -466,7 +466,7 @@ class TestDatabaseTimeZoneCheck:
             threads.append(threading.get_ident())
             return "UTC"
 
-        monkeypatch.setattr("kwik.applications.kwik._read_database_time_zone", recording_read)
+        monkeypatch.setattr("kwik.applications._time_zone._read_database_time_zone", recording_read)
 
         with TestClient(app=Kwik(settings=settings, api_router=api_router).app):
             pass
@@ -509,7 +509,7 @@ class TestDatabaseTimeZoneCheck:
         def failing_read(_engine: Engine) -> str:
             raise error
 
-        monkeypatch.setattr("kwik.applications.kwik._read_database_time_zone", failing_read)
+        monkeypatch.setattr("kwik.applications._time_zone._read_database_time_zone", failing_read)
 
         with TestClient(app=Kwik(settings=settings, api_router=api_router).app):
             pass
@@ -526,7 +526,7 @@ class TestDatabaseTimeZoneCheck:
             recorded.append(dict(kwargs))
             return sqlalchemy_create_engine(*args, **kwargs)
 
-        monkeypatch.setattr("kwik.applications.kwik.sqlalchemy_create_engine", recording_create_engine)
+        monkeypatch.setattr("kwik.applications._time_zone.sqlalchemy_create_engine", recording_create_engine)
 
         with TestClient(app=Kwik(settings=settings, api_router=api_router).app):
             pass

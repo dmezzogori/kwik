@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import inspect
 
+import kwik.applications._time_zone
+import kwik.applications.kwik
 import kwik.auth._records
 import kwik.auth.service
 import kwik.auth.store
@@ -22,6 +24,14 @@ from kwik import _security_core
 # The names the former modules re-export in 1.x and keep re-exporting in 2.0. The fixtures package's
 # `seed_admin_user` is left out: in 2.0 that name is a coroutine, and the sync seed stays in `_seed_sync`.
 MOVED_NAMES = {
+    kwik.applications._time_zone: {
+        kwik.applications.kwik: (
+            "TIME_ZONE_CHECK_CONNECT_TIMEOUT_SECONDS",
+            "TIME_ZONE_CHECK_TIMEOUT_SECONDS",
+            "_read_database_time_zone",
+            "_warn_if_database_time_zone_is_not_utc",
+        ),
+    },
     kwik.auth._records: {
         kwik.auth.service: ("ID_BYTES", "_new_id", "_pair", "_refresh_expiry", "_whole_seconds"),
         kwik.auth.store: ("AuthSession",),

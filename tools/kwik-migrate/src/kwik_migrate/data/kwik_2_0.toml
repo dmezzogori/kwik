@@ -44,6 +44,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "app.state.auth_session_store_factory"
+kind = "attribute"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Builds the store when auth_session_store is None: called with the request (None outside one), its AsyncSession and the settings"
+
+[[symbol]]
 name = "app.state.settings"
 kind = "attribute"
 fate = "unchanged"
@@ -93,7 +106,7 @@ added_params = ["auth_session_store_factory"]
 replacement = ""
 context_manager = false
 blocking = false
-note = "seed_db is an async callable taking an AsyncSession; the lifespan creates an async engine and session factory"
+note = "seed_db is a coroutine function taking an AsyncSession, and a plain function raises TypeError at construction; the lifespan creates an async engine and session factory"
 
 [[symbol]]
 name = "kwik.applications.run.run"

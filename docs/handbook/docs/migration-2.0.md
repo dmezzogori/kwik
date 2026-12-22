@@ -34,10 +34,11 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 |---|---|---|---|
 | `app.state.SessionLocal` | attribute | retyped | An async_sessionmaker of AsyncSession. |
 | `app.state.auth_session_store` | attribute | unchanged |  |
+| `app.state.auth_session_store_factory` | attribute | new | Builds the store when auth_session_store is None: called with the request (None outside one), its AsyncSession and the settings. |
 | `app.state.settings` | attribute | unchanged |  |
 | `kwik.api.api.api_router` | instance | unchanged | Instance of `fastapi.routing.APIRouter`. Also importable as `kwik.api.api_router`, `kwik.api_router`. |
 | `kwik.api.api.build_api_router` | function | unchanged | Also importable as `kwik.api.build_api_router`. |
-| `kwik.applications.kwik.Kwik` | class | retyped | seed_db is an async callable taking an AsyncSession; the lifespan creates an async engine and session factory. New keyword-only parameters: `auth_session_store_factory`. Also importable as `kwik.Kwik`, `kwik.applications.Kwik`. |
+| `kwik.applications.kwik.Kwik` | class | retyped | seed_db is a coroutine function taking an AsyncSession, and a plain function raises TypeError at construction; the lifespan creates an async engine and session factory. New keyword-only parameters: `auth_session_store_factory`. Also importable as `kwik.Kwik`, `kwik.applications.Kwik`. |
 | `kwik.applications.run.run` | function | unchanged | Also importable as `kwik.applications.run`, `kwik.run`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore` | class | unchanged | Implements the async protocol; its methods are coroutines. Also importable as `kwik.auth.InMemoryAuthSessionStore`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.create` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.create`. |

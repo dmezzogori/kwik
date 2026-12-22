@@ -13,6 +13,8 @@ installs the listener on every session, and it acts only on sessions bound to a 
 `count_statements` counts the statements a test sends to the database through the `session` fixture's connection,
 leaving out the refresh statements (see `is_refresh`) and SAVEPOINT control.
 
+`running` runs an application's lifespan around a block.
+
 Known gaps: an object reloaded by `session.refresh(obj)` without attribute names keeps the loaders its mapping
 declares, since a refresh is a column load the listener leaves alone; relationship reads inside `run_sync` are not
 held to the 2.0 behaviour; after `commit()` on a session with `expire_on_commit=True`, the expired objects reload
@@ -22,6 +24,7 @@ loaded by a select lazy-loads its relationships.
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 import pytest
@@ -30,11 +33,13 @@ from sqlalchemy.exc import UnboundExecutionError
 from sqlalchemy.orm import Session, joinedload, raiseload
 
 from kwik._next.testing.fixtures.core_fixtures import _ADMIN_EMAIL, _TEST_DATABASE_PORTS
+from kwik._next.testing.lifespan import LifespanTask
 from kwik.models import ApiKey, User
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import AsyncGenerator, Callable, Generator
 
+    from fastapi import FastAPI
     from sqlalchemy.engine import Connection, ExecutionContext
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import ORMExecuteState
@@ -52,6 +57,17 @@ REFRESH_OPTION = "kwik_refresh"
 _TRANSACTION_CONTROL_PREFIXES = ("SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT")
 INACTIVE_EMAIL = "inactive-user@example.com"
 INACTIVE_PASSWORD = "inactivepassword123"
+
+
+@asynccontextmanager
+async def running(app: FastAPI) -> AsyncGenerator[None, None]:
+    """Run the lifespan of `app`, in a task of its own, around the block."""
+    lifespan = LifespanTask(app)
+    await lifespan.start()
+    try:
+        yield
+    finally:
+        await lifespan.stop()
 
 
 async def admin_id(session: AsyncSession) -> int:
