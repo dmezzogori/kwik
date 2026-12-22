@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import signal
 import sys
 import threading
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import anyio.from_thread
@@ -23,7 +25,8 @@ from kwik.database import async_session_scope, create_async_engine, create_async
 from kwik.logging import logger
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+    from types import FrameType
 
     from sqlalchemy.engine.interfaces import DBAPIConnection
     from sqlalchemy.ext.asyncio import AsyncEngine
@@ -31,15 +34,40 @@ if TYPE_CHECKING:
     from kwik.database import KwikAsyncSession
     from kwik.settings import BaseKwikSettings
 
-# How long an interrupted coroutine may take to clean up, in seconds, before its loop is closed all the same. Cancelling
-# a statement on a server that does not answer takes psycopg up to 10 seconds, so the limit is above that.
+    type _SignalHandler = Callable[[int, FrameType | None], Any]
+
+# How long the loop of an interrupted coroutine may still run, in seconds, before it is closed all the same. The limit
+# covers all that closing the loop waits for: the clean-up of the coroutine and of the tasks it left behind, and the
+# threads of `asyncio.to_thread`, which then go on by themselves. Cancelling a statement on a server that does not
+# answer takes psycopg up to 10 seconds, so the limit is above that. Without an interruption there is no limit.
 CLEANUP_TIMEOUT = 15.0
 
-# When set, `AsyncRunner.transaction` makes its sessions with this factory. The testing plugin's `task_runner` sets it.
+# The exceptions that end the process, not only the task.
+_EXITS = (SystemExit, KeyboardInterrupt)
+
+# When set, `AsyncRunner.transaction` makes its sessions with this factory; see `_override_transactions`.
 _transaction_override: contextvars.ContextVar[Callable[[], KwikAsyncSession] | None] = contextvars.ContextVar(
     "kwik_transaction_override",
     default=None,
 )
+# Set while `_transaction_override` is, for the threads that do not see it: a new thread starts with an empty context.
+_is_overridden = threading.Event()
+
+
+@contextmanager
+def _override_transactions(make_session: Callable[[], KwikAsyncSession]) -> Generator[None, None, None]:
+    """
+    Make `AsyncRunner.transaction` use ``make_session`` in this context, and refuse to work in the others.
+
+    For the ``task_runner`` fixture of the testing plugin.
+    """
+    token = _transaction_override.set(make_session)
+    _is_overridden.set()
+    try:
+        yield
+    finally:
+        _is_overridden.clear()
+        _transaction_override.reset(token)
 
 
 def _refuse_where_a_loop_runs() -> None:
@@ -75,18 +103,160 @@ def _in_anyio_worker_thread() -> bool:
 
 
 class _Run:
-    """One call of ``AsyncRunner.run``: its main task, its engine and the exception that interrupted it."""
+    """One call of ``AsyncRunner.run``: its loop, its main task, its engine and the exception that interrupted it."""
 
     def __init__(self) -> None:
         self.interruption: BaseException | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task[Any] | None = None
+        # The loop has ended the main task and runs only to be closed.
+        self._is_closing = False
+        self._has_limit = False
+        self._is_cut_short = False
         self._engine: AsyncEngine | None = None
         self._connections: weakref.WeakSet[Any] = weakref.WeakSet()
 
-    async def main[**P, T](self, coro_fn: Callable[P, Awaitable[T]], /, *args: P.args, **kwargs: P.kwargs) -> T:
+    @contextmanager
+    def signal_handlers(self) -> Generator[None, None, None]:
+        """
+        Wrap the signal handlers so that what they raise interrupts the run; does nothing outside the main thread.
+
+        Python calls a handler between any two instructions of the main thread. An exception raised there, in the
+        middle of asyncio or of the database driver, can leave a lock held or a task that nothing wakes up again.
+        """
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        wrapped: dict[int, tuple[_SignalHandler, _SignalHandler]] = {}
+        try:
+            for signum in signal.valid_signals():
+                handler = signal.getsignal(signum)
+                if callable(handler):
+                    wrapper = partial(self._on_signal, handler)
+                    wrapped[signum] = (handler, wrapper)
+                    signal.signal(signum, wrapper)
+            yield
+        finally:
+            self._put_back(wrapped)
+
+    def _put_back(self, wrapped: dict[int, tuple[_SignalHandler, _SignalHandler]]) -> None:
+        """Put each handler back where its wrapper is still installed."""
+        while True:
+            try:
+                for signum, (handler, wrapper) in wrapped.items():
+                    if signal.getsignal(signum) is wrapper:
+                        signal.signal(signum, handler)
+            except BaseException as error:  # noqa: BLE001 - `run` raises it
+                # From a handler that is already back. Go on with the others.
+                self.record(error)
+            else:
+                return
+
+    def _on_signal(self, handler: _SignalHandler, signum: int, frame: FrameType | None) -> None:
+        """Call the wrapped ``handler``, and interrupt the run with what it raises."""
+        try:
+            handler(signum, frame)
+        except BaseException as error:
+            if isinstance(error, KeyboardInterrupt) and self.interruption is not None:
+                # As with ``asyncio.run``, Ctrl-C does not wait for a clean-up that has already begun.
+                raise
+            self._interrupt(error)
+
+    def record(self, exception: BaseException) -> BaseException | None:
+        """
+        Keep the exception for ``run`` to raise, and return the one that it will not raise, if any.
+
+        The first exception counts, except that one that ends the process replaces one that does not.
+        """
+        earlier = self.interruption
+        if earlier is None or (isinstance(exception, _EXITS) and not isinstance(earlier, _EXITS)):
+            self.interruption = exception
+            return earlier
+        return exception if exception is not earlier else None
+
+    def _interrupt(self, exception: BaseException) -> None:
+        """
+        Record the exception, cancel the main task if this is the first one, and limit how long the loop still runs.
+
+        It can be called by a signal handler, in the middle of any code of the loop, so it leaves all but the
+        cancellation to a callback. ``call_soon_threadsafe`` also wakes the loop.
+        """
+        is_first = self.interruption is None
+        dropped = self.record(exception)
+        if is_first and self._task is not None:
+            self._task.cancel()
+        if self._loop is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._after_interruption, self._loop, dropped)
+
+    def _after_interruption(self, loop: asyncio.AbstractEventLoop, dropped: BaseException | None) -> None:
+        """
+        Start the limit on the clean-up, and log the exception that ``run`` will not raise.
+
+        Without the limit ``run`` might never return. The coroutine may ignore its cancellation. An exception that no
+        wrapper caught, from a handler installed during the run, may also have hit asyncio between a result and the
+        task waiting for it, and that task is never woken up again, not even by its cancellation.
+        """
+        if not self._has_limit:
+            self._has_limit = True
+            loop.call_later(CLEANUP_TIMEOUT, self._cut_short, loop)
+        if dropped is not None:
+            loop.default_exception_handler(
+                {"message": "Another exception interrupted a coroutine that was cleaning up", "exception": dropped},
+            )
+
+    def _cut_short(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Stop the loop now, and again each time ``asyncio.Runner`` starts it to close it."""
+        self._is_cut_short = True
+        loop.stop()
+        loop.call_soon(self._cut_short, loop)
+
+    def _on_loop_report(self, loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        """
+        Interrupt the run when a loop callback raised; leave every other report to asyncio.
+
+        asyncio only logs what a callback raises, and an exception of a signal handler installed during the run would
+        be lost there. The other reports, such as a failed task that nobody awaited, have no ``handle`` and cancel
+        nothing.
+        """
+        if "handle" not in context or "exception" not in context:
+            loop.default_exception_handler(context)
+            return
+        if self.interruption is None:
+            self._interrupt(context["exception"])
+        else:
+            loop.default_exception_handler(context)
+        if not self._is_closing and self._task is not None and self._task.done():
+            # The callback that raised may be the one that stops the loop at the end of the main task.
+            loop.stop()
+
+    async def _main[**P, T](self, coro_fn: Callable[P, Awaitable[T]], /, *args: P.args, **kwargs: P.kwargs) -> T:
         """Call and await ``coro_fn``, in the task that an interruption cancels."""
         self._task = asyncio.current_task()
+        if self.interruption is not None:
+            # A signal came before the loop ran.
+            raise self.interruption
         return await coro_fn(*args, **kwargs)
+
+    def drive[**P, T](self, coro_fn: Callable[P, Awaitable[T]], /, *args: P.args, **kwargs: P.kwargs) -> T:
+        """Run ``coro_fn(*args, **kwargs)`` on a new loop, then close the loop and what the run opened."""
+        try:
+            with asyncio.Runner() as loop_runner:
+                self._loop = loop_runner.get_loop()
+                self._loop.set_exception_handler(self._on_loop_report)
+                try:
+                    return loop_runner.run(
+                        self._main(coro_fn, *args, **kwargs),
+                        context=contextvars.copy_context(),
+                    )
+                except BaseException as error:
+                    if self._task is None or not self._task.done():
+                        # It left the loop, not the coroutine.
+                        self._interrupt(error)
+                    raise
+                finally:
+                    self._is_closing = True
+        finally:
+            self._close()
 
     def engine(self, make_settings: Callable[[], BaseKwikSettings]) -> AsyncEngine:
         """Return the engine of this run, created by the first call."""
@@ -102,50 +272,10 @@ class _Run:
             self._engine = engine
         return self._engine
 
-    def interrupt(self, loop: asyncio.AbstractEventLoop, exception: BaseException) -> None:
-        """
-        Record the exception that ``run`` raises, and limit how long the loop may still run.
-
-        The limit is needed because the exception may have hit asyncio between a result and the task waiting for it.
-        That task is never woken up again, not even by its cancellation, so waiting for its end would never return.
-        """
-        self.interruption = exception
-        loop.call_later(CLEANUP_TIMEOUT, self._abandon, loop)
-
-    def _abandon(self, loop: asyncio.AbstractEventLoop) -> None:
-        """Stop the loop now, and again each time ``asyncio.Runner`` starts it to close it."""
-        loop.stop()
-        loop.call_soon(self._abandon, loop)
-
-    def on_loop_report(self, loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
-        """
-        Interrupt the run when a loop callback raised; leave every other report to asyncio.
-
-        asyncio only logs what a callback raises, so an exception that a signal handler raises there would be lost. The
-        other reports, such as a failed task that nobody awaited, have no ``handle`` and cancel nothing.
-        """
-        if "handle" not in context or "exception" not in context:
-            loop.default_exception_handler(context)
-            return
-        if self.interruption is None:
-            self.interrupt(loop, context["exception"])
-            if self._task is not None:
-                self._task.cancel()
-        else:
-            loop.default_exception_handler(context)
-        if self._task is None or self._task.done():
-            # The callback that raised may be the one that stops the loop at the end of the task.
-            loop.stop()
-
-    def on_exit(self, loop: asyncio.AbstractEventLoop, exception: BaseException) -> None:
-        """Take an exception that left the loop before the end of the main task as an interruption."""
-        if self.interruption is None and (self._task is None or not self._task.done()):
-            self.interrupt(loop, exception)
-
-    def close(self) -> None:
-        """Dispose of the engine once the loop is closed, and close the connections of an abandoned coroutine."""
-        if self._task is not None and not self._task.done():
-            logger.error("An interrupted coroutine did not finish its clean-up and was abandoned")
+    def _close(self) -> None:
+        """Dispose of the engine once the loop is closed, and close the connections that abandoned tasks still hold."""
+        if self._is_cut_short or (self._task is not None and not self._task.done()):
+            logger.error("The clean-up after an interruption was cut short; tasks or threads were abandoned")
         for connection in list(self._connections):
             # Without a loop only the socket can be closed; the server then rolls back. Does nothing if it is closed.
             connection.pgconn.finish()
@@ -205,13 +335,22 @@ class AsyncRunner:
         variables, tasks it leaves behind are cancelled when it ends, and the loop is closed.
 
         An exception that a signal handler raises, such as the soft time limit of a task queue, interrupts the
-        coroutine while it waits: the coroutine is cancelled, its open transaction is rolled back, and `run` raises the
-        exception. An exception raised by a callback of the loop does the same. The error of a task nobody awaits does
-        not; it is only logged. If the interrupted coroutine has not ended after `CLEANUP_TIMEOUT` seconds, the loop
-        is closed all the same, and the server rolls back what its connections had open.
+        coroutine: it is cancelled, its open transaction is rolled back, and `run` raises the exception. So does an
+        exception raised by a callback of the loop. The error of a task nobody awaits does not; it is only logged. If
+        the coroutine, the tasks it left behind and the threads of ``asyncio.to_thread`` have not ended
+        `CLEANUP_TIMEOUT` seconds after the interruption, the loop is closed all the same, and the server rolls back
+        what the connections had open.
 
-        A signal handler can also raise inside the coroutine's own code, or that of a library it calls. The exception
-        then goes through that code like any other, which may catch it or raise another one in its place.
+        What this means for a task with a time limit:
+
+        - The coroutine is interrupted at its next ``await``, not at once: until then its sync code goes on, and the
+          exception is never raised inside it, where it sees ``asyncio.CancelledError``. A task with long sync work
+          needs a hard time limit as well.
+        - A COMMIT already sent when the interruption comes may still take effect, without its ``after_commit``
+          callbacks. A task that is retried after its time limit can therefore do its work twice.
+
+        For this `run` wraps the signal handlers of the process while it works, if it is called in the main thread. A
+        handler that the coroutine installs itself is not wrapped, and raises wherever the signal hits.
 
         Parameters
         ----------
@@ -233,22 +372,19 @@ class AsyncRunner:
 
         """
         _refuse_where_a_loop_runs()
-        current = self._active.run = _Run()
+        current = _Run()
         try:
-            with asyncio.Runner() as loop_runner:
-                loop = loop_runner.get_loop()
-                loop.set_exception_handler(current.on_loop_report)
+            with current.signal_handlers():
+                self._active.run = current
                 try:
-                    return loop_runner.run(
-                        current.main(coro_fn, *args, **kwargs),
-                        context=contextvars.copy_context(),
-                    )
-                except BaseException as error:
-                    current.on_exit(loop, error)
-                    raise
+                    return current.drive(coro_fn, *args, **kwargs)
+                finally:
+                    del self._active.run
+        except BaseException as error:
+            if current.interruption is not None:
+                current.record(error)
+            raise
         finally:
-            del self._active.run
-            current.close()
             if current.interruption is not None:
                 raise current.interruption
 
@@ -268,18 +404,27 @@ class AsyncRunner:
         Raises
         ------
         RuntimeError
-            Outside a coroutine that `run` of this runner drives, unless the test uses ``task_runner``.
+            Outside a coroutine that `run` of this runner drives, unless the test uses ``task_runner``. Code that an
+            application awaits too takes its session as a parameter. Also in a thread that does not see the
+            ``task_runner`` of the test.
 
         """
         make_session = _transaction_override.get()
         if make_session is not None:
             session = make_session()
+        elif _is_overridden.is_set():
+            msg = (
+                "the test uses the task_runner fixture, but this thread does not see it and its transaction would be "
+                "committed for real: run the task in the thread of the test"
+            )
+            raise RuntimeError(msg)
         else:
             current: _Run | None = getattr(self._active, "run", None)
             if current is None:
                 msg = (
-                    "AsyncRunner.transaction needs a coroutine started with run() of the same runner; "
-                    "a test that awaits the coroutine itself needs the task_runner fixture"
+                    "AsyncRunner.transaction works only in a coroutine started with run() of the same runner. "
+                    "Code that an application awaits too takes its session as a parameter; "
+                    "a test that awaits the coroutine itself uses the task_runner fixture"
                 )
                 raise RuntimeError(msg)
             session = create_async_session(current.engine(self._get_settings))

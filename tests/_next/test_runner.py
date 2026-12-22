@@ -5,16 +5,18 @@ The tests that call `run` are sync, as a task or a script is. Each test that com
 the `role_name` fixture, which deletes it.
 
 A time limit is a SIGALRM handler that raises, as the soft time limit of a task queue does. The tests choose where the
-exception is raised instead of relying on a delay: a callback sends the signal to its own thread, and
-`exceed_limit_while_waiting` raises only while the loop waits for I/O.
+signal hits instead of relying on a delay: the code sends it to its own thread, and `exceed_limit_while_waiting` raises
+only while the loop waits for I/O.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import gc
 import signal
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -44,7 +46,8 @@ if TYPE_CHECKING:
     from kwik.models import User
     from kwik.settings import BaseKwikSettings
 
-type AlarmHandler = Callable[[int, FrameType | None], None]
+type SignalHandler = Callable[[int, FrameType | None], object]
+type SetSignalHandler = Callable[[int, SignalHandler], None]
 
 FIRST = "first"
 SECOND = "second"
@@ -55,17 +58,20 @@ TASK_ROLE = "kwik-test-task-role"
 SEEDED_ROLE = "kwik-test-seeded-role"
 CANCELLED = "cancelled"
 RESUMED = "resumed"
+INTERRUPTED = "interrupted"
+CLEANED = "cleaned up"
 CALLBACK_ERROR = "callback failure for the test"
 TASK_ERROR = "background task failure for the test"
+# Part of the message `run` logs when it stops waiting for the clean-up.
+CUT_SHORT = "was cut short"
 SETTINGS_ERROR = "settings failure for the test"
 # How often a signal that found the loop busy is sent again.
 SIGNAL_INTERVAL = 0.01
 SHORT_CLEANUP = 0.05
 # Widens the race between two threads that need the settings at the same time.
 SETTINGS_DELAY = 0.05
-# Limits on waits that end much sooner unless something is broken.
-THREAD_TIMEOUT = 30.0
-BACKEND_TIMEOUT = 30.0
+# Limit on waits that end much sooner unless something is broken.
+WAIT_LIMIT = 30.0
 
 request_id: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default=UNSET)
 
@@ -81,9 +87,14 @@ def exceed_limit(_signum: int, _frame: FrameType | None) -> NoReturn:
 
 def exceed_limit_while_waiting(_signum: int, frame: FrameType | None) -> None:
     """Raise `TimeLimitError` when the signal interrupts the loop waiting for I/O; send the signal again otherwise."""
-    if frame is not None and frame.f_globals["__name__"] == "selectors":
+    if frame is not None and frame.f_globals["__name__"] == "selectors" and frame.f_code.co_name == "select":
         raise TimeLimitError
     send_alarm_soon()
+
+
+def exit_process(_signum: int, _frame: FrameType | None) -> NoReturn:
+    """Exit, as the handler of a signal that ends the process does."""
+    sys.exit(EXIT_STATUS)
 
 
 def send_alarm_soon() -> None:
@@ -92,18 +103,48 @@ def send_alarm_soon() -> None:
 
 
 @pytest.fixture
-def set_alarm_handler() -> Generator[Callable[[AlarmHandler], None], None, None]:
-    """Return a function that sets the SIGALRM handler; afterwards the timer stops and the previous handler is back."""
-    previous = signal.getsignal(signal.SIGALRM)
+def set_signal_handler() -> Generator[SetSignalHandler, None, None]:
+    """Return a function that sets the handler of SIGALRM or SIGUSR1; afterwards the previous ones are back."""
+    previous = {signum: signal.getsignal(signum) for signum in (signal.SIGALRM, signal.SIGUSR1)}
 
-    def install(handler: AlarmHandler) -> None:
-        signal.signal(signal.SIGALRM, handler)
+    def install(signum: int, handler: SignalHandler) -> None:
+        assert signum in previous
+        signal.signal(signum, handler)
 
     try:
         yield install
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+@pytest.fixture(params=["handler", "handler-while-waiting", "late-handler-in-callback", "late-handler-while-waiting"])
+def interrupt(request: pytest.FixtureRequest, set_signal_handler: SetSignalHandler) -> Callable[[], None]:
+    """
+    Return a function that a coroutine calls just before it waits, to be interrupted by a time limit.
+
+    The test runs once for each way there is. A handler set before `run` is wrapped by it, wherever the signal hits: in
+    the coroutine's own code, or while the loop waits. A late handler, set by the coroutine, is not; it raises inside a
+    callback, where asyncio catches the exception, or while the loop waits, from where the exception leaves the loop.
+    """
+    is_late = request.param.startswith("late")
+    is_waiting = request.param.endswith("waiting")
+    handler = exceed_limit_while_waiting if is_waiting else exceed_limit
+    if not is_late:
+        set_signal_handler(signal.SIGALRM, handler)
+
+    def send() -> None:
+        if is_late:
+            set_signal_handler(signal.SIGALRM, handler)
+        if is_waiting:
+            send_alarm_soon()
+        elif is_late:
+            asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGALRM)
+        else:
+            signal.raise_signal(signal.SIGALRM)
+
+    return send
 
 
 @pytest.fixture
@@ -205,10 +246,10 @@ def test_an_error_rolls_back_and_leaves_run(runner: AsyncRunner, role_name: str,
 
 
 async def test_transaction_outside_run_is_refused() -> None:
-    """A coroutine that `run` does not drive gets no transaction, and the error names both ways to get one."""
+    """A coroutine that `run` does not drive gets no transaction, and the error names each way to get a session."""
     runner = AsyncRunner(refuse_settings)
 
-    with pytest.raises(RuntimeError, match=r"run\(\).*task_runner"):
+    with pytest.raises(RuntimeError, match=r"run\(\).*session as a parameter.*task_runner"):
         async with runner.transaction():
             pytest.fail("the block ran")
 
@@ -351,7 +392,7 @@ def test_two_threads_run_at_the_same_time(
     """Two overlapping runs of one runner have an engine each, and call the settings factory once between them."""
     calls: list[str] = []
     names = [FIRST, SECOND]
-    barrier = threading.Barrier(len(names), timeout=THREAD_TIMEOUT)
+    barrier = threading.Barrier(len(names), timeout=WAIT_LIMIT)
 
     def make_settings() -> BaseKwikSettings:
         calls.append(FIRST)
@@ -378,23 +419,20 @@ def test_two_threads_run_at_the_same_time(
 # Interruptions.
 
 
-def test_a_signal_while_awaiting_the_database_cancels_and_rolls_back(
-    runner: AsyncRunner,
-    role_name: str,
-    admin_user: User,
-    set_alarm_handler: Callable[[AlarmHandler], None],
+def test_an_interruption_cancels_and_rolls_back(
+    runner: AsyncRunner, role_name: str, admin_user: User, interrupt: Callable[[], None]
 ) -> None:
-    """An exception raised while the loop waits for the database cancels the coroutine, which rolls back."""
-    set_alarm_handler(exceed_limit_while_waiting)
+    """However the time limit reaches `run`, the coroutine is cancelled and rolls back, and `run` raises the limit."""
     steps: list[str] = []
 
     async def body() -> None:
         async with runner.transaction() as session:
             session.add(Role(name=role_name, is_active=True, creator_user_id=admin_user.id))
             await session.flush()
-            send_alarm_soon()
+            interrupt()
+            steps.append(INTERRUPTED)
             try:
-                await session.execute(text("SELECT pg_sleep(60)"))
+                await session.execute(text(f"SELECT pg_sleep({WAIT_LIMIT})"))
             except asyncio.CancelledError:
                 steps.append(CANCELLED)
                 raise
@@ -403,37 +441,195 @@ def test_a_signal_while_awaiting_the_database_cancels_and_rolls_back(
     with pytest.raises(TimeLimitError):
         runner.run(body)
 
-    assert steps == [CANCELLED]
+    assert steps == [INTERRUPTED, CANCELLED]
     assert runner.run(count_roles, runner, role_name) == 0
-    assert steps == [CANCELLED]
+    assert steps == [INTERRUPTED, CANCELLED]
 
 
-def test_a_signal_inside_a_loop_callback_is_raised(
-    runner: AsyncRunner,
-    role_name: str,
-    admin_user: User,
-    set_alarm_handler: Callable[[AlarmHandler], None],
-) -> None:
-    """An exception raised in a loop callback, which asyncio only logs, cancels the coroutine and leaves `run`."""
-    set_alarm_handler(exceed_limit)
+def test_ctrl_c_interrupts_like_a_time_limit() -> None:
+    """The first Ctrl-C cancels the coroutine, which can clean up, and `run` raises `KeyboardInterrupt`."""
     steps: list[str] = []
 
     async def body() -> None:
-        async with runner.transaction() as session:
-            session.add(Role(name=role_name, is_active=True, creator_user_id=admin_user.id))
-            await session.flush()
-            asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGALRM)
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                steps.append(CANCELLED)
-                raise
+        signal.raise_signal(signal.SIGINT)
+        try:
+            await asyncio.sleep(WAIT_LIMIT)
+        finally:
+            await asyncio.sleep(0)
+            steps.append(CLEANED)
+
+    with pytest.raises(KeyboardInterrupt):
+        AsyncRunner(refuse_settings).run(body)
+
+    assert steps == [CLEANED]
+
+
+def test_a_handler_that_does_not_raise_works_as_before(set_signal_handler: SetSignalHandler) -> None:
+    """A signal handler that returns is called with the signal and the frame, and interrupts nothing."""
+    received: list[tuple[int, bool]] = []
+    set_signal_handler(signal.SIGALRM, lambda signum, frame: received.append((signum, frame is not None)))
+
+    async def body() -> int:
+        signal.raise_signal(signal.SIGALRM)
+        await asyncio.sleep(0)
+        return RESULT
+
+    assert AsyncRunner(refuse_settings).run(body) == RESULT
+    assert received == [(signal.SIGALRM, True)]
+
+
+def test_a_signal_before_the_coroutine_starts(
+    set_signal_handler: SetSignalHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the time limit comes while `run` still prepares the loop, the coroutine function is not called."""
+    set_signal_handler(signal.SIGALRM, exceed_limit)
+    copy_context = contextvars.copy_context
+    signals = [signal.SIGALRM]
+    calls: list[str] = []
+
+    def signal_and_copy_context() -> contextvars.Context:
+        if signals:
+            signal.raise_signal(signals.pop())
+        return copy_context()
+
+    monkeypatch.setattr(contextvars, "copy_context", signal_and_copy_context)
+
+    async def body() -> None:
+        calls.append(FIRST)
 
     with pytest.raises(TimeLimitError):
-        runner.run(body)
+        AsyncRunner(refuse_settings).run(body)
 
-    assert steps == [CANCELLED]
-    assert runner.run(count_roles, runner, role_name) == 0
+    assert signals == []
+    assert calls == []
+
+
+@pytest.mark.parametrize("outcome", [None, ValueError(TASK_ERROR), TimeLimitError()])
+def test_the_signal_handlers_are_put_back(set_signal_handler: SetSignalHandler, outcome: Exception | None) -> None:
+    """After `run`, whether it returned, failed or was interrupted, the handlers are those the caller had."""
+    set_signal_handler(signal.SIGALRM, exceed_limit)
+    set_signal_handler(signal.SIGUSR1, exit_process)
+
+    async def body() -> None:
+        if isinstance(outcome, TimeLimitError):
+            signal.raise_signal(signal.SIGALRM)
+            await asyncio.sleep(WAIT_LIMIT)
+        if outcome is not None:
+            raise outcome
+
+    with contextlib.suppress(ValueError, TimeLimitError):
+        AsyncRunner(refuse_settings).run(body)
+
+    assert signal.getsignal(signal.SIGALRM) is exceed_limit
+    assert signal.getsignal(signal.SIGUSR1) is exit_process
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_a_handler_the_coroutine_sets_stays(set_signal_handler: SetSignalHandler) -> None:
+    """`run` puts a handler back only where its own is still installed."""
+    set_signal_handler(signal.SIGALRM, exceed_limit)
+
+    async def body() -> None:
+        set_signal_handler(signal.SIGALRM, exit_process)
+
+    AsyncRunner(refuse_settings).run(body)
+
+    assert signal.getsignal(signal.SIGALRM) is exit_process
+
+
+def test_a_signal_while_the_handlers_are_put_back(
+    set_signal_handler: SetSignalHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A handler that raises as soon as it is back does not keep the others from coming back; `run` raises it."""
+    signals = [signal.SIGALRM, signal.SIGUSR1]
+    for signum in signals:
+        set_signal_handler(signum, exceed_limit)
+    set_handler = signal.signal
+    sent: list[int] = []
+
+    def set_handler_and_signal(signum: int, handler: Any) -> Any:  # noqa: ANN401 - as `signal.signal`
+        previous = set_handler(signum, handler)
+        if handler is exceed_limit and not sent:
+            # The first of the two to come back, whichever it is.
+            sent.append(signum)
+            signal.raise_signal(signum)
+        return previous
+
+    monkeypatch.setattr(signal, "signal", set_handler_and_signal)
+
+    async def body() -> None:
+        """Return at once."""
+
+    with pytest.raises(TimeLimitError):
+        AsyncRunner(refuse_settings).run(body)
+
+    assert len(sent) == 1
+    assert [signal.getsignal(signum) for signum in signals] == [exceed_limit, exceed_limit]
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+@pytest.mark.parametrize(
+    ("leave", "expected", "expected_steps"),
+    [
+        pytest.param(lambda: signal.raise_signal(signal.SIGUSR1), SystemExit, [CLEANED], id="handler"),
+        pytest.param(lambda: sys.exit(EXIT_STATUS), SystemExit, [], id="clean-up"),
+        # As with `asyncio.run`, Ctrl-C does not wait for a clean-up that has already begun.
+        pytest.param(lambda: signal.raise_signal(signal.SIGINT), KeyboardInterrupt, [], id="ctrl-c"),
+    ],
+)
+def test_an_exit_during_the_clean_up_replaces_the_time_limit(
+    set_signal_handler: SetSignalHandler,
+    leave: Callable[[], None],
+    expected: type[BaseException],
+    expected_steps: list[str],
+) -> None:
+    """`SystemExit` and `KeyboardInterrupt` are never dropped for an ordinary exception that came first."""
+    set_signal_handler(signal.SIGALRM, exceed_limit)
+    set_signal_handler(signal.SIGUSR1, exit_process)
+    steps: list[str] = []
+
+    async def body() -> None:
+        signal.raise_signal(signal.SIGALRM)
+        try:
+            await asyncio.sleep(WAIT_LIMIT)
+        finally:
+            leave()
+            await asyncio.sleep(0)
+            steps.append(CLEANED)
+
+    with pytest.raises(expected) as raised:
+        AsyncRunner(refuse_settings).run(body)
+
+    assert getattr(raised.value, "code", EXIT_STATUS) == EXIT_STATUS
+    assert steps == expected_steps
+
+
+def test_a_second_time_limit_leaves_the_clean_up_alone(set_signal_handler: SetSignalHandler) -> None:
+    """While the coroutine cleans up, what a signal handler raises is only logged; `run` raises the first exception."""
+    failures = [ValueError(SECOND), ValueError(FIRST)]
+    steps: list[str] = []
+    reports: list[dict[str, Any]] = []
+
+    def fail(_signum: int, _frame: FrameType | None) -> NoReturn:
+        raise failures.pop()
+
+    set_signal_handler(signal.SIGALRM, fail)
+
+    async def body() -> None:
+        asyncio.get_running_loop().default_exception_handler = reports.append  # type: ignore[assignment, method-assign]
+        signal.raise_signal(signal.SIGALRM)
+        try:
+            await asyncio.sleep(WAIT_LIMIT)
+        finally:
+            signal.raise_signal(signal.SIGALRM)
+            await asyncio.sleep(SIGNAL_INTERVAL)
+            steps.append(CLEANED)
+
+    with pytest.raises(ValueError, match=FIRST):
+        AsyncRunner(refuse_settings).run(body)
+
+    assert steps == [CLEANED]
+    assert [str(report["exception"]) for report in reports] == [SECOND]
 
 
 def test_a_second_failing_callback_leaves_the_clean_up_alone() -> None:
@@ -449,23 +645,57 @@ def test_a_second_failing_callback_leaves_the_clean_up_alone() -> None:
         loop.default_exception_handler = reports.append  # type: ignore[assignment, method-assign]
         loop.call_soon(fail, FIRST)
         try:
-            await asyncio.Event().wait()
+            await asyncio.sleep(WAIT_LIMIT)
         finally:
-            failed = asyncio.Event()
             loop.call_soon(fail, SECOND)
-            loop.call_soon(failed.set)
-            await failed.wait()
-            steps.append(CANCELLED)
+            await asyncio.sleep(SIGNAL_INTERVAL)
+            steps.append(CLEANED)
 
     with pytest.raises(ValueError, match=FIRST):
         AsyncRunner(refuse_settings).run(body)
 
-    assert steps == [CANCELLED]
+    assert steps == [CLEANED]
     assert [str(report["exception"]) for report in reports] == [SECOND]
 
 
-def test_a_failure_of_the_callback_that_ends_the_loop_does_not_hang(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When the exception hits the callback that stops the loop for a finished coroutine, `run` still ends."""
+@pytest.mark.parametrize("in_callback", [False, True])
+def test_an_interruption_at_the_end_lets_the_other_tasks_clean_up(
+    set_signal_handler: SetSignalHandler,
+    in_callback: bool,  # noqa: FBT001
+) -> None:
+    """After the coroutine has returned, an interruption is raised but does not cut off the tasks it left behind."""
+    set_signal_handler(signal.SIGALRM, exceed_limit)
+    steps: list[str] = []
+
+    def fail() -> NoReturn:
+        raise TimeLimitError
+
+    async def left_behind() -> None:
+        try:
+            await asyncio.sleep(WAIT_LIMIT)
+        finally:
+            if in_callback:
+                asyncio.get_running_loop().call_soon(fail)
+            else:
+                signal.raise_signal(signal.SIGALRM)
+            await asyncio.sleep(SIGNAL_INTERVAL)
+            steps.append(CLEANED)
+
+    async def body() -> None:
+        task = asyncio.create_task(left_behind())
+        await asyncio.sleep(0)
+        assert not task.done()
+
+    with pytest.raises(TimeLimitError):
+        AsyncRunner(refuse_settings).run(body)
+
+    assert steps == [CLEANED]
+
+
+def test_a_failure_of_the_callback_that_ends_the_loop_does_not_hang(
+    monkeypatch: pytest.MonkeyPatch, loguru_messages: list[str]
+) -> None:
+    """When the exception hits the callback that stops the loop for a finished coroutine, `run` ends at once."""
     stop_loop = asyncio.base_events._run_until_complete_cb
     failures = [ValueError(CALLBACK_ERROR)]
 
@@ -482,23 +712,23 @@ def test_a_failure_of_the_callback_that_ends_the_loop_does_not_hang(monkeypatch:
     with pytest.raises(ValueError, match=CALLBACK_ERROR):
         AsyncRunner(refuse_settings).run(body)
 
+    # It did not wait for the limit on the clean-up.
+    assert loguru_messages == []
+
 
 # The abandoned coroutine is destroyed when it is collected, which asyncio and SQLAlchemy report.
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
 @pytest.mark.filterwarnings("ignore:The garbage collector is trying to clean up non-checked-in connection")
-@pytest.mark.parametrize("in_callback", [False, True])
 def test_an_interrupted_coroutine_that_does_not_end_is_abandoned(  # noqa: PLR0913, PLR0917 - its fixtures
     runner: AsyncRunner,
     role_name: str,
     admin_user: User,
-    set_alarm_handler: Callable[[AlarmHandler], None],
+    interrupt: Callable[[], None],
     monkeypatch: pytest.MonkeyPatch,
     loguru_messages: list[str],
-    in_callback: bool,  # noqa: FBT001
 ) -> None:
     """After the clean-up time `run` raises, though the coroutine still waits, and its connection is closed."""
     monkeypatch.setattr(kwik.runner, "CLEANUP_TIMEOUT", SHORT_CLEANUP)
-    set_alarm_handler(exceed_limit if in_callback else exceed_limit_while_waiting)
     backends: list[int] = []
 
     async def body() -> None:
@@ -506,18 +736,14 @@ def test_an_interrupted_coroutine_that_does_not_end_is_abandoned(  # noqa: PLR09
             session.add(Role(name=role_name, is_active=True, creator_user_id=admin_user.id))
             await session.flush()
             backends.append(await session.scalar(text("SELECT pg_backend_pid()")))
-            if in_callback:
-                asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGALRM)
-            else:
-                send_alarm_soon()
-            while True:
-                try:
-                    await asyncio.Event().wait()
-                except asyncio.CancelledError:
-                    continue
+            interrupt()
+            deadline = time.monotonic() + WAIT_LIMIT
+            while time.monotonic() < deadline:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.sleep(WAIT_LIMIT)
 
     async def backend_is_gone(backend: int) -> bool:
-        deadline = time.monotonic() + BACKEND_TIMEOUT
+        deadline = time.monotonic() + WAIT_LIMIT
         statement = text("SELECT count(*) FROM pg_stat_activity WHERE pid = :pid").bindparams(pid=backend)
         while time.monotonic() < deadline:
             # A transaction of its own each time: the view is a snapshot taken once per transaction.
@@ -530,10 +756,37 @@ def test_an_interrupted_coroutine_that_does_not_end_is_abandoned(  # noqa: PLR09
     with pytest.raises(TimeLimitError):
         runner.run(body)
 
+    assert any(CUT_SHORT in message for message in loguru_messages)
     assert runner.run(backend_is_gone, backends[0])
     assert runner.run(count_roles, runner, role_name) == 0
-    assert any("did not finish its clean-up" in message for message in loguru_messages)
     gc.collect()
+
+
+def test_the_limit_covers_the_threads_of_an_interrupted_coroutine(
+    set_signal_handler: SetSignalHandler, monkeypatch: pytest.MonkeyPatch, loguru_messages: list[str]
+) -> None:
+    """After an interruption `run` does not wait longer than the limit for a thread of `asyncio.to_thread`."""
+    monkeypatch.setattr(kwik.runner, "CLEANUP_TIMEOUT", SHORT_CLEANUP)
+    set_signal_handler(signal.SIGALRM, exceed_limit)
+    release = threading.Event()
+    ended = threading.Event()
+
+    def block() -> None:
+        release.wait(WAIT_LIMIT)
+        ended.set()
+
+    async def body() -> None:
+        signal.raise_signal(signal.SIGALRM)
+        await asyncio.to_thread(block)
+
+    try:
+        with pytest.raises(TimeLimitError):
+            AsyncRunner(refuse_settings).run(body)
+        assert not ended.is_set()
+        assert any(CUT_SHORT in message for message in loguru_messages)
+    finally:
+        release.set()
+    assert ended.wait(WAIT_LIMIT)
 
 
 def test_a_failed_background_task_cancels_nothing() -> None:
@@ -622,7 +875,21 @@ def test_task_runner_shows_the_test_data_to_a_task_run_by_a_sync_test(seeded_rol
     assert runner.run(count_roles, runner, TASK_ROLE) == 1
 
 
+@pytest.mark.usefixtures("task_runner")
+def test_task_runner_refuses_a_thread_that_does_not_see_it(created_engines: list[Engine | AsyncEngine]) -> None:
+    """A task started in a plain thread, which has no context of the test, is refused instead of committing for real."""
+    runner = AsyncRunner(refuse_settings)
+
+    with ThreadPoolExecutor(1) as threads:
+        future = threads.submit(runner.run, count_roles, runner, TASK_ROLE)
+        with pytest.raises(RuntimeError, match=r"task_runner.*thread"):
+            future.result(WAIT_LIMIT)
+
+    assert created_engines == []
+
+
 async def test_task_runner_leaves_nothing_behind(session: KwikAsyncSession) -> None:
     """In a test without the fixture no transaction is overridden and nothing the tasks committed is left."""
     assert kwik.runner._transaction_override.get() is None
+    assert not kwik.runner._is_overridden.is_set()
     assert await session.scalar(select(func.count()).select_from(Role).where(Role.name == TASK_ROLE)) == 0
