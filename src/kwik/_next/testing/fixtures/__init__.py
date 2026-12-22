@@ -39,6 +39,9 @@ is in a transaction, the test fails at once when it sends a request or uses `ses
 | `task_runner` | function | Puts the transactions of every `AsyncRunner` on the test's connection. |
 | `client.sibling` | method | `client.sibling(client_address=...)`: a second client of the same application and test, \
 with another peer address. |
+| `concurrent_client` | function | A client whose requests may run at the same time, with real commits, on a clone of \
+the worker's database that is dropped after the test. It is refused with `session`, and needs every engine on the \
+database to be in `engine_registry`. An override extends it by requesting `concurrent_client`. |
 
 Three rules concern the time while a request runs:
 
@@ -62,6 +65,7 @@ from kwik._next.testing.fixtures.app_client import (
     sync_engine,
     sync_session,
 )
+from kwik._next.testing.fixtures.concurrent import concurrent_client
 from kwik._next.testing.fixtures.core_fixtures import (
     admin_context,
     admin_user,
@@ -88,6 +92,7 @@ __all__ = [
     "auth_store",
     "bind_app_sessions",
     "client",
+    "concurrent_client",
     "engine",
     "kwik_allowed_thread_prefixes",
     "kwik_app",

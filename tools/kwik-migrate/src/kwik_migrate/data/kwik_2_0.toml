@@ -2762,6 +2762,19 @@ blocking = false
 note = "An async client whose requests run on sessions bound to the test's connection; 2.0 has no worker_client module"
 
 [[symbol]]
+name = "kwik.testing.fixtures.concurrent_client"
+kind = "fixture"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A client whose requests may run at the same time, with real commits, on a clone of the worker's database"
+
+[[symbol]]
 name = "kwik.testing.fixtures.core_fixtures.admin_context"
 kind = "fixture"
 fate = "unchanged"
@@ -3231,6 +3244,14 @@ async = true
 type = "kwik.testing.KwikClient"
 fate = "retyped"
 note = "An async client whose requests run on sessions bound to the test's connection"
+
+[[fixture]]
+name = "concurrent_client"
+scope = "function"
+async = true
+type = "kwik.testing.KwikClient"
+fate = "new"
+note = "A client whose requests may run at the same time, with real commits, on a clone of the worker's database"
 
 [[fixture]]
 name = "engine"

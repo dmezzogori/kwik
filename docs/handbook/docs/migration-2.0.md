@@ -243,6 +243,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.testing.fixtures.bcrypt_memo._kwik_bcrypt_memo_scope` | fixture | unchanged | Autouse; scopes the memo to each test. Also importable as `kwik.testing.fixtures._kwik_bcrypt_memo_scope`. |
 | `kwik.testing.fixtures.bind_app_sessions` | function | new | Points app.state.SessionLocal at sessions on the connection of a rolled_back_session session until the block exits. Used with `async with`. |
 | `kwik.testing.fixtures.client` | fixture | retyped | An async client whose requests run on sessions bound to the test's connection; 2.0 has no worker_client module. Also importable as `kwik.testing.fixtures.worker_client.client`. |
+| `kwik.testing.fixtures.concurrent_client` | fixture | new | A client whose requests may run at the same time, with real commits, on a clone of the worker's database. |
 | `kwik.testing.fixtures.core_fixtures.admin_context` | fixture | unchanged | Context over the test's AsyncSession with the admin user. Also importable as `kwik.testing.fixtures.admin_context`. |
 | `kwik.testing.fixtures.core_fixtures.admin_user` | fixture | unchanged | Seeded once; returned detached with its roles and permissions loaded. Also importable as `kwik.testing.fixtures.admin_user`. |
 | `kwik.testing.fixtures.core_fixtures.engine` | fixture | retyped | AsyncEngine; schema creation moved to kwik_schema. Also importable as `kwik.testing.fixtures.engine`. |
@@ -293,6 +294,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `admin_user` | session | yes | `kwik.models.user.User` | unchanged | Seeded once; returned detached with its roles and permissions loaded |
 | `auth_store` | session | no | `kwik.auth.memory.InMemoryAuthSessionStore` | unchanged | The store kwik_app is configured with |
 | `client` | function | yes | `kwik.testing.KwikClient` | retyped | An async client whose requests run on sessions bound to the test's connection |
+| `concurrent_client` | function | yes | `kwik.testing.KwikClient` | new | A client whose requests may run at the same time, with real commits, on a clone of the worker's database |
 | `engine` | session | yes | `sqlalchemy.ext.asyncio.AsyncEngine` | retyped | AsyncEngine; schema creation moved to kwik_schema |
 | `engine_registry` | session | no | `weakref.WeakSet[sqlalchemy.engine.Engine \| sqlalchemy.ext.asyncio.AsyncEngine]` | new | Internal; the engines kwik creates on the worker, held weakly |
 | `kwik_allowed_thread_prefixes` | session | no | `tuple[str, ...]` | unchanged | Thread-name prefixes the leak check allows; override to add your own |

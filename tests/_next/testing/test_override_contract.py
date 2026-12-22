@@ -60,6 +60,7 @@ TABLE_ROWS = (
     "sync_session",
     "sibling_session",
     "client.sibling",
+    "concurrent_client",
 )
 
 
@@ -253,6 +254,20 @@ async def test_client(client: KwikClient, session: KwikAsyncSession, admin_user:
     session.add(Role(name=ROLE_NAME, is_active=True, creator_user_id=admin_user.id))
     with pytest.raises(pytest.fail.Exception, match="not flushed"):
         await client.get(ROLES_PATH, params={"name": ROLE_NAME})
+
+
+async def test_concurrent_client(
+    concurrent_client: KwikClient, kwik_app: Kwik, engine: AsyncEngine, admin_user: User
+) -> None:
+    """`concurrent_client`: it calls `kwik_app`, whose commits reach neither the worker's database nor the next test."""
+    assert concurrent_client.app is kwik_app.app
+    parameters = {"name": ROLE_NAME, "creator_id": admin_user.id}
+
+    assert (await concurrent_client.post(ROLES_PATH, params=parameters)).status_code == HTTPStatus.OK
+
+    async with kwik_app.app.state.SessionLocal() as session:
+        assert await count_roles(session, ROLE_NAME) == 1
+    assert await count_roles_outside(engine, ROLE_NAME) == 0
 
 
 async def test_kwik_allowed_thread_prefixes(

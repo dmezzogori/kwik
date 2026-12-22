@@ -19,7 +19,13 @@ Async HTTP clients that call an ASGI application in process, for tests.
 from __future__ import annotations
 
 import inspect
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+)
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -42,11 +48,11 @@ from kwik._next.testing.siblings import (
     requests_of,
     siblings_of,
 )
-from kwik.database import _after_commit_queue_kept
+from kwik.database import _after_commit_queue_kept, async_session_scope
 from kwik.settings import BaseKwikSettings
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Generator
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 
     from starlette.types import ASGIApp
 
@@ -121,6 +127,8 @@ class KwikClient(httpx2.AsyncClient):
         self._raise_server_exceptions = raise_server_exceptions
         self._arguments = dict(kwargs)
         self._session: AsyncSession | None = None
+        # Whether the application is on a database of the test's own, where the helpers may commit too.
+        self._commits = False
         self._before_request: list[Callable[[httpx2.Request], object]] = []
         self._after_response: list[Callable[[httpx2.Response], object]] = []
         self._after_request: list[Callable[[AsyncSession], Awaitable[None]]] = []
@@ -141,7 +149,7 @@ class KwikClient(httpx2.AsyncClient):
 
     @property
     def kwik_session(self) -> AsyncSession | None:
-        """The test's session the client is bound to, or None for a client that no fixture bound."""
+        """The test's session the client is bound to, or None for one without it, as that of ``concurrent_client``."""
         return self._session
 
     def after_request(self, callback: Callable[[AsyncSession], Awaitable[None]]) -> None:
@@ -179,6 +187,7 @@ class KwikClient(httpx2.AsyncClient):
             **arguments,
         )
         sibling._session = self._session
+        sibling._commits = self._commits
         sibling._before_request = self._before_request
         sibling._after_response = self._after_response
         sibling._after_request = self._after_request
@@ -401,20 +410,34 @@ class IdentityAwareTestClient:
             raise RuntimeError(msg)
         return settings
 
-    def _store(self) -> AuthSessionStore | None:
-        """Return the store given to the client, else the application's, built on the test's session if need be."""
+    @asynccontextmanager
+    async def _store(self) -> AsyncGenerator[AuthSessionStore | None, None]:
+        """
+        Yield the store given to the client, else the application's, or None when there is neither.
+
+        One that the application builds on a database session gets the test's, or for the client of
+        ``concurrent_client`` a session of its own, which is committed when the block exits.
+        """
         if self._auth_session_store is not None:
-            return self._auth_session_store
-        if self._app_state_attribute("auth_session_store") is None:
+            yield self._auth_session_store
+        elif self._app_state_attribute("auth_session_store") is None and self._session is None:
             if self._app_state_attribute("auth_session_store_factory") is None:
-                return None
-            if self._session is None:
-                msg = (
-                    "the application builds its auth session store on a database session, and the client is bound to "
-                    "none: wrap the client of the client fixture, or pass auth_session_store"
-                )
-                raise RuntimeError(msg)
-        return store_for(self._client.app, self._session)
+                yield None
+            else:
+                async with self._committed_session() as session:
+                    yield store_for(self._client.app, session)
+        else:
+            yield store_for(self._client.app, self._session)
+
+    def _committed_session(self) -> AbstractAsyncContextManager[AsyncSession]:
+        """Return a session of the application that commits, if the wrapped client is that of ``concurrent_client``."""
+        if not getattr(self._client, "_commits", False):
+            msg = (
+                "the application builds its auth session store on a database session, and the client is bound to "
+                "none: wrap the client of the client or the concurrent_client fixture, or pass auth_session_store"
+            )
+            raise RuntimeError(msg)
+        return async_session_scope(session=self._client.app.state.SessionLocal(), commit=True)
 
     async def token_for(self, user: User) -> str:
         """
@@ -425,7 +448,8 @@ class IdentityAwareTestClient:
         the call opens a session in it, so the token passes the per-request session check. A store that
         the application builds on a database session gets the test's, which is then flushed, so the
         application finds the auth session. An endpoint cannot have a new token made with such a store, nor with
-        the ``auth_session_store`` argument: that fails the test.
+        the ``auth_session_store`` argument: that fails the test. With the client of ``concurrent_client`` a store
+        on a database session gets a short one that commits, and an endpoint can have a token made too.
 
         Args:
             user: User to authenticate as
@@ -442,20 +466,20 @@ class IdentityAwareTestClient:
             return self._token_cache[user.id]
 
         settings = self._signing_settings()
-        store = self._store()
-        # The store that the requests of the application share is not built on the test's session. Any other may be.
-        is_shared = store is self._app_state_attribute("auth_session_store")
-        if not is_shared and self._session is not None and is_in_application():
-            pytest.fail(
-                "a new token would be written through the test's session, inside the transaction of the running "
-                "request: make the token with token_for before the request"
-            )
-        if store is None:
-            token = create_token(user_id=user.id, settings=settings).access_token
-        else:
-            token = (await open_session(user_id=user.id, settings=settings, store=store)).access_token
-            if self._session is not None:
-                await self._session.flush()
+        async with self._store() as store:
+            # The store that the requests of the application share is not built on the test's session. Any other may be.
+            is_shared = store is self._app_state_attribute("auth_session_store")
+            if not is_shared and self._session is not None and is_in_application():
+                pytest.fail(
+                    "a new token would be written through the test's session, inside the transaction of the running "
+                    "request: make the token with token_for before the request"
+                )
+            if store is None:
+                token = create_token(user_id=user.id, settings=settings).access_token
+            else:
+                token = (await open_session(user_id=user.id, settings=settings, store=store)).access_token
+                if self._session is not None:
+                    await self._session.flush()
 
         self._token_cache[user.id] = token
         return token
