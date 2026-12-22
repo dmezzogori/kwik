@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Literal
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.inference import WITHOUT_MEMBERS
+from kwik_migrate.convert.inference import MARKS, OVERLOADS, TRANSPARENT_DECORATORS, WITHOUT_MEMBERS
 from kwik_migrate.convert.origins import SYNC
 from kwik_migrate.convert.scopes import Received
 from kwik_migrate.convert.symbols import FunctionInfo
@@ -38,20 +38,6 @@ CONVERTED_OWNERS: dict[str, Owner] = {
     names.CONNECTION: "AsyncConnection",
 }
 """The async class that takes the place of each sync one."""
-
-PROTOCOLS = frozenset({"typing.Protocol", "typing_extensions.Protocol"})
-OVERLOADS = frozenset({"typing.overload", "typing_extensions.overload"})
-TRANSPARENT_DECORATORS = frozenset(
-    {
-        "builtins.staticmethod",
-        "builtins.classmethod",
-        "abc.abstractmethod",
-        "functools.wraps",
-        *(f"{module}.{name}" for module in ("typing", "typing_extensions") for name in ("final", "override")),
-    }
-)
-"""Decorators after which a call still runs the function itself and gives its result."""
-MARKS = "pytest.mark."
 
 
 @dataclass(frozen=True)
@@ -211,8 +197,8 @@ def _is_certain(name: str, symbols: SymbolIndex) -> bool:
 
 def _is_stub(name: str, symbols: SymbolIndex) -> bool:
     """Tell whether a function is a method of a protocol: what runs is a method of a class that may not name it."""
-    cls = symbols.classes.get(symbols.functions[name].class_name or "")
-    return cls is not None and not PROTOCOLS.isdisjoint(cls.bases)
+    cls = symbols.functions[name].class_name
+    return cls is not None and symbols.is_protocol(cls)
 
 
 def _is_transparent(decorator: str, symbols: SymbolIndex) -> bool:

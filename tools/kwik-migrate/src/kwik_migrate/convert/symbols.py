@@ -14,10 +14,12 @@ from libcst.metadata import PositionProvider
 
 from kwik_migrate.convert.inference import (
     NAMES,
+    SELF_TYPES,
     UNKNOWN,
     Inference,
     Parameter,
     PytestRole,
+    is_accessor,
     is_annotated,
     is_none,
     is_unknown,
@@ -131,7 +133,7 @@ class SymbolIndex(Inference):
             for cls in module.classes:
                 found.setdefault(cls.name, []).append(self._class(cls, positions))
             for qualified, infos in found.items():
-                last = infos[0] if self._is_accessor(infos[-1]) else infos[-1]
+                last = infos[0] if is_accessor(infos[-1].node) else infos[-1]
                 if isinstance(last, FunctionInfo):
                     self.functions[qualified] = last
                 else:
@@ -164,18 +166,6 @@ class SymbolIndex(Inference):
         return self.resolve(without_subscript(binding.value.func), binding.scope)
 
     @staticmethod
-    def _is_accessor(info: FunctionInfo | ClassInfo) -> bool:
-        """Tell whether a definition is the setter or deleter of the property of its name."""
-        decorators = info.node.decorators
-        return any(
-            isinstance(d.decorator, libcst.Attribute)
-            and isinstance(d.decorator.value, libcst.Name)
-            and d.decorator.value.value == info.node.name.value
-            and d.decorator.attr.value in {"setter", "deleter", "getter"}
-            for d in decorators
-        )
-
-    @staticmethod
     def _span(node: libcst.CSTNode, positions: Mapping[libcst.CSTNode, object]) -> Span:
         code = positions[node]
         return Span(code.start.line, code.start.column, code.end.line, code.end.column)  # type: ignore[attr-defined]
@@ -202,7 +192,8 @@ class SymbolIndex(Inference):
         set_names = {
             name for name, bindings in raw.scope.bindings.items() if not any(isinstance(b, Defined) for b in bindings)
         }
-        types = {name: self._own_attribute(raw, name) for name in sorted(set_names | raw.writes.keys())}
+        found = {name: self._own_attribute(raw, name) for name in sorted(set_names | raw.writes.keys())}
+        types = {name: raw.name if type_ in SELF_TYPES else type_ for name, type_ in found.items()}
         return ClassInfo(
             name=raw.name,
             module=raw.scope.module,

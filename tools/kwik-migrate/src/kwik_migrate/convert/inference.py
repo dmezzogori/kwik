@@ -50,6 +50,30 @@ WITHOUT_MEMBERS = frozenset(
 )
 """External bases that define no method or attribute an application could mean."""
 
+PROTOCOLS = frozenset(f"{module}.Protocol" for module in TYPING)
+SELF_TYPES = frozenset(f"{module}.Self" for module in TYPING)
+OVERLOADS = frozenset(f"{module}.overload" for module in TYPING)
+MARKS = "pytest.mark."
+TRANSPARENT_DECORATORS = frozenset(
+    {
+        "builtins.staticmethod",
+        "builtins.classmethod",
+        "abc.abstractmethod",
+        "functools.wraps",
+        *(f"{module}.{name}" for module in TYPING for name in ("final", "override")),
+    }
+)
+"""Decorators after which a call still runs the function itself and gives its result."""
+PROPERTIES = frozenset({"builtins.property", "functools.cached_property"})
+ITERATORS = ("Iterator", "Generator")
+YIELDED_TYPES = {
+    "contextlib.contextmanager": frozenset(f"{m}.{name}" for m in ("typing", "collections.abc") for name in ITERATORS),
+    "contextlib.asynccontextmanager": frozenset(
+        f"{m}.Async{name}" for m in ("typing", "collections.abc") for name in ITERATORS
+    ),
+}
+"""For each decorator that makes a context manager, the generic types whose first argument is what ``with`` binds."""
+
 FIXTURE_DECORATORS = frozenset({"pytest.fixture", "pytest_asyncio.fixture"})
 NAMES, TYPES, EVERYTHING = range(3)
 """
@@ -57,6 +81,8 @@ The levels: names alone, for the bases of classes; then types too, for the decor
 application whose state is read; then the types of the parameters filled by fixtures and of the application's session
 factory.
 """
+
+MANAGER, ASYNC_MANAGER = YIELDED_TYPES
 
 LOCAL = "<local>"
 """Starts the name a local variable has while definitions are solved; the public methods return None for it."""
@@ -163,6 +189,17 @@ def is_annotated(binding: Binding) -> bool:
     return isinstance(binding, Assigned) and binding.annotation is not None
 
 
+def is_accessor(node: libcst.FunctionDef | libcst.ClassDef) -> bool:
+    """Tell whether a definition adds to the property of its name."""
+    return any(
+        isinstance(d.decorator, libcst.Attribute)
+        and isinstance(d.decorator.value, libcst.Name)
+        and d.decorator.value.value == node.name.value
+        and d.decorator.attr.value in {"setter", "deleter", "getter"}
+        for d in node.decorators
+    )
+
+
 def _binds_none(binding: Binding) -> bool:
     return isinstance(binding, Assigned) and binding.annotation is None and is_none(binding.value)
 
@@ -182,6 +219,9 @@ class Inference:
         self._raw_functions = {
             function.name: function for module in collected.values() for function in module.functions
         }
+        self._definitions_of: dict[str, list[RawFunction]] = {}
+        for function in (function for module in collected.values() for function in module.functions):
+            self._definitions_of.setdefault(function.name, []).append(function)
         self._raw_classes: dict[str, RawClass] = {}
         self._ambiguous: set[str] = set()
         """Classes defined more than once: which definition a name means is not known."""
@@ -208,6 +248,7 @@ class Inference:
         self._orders: dict[str, list[str]] = {}
         self._ancestors_of: dict[str, dict[str, None]] = {}
         self._bases_of: dict[str, tuple[str, ...]] = {}
+        self._markers: dict[RawFunction, frozenset[str]] = {}
         self._given: dict[RawFunction, frozenset[str]] = {}
         self._fixtures: dict[str, list[RawFunction | None]] | None = None
         self._star_names: dict[str, frozenset[str]] = {}
@@ -290,6 +331,18 @@ class Inference:
         """Return the class of the attribute ``name`` of the instances of ``cls``."""
         return self._attribute_type(cls, name) or None
 
+    def is_protocol(self, cls: str) -> bool:
+        """Tell whether a class of the project is itself a protocol, not only one that names a protocol as a base."""
+        return not PROTOCOLS.isdisjoint(self._bases(cls))
+
+    def definitions_of(self, name: str) -> Sequence[RawFunction]:
+        """Return the definitions a function of the project has, without overloads and the accessors of a property."""
+        return [
+            raw
+            for raw in self._definitions_of.get(name, [])
+            if OVERLOADS.isdisjoint(self._decorated(raw)) and not is_accessor(raw.node)
+        ]
+
     def variable_bindings(self, name: str | None) -> Sequence[Binding]:
         """Return the bindings of a module or class variable of the project, none for any other name."""
         variable = self._variable(name or "")
@@ -306,12 +359,13 @@ class Inference:
         return self._attribute_sources(self._raw_classes[owner], name) if owner else []
 
     def _attribute_type(self, cls: str, name: str) -> str | None:
-        return self._search(
+        found = self._search(
             self._order(cls),
             name,
             lambda raw: self._own_attribute(raw, name),
             lambda current: names.ATTRIBUTE_TYPES.get((current, name)),
         )
+        return cls if found in SELF_TYPES else found
 
     def _search(
         self,
@@ -682,7 +736,7 @@ class Inference:
     def _attribute_path(self, expression: libcst.Attribute, scope: Scope) -> str | None:
         receiver = self._path(expression.value, scope)
         name = expression.attr.value
-        if receiver is not None:
+        if receiver is not None and receiver not in self._raw_functions:  # which may be a property
             if self._is_plain_module(receiver) and self._is_ambiguous_submodule(receiver, name, scope):
                 return None
             return self._member(receiver, name) if receiver else NOTHING
@@ -770,10 +824,13 @@ class Inference:
             return self._type_of_name(expression.value, scope)
         return self._solve(("value", expression, scope), lambda: self._value_type(expression, scope))
 
-    def _value_type(self, expression: libcst.BaseExpression, scope: Scope) -> str | None:
+    def _value_type(self, expression: libcst.BaseExpression, scope: Scope) -> str | None:  # noqa: PLR0911
         match expression:
-            case libcst.Await(expression=libcst.Call(func=libcst.Attribute() as method)):
-                return self._method_result(method, scope, names.AWAITED_RESULTS)
+            case libcst.Await(expression=libcst.Call(func=func)):
+                found = self._called(func, scope, is_async=True)
+                if found is None and isinstance(func, libcst.Attribute):
+                    return self._method_result(func, scope, names.AWAITED_RESULTS)
+                return found
             case libcst.Attribute():
                 return self._attribute(expression, scope)
             case libcst.Call():
@@ -833,6 +890,8 @@ class Inference:
         if callee is not None:
             if factory := names.FACTORY_RESULTS.get(callee) or names.LIBRARY_FACTORIES.get(callee):
                 return factory
+            if (found := self._called(call.func, scope)) is not None:
+                return found
             cls = self._denoted(callee)
             if cls == NOTHING:
                 return NOTHING
@@ -844,11 +903,83 @@ class Inference:
             result = self._method_result(call.func, scope, names.METHOD_RESULTS)
             if result is not None:
                 return result
-        type_ = self._type(call.func, scope)
-        if not type_:
-            return type_
+        return self._session_from(self._type(call.func, scope))
+
+    def _session_from(self, factory: str | None) -> str | None:
+        """Return the class of the sessions a session factory makes, by its own class."""
+        if not factory:
+            return factory
         makers = {names.SESSIONMAKER: names.SESSION, names.ASYNC_SESSIONMAKER: names.ASYNC_SESSION}
-        return next((session for maker, session in makers.items() if self.is_subclass(type_, maker)), None)
+        return next((session for maker, session in makers.items() if self.is_subclass(factory, maker)), None)
+
+    def _called(
+        self, func: libcst.BaseExpression, scope: Scope, *, is_async: bool = False, manager: str | None = None
+    ) -> str | None:
+        """
+        Return the class in the return annotation of the function of the project ``func`` is.
+
+        ``is_async`` is for an awaited call; with ``manager``, the decorator that makes a context manager, it is the
+        class of what the function yields.
+        """
+        name = self._path(func, scope)
+        if not name or name not in self._raw_functions:
+            return NOTHING if name == NOTHING else None
+        markers = frozenset() if manager is None else frozenset({manager})
+        found = self._declared_result(name, markers, is_async=is_async or manager == ASYNC_MANAGER)
+        if found not in SELF_TYPES:
+            return found
+        if not isinstance(func, libcst.Attribute):
+            return None
+        if (type_ := self._type(func.value, scope)) is not None:
+            return type_
+        cls = self._denoted(self._path(func.value, scope) or "")
+        return cls if cls in self._raw_classes else None
+
+    def _declared_result(self, name: str, markers: frozenset[str], *, is_async: bool = False) -> str | None:
+        """Return the class all the definitions of a function are annotated to give, which may be ``Self``."""
+
+        def compute() -> str | None:
+            definitions = self.definitions_of(name)
+            return join([self._annotated_result(raw, markers, is_async=is_async) for raw in definitions])
+
+        return self._solve(("result", name, markers, is_async), compute) if self._level != NAMES else None
+
+    def _annotated_result(self, raw: RawFunction, markers: frozenset[str], *, is_async: bool) -> str | None:
+        """Return the class in the return annotation of a function decorated with one of ``markers``, or with none."""
+        decorators = {name for name in self._decorated(raw) if not self._is_transparent(name)}
+        yielded = [YIELDED_TYPES[name] for name in decorators if name in YIELDED_TYPES]
+        if (
+            raw.node.returns is None
+            or len(decorators) != min(len(markers), 1)
+            or not decorators <= markers
+            or raw.is_generator != bool(yielded)
+            or (raw.node.asynchronous is not None) != is_async
+            or self._is_protocol_method(raw, markers)
+        ):
+            return None
+        annotation: libcst.BaseExpression | None = raw.node.returns.annotation
+        if not yielded:
+            return self._annotated(annotation, raw.outer)
+        if isinstance(annotation, libcst.SimpleString):
+            annotation = self._parse(annotation)
+        if not isinstance(annotation, libcst.Subscript) or not (arguments := _elements(annotation)):
+            return None
+        form = self._path(annotation.value, raw.outer)
+        return self._annotated(arguments[0], raw.outer) if form in yielded[0] else NOTHING if form == NOTHING else None
+
+    def _is_protocol_method(self, raw: RawFunction, markers: frozenset[str]) -> bool:
+        """Tell whether a function is the stub of a method of a protocol; a property of one is an attribute."""
+        return markers != PROPERTIES and raw.enclosing.kind == "class" and self.is_protocol(raw.enclosing.name)
+
+    def _decorated(self, raw: RawFunction) -> frozenset[str]:
+        """Return the decorators of a function, by their names alone."""
+        if raw not in self._markers:
+            self._markers[raw] = frozenset(self._at(NAMES, lambda: self._decorators(raw)))
+        return self._markers[raw]
+
+    @staticmethod
+    def _is_transparent(decorator: str) -> bool:
+        return decorator in TRANSPARENT_DECORATORS or decorator.startswith(MARKS)
 
     def _method_result(
         self, method: libcst.Attribute, scope: Scope, results: Mapping[tuple[str, str], str]
@@ -881,7 +1012,7 @@ class Inference:
 
     def _entered_type(self, context: libcst.BaseExpression, scope: Scope, *, is_async: bool) -> str | None:
         """Return the class of ``target`` in ``with context as target``."""
-        found = self._entered_result(context, scope) if isinstance(context, libcst.Call) else None
+        found = self._entered_result(context, scope, is_async=is_async) if isinstance(context, libcst.Call) else None
         if found is None:
             found = self._type(context, scope)
             # A session gives itself; what any other object gives is not known.
@@ -890,20 +1021,27 @@ class Inference:
                 return None
         return names.ASYNC_SESSION if is_async and found == names.SESSION else found
 
-    def _entered_result(self, context: libcst.Call, scope: Scope) -> str | None:
+    def _entered_result(self, context: libcst.Call, scope: Scope, *, is_async: bool) -> str | None:
         """Return what a call known to give a context manager binds, None for any other call."""
         if isinstance(context.func, libcst.Attribute):
             result = self._method_result(context.func, scope, names.ENTERED_RESULTS)
             if result is not None:
                 return result
         path = self._path(context.func, scope)
-        return NOTHING if path == NOTHING else names.SESSION_CONTEXTS.get(path or "")
+        if path == NOTHING or path in names.SESSION_CONTEXTS:
+            return path and names.SESSION_CONTEXTS[path]
+        return self._called(context.func, scope, manager=ASYNC_MANAGER if is_async else MANAGER)
 
     def _own_attribute(self, raw: RawClass, name: str) -> str | None:
-        """Return the type a class itself gives to an attribute: its annotation, else what its assignments agree on."""
+        """
+        Return the type a class itself gives to an attribute: its annotation, else what its assignments agree on.
+
+        The type of a property may be ``Self``.
+        """
         bindings = raw.scope.bindings.get(name, [])
         if any(isinstance(b, Defined) for b in bindings):
-            return None
+            is_function = all(isinstance(b, Defined) for b in bindings) and f"{raw.name}.{name}" in self._raw_functions
+            return self._declared_result(f"{raw.name}.{name}", PROPERTIES) if is_function else None
         chosen = self._attribute_sources(raw, name)
         return self._solve(
             ("attribute", raw, name), lambda: join([self._instance_attribute(binding) for binding in chosen])

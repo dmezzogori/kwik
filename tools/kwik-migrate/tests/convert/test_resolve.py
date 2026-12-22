@@ -245,13 +245,99 @@ def test_sessions(
     assert getattr(found, "owner", None) == owner
 
 
+RETURNED = (
+    "from collections.abc import Iterator\nfrom contextlib import contextmanager\nimport sqlalchemy\n"
+    "from sqlalchemy.orm import Session, sessionmaker\nfrom sqlalchemy.ext.asyncio import AsyncSession\n"
+    "from kwik.crud import UserCtx\nfrom kwik.database import create_session\nfrom vendor import made\n"
+    "engine = sqlalchemy.create_engine('x')\nLocal = sessionmaker(made)\n"
+    "def outside() -> Session:\n    return made()\n"
+    "def passed(s: Session) -> Session:\n    return s\n"
+    "def passed_async(s) -> AsyncSession:\n    return s\n"
+    "def sync() -> Session:\n    return Session(engine)\n"
+    "def sync_later() -> Session:\n    s = Session(engine)\n    if made:\n        return made()\n    return s\n"
+    "def through() -> Session:\n    return sync()\n"
+    "def local() -> Session:\n    return Local()\n"
+    "def created(e) -> Session:\n    return create_session(e)\n"
+    "def wrapped() -> Session:\n    return made(engine)\n"
+    "def context() -> UserCtx: ...\n"
+    "def recursive(n) -> Session:\n    return recursive(n - 1)\n"
+    "@contextmanager\ndef scope(s: Session) -> Iterator[Session]:\n    yield s\n"
+    "@contextmanager\ndef sync_scope() -> Iterator[Session]:\n    with Session(engine) as s:\n        yield s\n"
+    "class Store:\n    def get(self, i): ...\n"
+    "class Repo:\n    def __init__(self, session: Session):\n        self._session = session\n"
+    "    @property\n    def session(self) -> Session:\n        return self._session\n"
+    "    def current(self) -> Session:\n        return self._session\n"
+    "    @property\n    def sync(self) -> Session:\n        return Session(engine)\n"
+    "    @property\n    def maker(self) -> sessionmaker: ...\n"
+    "    @property\n    def store(self) -> Store: ...\n"
+    "def repo(s: Session) -> Repo:\n    return Repo(s)\n"
+    "def kept(e) -> Session:\n    r = Repo(create_session(e))\n    return r.session\n"
+    "class Keeper:\n    def __init__(self, e):\n        self.session = passed(create_session(e))\n"
+    "def sync_repo() -> Repo:\n    return Repo(Session(engine))\n"
+)
+AWAITABLE = Resolved("flush", "session_awaitable")
+STAYS_SYNC = Resolved("flush", "session_sync")
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("outside().flush()", AWAITABLE),
+        ("passed(s).flush()", AWAITABLE),
+        ("x = passed(s)\nx.flush()", AWAITABLE),
+        ("context().session.flush()", AWAITABLE),
+        ("with scope(s) as x:\n    x.flush()", AWAITABLE),
+        ("Repo(s).session.flush()", AWAITABLE),
+        ("repo(s).current().flush()", AWAITABLE),
+        ("r.session.flush()", AWAITABLE),
+        ("r.maker().flush()", AWAITABLE),
+        ("r.store.get(1)", Resolved("app.m.Store.get", "project")),
+        ("sync().flush()", STAYS_SYNC),
+        ("through().flush()", STAYS_SYNC),
+        ("r.sync.flush()", STAYS_SYNC),
+        ("with sync_scope() as x:\n    x.flush()", STAYS_SYNC),
+        # A sync object is in sight, or a factory in a function that may stay sync.
+        ("sync_later().flush()", Unresolved("flush")),
+        ("wrapped().flush()", Unresolved("flush")),
+        ("local().flush()", Unresolved("flush")),
+        ("created(q).flush()", Unresolved("flush")),
+        ("kept(q).flush()", Unresolved("flush")),
+        ("Repo(created(q)).session.flush()", Unresolved("flush")),
+        ("Repo(Session(q)).session.flush()", Unresolved("flush")),
+        ("x = Session(q)\npassed(x).flush()", Unresolved("flush")),
+        ("Repo(create_session(q)).session.flush()", AWAITABLE),
+        ("Keeper(q).session.flush()", Unresolved("flush")),
+        ("passed(sync()).flush()", Unresolved("flush")),
+        ("passed_async(sync()).flush()", Unresolved("flush")),
+        ("with scope(sync()) as x:\n    x.flush()", Unresolved("flush")),
+        ("Repo(sync()).session.flush()", Unresolved("flush")),
+        ("Repo(sync()).current().flush()", Unresolved("flush")),
+        ("sync_repo().session.flush()", Unresolved("flush")),
+        ("recursive(1).flush()", Unresolved("flush")),
+    ],
+)
+def test_sessions_from_annotated_functions(tmp_path: Path, body: str, expected: Resolved | Unresolved) -> None:
+    """A return annotation is trusted like that of a parameter, unless what the function returns says otherwise."""
+    lines = "".join(f"    {line}\n" for line in body.splitlines())
+    s = project(tmp_path, {"src/app/m.py": f"{RETURNED}def f(s: Session, r: Repo, q):\n{lines}"})
+    assert resolve_in(s, "app.m.f") == expected
+
+
 def test_a_session_with_many_paths_to_its_origin(tmp_path: Path) -> None:
     """Each step to the origin of a session is followed once."""
     steps = "".join(f"    s{number + 1} = s{number} or (s{number} if q else s{number})\n" for number in range(CHAIN))
-    source = f"from sqlalchemy.orm import Session\ndef f(s0: Session, q):\n{steps}    s{CHAIN}.flush()\n"
+    functions = "".join(
+        f"def g{number + 1}(s: Session) -> Session:\n    return g{number}(s) or g{number}(g{number}(s))\n"
+        for number in range(CHAIN)
+    )
+    source = (
+        "from sqlalchemy.orm import Session\ndef g0(s: Session) -> Session:\n    return s\n"
+        f"{functions}def f(s0: Session, q):\n{steps}    s{CHAIN}.flush()\n"
+    )
     start = time.perf_counter()
     s = project(tmp_path, {"src/app/m.py": source})
     assert resolve_in(s, "app.m.f") == Resolved("flush", "session_awaitable")
+    assert resolve_in(s, "app.m.f", f"g{CHAIN}(s0).flush()") == Resolved("flush", "session_awaitable")
     assert time.perf_counter() - start < CHAIN_SECONDS
 
 
@@ -567,6 +653,7 @@ def test_the_methods_of_a_protocol_are_coroutines() -> None:
         ("e", "s = create_session(e)\ns.begin()", ["create_session(e)"]),
         ("e", "async with rolled_back_session(e) as s:\n    s.flush()", []),
         ("e", "s = create_async_session(e)\ns.flush()", []),
+        ("e", "Repo(create_session(e), 1, 2).session.flush()", ["create_session(e)"]),
         ("s: Session", "s.flush()", []),
         ("ctx", "ctx.session.flush()", []),
         ("app", "with app.state.SessionLocal() as s:\n    s.flush()", []),

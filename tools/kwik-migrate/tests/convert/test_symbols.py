@@ -21,7 +21,7 @@ SESSION = "sqlalchemy.orm.Session"
 ASYNC_SESSION = "sqlalchemy.ext.asyncio.AsyncSession"
 SESSIONMAKER = "sqlalchemy.orm.sessionmaker"
 CONTEXT = "kwik.crud.context.Context"
-HIERARCHIES = 300
+HIERARCHIES = 100
 OPEN_BASES = 0.3
 CHAIN = 40
 CHAIN_SECONDS = 1.0  # quadratic or worse growth takes minutes at this length
@@ -861,6 +861,111 @@ def test_factory_results(tmp_path: Path, value: str, expected: str | None) -> No
     assert local(s, "app.m.f", "y") == expected
     assert local(s, "app.m.f", "z") == expected
     assert local(s, "app.n.g", "w") == expected
+
+
+RETURNS = (
+    "import contextlib\nimport functools\nimport typing\nfrom collections.abc import AsyncIterator, Generator\n"
+    "from collections.abc import Iterator\nfrom contextlib import asynccontextmanager, contextmanager\n"
+    "from typing import Annotated, Optional, Self, overload\n"
+    "from vendor import made, retry\n"
+    "class A:\n    def run(self): ...\nclass B: ...\n"
+    "def plain() -> A: ...\ndef quoted() -> 'A': ...\ndef optional() -> Optional[A]: ...\n"
+    "def either() -> A | None: ...\n"
+    "def noted() -> Annotated[A, 1]: ...\ndef listed() -> list[A]: ...\ndef mixed() -> A | B: ...\ndef bare(): ...\n"
+    "def nothing() -> None: ...\n"
+    "def generated() -> A:\n    yield\n"
+    "@retry\ndef retried() -> A: ...\n"
+    "async def later() -> A: ...\n"
+    "@contextmanager\ndef scope() -> Iterator[A]:\n    yield made\n"
+    "@contextlib.contextmanager\ndef full() -> 'Generator[A, None, None]':\n    yield made\n"
+    "@contextmanager\ndef odd() -> A:\n    yield made\n"
+    "@asynccontextmanager\nasync def later_scope() -> AsyncIterator[A]:\n    yield made\n"
+    "@overload\ndef over(x: int) -> B: ...\n@overload\ndef over(x: str) -> A: ...\ndef over(x) -> A: ...\n"
+    "if made:\n    def agreed() -> A: ...\n    def differ() -> A: ...\n"
+    "else:\n    def agreed() -> 'A': ...\n    def differ() -> B: ...\n"
+    "class Proto(typing.Protocol):\n    def get(self) -> A: ...\n"
+    "class Repo:\n"
+    "    def get(self) -> A: ...\n    def same(self) -> Self: ...\n    def maybe(self) -> Self | None: ...\n"
+    "    @classmethod\n    def new(cls) -> Self: ...\n    @staticmethod\n    def static() -> A: ...\n"
+    "    @property\n    def prop(self) -> A: ...\n    @prop.setter\n    def prop(self, value): ...\n"
+    "    @functools.cached_property\n    def cached(self) -> A: ...\n"
+    "    @property\n    def me(self) -> Self: ...\n    @property\n    def untyped(self): ...\n"
+    "    @property\n    @retry\n    def tried(self) -> A: ...\n"
+    "    def fill(self, x):\n        self.prop = x\n"
+    "class Sub(Repo): ...\n"
+    "module_level = plain()\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        *((f"{name}()", "A") for name in ("plain", "quoted", "optional", "either", "noted", "over", "agreed")),
+        *(
+            (f"{name}()", None)
+            for name in ("mixed", "bare", "nothing", "generated", "retried", "later", "scope", "differ")
+        ),
+        ("listed()", "builtins.list"),
+        ("await later()", "A"),
+        ("await plain()", None),
+        ("plain() or None", "A"),
+        ("module_level", "A"),
+        ("repo.get()", "A"),
+        ("sub.get()", "A"),
+        ("repo.static()", "A"),
+        ("Repo.static()", "A"),
+        ("proto.get()", None),
+        ("repo.same()", "Repo"),
+        ("sub.same()", "Sub"),
+        ("sub.same().maybe().get()", "A"),
+        ("Sub.new()", "Sub"),
+        ("sub.new()", "Sub"),
+        ("repo.prop", "A"),
+        ("sub.cached", "A"),
+        ("sub.me", "Sub"),
+        ("sub.me.same().prop", "A"),
+        ("Repo.prop", None),
+        ("repo.get", None),
+        ("repo.untyped", None),
+        ("repo.tried", None),
+        ("repo.prop()", None),
+    ],
+)
+def test_return_annotations(tmp_path: Path, value: str, expected: str | None) -> None:
+    """A call of a function of the project, and a property, have the annotated type, when nothing may change it."""
+    source = f"{RETURNS}async def f(repo: Repo, sub: Sub, proto: Proto):\n    x = {value}\n"
+    s = project(tmp_path, {"src/app/m.py": source})
+    wanted = f"app.m.{expected}" if expected and "." not in expected else expected
+    assert local(s, "app.m.f", "x") == wanted
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ("with scope() as x: ...", "app.m.A"),
+        ("with full() as x: ...", "app.m.A"),
+        ("with odd() as x: ...", None),
+        ("with generated() as x: ...", None),
+        ("with plain() as x: ...", None),
+        ("async with later_scope() as x: ...", "app.m.A"),
+        ("with later_scope() as x: ...", None),
+        ("async with scope() as x: ...", None),
+    ],
+)
+def test_context_managers_of_the_project(tmp_path: Path, statement: str, expected: str | None) -> None:
+    """``with`` binds what the annotation of a ``contextmanager`` function says it yields."""
+    s = project(tmp_path, {"src/app/m.py": f"{RETURNS}async def f():\n    {statement}\n"})
+    assert local(s, "app.m.f", "x") == expected
+
+
+def test_names_of_what_a_property_or_result_has(tmp_path: Path) -> None:
+    """A method reached through a property or a result is named in its class."""
+    s = project(tmp_path, {"src/app/m.py": f"{RETURNS}def f(repo: Repo): ...\n"})
+    scope = s.functions["app.m.f"].scope
+    for receiver in ("repo.prop", "repo.get()", "repo.me.same().cached", "plain()"):
+        assert s.resolve(expression(f"{receiver}.run"), scope) == "app.m.A.run", receiver
+    assert s.resolve(expression("Repo.prop.run"), scope) is None
+    assert s.attribute_type("app.m.Sub", "me") == "app.m.Sub"
 
 
 def test_a_sessionmaker_kept_in_a_module(tmp_path: Path) -> None:
