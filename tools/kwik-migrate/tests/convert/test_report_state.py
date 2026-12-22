@@ -1147,6 +1147,28 @@ FOUND = "found = session.scalars(select(Book)).all()\n"
             "return [b.other for shelf in found for b in shelf.books]  # CV038"
         ),
         f"{FOUND}two = [b for b in found]\nfor book in two:\n    {REFRESH}\nreturn [b.shelf for b in found]",
+        # Lists that are filled, or assigned together, may each have a part of them.
+        *(
+            f"{FOUND}{parts}for book in one:\n    {REFRESH}\nmade([b.shelf for b in one])\n"
+            f"return [b.shelf for b in {others}]  # CV038"
+            for parts, others in (
+                (
+                    (
+                        "one, two = [], []\nfor b in found:\n    if b.visits:\n        one.append(b)\n"
+                        "    else:\n        two.append(b)\n"
+                    ),
+                    "two",
+                ),
+                ("one = []\nfor b in found:\n    if b.visits:\n        one.append(b)\n", "found"),
+                ("one = set()\nfor b in found:\n    if b.visits:\n        one.add(b)\n", "found"),
+                ("one: list[Book] = list()\nif flag:\n    one.extend(found)\n", "found"),
+                ("one, two = [b for b in found if b.visits], [b for b in found if not b.visits]\n", "two"),
+                ("two, one = found[0], found[1:]\n", "[two]"),
+                # Also when all of them are put into it.
+                ("one = []\nfor b in found:\n    one.append(b)\n", "found"),
+            )
+        ),
+        f"{FOUND}one, two = found, given\nfor book in one:\n    {REFRESH}\nreturn [b.shelf for b in found]",
         f"{FOUND}for book in found:\n    made(book.title)\nelse:\n    return found[0].shelf  # CV045",
         # Another name may stand for the object, or for another one of the same list.
         f"{BOOK}other = book\n{REFRESH}\nreturn other.shelf  # CV038",
@@ -1262,6 +1284,10 @@ INSERT = "session.add(book)\nsession.flush()\n"
             "return found[0].labels  # CV038"
         ),
         f"book = Book()\nfound = [book, Book()]\n{INSERT}return found[1].labels",
+        # What is assigned after the flush.
+        f"book = Book(shelf_id=1)\nfound = [book]\n{INSERT}book.shelf = given\nreturn found[0].shelf  # CV038",
+        f"book = Book()\nother = book\n{INSERT}book.labels = given  # CV045\nreturn other.labels",
+        f"book = Book(shelf_id=1)\nother = book\n{INSERT}other.shelf = given\nreturn book.shelf  # CV038",
         # One of two objects.
         "book = Book() if flag else session.get(Book, 1)\nsession.flush()\nreturn book.labels",
         (
@@ -1626,7 +1652,9 @@ def test_messages_on_objects_that_no_query_gives(tmp_path: Path) -> None:
     assert flushed.fix == 'load it after the flush, as with `await session.refresh(book, ["size"])`'
 
 
-KWIK_MODELS = "from kwik.crud import crud_roles\nfrom kwik.models import ApiKey, Permission, Role, User\n"
+KWIK_MODELS = (
+    "from kwik.crud import crud_permissions, crud_roles\nfrom kwik.models import ApiKey, Permission, Role, User\n"
+)
 
 
 @pytest.mark.parametrize(
@@ -1650,8 +1678,15 @@ KWIK_MODELS = "from kwik.crud import crud_roles\nfrom kwik.models import ApiKey,
         "return crud_users.get_roles(user=given, context=ctx)[0].permissions  # CV045",
         "return [user.roles for user in crud_roles.get_users_with(role=given, context=ctx)]  # CV045",
         "return crud_users.get_permissions(user=given, context=ctx)[0].roles  # CV045",
-        "return crud_users.is_active(given).roles",
-        # These give the role back that they get, with what it has.
+        "return crud_permissions.purge_all_roles(permission_id=1, context=ctx).roles  # CV045",
+        # This one gives back the user that it gets.
+        "return crud_users.is_active(session.get(User, 1)).roles  # CV045",
+        "user = session.get(User, 1)\nuser = crud_users.is_active(user=user)\nreturn user.roles  # CV045",
+        "return crud_users.is_active(ctx.user).roles  # CV045",
+        "return crud_users.is_active(session.get(User, 1, options=[selectinload(User.roles)])).roles",
+        "return crud_users.is_active(given).roles, crud_users.is_active(**given).roles",
+        "return crud_users.get(session.get(User, 1, options=[selectinload(User.roles)]), context=ctx).roles  # CV045",
+        # And these the role, with what it has.
         *(
             f"role = crud_roles.get(entity_id=1, context=ctx)\nrole = crud_roles.{method}(role=role, context=ctx)\n"
             "return role.user_count, role.permissions  # CV045"

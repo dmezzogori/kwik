@@ -234,9 +234,16 @@ def change(values: Values, function: Callable[[Entity], Entity]) -> Values:
     return frozenset(map(one, values))
 
 
-def change_new(values: Values, keys: Collection[Key], function: Callable[[Entity], Entity]) -> Values:
-    """Return values with the objects replaced that have some ``keys`` and no row yet."""
-    return change(values, lambda one: function(one) if one.stage == "new" and one.key in keys else one)
+NEW = frozenset({"new"})
+MADE_HERE = frozenset({"new", "made"})
+"""The stages of an object that the function makes: before a flush, and also after it."""
+
+
+def change_some(
+    values: Values, keys: Collection[Key], function: Callable[[Entity], Entity], stages: frozenset[str] = NEW
+) -> Values:
+    """Return values with the objects replaced that have some ``keys`` and are in one of some ``stages``."""
+    return change(values, lambda one: function(one) if one.stage in stages and one.key in keys else one)
 
 
 def load(values: Values, keys: Collection[Key], names: Iterable[str]) -> Values:
@@ -436,12 +443,12 @@ class State:
         objects = self.objects(name)
         return bool(objects) and all(one.stage == "new" for one in objects)
 
-    def change(self, name: str, function: Callable[[Entity], Entity]) -> None:
-        """Replace each object under a name; what another name or a list has may be the same new one, or not."""
-        new = {one.key for one in self.objects(name) if one.stage == "new"}
-        for other, values in self.values.items() if new else ():
-            if other != name and not new.isdisjoint(keys_in(values)):
-                self.values[other] = united(values | change_new(values, new, function))
+    def change(self, name: str, function: Callable[[Entity], Entity], stages: frozenset[str] = NEW) -> None:
+        """Replace each object under a name; what another name or a list has in ``stages`` may be the same, or not."""
+        keys = {one.key for one in self.objects(name) if one.stage in stages}
+        for other, values in self.values.items() if keys else ():
+            if other != name and not keys.isdisjoint(keys_in(values)):
+                self.values[other] = united(values | change_some(values, keys, function, stages))
         if name in self.values:
             self.values[name] = change(self.values[name], function)
 

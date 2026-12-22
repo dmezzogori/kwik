@@ -139,7 +139,16 @@ class _Writer:
         )
         body = [f"    {action}" for action in rng.sample(actions, rng.randint(1, 3))]
         some = rng.choice(("found", "found", "found[:1]", "[book for book in found if book.id % 2]", "part"))
-        found += [f"part = {rng.choice(('found', 'found[1:]'))}"] if some == "part" else []
+        parts = (
+            ["part = found"],
+            ["part = found[1:]"],
+            ["part, rest = found[:1], found[1:]"],
+            [
+                *("part, rest = [], []", "for book in found:"),
+                *("    if book.id % 2: part.append(book)", "    else: rest.append(book)"),
+            ],
+        )
+        found += rng.choice(parts) if some == "part" else []
         condition = f" if item.{other}" if self.has_branches and rng.random() < 1 / 2 else ""
         return [*found, f"for item in {some}:", *body, f"use([item.{last} for item in found{condition}])"]
 
@@ -150,7 +159,9 @@ class _Writer:
         body = ["session.add(item)", "made.append(item)", *given]
         rng.shuffle(body)
         lines = ["made = []", "for title in ('a', 'b'):", "    item = Book(title=title)"]
-        return [*lines, *(f"    {line}" for line in body), "session.flush()", f"use([book.{one} for book in made])"]
+        after = rng.choice(([], [], ["item.shelf = None"], ["item.pages = []"]))
+        lines += [*(f"    {line}" for line in body), "session.flush()", *after]
+        return [*lines, f"use([book.{one} for book in made])"]
 
     def expression(self, name: str) -> str:
         """Return a statement of which a part does not always run."""

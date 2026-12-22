@@ -35,7 +35,7 @@ from kwik_migrate.convert.loaded import (
     Statement,
     Track,
     change,
-    change_new,
+    change_some,
     entities,
     fixed,
     iterate,
@@ -213,7 +213,7 @@ class CallReader(ABC):
         named, values = {name.value for node in nodes for name in findall(node, Name())}, self.state.values
         if keys := set().union(*(keys_in(values.get(name, NOTHING)) for name in named)):
             for name in values:
-                values[name] = change_new(values[name], keys, lambda one: replace(one, loads=UNSEEN))
+                values[name] = change_some(values[name], keys, lambda one: replace(one, loads=UNSEEN))
 
     def _defined(self, node: libcst.Name | libcst.Attribute) -> Values:
         """Return what a definition of the project or an import gives."""
@@ -341,7 +341,7 @@ class CallReader(ABC):
                 state.forget(state.keys(name), made | track.computed)
         # An object has its row under every name, and in a list.
         written = partial(replace, stage="made", on_access=not is_async)
-        state.values = {name: change_new(values, added, written) for name, values in state.values.items()}
+        state.values = {name: change_some(values, added, written) for name, values in state.values.items()}
 
     def _classes_under(self, name: str) -> set[str | None]:
         """Return the classes of the objects that a name may hold, None among them for one that is not known."""
@@ -417,8 +417,9 @@ class CallReader(ABC):
             return NOTHING  # the call of a coroutine in sync code, which has an entry of its own
         if is_own:
             return self._method_call(node, target, cls) or None
-        role = argument(node, None, "role") if is_of_kwik and method in names.CRUD_KEEPS_ROLE else None
-        if not (role or method in {*CRUD_ONE, CRUD_MANY} or (is_of_kwik and method in names.CRUD_READS)):
+        parameter = names.CRUD_GIVES_BACK.get(method) if is_of_kwik else None
+        kept = None if parameter is None else argument(node, 0, parameter)
+        if not (kept or method in {*CRUD_ONE, CRUD_MANY} or (is_of_kwik and method in names.CRUD_READS)):
             return None
         # Where it is not that of kwik, a base that is not known may have a method of that name.
         loads = self._select_options(cls) if is_of_kwik else UNSEEN
@@ -428,7 +429,7 @@ class CallReader(ABC):
         elif cls in symbols.classes:
             place = f"the `{SELECT_OPTIONS}` of `{cls.rpartition('.')[2]}`"
         models = frozenset({Model(model or self._models.model_of(cls))})
-        one = self.value(role) if role else self._objects(models, loads, node, place)
+        one = self.value(kept) if kept else self._objects(models, loads, node, place)
         if not names.CRUD_MODELS.keys().isdisjoint(symbols.mro(cls)):  # these load the deferred columns as well
             one = change(one, lambda one: replace(one, held=one.held.union(name for _, name in names.KWIK_DEFERRED)))
         if method == CRUD_MANY:

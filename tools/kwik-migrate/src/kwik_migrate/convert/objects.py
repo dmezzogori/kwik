@@ -25,6 +25,7 @@ from libcst.matchers import findall
 
 from kwik_migrate.convert.loaded import (
     ITEMS,
+    MADE_HERE,
     NOTHING,
     UNSEEN,
     Entity,
@@ -48,7 +49,7 @@ from kwik_migrate.convert.loaded import (
 from kwik_migrate.convert.loading import MAX_DEPTH, WITHOUT_LOADING, CallReader, dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE, UNMAPPED, Models
 from kwik_migrate.convert.names import CONTEXT
-from kwik_migrate.convert.scopes import Assigned, bound_names, parameters_of
+from kwik_migrate.convert.scopes import Assigned, Derived, bound_names, parameters_of
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -69,6 +70,8 @@ MAX_ROUNDS = 5
 """How often a loop is read: each time, what its end leaves is there at its start."""
 PART = matchers.Slice() | matchers.CompIf()
 """What leaves items of a list out."""
+EMPTY = matchers.List(elements=[]) | matchers.Call(func=matchers.Name("list") | matchers.Name("set"), args=[])
+"""What a list begins with that is filled later, with some items or with all of them."""
 
 Doubt = Literal["class", "loads"]
 
@@ -279,14 +282,22 @@ class _Walker(CallReader):
         # What the loop loaded for each item is there in the list that has them. Another list may have more items.
         last = [one for bound in bound_names(node.target) for one in end.objects(bound.value)]
         listed = {name.value for name in findall(node.iter, matchers.Name())}
-        bindings = [one for name in listed for one in self._scope.bindings.get(name, ()) if isinstance(one, Assigned)]
         whole = set() if findall(node.iter, PART) else listed
-        is_part = not whole or any(one.value and findall(one.value, PART) for one in bindings)
+        is_part = not whole or any(findall(value, PART | EMPTY) for name in listed for value in self._assigned(name))
         for key in {one.key for one in last}:
             names = frozenset.intersection(*(one.held for one in last if one.key == key))
             for other, values in self._state.values.items():
                 after = load(values, {key}, names)
                 self._state.values[other] = united(values | after) if is_part and other not in whole else after
+
+    def _assigned(self, name: str) -> list[libcst.BaseExpression]:
+        """Return the values that a variable is assigned, or the ones that they are a part of."""
+        values = []
+        for binding in self._scope.bindings.get(name, ()):
+            match binding:
+                case Assigned(value=value) | Derived(source=value) if value is not None:
+                    values.append(value)
+        return values
 
     def _start(self, node: libcst.For | libcst.While, items: str) -> State | None:
         """Begin a round of a loop over what the name ``items`` holds, and return what holds where it ends instead."""
@@ -388,7 +399,7 @@ class _Walker(CallReader):
 
     def _hold(self, name: str, attribute: str) -> None:
         """Note that the objects under a name have a value of an attribute."""
-        self.state.change(name, lambda one: replace(one, held=one.held | {attribute}))
+        self.state.change(name, lambda one: replace(one, held=one.held | {attribute}), MADE_HERE)
 
     def _annotated(self, values: Values, annotation: libcst.BaseExpression) -> Values:
         """Return values with the class that an annotation gives to the objects whose class is not known."""

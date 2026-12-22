@@ -243,19 +243,22 @@ class _Rules:
         Not seen: a relationship of the project on an object that comes from elsewhere, and ``user_count`` of such a
         role. An object that is expired, or refreshed as a whole, under another name, or that is in a collection then; a
         value that a flush leaves out of an object in a collection. The objects of a list that a loop leaves out, unless
-        a slice or the condition of a comprehension picked those it goes over. The way back over a one-to-one
-        relationship whose key is not called ``<name>_id``. An object from ``session.merge``, ``partitions()`` or
-        ``mappings()``, or that a relationship adds to the session; one that ``get`` finds there, where its options do
-        nothing. What ``model_validate(x)`` or a response model reads, an attribute of a subclass on an object loaded as
-        its base, deferred columns and ``load_only``, what ``lazyload`` switches off, association proxies, and any other
-        property or method that reads an attribute, which ``prepare lazy-loads`` lists; ``getattr`` and a collection
-        that ``setattr`` assigns. What an insert leaves out where the mapper has ``eager_defaults: False``. A model
-        outside the project or inside a function, and a relationship made by ``backref`` or ``declared_attr``. A flush
-        by a query, a commit, another function or a method of kwik, the expiration by ``rollback()``, and any with a
-        sync session, after which what raises has to be loaded again. What ``first, *rest = ...`` binds, what ``map``,
-        ``filter``, ``zip`` and ``+`` give, what is more than four relationships away, and a variable that may hold very
-        many different values. The defaults, decorators and base classes of functions and classes inside the function,
-        or what these read. What ``.query(...)`` gives has a code of its own.
+        what the loop goes over, or the assignment of its variable, has a slice or the condition of a comprehension, or
+        an empty list. What is in a dictionary, as with ``by_id = {b.id: b for b in found}``, or put into a list without
+        a name, as in ``(one if flag else two).append(book)``. The way back over a one-to-one relationship whose key is
+        not called ``<name>_id``. An object from ``session.merge``, ``partitions()`` or ``mappings()``, that ``delete``
+        of a CRUD class of kwik gives back, or that a relationship adds to the session; one that ``get`` finds there,
+        where its options do nothing. What ``model_validate(x)`` or a response model reads, an attribute of a subclass
+        on an object loaded as its base, deferred columns and ``load_only``, what ``lazyload`` switches off, association
+        proxies, and any other property or method that reads an attribute, which ``prepare lazy-loads`` lists;
+        ``getattr`` and a collection that ``setattr`` assigns. What an insert leaves out where the mapper has
+        ``eager_defaults: False``. A model outside the project or inside a function, and a relationship made by
+        ``backref`` or ``declared_attr``. A flush by a query, a commit, another function or a method of kwik, the
+        expiration by ``rollback()``, and any with a sync session, after which what raises has to be loaded again. What
+        ``first, *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and ``+`` give, what is more than four
+        relationships away, and a variable that may hold very many different values. The defaults, decorators and base
+        classes of functions and classes inside the function, or what these read. What ``.query(...)`` gives has a code
+        of its own.
         """
         reader = ObjectReader(self._sessions)
         for info in self._symbols.function_of.values():

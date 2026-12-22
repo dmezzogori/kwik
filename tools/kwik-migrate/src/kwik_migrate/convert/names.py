@@ -201,7 +201,7 @@ CRUD_MODELS = {
 """The model of each CRUD class of kwik."""
 
 CRUD_READS = {
-    **dict.fromkeys(("get_by_email", "get_by_name", "authenticate")),
+    **dict.fromkeys(("get_by_email", "get_by_name", "authenticate", "purge_all_roles")),
     **dict.fromkeys(("change_password", "reset_password", "admin_reset_password")),
     **dict.fromkeys(("get_users_with", "get_users_without"), "kwik.models.user.User"),
     **dict.fromkeys(("get_roles", "get_roles_assigned_to", "get_roles_assignable_to"), "kwik.models.user.Role"),
@@ -217,13 +217,12 @@ Without a class they give one object of the model, else a list of objects of tha
 ``select_options`` of the class.
 """
 
-CRUD_KEEPS_ROLE = frozenset(
-    {
-        *("assign_user", "assign_permission", "remove_user", "remove_permission"),
-        *("remove_all_users", "remove_all_permissions"),
-    }
-)
-"""Those that change the ``role`` they are given, and return it with the relationships that it had loaded."""
+CRUD_GIVES_BACK = {
+    **dict.fromkeys(("assign_user", "assign_permission", "remove_user", "remove_permission"), "role"),
+    **dict.fromkeys(("remove_all_users", "remove_all_permissions"), "role"),
+    "is_active": "user",
+}
+"""Those that return an object that they are given, with the relationships that it had loaded, by its parameter."""
 
 KWIK_RELATIONSHIPS = {
     ("kwik.models.user.User", "roles"): ("kwik.models.user.Role", True),
