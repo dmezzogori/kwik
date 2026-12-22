@@ -410,18 +410,19 @@ class _Finder:
             if call in self._more or self._symbols.manifest.is_coroutine(found.target):
                 self._add_mixed(site, call, found.target)
                 self._add(site, "await", "kwik", found.target, passes=self._passed(call, scope))
-        elif found.owner is not None and isinstance(call.func, libcst.Attribute):
+        elif found.owner is not None:
             self._read_session_method(site, found.owner, found.target)
 
     def _read_session_method(self, site: Site[libcst.Call], owner: str, method: str) -> None:
         """Add the call of a method of a session, engine, connection or transaction that is async."""
         call = site.node
         known = method_of(owner, method, self._symbols.manifest)
-        if known is None or not isinstance(call.func, libcst.Attribute):
+        func, scope = self._symbols.callee(call.func, site.scope)
+        if known is None or not isinstance(func, libcst.Attribute):
             return
         if call in self._opened or (known.context_manager and call in self._entered_later):
             return  # ``async with`` opens it, itself or what gives it the options
-        target, values = f"{owner}.{method}", [self._symbols.origins.value(call.func.value, site.scope)]
+        target, values = f"{owner}.{method}", [self._symbols.origins.value(func.value, scope)]
         is_manager = known.context_manager or connection_with_options(call) is not None
         if is_manager and call in self._entered:
             self._add(site, "enter", "session", target, values=values)

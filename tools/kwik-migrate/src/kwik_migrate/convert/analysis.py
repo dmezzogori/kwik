@@ -798,6 +798,9 @@ class _Outcome:
             self._block(use.code, use.target, use.site, use=use, detail=findings.MIXED, fix=findings.SEPARATE)
         elif use.is_untold:
             self._block(use.code, use.target, use.site, use=use, detail=findings.UNTOLD, fix=findings.ANNOTATE)
+        elif not self._is_one_method(use):
+            reason, fix = self._why_hidden(use.target, use.code.node)
+            self._block(use.code, use.target, use.site, use=use, detail=reason, fix=fix)
         elif use.kind == "project" and facts.symbols.functions[use.target].is_generator:
             self._block(use.code, use.target, use.site, use=use, detail=findings.ITERATED)
         else:
@@ -815,6 +818,10 @@ class _Outcome:
             found, reason, key = "CV030", findings.NEEDS_SYNC, ("", code.caller)
         fix = findings.GIVE_SYNC if kind == "consumer" else findings.MAKE_ASYNC
         self._record(Blocked(site, target, code.caller, found, reason, fix=fix), key)
+
+    def _is_one_method(self, use: Use) -> bool:
+        """Tell whether each method that a call may run, for the classes its object may be of, is a coroutine."""
+        return all(map(self._is_coroutine, self.facts.graph.several.get(use.code.node, ())))
 
     def _place_started(self, use: Use) -> None:
         """Record a connection that is started already where ``with`` enters it."""
@@ -980,7 +987,12 @@ class _Outcome:
     def place_edges(self) -> None:
         """Record the calls of converted functions that go through a thread, or that are not proven."""
         facts = self.facts
-        proven = {use.code.node for use in facts.uses.uses if use.kind == "project"}
+        # A call that is proven for one class of its object may run a method of another one.
+        proven = {
+            use.code.node
+            for use in facts.uses.uses
+            if use.kind == "project" and (use.code.node not in facts.graph.several or use.target in self.converted)
+        }
         settled = facts.graph.code.awaited | proven
         calls = {site.node: site for site in facts.graph.code.calls}
         for edge in facts.graph.edges:
@@ -1004,7 +1016,7 @@ class _Outcome:
             elif edge.kind == "unproven" and edge.node not in settled and not self._is_held(edge.node, edge.callee):
                 if isinstance(edge.node.func, libcst.Call) and self._makes_manager(edge.node.func, code.scope):
                     continue  # the function is reported where ``contextmanager`` gets it
-                detail, fix = self._why_hidden(edge.callee)
+                detail, fix = self._why_hidden(edge.callee, edge.node)
                 self._block(code, edge.callee, site, detail=detail, fix=fix)
 
     def _place_given(self, edge: CallEdge, code: Site[libcst.Call], site: CallSite) -> None:
@@ -1043,9 +1055,12 @@ class _Outcome:
             reason = findings.KEPT_SYNC.format(facts.pinned[target])
             self._record(Blocked(site, target, name, "CV054", reason), ("test", name))
 
-    def _why_hidden(self, function: str) -> tuple[str, str]:
+    def _why_hidden(self, function: str, call: libcst.CSTNode) -> tuple[str, str]:
         """Return why a call that leads to a function does not prove that it gives its coroutine, and what to do."""
         symbols = self.facts.symbols
+        others = [f"`{name}`" for name in self.facts.graph.several.get(call, ()) if name != function]
+        if others:
+            return findings.OF_SEVERAL.format(findings.listed(others)), findings.AWAIT_SEVERAL
         info = symbols.functions[function]
         if info.class_name is not None and symbols.is_protocol(info.class_name):
             return findings.OF_PROTOCOL.format(info.class_name), findings.AWAIT_PROTOCOL

@@ -84,10 +84,14 @@ def resolve_call(
     Return the target of ``call``, evaluated directly in the body of ``function``.
 
     ``function`` is the innermost function around the call, or class for a call in a class body, and None for a call at
-    the top of ``module``. Decorators and default values belong to what encloses the function they are written on.
+    the top of ``module``. Decorators and default values belong to what encloses the function they are written on. A
+    method may have another name, as in ``commit = session.commit``.
     """
     scope = symbols.module_scopes[module] if function is None else function.scope
-    func = call.func
+    named = symbols.resolve(call.func, scope) if isinstance(call.func, libcst.Name) else None
+    if (found := _definition(named, symbols, manifest)) is not None:
+        return found
+    func, scope = symbols.callee(call.func, scope)
     if isinstance(func, libcst.Attribute):
         method = func.attr.value
         if cls := symbols.super_class(func.value, scope):
@@ -96,7 +100,7 @@ def resolve_call(
             found = _attribute_target(func, scope, symbols, manifest)
         return found or Unresolved(method)
     if isinstance(func, libcst.Name):
-        return _definition(symbols.resolve(func, scope), symbols, manifest) or Unresolved(func.value)
+        return Unresolved(func.value)
     if isinstance(func, libcst.Subscript):
         # ``Generic[X](...)`` makes an instance; an item of an object is not known.
         name = symbols.resolve(func.value, scope)

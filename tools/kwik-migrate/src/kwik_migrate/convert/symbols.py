@@ -103,6 +103,9 @@ class SymbolIndex(Inference):
         collected = {module.name: collect(module, imports) for module in index.iter_modules()}
         super().__init__(collected, manifest)
         self.index = index
+        self._tests_path = tests_path
+        self._read: dict[libcst.Call, libcst.Attribute] = {}
+        """The attributes that calls of ``getattr`` read."""
         self.functions: dict[str, FunctionInfo] = {}
         """The last definition of each function; one that shares its name with a class is here and in ``classes``."""
         self.classes: dict[str, ClassInfo] = {}
@@ -137,6 +140,33 @@ class SymbolIndex(Inference):
         """
         return tuple(self.function_of[raw.scope] for raw in self.definitions_behind(expression, scope))
 
+    def callee(self, func: libcst.BaseExpression, scope: Scope) -> tuple[libcst.BaseExpression, Scope]:
+        """
+        Return what a call runs, with the scope that evaluates it, when that is a method under another name.
+
+        It is ``session.commit`` for a call of ``commit``, a variable with that value alone, and for one of
+        ``getattr(session, "commit")``. For any other call it is ``func`` itself.
+        """
+        value, at = func, scope
+        if isinstance(func, libcst.Name):
+            _, bindings = self.bindings_of(func.value, scope) or (None, ())
+            match bindings:
+                case [Assigned(value=libcst.Attribute() | libcst.Call() as given, scope=evaluated)]:
+                    value, at = given, evaluated
+        if isinstance(value, libcst.Call):
+            value = self._read_by_name(value, at) or func
+        return (value, at) if isinstance(value, libcst.Attribute) else (func, scope)
+
+    def _read_by_name(self, call: libcst.Call, scope: Scope) -> libcst.Attribute | None:
+        """Return ``x.name`` for ``getattr(x, "name")``, None for any other call; it is the same node each time."""
+        match call.args:
+            case [libcst.Arg(value=holder, keyword=None, star=""), libcst.Arg(value=libcst.SimpleString() as name), *_]:
+                attribute = name.evaluated_value
+                is_name = isinstance(attribute, str) and attribute.isidentifier()
+                if is_name and self.resolve(call.func, scope) == "builtins.getattr":
+                    return self._read.setdefault(call, libcst.Attribute(holder, libcst.Name(str(attribute))))
+        return None
+
     def scope_named(self, name: str, module: str) -> Scope:
         """Return the scope of the function or class ``name``, or that of ``module`` when it is neither."""
         info = self.functions.get(name) or self.classes.get(name)
@@ -147,6 +177,13 @@ class SymbolIndex(Inference):
         """Every definition of a function or class, by its node."""
         infos = (self.function_of.values(), self.classes.values(), *self.redefinitions.values())
         return {info.node: info for found in infos for info in found}
+
+    @cached_property
+    def tests(self) -> frozenset[str]:
+        """The modules in the path of the tests."""
+        path = None if self.index.root is None else (self.index.root / self._tests_path).resolve()
+        found = self.index.modules.items() if path is not None else ()
+        return frozenset(name for name, module in found if module.path.is_relative_to(path or ""))
 
     @cached_property
     def method_names(self) -> frozenset[str]:

@@ -16,6 +16,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import GIVEN_BACK, CallableReader, Passing, Thing
 from kwik_migrate.convert.inference import PROPERTIES, argument, without_subscript
 from kwik_migrate.convert.resolve import Resolved, resolve_call, run_sync_callback
+from kwik_migrate.convert.several import SeveralClasses
 from kwik_migrate.convert.sites import collect_code
 
 if TYPE_CHECKING:
@@ -96,6 +97,8 @@ class CallGraph:
     """For each function under a decorator of the project, the functions the decorator puts in its place."""
     made_by: Mapping[libcst.CSTNode, tuple[str, ...]] = field(repr=False)
     """The same functions by the decorator that puts them there, where it is written."""
+    several: Mapping[libcst.CSTNode, tuple[str, ...]] = field(repr=False)
+    """For a call whose object may be of several classes, the methods that it may run, when they are not one family."""
     callers: Mapping[RawFunction, Sequence[Passing]] = field(repr=False)
     """What each function is known to be given, by a call or as a decorator."""
     code: Code = field(repr=False)
@@ -121,6 +124,7 @@ class CallGraph:
             _overrides(symbols),
             {name: tuple(sorted(found)) for name, found in sorted(builder.wrappers.items())},
             {node: tuple(sorted(found)) for node, found in builder.made_by.items()},
+            builder.several,
             builder.callers,
             builder.code,
             {caller: tuple(found) for caller, found in outgoing.items()},
@@ -158,6 +162,8 @@ class _Builder:
         self.callers: dict[RawFunction, list[Passing]] = {}
         self.wrappers: dict[str, set[str]] = {}
         self.made_by: dict[libcst.CSTNode, set[str]] = {}
+        self.several: dict[libcst.CSTNode, tuple[str, ...]] = {}
+        self._classes = SeveralClasses(symbols, self.code)
         self.references: list[ValueReference] = []
         self._reader = CallableReader(symbols, self.code)
         for site in self.code.calls:
@@ -240,8 +246,10 @@ class _Builder:
         else:
             is_bound = self.code.is_bound(call.func)
             callees, kind = [] if is_bound else list(dict.fromkeys(self._behind(site))), "unproven"
-        for callee in callees:
-            self._add(site, callee, kind)
+        if several := self._classes.methods(call.func, scope):
+            self.several[call] = several
+        for callee in dict.fromkeys((*callees, *several)):
+            self._add(site, callee, kind if callee in callees else "unproven")
             self._add_caller(callee, Passing(scope, call))
         for cls in (
             () if self.code.is_bound(call.func) else self.symbols.classes_named(without_subscript(call.func), scope)
@@ -252,7 +260,7 @@ class _Builder:
     def _behind(self, site: Site[libcst.Call]) -> Iterator[str]:
         """Yield the functions a call may run when the resolver does not prove which."""
         symbols, func, scope = self.symbols, site.node.func, site.scope
-        infos = symbols.functions_behind(func, scope)
+        infos = symbols.functions_behind(func, scope) or symbols.functions_behind(*symbols.callee(func, scope))
         yield from (info.name for info in infos)
         if infos:
             return

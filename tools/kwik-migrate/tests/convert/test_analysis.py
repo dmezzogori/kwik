@@ -2242,3 +2242,146 @@ def test_a_forced_method_given_as_a_callback(tmp_path: Path) -> None:
     a = source_analysis(tmp_path, f"{source}x = map(Books().get, 'ab')\n")
     assert (names(a), a.sync_only) == ({"Books.get"}, {})
     assert blocked(a) == [("Books().get", "CV030")]
+
+
+# -- an object that may be of several classes ------------------------------------------------------------------
+
+
+STORES = (
+    "class Memory:\n    def get(self, x): return x\n    def size(self): return 1\n"
+    f"class Repo:\n    def get(self, x): return {KWIK}\n"
+)
+IN_CLASS = "class A:\n    {}\n    def go(self): return self.{}.get(1)\nclass B(A):\n    {}\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        IN_CLASS.format("kind = Memory", "kind()", "kind = Repo"),
+        IN_CLASS.format("kind = Repo", "kind()", "kind = Memory"),
+        IN_CLASS.format("repo = Memory()", "repo", "repo = Repo()"),
+        IN_CLASS.format("repo: Memory = Memory()", "repo", "repo: Repo = Repo()"),
+        IN_CLASS.format("def __init__(self): self.repo = Memory()", "repo", "def __init__(self): self.repo = Repo()"),
+        IN_CLASS.format("def __init__(self): self.repo = Repo()", "repo", "def __init__(self): self.repo = Memory()"),
+        f"{IN_CLASS.format('def __init__(self): self.repo = Memory()', 'repo', 'pass')}a = A()\na.repo = Repo()\n",
+        "def go(r: Memory | Repo): return r.get(1)\n",
+        "def go(r: 'Memory | Repo | None'): return r.get(1)\n",
+        "from typing import Optional, Union\ndef go(r: Optional[Union[Memory, Repo]]): return r.get(1)\n",
+        "def go(rs: list[Repo | Memory]):\n    for r in rs: r.get(1)\n",
+        "def go(rs: dict[str, Repo | Memory]):\n    return [r.get(1) for r in rs.values()]\n",
+        "class H:\n    r: Memory | Repo\n    def go(self): return self.r.get(1)\n",
+        "class H:\n    def __init__(self, r: Memory | Repo): self.r = r\n    def go(self): return self.r.get(1)\n",
+        "def go(x):\n    r = Memory()\n    if x:\n        r = Repo()\n    return r.get(1)\n",
+    ],
+)
+def test_an_object_that_may_be_of_two_classes(tmp_path: Path, source: str) -> None:
+    """A call of a method that is a coroutine in one of them only cannot be awaited: it is reported once."""
+    a = source_analysis(tmp_path, STORES + source)
+    assert "Repo.get" in names(a)
+    assert [(target, code) for target, code in blocked(a) if ".get(1)" in target] == blocked(a)
+    [entry] = a.entries
+    assert (entry.code, "`app.m.Repo.get` without awaiting" in entry.message) == ("CV022", True)
+    assert "the object may be of another class as well, with `app.m.Memory.get`" in entry.message
+    assert "make the method a coroutine in every class that may be there" in (entry.fix or "")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # A class that derives from the other one has a method of the same family.
+        "class Own(Repo):\n    def get(self, x): return 2\n" + IN_CLASS.format("kind = Repo", "kind()", "kind = Own"),
+        IN_CLASS.format("repo = Repo()", "repo", "other = Memory()"),
+        "def go(r: Repo | None): return r.get(1)\n",
+        "def go(rs: dict[str, Repo | Memory]): return rs.get('a')\n",
+        "def go(r: Repo | Memory): return r.size()\n",
+    ],
+)
+def test_an_object_whose_method_is_certain(tmp_path: Path, source: str) -> None:
+    """The other class does not have the method, or has one that is converted with it."""
+    a = source_analysis(tmp_path, STORES + source)
+    assert (codes(a), len(awaited(a))) == ([], 1 + (".get(1)" in source))
+
+
+def test_two_classes_whose_methods_both_become_coroutines(tmp_path: Path) -> None:
+    """Then the call of the known one is awaited, whatever the object is."""
+    both = STORES.replace("return x\n", f"return {KWIK}\n")
+    a = source_analysis(tmp_path, both + IN_CLASS.format("kind = Memory", "kind()", "kind = Repo"))
+    assert ("self.kind().get(1)" in awaited(a), codes(a)) == (True, [])
+
+
+def test_a_fake_that_a_test_puts_in_an_object(tmp_path: Path) -> None:
+    """It says nothing of the application."""
+    service = "class A:\n    def __init__(self): self.repo = Repo()\n    def go(self): return self.repo.get(1)\n"
+    test = "from app.m import A\nclass Fake:\n    def get(self, x): return 1\n"
+    test += "def test_go():\n    a = A()\n    a.repo = Fake()\n    a.go()\n"
+    source = f"{HEADER}{STORES}{service}"
+    a = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": source, "tests/test_m.py": test}))
+    assert "app.m.A.go" in a.to_async
+    assert "self.repo.get(1)" in awaited(a)
+
+
+# -- a method under another name -------------------------------------------------------------------------------
+
+
+OWNER = "class Store:\n    def drop(self, session: Session, x):\n        session.scalar(x)\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "call"),
+    [
+        ("commit = session.commit\n    commit()", "commit()"),
+        ("commit = getattr(session, 'commit')\n    commit()", "commit()"),
+        ("getattr(session, 'commit')()", "getattr(session, 'commit')()"),
+        ("scalar = session.scalar\n    return scalar(1) + 1", "scalar(1)"),
+        ("get = getattr(ctx.session, 'get', None)\n    if get: get(1, 2)", "get(1, 2)"),
+        ("def later():\n        return 1\n    commit = session.commit\n    commit(), later()", "commit()"),
+        ("get = crud_users.get\n    get(entity_id=1, context=ctx)", "get(entity_id=1, context=ctx)"),
+        (
+            "getattr(crud_users, 'get')(entity_id=1, context=ctx)",
+            "getattr(crud_users, 'get')(entity_id=1, context=ctx)",
+        ),
+    ],
+)
+def test_a_method_of_a_session_or_of_kwik_under_another_name(tmp_path: Path, body: str, call: str) -> None:
+    """It gives the same coroutine: the call is awaited."""
+    a = source_analysis(tmp_path, f"{ROUTE}{body}\n")
+    assert (names(a), awaited(a), codes(a)) == ({"route"}, [call], [])
+    # A sync session stays as it is, and so does an object that is none.
+    if "crud_users" not in body:
+        sync = body.replace("ctx.session", "session")
+        for made in ("Session(eng)", "made()"):
+            a = source_analysis(tmp_path, f"def script():\n    session = {made}\n    {sync}\n")
+            assert (names(a), a.blocked) == (set(), ())
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "drop = getattr(store, 'drop', None)\n    if drop is not None:\n        drop(session, 1)",
+        "drop = store.drop\n    drop(session, 1)",
+        "getattr(store, 'drop')(session, 1)",
+        "getattr(store, 'drop')(x=1, session=session)",
+    ],
+)
+def test_a_method_of_the_project_under_another_name(tmp_path: Path, body: str) -> None:
+    """The function is followed, with what it is given."""
+    a = source_analysis(tmp_path, f"{OWNER}{ROUTE}store = Store()\n    {body}\n")
+    assert (names(a), codes(a)) == ({"Store.drop", "route"}, [])
+    assert any("drop" in call for call in awaited(a))
+    sync = f"{OWNER}def script():\n    session, store = Session(eng), Store()\n    {body}\n"
+    assert names(source_analysis(tmp_path, sync)) == set()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "commit = session.commit\n    commit = made()\n    commit()",
+        "getattr(session, made())()",
+        "[commit() for commit in made()], session.info",
+        "commit = session.commit if made() else made\n    commit()",
+    ],
+)
+def test_a_name_that_is_not_certainly_a_method(tmp_path: Path, body: str) -> None:
+    """It has several values, or one that is not written out."""
+    a = source_analysis(tmp_path, f"{ROUTE}{body}\n")
+    assert (names(a), awaited(a)) == (set(), [])
