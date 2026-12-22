@@ -156,7 +156,8 @@ class Analysis:
     """The functions that become ``async def``, every definition of each name; none of them is one already."""
     forced: frozenset[str]
     """
-    Those of them that kwik awaits, with their families: methods in the place of a coroutine of kwik, and of a store.
+    Those of them that kwik awaits, with their families: methods in the place of a coroutine of kwik, those of a store,
+    and what seeds the database.
 
     They are converted whatever calls them, also in a module that stays sync.
     """
@@ -790,6 +791,9 @@ class _Outcome:
         elif facts.is_sync_test_call(use):
             blocked = Blocked(use.site, use.target, use.holder, "CV054", findings.GIVEN_SYNC)
             self._record(blocked, ("test", use.holder))
+        elif facts.gives_sync_to_forced(use):
+            fix = findings.AWAIT_WITH_ASYNC
+            self._block(use.code, use.target, use.site, use=use, detail=findings.GIVEN_SYNC, fix=fix)
         elif use.is_mixed:
             self._block(use.code, use.target, use.site, use=use, detail=findings.MIXED, fix=findings.SEPARATE)
         elif use.is_untold:

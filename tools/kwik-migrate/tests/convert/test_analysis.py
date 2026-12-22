@@ -868,6 +868,55 @@ def test_a_parameter_added_by_an_override(tmp_path: Path, parameters: str, *, is
     assert codes(a) == ["CV026"] * is_reported
 
 
+KWIK_APP = "from kwik import Kwik\n"
+
+
+@pytest.mark.parametrize(
+    ("seed", "given", "name"),
+    [
+        ("def seed(session: Session, settings): ...\n", "seed", "seed"),
+        ("def seed(session: Session, settings): session.add(settings)\n", "partial(seed)", "seed"),
+        ("def make(x):\n    def seed(session, settings): ...\n    return seed\n", "make(1)", "make.<locals>.seed"),
+        ("class Seeder:\n    def __call__(self, session, settings): ...\n", "Seeder()", "Seeder.__call__"),
+        ("class App(Kwik): ...\ndef seed(session, settings): ...\n", "seed", "seed"),
+    ],
+)
+def test_the_function_that_seeds_the_database(tmp_path: Path, seed: str, given: str, name: str) -> None:
+    """It awaits nothing itself, but 2.0 awaits it, and refuses any other."""
+    app = "App" if "App" in seed else "Kwik"
+    a = source_analysis(tmp_path, f"{KWIK_APP}{seed}app = {app}(settings=1, api_router=router, seed_db={given})\n")
+    assert (names(a), a.forced, codes(a)) == ({name}, {f"app.m.{name}"}, [])
+
+
+def test_a_seed_that_sync_code_calls_too(tmp_path: Path) -> None:
+    """It is converted all the same, and the other call is reported."""
+    source = f"{KWIK_APP}def seed(session: Session, settings):\n    session.scalar(1)\n"
+    source += "app = Kwik(settings=1, api_router=router, seed_db=seed)\ndef main():\n    seed(Session(eng), 1)\n"
+    a = source_analysis(tmp_path, source)
+    assert (names(a), blocked(a)) == ({"seed"}, [("seed(Session(eng), 1)", "CV022")])
+
+
+@pytest.mark.parametrize(
+    ("seed", "code", "fix"),
+    [
+        ("def seed(session, settings):\n    yield 1\n", "CV031", "make it an `async def` function"),
+        ("seed = lambda session, settings: None\n", "CV011", "give it an `async def` function"),
+    ],
+)
+def test_a_seed_that_is_no_coroutine_function(tmp_path: Path, seed: str, code: str, fix: str) -> None:
+    """There is one entry for it, with what 2.0 needs."""
+    a = source_analysis(tmp_path, f"{KWIK_APP}{seed}app = Kwik(settings=1, api_router=router, seed_db=seed)\n")
+    [entry] = a.entries
+    assert (entry.code, fix in (entry.fix or "")) == (code, True), entry
+
+
+def test_an_option_of_that_name_of_another_application(tmp_path: Path) -> None:
+    """Only the class of kwik awaits what it is given."""
+    source = "from fastapi import FastAPI\nclass App(FastAPI):\n    def __init__(self, seed_db): seed_db()\n"
+    a = source_analysis(tmp_path, f"{source}def seed(): ...\napp = App(seed_db=seed)\n")
+    assert (names(a), codes(a)) == (set(), [])
+
+
 def test_a_generator_in_the_place_of_a_coroutine_is_not_forced(tmp_path: Path) -> None:
     """Nothing can await it once converted."""
     source = "from kwik.crud import AutoCRUD\nclass Books(AutoCRUD):\n    def get_multi(self, **_):\n        yield 1\n"

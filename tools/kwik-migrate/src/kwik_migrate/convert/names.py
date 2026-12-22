@@ -597,6 +597,8 @@ GENERATOR_CONSUMERS = frozenset(
 )
 """The functions that read an iterable to its end, and cannot read an async one; ``str.join`` is another."""
 
+SEED_OPTION = "kwik.Kwik(seed_db=...)"
+"""The argument that is awaited at the start of an application: a ``TypeError`` for what is no coroutine function."""
 STORE_PROTOCOL = "kwik.auth.store.AuthSessionStore"
 GET_STORE = "kwik.dependencies.token._get_auth_session_store"
 STORE_OPTION = "auth_session_store"

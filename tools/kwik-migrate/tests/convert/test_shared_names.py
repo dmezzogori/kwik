@@ -67,8 +67,9 @@ def test_the_tables_of_a_shared_name(tmp_path: Path) -> None:
 @pytest.mark.parametrize("order", [("class", "def"), ("def", "class")])
 def test_a_call_of_a_shared_name(tmp_path: Path, order: tuple[str, str]) -> None:
     """It may run the function, which is converted, and is reported: a class cannot be awaited."""
-    kinds = {"class": KINDS["class"].replace("session.scalar(1)", "..."), "def": KINDS["def"]}
-    code = "".join(kinds[kind] for kind in order)
+    code = "".join(
+        KINDS[kind].replace("session.scalar(1)", "...") if kind == "class" else KINDS[kind] for kind in order
+    )
     a = source_analysis(tmp_path, f"{code}{ROUTE}session.flush()\n    return read(session)\n")
     assert (names(a), blocked(a)) == ({"read", "route"}, [("read(session)", "CV022")])
     assert awaited(a) == ["session.scalar(1)", "session.flush()"]

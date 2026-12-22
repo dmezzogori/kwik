@@ -12,7 +12,7 @@ from libcst.metadata import PositionProvider
 from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.inference import argument
-from kwik_migrate.convert.roots import LAMBDA
+from kwik_migrate.convert.roots import LAMBDA, SEED
 from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.symbols import ClassInfo
 from kwik_migrate.convert.uses import CallSite, code_of
@@ -46,6 +46,7 @@ NOT_CONVERTED = "in a function that stays sync"
 OF_TEST = "it becomes async, and the test stays sync"
 KEPT_SYNC = "it stays sync for `{}`, and is given an async session"
 GIVEN_SYNC = "it is given a sync session, and becomes a coroutine that needs an async one"
+AWAIT_WITH_ASYNC = "await it in an `async def` function that gives it an async session"
 MODEL_GIVEN_SYNC = "it is given a sync session, and its attribute is annotated as an async one"
 CALLED_BACK = "it becomes a coroutine, and what calls it there does not await it"
 FAKED = "it becomes a coroutine, and the method in its place stays sync"
@@ -165,6 +166,8 @@ ITERATE_IN_WRAPPER = "make the wrapper an `async def` one that reads it with `as
 AWAIT_IT_THERE = "await it in the wrapper"
 AWAIT_BELOW = "make `{}` an `async def` wrapper that awaits it, chosen with `inspect.iscoroutinefunction`"
 UNFIT = "give it another name, or make it a coroutine"
+SEED_IT = "make it an `async def` function without `yield`"
+GIVE_SEED = "give it an `async def` function: 2.0 refuses any other"
 SPLIT_FACTORY = "make a sync one of its own for the code that stays sync"
 BRIDGE = "run the coroutine through `kwik.bridge`, or keep a sync version of what it needs"
 KEPT_IN_ATTRIBUTE = "`{}` makes a sync object for `{}`, and what code takes out of that is not followed"
@@ -374,7 +377,8 @@ class Findings:
         for item in self._facts.unfit:
             message = f"`{item.function}` takes the place of `{item.overridden}`, which kwik awaits in 2.0, and "
             message += "it" if item.member == item.function else f"`{item.member}`, of its family,"
-            yield self._at_function("CV031", item.function, f"{message} is a generator or a property", UNFIT)
+            fix = SEED_IT if item.overridden == names.SEED_OPTION else UNFIT
+            yield self._at_function("CV031", item.function, f"{message} is a generator or a property", fix)
 
     def hidden(self) -> Iterator[Entry]:
         """Yield an entry for each star import that may hide names which the conversion looks for."""
@@ -440,7 +444,8 @@ class Findings:
     def of_unfollowed(self, item: Unfollowed) -> Entry:
         """Return the entry for a registration that did not lead to a function."""
         where = f" in `{item.function}`" if item.function is not None else ""
-        return self._entry("CV011", item.module, item.span.line, f"{item.kind}{where}: {item.problem}", FOLLOW)
+        fix = GIVE_SEED if (item.kind, item.problem) == (SEED, LAMBDA) else FOLLOW
+        return self._entry("CV011", item.module, item.span.line, f"{item.kind}{where}: {item.problem}", fix)
 
 
 def is_in_main(site: CallSite, symbols: SymbolIndex) -> bool:

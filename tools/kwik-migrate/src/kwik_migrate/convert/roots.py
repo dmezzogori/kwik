@@ -109,7 +109,7 @@ BUILDERS = {
 """The classes whose constructor registers one of its arguments."""
 
 OPTIONS = {"lifespan": LIFESPAN, "seed_db": SEED}
-"""The arguments of an application or router that are one function."""
+"""The arguments of an application or router that are one function; only ``Kwik`` has the second one."""
 OPTION_LISTS = {"on_startup": EVENT_HANDLER, "on_shutdown": EVENT_HANDLER, "exception_handlers": EXCEPTION_HANDLER}
 """Those that are a list of functions, or a dictionary with functions as values."""
 
@@ -794,13 +794,15 @@ class _Registrations:
         classes = [cls for cls in (parent, *built) if cls is not None and self._derives(cls, APPLICATIONS)]
         if not classes:
             return
+        is_kwik = self._derives(classes[0], (names.KWIK,))
         for name, kind in OPTIONS.items():
-            self._register(kind, given.get(name), site)
+            if kind != SEED or is_kwik:
+                self._register(kind, given.get(name), site)
         for name, kind in OPTION_LISTS.items():
             if name in given:
                 self._register_items(kind, given[name], site)
         # The arguments that a subclass passes on are those of the calls that build it.
         if is_unpacked and parent is None:
-            option = "seed_db" if self._derives(classes[0], (names.KWIK,)) else "lifespan"
+            option = "seed_db" if is_kwik else "lifespan"
             if option not in given:
                 self._report(OPTIONS[option], UNPACKED, site)

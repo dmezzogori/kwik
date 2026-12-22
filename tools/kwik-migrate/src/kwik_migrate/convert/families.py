@@ -15,14 +15,16 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import CallableReader
 from kwik_migrate.convert.inference import PROPERTIES, argument, without_subscript
+from kwik_migrate.convert.roots import SEED
 from kwik_migrate.convert.scopes import Assigned
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from kwik_migrate.convert.calls import CallGraph
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.manifest import Manifest
+    from kwik_migrate.convert.roots import Roots
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import SymbolIndex
@@ -77,19 +79,33 @@ class Families:
         return cls({name: tuple(group) for group in groups.values() for name in group})
 
 
+def given_to_kwik(symbols: SymbolIndex, manifest: Manifest, stores: Iterable[str], roots: Roots) -> dict[str, str]:
+    """
+    Return the functions that an application gives to kwik, which awaits them, with what they are there.
+
+    They are the methods of a store, and what an application gets as ``seed_db``: 2.0 refuses a plain function there.
+    """
+    found = {name: names.SEED_OPTION for name, reasons in roots.async_reasons.items() if SEED in reasons}
+    for store in stores:
+        for method in manifest.protocols.get(names.STORE_PROTOCOL, ()):
+            if (name := symbols.find_method(store, method)) in symbols.functions:
+                found.setdefault(name or "", f"{names.STORE_PROTOCOL}.{method}")
+    return found
+
+
 def find_forced(
     symbols: SymbolIndex,
     manifest: Manifest,
     families: Families,
-    stores: frozenset[str],
+    awaited: Mapping[str, str],
     test_modules: frozenset[str],
 ) -> tuple[frozenset[str], tuple[MissingParameters, ...], tuple[Unfit, ...]]:
     """
     Return the functions that must be coroutines, those that miss a parameter added in 2.0, and those that cannot be.
 
-    They are the methods that override a coroutine of kwik, those of a store that kwik calls, the functions of kwik
-    itself when it is the project, and their families. A family with a property or a generator is left out: neither
-    can be awaited. One in the tests only leaves itself out.
+    They are the methods that override a coroutine of kwik, what an application gives it that is ``awaited``, the
+    functions of kwik itself when it is the project, and their families. A family with a property or a generator is left
+    out: neither can be awaited. One in the tests only leaves itself out.
     """
 
     def counts(member: str, name: str) -> bool:
@@ -114,10 +130,7 @@ def find_forced(
             if lacking and not is_open:
                 missing.append(MissingParameters(name, overridden, lacking))
             break  # the one it takes the place of
-    for store in stores:
-        for method in manifest.protocols.get(names.STORE_PROTOCOL, ()):
-            if (found := symbols.find_method(store, method)) in symbols.functions:
-                first.setdefault(found or "", f"{names.STORE_PROTOCOL}.{method}")
+    first = {**awaited, **first}
     unfit = {
         name: next((m for m in families.of(name) if counts(m, name) and _gives_no_coroutine(m, symbols)), None)
         for name in first

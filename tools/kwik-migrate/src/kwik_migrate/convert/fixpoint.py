@@ -24,7 +24,7 @@ from kwik_migrate.convert.contexts import (
     find_sync_only,
     is_run_in_thread,
 )
-from kwik_migrate.convert.families import Families, find_forced, find_stores, store_sessions
+from kwik_migrate.convert.families import Families, find_forced, find_stores, given_to_kwik, store_sessions
 from kwik_migrate.convert.references import References
 from kwik_migrate.convert.roots import BACKGROUND_TASK, EXTERNAL_OVERRIDE, is_in_tests
 from kwik_migrate.convert.runners import find_runner
@@ -110,7 +110,7 @@ class Facts:
         self.families = Families.build(graph)
         self.stores = find_stores(symbols, config, graph)
         self.forced, self.missing, self.unfit = find_forced(
-            symbols, manifest, self.families, self.stores, self.test_modules
+            symbols, manifest, self.families, given_to_kwik(symbols, manifest, self.stores, roots), self.test_modules
         )
         self.sync_only = {
             name: reason
@@ -236,7 +236,8 @@ class Facts:
             if use.is_of_session:
                 self.session_uses.setdefault(use.holder, []).append(use)
             elif use.kind == "project":
-                if not self.is_sync_test_call(use) and not self.symbols.functions[use.target].is_generator:
+                is_left = self.is_sync_test_call(use) or self.gives_sync_to_forced(use)
+                if not is_left and not self.symbols.functions[use.target].is_generator:
                     self.callers.setdefault(use.target, []).append(use.holder)
             elif use.kind == "kwik":
                 self.await_kwik.append(use.holder)
@@ -376,6 +377,10 @@ class Facts:
     def is_sync_test_call(self, use: Use) -> bool:
         """Tell whether a test gives a sync session to a function of the application."""
         return self.passes_sync(use.code.node) and self.is_for_tests(use.code.module, use.target)
+
+    def gives_sync_to_forced(self, use: Use) -> bool:
+        """Tell whether code gives a sync session to a function that is converted all the same, since kwik awaits it."""
+        return use.kind == "project" and use.target in self.forced and self.passes_sync(use.code.node)
 
     def gives_coroutine(self, use: Use, converted: Collection[str]) -> bool:
         """
