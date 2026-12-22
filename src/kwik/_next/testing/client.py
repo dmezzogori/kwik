@@ -18,7 +18,6 @@ Async HTTP clients that call an ASGI application in process, for tests.
 
 from __future__ import annotations
 
-import inspect
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -36,8 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from kwik._next.auth import open_session, store_for
 from kwik._next.security import create_token
-from kwik._next.testing.refresh import refresh_held_objects
-from kwik._next.testing.siblings import (
+from kwik._next.testing.connection_guard import (
     RunningRequest,
     current_request,
     fail_inside_a_transaction,
@@ -48,6 +46,7 @@ from kwik._next.testing.siblings import (
     requests_of,
     siblings_of,
 )
+from kwik._next.testing.refresh import refresh_held_objects
 from kwik.database import _after_commit_queue_kept, async_session_scope
 from kwik.settings import BaseKwikSettings
 
@@ -102,10 +101,6 @@ class KwikClient(httpx2.AsyncClient):
     locks of the test, until it ends.
 
     The client of ``concurrent_client`` is bound to no session. It takes no such steps, and its requests may overlap.
-
-    Hooks that the test helpers register run around every `send`: each in ``_before_request`` receives the request
-    before it is sent, and each in ``_after_response`` receives the response once it arrived. A hook may be a
-    function or a coroutine function.
     """
 
     def __init__(
@@ -138,8 +133,6 @@ class KwikClient(httpx2.AsyncClient):
         self._session: AsyncSession | None = None
         # Whether the application is on a database of the test's own, where the helpers may commit too.
         self._commits = False
-        self._before_request: list[Callable[[httpx2.Request], object]] = []
-        self._after_response: list[Callable[[httpx2.Response], object]] = []
         self._after_request: list[Callable[[AsyncSession], Awaitable[None]]] = []
         kwargs.setdefault("base_url", BASE_URL)
         kwargs.setdefault("follow_redirects", True)
@@ -211,18 +204,14 @@ class KwikClient(httpx2.AsyncClient):
         )
         sibling._session = self._session
         sibling._commits = self._commits
-        sibling._before_request = self._before_request
-        sibling._after_response = self._after_response
         sibling._after_request = self._after_request
         return sibling
 
     def _bind(self, session: AsyncSession) -> None:
         """Keep `session`, the test's, and the application's sessions in step around every request."""
         self._session = session
-        self._before_request.append(lambda _request: fail_on_pending_changes(session))
-        self._after_response.append(lambda _response: self._synchronize())
 
-    async def _synchronize(self) -> None:
+    async def _synchronize(self, session: AsyncSession) -> None:
         """
         After a request, run the callbacks, flush what they wrote and read the held objects again.
 
@@ -230,9 +219,6 @@ class KwikClient(httpx2.AsyncClient):
         expired, so that none shows a value from before the request. It counts as a request itself: one that the
         application started and did not await overlaps with it, whether it is running already or begins now.
         """
-        session = self._session
-        if session is None:
-            return
         try:
             description = f"the refresh after {requests_of(session)[0].description}"
             with self._only_request(description, in_application=False), anyio.CancelScope(shield=True):
@@ -245,10 +231,10 @@ class KwikClient(httpx2.AsyncClient):
                 held_by.expire_all()
             raise
 
-    async def _synchronize_after(self, error: BaseException) -> None:
+    async def _synchronize_after(self, error: BaseException, session: AsyncSession) -> None:
         """Synchronize after the request ended with `error`; a failure becomes a note on it."""
         try:
-            await self._synchronize()
+            await self._synchronize(session)
         except (Exception, pytest.fail.Exception) as failure:  # noqa: BLE001 - `error` is what the caller raises
             error.add_note(f"after the request the objects that the test holds could not be read again: {failure!r}")
 
@@ -285,24 +271,25 @@ class KwikClient(httpx2.AsyncClient):
         request: httpx2.Request,
         **kwargs: Any,  # noqa: ANN401 - forwarded to `httpx2.AsyncClient.send`, whose arguments they are
     ) -> httpx2.Response:
-        """Send `request`, running the hooks before it and after the response."""
+        """Send `request`; a bound client checks the test's session before it, and synchronizes after it."""
+        session = self._session
+        if session is None:
+            return await super().send(request, **kwargs)
         with self._only_request(f"{request.method} {request.url.path}", in_application=True) as inside:
             if inside:
-                fail_inside_a_transaction(self._session)
+                fail_inside_a_transaction(session)
                 return await super().send(request, **kwargs)
-            for before in self._before_request:
-                await _call(before, request)
+            fail_on_pending_changes(session)
             try:
                 response = await super().send(request, **kwargs)
             except GeneratorExit:
                 # The coroutine itself is being closed, and may not await any more.
                 raise
             except BaseException as error:
-                # There is no response for the hooks, but the application may have written.
-                await self._synchronize_after(error)
+                # The application may have written before it failed.
+                await self._synchronize_after(error, session)
                 raise
-            for after in self._after_response:
-                await _call(after, response)
+            await self._synchronize(session)
             return response
 
 
@@ -318,13 +305,6 @@ async def _refresh(session: AsyncSession) -> None:
         with _after_commit_queue_kept(session.sync_session):
             async with AsyncSession.begin(session):
                 await refresh_held_objects(session)
-
-
-async def _call(hook: Callable[[Any], object], argument: object) -> None:
-    """Call `hook` with `argument`, and await what it returns when that is awaitable."""
-    result = hook(argument)
-    if inspect.isawaitable(result):
-        await result
 
 
 def fail_on_pending_changes(session: AsyncSession) -> None:
@@ -504,10 +484,6 @@ class IdentityAwareTestClient:
         self._token_cache[user.id] = token
         return token
 
-    async def _get_auth_token(self, user: User) -> str:
-        """Return a bearer token for ``user``; kept for callers of the pre-1.14 private name."""
-        return await self.token_for(user)
-
     def _only_request(self, description: str) -> AbstractContextManager[bool]:
         """Return the wrapped client's guard against overlapping requests; one that is no `KwikClient` has none."""
         if isinstance(self._client, KwikClient):
@@ -538,7 +514,7 @@ class IdentityAwareTestClient:
             # Checked before the token too: `token_for` flushes, which would hide the test's own changes from the check.
             if self._session is not None and not inside:
                 fail_on_pending_changes(self._session)
-            token = await self._get_auth_token(user)
+            token = await self.token_for(user)
 
         # Add authorization header, merging with any existing headers
         headers = httpx2.Headers(kwargs.pop("headers", None))

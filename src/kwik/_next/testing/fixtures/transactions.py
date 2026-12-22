@@ -10,7 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.orm import Session
 
-from kwik._next.testing.siblings import guard_connection, open_sibling
+from kwik._next.testing.connection_guard import guard_connection, open_sibling
 from kwik.database import KwikAsyncSession, async_session_scope
 
 if TYPE_CHECKING:
@@ -132,7 +132,7 @@ async def joined_session(session: AsyncSession) -> AsyncGenerator[KwikAsyncSessi
 
     It sees what `session` flushed. What it commits is visible to `session` and is rolled back with it; what it does
     not commit is discarded when the block exits. While it is in a transaction, `session` cannot use the connection
-    (see `kwik._next.testing.siblings`).
+    (see `kwik._next.testing.connection_guard`).
 
     Raises
     ------

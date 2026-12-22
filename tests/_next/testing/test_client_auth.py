@@ -94,22 +94,6 @@ class TestTokenFor:
 
         assert await client.token_for(admin_user) != first
 
-    async def test_get_auth_token_is_alias(self, settings: BaseKwikSettings, admin_user: User) -> None:
-        """`_get_auth_token` (the pre-1.14 private name) returns what `token_for` returns."""
-        client = IdentityAwareTestClient(_plain_client(), settings, auth_session_store=InMemoryAuthSessionStore())
-
-        assert await client._get_auth_token(admin_user) == await client.token_for(admin_user)
-
-    async def test_get_auth_token_delegates_to_token_for(self, settings: BaseKwikSettings, admin_user: User) -> None:
-        """A subclass overriding token_for also changes _get_auth_token."""
-        sentinel = "overridden"
-
-        class Custom(IdentityAwareTestClient):
-            async def token_for(self, user: User) -> str:  # noqa: ARG002
-                return sentinel
-
-        assert await Custom(_plain_client(), settings)._get_auth_token(admin_user) == sentinel
-
     async def test_authenticated_request_uses_minted_token(self, settings: BaseKwikSettings, admin_user: User) -> None:
         """get_as sends the minted token as the bearer credential."""
         mock_client = _plain_client()

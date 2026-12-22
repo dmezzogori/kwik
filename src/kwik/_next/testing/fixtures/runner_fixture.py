@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from kwik._next.testing.connection_guard import guard_task
 from kwik._next.testing.fixtures.transactions import joined_session_factory
-from kwik._next.testing.siblings import guard_task
 from kwik.runner import _override_transactions
 
 if TYPE_CHECKING:

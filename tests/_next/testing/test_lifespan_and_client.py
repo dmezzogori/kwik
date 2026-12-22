@@ -316,32 +316,6 @@ async def test_server_exceptions_become_a_500_response_when_not_raised() -> None
     assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
 
 
-async def test_hooks_run_around_each_send() -> None:
-    """Hooks, plain or async, run in order before the request and after the response, once per `send`."""
-    calls: list[str] = []
-
-    async def async_before(request: httpx2.Request) -> None:
-        calls.append(f"async-before {request.url.path}")
-
-    def before(request: httpx2.Request) -> None:
-        calls.append(f"before {request.url.path}")
-        request.headers[CUSTOM_HEADER] = "from-hook"
-
-    def after(response: httpx2.Response) -> None:
-        calls.append(f"after {response.status_code}")
-
-    async def async_after(response: httpx2.Response) -> None:
-        calls.append(f"async-after {response.request.url.path}")
-
-    async with KwikClient(echo_app()) as client:
-        client._before_request.extend([before, async_before])
-        client._after_response.extend([after, async_after])
-        response = await client.get("/echo")
-
-    assert calls == ["before /echo", "async-before /echo", f"after {HTTPStatus.OK}", "async-after /echo"]
-    assert response.json()["custom"] == "from-hook"
-
-
 async def test_client_and_lifespan_work_together() -> None:
     """A client sends requests to an application whose lifespan a `LifespanTask` runs."""
 

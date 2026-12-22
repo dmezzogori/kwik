@@ -3361,6 +3361,19 @@ blocking = false
 note = "Wraps the async client the client fixture yields; the password-form login fallback is removed, tokens come from token_for"
 
 [[symbol]]
+name = "kwik.testing.client.IdentityAwareTestClient._get_auth_token"
+kind = "method"
+fate = "removed"
+aliases = ["kwik.testing.IdentityAwareTestClient._get_auth_token"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = "kwik.testing.client.IdentityAwareTestClient.token_for"
+context_manager = false
+blocking = false
+note = "The private name that token_for had before 1.14"
+
+[[symbol]]
 name = "kwik.testing.client.IdentityAwareTestClient.clear_token_cache"
 kind = "method"
 fate = "unchanged"

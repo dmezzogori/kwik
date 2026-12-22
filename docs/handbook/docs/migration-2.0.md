@@ -289,6 +289,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.testing` | module | unchanged |  |
 | `kwik.testing.KwikClient` | class | new | The async client that the client fixture yields, bound to the test's session. Bases: `httpx2.AsyncClient`. |
 | `kwik.testing.client.IdentityAwareTestClient` | class | retyped | Wraps the async client the client fixture yields; the password-form login fallback is removed, tokens come from token_for. Also importable as `kwik.testing.IdentityAwareTestClient`. |
+| `kwik.testing.client.IdentityAwareTestClient._get_auth_token` | method | removed | The private name that token_for had before 1.14. Replaced by `kwik.testing.client.IdentityAwareTestClient.token_for`. Also importable as `kwik.testing.IdentityAwareTestClient._get_auth_token`. |
 | `kwik.testing.client.IdentityAwareTestClient.clear_token_cache` | method | unchanged | Also importable as `kwik.testing.IdentityAwareTestClient.clear_token_cache`. |
 | `kwik.testing.client.IdentityAwareTestClient.delete_as` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.delete_as`. |
 | `kwik.testing.client.IdentityAwareTestClient.get_as` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.get_as`. |
