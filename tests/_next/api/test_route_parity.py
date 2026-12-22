@@ -51,8 +51,6 @@ ADDED_DEPENDENCIES = {
     "/users/me/permissions": ["_get_user_context"],
     "/users/me/roles": ["_get_user_context"],
 }
-LOGIN_AND_USERS = ("/login", "/users")
-ROLES_AND_PERMISSIONS = ("/roles", "/permissions")
 CHECK_PERMISSIONS = "has_permission.<locals>.check_permissions"
 # FastAPI's own classes: they are not async, so FastAPI makes the instance in a worker thread.
 FASTAPI_CLASSES = {OAuth2PasswordRequestForm}
@@ -104,11 +102,6 @@ def expected_table() -> list[dict[str, object]]:
     ]
 
 
-def under(prefixes: tuple[str, ...], table: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Return the entries of `table` whose path starts with one of `prefixes`."""
-    return [entry for entry in table if str(entry["path"]).startswith(prefixes)]
-
-
 def callables_of(dependant: Dependant) -> Iterator[object]:
     """Yield what FastAPI calls to solve `dependant`: every dependency below it, at any depth."""
     for dependency in dependant.dependencies:
@@ -116,29 +109,11 @@ def callables_of(dependant: Dependant) -> Iterator[object]:
         yield dependency.call
 
 
-@pytest.mark.parametrize(
-    "prefixes",
-    [
-        LOGIN_AND_USERS,
-        pytest.param(
-            ROLES_AND_PERMISSIONS,
-            marks=pytest.mark.xfail(strict=True, reason="until the roles and permissions endpoints are there"),
-        ),
-    ],
-    ids=["login-and-users", "roles-and-permissions"],
-)
-def test_routes_are_those_of_1_18(prefixes: tuple[str, ...]) -> None:
-    """The routes, their order, models, dependencies and permissions are the ones applications know."""
-    expected = under(prefixes, expected_table())
-    assert expected
-    assert under(prefixes, route_table(api_router.routes)) == expected
-
-
-def test_no_route_is_outside_the_table() -> None:
-    """The table has every route of 1.18, and kwik has no built-in route that the table lacks."""
+def test_routes_are_those_of_1_18() -> None:
+    """The routes, their order, models, dependencies and permissions are the ones applications know, and no other."""
     expected = expected_table()
     assert len(expected) == ROUTE_COUNT
-    assert [entry for entry in route_table(api_router.routes) if entry not in expected] == []
+    assert route_table(api_router.routes) == expected
 
 
 def test_every_endpoint_is_async() -> None:

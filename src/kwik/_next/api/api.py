@@ -14,6 +14,8 @@ from fastapi import APIRouter
 
 from .endpoints import (
     login_router,
+    permissions_router,
+    roles_router,
     users_router,
 )
 
@@ -24,6 +26,8 @@ if TYPE_CHECKING:
 _BUILT_IN_ROUTERS: tuple[APIRouter, ...] = (
     login_router,
     users_router,
+    roles_router,
+    permissions_router,
 )
 
 
