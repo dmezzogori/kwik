@@ -18,10 +18,10 @@ Async HTTP clients that call an ASGI application in process, for tests.
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -48,9 +48,16 @@ BASE_URL = "http://testserver"
 USER_AGENT = "testclient"
 CLIENT_ADDRESS = ("testclient", 50000)
 
-# The task that sends the request this code is part of. A task started meanwhile inherits the value but is another one:
-# what it sends can overlap with the request.
-_sending: ContextVar[asyncio.Task[object] | None] = ContextVar("kwik_sending", default=None)
+
+@dataclass(eq=False)
+class _Request:
+    """A request that is running, compared by identity."""
+
+    description: str
+
+
+# The request that this code runs in, also in the tasks it starts, which may outlast the request.
+_current_request: ContextVar[_Request | None] = ContextVar("kwik_current_request", default=None)
 
 
 class KwikClient(httpx2.AsyncClient):
@@ -73,8 +80,9 @@ class KwikClient(httpx2.AsyncClient):
       When it fails then, the held objects are expired, the first exception comes out, and the other one is a note on
       it.
     - A second request while one is running fails the test, also from a `sibling`: both would use the one connection.
-      A request that the running one makes in its own task, from an endpoint, a background task or a callback of
-      `after_request`, is a part of it, and is sent without these steps.
+      One that is made inside the running request, by an endpoint, a background task or a callback of `after_request`,
+      is a part of that, and is sent without these steps. Two of those cannot overlap either, and each must have ended
+      when the request around it ends.
 
     A cancellation that hits the application while a statement runs closes the connection. The test's session cannot be
     used after that, and the objects it holds cannot be read. The server may go on with the statement, and keep the
@@ -115,8 +123,9 @@ class KwikClient(httpx2.AsyncClient):
         self._before_request: list[Callable[[httpx2.Request], object]] = []
         self._after_response: list[Callable[[httpx2.Response], object]] = []
         self._after_request: list[Callable[[AsyncSession], Awaitable[None]]] = []
-        # The request that is running, if any. Like the lists above it is shared with the siblings.
-        self._running: list[str] = []
+        # The request that is running and those made inside it, the innermost last. Like the lists above it is shared
+        # with the siblings.
+        self._running: list[_Request] = []
         kwargs.setdefault("base_url", BASE_URL)
         kwargs.setdefault("follow_redirects", True)
         kwargs.setdefault(
@@ -189,13 +198,14 @@ class KwikClient(httpx2.AsyncClient):
         After a request, run the callbacks, flush what they wrote and read the held objects again.
 
         Shielded from the AnyIO cancellation that may have ended the request. When it fails, the held objects are
-        expired, so that none shows a value from before the request.
+        expired, so that none shows a value from before the request. It counts as a request itself: one that the
+        application started and did not await overlaps with it, whether it is running already or begins now.
         """
         session = self._session
         if session is None:
             return
         try:
-            with anyio.CancelScope(shield=True):
+            with self._only_request("the refresh after a request"), anyio.CancelScope(shield=True):
                 for callback in self._after_request:
                     await callback(session)
                 for held_by in (session, *siblings_of(session)):
@@ -215,28 +225,28 @@ class KwikClient(httpx2.AsyncClient):
     @contextmanager
     def _only_request(self, description: str) -> Generator[bool, None, None]:
         """
-        Count as the running request of this client and its siblings, or fail the test when there is one already.
+        Count as a request of this client and its siblings that runs, or fail the test when it would overlap another.
 
-        Yields whether the code is inside the running request, and so may send another one as a part of it.
+        It overlaps when one is running, unless the code runs in the innermost of those. Yields whether it does.
         """
-        task = asyncio.current_task()
-        inside = bool(self._running) and _sending.get() is task
-        if inside or self._session is None:
-            yield inside
+        if self._session is None:
+            yield False
             return
-        if self._running:
+        inside = bool(self._running) and self._running[-1] is _current_request.get()
+        if self._running and not inside:
             pytest.fail(
-                f"{description} was sent while {self._running[0]} is still running: the requests of a test share one "
-                "connection and cannot overlap. Await one before the next, or test concurrency with the "
+                f"{description} overlaps with {self._running[-1].description}, which is still running: the requests of "
+                "a test share one connection. Await one before the next, or test concurrency with the "
                 "concurrent_client fixture"
             )
-        self._running.append(description)
-        token = _sending.set(task)
+        request = _Request(description)
+        self._running.append(request)
+        token = _current_request.set(request)
         try:
-            yield False
+            yield inside
         finally:
-            self._running.clear()
-            _sending.reset(token)
+            self._running.remove(request)
+            _current_request.reset(token)
 
     async def send(
         self,

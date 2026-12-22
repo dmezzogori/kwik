@@ -15,6 +15,7 @@ from sqlalchemy import event, select, text, update
 from sqlalchemy.exc import PendingRollbackError, StatementError
 from sqlalchemy.orm import Session, with_loader_criteria
 from sqlalchemy.orm.exc import DetachedInstanceError
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from kwik._next.auth import InMemoryAuthSessionStore
 from kwik._next.testing import IdentityAwareTestClient
@@ -22,6 +23,7 @@ from kwik._next.testing.client import CLIENT_ADDRESS, KwikClient
 from kwik.database import after_commit
 from kwik.models import Role
 from tests._next.testing.role_app import (
+    ACT_PATH,
     ASLEEP_PATH,
     CALLER_PATH,
     CRASH,
@@ -29,7 +31,6 @@ from tests._next.testing.role_app import (
     HEALTH_PATH,
     HEALTHY,
     HELD_PATH,
-    RELAYED_PATH,
     ROLES_PATH,
     SLEEP,
     count_roles,
@@ -39,8 +40,10 @@ from tests._next.testing.role_app import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator
 
+    from fastapi import BackgroundTasks, Request, Response
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
     from sqlalchemy.orm import ORMExecuteState
+    from starlette.middleware.base import RequestResponseEndpoint
 
     from kwik._next.applications import Kwik
     from kwik.database import KwikAsyncSession
@@ -553,27 +556,104 @@ class TestOverlappingRequests:
         release.set()
         assert (await running).status_code == HTTPStatus.OK
 
+    @pytest.mark.parametrize("in_child_task", [False, True])
     async def test_a_request_of_the_application_is_part_of_the_running_one(
-        self, client: KwikClient, session: KwikAsyncSession, role: Role
+        self, client: KwikClient, session: KwikAsyncSession, role: Role, *, in_child_task: bool
     ) -> None:
-        """An endpoint and a background task may call the API through the client; what follows a request runs once."""
-        client.app.state.client = client
+        """An endpoint and a background task may call the API, also behind a middleware that gives them a task."""
         names: list[str] = []
 
         async def callback(_session: AsyncSession) -> None:
             names.append(role.name)
 
+        async def act(background: BackgroundTasks) -> None:
+            await client.put(f"{ROLES_PATH}/{role.id}", params={"name": NEW})
+            background.add_task(client.put, f"{ROLES_PATH}/{role.id}", params={"name": ADDED})
+
+        async def pass_on(request: Request, call_next: RequestResponseEndpoint) -> Response:
+            return await call_next(request)
+
         client.after_request(callback)
-        await client.put(f"{RELAYED_PATH}/{role.id}", params={"name": NEW})
+        client.app.state.act = act
+        if in_child_task:
+            client.app.middleware_stack = BaseHTTPMiddleware(client.app.middleware_stack, dispatch=pass_on)
+        await client.post(ACT_PATH)
 
         assert names == [OLD]
-        assert role.name == NEW * 2
-        assert await count_roles(session, NEW * 2) == ONE_ROLE
+        assert role.name == ADDED
+        assert await count_roles(session, ADDED) == ONE_ROLE
+
+    async def test_two_requests_inside_one_overlap(self, client: KwikClient) -> None:
+        """The first of them is sent, and the second is refused while it runs."""
+        results: list[object] = []
+
+        async def act(_background: BackgroundTasks) -> None:
+            requests = client.get(ROLES_PATH, params={"name": OLD}), client.get(HEALTH_PATH)
+            results.extend(await asyncio.gather(*requests, return_exceptions=True))
+
+        client.app.state.act = act
+        await client.post(ACT_PATH)
+
+        first, second = results
+        assert isinstance(first, httpx2.Response)
+        assert isinstance(second, pytest.fail.Exception)
+        assert f"overlaps with GET {ROLES_PATH}" in str(second)
+
+    @pytest.mark.parametrize("in_callback", [False, True])
+    async def test_a_task_left_over_from_a_request_is_not_part_of_what_follows(
+        self, client: KwikClient, *, in_callback: bool
+    ) -> None:
+        """What it sends during the callbacks of that request, or during the next one, is refused."""
+        release = asyncio.Event()
+        left_over: list[asyncio.Task[object]] = []
+
+        async def send_late() -> None:
+            await release.wait()
+            await client.get(HEALTH_PATH)
+
+        async def leave_a_task(_background: BackgroundTasks) -> None:
+            left_over.append(asyncio.create_task(send_late()))
+
+        async def wait_for_the_task(_argument: object) -> None:
+            release.set()
+            with pytest.raises(pytest.fail.Exception, match=OVERLAPPING):
+                await left_over[0]
+
+        client.app.state.act = leave_a_task
+        if in_callback:
+            client.after_request(wait_for_the_task)
+        await client.post(ACT_PATH)
+        if not in_callback:
+            client.app.state.act = wait_for_the_task
+            await client.post(ACT_PATH)
+
+        assert left_over[0].done()
+
+    async def test_a_request_that_outlasts_the_one_around_it_fails_that(self, client: KwikClient, role: Role) -> None:
+        """The objects of the test cannot be read again beside it, and would not show what it writes."""
+        reached = asyncio.Event()
+        client.app.state.reached = reached.set
+        client.app.state.release = asyncio.Event()
+        left_over: list[asyncio.Task[object]] = []
+
+        async def act(_background: BackgroundTasks) -> None:
+            request = client.put(f"{HELD_PATH}/{role.id}", params={"name": NEW})
+            left_over.append(asyncio.create_task(request))
+            await asyncio.wait_for(reached.wait(), REFUSED_WITHIN_SECONDS)
+
+        client.app.state.act = act
+        with pytest.raises(pytest.fail.Exception, match=rf"(?s)PUT {HELD_PATH}.*{OVERLAPPING}"):
+            await client.post(ACT_PATH)
+
+        client.app.state.release.set()
+        await left_over[0]
+        await client.get(HEALTH_PATH)
+        assert role.name == NEW
 
     async def test_a_callback_can_send_requests(
         self, client: KwikClient, session: KwikAsyncSession, role: Role, regular_user: User
     ) -> None:
-        """They do not call it again, nor check for its changes; those of another task still overlap."""
+        """They do not call it again, nor check for its changes."""
         statuses: list[int] = []
 
         async def callback(on: AsyncSession) -> None:
@@ -584,8 +664,6 @@ class TestOverlappingRequests:
                 await IdentityAwareTestClient(client).get_as(regular_user, CALLER_PATH),
             ]
             statuses.extend(response.status_code for response in responses)
-            with pytest.raises(pytest.fail.Exception, match=OVERLAPPING):
-                await asyncio.create_task(client.get(HEALTH_PATH))
 
         client.after_request(callback)
         await client.get(HEALTH_PATH)

@@ -416,8 +416,9 @@ def sibling_session(session: KwikAsyncSession) -> AbstractAsyncContextManager[Kw
     The two sessions share one connection, where a transaction that begins later must end first. So commit or roll back
     `other`, whose first statement or flush begins a transaction, before `session` or `client` is used again: until
     then a request, and any statement, flush, `connection()`, commit or rollback of `session`, fails the test at once.
-    Not seen are statements on a connection that `session.connection()` returned before, and other sessions that the
-    test itself takes from the application.
+    A flush does so even if its only change assigns the value an attribute has already. Not seen are statements on a
+    connection that `session.connection()` returned before, and other sessions that the test itself takes from the
+    application.
 
     Before a request, `other` may have no changes that are not flushed, and after it the objects `other` holds are read
     again, both like `session`.

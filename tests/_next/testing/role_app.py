@@ -33,7 +33,7 @@ ROLES_PATH = f"{API}/roles"
 CRASH_PATH = f"{API}/crash"
 HELD_PATH = f"{API}/held"
 ASLEEP_PATH = f"{API}/asleep"
-RELAYED_PATH = f"{API}/relayed"
+ACT_PATH = f"{API}/act"
 CALLER_PATH = f"{API}/caller"
 CRASH = "the endpoint failed after its commit"
 HEALTHY = {"status": "ok"}
@@ -150,12 +150,10 @@ async def rename_role_and_wait(request: Request, role_id: int, name: str, sessio
     await request.app.state.release.wait()
 
 
-@router.put("/relayed/{role_id}")
-async def rename_role_by_request(request: Request, role_id: int, name: str, background: BackgroundTasks) -> None:
-    """Rename the role with a request of the state's `client`, and in the background with another, to the name twice."""
-    client = request.app.state.client
-    await client.put(f"{ROLES_PATH}/{role_id}", params={"name": name})
-    background.add_task(client.put, f"{ROLES_PATH}/{role_id}", params={"name": name * 2})
+@router.post("/act")
+async def act(request: Request, background: BackgroundTasks) -> None:
+    """Do what the test put into the state as `act`."""
+    await request.app.state.act(background)
 
 
 @router.get("/asleep")
