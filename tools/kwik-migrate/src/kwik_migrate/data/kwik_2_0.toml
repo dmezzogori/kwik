@@ -3491,6 +3491,19 @@ blocking = false
 note = "Internal; the running lifespan of each application the tests of a worker used"
 
 [[symbol]]
+name = "kwik.testing.fixtures._kwik_shared_users"
+kind = "fixture"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Internal, autouse; puts admin_user and regular_user back to what they were after each test"
+
+[[symbol]]
 name = "kwik.testing.fixtures.auth_store"
 kind = "fixture"
 fate = "unchanged"
@@ -3592,7 +3605,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Seeded once; returned detached with its roles and permissions loaded"
+note = "Seeded once; detached, with its roles and permissions loaded, and put back to that after each test"
 
 [[symbol]]
 name = "kwik.testing.fixtures.core_fixtures.engine"
@@ -3644,7 +3657,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Seeded once; returned detached with its roles and permissions loaded"
+note = "Seeded once; detached, with its roles and permissions loaded, and put back to that after each test"
 
 [[symbol]]
 name = "kwik.testing.fixtures.core_fixtures.seed_admin_user"
@@ -4000,6 +4013,14 @@ fate = "new"
 note = "Internal; the running lifespan of each application the tests of a worker used"
 
 [[fixture]]
+name = "_kwik_shared_users"
+scope = "function"
+async = false
+type = "None"
+fate = "new"
+note = "Internal, autouse; puts admin_user and regular_user back to what they were after each test"
+
+[[fixture]]
 name = "_kwik_worker_clients"
 scope = "session"
 async = false
@@ -4021,7 +4042,7 @@ scope = "session"
 async = true
 type = "kwik.models.user.User"
 fate = "unchanged"
-note = "Seeded once; returned detached with its roles and permissions loaded"
+note = "Seeded once; detached, with its roles and permissions loaded, and put back to that after each test"
 
 [[fixture]]
 name = "auth_store"
@@ -4117,7 +4138,7 @@ scope = "session"
 async = true
 type = "kwik.models.user.User"
 fate = "unchanged"
-note = "Seeded once; returned detached with its roles and permissions loaded"
+note = "Seeded once; detached, with its roles and permissions loaded, and put back to that after each test"
 
 [[fixture]]
 name = "role_factory"

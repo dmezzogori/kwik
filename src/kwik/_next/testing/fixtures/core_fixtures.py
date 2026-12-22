@@ -11,6 +11,7 @@ Database fixtures of the kwik testing plugin.
 - `no_user_context`/`admin_context`: CRUD contexts over `session`, without a user and with `admin_user`.
 
 None of them is autouse: the container, the schema and the users are created by the first test that requests them.
+`_kwik_shared_users` is, and does nothing for a test without the users.
 The default `settings` needs Testcontainers and Docker, through `postgres`; a project that uses a running PostgreSQL
 overrides `settings` so that `postgres` is never requested.
 """
@@ -20,12 +21,19 @@ from __future__ import annotations
 import weakref
 from typing import TYPE_CHECKING
 
+import anyio
 import pytest
+from psycopg.errors import LockNotAvailable
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from testcontainers.community.postgres import PostgresContainer
 
 from kwik._next.crud import Context
-from kwik._next.testing.fixtures.transactions import rolled_back_session
+from kwik._next.testing.fixtures.transactions import LOCK_TIMEOUT, rolled_back_session
+from kwik._next.testing.leaks import TaskCheck
+from kwik._next.testing.open_connections import describe_connections, open_connections
 from kwik._next.testing.seed import seed_admin_user, seed_regular_user
+from kwik._next.testing.shared_users import put_back
 from kwik.database import async_session_scope, create_async_engine, create_async_session, on_engine_created
 from kwik.models import Base
 from kwik.settings import BaseKwikSettings
@@ -49,6 +57,8 @@ _DATABASE = "kwik_test"
 _USER = "postgres"
 _PASSWORD = "root"  # noqa: S105 - the throwaway test container's password
 _REGULAR_EMAIL = "regular@example.com"
+# The fixtures whose users all tests of a worker share.
+_SHARED_USERS = ("admin_user", "regular_user")
 # The seeded admin's email, passed to the settings explicitly so the environment cannot change it.
 _ADMIN_EMAIL = BaseKwikSettings.model_fields["FIRST_SUPERUSER"].default
 
@@ -101,6 +111,27 @@ async def engine(
         await engine.dispose()
 
 
+async def _drop_tables(engine: AsyncEngine) -> None:
+    """Drop the tables, or fail within a few seconds, naming the connections with a transaction that may use one."""
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(LOCK_TIMEOUT)
+            await connection.run_sync(Base.metadata.drop_all)
+    except OperationalError as error:
+        if not isinstance(error.orig, LockNotAvailable):
+            raise
+    else:
+        return
+    async with engine.connect() as connection:
+        database = await connection.scalar(text("SELECT CAST(current_database() AS text)"))
+        rows = [row for row in await open_connections(connection, database) if row.state != "idle"]
+    pytest.fail(
+        "the test session cannot drop the tables, which connections still use. A test, or a fixture, has left them "
+        f"in a transaction, and has to close what it opens:\n{describe_connections(rows)}",
+        pytrace=False,
+    )
+
+
 @pytest.fixture(scope="session")
 async def kwik_schema(engine: AsyncEngine) -> AsyncGenerator[None, None]:
     """Create kwik's tables on `engine` and drop them at the end of the test session."""
@@ -109,8 +140,7 @@ async def kwik_schema(engine: AsyncEngine) -> AsyncGenerator[None, None]:
     try:
         yield
     finally:
-        async with engine.begin() as connection:
-            await connection.run_sync(Base.metadata.drop_all)
+        await _drop_tables(engine)
 
 
 @pytest.fixture(scope="session")
@@ -134,6 +164,19 @@ async def regular_user(
         return await seed_regular_user(session=session, email=_REGULAR_EMAIL)
 
 
+@pytest.fixture(autouse=True)
+def _kwik_shared_users(request: pytest.FixtureRequest) -> Generator[None, None, None]:
+    """
+    Put `admin_user` and `regular_user`, and their roles, back to what they were when the test began.
+
+    Pytest sets up the fixtures of the wider scopes first, so what this one finds are the users that tests share. An
+    override that makes a user for each test comes later, and needs no putting back.
+    """
+    values = getattr(request.node, "funcargs", {})
+    with put_back([values[name] for name in _SHARED_USERS if name in values]):
+        yield
+
+
 @pytest.fixture
 async def session(
     engine: AsyncEngine,
@@ -149,9 +192,19 @@ async def session(
 
     The application's sessions share its connection. When this session is in a transaction, which its first statement
     or flush begins, what a request commits is inside it, and `rollback` undoes that too.
+
+    The test fails if it leaves asyncio tasks running, such as its own body after a timeout; they are cancelled.
     """
     async with rolled_back_session(engine) as session:
-        yield session
+        tasks = TaskCheck()
+        try:
+            yield session
+        finally:
+            # While the connection is there: what a task still does on it is rolled back with the test.
+            with anyio.CancelScope(shield=True):
+                problems = await tasks.problems()
+    if problems:
+        pytest.fail("\n".join(problems), pytrace=False)
 
 
 @pytest.fixture

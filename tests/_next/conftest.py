@@ -8,5 +8,5 @@ imports below replace them for the 2.0 suite.
 from __future__ import annotations
 
 from kwik._next.testing.fixtures import *  # noqa: F403
-from kwik._next.testing.fixtures import _kwik_lifespans, engine_registry  # noqa: F401
+from kwik._next.testing.fixtures import _kwik_lifespans, _kwik_shared_users, engine_registry  # noqa: F401
 from tests._next.support import *  # noqa: F403

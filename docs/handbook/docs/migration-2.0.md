@@ -299,6 +299,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.testing.client.IdentityAwareTestClient.token_for` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.token_for`. |
 | `kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES` | attribute | unchanged | Thread-name prefixes the leak check allows. |
 | `kwik.testing.fixtures._kwik_lifespans` | fixture | new | Internal; the running lifespan of each application the tests of a worker used. |
+| `kwik.testing.fixtures._kwik_shared_users` | fixture | new | Internal, autouse; puts admin_user and regular_user back to what they were after each test. |
 | `kwik.testing.fixtures.auth_store` | fixture | unchanged | The store kwik_app is configured with; 2.0 has no worker_client module. Also importable as `kwik.testing.fixtures.worker_client.auth_store`. |
 | `kwik.testing.fixtures.bcrypt_memo._kwik_bcrypt_memo` | fixture | unchanged | Autouse; memoizes bcrypt for the session. Also importable as `kwik.testing.fixtures._kwik_bcrypt_memo`. |
 | `kwik.testing.fixtures.bcrypt_memo._kwik_bcrypt_memo_scope` | fixture | unchanged | Autouse; scopes the memo to each test. Also importable as `kwik.testing.fixtures._kwik_bcrypt_memo_scope`. |
@@ -306,11 +307,11 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.testing.fixtures.client` | fixture | retyped | An async client whose requests run on sessions bound to the test's connection; 2.0 has no worker_client module. Also importable as `kwik.testing.fixtures.worker_client.client`. |
 | `kwik.testing.fixtures.concurrent_client` | fixture | new | A client whose requests may run at the same time, with real commits, on a clone of the worker's database. |
 | `kwik.testing.fixtures.core_fixtures.admin_context` | fixture | unchanged | Context over the test's AsyncSession with the admin user. Also importable as `kwik.testing.fixtures.admin_context`. |
-| `kwik.testing.fixtures.core_fixtures.admin_user` | fixture | unchanged | Seeded once; returned detached with its roles and permissions loaded. Also importable as `kwik.testing.fixtures.admin_user`. |
+| `kwik.testing.fixtures.core_fixtures.admin_user` | fixture | unchanged | Seeded once; detached, with its roles and permissions loaded, and put back to that after each test. Also importable as `kwik.testing.fixtures.admin_user`. |
 | `kwik.testing.fixtures.core_fixtures.engine` | fixture | retyped | AsyncEngine; schema creation moved to kwik_schema. Also importable as `kwik.testing.fixtures.engine`. |
 | `kwik.testing.fixtures.core_fixtures.no_user_context` | fixture | unchanged | Context over the test's AsyncSession. Also importable as `kwik.testing.fixtures.no_user_context`. |
 | `kwik.testing.fixtures.core_fixtures.postgres` | fixture | unchanged | PostgreSQL container on its own database. Also importable as `kwik.testing.fixtures.postgres`. |
-| `kwik.testing.fixtures.core_fixtures.regular_user` | fixture | unchanged | Seeded once; returned detached with its roles and permissions loaded. Also importable as `kwik.testing.fixtures.regular_user`. |
+| `kwik.testing.fixtures.core_fixtures.regular_user` | fixture | unchanged | Seeded once; detached, with its roles and permissions loaded, and put back to that after each test. Also importable as `kwik.testing.fixtures.regular_user`. |
 | `kwik.testing.fixtures.core_fixtures.seed_admin_user` | function | coroutine | Awaited; takes an AsyncSession. Also importable as `kwik.testing.fixtures.seed_admin_user`. |
 | `kwik.testing.fixtures.core_fixtures.session` | fixture | retyped | Rolled back after the test; the application gets its own sessions on the same connection. Also importable as `kwik.testing.fixtures.session`. |
 | `kwik.testing.fixtures.core_fixtures.settings` | fixture | unchanged | Settings for the test container. Also importable as `kwik.testing.fixtures.settings`. |
@@ -350,9 +351,10 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `_kwik_bcrypt_memo` | session | no | `kwik.testing.fixtures.bcrypt_memo.BcryptMemo` | unchanged | Autouse; memoizes bcrypt for the session |
 | `_kwik_bcrypt_memo_scope` | function | no | `None` | unchanged | Autouse; scopes the memo to each test |
 | `_kwik_lifespans` | session | yes | `kwik.testing.fixtures.app_client.LifespanRegistry` | new | Internal; the running lifespan of each application the tests of a worker used |
+| `_kwik_shared_users` | function | no | `None` | new | Internal, autouse; puts admin_user and regular_user back to what they were after each test |
 | `_kwik_worker_clients` | session | no | `kwik.testing.fixtures.worker_client.WorkerClientRegistry` | removed | Internal; removed with WorkerClient |
 | `admin_context` | function | no | `kwik.crud.context.Context` | unchanged | Context over the test's AsyncSession with the admin user |
-| `admin_user` | session | yes | `kwik.models.user.User` | unchanged | Seeded once; returned detached with its roles and permissions loaded |
+| `admin_user` | session | yes | `kwik.models.user.User` | unchanged | Seeded once; detached, with its roles and permissions loaded, and put back to that after each test |
 | `auth_store` | session | no | `kwik.auth.memory.InMemoryAuthSessionStore` | unchanged | The store kwik_app is configured with |
 | `client` | function | yes | `kwik.testing.KwikClient` | retyped | An async client whose requests run on sessions bound to the test's connection |
 | `concurrent_client` | function | yes | `kwik.testing.KwikClient` | new | A client whose requests may run at the same time, with real commits, on a clone of the worker's database |
@@ -364,7 +366,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `no_user_context` | function | no | `kwik.crud.context.Context` | unchanged | Context over the test's AsyncSession |
 | `permission_factory` | function | no | `collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.Permission]]` | retyped | The factory is an async callable |
 | `postgres` | session | no | `testcontainers.postgres.PostgresContainer` | unchanged | PostgreSQL container on its own database |
-| `regular_user` | session | yes | `kwik.models.user.User` | unchanged | Seeded once; returned detached with its roles and permissions loaded |
+| `regular_user` | session | yes | `kwik.models.user.User` | unchanged | Seeded once; detached, with its roles and permissions loaded, and put back to that after each test |
 | `role_factory` | function | no | `collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.Role]]` | retyped | The factory is an async callable |
 | `session` | function | yes | `kwik.database.KwikAsyncSession` | retyped | Rolled back after the test; the application gets its own sessions on the same connection |
 | `settings` | session | no | `kwik.settings.BaseKwikSettings` | unchanged | Settings for the test container |

@@ -19,12 +19,13 @@ from uuid import uuid4
 
 import anyio
 import pytest
-from sqlalchemy import event, make_url, text
+from sqlalchemy import event, make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.pool import NullPool
 
 from kwik._next.testing.fixtures.app_client import client_with_sessions
+from kwik._next.testing.open_connections import describe_connections, open_connections
 from kwik.concurrency import run_blocking
 from kwik.database import create_async_engine, create_async_session_factory
 
@@ -46,11 +47,6 @@ _MAINTENANCE_DATABASE = "postgres"
 # How long the server may take to end the connections that were closed, and how often that is checked, in seconds.
 _DISCONNECT_GRACE = 5.0
 _DISCONNECT_POLL = 0.02
-# Only clients: PostgreSQL itself stops an autovacuum worker that is in the way of a clone.
-_OPEN_CONNECTIONS = text(
-    "SELECT pid, application_name, state, query FROM pg_stat_activity "
-    "WHERE datname = :database AND backend_type = 'client backend' ORDER BY pid"
-)
 # The longest name PostgreSQL gives a database, in bytes; it cuts a longer one, also in a statement or a URL.
 _NAME_BYTES = 63
 # The event of a pool that gets a connection back.
@@ -121,17 +117,14 @@ async def _fail_on_open_connections(maintenance: AsyncEngine, database: str) -> 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _DISCONNECT_GRACE
     async with maintenance.connect() as connection:
-        while rows := (await connection.execute(_OPEN_CONNECTIONS, {"database": database})).all():
+        while rows := await open_connections(connection, database):
             if loop.time() >= deadline:
                 break
             await asyncio.sleep(_DISCONNECT_POLL)
     if rows:
-        lines = "\n".join(
-            f"  pid {pid}, application {name!r}, {state}, last statement: {' '.join((query or '').split())}"
-            for pid, name, state, query in rows
-        )
         pytest.fail(
-            f"concurrent_client cannot clone the database {database!r} while connections to it are open:\n{lines}\n"
+            f"concurrent_client cannot clone the database {database!r} while connections to it are open:\n"
+            f"{describe_connections(rows)}\n"
             "Close what a fixture, another test or a task of the lifespan holds, and add an engine whose connections "
             "these are to the engine_registry fixture. It has the one of the engine fixture and those that kwik's "
             "factories made since it was set up",

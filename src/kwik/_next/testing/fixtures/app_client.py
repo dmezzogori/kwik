@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import threading
 from contextlib import aclosing, asynccontextmanager, contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -31,13 +30,14 @@ from kwik._next.applications import Kwik
 from kwik._next.auth import InMemoryAuthSessionStore
 from kwik._next.testing.client import KwikClient
 from kwik._next.testing.fixtures.transactions import bind_app_sessions, joined_session, rolled_back_sync_session
+from kwik._next.testing.leaks import LeakCheck, current_lifespan, describe_leftovers, wait_until
 from kwik._next.testing.lifespan import LifespanTask
 from kwik.database import create_engine
 from kwik.testing._threads import DEFAULT_ALLOWED_THREAD_PREFIXES
 
 if TYPE_CHECKING:
     import weakref
-    from collections.abc import AsyncGenerator, Callable, Collection, Generator
+    from collections.abc import AsyncGenerator, Callable, Generator
     from contextlib import AbstractAsyncContextManager
     from types import TracebackType
 
@@ -49,11 +49,6 @@ if TYPE_CHECKING:
     from kwik.database import KwikAsyncSession
     from kwik.models import User
     from kwik.settings import BaseKwikSettings
-
-# How long a thread or task may still take to end after the test or the lifespan it belongs to, and how often that is
-# checked, in seconds. Only what was left running is waited for.
-_LEAK_GRACE = 0.2
-_LEAK_POLL = 0.01
 
 
 @dataclass(eq=False)
@@ -68,12 +63,7 @@ class _RunningLifespan:
         """Return the threads and tasks of the lifespan that still run, but for the threads it may leave."""
         allowed = tuple(self.allowed_thread_prefixes)
         threads = [thread for thread in self.threads if thread.is_alive() and not thread.name.startswith(allowed)]
-        return threads, [task for task in asyncio.all_tasks() if task.get_context().get(_lifespan) is self]
-
-
-# The lifespan that a `LifespanRegistry` started and that this code is part of: set in the context of the lifespan's
-# task, and so in that of every task the lifespan starts, at any time.
-_lifespan: ContextVar[_RunningLifespan | None] = ContextVar("kwik_lifespan", default=None)
+        return threads, [task for task in asyncio.all_tasks() if task.get_context().get(current_lifespan) is self]
 
 
 class _SessionsOfATest(async_sessionmaker[AsyncSession]):
@@ -91,7 +81,7 @@ class _SessionsOfATest(async_sessionmaker[AsyncSession]):
 
     def __call__(self, **local_kw: Any) -> AsyncSession:  # noqa: ANN401 - the arguments of the session
         """Return a session for the code that calls."""
-        return self._own(**local_kw) if _lifespan.get() is not None else super().__call__(**local_kw)
+        return self._own(**local_kw) if current_lifespan.get() is not None else super().__call__(**local_kw)
 
 
 class LifespanRegistry:
@@ -125,7 +115,7 @@ class LifespanRegistry:
             running = None
         if running is None:
             running = _RunningLifespan(LifespanTask(app))
-            token = _lifespan.set(running)
+            token = current_lifespan.set(running)
             try:
                 with _started_threads(running.threads):
                     await running.task.start()
@@ -133,7 +123,7 @@ class LifespanRegistry:
                 self._ended.append(running)
                 raise
             finally:
-                _lifespan.reset(token)
+                current_lifespan.reset(token)
             self._running[app] = running
         running.allowed_thread_prefixes.update(allowed_thread_prefixes)
 
@@ -154,9 +144,9 @@ class LifespanRegistry:
             except Exception as error:  # noqa: BLE001 - every lifespan is stopped before the failures are raised
                 errors.append(error)
         ended, self._ended = self._ended, []
-        await _wait_until(lambda: not any(any(lifespan.leftovers()) for lifespan in ended))
+        await wait_until(lambda: not any(any(lifespan.leftovers()) for lifespan in ended))
         for lifespan in ended:
-            problems = await _describe_leftovers("the lifespan of the application", *lifespan.leftovers())
+            problems = await describe_leftovers("the lifespan of the application", *lifespan.leftovers())
             errors.extend(AssertionError(problem) for problem in problems)
         if len(errors) == 1:
             raise errors[0]
@@ -173,75 +163,6 @@ def _started_threads(threads: set[threading.Thread]) -> Generator[None, None, No
         yield
     finally:
         threads |= set(threading.enumerate()) - before
-
-
-async def _wait_until(condition: Callable[[], bool]) -> None:
-    """Return when `condition` holds, or after the grace period."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _LEAK_GRACE
-    while not condition() and loop.time() < deadline:  # noqa: ASYNC110 - threads and tasks have no common event
-        await asyncio.sleep(_LEAK_POLL)
-
-
-async def _describe_leftovers(
-    owner: str, threads: Collection[threading.Thread], tasks: Collection[asyncio.Task[object]]
-) -> list[str]:
-    """Describe the threads and tasks that `owner` left running, and cancel the tasks."""
-    problems: list[str] = []
-    if threads:
-        names = sorted(thread.name for thread in threads)
-        problems.append(f"{owner} started threads that are still running: {names}")
-    if tasks:
-        problems.append(f"{owner} started asyncio tasks that are still pending: {_task_names(tasks)}")
-        for task in tasks:
-            task.cancel()
-        _, pending = await asyncio.wait(tasks, timeout=_LEAK_GRACE)
-        if pending:
-            problems.append(
-                "tasks that go on after they were cancelled may now write to the worker's database: "
-                f"{_task_names(pending)}"
-            )
-    return problems
-
-
-class _LeakCheck:
-    """
-    The threads and asyncio tasks that were started after the check was created and still run.
-
-    Threads whose name starts with an allowed prefix and what the lifespans of the registry started do not count.
-    """
-
-    def __init__(self, lifespans: LifespanRegistry, allowed_thread_prefixes: tuple[str, ...]) -> None:
-        """Take note of what runs now."""
-        self._lifespans = lifespans
-        self._allowed_thread_prefixes = allowed_thread_prefixes
-        self._threads = frozenset(threading.enumerate())
-        self._tasks = frozenset(asyncio.all_tasks())
-
-    async def problems(self) -> list[str]:
-        """Describe what the test left running after a short grace period, and cancel its tasks."""
-        await _wait_until(lambda: not (self._running_threads() or self._running_tasks()))
-        return await _describe_leftovers("the test", self._running_threads(), self._running_tasks())
-
-    def _running_threads(self) -> list[threading.Thread]:
-        """Return the threads that count and are alive."""
-        known = self._threads | self._lifespans.threads
-        return [
-            thread
-            for thread in threading.enumerate()
-            if thread not in known and not thread.name.startswith(self._allowed_thread_prefixes)
-        ]
-
-    def _running_tasks(self) -> list[asyncio.Task[object]]:
-        """Return the tasks that count and are not done."""
-        known = self._tasks | {asyncio.current_task()}
-        return [task for task in asyncio.all_tasks() if task not in known and task.get_context().get(_lifespan) is None]
-
-
-def _task_names(tasks: Collection[asyncio.Task[object]]) -> list[str]:
-    """Return the name of each task with the qualified name of the coroutine it runs."""
-    coroutines = [(task.get_name(), task.get_coro()) for task in tasks]
-    return sorted(f"{name} ({getattr(coroutine, '__qualname__', repr(coroutine))})" for name, coroutine in coroutines)
 
 
 @contextmanager
@@ -298,7 +219,9 @@ async def client_with_sessions(
         async with sessions:
             if own_sessions is not None:
                 app.state.SessionLocal = _SessionsOfATest(own_sessions, app.state.SessionLocal)
-            leaks = _LeakCheck(lifespans, allowed_thread_prefixes)
+            leaks = LeakCheck(
+                lifespan_threads=lambda: lifespans.threads, allowed_thread_prefixes=allowed_thread_prefixes
+            )
             try:
                 async with aclosing(KwikClient(app, raise_server_exceptions=raise_server_exceptions)) as client:
                     yield client

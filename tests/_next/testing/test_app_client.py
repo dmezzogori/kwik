@@ -441,7 +441,7 @@ async def test_a_thread_left_running_fails_the_test(
     """A thread that was started during the test and still runs is named; one from before is not."""
     start_thread("from-before")
 
-    with pytest.raises(pytest.fail.Exception, match=THREAD_NAME) as raised:
+    with pytest.raises(pytest.fail.Exception, match=f"{THREAD_NAME}.*kwik_allowed_thread_prefixes") as raised:
         async with bind(FastAPI()):
             start_thread(THREAD_NAME)
 

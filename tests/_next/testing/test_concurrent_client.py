@@ -21,8 +21,8 @@ from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.pool import NullPool
 
 from kwik._next.applications import Kwik
-from kwik._next.testing import IdentityAwareTestClient
-from kwik._next.testing.fixtures import DEFAULT_ALLOWED_THREAD_PREFIXES, app_client, concurrent, rolled_back_session
+from kwik._next.testing import IdentityAwareTestClient, leaks
+from kwik._next.testing.fixtures import DEFAULT_ALLOWED_THREAD_PREFIXES, concurrent, rolled_back_session
 from kwik._next.testing.fixtures.app_client import LifespanRegistry, bound_client
 from kwik._next.testing.fixtures.concurrent import client_on_a_clone
 from kwik.database import create_async_engine, on_engine_created
@@ -411,7 +411,7 @@ async def test_a_request_left_running_stays_on_the_clone(
     on_a_clone: OnAClone, settings: BaseKwikSettings, monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
     """A session that the application opens after the test is not on the database of the worker."""
-    monkeypatch.setattr(app_client, "_LEAK_GRACE", LONG_GRACE)
+    monkeypatch.setattr(leaks, "_LEAK_GRACE", LONG_GRACE)
     databases: list[str] = []
     arrived = asyncio.Event()
     router = APIRouter()
@@ -691,10 +691,10 @@ from fastapi import APIRouter, Request
 from sqlalchemy import func, select
 
 from kwik._next.applications import Kwik
-from kwik._next.testing.fixtures import app_client
+from kwik._next.testing import leaks
 from kwik.models import Role
 
-app_client._LEAK_GRACE = 30.0
+leaks._LEAK_GRACE = 30.0
 NAME = "kwik-test-late"
 arrivals = []
 databases = []

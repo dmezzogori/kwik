@@ -215,6 +215,41 @@ def test_client_starts_a_seeding_app_after_the_schema(
     result.assert_outcomes(passed=1)
 
 
+CONNECTIONS_LEFT_OPEN = """
+from sqlalchemy import text
+
+from kwik.database import create_async_session
+
+left_open = []
+
+
+async def test_that_leaves_connections_open(engine, session):
+    left_open.append(create_async_session(engine))
+    await left_open[0].execute(text("SELECT count(*) AS held FROM users"))
+    # One that is in no transaction is not in the way.
+    left_open.append(await engine.connect())
+    await left_open[1].execute(text("SELECT 1 AS idle"))
+    await left_open[1].rollback()
+"""
+
+
+def test_a_connection_left_open_does_not_hang_the_end_of_the_run(
+    pytester: Pytester, settings: BaseKwikSettings, pytester_database: str
+) -> None:
+    """The tables cannot be dropped while a transaction uses one: that is an error, which names the connection."""
+    pytester.makeini(INI)
+    pytester.makeconftest(_database_conftest(settings, pytester_database))
+    pytester.makepyfile(CONNECTIONS_LEFT_OPEN)
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
+
+    result.assert_outcomes(passed=1, errors=1)
+    result.stdout.fnmatch_lines(
+        ["*cannot drop the tables*", "  pid *idle in transaction, last statement: SELECT count(?) AS held FROM users"]
+    )
+    result.stdout.no_fnmatch_line("*AS idle*")
+
+
 # A directory's ``kwik_app``: a route answers with a dependency the test can override.
 DIRECTORY_APP_CONFTEST = """
 import pytest

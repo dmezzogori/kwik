@@ -22,6 +22,7 @@ from kwik.core.enum import Permissions
 from kwik.database import KwikAsyncSession, create_async_engine
 from kwik.models import Role, User
 from tests._next.support import admin_id
+from tests._next.testing.inner_run import LIMIT_SECONDS
 
 if TYPE_CHECKING:
     from weakref import WeakSet
@@ -185,3 +186,48 @@ async def test_bind_app_sessions_rejects_a_session_not_made_by_rolled_back_sessi
                 pytest.fail("the block must not run")
 
     assert not hasattr(app.state, "SessionLocal")
+
+
+# The first test is interrupted as by pytest-timeout: the exception leaves the loop, and the body of the test waits on.
+TASKS_LEFT_BEHIND = """
+import asyncio
+import signal
+
+import pytest
+
+go_on = asyncio.Event()
+went_on = []
+tasks = []
+
+
+async def test_interrupted(session):
+    signal.signal(signal.SIGALRM, lambda *_: pytest.fail("interrupted"))
+    signal.setitimer(signal.ITIMER_REAL, 0.05)
+    await go_on.wait()
+    went_on.append("the body")
+
+
+async def test_passed(session):
+    tasks.append(asyncio.create_task(go_on.wait(), name="left-by-passed"))
+
+
+async def test_the_next_one(session):
+    assert tasks[0].cancelled()
+    go_on.set()
+    await asyncio.sleep(0.01)
+    assert went_on == []
+
+
+async def test_that_ends_its_tasks(session):
+    tasks.append(asyncio.create_task(asyncio.sleep(0)))
+"""
+
+
+def test_a_test_with_a_session_leaves_no_task_running(inner_project: pytest.Pytester) -> None:
+    """A task that a test, or its interrupted body, leaves would go on in the next tests: it is named and cancelled."""
+    inner_project.makepyfile(TASKS_LEFT_BEHIND)
+
+    result = inner_project.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
+
+    result.assert_outcomes(passed=3, failed=1, errors=2)
+    result.stdout.fnmatch_lines(["*still pending:*(test_interrupted)*", "*still pending:*left-by-passed*"])

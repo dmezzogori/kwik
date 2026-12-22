@@ -15,11 +15,14 @@ override has to keep, and what it can rely on:
 | `settings` | session | Settings of the test database. An override without `postgres` starts no container. |
 | `engine` | session | A pooled `AsyncEngine` on the worker's database. |
 | `kwik_schema` | session | Creates the tables on `engine`; an override may do nothing when they exist. |
-| `admin_user`, `regular_user` | session | Seeded once, idempotently; an override may return any committed user. |
+| `admin_user`, `regular_user` | session | Seeded once, idempotently, and shared: every test of a worker gets the same \
+two detached objects. What a test changes on them is put back after it, also when a session took one in because an \
+object that refers to it was added. An override may return any committed user. |
 | `session` | function | Rolled back after the test; an override makes it with `rolled_back_session(engine)`. The \
 application gets sessions of its own on the same connection, so `session.rollback()` after a request also undoes what \
 the application committed there, when `session` had sent a statement in its transaction before the request. A \
-statement of either fails when it waits more than five seconds for a lock. |
+statement of either fails when it waits more than five seconds for a lock. The test fails if it leaves asyncio tasks \
+running, which are cancelled; an override does not check that. |
 | `kwik_app` | session | Any `Kwik`. Its lifespan starts once per worker, for the first test whose `client` or \
 `concurrent_client` uses it, and stops at the end of the test session, where it must leave no thread or task running. \
 When directories have a `kwik_app` each, what the later ones request may be torn down before that: a shutdown must not \
@@ -39,7 +42,9 @@ own threads; `client` and `concurrent_client` read it for each test. |
 `session` flushed. |
 | `sibling_session` | function | A second session on the test's connection, entered once with `async with`. While it \
 is in a transaction, the test fails at once when it sends a request or uses `session` on the connection. |
-| `task_runner` | function | Puts the transactions of every `AsyncRunner` on the test's connection. |
+| `task_runner` | function | Puts the transactions of every `AsyncRunner` on the test's connection, where a block that \
+begins while another one is open is inside that. The test fails when a block is rolled back after another one had \
+committed inside it, since that commit is lost only in the test. |
 | `client.sibling` | method | A second client of the same application and test, with another peer address \
 (`client_address`) or one that returns the 500 response (`raise_server_exceptions=False`). |
 | `concurrent_client` | function | A client whose requests may run at the same time, with real commits, on a clone of \
@@ -72,6 +77,7 @@ from kwik._next.testing.fixtures.app_client import (
 )
 from kwik._next.testing.fixtures.concurrent import concurrent_client
 from kwik._next.testing.fixtures.core_fixtures import (
+    _kwik_shared_users,  # noqa: F401
     admin_context,
     admin_user,
     engine,

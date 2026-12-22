@@ -28,7 +28,7 @@ _JOIN_MODE = "create_savepoint"
 # How long a statement on the connections of a test waits for a lock. A row that the async session of a test wrote
 # stays locked until the test ends, and so does one that its sync session wrote: without a limit, a write to it by the
 # other of the two would wait for ever.
-_LOCK_TIMEOUT = text("SET LOCAL lock_timeout = '5s'")
+LOCK_TIMEOUT = text("SET LOCAL lock_timeout = '5s'")
 _SYNC_LOCK_TIMEOUT = text("SET lock_timeout = '5s'")
 
 
@@ -58,7 +58,7 @@ async def rolled_back_session(engine: AsyncEngine) -> AsyncGenerator[KwikAsyncSe
         try:
             try:
                 # Before any SAVEPOINT, so that it holds until the outer transaction ends.
-                await connection.execute(_LOCK_TIMEOUT)
+                await connection.execute(LOCK_TIMEOUT)
                 yield session
             finally:
                 # Before the session is closed: then the session has no SAVEPOINT to roll back to, which would fail

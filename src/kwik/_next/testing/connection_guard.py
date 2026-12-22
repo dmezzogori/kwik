@@ -10,14 +10,15 @@ after it. So they must end in the reverse order of their start, and only the inn
 - A request does not start inside the transaction of a sibling or of a task, which could discard what it commits.
 
 `guard_connection` fails the test at once when a session does not keep to them, and `fail_inside_a_transaction` when a
-request does not.
+request does not. The blocks of tasks may be inside each other, as in production, where each has its own connection;
+`has_lost_commit` tells whether one of them discarded what another one had committed.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from typing import TYPE_CHECKING
 from weakref import WeakSet
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
 # The other sessions that are guarded have the same two lists.
 _SIBLINGS_KEY = "kwik_siblings"
 _REQUESTS_KEY = "kwik_requests"
-# The key under which a test's session keeps the sessions of the tasks that `task_runner` puts on its connection.
+# The key under which a test's session keeps the `_TaskBlocks` that `task_runner` puts on its connection.
 _TASKS_KEY = "kwik_tasks"
 # The methods with which a `SessionTransaction` uses the connection: a flush or a nested transaction begins with the
 # first, and a statement or `Session.connection` gets the connection from the second. Then those with which it ends.
@@ -52,6 +53,45 @@ class RunningRequest:
     # Whether the application runs, and not the client, which uses the test's session: for a token, a callback or the
     # refresh.
     in_application: bool
+
+
+@dataclass
+class _TaskBlocks:
+    """The blocks of the tasks of a test, whose transactions are savepoints inside each other."""
+
+    sessions: WeakSet[AsyncSession] = field(default_factory=WeakSet)
+    # The transactions that have reached the database and have not ended, the oldest first. Each is inside the one
+    # before it, and its commit puts what it wrote into that one.
+    open: list[SessionTransaction] = field(default_factory=list)
+    # Those among them that what another block committed is part of.
+    holding: set[SessionTransaction] = field(default_factory=set)
+    has_lost_commit: bool = False
+
+    def watch(self, task_session: AsyncSession) -> None:
+        """Follow the transactions of `task_session`, the session of a new block."""
+        self.sessions.add(task_session)
+
+        def on_begin(_session: Session, transaction: SessionTransaction, _connection: object) -> None:
+            self.open.append(transaction)
+
+        def on_commit(session: Session) -> None:
+            transaction = session.get_nested_transaction() or session.get_transaction()
+            position = self.open.index(transaction) if transaction in self.open else 0
+            # The commit of a savepoint is not that of the block, but takes along what others committed inside it.
+            if position and (transaction.parent is None or transaction in self.holding):
+                self.holding.add(self.open[position - 1])
+            self.holding.discard(transaction)
+
+        def on_end(_session: Session, transaction: SessionTransaction) -> None:
+            if transaction in self.open:
+                self.open.remove(transaction)
+            if transaction in self.holding:
+                self.holding.remove(transaction)
+                self.has_lost_commit = True
+
+        event.listen(task_session.sync_session, "after_begin", on_begin)
+        event.listen(task_session.sync_session, "after_commit", on_commit)
+        event.listen(task_session.sync_session, "after_transaction_end", on_end)
 
 
 # The request that this code runs in, also in the tasks it starts, which may outlast the request.
@@ -102,7 +142,13 @@ def guard_joined(session: AsyncSession, joined: AsyncSession) -> None:
 def guard_task(session: AsyncSession, task_session: AsyncSession) -> None:
     """Guard `task_session`, that of a task's block, and refuse requests while it is in a transaction."""
     guard_joined(session, task_session)
-    session.info.setdefault(_TASKS_KEY, WeakSet()).add(task_session)
+    session.info.setdefault(_TASKS_KEY, _TaskBlocks()).watch(task_session)
+
+
+def has_lost_commit(session: AsyncSession) -> bool:
+    """Return whether a task's block on the connection of `session` was rolled back with a commit of another inside."""
+    blocks: _TaskBlocks | None = session.info.get(_TASKS_KEY)
+    return blocks is not None and blocks.has_lost_commit
 
 
 def guard_connection(session: AsyncSession) -> None:
@@ -157,7 +203,8 @@ def fail_in_transaction_of_sibling(session: AsyncSession) -> None:
 def fail_inside_a_transaction(session: AsyncSession) -> None:
     """Fail the test when a request would be inside the transaction of a sibling or of a task of `session`."""
     fail_in_transaction_of_sibling(session)
-    if any(task_session.in_transaction() for task_session in session.info.get(_TASKS_KEY, ())):
+    blocks: _TaskBlocks | None = session.info.get(_TASKS_KEY)
+    if blocks is not None and any(task_session.in_transaction() for task_session in blocks.sessions):
         pytest.fail(
             "a transaction block of task_runner is open, and what the application commits would be discarded with it "
             "if it failed: commit in the block first, or send the request after it"
@@ -193,6 +240,7 @@ __all__ = [
     "fail_inside_a_transaction",
     "guard_connection",
     "guard_task",
+    "has_lost_commit",
     "has_savepoint",
     "is_in_application",
     "open_sibling",
