@@ -1,9 +1,13 @@
-"""Helpers that tell a coroutine callable from a sync one, and name a callable in a message."""
+"""Helpers that tell what kind of function a callable is, and name a callable in a message."""
 
 from __future__ import annotations
 
 import inspect
 from functools import partial
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def _unwrap_partial(fn: object) -> object:
@@ -13,6 +17,12 @@ def _unwrap_partial(fn: object) -> object:
     return fn
 
 
+def _target_or_call_matches(fn: object, predicate: Callable[[object], bool]) -> bool:
+    """Return whether `predicate` holds for what `fn` calls in the end, or for the ``__call__`` of that object."""
+    target = _unwrap_partial(fn)
+    return predicate(target) or predicate(type(target).__call__)
+
+
 def is_coroutine_callable(fn: object) -> bool:
     """
     Return whether calling `fn` gives a coroutine, as far as can be told without calling it.
@@ -20,8 +30,17 @@ def is_coroutine_callable(fn: object) -> bool:
     True for a coroutine function and for an object whose ``__call__`` is one, also inside ``functools.partial``. A
     plain function that returns a coroutine cannot be recognised.
     """
-    target = _unwrap_partial(fn)
-    return inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(type(target).__call__)
+    return _target_or_call_matches(fn, inspect.iscoroutinefunction)
+
+
+def is_generator_callable(fn: object) -> bool:
+    """Return whether `fn` is a generator function, or an object whose ``__call__`` is one, also in a partial."""
+    return _target_or_call_matches(fn, inspect.isgeneratorfunction)
+
+
+def is_async_generator_callable(fn: object) -> bool:
+    """Return whether `fn` is an async generator function, or an object whose ``__call__`` is one, also in a partial."""
+    return _target_or_call_matches(fn, inspect.isasyncgenfunction)
 
 
 def describe_callable(fn: object) -> str:

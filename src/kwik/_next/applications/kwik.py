@@ -13,7 +13,7 @@ from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from kwik._callables import describe_callable, is_coroutine_callable
-from kwik._next.auth.store import _async_factory_error
+from kwik._next.auth.store import _check_store_factory
 from kwik._next.dependencies.session import _commit_session
 
 # The time zone check lives in a module shared with the 1.x application; its names stay importable from here.
@@ -159,7 +159,10 @@ class Kwik:
 
         `auth_session_store_factory` is called with the request, its database session and the
         settings, and returns the store, so a store bound to that session needs no dependency
-        override. Outside a request (`kwik.auth.store_for`) it gets None as the request. The store
+        override. Outside a request (`kwik.auth.store_for`) it gets None as the request. It is a
+        plain function that always returns a store, an object with every method of
+        `AuthSessionStore`: whatever else it returns, None included, fails the request with a
+        `TypeError`. An application without a store passes neither argument. The store
         and the factory are held in `app.state.auth_session_store` and
         `app.state.auth_session_store_factory`, readable before start-up; either may be assigned
         there after construction, and the lifespan leaves both alone.
@@ -172,7 +175,8 @@ class Kwik:
         ------
         TypeError
             When `seed_db` is neither a coroutine function nor an object with an async `__call__`, or
-            `auth_session_store_factory` is one: the factory returns the store, not an awaitable.
+            `auth_session_store_factory` is a coroutine function, a generator function or an async
+            generator function, none of which returns the store.
         ValueError
             When both `auth_session_store` and `auth_session_store_factory` are given.
 
@@ -180,8 +184,8 @@ class Kwik:
         if seed_db is not None and not is_coroutine_callable(seed_db):
             msg = f"seed_db must be a coroutine function (async def), and {describe_callable(seed_db)} is not"
             raise TypeError(msg)
-        if auth_session_store_factory is not None and is_coroutine_callable(auth_session_store_factory):
-            raise _async_factory_error(auth_session_store_factory)
+        if auth_session_store_factory is not None:
+            _check_store_factory(auth_session_store_factory)
         if auth_session_store is not None and auth_session_store_factory is not None:
             msg = "pass auth_session_store or auth_session_store_factory, not both"
             raise ValueError(msg)

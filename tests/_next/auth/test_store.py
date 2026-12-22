@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -11,10 +12,11 @@ from typing import TYPE_CHECKING
 import pytest
 from fastapi import FastAPI
 
-from kwik._next.auth import AuthSession, InMemoryAuthSessionStore, store_for
+from kwik._next.auth import AuthSession, AuthSessionStore, InMemoryAuthSessionStore, store_for
+from kwik._next.auth.store import _STORE_METHODS
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine
 
     from fastapi import Request
 
@@ -199,7 +201,15 @@ def test_store_for_prefers_instance_then_factory(settings: BaseKwikSettings) -> 
     assert len(calls) == 1
 
 
-async def test_store_for_refuses_a_factory_that_gives_a_coroutine(settings: BaseKwikSettings) -> None:
+def app_with_factory(settings: BaseKwikSettings, factory: Callable[..., object]) -> FastAPI:
+    """Return an application whose state holds the settings and `factory`."""
+    app = FastAPI()
+    app.state.settings = settings
+    app.state.auth_session_store_factory = factory
+    return app
+
+
+async def test_store_for_closes_the_coroutine_it_refuses(settings: BaseKwikSettings) -> None:
     """A coroutine is not a store: `store_for` closes it, so it is not reported as never awaited, and raises."""
     given: list[Coroutine[object, object, InMemoryAuthSessionStore]] = []
 
@@ -210,23 +220,74 @@ async def test_store_for_refuses_a_factory_that_gives_a_coroutine(settings: Base
         given.append(build())
         return given[0]
 
-    app = FastAPI()
-    app.state.settings = settings
-    app.state.auth_session_store_factory = coroutine_factory
-
-    with pytest.raises(
-        TypeError, match=r"must be a plain function that returns the store, and \S+\.coroutine_factory "
-    ):
-        store_for(app, _SENTINEL_SESSION)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"\.coroutine_factory returns a coroutine, as an async def function does$"):
+        store_for(app_with_factory(settings, coroutine_factory), _SENTINEL_SESSION)  # type: ignore[arg-type]
 
     assert inspect.getcoroutinestate(given[0]) == inspect.CORO_CLOSED
 
 
-async def test_store_for_refuses_a_factory_that_gives_another_awaitable(settings: BaseKwikSettings) -> None:
-    """An awaitable that is not a coroutine, a future for example, is refused as well."""
-    app = FastAPI()
-    app.state.settings = settings
-    app.state.auth_session_store_factory = lambda *_: asyncio.get_running_loop().create_future()
+class _ReadOnlyStore:
+    """A store with only some of the methods, and one of them not callable."""
 
-    with pytest.raises(TypeError, match="must be a plain function that returns the store"):
-        store_for(app, _SENTINEL_SESSION)  # type: ignore[arg-type]
+    update = None
+
+    async def create(self, session: AuthSession) -> None:
+        """Store nothing."""
+
+    async def get(self, session_id: str) -> AuthSession | None:
+        """Return no session."""
+
+
+class _CompleteStore(_ReadOnlyStore):
+    """A store with every method of the protocol, without the optional `revoke_user`."""
+
+    async def update(self, session: AuthSession) -> None:  # type: ignore[override]
+        """Store nothing."""
+
+    async def rotate(self, session_id: str, **_: object) -> AuthSession | None:
+        """Rotate nothing."""
+
+    async def revoke(self, session_id: str, *, at: datetime) -> None:
+        """Revoke nothing."""
+
+
+@pytest.mark.parametrize(
+    ("result", "returned"),
+    [
+        (_ReadOnlyStore(), f"{__name__}._ReadOnlyStore, which lacks the store methods update, rotate, revoke"),
+        ({}, "builtins.dict, which lacks the store methods create, rotate, revoke"),
+        (False, "builtins.bool, which lacks the store methods create, get, update, rotate, revoke"),
+        (None, "None, as a function without a return statement does"),
+    ],
+    ids=["partial-store", "dict", "false", "none"],
+)
+def test_store_for_refuses_what_is_no_store(settings: BaseKwikSettings, result: object, returned: str) -> None:
+    """The error names the factory, the type of what it returned, and the store methods that are missing."""
+
+    def factory(*_: object) -> object:
+        return result
+
+    with pytest.raises(TypeError, match=rf"<locals>\.factory returns {re.escape(returned)}$"):
+        store_for(app_with_factory(settings, factory), _SENTINEL_SESSION)  # type: ignore[arg-type]
+
+
+async def test_store_for_refuses_a_future(settings: BaseKwikSettings) -> None:
+    """An awaitable that is not a coroutine has no store methods either."""
+    future = asyncio.get_running_loop().create_future()
+
+    with pytest.raises(TypeError, match=r"Future, which lacks the store methods create, get, update, rotate, revoke$"):
+        store_for(app_with_factory(settings, lambda *_: future), _SENTINEL_SESSION)  # type: ignore[arg-type]
+
+
+def test_store_for_accepts_an_object_with_every_store_method(settings: BaseKwikSettings) -> None:
+    """A store needs no base class, and may leave out the optional `revoke_user`."""
+    store = _CompleteStore()
+
+    assert store_for(app_with_factory(settings, lambda *_: store), _SENTINEL_SESSION) is store  # type: ignore[arg-type]
+
+
+def test_required_store_methods_are_those_of_the_protocol() -> None:
+    """The methods a factory's result must have are the ones `AuthSessionStore` declares."""
+    declared = [name for name, member in vars(AuthSessionStore).items() if inspect.iscoroutinefunction(member)]
+
+    assert list(_STORE_METHODS) == declared

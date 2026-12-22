@@ -8,10 +8,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from kwik._callables import describe_callable, is_coroutine_callable
+from kwik._callables import (
+    describe_callable,
+    is_async_generator_callable,
+    is_coroutine_callable,
+    is_generator_callable,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 
 
 async def coroutine_function() -> None:
@@ -20,6 +25,16 @@ async def coroutine_function() -> None:
 
 def plain_function() -> None:
     """Do nothing."""
+
+
+def generator_function() -> Generator[None, None, None]:
+    """Yield once."""
+    yield
+
+
+async def async_generator_function() -> AsyncGenerator[None, None]:
+    """Yield once."""
+    yield
 
 
 def logged(fn: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[None]]:
@@ -43,6 +58,14 @@ class AsyncCallable:
 
     def plain_method(self) -> None:
         """Do nothing."""
+
+
+class GeneratorCallable:
+    """An object whose ``__call__`` is a generator function."""
+
+    def __call__(self) -> Generator[None, None, None]:
+        """Yield once."""
+        yield
 
 
 class PlainCallable:
@@ -69,12 +92,34 @@ class PlainCallable:
         (AsyncCallable().plain_method, False),
         (AsyncCallable, False),
         (logged(coroutine_function), False),
+        (generator_function, False),
+        (async_generator_function, False),
         (MagicMock(), False),
     ],
 )
 def test_is_coroutine_callable(fn: Callable[..., Any], *, expected: bool) -> None:
     """A coroutine function and an object with an async ``__call__`` count, also in partials; nothing else does."""
     assert is_coroutine_callable(fn) is expected
+
+
+@pytest.mark.parametrize(
+    ("fn", "generator", "async_generator"),
+    [
+        (generator_function, True, False),
+        (partial(generator_function), True, False),
+        (GeneratorCallable(), True, False),
+        (partial(GeneratorCallable()), True, False),
+        (async_generator_function, False, True),
+        (partial(async_generator_function), False, True),
+        (plain_function, False, False),
+        (coroutine_function, False, False),
+        (MagicMock(), False, False),
+    ],
+)
+def test_generator_callables(fn: Callable[..., Any], *, generator: bool, async_generator: bool) -> None:
+    """Generator functions and async generator functions are told apart, also in partials and as a ``__call__``."""
+    assert is_generator_callable(fn) is generator
+    assert is_async_generator_callable(fn) is async_generator
 
 
 @pytest.mark.parametrize(

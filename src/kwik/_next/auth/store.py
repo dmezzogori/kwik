@@ -5,7 +5,12 @@ from __future__ import annotations
 import inspect
 from typing import TYPE_CHECKING, Protocol
 
-from kwik._callables import describe_callable
+from kwik._callables import (
+    describe_callable,
+    is_async_generator_callable,
+    is_coroutine_callable,
+    is_generator_callable,
+)
 
 # The record lives in a module shared with the 1.x store; it stays importable from here.
 from kwik.auth._records import AuthSession
@@ -73,12 +78,53 @@ class AuthSessionStore(Protocol):
         """Set ``revoked_at`` on the session and on every session whose ``parent_session_id`` is it."""
 
 
-def _async_factory_error(factory: Callable[..., object]) -> TypeError:
-    """Return the error that refuses a store factory whose result has to be awaited."""
+# The methods the result of a store factory must have: those the protocol declares.
+_STORE_METHODS = ("create", "get", "update", "rotate", "revoke")
+
+# What a factory gives instead of a store when it is written as another kind of function, and what gives it away.
+_COROUTINE = "a coroutine, as an async def function does"
+_GENERATOR = "a generator, as a function that yields the store does"
+_ASYNC_GENERATOR = "an async generator, as an async def function that yields the store does"
+_NOTHING = "None, as a function without a return statement does"
+
+
+def _factory_error(factory: Callable[..., object], returned: str) -> TypeError:
+    """Return the error that refuses `factory`, which returns what `returned` describes instead of a store."""
     return TypeError(
         "auth_session_store_factory must be a plain function that returns the store, "
-        f"and {describe_callable(factory)} returns an awaitable"
+        f"and {describe_callable(factory)} returns {returned}"
     )
+
+
+def _check_store_factory(factory: Callable[..., object]) -> None:
+    """
+    Refuse a store factory that by its kind of function cannot return a store, without calling it.
+
+    Raises:
+        TypeError: If the factory is a coroutine function, a generator function or an async generator function.
+
+    """
+    if is_coroutine_callable(factory):
+        raise _factory_error(factory, _COROUTINE)
+    if is_generator_callable(factory):
+        raise _factory_error(factory, _GENERATOR)
+    if is_async_generator_callable(factory):
+        raise _factory_error(factory, _ASYNC_GENERATOR)
+
+
+def _describe_result(result: object, missing: list[str]) -> str:
+    """Describe what a factory returned instead of a store, which lacks the `missing` methods; close a coroutine."""
+    if result is None:
+        return _NOTHING
+    if inspect.iscoroutine(result):
+        # Closed, so that it is not reported as never awaited.
+        result.close()
+        return _COROUTINE
+    if inspect.isgenerator(result):
+        return _GENERATOR
+    if inspect.isasyncgen(result):
+        return _ASYNC_GENERATOR
+    return f"{describe_callable(type(result))}, which lacks the store methods {', '.join(missing)}"
 
 
 def _application_store(
@@ -90,9 +136,12 @@ def _application_store(
     The factory is called with ``request``, ``session`` and ``settings``. Without ``settings`` it gets
     ``app.state.settings``, which is read only when there is a factory.
 
+    Only an application that configures neither has no store. Whatever a factory returns that lacks a method of
+    ``AuthSessionStore`` is refused, None included: taken for the absence of a store, it would let tokens pass without a
+    check of their session, or a password reset leave the user's sessions active.
+
     Raises:
-        TypeError: If the factory returns an awaitable, as a coroutine function does. Taken for a store, it would fail
-            the requests with a token, and leave a user's sessions active when a password reset revokes them.
+        TypeError: If the factory returns anything that is no store.
 
     """
     store: AuthSessionStore | None = getattr(app.state, "auth_session_store", None)
@@ -102,10 +151,9 @@ def _application_store(
     if factory is None:
         return None
     built = factory(request, session, app.state.settings if settings is None else settings)
-    if inspect.isawaitable(built):
-        if inspect.iscoroutine(built):
-            built.close()
-        raise _async_factory_error(factory)
+    missing = [name for name in _STORE_METHODS if not callable(getattr(built, name, None))]
+    if missing:
+        raise _factory_error(factory, _describe_result(built, missing))
     return built
 
 
@@ -119,7 +167,8 @@ def store_for(app: FastAPI, session: AsyncSession) -> AuthSessionStore | None:
     it does in a request. Without either, the application has no store and this returns None.
 
     Raises:
-        TypeError: If the factory returns an awaitable; it must be a plain function that returns the store.
+        TypeError: If the factory returns anything that is no store, None included: it must be a plain function that
+            returns an object with every method of ``AuthSessionStore``.
 
     """
     return _application_store(app, request=None, session=session)

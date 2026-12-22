@@ -62,7 +62,7 @@ from tests._next.support import running
 from tests.shared import marker_name
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Generator
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
     from pathlib import Path
 
     from fastapi import FastAPI, Request
@@ -227,16 +227,43 @@ class TestKwikApplicationCreation:
         assert app.exception_handlers[ValueError] is value_error_handler
 
 
-async def async_store_factory(
-    _request: Request | None, _session: AsyncSession, _settings: BaseKwikSettings
-) -> AuthSessionStore:
-    """Return a store, as a coroutine function: a factory that kwik refuses."""
+async def async_store_factory(*_: object) -> AuthSessionStore:
+    """Return a store, but as a coroutine function."""
     return InMemoryAuthSessionStore()
 
 
-ASYNC_FACTORY_REFUSED = (
-    r"auth_session_store_factory must be a plain function that returns the store, and \S+\.async_store_factory "
+def generator_store_factory(*_: object) -> Generator[AuthSessionStore, None, None]:
+    """Yield a store instead of returning it, as a dependency with a clean-up does."""
+    yield InMemoryAuthSessionStore()
+
+
+async def async_generator_store_factory(*_: object) -> AsyncGenerator[AuthSessionStore, None]:
+    """Yield a store instead of returning it, as an async dependency with a clean-up does."""
+    yield InMemoryAuthSessionStore()
+
+
+def forgetful_store_factory(*_: object) -> None:
+    """Build a store and forget to return it."""
+    InMemoryAuthSessionStore()
+
+
+# Each factory that kwik refuses, with what the error says that it returns.
+ASYNC_FACTORY = (async_store_factory, "a coroutine, as an async def function does")
+GENERATOR_FACTORY = (generator_store_factory, "a generator, as a function that yields the store does")
+ASYNC_GENERATOR_FACTORY = (
+    async_generator_store_factory,
+    "an async generator, as an async def function that yields the store does",
 )
+FORGETFUL_FACTORY = (forgetful_store_factory, "None, as a function without a return statement does")
+
+
+def factory_refused(factory: Callable[..., object], returned: str) -> str:
+    """Return a pattern for the whole error that refuses `factory` for what it returns."""
+    message = (
+        "auth_session_store_factory must be a plain function that returns the store, "
+        f"and {__name__}.{factory.__name__} returns {returned}"
+    )
+    return f"^{re.escape(message)}$"
 
 
 class TestAuthSessionStoreConfiguration:
@@ -306,31 +333,50 @@ class TestAuthSessionStoreConfiguration:
             assert passed_settings is settings
 
     @pytest.mark.parametrize("wrap", [lambda factory: factory, partial], ids=["function", "partial"])
-    def test_async_factory_is_rejected_at_construction(
-        self, settings: BaseKwikSettings, wrap: Callable[..., Any]
+    @pytest.mark.parametrize(
+        ("factory", "returned"),
+        [ASYNC_FACTORY, GENERATOR_FACTORY, ASYNC_GENERATOR_FACTORY],
+        ids=["coroutine", "generator", "async-generator"],
+    )
+    def test_factory_that_cannot_return_a_store_is_rejected_at_construction(
+        self, settings: BaseKwikSettings, factory: Callable[..., Any], returned: str, wrap: Callable[..., Any]
     ) -> None:
-        """A coroutine function would give a coroutine for a store, so it is refused, by name."""
-        with pytest.raises(TypeError, match=ASYNC_FACTORY_REFUSED):
-            Kwik(settings=settings, api_router=api_router, auth_session_store_factory=wrap(async_store_factory))
+        """A factory whose kind of function never returns a store is refused before it is called, by name."""
+        with pytest.raises(TypeError, match=factory_refused(factory, returned)):
+            Kwik(settings=settings, api_router=api_router, auth_session_store_factory=wrap(factory))
 
-    async def test_async_factory_assigned_later_is_rejected_in_the_request(self, settings: BaseKwikSettings) -> None:
-        """A coroutine function assigned after construction fails a request with a valid token, with the same error."""
+    @pytest.mark.parametrize(
+        ("factory", "returned"),
+        [ASYNC_FACTORY, GENERATOR_FACTORY, ASYNC_GENERATOR_FACTORY, FORGETFUL_FACTORY],
+        ids=["coroutine", "generator", "async-generator", "none"],
+    )
+    async def test_factory_that_returns_no_store_fails_the_request(
+        self, settings: BaseKwikSettings, factory: Callable[..., Any], returned: str
+    ) -> None:
+        """A request with a valid token fails, instead of passing without a check of the token's session."""
         app = Kwik(settings=settings, api_router=api_router).app
-        app.state.auth_session_store_factory = async_store_factory
+        app.state.auth_session_store_factory = factory
         tokens = await open_session(user_id=USER_ID, settings=settings, store=InMemoryAuthSessionStore())
         headers = {"Authorization": f"Bearer {tokens.access_token}"}
 
         async with running(app), KwikClient(app) as client:
-            with pytest.raises(TypeError, match=ASYNC_FACTORY_REFUSED):
+            with pytest.raises(TypeError, match=factory_refused(factory, returned)):
                 await client.get(f"{settings.API_V1_STR}{TOKEN_PATH}", headers=headers)
 
-    async def test_async_factory_fails_a_password_reset(self, settings: BaseKwikSettings) -> None:
+    @pytest.mark.parametrize(
+        ("factory", "returned"),
+        [ASYNC_FACTORY, GENERATOR_FACTORY, ASYNC_GENERATOR_FACTORY, FORGETFUL_FACTORY],
+        ids=["coroutine", "generator", "async-generator", "none"],
+    )
+    async def test_factory_that_returns_no_store_fails_a_password_reset(
+        self, settings: BaseKwikSettings, factory: Callable[..., Any], returned: str
+    ) -> None:
         """Revoking a user's sessions raises, instead of answering while the sessions stay active."""
         app = Kwik(settings=settings, api_router=api_router).app
-        app.state.auth_session_store_factory = async_store_factory
+        app.state.auth_session_store_factory = factory
 
         async with running(app), KwikClient(app) as client:
-            with pytest.raises(TypeError, match=ASYNC_FACTORY_REFUSED):
+            with pytest.raises(TypeError, match=factory_refused(factory, returned)):
                 await client.post(f"{settings.API_V1_STR}{REVOKE_PATH}")
 
     async def test_lifespan_leaves_the_store_attributes_alone(self, settings: BaseKwikSettings) -> None:
