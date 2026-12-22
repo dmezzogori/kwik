@@ -4,6 +4,7 @@
 # tools/kwik-migrate/scripts/render_api_table.py. Names are dotted paths in the module that defined them in kwik 1.x,
 # or, for names new in 2.0, in the public module that exports them (methods as Class.method); `aliases` lists every
 # other public path, instance paths included. No path names a private module (a module whose name starts with `_`).
+# A fixture that stays while 2.0 deletes its module is named by the public path that stays, and the 1.x path is an alias.
 #
 # A class row has the fate of the class itself: `retyped` when its constructor, attributes or bases change type, `new` or
 # `removed` when the class does; otherwise `unchanged`. Methods that become coroutines are `method` rows of their own
@@ -2553,6 +2554,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.testing.KwikClient"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = ["httpx2.AsyncClient"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The async client that the client fixture yields, bound to the test's session"
+
+[[symbol]]
 name = "kwik.testing.client.IdentityAwareTestClient"
 kind = "class"
 fate = "retyped"
@@ -2683,6 +2697,19 @@ blocking = false
 note = "Internal; the running lifespan of each application the tests of a worker used"
 
 [[symbol]]
+name = "kwik.testing.fixtures.auth_store"
+kind = "fixture"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures.worker_client.auth_store"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The store kwik_app is configured with; 2.0 has no worker_client module"
+
+[[symbol]]
 name = "kwik.testing.fixtures.bcrypt_memo._kwik_bcrypt_memo"
 kind = "fixture"
 fate = "unchanged"
@@ -2720,6 +2747,19 @@ replacement = ""
 context_manager = true
 blocking = false
 note = "Points app.state.SessionLocal at sessions on the connection of a rolled_back_session session until the block exits"
+
+[[symbol]]
+name = "kwik.testing.fixtures.client"
+kind = "fixture"
+fate = "retyped"
+aliases = ["kwik.testing.fixtures.worker_client.client"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "An async client whose requests run on sessions bound to the test's connection; 2.0 has no worker_client module"
 
 [[symbol]]
 name = "kwik.testing.fixtures.core_fixtures.admin_context"
@@ -2891,6 +2931,32 @@ blocking = false
 note = "The factory is an async callable"
 
 [[symbol]]
+name = "kwik.testing.fixtures.kwik_allowed_thread_prefixes"
+kind = "fixture"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures.worker_client.kwik_allowed_thread_prefixes"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Thread-name prefixes the leak check allows; override to add your own; 2.0 has no worker_client module"
+
+[[symbol]]
+name = "kwik.testing.fixtures.kwik_app"
+kind = "fixture"
+fate = "unchanged"
+aliases = ["kwik.testing.fixtures.worker_client.kwik_app"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Builds the application; its lifespan starts the first time client uses it; 2.0 has no worker_client module"
+
+[[symbol]]
 name = "kwik.testing.fixtures.kwik_schema"
 kind = "fixture"
 fate = "new"
@@ -3019,58 +3085,6 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Internal; removed with WorkerClient"
-
-[[symbol]]
-name = "kwik.testing.fixtures.worker_client.auth_store"
-kind = "fixture"
-fate = "unchanged"
-aliases = ["kwik.testing.fixtures.auth_store"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = false
-note = "The store kwik_app is configured with"
-
-[[symbol]]
-name = "kwik.testing.fixtures.worker_client.client"
-kind = "fixture"
-fate = "retyped"
-aliases = ["kwik.testing.fixtures.client"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = false
-note = "An async client whose requests run on sessions bound to the test's connection"
-
-[[symbol]]
-name = "kwik.testing.fixtures.worker_client.kwik_allowed_thread_prefixes"
-kind = "fixture"
-fate = "unchanged"
-aliases = ["kwik.testing.fixtures.kwik_allowed_thread_prefixes"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = false
-note = "Thread-name prefixes the leak check allows; override to add your own"
-
-[[symbol]]
-name = "kwik.testing.fixtures.worker_client.kwik_app"
-kind = "fixture"
-fate = "unchanged"
-aliases = ["kwik.testing.fixtures.kwik_app"]
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = false
-note = "Builds the application; its lifespan starts the first time client uses it"
 
 [[symbol]]
 name = "kwik.testing.is_refresh"

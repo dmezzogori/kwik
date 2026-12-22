@@ -2,7 +2,7 @@
 An application for the tests of the test client: endpoints that read and write roles on the request's session.
 
 `role_application` builds it. `DatabaseAuthSessionStore` keeps auth sessions in a table, through the database session it
-is given, as an application's own store does; it has only the methods these tests reach.
+is given, as an application's own store does.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from sqlalchemy import DateTime, String, delete, func, select, update
 from sqlalchemy.orm import Mapped, mapped_column
 
 from kwik._next.applications import Kwik
-from kwik._next.auth import AuthSession
+from kwik._next.auth import AuthSession, InMemoryAuthSessionStore
 from kwik._next.dependencies import (  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
     Session,
     current_user,
@@ -51,11 +51,17 @@ class SavedAuthSession(Base):
     refresh_token_id: Mapped[str] = mapped_column(String(ID_LENGTH))
 
 
-class DatabaseAuthSessionStore:
-    """An auth session store that writes through the database session it is given, and leaves the flush to it."""
+class DatabaseAuthSessionStore(InMemoryAuthSessionStore):
+    """
+    An auth session store that writes through the database session it is given, and leaves the flush to it.
+
+    Only `create` and `get` use the database. The other methods are inherited to complete the store: no test here
+    reaches them, and they would find no record.
+    """
 
     def __init__(self, session: AsyncSession) -> None:
         """Keep the records in `SavedAuthSession` rows of `session`."""
+        super().__init__()
         self._session = session
 
     async def create(self, session: AuthSession) -> None:

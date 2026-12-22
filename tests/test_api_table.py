@@ -100,6 +100,8 @@ KIND_CHECKS: dict[str, Callable[[object], bool]] = {
     "instance": lambda obj: not (inspect.isclass(obj) or inspect.isfunction(obj) or inspect.ismodule(obj)),
     "attribute": lambda _obj: True,
 }
+# The 1.x modules whose kept names 2.0 has only in the package. A path below one is the alias of a row, never its name.
+DELETED_MODULES = ("kwik.testing.fixtures.worker_client",)
 APP_STATE_PATTERN = re.compile(r"\bapp\.state\.([A-Za-z_]\w*)\s*=")
 RENDERED_KWIK_PATH = re.compile(r"`(kwik(?:\.\w+)+)`")
 
@@ -254,6 +256,11 @@ def resolves(name: str) -> bool:
     return True
 
 
+def in_deleted_module(name: str) -> bool:
+    """Return whether a dotted name is below one of `DELETED_MODULES`."""
+    return name.startswith(tuple(f"{module}." for module in DELETED_MODULES))
+
+
 def test_every_public_name_has_a_row() -> None:
     """Every name in the public `__all__` lists, and in the explicit lists, has a row."""
     names = all_names(load_table())
@@ -343,7 +350,10 @@ def check_row(symbol: dict[str, Any], *, swapped: bool) -> None:
         return
     obj = resolve_defined(name)
     for alias in symbol["aliases"]:
-        assert underlying(resolve_public(alias)) is underlying(obj), alias
+        if swapped and in_deleted_module(alias):
+            assert not resolves(alias), f"{alias} still exists"
+        else:
+            assert underlying(resolve_public(alias)) is underlying(obj), alias
     if symbol["replacement"]:
         resolve_public(symbol["replacement"])
     if symbol["instance_of"]:
@@ -392,6 +402,24 @@ def test_removed_rows_are_checked_as_absent_in_a_swapped_tree(monkeypatch: pytes
     monkeypatch.setattr(sys.modules[__name__], "resolve_defined", missing)
     for symbol in removed:
         check_row(symbol, swapped=tree_is_swapped())
+
+
+def test_kept_rows_resolve_without_the_modules_2_0_deletes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A name that stays is named by a path that stays; its path in a deleted module is an alias, gone once swapped."""
+    resolve = resolve_defined
+
+    def resolve_without_deleted_modules(name: str) -> object:
+        return missing(name) if in_deleted_module(name) else resolve(name)
+
+    monkeypatch.setattr(sys.modules[__name__], "resolve_defined", resolve_without_deleted_modules)
+    kept = [
+        symbol
+        for symbol in load_table()["symbol"]
+        if symbol["fate"] != "removed" and any(in_deleted_module(path) for path in (symbol["name"], *symbol["aliases"]))
+    ]
+    assert kept
+    for symbol in kept:
+        check_row(symbol, swapped=True)
 
 
 def test_resolve_defined_reports_only_its_own_missing_modules(monkeypatch: pytest.MonkeyPatch) -> None:

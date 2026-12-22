@@ -2,6 +2,7 @@
 Testing utilities for kwik applications.
 
 - `Scenario`: builds users, roles and permissions for a test.
+- `KwikClient`: the client that the `client` fixture yields; the type to annotate it with.
 - `IdentityAwareTestClient`: sends requests as different users.
 - `assert_max_queries`: limits the statements a block may send.
 - `is_refresh`: tells a statement that refreshes the objects a test holds from one of the application.
@@ -24,7 +25,7 @@ Example usage:
 
 from __future__ import annotations
 
-from .client import IdentityAwareTestClient
+from .client import IdentityAwareTestClient, KwikClient
 from .fixtures import permission_factory, role_factory, user_factory
 from .query_counting import assert_max_queries
 from .refresh import is_refresh
@@ -32,6 +33,7 @@ from .scenario import Scenario, ScenarioResult
 
 __all__ = [
     "IdentityAwareTestClient",
+    "KwikClient",
     "Scenario",
     "ScenarioResult",
     "assert_max_queries",
