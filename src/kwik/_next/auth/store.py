@@ -12,7 +12,7 @@ from kwik._callables import (
     is_generator_callable,
 )
 
-# The record lives in a module shared with the 1.x store; it stays importable from here.
+# The record lives in a module of its own; it stays importable from here.
 from kwik.auth._records import AuthSession
 
 if TYPE_CHECKING:

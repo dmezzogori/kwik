@@ -828,16 +828,20 @@ def signal_at_point() -> Generator[Callable[[int], list[str]], None, None]:
         return reached
 
     monitoring = sys.monitoring
+    # A RESUME, at the start of a function and after each of its yields, has events of its own.
+    events = (monitoring.events.INSTRUCTION, monitoring.events.PY_START, monitoring.events.PY_RESUME)
     monitoring.use_tool_id(MONITORING_TOOL, __name__)
     try:
-        monitoring.register_callback(MONITORING_TOOL, monitoring.events.INSTRUCTION, on_instruction)
+        for each in events:
+            monitoring.register_callback(MONITORING_TOOL, each, on_instruction)
         for code in codes:
-            monitoring.set_local_events(MONITORING_TOOL, code, monitoring.events.INSTRUCTION)
+            monitoring.set_local_events(MONITORING_TOOL, code, sum(events))
         yield arm
     finally:
         for code in codes:
             monitoring.set_local_events(MONITORING_TOOL, code, monitoring.events.NO_EVENTS)
-        monitoring.register_callback(MONITORING_TOOL, monitoring.events.INSTRUCTION, None)
+        for each in events:
+            monitoring.register_callback(MONITORING_TOOL, each, None)
         monitoring.free_tool_id(MONITORING_TOOL)
 
 
@@ -855,6 +859,7 @@ def test_a_signal_at_any_point_leaves_the_handlers_of_the_caller(
     signals = [signal.SIGUSR1, signal.SIGUSR2, signal.SIGALRM, signal.SIGTERM, signal.SIGHUP]
     monkeypatch.setattr(signal, "valid_signals", lambda: signals)
     runner = AsyncRunner(refuse_settings)
+    visited: set[str] = set()
     not_back: dict[str, list[object]] = {}
 
     async def body() -> None:
@@ -871,6 +876,7 @@ def test_a_signal_at_any_point_leaves_the_handlers_of_the_caller(
             assert not reached, f"the time limit is lost at {reached}"
         if not reached:
             break
+        visited.add(reached[0].rpartition(" ")[2])
         handlers = [signal.getsignal(signum) for signum in signals]
         if handlers not in (
             [exit_process, signal.SIG_DFL, exceed_limit, exit_process, exit_process],
@@ -879,6 +885,7 @@ def test_a_signal_at_any_point_leaves_the_handlers_of_the_caller(
             not_back[reached[0]] = handlers
 
     assert point > len(signals)
+    assert "RESUME" in visited
     assert not_back == {}
 
 

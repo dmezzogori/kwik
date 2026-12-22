@@ -19,7 +19,7 @@ from kwik._next.dependencies.api_key import _verify_api_key
 from kwik._next.dependencies.context import _get_no_user_context, _get_user_context
 from kwik._next.dependencies.session import _commit_session, _get_session
 
-# The time zone check lives in a module shared with the 1.x application; its names stay importable from here.
+# The time zone check lives in a module of its own; its names stay importable from here.
 from kwik.applications._time_zone import (  # noqa: F401
     TIME_ZONE_CHECK_CONNECT_TIMEOUT_SECONDS,
     TIME_ZONE_CHECK_TIMEOUT_SECONDS,
@@ -187,7 +187,7 @@ class Kwik:
 
     With an ``auth_session_store``, or an ``auth_session_store_factory`` that builds one per
     request, every bearer-authenticated request checks that its token's session is still active;
-    without either the application behaves as kwik 1.13.
+    without either there are no sessions, and a token is valid until it expires or the password changes.
     """
 
     def __init__(  # noqa: PLR0913

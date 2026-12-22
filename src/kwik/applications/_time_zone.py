@@ -1,9 +1,8 @@
 """
 The check that the database time zone is UTC, which the application runs at start-up.
 
-It lives in a module of its own, shared by the 1.x and the 2.0 application. It takes a sync or an async engine and
-reads only its URL and dialect: the check opens one short-lived sync connection of its own, never one of the engine's
-pool.
+It takes a sync or an async engine and reads only its URL and dialect: the check opens one short-lived sync connection
+of its own, never one of the engine's pool.
 """
 
 from __future__ import annotations

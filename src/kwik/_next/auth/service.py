@@ -16,8 +16,15 @@ from typing import TYPE_CHECKING
 
 from kwik._security_core import decode_token
 
-# The record helpers live in a module shared with the 1.x service; they stay importable from here.
-from kwik.auth._records import ID_BYTES, AuthSession, _new_id, _pair, _refresh_expiry, _whole_seconds
+# The record helpers live in a module of their own; they stay importable from here.
+from kwik.auth._records import (  # noqa: F401
+    ID_BYTES,
+    AuthSession,
+    _new_id,
+    _pair,
+    _refresh_expiry,
+    _whole_seconds,
+)
 from kwik.exceptions.auth import InvalidBearerTokenError, SessionRevokedError
 from kwik.exceptions.base import TokenValidationError
 from kwik.logging import logger
@@ -29,11 +36,6 @@ if TYPE_CHECKING:
     from .store import AuthSessionStore
 
 __all__ = [
-    "ID_BYTES",
-    "_new_id",
-    "_pair",
-    "_refresh_expiry",
-    "_whole_seconds",
     "open_session",
     "refresh_session",
     "require_active_session",
@@ -196,7 +198,7 @@ async def require_active_session(
     """
     Check that an access token's session is active and return its record.
 
-    Without a store the application runs as kwik 1.13 did and this returns None.
+    Without a store there are no sessions to check and this returns None.
 
     Raises:
         InvalidBearerTokenError: If the token carries no session id, is not an access token,

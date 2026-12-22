@@ -1,7 +1,7 @@
 """
 The auth session record and the helpers that open, rotate and mint tokens for it.
 
-These are shared by every version of the auth service and store, so they live in a module of their own.
+The auth service and the store both need them, so they live in a module of their own.
 """
 
 from __future__ import annotations

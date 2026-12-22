@@ -15,7 +15,7 @@ its port leaves out.
 A 1.x test file needs no port when `DROPPED_TESTS.toml` lists it as `"tests/<p>/test_x.py"` under `[remove]`, since the
 swap deletes it, or under `[keep]`, since it runs unchanged in 2.0, or when it tests the swap itself. Each `[keep]`
 entry needs a non-empty reason and must name an existing 1.x test file that has no port and is not under `[remove]`.
-A file under `[remove]` may have no port either; the swap checks the rest of those entries.
+A file under `[remove]` must not have a port either; the swap checks the rest of those entries.
 
 Exits with status 1, naming each missing node, each file without a port and each invalid entry, when there is one.
 """

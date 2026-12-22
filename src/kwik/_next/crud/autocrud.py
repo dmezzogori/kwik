@@ -14,7 +14,8 @@ from pydantic import BaseModel
 from sqlalchemy import func, inspect, literal, select
 from sqlalchemy.exc import NoResultFound
 
-from kwik.crud._query import (
+# The query helpers live in a module of their own; they stay importable from here.
+from kwik.crud._query import (  # noqa: F401
     _SENSITIVE_COLUMN_NAME_PARTS,
     NoDatabaseConnectionError,
     _coerce_filter_value,
@@ -35,15 +36,7 @@ if TYPE_CHECKING:
 
     from kwik._next.dependencies.sorting_query import ParsedSortingQuery
 
-# The query helpers live in a module shared with the 1.x CRUD classes; they stay importable from here.
-__all__ = [
-    "_SENSITIVE_COLUMN_NAME_PARTS",
-    "AutoCRUD",
-    "NoDatabaseConnectionError",
-    "_coerce_filter_value",
-    "_is_sensitive_column",
-    "sort_query",
-]
+__all__ = ["AutoCRUD", "NoDatabaseConnectionError", "sort_query"]
 
 
 class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, UpdateSchemaType: BaseModel, PkType]:

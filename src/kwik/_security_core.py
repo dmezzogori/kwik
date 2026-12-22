@@ -1,5 +1,5 @@
 """
-JWT and password-hash helpers that need no database: shared by every version of ``kwik.security``.
+JWT and password-hash helpers that need no database.
 
 ``kwik.security`` re-exports each of them, so applications keep importing them from there.
 """
@@ -51,8 +51,8 @@ def create_token(  # noqa: PLR0913
     """
     Create OAuth2 bearer token response for user authentication.
 
-    Without ``session_id`` the claim set is the one kwik 1.13 issued. With it the token also
-    carries ``sid`` and ``typ`` and the response reports ``expires_in`` in seconds.
+    With ``session_id`` the token also carries ``sid`` and ``typ``, and the response reports
+    ``expires_in`` in seconds.
 
     ``expires_at`` replaces the default expiry of ``ACCESS_TOKEN_EXPIRE_MINUTES`` from now;
     the impersonation endpoints pass the expiry of the token they were called with, so

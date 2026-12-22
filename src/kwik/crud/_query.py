@@ -1,7 +1,7 @@
 """
-Query helpers shared by every version of the CRUD classes: filter coercion, secret-column detection and sorting.
+Query helpers of the CRUD classes: filter coercion, secret-column detection and sorting.
 
-They live in a module of their own so each version of ``kwik.crud.autocrud`` can import them.
+``kwik.crud.autocrud`` re-exports them.
 """
 
 from __future__ import annotations
