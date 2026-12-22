@@ -59,6 +59,7 @@ PUBLIC_MODULES = (
     "kwik.api",
     "kwik.applications",
     "kwik.auth",
+    "kwik.bridge",
     "kwik.crud",
     "kwik.database",
     "kwik.dependencies",

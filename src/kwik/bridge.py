@@ -32,6 +32,7 @@ Functions:
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Coroutine
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -52,10 +53,11 @@ __all__ = ["call_sync", "session", "wait"]
 
 @dataclass(frozen=True, slots=True)
 class _Call:
-    """A running ``call_sync``: the sync view of its session, and the greenlet its function runs in."""
+    """A running ``call_sync``: the sync view of its session, and the greenlet and the task its function runs in."""
 
     session: Session
     greenlet: greenlet
+    task: asyncio.Task[object] | None
 
 
 # The innermost `call_sync`. Coroutines run by `wait` share the context of the function, so they see it too.
@@ -88,7 +90,8 @@ async def call_sync[**P, T](session: AsyncSession, fn: Callable[P, T], /, *args:
     """
 
     def run(sync_session: Session) -> T:
-        token = _innermost.set(_Call(session=sync_session, greenlet=getcurrent()))
+        call = _Call(session=sync_session, greenlet=getcurrent(), task=asyncio.current_task())
+        token = _innermost.set(call)
         try:
             return fn(*args, **kwargs)
         finally:
@@ -136,8 +139,9 @@ def wait[T](awaitable: Awaitable[T]) -> T:
     Raises
     ------
     RuntimeError
-        When the caller is not a sync function run by ``call_sync``, or when the session is flushing: the handler of a
-        flush event cannot wait.
+        When the caller is not a sync function run by ``call_sync``, or when the session given to the innermost
+        ``call_sync`` is flushing: the handlers of its flush events cannot wait. When the function itself flushes the
+        sync view of another session, the handlers of that flush can.
 
     """
     call = _innermost.get()
@@ -145,11 +149,14 @@ def wait[T](awaitable: Awaitable[T]) -> T:
         _refuse(awaitable, "kwik.bridge.wait() works only in a sync function run by kwik.bridge.call_sync()")
     # SQLAlchemy has no public flag for this, and its events do not delimit a flush: a `before_flush` handler of the
     # `Session` class runs before any listener of the session, and a flush that a handler stops, or that finds nothing
-    # to write, ends without an event.
+    # to write, ends without an event. The flag is wrong in one case, for SQLAlchemy's own checks too: a legacy bulk
+    # method (`bulk_insert_mappings` and the like) called in a flush handler clears it for the rest of that flush.
     if call.session._flushing:  # noqa: SLF001
         _refuse(awaitable, "kwik.bridge.wait() cannot run during a flush of the session")
-    if getcurrent() is not call.greenlet:
-        # In a coroutine run by `wait`, a worker thread, another task, or a flush of another session.
+    # The greenlet differs in a coroutine run by `wait`, in the handlers of a flush such a coroutine awaits, in a worker
+    # thread and in another task. Only the task differs in the first step of a task that the function creates on a loop
+    # with an eager task factory, since that step runs inside the call that creates it.
+    if getcurrent() is not call.greenlet or asyncio.current_task() is not call.task:
         _refuse(
             awaitable,
             "kwik.bridge.wait() works only in the sync function run by kwik.bridge.call_sync(), "

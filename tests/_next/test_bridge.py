@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import subprocess
+import sys
 import time
 from typing import TYPE_CHECKING
 
@@ -20,7 +22,7 @@ from kwik._next.auth import AuthSession, InMemoryAuthSessionStore, open_session
 from kwik._next.crud import Context, crud_users
 from kwik._next.security import decode_token
 from kwik.concurrency import run_blocking
-from kwik.database import create_async_session
+from kwik.database import after_commit, create_async_session
 from kwik.exceptions import InactiveUserError, KwikError
 from kwik.models import Role, User
 from tests._next.crud.models_for_tests import Child, Parent
@@ -44,6 +46,32 @@ MIN_TICKS_WHILE_BLOCKED = 5
 MEETING_SECONDS = 5.0
 OUTSIDE = "call_sync"
 DURING_A_FLUSH = "flush"
+SCRIPT_SECONDS = 30
+# The function of the bridge creates a task on a loop that runs the first step of a task inside `create_task`.
+EAGER_TASK_SCRIPT = """
+import asyncio
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from kwik import bridge
+
+
+async def calling_wait():
+    try:
+        bridge.wait(asyncio.sleep(0))
+    except RuntimeError as error:
+        print(error)
+
+
+async def main():
+    loop = asyncio.get_running_loop()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    async with AsyncSession() as session:
+        await bridge.call_sync(session, lambda: bridge.wait(loop.create_task(calling_wait())))
+
+
+asyncio.run(main())
+"""
 
 
 class _SqlStoreForTests(InMemoryAuthSessionStore):
@@ -214,6 +242,19 @@ async def test_a_task_that_outlives_the_bridge_is_outside(session: KwikAsyncSess
     assert sync_views == [session.sync_session]
 
 
+def test_wait_in_a_task_started_eagerly_is_refused() -> None:
+    """A task whose first step runs inside the function cannot call `wait`; a process of its own, as it could hang."""
+    result = subprocess.run(  # noqa: S603 - the interpreter and the script are this test's own
+        [sys.executable, "-c", EAGER_TASK_SCRIPT],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=SCRIPT_SECONDS,
+    )
+    assert result.returncode == 0, result.stderr
+    assert OUTSIDE in result.stdout
+
+
 @pytest.mark.parametrize(
     ("target", "event_name"),
     [
@@ -252,10 +293,10 @@ async def test_wait_during_a_flush_is_refused(
     assert handled == [event_name]
 
 
-async def test_wait_during_the_flush_of_another_session_is_refused(
+async def test_wait_during_another_flush_of_a_coroutine_is_refused(
     session: KwikAsyncSession, engine: AsyncEngine, admin_user: User
 ) -> None:
-    """The flush of a session that a coroutine uses runs in a greenlet too, but it is not the function of the bridge."""
+    """A coroutine's flush of another session runs in a greenlet too, but it is not the function of the bridge."""
     handled: list[object] = []
 
     def handler(*arguments: object) -> None:
@@ -275,6 +316,33 @@ async def test_wait_during_the_flush_of_another_session_is_refused(
     finally:
         event.remove(Role, "before_insert", handler)
     assert handled == [role]
+
+
+@pytest.mark.parametrize("flushed", ["other session", "outer session"])
+async def test_wait_during_another_flush_of_the_function_works(
+    session: KwikAsyncSession, engine: AsyncEngine, admin_user: User, flushed: str
+) -> None:
+    """Only a flush of the innermost session refuses `wait`: a function that flushes another one lets handlers wait."""
+    answers: list[str] = []
+
+    def handler(*_arguments: object) -> None:
+        answers.append(bridge.wait(_answer()))
+
+    def flush(sync_session: Session) -> None:
+        sync_session.add(_marker_role(admin_user.id))
+        sync_session.flush()
+
+    event.listen(Role, "before_insert", handler)
+    try:
+        async with create_async_session(engine) as other:
+            if flushed == "other session":
+                await bridge.call_sync(session, flush, other.sync_session)
+            else:
+                nested = bridge.call_sync(other, flush, session.sync_session)
+                await bridge.call_sync(session, lambda: bridge.wait(nested))
+    finally:
+        event.remove(Role, "before_insert", handler)
+    assert answers == [ANSWER]
 
 
 async def test_wait_works_after_a_failed_write(session: KwikAsyncSession) -> None:
@@ -324,6 +392,22 @@ async def test_wait_works_after_a_flush_with_nothing_to_write(session: KwikAsync
 
     event.listen(session.sync_session, "before_flush", expunge)
     assert await bridge.call_sync(session, function) == ANSWER
+
+
+async def test_a_commit_in_the_bridge_runs_the_after_commit_callbacks(
+    session: KwikAsyncSession, admin_user: User
+) -> None:
+    """The callbacks of a sync commit have run when `call_sync` returns, as after any `run_sync` block."""
+    calls: list[str] = []
+
+    def function() -> list[str]:
+        bridge.session().add(_marker_role(admin_user.id))
+        after_commit(bridge.session(), calls.append, ANSWER)
+        bridge.session().commit()
+        return calls.copy()
+
+    assert await bridge.call_sync(session, function) == []
+    assert calls == [ANSWER]
 
 
 async def test_nested_calls_restore_the_outer_one(session: KwikAsyncSession, engine: AsyncEngine) -> None:
