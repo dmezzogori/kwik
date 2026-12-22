@@ -10,6 +10,8 @@
 # `removed` when the class does; otherwise `unchanged`. Methods that become coroutines are `method` rows of their own
 # (the methods of a protocol are in its [[protocol]] row).
 #
+# `optional_params` names those of `added_params` that a call may leave out; a row without the key has none.
+#
 # [[symbol]]      kind: function | method | class | instance | attribute | module | fixture
 #                 fate: coroutine | unchanged | renamed | retyped | removed | new
 # [[protocol]]    a protocol an application implements; `methods` are the ones 2.0 makes coroutines.
@@ -742,6 +744,7 @@ aliases = ["kwik.Kwik", "kwik.applications.Kwik"]
 instance_of = ""
 bases = []
 added_params = ["auth_session_store_factory"]
+optional_params = ["auth_session_store_factory"]
 replacement = ""
 context_manager = false
 blocking = false

@@ -44,6 +44,8 @@ SCHEMAS: dict[str, dict[str, type]] = {
     "fixture": {"name": str, "scope": str, "async": bool, "type": str, "fate": str, "note": str},
     "asyncsession": {"owner": str, "method": str, "awaitable": bool, "context_manager": bool, "hand": bool},
 }
+OPTIONAL_KEYS: dict[str, dict[str, type]] = {"symbol": {"optional_params": list}}
+"""The keys that a row may leave out."""
 TYPE_NAMES = {str: "a string", bool: "a boolean", list: "a list of strings"}
 
 CALLABLE_TYPES = frozenset({"collections.abc.Callable", "typing.Callable"})
@@ -67,6 +69,8 @@ class Symbol:
     context_manager: bool
     blocking: bool
     note: str = ""
+    optional_params: tuple[str, ...] = ()
+    """Those of ``added_params`` that a call may leave out."""
 
 
 @dataclass(frozen=True)
@@ -148,8 +152,10 @@ def _read(path: Path) -> dict[str, Any]:
         raise ValueError(msg) from exc
 
 
-def _check_row(row: Mapping[str, Any], schema: Mapping[str, type], where: str) -> None:
-    for problem, keys in (("missing", schema.keys() - row.keys()), ("unknown", row.keys() - schema.keys())):
+def _check_row(row: Mapping[str, Any], section: str, where: str) -> None:
+    required = SCHEMAS[section]
+    schema = required | {key: type_ for key, type_ in OPTIONAL_KEYS.get(section, {}).items() if key in row}
+    for problem, keys in (("missing", required.keys() - row.keys()), ("unknown", row.keys() - schema.keys())):
         if keys:
             msg = f"{where}: {problem} key(s): {', '.join(sorted(keys))}"
             raise ValueError(msg)
@@ -169,7 +175,7 @@ def _rows(table: Mapping[str, Any], section: str, path: Path) -> Iterator[tuple[
     for number, row in enumerate(rows, start=1):
         label = f"{row.get('owner')}.{row.get('method')}" if section == "asyncsession" else row.get("name")
         where = f"{path}: [[{section}]] row {number} ({label})"
-        _check_row(row, SCHEMAS[section], where)
+        _check_row(row, section, where)
         yield where, row
 
 
@@ -190,6 +196,8 @@ def _add_symbols(symbols: dict[str, Symbol], table: Mapping[str, Any], path: Pat
     for where, row in _rows(table, "symbol", path):
         _check_choice(row["kind"], KINDS, "kind", where)
         _check_choice(row["fate"], FATES, "fate", where)
+        for name in row.get("optional_params", ()):
+            _check_choice(name, frozenset(row["added_params"]), "added parameter", where)
         symbol = Symbol(**{key: tuple(value) if isinstance(value, list) else value for key, value in row.items()})
         for name in (symbol.name, *symbol.aliases):
             _add(symbols, name, symbol, where)

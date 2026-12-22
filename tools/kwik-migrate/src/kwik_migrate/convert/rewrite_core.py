@@ -402,8 +402,7 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
     """
     Return an entry for each call of a function of kwik that lacks a parameter added in 2.0, converted or not.
 
-    ``**kwargs`` does not count as giving it: what fills the mapping was written before the parameter was there. What a
-    class of kwik takes more is an option of its constructor, which a call may leave out.
+    ``**kwargs`` does not count as giving it: what fills the mapping was written before the parameter was there.
     """
     symbols = analysis.facts.symbols
     manifest, found = symbols.manifest, []
@@ -411,9 +410,9 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
         target = resolve_call(site.node, module=site.module, function=site.owner, symbols=symbols, manifest=manifest)
         is_kwik = isinstance(target, Resolved) and target.kind == "kwik"
         symbol = manifest.symbols.get(target.target) if is_kwik else None
-        if symbol is None or symbol.kind == "class" or site.is_quoted:
+        if symbol is None or site.is_quoted:
             continue
-        given = {_keyword(arg) for arg in site.node.args}
+        given = {*symbol.optional_params, *(_keyword(arg) for arg in site.node.args)}
         if lacking := [name for name in symbol.added_params if name not in given]:
             listed = " and ".join(f"`{name}`" for name in lacking)
             line = symbols.span_of(site.module, site.node).line

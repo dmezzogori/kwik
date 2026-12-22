@@ -414,6 +414,21 @@ def test_a_call_without_a_new_parameter(tmp_path: Path, call: str, is_reported: 
     assert not is_reported or f"return await {call}" in done.files["src/app/m.py"]
 
 
+def test_a_class_with_a_new_parameter(tmp_path: Path) -> None:
+    """The table says which of them a call may leave out."""
+    row = symbol_row(
+        "kwik.new.Pool", kind="class", fate="retyped", added_params=["size", "name"], optional_params=["name"]
+    )
+    files = {
+        "pyproject.toml": '[tool.kwik-migrate]\nmanifest_overlays = ["extra.toml"]\n',
+        "extra.toml": row,
+        "src/app/m.py": "from kwik.new import Pool\nPool(1)\nPool(1, size=2)\nPool(1, name='x')\n",
+    }
+    found = convert_files(tmp_path, files).entries
+    assert [(entry.code, entry.line) for entry in found] == [("CV023", 2), ("CV023", 4)]
+    assert all("`kwik.new.Pool` takes `size` in 2.0" in entry.message for entry in found)
+
+
 def test_a_function_of_the_project_with_a_name_of_kwik(tmp_path: Path) -> None:
     """In the source of kwik itself, a function takes what its own definition says."""
     source = "def forbid_privilege_escalation(*, actor): ...\nforbid_privilege_escalation(actor=1)\n"

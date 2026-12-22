@@ -18,6 +18,8 @@ def test_manifest_aliases_instances_params() -> None:
     assert m.is_coroutine("kwik.crud.crud_users.has_permissions")
     assert m.class_of_instance("kwik.crud.users.crud_users") == "kwik.crud.users._CRUDUsers"
     assert m.added_params("kwik.crud.users._CRUDUsers.has_permissions") == ("context",)
+    assert m.symbols["kwik.crud.users._CRUDUsers.has_permissions"].optional_params == ()
+    assert m.symbols["kwik.Kwik"].optional_params == m.added_params("kwik.Kwik") == ("auth_session_store_factory",)
     assert m.session_methods[("AsyncSession", "execute")].awaitable
     assert m.session_methods[("AsyncSession", "begin_nested")].context_manager
     assert m.is_blocking("kwik.security.get_password_hash")
@@ -81,6 +83,8 @@ def test_overlay_rows_merge_and_conflicts_raise(tmp_path: Path) -> None:
         (symbol_row("app.f", kind="procedure"), r"app\.f.*unknown kind 'procedure'"),
         (symbol_row("app.f", fate="gone"), r"app\.f.*unknown fate 'gone'"),
         (symbol_row("app.f", blocking=None), r"app\.f.*missing key.*blocking"),
+        (symbol_row("app.f", optional_params="x"), r"app\.f.*optional_params"),
+        (symbol_row("app.f", added_params=["y"], optional_params=["x"]), r"app\.f.*unknown added parameter 'x'"),
         (symbol_row("app.f", block=True), r"app\.f.*unknown key.*block"),
         (symbol_row("app.f", aliases="app.g"), r"app\.f.*aliases"),
         (symbol_row("app.f", context_manager="yes"), r"app\.f.*context_manager"),
