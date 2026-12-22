@@ -571,13 +571,27 @@ class _Outcome:
         self._record(Blocked(use.site, use.target, use.holder, code, reason, use.within, fix=use.fix), key)
 
     def _place_coroutine(self, use: Use) -> None:
-        if use.runner is not None:
+        handling = self.facts.handling(use, self.converted)
+        if handling == "run":
             self.run[use.site] = use.target
+        elif handling == "unknown" and (self._awaits(use.code.owner) or use.holder not in self.final.stays):
+            self._place_lost(use)
         elif use.place == "body" and self._awaits(use.code.owner):
             sites = self.loops if use.kind == "loop" else self.awaited if use.form == "await" else self.entered
             sites[use.site] = use.target
         else:
             self._block(use.code, use.target, use.site, use=use)
+
+    def _place_lost(self, use: Use) -> None:
+        """Record a coroutine that was one before, where it is not known whether its result is needed."""
+        symbols = self.facts.symbols
+        fates = [fate for fate in self.facts.uses.held.fates(use.code) if fate.kind != "needed"]
+        places = [(fate.scope.module, astuple(symbols.span_of(fate.scope.module, fate.node)), fate) for fate in fates]
+        module, (line, *_), fate = min(places, key=lambda place: (place[2].kind != "lost", *place[:2]))
+        reason = findings.LOST.format(
+            findings.shortened(fate.node), line if module == use.site.module else f"{line} of `{module}`"
+        )
+        self._record(Blocked(use.site, use.target, use.holder, "CV011", reason), ("lost", use.site))
 
     def _gives_coroutine(self, use: Use) -> bool:
         """Tell whether what is called or entered is async once the project is converted."""
@@ -704,7 +718,7 @@ class _Outcome:
         """Record the calls of converted functions that go through a thread, or that are not proven."""
         facts = self.facts
         proven = {use.code.node for use in facts.uses.uses if use.kind == "project"}
-        settled = facts.graph.code.awaited | facts.uses.run_by.keys() | proven
+        settled = facts.graph.code.awaited | proven
         calls = {site.node: site for site in facts.graph.code.calls}
         for edge in facts.graph.edges:
             if edge.node not in calls or edge.node in facts.more:
@@ -724,7 +738,7 @@ class _Outcome:
                     self._block(code, edge.callee, site, detail=findings.IN_THREAD)
             elif edge.kind == "run_sync":
                 self._place_callback(site, edge.callee, edge.caller, RUN_SYNC)
-            elif edge.kind == "unproven" and edge.node not in settled:
+            elif edge.kind == "unproven" and edge.node not in settled and not self._is_held(edge.node, edge.callee):
                 if isinstance(edge.node.func, libcst.Call) and self._makes_manager(edge.node.func, code.scope):
                     continue  # the function is reported where ``contextmanager`` gets it
                 detail, fix = self._why_hidden(edge.callee)
@@ -921,11 +935,17 @@ class _Outcome:
         fix = findings.AWAIT_CLOSURE.format(holder) if is_given else None
         self._record(Blocked(_place_of(reference), function, holder, code, reason, fix=fix), ("value", function))
 
-    def _is_run(self, site: Site[libcst.Call]) -> bool:
-        """Tell whether a call is awaited or run by something, now or once converted, or has a finding of its own."""
-        facts = self.facts
-        is_run = site.node in facts.graph.code.awaited or site.node in facts.uses.run_by
-        return is_run or _at(facts, site) in self.covered
+    def _is_held(self, call: libcst.CSTNode, function: str) -> bool:
+        """Tell whether something awaits or runs what a call of a converted function gives, which is right as it is."""
+        return call in self.facts.uses.run_by and self.facts.gives_the_same(function, self.converted)
+
+    def _is_run(self, site: Site[libcst.Call], function: str) -> bool:
+        """Tell whether a call of a function is awaited or run, now or once converted, or has a finding of its own."""
+        is_run = site.node in self.facts.graph.code.awaited or self._is_held(site.node, function)
+        return is_run or _at(self.facts, site) in self.covered
+
+    def _kept(self, reference: ValueReference) -> Kept:
+        return self.facts.references.kept(reference, lambda site: self._is_run(site, reference.function))
 
     def _place_in_table(self, reference: ValueReference, table: libcst.BaseExpression) -> bool:
         """
@@ -935,7 +955,7 @@ class _Outcome:
         """
         if table in self.facts.graph.code.compared:
             return False
-        kept = self.facts.references.kept(reference, self._is_run)
+        kept = self._kept(reference)
         if kept.handling == "awaited":
             return False
         site = CallSite(reference.module, *astuple(self.facts.symbols.span_of(reference.module, table)))
@@ -950,7 +970,7 @@ class _Outcome:
 
         Return whether there is a finding, and None when no such calls are in sight.
         """
-        kept = self.facts.references.kept(reference, self._is_run)
+        kept = self._kept(reference)
         # What else is done with another name of a function is found where that is.
         is_right = kept.handling == "awaited" or (kept.handling == "given" and reference.use != "argument")
         if kept.handling == "alone" or is_right:
@@ -1241,12 +1261,12 @@ class _Outcome:
         Return the functions, classes and modules whose own code a finding asks to change.
 
         What another place is the cause of is reported there, and one that only names a function, which is converted,
-        has nothing to change: the finding is about the function.
+        has nothing to change: the finding is about the function. Nor has one that gives a coroutine to other code.
         """
         return {
             blocked.holder
             for blocked, key in self.blocked.values()
-            if blocked.cause is None and key[0] not in {"value", "table"}
+            if blocked.cause is None and key[0] not in {"lost", "table", "value"}
         }
 
     def _to_edit_before(self) -> set[str]:

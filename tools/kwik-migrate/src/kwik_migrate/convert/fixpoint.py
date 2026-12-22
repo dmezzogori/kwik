@@ -101,6 +101,7 @@ class Facts:
         }
         self.excluded = find_excluded(symbols) - self.forced
         self.uses = find_uses(symbols, graph, store_sessions(symbols, self.stores), more, self.excluded)
+        self._answers: dict[tuple[object, ...], bool] = {}
         self.kept = {name: reason for name, reason in roots.sync_roots.items() if name not in self.forced}
         """The sync roots."""
         self.wrapped = {
@@ -176,7 +177,7 @@ class Facts:
         """The same with what is not proven to be async, or is so for some sources of the session only."""
         for use in self.uses.uses:
             self.by_holder.setdefault(use.holder, []).append(use)
-            if use.place != "body" or use.is_done or use.runner is not None:
+            if use.place != "body" or use.is_done or (use.runner is not None and self.handling(use) == "run"):
                 continue
             if use.is_of_session:
                 self.with_sessions.setdefault(use.holder, []).append(use)
@@ -242,6 +243,66 @@ class Facts:
         """
         is_code_converted = use.holder in converted or use.holder in self.split_tasks
         return use.target in converted or (is_code_converted and use.target in self.asynchronous)
+
+    @cached_property
+    def _awaitable(self) -> dict[libcst.CSTNode, Use]:
+        """The calls that get an ``await`` when what they call is a coroutine, by their node."""
+        return {use.code.node: use for use in self.uses.uses if use.form == "await" and not use.is_mixed}
+
+    def handling(self, use: Use, converted: Collection[str] | None = None) -> Literal["await", "run", "unknown"]:
+        """
+        Tell what is to be done where a call gives a coroutine.
+
+        ``run``: something in sight awaits or runs it. ``unknown``: it gave one before this run too, and nothing in
+        sight shows whether what gets it needs the result. ``converted`` has the functions that this run converts, None
+        stands for all.
+        """
+        is_new = use.kind == "project" and use.target not in self.asynchronous
+        if use.runner is not None:
+            return "run" if not is_new or self.gives_the_same(use.target, converted) else "await"
+        if use.kind != "project" or use.place != "body" or not isinstance(use.code.owner, FunctionInfo):
+            return "await"
+        if is_new and not self.gives_the_same(use.target, converted, was_coroutine=True):
+            return "await"
+        kinds = {fate.kind for fate in self.uses.held.fates(use.code)}
+        return "await" if kinds <= {"needed"} else "run" if kinds == {"run"} else "unknown"
+
+    def gives_the_same(
+        self, function: str, converted: Collection[str] | None = None, *, was_coroutine: bool = False
+    ) -> bool:
+        """
+        Tell whether a function that is converted gives, when it is awaited, what awaiting its result gave before.
+
+        It does when each of its ``return`` statements is a call that gets an ``await``. One that returns a task gives
+        the task, which has to be awaited still. With ``was_coroutine``, each of these calls gave a coroutine before.
+        """
+        key = (function, converted, was_coroutine)
+        if key not in self._answers:
+            self._answers[key] = self._gives_the_same(function, converted, was_coroutine=was_coroutine)
+        return self._answers[key]
+
+    def _gives_the_same(self, function: str, converted: Collection[str] | None, *, was_coroutine: bool) -> bool:
+        pending, seen = [function], set()
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            definitions = [raw for one in self.families.of(name) for raw in self.symbols.definitions_of(one)]
+            given = [value for raw in definitions for value in self.uses.held.returned(raw)]
+            if was_coroutine and not given:
+                return False
+            for value in given:
+                use = self._awaitable.get(value)
+                if use is None or use.runner is not None or (was_coroutine and use.kind != "project"):
+                    return False
+                if not {fate.kind for fate in self.uses.held.fates(use.code)} <= {"needed"}:
+                    return False
+                if use.kind == "project" and use.target not in self.asynchronous:
+                    if converted is not None and use.target not in converted:
+                        return False
+                    pending.append(use.target)
+        return True
 
     # -- calls -------------------------------------------------------------------------------------------------
 

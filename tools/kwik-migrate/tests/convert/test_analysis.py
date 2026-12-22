@@ -251,14 +251,17 @@ ADD = "async def add(session: Session, x=0):\n    session.add(x)\n"
         ("job = add(session)\n    asyncio.run(job)\n    job = add(session, 1)\n    asyncio.run(job)", [], []),
         ("jobs = [add(session)]\n    for job in asyncio.as_completed(jobs):\n        asyncio.run(job)", [], []),
         ("jobs = [add(session)]\n    for job in jobs:\n        asyncio.create_task(job)", [], []),
-        # A name with several values may have a result where it is used for something else.
+        # Of a name with several values, it is not known which of them something else gets.
         (
             "job = add(session)\n    made(job)\n    job = add(session, 1)\n    asyncio.gather(job)",
-            ["add(session)", "add(session, 1)"],
             [],
+            [("add(session)", "CV011"), ("add(session, 1)", "CV011")],
         ),
         ("asyncio.gather(*many())", ["many()"], []),
         ("jobs = many()\n    asyncio.gather(*jobs)", ["many()"], []),
+        ("asyncio.wait(many())", ["many()"], []),
+        ("jobs = many()\n    asyncio.wait(jobs)", ["many()"], []),
+        ("asyncio.create_task(all_of(many()))", ["many()"], []),
         ("rows(session)", [], [("rows(session)", "CV022")]),
     ],
 )
@@ -267,7 +270,7 @@ def test_a_call_of_what_is_async_already(
 ) -> None:
     """An earlier run may have converted it: a function that is converted now awaits it like one of this run."""
     source = f"{ADD}async def rows(s: Session):\n    yield 1\nclass K:\n    async def go(self): ...\n"
-    source += "async def many(): ...\n"
+    source += "async def many(): ...\nasync def all_of(jobs):\n    await asyncio.gather(*jobs)\n"
     a = source_analysis(tmp_path, f"{source}{ROUTE}session.flush()\n    {body}\n")
     assert (names(a), awaited(a), blocked(a)) == ({"route"}, ["session.flush()", *sites], left)
     # Such a call alone converts nothing, and code that is a coroutine already is as its author wants it.

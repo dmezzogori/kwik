@@ -18,7 +18,7 @@ import random
 import re
 import sys
 import warnings
-from collections.abc import AsyncIterator, Callable, Collection, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
@@ -28,7 +28,7 @@ from unittest.mock import patch
 
 import libcst
 import pytest
-from kwik_migrate.convert import pipeline
+from kwik_migrate.convert import findings, pipeline
 from kwik_migrate.convert.analysis import Analysis, CallSite, analyse
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
@@ -159,6 +159,16 @@ STATEMENTS = (
     "with Session(engine) as s14:\n        t += s14.execute(1)",
     "t += held({s})()",
     "t += named({f}) * 0",
+    # What was a coroutine before is given to what runs it, or kept for something else.
+    "t += schedule(atick(1))",
+    "j1 = atick(1)\n    t += schedule(coro=j1)",
+    "for j2 in [atick(1), atick(1)]:\n        t += schedule(j2)",
+    "asyncio.Task(atick(1))",
+    "t += schedule(handed({s}))",
+    "b1 = Box()\n    b1.value = atick(1)\n    t += schedule(b1.value)",
+    "b2 = Box()\n    b2.value = handed({s})\n    t += schedule(b2.value)",
+    "t += schedule(*(1, atick(1))[1:])",
+    "t += echo({f}({s}))",
 )
 # These come last in a function, so that the others are what they were without them.
 CAUGHT = "\n    except LookupError:\n        t += "
@@ -186,6 +196,15 @@ CALLS = (
     "n2 = aleaf({s})\n    t += asyncio.run(n2)",
     "t += asyncio.run(aleaf({s}))",
     "t += aleaf({s})",
+    "t += echo({f}({s}))",
+    "t += echo(aleaf({s}))",
+    "n3 = [{f}({s}), aleaf({s})]\n    t += sum(n3)",
+    "for n4 in [aleaf({s}), {f}({s})]:\n        t += n4",
+    "t += 1 if aleaf({s}) > 0 else {f}({s})",
+    "b3 = Box()\n    b3.value = aleaf({s})\n    t += b3.value",
+    "t += schedule(aleaf({s}))",
+    "n5 = aleaf({s})\n    t += schedule(n5)",
+    "t += handed({s})",
 )
 """Those of a function that is written after a conversion, which may call what is ``async def`` by then."""
 DEFINITIONS = (("\ndef ", "("), ("\nasync def ", "("), ("\nclass ", ""), ("\n", " = ["), ("\n", " = _"))
@@ -197,6 +216,11 @@ IN_ASYNC = (
     "t += await given({s})()",
     "t += await given(Session(archive))()",
     "with Session(engine) as s15:\n        t += s15.execute(1)",
+    # What a function gave before is still to be awaited, or is what it awaits itself now.
+    "j3 = begun({s})\n    t += await j3",
+    "t += sum(await asyncio.gather(begun({s}), begun({s})))",
+    "j4 = [begun({s}), handed({s})]\n    t += sum(await asyncio.gather(*j4))",
+    "j5 = handed({s})\n    t += await j5",
 )
 OTHERS = """
 def new_session() -> Session:
@@ -285,9 +309,29 @@ def add(session: Session, count, more=0):
 async def aleaf(session: Session):
     return session.execute(1)
 
+async def atick(n):
+    return n + 1
+
 async def alone():
     with create_session(engine) as s:
         return s.execute(1)
+
+class Box:
+    value = None
+
+def echo(value):
+    return value + 0
+
+def schedule(coro):
+    return asyncio.create_task(coro).result() if coro is not None else 0
+
+def begun(session: Session):
+    session.execute(1)
+    return asyncio.create_task(atick(1))
+
+def handed(session: Session):
+    session.execute(1)
+    return atick(1)
 
 TABLE = [{f}]
 """
@@ -439,6 +483,7 @@ NAMES += (
 NAMES += ("audit", "measure", "register", "both", "hidden", "raw_session", "get_db", "loose", "chain", "Loose")
 NAMES += ("clocked", "Db", "Old", "add")
 NAMES += ("copied", "Dual", "Record", "several", "pair", "held", "given", "saving", "counted", "named")
+NAMES += ("Box", "atick", "echo", "schedule", "begun", "handed")
 
 
 def _indented(text: str) -> str:
@@ -618,6 +663,10 @@ class ToRun(Hook):
         # What a factory that is reported makes is sync for its users, but nothing works in a reported function.
         factories = analysis.facts.uses.factories
         self.neutral = {item.site for item in analysis.blocked if item.cause not in factories}
+        # What was a coroutine before is right as it is where the first run asks, but not in what is written later.
+        if context.module.name != _path(LATER):
+            is_held = findings.LOST.partition("{")[0]
+            self.neutral -= {item.site for item in analysis.blocked if item.reason.startswith(is_held)}
         # A reported wrapper gets the other one that its finding asks for.
         around = {name for others in analysis.facts.graph.wrappers.values() for name in others}
         self.left = {item.site for item in analysis.blocked if item.holder in around and item.code == "CV022"}
@@ -628,6 +677,11 @@ class ToRun(Hook):
         holders = {item.holder for item in analysis.blocked if item.holder in shares}
         self.neutral |= {place.site for holder in holders for place in shares[holder] if place.name.endswith(".engine")}
         self.reported = {item.holder for item in analysis.blocked}
+        # One that is not converted and keeps a coroutine, which it cannot await or gives back, may have been reported
+        # by an earlier run, for all that is known of it.
+        facts = analysis.facts
+        keeping = {use.holder for use in facts.uses.uses if use.target in facts.asynchronous and not use.is_done}
+        self.reported |= keeping & {*analysis.sync_only, "app.others.handed"}
 
     def is_left(self, info: FunctionInfo) -> bool:
         """Tell whether a function may keep its annotations: it is reported, or both sides reach it."""
@@ -1097,6 +1151,37 @@ def _scope(kind: type, manager: type[_Scope]) -> Callable[..., object]:
     return scope
 
 
+class Task:
+    """A task that is done at once: nothing here has to wait."""
+
+    def __init__(self, coroutine: object) -> None:
+        """Run a coroutine to its end."""
+        assert inspect.iscoroutine(coroutine) or isinstance(coroutine, Neutral), coroutine
+        self.value = coroutine
+        if inspect.iscoroutine(coroutine):
+            try:
+                coroutine.send(None)
+            except StopIteration as end:
+                self.value = end.value
+
+    def result(self) -> object:
+        """Return what the coroutine gave."""
+        return self.value
+
+    def __await__(self) -> Iterator[None]:
+        """Give the same."""
+        yield from ()
+        return self.value
+
+
+async def _gather(*items: Awaitable[object]) -> list[object]:
+    return [await item for item in items]
+
+
+TASKS = {"Task": Task, "create_task": Task, "gather": _gather}
+"""What a project starts coroutines with, before its conversion and after."""
+
+
 class _AsyncioBefore:
     """Runs a coroutine at once, also where an event loop runs: some originals would fail there."""
 
@@ -1184,7 +1269,7 @@ def modules(*, is_before: bool = False, are_records_checked: bool = False) -> di
     """Return what the modules of a project import, by the name of the module it is in, from kwik 1.x or 2.0."""
     calls = iter(range(BUDGET))
     contents = {
-        "asyncio": vars(asyncio) | vars(_AsyncioBefore if is_before else _Asyncio),
+        "asyncio": vars(asyncio) | TASKS | vars(_AsyncioBefore if is_before else _Asyncio),
         "dataclasses": vars(dataclasses) | {"dataclass": partial(record, is_checked=are_records_checked)},
         "celery": {"Celery": lambda _: SimpleNamespace(task=lambda function: function)},
         "fastapi": {"APIRouter": Router, "Depends": lambda function: function},
@@ -1249,6 +1334,24 @@ def _has_records_of_both_kinds(analysis: Analysis) -> bool:
     )
 
 
+def _starting(analysis: Analysis) -> set[str]:
+    """
+    Return the functions that start a coroutine with their session although nothing is known to call them.
+
+    They run in an event loop, so that the coroutine is not wrong to have an async session, but nothing says so. A test
+    that leads to them has a session of its own.
+    """
+    graph = analysis.facts.graph
+    found = {"app.others.handed"} & analysis.to_async
+    edges = [(edge.caller, edge.callee) for edge in graph.edges]
+    edges += [(reference.holder, reference.function) for reference in graph.references]
+    edges += [(name, other) for name, others in graph.overrides.items() for other in others]
+    while more := {caller for caller, callee in edges if callee in found} - found:
+        found |= more
+    known = analysis.in_event_loop | analysis.pinned.keys()
+    return {name for name in found if name not in known or name.startswith("tests.")}
+
+
 @contextmanager
 def loaded(
     sources: dict[str, str],
@@ -1293,7 +1396,7 @@ def run(analysis: Analysis, module: str | None = None) -> None:
     With ``module``, only those of that one in the converted project. Its original does not run: it is written for sync
     functions, and some are ``async def`` already.
     """
-    symbols = analysis.facts.symbols
+    symbols, starting = analysis.facts.symbols, _starting(analysis)
     before = to_run(analysis, ToRunBefore) if module is None else {}
     after = to_run(analysis, *HOOKS, ToRun)
     converted = {name.rpartition(".")[2] for name in analysis.to_async}
@@ -1309,6 +1412,7 @@ def run(analysis: Analysis, module: str | None = None) -> None:
             is_helper
             or is_reported
             or is_reached
+            or name in starting
             or module not in {None, info.module}
             or (info.class_name is not None and not is_case)
             or "<locals>" in name
@@ -1472,13 +1576,15 @@ def test_a_random_project_that_goes_on_after_its_conversion(tmp_path: Path, seed
     found = {cls: first.facts.symbols.find_method(f"app.two.{cls}", "run") or "" for cls in CLASSES}
     classes = [cls for cls, method in found.items() if not functions[method].decorators]
     calls = [call for call in CALLS if classes or "{c}" not in call]
+    if "app.others.handed" not in first.to_async:  # it still gives a coroutine, and no number
+        calls = [call for call in calls if "handed" not in call]
     rng = random.Random(seed)
     lines = [
         rng.choice(calls).format(f=rng.choice(sorted(called)), c=rng.choice(classes or [""]), s="session")
         for _ in CALLS
     ]
     body = "\n    ".join(["t = 0", "t += session.execute(1)", *lines, "return t"])
-    imports = "from app.others import aleaf\nfrom app.two import Base, Left, Right\n"
+    imports = "from app.others import Box, aleaf, echo, handed, schedule\nfrom app.two import Base, Left, Right\n"
     imports += "".join(f"from {name.rpartition('.')[0]} import {short}\n" for short, name in called.items())
     route = f"router = APIRouter()\n@router.get('/')\ndef later(session: Session):\n    {body}\n"
     files = {"pyproject.toml": "", f"src/{_path(LATER).replace('.', '/')}.py": f"{HEADER}{imports}{route}"}
@@ -1487,6 +1593,7 @@ def test_a_random_project_that_goes_on_after_its_conversion(tmp_path: Path, seed
     again = analyse_(tmp_path / "two", project(tmp_path / "two", files))
     check_invariants(again)
     assert f"app.{LATER}.later" in again.to_async
+    assert again.retyped_functions[f"app.{LATER}.later"] == ("session",)
     with warnings.catch_warnings(record=True) as unawaited:
         warnings.simplefilter("always")
         run(again, f"app.{LATER}")

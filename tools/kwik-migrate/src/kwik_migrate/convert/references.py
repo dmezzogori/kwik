@@ -196,7 +196,9 @@ class References:
     def _read_handling(self, function: RawFunction, parameter: str) -> Handling:
         """Return what a function does with the function that it gets as ``parameter``, also under other names."""
         decorators = self._symbols.function_of[function.scope].decorators
-        if not all(is_transparent(decorator, self._symbols) for decorator in decorators) or self._is_stub(function):
+        if not all(is_transparent(decorator, self._symbols) for decorator in decorators) or is_stub(
+            function, self._symbols
+        ):
             return "unknown"
         found: set[Handling] = {"awaited"}
         named, seen = [parameter], {parameter}
@@ -230,17 +232,6 @@ class References:
         given = self._given(call, node, scope)
         return "unknown" if given is None else given.handling
 
-    def _is_stub(self, function: RawFunction) -> bool:
-        """Tell whether a method is only there for others to take its place."""
-        if function.enclosing.kind != "class":
-            return False
-        decorators = self._symbols.function_of[function.scope].decorators
-        is_abstract = names.ABSTRACT in decorators or self._symbols.is_protocol(function.enclosing.name)
-        lines: list[libcst.CSTNode] = []
-        for statement in function.node.body.body:
-            lines += statement.body if isinstance(statement, libcst.SimpleStatementLine) else [statement]
-        return is_abstract or all(map(_does_nothing, lines))
-
     # -- kept in a table or an object ------------------------------------------------------------------------------
 
     @cached_property
@@ -273,6 +264,18 @@ class References:
 def _keyword(call: libcst.Call, node: libcst.BaseExpression) -> str | None:
     """Return the name of the parameter that a call gives an argument to, if it says it."""
     return next((arg.keyword.value for arg in call.args if arg.value is node and arg.keyword is not None), None)
+
+
+def is_stub(function: RawFunction, symbols: SymbolIndex) -> bool:
+    """Tell whether a method is only there for others to take its place."""
+    if function.enclosing.kind != "class":
+        return False
+    decorators = symbols.function_of[function.scope].decorators
+    is_abstract = names.ABSTRACT in decorators or symbols.is_protocol(function.enclosing.name)
+    lines: list[libcst.CSTNode] = []
+    for statement in function.node.body.body:
+        lines += statement.body if isinstance(statement, libcst.SimpleStatementLine) else [statement]
+    return is_abstract or all(map(_does_nothing, lines))
 
 
 def _does_nothing(line: libcst.CSTNode) -> bool:

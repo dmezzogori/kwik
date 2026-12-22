@@ -249,14 +249,32 @@ COROUTINE_CONSUMERS = frozenset(
     f"asyncio.{name}"
     for name in (
         *("run", "gather", "wait", "wait_for", "shield", "create_task", "ensure_future", "as_completed"),
-        "run_coroutine_threadsafe",
+        *("run_coroutine_threadsafe", "Task"),
     )
 )
 """The functions that take a coroutine and run it: what is given to them is not awaited in its place."""
+GATHER = "asyncio.gather"
+"""The one that runs all its arguments; of the others, it is the first one, or one of these names."""
+COROUTINE_ARGUMENTS = frozenset({"arg", "coro", "coro_or_future", "fs", "fut", "future", "main"})
 CONSUMERS_OF_MANY = frozenset({"asyncio.wait", "asyncio.as_completed"})
 """Those of them that take a list of coroutines, or another container of them, as one argument."""
-COROUTINE_CONSUMER_METHODS = frozenset({"create_task", "run_until_complete"})
+COROUTINE_CONSUMER_METHODS = frozenset({"create_task", "ensure_future", "run_until_complete", "start_soon"})
 """The methods of event loops and task groups that do the same."""
+TAKE_COROUTINES = frozenset({"kwik.bridge.wait", "kwik.runner.AsyncRunner.run"})
+"""The functions of kwik that run a coroutine; to any other one, it is a value like others."""
+COROUTINE_MEMBERS = frozenset(
+    {"close", "send", "throw", "__await__", *(f"cr_{part}" for part in ("await", "code", "frame", "running"))}
+)
+"""The attributes that a coroutine has itself."""
+ONLY_NEED_VALUES = frozenset(
+    f"builtins.{name}"
+    for name in (
+        *("abs", "all", "any", "bool", "bytes", "callable", "divmod", "float", "format", "hasattr", "hash", "id"),
+        *("int", "isinstance", "issubclass", "len", "max", "min", "pow", "print", "range", "repr", "round", "str"),
+        *("sum", "type"),
+    )
+)
+"""The functions of Python that neither run what they are given nor pass it on."""
 
 SYNC_CONSUMERS = frozenset(
     {
@@ -397,6 +415,8 @@ JOINED_ITEMS = frozenset({ENUMERATE, "builtins.zip"})
 CHAINED_ITEMS = "itertools.chain"
 ITEM_METHODS = frozenset({"get", "pop", "popleft", "setdefault"})
 """The methods of a container that give one of its items."""
+HARMLESS_METHODS = frozenset({"clear", "count", "discard", "index", "keys", "remove", "reverse", "sort"})
+"""The methods of a container that give none of its items."""
 SAME_ITEMS_METHODS = frozenset({"copy", "values"})
 PAIR_METHOD = "items"
 """The method of a dictionary whose items are tuples with an item of it."""

@@ -17,7 +17,7 @@ from kwik_migrate.convert import names
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
 
-    from kwik_migrate.convert.scopes import RawFunction
+    from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.symbols import SymbolIndex
 
 HANDLES = "handles what it raises"
@@ -53,16 +53,30 @@ def calls_function(func: libcst.BaseExpression, function: str) -> bool:
     return False
 
 
+def run_by(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> tuple[libcst.Arg, ...]:
+    """
+    Return the arguments of a call that are coroutines which it runs, or many of them.
+
+    A method counts by its name, as in ``group.create_task(load())``, unless it is one of the project.
+    """
+    func, name = call.func, symbols.resolve(call.func, scope)
+    if name not in names.COROUTINE_CONSUMERS:
+        if not isinstance(func, libcst.Attribute) or func.attr.value not in names.COROUTINE_CONSUMER_METHODS:
+            return ()
+        if symbols.definitions_behind(func, scope) or symbols.type_of(func.value, scope) in symbols.classes:
+            return ()
+    first = call.args if name == names.GATHER else call.args[:1]
+    others = names.COROUTINE_ARGUMENTS
+    return tuple(arg for arg in call.args if (arg in first if arg.keyword is None else arg.keyword.value in others))
+
+
 def without_await(wrapper: RawFunction, function: str, symbols: SymbolIndex) -> tuple[libcst.Call, ...]:
     """Return the calls of ``function`` that a coroutine neither awaits nor gives to what runs it."""
     code = _Calls(function)
     wrapper.node.body.visit(code)
     run = [*code.awaited]
     for call in code.others:
-        method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
-        name = symbols.resolve(call.func, wrapper.scope)
-        if name in names.COROUTINE_CONSUMERS or method in names.COROUTINE_CONSUMER_METHODS:
-            run += [arg.value for arg in call.args]
+        run += [arg.value for arg in run_by(call, wrapper.scope, symbols)]
     variables = {node.value for node in run if isinstance(node, libcst.Name)}
     settled = {*run, *(value for name, value in code.assigned if name in variables)}
     return tuple(call for call in code.calls if call not in settled)

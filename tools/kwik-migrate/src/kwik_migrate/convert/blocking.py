@@ -31,6 +31,7 @@ from kwik_migrate.convert.config import DEFAULT_BLOCKING_MODULES
 from kwik_migrate.convert.inference import PROPERTIES, argument, without_subscript
 from kwik_migrate.convert.roots import PLAIN_MODULES
 from kwik_migrate.convert.scopes import Assigned, Entered, Received
+from kwik_migrate.convert.wrappers import run_by
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -278,11 +279,8 @@ class BlockingCalls:
         if site.node in self._code.awaited:
             return True
         outer = self._code.receivers.get(site.node)
-        if outer is None:
-            return False
-        method = outer.func.attr.value if isinstance(outer.func, libcst.Attribute) else ""
-        is_known = self._symbols.resolve(outer.func, site.scope) in names.COROUTINE_CONSUMERS
-        return is_known or method in names.COROUTINE_CONSUMER_METHODS
+        run = () if outer is None else run_by(outer, site.scope, self._symbols)
+        return any(arg.value is site.node for arg in run)
 
     # -- names -------------------------------------------------------------------------------------------------
 

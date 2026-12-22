@@ -8,6 +8,7 @@ import libcst
 from libcst.metadata import PositionProvider
 
 from kwik_migrate.convert.codes import entry
+from kwik_migrate.convert.uses import code_of
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -71,6 +72,7 @@ HANDLED = {
     "threaded": "`{}`, which gets it, runs it in a thread, where nothing awaits it",
     "unknown": "`{}` gets it: what it does with it must await it",
 }
+LOST = "it goes to `{}` in line {}: that may run it, or need its result"
 PASSED_ON = "it is named here and not called: what calls it from there must await it"
 UNDER_DECORATOR = "a decorator that is not known calls it, and nothing in sight does"
 SESSION_FOR = "it makes a session that `{}` uses, in a function that stays sync"
@@ -97,6 +99,7 @@ ADD_ROOT = "add it to `async_roots` when what calls it awaits it"
 AWAIT_GIVEN = "await it in `{}`, or give it a function that stays sync"
 AWAIT_ATTRIBUTE = "await what is called from there, or put a function that stays sync in its place"
 AWAIT_TABLE = "await what is called from the table, and add its functions to `async_roots`"
+AWAIT_LOST = "leave it if it is awaited or run from there, and await the call if its result is needed"
 AWAIT_CLOSURE = "await what a call of the function that `{}` gives returns"
 SPLIT = "split it by hand: an async version for the first and a sync one for the second"
 SPLIT_CALL = "make both async, or do what works on the sync one in a function of its own"
@@ -126,6 +129,13 @@ def listed(parts: Sequence[str]) -> str:
     """Return the ends of a sentence as one."""
     *others, last = parts
     return f"{', '.join(others)} and {last}" if others else last
+
+
+def shortened(node: libcst.CSTNode) -> str:
+    """Return the source of some code, of a call without its arguments."""
+    if isinstance(node, libcst.Call):
+        return f"{code_of(node.func)}(...)"
+    return code_of(node)
 
 
 def describe(stay: Stay) -> str:
@@ -164,7 +174,7 @@ class Findings:
         info = self._facts.symbols.functions[function]
         return self._entry(code, info.module, info.span.line, message, fix)
 
-    def entry_for(  # noqa: PLR0911
+    def entry_for(  # noqa: C901, PLR0911
         self,
         key: tuple[str, object],
         items: Sequence[Blocked],
@@ -201,6 +211,9 @@ class Findings:
                 return self._entry("CV022", *place, message, first.fix or "")
             case "table":
                 return self._table(subject[0], items)  # type: ignore[index]
+            case "lost":
+                message = f"`{first.holder}` calls the coroutine `{first.target}` without awaiting it: {first.reason}"
+                return self._entry("CV011", *place, message, AWAIT_LOST)
             case "value":
                 message = f"`{first.target}` becomes a coroutine, and in `{first.holder}` {first.reason}"
                 return self._entry(first.code or "", *place, message, first.fix or ADD_ROOT)
