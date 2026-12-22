@@ -639,14 +639,13 @@ class _Outcome:
         """Record what functions await on an async object that only the calls of async code show them to have."""
         facts = self.facts
         reader = UntypedReader(facts.symbols, facts.graph, facts.uses, self.rewritten)
-        # What is split has an async version, and other sync code may make a session that becomes async.
+        # Code outside the event loop may make a session that becomes async.
         makers = {
             edge.caller
             for edge in facts.graph.edges
             if not facts.uses.passes.get(edge.node, frozenset()).isdisjoint(self.rewritten)
         }
-        starts = self.split.keys() | makers
-        infos = (i for i in facts.symbols.function_of.values() if i.name in starts or self._runs_async(i))
+        infos = (i for i in facts.symbols.function_of.values() if i.name in makers or self._runs_async(i))
         for use in reader.read(info.scope for info in infos):
             self._block(use.code, use.target, use.site, detail=findings.UNTYPED, fix=findings.ANNOTATE)
 

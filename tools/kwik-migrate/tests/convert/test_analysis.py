@@ -429,6 +429,7 @@ def test_a_test_is_no_reason_to_split(tmp_path: Path, body: str) -> None:
         ("def helper(session: Session):\n    return list(map(read, [session]))\n", "helper(session)", True),
         # Code that makes its own session has none of the test.
         ("from app.kept import report\n", "report()", False),
+        ("from app.kept import other\n", "other()", False),
         (
             "from app.kept import new\ndef helper():\n    s = new()\n    return read(s)\n",
             "helper(), session.info",
@@ -443,7 +444,7 @@ def test_a_test_that_leads_to_code_that_stays_sync(tmp_path: Path, code: str, ca
     test = (
         f"from app.m import *\nfrom sqlalchemy.orm import Session\ndef test_x(session: Session):\n    return {call}\n"
     )
-    kept = f"{KEPT_READ}def new() -> Session:\n    return create_session(1)\n"
+    kept = f"{KEPT_READ}def new() -> Session:\n    return create_session(1)\ndef other():\n    read(made())\n"
     files = {
         "tests/test_m.py": test,
         "src/app/m.py": f"{HEADER}{READ}{imports}\n{code}\n",
@@ -1129,6 +1130,14 @@ def test_the_closures_of_a_task_are_left_with_it(tmp_path: Path) -> None:
     assert (names(a), a.factory_sites, a.enter_sites, a.offload_sites, a.entries) == ({"load"}, {}, {}, {}, ())
     assert awaited(a) == [KWIK]
     assert {code for _, code in blocked(a)} == {None}
+    # Not even a factory in one that is ``async def``, with an engine that becomes async for others.
+    shared = f"engine = create_engine(1)\n{source.replace('    engine = create_engine(1)', '    made()')}"
+    a = source_analysis(tmp_path, f"{shared}{ROUTE}create_session(engine).flush()\n")
+    assert factories(a) == ["create_engine(1)", "create_session(engine)"]
+    assert {site.line for site in a.factory_sites} == {
+        source_line(a, "engine = create_engine(1)"),
+        source_line(a, "create_session(engine).flush()"),
+    }
 
 
 HOOK = "class Own(Hook):\n    def go(self, session: Session):\n        return first(session)\n"

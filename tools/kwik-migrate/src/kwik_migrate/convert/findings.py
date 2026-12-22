@@ -30,7 +30,7 @@ PLACES = {
 }
 OUTSIDE = "outside any function, where nothing can await"
 NOT_CONVERTED = "in a function that stays sync"
-OF_TEST = "in a test that stays sync"
+OF_TEST = "it becomes async, and the test stays sync"
 KEPT_SYNC = "it stays sync for `{}`, and is given an async session"
 GIVEN_SYNC = "it is given a sync session, and becomes a coroutine that needs an async one"
 SHARED = "it is on the side of code that stays sync, and async code uses the same engine or session factory"
@@ -138,7 +138,7 @@ class Findings:
             case "own":
                 return self._entry("CV020", *place, f"`{first.holder}` uses {targets}: {SHARED}", OWN_SYNC)
             case "test":
-                message = f"`{first.holder}` uses {targets}, which becomes async: {first.reason}"
+                message = f"`{first.holder}` uses {targets}: {first.reason}"
                 return self._entry("CV054", *place, message, FIX_TEST)
             case "script":
                 message = f"`{first.target}` becomes a coroutine, and {first.reason}"
