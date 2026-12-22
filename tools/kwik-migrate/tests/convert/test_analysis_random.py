@@ -1211,7 +1211,7 @@ class _AsyncioBefore:
 class _Asyncio:
     @staticmethod
     async def to_thread(function: Callable[..., object], *args: object, **kwargs: object) -> object:
-        result = function(*args, **kwargs)
+        result = await asyncio.to_thread(function, *args, **kwargs)  # where it may start a loop of its own
         assert not inspect.iscoroutine(result)
         return result
 
