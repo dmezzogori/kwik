@@ -345,6 +345,17 @@ def test_the_annotations_of_containers(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.parametrize("annotation", ["list[Session] | type[{}]", "list[Session] | Callable[[], {}]"])
+def test_an_annotation_that_names_a_class_for_something_else(tmp_path: Path, annotation: str) -> None:
+    """What is a class or a function is no session: once the others are async, the annotation is right."""
+    more = "from collections.abc import Callable\nfrom sqlalchemy.ext.asyncio import AsyncSession\n"
+    used = f"def use(x: {annotation.format('Session')}):\n    for s in x:\n        s.flush()\n{ROUTE}use([session])\n"
+    a = source_analysis(tmp_path / "one", more + used)
+    assert (awaited(a), retyped(a)) == (["s.flush()", "use([session])"], {"use": ("x",), "route": ("session",)})
+    changed = used.replace("list[Session]", "list[AsyncSession]").replace("session: Session", "session: AsyncSession")
+    assert retyped(source_analysis(tmp_path / "two", more + changed)) == {}
+
+
 PAIR = (
     "from collections.abc import Iterator\nfrom sqlalchemy import Connection\n"
     "class Box:\n    pair: tuple[Session, Engine]\n    def __init__(self, pair):\n        self.pair = pair\n"

@@ -23,6 +23,7 @@ from kwik_migrate.convert.inference import without_subscript
 from kwik_migrate.convert.origins import OTHERS
 from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.type_names import all_type_names
 from kwik_migrate.convert.uses import CallSite, handed_to
 from kwik_migrate.convert.values import PLAIN, State, item_of
 
@@ -104,15 +105,17 @@ class Annotations:
         found = {
             name: node.annotation
             for name, node in annotated
-            if node is not None and self._has_class(node.annotation, raw.outer)
+            if node is not None and self.retyped_in(node.annotation, raw.outer)
         }
         if RETURN in found and raw.is_generator:
             found[RETURN] = self._facts.symbols.yielded_by(found[RETURN])
         return found
 
-    def _has_class(self, annotation: libcst.BaseExpression, scope: Scope) -> bool:
-        """Tell whether an annotation names one of the classes for the value or its items, and not by an alias."""
-        return not self._facts.symbols.classes_in(annotation, scope).isdisjoint(RETYPED)
+    def retyped_in(self, annotation: libcst.BaseExpression, scope: Scope) -> set[str]:
+        """Return which of the classes an annotation names for the value or its items itself, and not by an alias."""
+        symbols = self._facts.symbols
+        found = all_type_names(annotation, scope, symbols)
+        return {name for one in found if (name := symbols.resolve(one, scope)) in RETYPED}
 
     def _of(self, info: FunctionInfo) -> set[str]:
         scope = self._facts.symbols.raw_functions[info.scope].outer
@@ -160,10 +163,10 @@ class Annotations:
     def _all_async(self, value: Value, annotation: libcst.BaseExpression, scope: Scope, holder: str) -> bool:
         """Tell whether each object that an annotation names by one of the classes is async, in the value it is of."""
         items, is_fixed = self._facts.symbols.annotated_items(annotation, scope)
-        named = [(place, item, at) for place, (item, at) in enumerate(items) if self._has_class(item, at)]
+        named = [(place, item, at) for place, (item, at) in enumerate(items) if self.retyped_in(item, at)]
         if not named:
             return self._is_async(value, holder)
-        if not is_fixed and len({self._facts.symbols.classes_in(item, at) & RETYPED for _, item, at in named}) > 1:
+        if not is_fixed and len({frozenset(self.retyped_in(item, at)) for _, item, at in named}) > 1:
             return False  # it is not known which of them an item is
         return all(
             self._all_async(item_of(value, place if is_fixed else None), item, at, holder) for place, item, at in named
@@ -303,5 +306,5 @@ class Annotations:
             binding.annotation
             for binding in scope.bindings[attribute]
             if isinstance(binding, Assigned) and binding.annotation is not None
-            if self._has_class(binding.annotation, scope)
+            if self.retyped_in(binding.annotation, scope)
         ]

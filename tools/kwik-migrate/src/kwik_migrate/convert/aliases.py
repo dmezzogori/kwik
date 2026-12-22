@@ -44,26 +44,22 @@ class _Elsewhere:
 
     def places(self) -> tuple[CallSite, ...]:
         """Return the places in the order of the source."""
+        annotations = self._annotations
         found = [
             self._at(site.module, site.node.annotation.annotation)
             for site in self._declared
             if not isinstance(site.owner, ClassInfo)
-            and self._names_class(annotation := site.node.annotation.annotation, site.scope)
-            and self._annotations.changes(annotation, site.node.target, site.scope, site.caller)
+            and annotations.retyped_in(annotation := site.node.annotation.annotation, site.scope)
+            and annotations.changes(annotation, site.node.target, site.scope, site.caller)
         ]
         for name in self._changed_aliases() if self._aliases else ():
             value, scope = self._aliases[name]
-            if self._names_class(value, scope):
+            if annotations.retyped_in(value, scope):
                 found.append(self._at(scope.module, value))
         return tuple(sorted(found))
 
     def _at(self, module: str, node: libcst.CSTNode) -> CallSite:
         return CallSite(module, *astuple(self._symbols.span_of(module, node)))
-
-    def _names_class(self, annotation: libcst.BaseExpression, scope: Scope) -> bool:
-        """Tell whether an annotation has the name of one of the classes itself, and not only that of an alias."""
-        found = all_type_names(annotation, scope, self._symbols)
-        return any(self._symbols.resolve(name, scope) in RETYPED for name in found)
 
     def _is_async(self, site: Site[libcst.AnnAssign]) -> bool:
         """Tell whether an annotated variable or attribute has an async object."""
