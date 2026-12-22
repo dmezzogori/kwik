@@ -8,6 +8,7 @@ client is given to something that is not followed, nothing shows that its reques
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 import libcst
@@ -16,7 +17,7 @@ from libcst.metadata import ParentNodeProvider
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
-from kwik_migrate.convert.patches import code_of, is_covered
+from kwik_migrate.convert.patches import code_of, is_covered, reported_places, site_of
 from kwik_migrate.convert.sites import Code
 from kwik_migrate.convert.symbols import FunctionInfo
 
@@ -89,8 +90,8 @@ TO_CALL = "given to `{}`"
 CHECK_REQUESTS = "check that the requests that are made with it from there are awaited"
 
 
-_Leaving = tuple[libcst.BaseExpression, "Scope", str]
-"""An expression, its scope, and where its value goes."""
+_Leaving = tuple["Site[libcst.BaseExpression]", str]
+"""An expression, and where its value goes."""
 
 
 class ClientUses:
@@ -108,8 +109,11 @@ class ClientUses:
             if one.name == names.CLIENT and one.function is not None
         }
         """The fixtures in the place of ``client``, by their function."""
+        self._reported = reported_places(analysis)
+        self._mixed: set[tuple[str, str]] = set()
+        """What has an entry because it is kwik's client for some callers only, by the function that uses it."""
 
-    def read(self, code: Code) -> Iterator[Finding]:
+    def read(self, module: str, code: Code) -> Iterator[Finding]:
         """Yield the findings of a module of the tests, whose code is ``code``."""
         yield from self._made(code)
         code = self._without_covered(code)
@@ -119,7 +123,8 @@ class ClientUses:
         yield from (Finding("CV061", site.node, IN_THREADS, CONCURRENTLY) for site in threads)
         yield from self._entered(code)
         for finding in (*self._called(code), *self._read(code), *self._given(code)):
-            if finding.node not in in_threads:
+            place = site_of(finding.node, module, self._symbols)
+            if finding.node not in in_threads and place not in self._reported:
                 yield finding
 
     def _without_covered(self, code: Code) -> Code:
@@ -166,7 +171,6 @@ class ClientUses:
     def _called(self, code: Code) -> Iterator[Finding]:
         """Yield the calls of members that kwik's client does not have, or that are looked up by name."""
         outer = {site.node.func: site.node for site in code.calls if isinstance(site.node.func, libcst.Call)}
-        mixed: set[tuple[str, str]] = set()
         for site in code.calls:
             call, func = site.node, site.node.func
             if call in self._awaited or outer.get(call) in self._awaited:
@@ -174,15 +178,19 @@ class ClientUses:
             if call in self._clients.mixed:
                 # ``x.get(...)``, or ``getattr(x, "get")(...)``.
                 holder = func.value if isinstance(func, libcst.Attribute) else cast("libcst.Call", func).args[0].value
-                key = (site.caller, code_of(holder))
-                if key not in mixed:
-                    mixed.add(key)
-                    yield Finding("CV061", call, MIXED.format(key[1]), SEPARATE)
+                yield from self._for_some(site, holder)
             elif isinstance(func, libcst.Attribute) and func.attr.value in names.CLIENT_WITHOUT:
                 if self._is_client(func.value, site.scope):
                     yield self._without(func)
             elif outer.get(call) not in self._clients.requests and self._clients.method_named(call, site.scope):
                 yield Finding("CV011", call, BY_NAME, AWAIT_CALL)
+
+    def _for_some(self, site: Site[libcst.BaseExpression], client: libcst.BaseExpression) -> Iterator[Finding]:
+        """Yield the finding for what is kwik's client for some callers only, once in a function."""
+        key = (site.caller, code_of(client))
+        if key not in self._mixed:
+            self._mixed.add(key)
+            yield Finding("CV061", site.node, MIXED.format(key[1]), SEPARATE)
 
     @staticmethod
     def _without(node: libcst.Attribute) -> Finding:
@@ -192,16 +200,22 @@ class ClientUses:
     def _read(self, code: Code) -> Iterator[Finding]:
         """Yield the methods of a client that are named and not called."""
         for site in code.reads:
-            if site.node.attr.value in names.CLIENT_WITHOUT and self._is_client(site.node.value, site.scope):
+            holder, method = site.node.value, site.node.attr.value
+            if method in names.CLIENT_WITHOUT and self._is_client(holder, site.scope):
                 yield self._without(site.node)
             elif self._clients.method_named(site.node, site.scope):
                 yield Finding("CV011", site.node, NAMED.format(code_of(site.node)), AWAIT_THERE)
+            elif method in names.CLIENT_COROUTINES and self._clients.is_client_for_some(holder, site.scope):
+                yield from self._for_some(site, holder)
 
     def _given(self, code: Code) -> Iterator[Finding]:
         """Yield the places that give the client to something that is not followed."""
-        for node, scope, where in (*self._leaving(code), *self._unpacked(code), *self._kept(code)):
+        for site, where in (*self._leaving(code), *self._unpacked(code), *self._kept(code)):
+            node, scope = site.node, site.scope
             if self._clients.is_any_client(node, scope) or self._clients.is_in(node, scope):
                 yield Finding("CV011", node, GIVEN.format(code_of(node), where), CHECK_REQUESTS)
+            elif self._clients.is_client_for_some(node, scope):
+                yield from self._for_some(site, node)
 
     def _leaving(self, code: Code) -> Iterator[_Leaving]:
         """Yield the names that a container gets, or that something gets which is not followed."""
@@ -214,14 +228,14 @@ class ClientUses:
             elif call is not None and not self._is_followed(call, site.scope):
                 where = TO_CALL.format(code_of(call.func))
             if where is not None:
-                yield site.node, site.scope, where
+                yield site, where
 
     @staticmethod
     def _unpacked(code: Code) -> Iterator[_Leaving]:
         """Yield what a call gets with a star, which is not followed into any function."""
         for site in code.calls:
             starred = (arg.value for arg in site.node.args if arg.star == "*")
-            yield from ((node, site.scope, TO_CALL.format(code_of(site.node.func))) for node in starred)
+            yield from ((replace(site, node=node), TO_CALL.format(code_of(site.node.func))) for node in starred)
 
     def _kept(self, code: Code) -> Iterator[_Leaving]:
         """Yield what is kept in an item, or in an attribute of an object that is not known."""
@@ -231,7 +245,7 @@ class ClientUses:
                 continue  # the items of a tuple are looked at themselves
             if isinstance(target, libcst.Subscript) or self._symbols.type_of(holder, site.scope) is None:
                 where = IN_ATTRIBUTE if isinstance(target, libcst.Attribute) else IN_CONTAINER
-                yield site.node, site.scope, where
+                yield site, where
 
     def _is_taken_apart(self, site: Site[libcst.BaseExpression]) -> bool:
         """

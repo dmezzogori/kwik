@@ -108,6 +108,10 @@ class Clients:
         found = self._are_clients(expression, scope)
         return bool(found) and all(found)
 
+    def is_client_for_some(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether an expression is kwik's client for some callers of the function around it at least."""
+        return any(self._are_clients(expression, scope))
+
     def is_any_client(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether an expression is kwik's client, or the one that sends its requests as a user."""
         return self.is_client(expression, scope) or bool(self._classes_as_a_user(expression, scope))

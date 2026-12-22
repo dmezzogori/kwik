@@ -989,6 +989,38 @@ def test_methods_of_what_a_mock_returns(tmp_path: Path, body: str, at: int | Non
     assert entries_at(found, "test_a", source) == ({} if at is None else {lines[at].strip(): "CV050"})
 
 
+def test_a_mock_under_a_name_that_is_bound_again(tmp_path: Path) -> None:
+    """The last one before counts, so each has its entry where the test uses it, and no line has two."""
+    source = """
+        from unittest.mock import MagicMock, patch
+        from app import services
+        from app.shelves import Repo, report
+        def test_a():
+            with patch("app.services.add_book") as mock:
+                one = mock.return_value
+                one.label.return_value = 5
+            with patch("app.services.add_book", return_value=MagicMock()) as mock:
+                mock.return_value.label.return_value = 6
+            with patch("app.services.add_book") as mock:
+                mock.return_value.label.return_value = 7
+        def test_b():
+            own = MagicMock()
+            report(own, None)
+            own = MagicMock(spec=Repo)
+            report(own, None)
+            own = MagicMock()
+            report(own, 1)
+    """
+    found = with_shelves(tmp_path, test_a=source)
+    lines = dedent(source).lstrip().splitlines()
+    assert [lines[entry.line - 1].strip() for entry in found.entries if entry.code == "CV050"] == [
+        "one.label.return_value = 5",
+        "mock.return_value.label.return_value = 7",
+        "report(own, None)",
+        "report(own, 1)",
+    ]
+
+
 def test_what_the_mocks_of_decorators_return(tmp_path: Path) -> None:
     """A test gets them in the order of the decorators, from the last one, and those of its class after them."""
     source = """
@@ -1175,13 +1207,21 @@ def test_uses_of_the_client(tmp_path: Path, uses: str, code: str | None) -> None
         assert found.files["tests/test_a.py"].count("await ") == uses.count('"/")') - len(others)
 
 
-@pytest.mark.parametrize("request_", ['api.client.get("/")', 'getattr(api.client, "get")("/")'])
+@pytest.mark.parametrize(
+    "request_",
+    [
+        *('api.client.get("/")', 'getattr(api.client, "get")("/")', '[api.client][0].get("/")'),
+        *('functools.partial(api.client.get, "/")()', "wrap(api.client)"),
+    ],
+)
 def test_a_client_that_is_kwiks_for_some_callers(tmp_path: Path, request_: str) -> None:
     """Nothing shows that the requests are coroutines for all of them, so they stay, with one entry in a function."""
     source = f"""
+        import functools
         import pytest
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
+        from vendor import wrap
         class Api:
             def __init__(self, client): self.client = client
         @pytest.fixture
@@ -1198,6 +1238,26 @@ def test_a_client_that_is_kwiks_for_some_callers(tmp_path: Path, request_: str) 
         ("CV061", True),
     ]
     assert found.files["tests/test_a.py"] == dedent(source).lstrip()
+
+
+def test_what_the_analysis_reports_has_no_second_entry(tmp_path: Path) -> None:
+    """The finding for a call, or for what is registered, comes first: what else is wrong there follows from it."""
+    source = """
+        from unittest.mock import MagicMock
+        from fastapi import BackgroundTasks
+        from app import services
+        def test_a(client):
+            def act(tasks: BackgroundTasks):
+                tasks.add_task(client.get, "/")
+        def test_b():
+            books = services.get_book(MagicMock())
+            assert next(books)
+    """
+    found = converted(tmp_path, test_a=source)
+    assert entries_at(found, "test_a", source) == {
+        'tasks.add_task(client.get, "/")': "CV011",
+        "books = services.get_book(MagicMock())": "CV022",
+    }
 
 
 CLIENTS_BEFORE = """
@@ -1281,6 +1341,35 @@ def test_annotations_of_clients_and_responses(tmp_path: Path) -> None:
         ("CV056", "def fetch"),
         ("CV056", "one: http"),
     ]
+
+
+def test_a_fixture_that_is_set_up_with_another_session(tmp_path: Path) -> None:
+    """What a fixture is set up with is what the test around it sees, and not what other tests give that fixture."""
+    own = """
+        import pytest
+        from kwik.testing.fixtures import rolled_back_session
+        @pytest.fixture
+        def session(engine):
+            with rolled_back_session(engine) as s: yield s
+    """
+    shared = f"""{dedent(own)}
+from app.services import add_book
+pytest_plugins = ("kwik.testing.fixtures",)
+@pytest.fixture
+def make(admin_context): return lambda: add_book(admin_context)
+@pytest.fixture
+def given(admin_context): return admin_context
+"""
+    test = """
+def test_a(make, given, request, admin_context):
+    add_book(admin_context)
+    assert request.getfixturevalue("{0}")
+"""
+    test = f"from app.services import add_book{test}"
+    files = {"conftest": shared, "deep/conftest": own}
+    others = {"test_a": test.format("make"), "deep/test_b": test.format("make"), "deep/test_c": test.format("given")}
+    found = converted(tmp_path, **files, **others)
+    assert "CV052" not in found.codes
 
 
 OVERRIDES = """
@@ -1500,6 +1589,10 @@ def test_a_client_beside_that_of_kwik(tmp_path: Path) -> None:
         ("crud_novels.get(entity_id=1, context=admin_context)", "one.pages", True),
         ("session.get(Book, 1)", "one.pages.append(1)", True),
         ("user_factory()", "one.roles", True),
+        ("user_factory()", "one.permissions", True),
+        ("role_factory()", "one.permissions", True),
+        ("role_factory()", "one.user_count", True),
+        ("role_factory()", "one.name", False),
         ("session.get(Book, 1); session.refresh(one, ['pages'])", "one.pages", True),
         ("session.get(Book, 1)", "session.refresh(one); one.pages", True),
         ("session.get(Book, 1)", "session.refresh(one, ['pages']); one.pages", False),
@@ -1519,11 +1612,28 @@ def test_reads_after_a_request(tmp_path: Path, made: str, read: str, is_reported
     source = (
         "from app.crud import crud_books, crud_novels, crud_pages\nfrom app.models import Book\n"
         "def make(): return Book(title='a')\n"
-        "def test_a(client, session, admin_context, user_factory, regular_user):\n"
+        "def test_a(client, session, admin_context, user_factory, role_factory, regular_user):\n"
         f"    one = {made}\n    client.get('/')\n    {read}\n"
     )
     found = converted(tmp_path, test_a=source)
     assert entries_at(found, "test_a", source) == ({read: "CV053"} if is_reported else {})
+
+
+def test_how_to_load_what_a_request_unloads(tmp_path: Path) -> None:
+    """A property of kwik is no attribute that `refresh` can load: it reads two relationships."""
+    source = """
+        def test_a(client, user_factory, role_factory):
+            user = user_factory()
+            role = role_factory()
+            client.get("/")
+            assert user.permissions
+            assert role.permissions
+    """
+    found = converted(tmp_path, test_a=source)
+    assert [(entry.fix or "").split("`")[1] for entry in found.entries] == [
+        "await crud_users.get_permissions(user=user, context=...)",
+        'await session.refresh(role, ["permissions"])',
+    ]
 
 
 def test_the_tables_of_the_client() -> None:

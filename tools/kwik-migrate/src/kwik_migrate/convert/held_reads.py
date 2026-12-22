@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 import libcst
 import libcst.matchers as m
 
+from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.models import DYNAMIC, models_of
@@ -44,9 +45,11 @@ WITH_MODEL = frozenset({"create", "get", "get_if_exist", "update", "delete"})
 
 UNLOADED = "`{}` is read after a request, which unloads it: `{}` was bound before, and the session of the test holds it"
 LOAD_AGAIN = (
-    '`await session.refresh({}, ["{}"])` after the request, with the session of the test; the target of a many-to-one '
-    "relationship may still be in the session, and then the read works as it is"
+    '`await session.refresh({}, ["{}"])` right before the read, with the session of the test; the target of a '
+    "many-to-one relationship may still be in the session, and then the read works as it is"
 )
+GET_PERMISSIONS = "get them with a query: `await crud_users.get_permissions(user={}, context={})`"
+"""For the property of a user, which reads two relationships: ``refresh`` cannot load it."""
 
 Place = tuple[int, int]
 
@@ -55,9 +58,11 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
     """Return an entry for each attribute of an object that is read after a request, at the first read after that."""
     symbols = analysis.facts.symbols
     found: dict[tuple[str, str, str, Place], Entry] = {}
-    for site, name, request in _HeldReads(analysis).read():
+    reads = _HeldReads(analysis)
+    for site, name, request in reads.read():
         attribute, line = site.node.attr.value, symbols.span_of(site.module, site.node).line
         says, fix = UNLOADED.format(f"{name}.{attribute}", name), LOAD_AGAIN.format(name, attribute)
+        fix = GET_PERMISSIONS.format(name, "...") if reads.is_property else fix
         one = entry("CV053", symbols.index.modules[site.module].path, line, says, fix)
         found.setdefault((site.caller, name, attribute, request), one)
     return [*found.values()]
@@ -75,12 +80,15 @@ class _HeldReads:
         self._analysis, self._graph = analysis, graph_of(analysis)
         self._symbols = analysis.facts.symbols
         self._models = models_of(self._symbols)
+        self.is_property = False
+        """Whether what was read last is a property of kwik that reads relationships."""
 
     def read(self) -> Iterator[tuple[Site[libcst.Attribute], str, Place]]:
         """Yield the reads in all modules, each with the name of the object and the end of the request before it."""
-        names = self._models.lazy_names.keys() | {attribute for _, attribute in self._models.deferred}
+        deferred = (*self._models.deferred, *names.KWIK_DEFERRED, *names.KWIK_PROPERTIES)
+        lazy = self._models.lazy_names.keys() | {attribute for _, attribute in deferred}
         for code in self._graph.clients.code.values():
-            reads = [site for site in code.reads if not site.within and site.node.attr.value in names]
+            reads = [site for site in code.reads if not site.within and site.node.attr.value in lazy]
             yield from self._read(code, reads) if reads else ()
 
     def _read(
@@ -94,6 +102,7 @@ class _HeldReads:
         for site in reads:
             name, (place, _) = site.node.value, self._span(site.module, site.node)
             before = [end for end in requests.get(site.caller, ()) if end <= place]
+            self.is_property = False
             if before and isinstance(name, libcst.Name) and site.node not in written:
                 last = max(before)
                 if self._is_held(site, name, last, place):
@@ -204,6 +213,8 @@ class _HeldReads:
     def _model_of(self, call: libcst.Call, scope: Scope) -> str | None:
         """Return the model of the object that a call gives, None when it is not known."""
         symbols, func = self._symbols, call.func
+        if (of_kwik := symbols.manifest.fixtures.get(self._graph.calls.get(call, ""))) is not None:
+            return of_kwik.value_type
         if (type_ := symbols.type_of(call, scope)) is not None:
             return type_
         if not isinstance(func, libcst.Attribute) or func.attr.value not in WITH_MODEL:
@@ -213,7 +224,9 @@ class _HeldReads:
 
     def _is_unloaded(self, model: str, attribute: str) -> bool:
         """Tell whether a request unloads an attribute of a model: a relationship or a deferred column."""
-        return self._models.is_deferred(model, attribute) or self._models.lazy(model, attribute) not in {None, DYNAMIC}
+        first, *others = self._models.reads(model, attribute)
+        self.is_property = bool(others)
+        return self._models.is_deferred(model, first) or self._models.lazy(model, first) not in {None, DYNAMIC}
 
 
 def _runs_there(within: Iterable[libcst.BaseExpression]) -> bool:

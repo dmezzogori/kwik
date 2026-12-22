@@ -26,7 +26,7 @@ from kwik_migrate.convert.analysis import analyse
 from kwik_migrate.convert.client_uses import ClientUses
 from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
 from kwik_migrate.convert.inference import argument
-from kwik_migrate.convert.patches import ASYNC_MOCK, Patches, is_left, listed, split_tasks
+from kwik_migrate.convert.patches import ASYNC_MOCK, Patches, is_left, listed, reported_places, split_tasks
 from kwik_migrate.convert.scopes import GET_FIXTURE, LOCALS, Assigned
 from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
 from kwik_migrate.convert.tests_graph import FixtureGraph
@@ -198,7 +198,7 @@ class CallsInTests(Hook):
         self._patches = patches.without_callable
         uses = ClientUses(analysis, self._graph, patches)
         self._made_by_hand = uses.made_by_hand
-        found = [*patches.findings, *uses.read(self._code), *self._run_in_loop(self._code)]
+        found = [*patches.findings, *uses.read(self.context.module.name, self._code), *self._run_in_loop(self._code)]
         found += [
             Finding("CV055", site.node, OWN_SESSION, REMOVE_IT)
             for site, dependency, _ in patches.overrides(self._code)
@@ -213,7 +213,7 @@ class CallsInTests(Hook):
         """Yield the calls that fail where an event loop runs: they set up an async fixture, or start a runner."""
         analysis = self.context.analysis
         bodies = _bodies_of_tasks(analysis)
-        running, reported = _in_loop(analysis), {item.site for item in analysis.blocked}
+        running, reported = _in_loop(analysis), reported_places(analysis)
         for site in code.calls:
             func = site.node.func
             if site.caller not in running or not isinstance(func, libcst.Attribute):

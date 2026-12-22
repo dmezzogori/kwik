@@ -811,6 +811,12 @@ def site_of(node: libcst.CSTNode, module: str, symbols: SymbolIndex) -> CallSite
     return CallSite(module, *astuple(symbols.span_of(module, node)))
 
 
+def reported_places(analysis: Analysis) -> set[CallSite]:
+    """Return the calls and registrations that the analysis reports: what else is wrong there follows from that."""
+    found = {item.site for item in analysis.blocked if item.code is not None and item.cause is None}
+    return found | {CallSite(item.module, *astuple(item.span)) for item in analysis.facts.roots.unfollowed}
+
+
 def split_tasks(analysis: Analysis) -> dict[str, Shape]:
     """Return the tasks that are split, by their full names, each with its shape."""
     tasks = analysis.tasks.items()

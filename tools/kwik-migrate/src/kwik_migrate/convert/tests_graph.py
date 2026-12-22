@@ -148,24 +148,29 @@ class FixtureGraph(FixtureCalls):
 
     def set_up_by(self, function: str) -> set[Fixture]:
         """Return the fixtures that pytest sets up for a test or fixture, with those that these request in turn."""
-        return self._closure([(name, function) for name in self.requests(function)])
+        return self._closure(function, self.requests(function))
 
     def set_up_for(self, name: str, function: str) -> set[Fixture]:
         """Return the fixtures that a request of ``name`` by a test or fixture sets up, but for the unknown ones."""
-        return self._closure([(name, function)])
+        return self._closure(function, [name])
 
-    def _closure(self, pending: list[tuple[str, str]]) -> set[Fixture]:
-        """Return the fixtures that these names stand for, each for a function, and all that they request."""
-        found: set[Fixture] = set()
+    def _closure(self, function: str, requested: Iterable[str]) -> set[Fixture]:
+        """
+        Return the fixtures that some names stand for in a test or fixture, and all that these request.
+
+        pytest looks each name up from the test, whatever requests it: only a fixture that requests the one whose place
+        it takes gets another.
+        """
+        pending, found = [(name, function) for name in requested], set[Fixture]()
         while pending:
-            name, function = pending.pop()
-            for one in self.filling(function, name):
+            name, asking = pending.pop()
+            for one in self.filling(asking, name):
                 if one is None or one in found:
                     continue
                 found.add(one)
-                if one.function is not None:
-                    pending += [(other, one.function) for other in self.requests(one.function)]
-                pending += [(other, function) for other in names.KWIK_REQUESTS.get(one.kwik or "", ())]
+                others = names.KWIK_REQUESTS.get(one.kwik or "", ())
+                others = others if one.function is None else self.requests(one.function)
+                pending += [(other, function if other != one.name else one.function or function) for other in others]
         return found
 
     def behind(self, expression: libcst.BaseExpression, scope: Scope) -> tuple[Fixture | None, ...]:

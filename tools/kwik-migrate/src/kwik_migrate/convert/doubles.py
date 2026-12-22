@@ -24,7 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from functools import cached_property
 from itertools import takewhile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import libcst
 import libcst.matchers as m
@@ -41,6 +41,7 @@ from kwik_migrate.convert.patches import (
     Patches,
     is_left,
     listed,
+    reported_places,
     site_of,
 )
 from kwik_migrate.convert.scopes import Assigned, Entered, RawFunction, Received
@@ -133,6 +134,7 @@ class _Doubles:
         self._analysis, self._graph, self._patches = analysis, graph, patches
         self._symbols = analysis.facts.symbols
         self._calls: dict[RawFunction, list[tuple[libcst.Call, str, set[str]]]] = {}
+        self._places = reported_places(analysis)
         self._reported: set[libcst.Call | str] = set()
         """The calls that make mocks, and the names of the classes of fakes."""
 
@@ -140,7 +142,8 @@ class _Doubles:
         """Yield the entries, for all modules of the tests."""
         for code in self._graph.clients.code.values():
             for site in code.calls:
-                if not is_left(site.caller, self._analysis):
+                place = site_of(site.node, site.module, self._symbols)
+                if place not in self._places and not is_left(site.caller, self._analysis):
                     yield from self._given_to(site)
             for node, site in (*((one.node, one) for one in code.reads), *((one.node.func, one) for one in code.calls)):
                 for holder, path, at in self._parts_of(node, site):
@@ -414,7 +417,7 @@ class _Doubles:
         symbols = self._symbols
         bindings: list[Binding] = []
         if isinstance(node, libcst.Name):
-            bindings += symbols.possible_bindings(node.value, scope)[1]
+            bindings += self._last(node, scope, symbols.possible_bindings(node.value, scope)[1])
         elif (holder := symbols.type_of(node.value, scope)) is not None:
             bindings += (one for one, _ in symbols.attribute_bindings(holder, node.attr.value))
         for one in bindings:
@@ -425,6 +428,20 @@ class _Doubles:
                     call = self._patches.injected(function, position)
                     yield from [] if call is None else [(call, function.enclosing)]
 
+    def _last(self, name: libcst.Name, scope: Scope, bindings: Sequence[Binding]) -> Sequence[Binding]:
+        """Return the last binding of a name before the place that reads it; all where they are not in the same code."""
+        found = [
+            (site_of(value, scope.module, self._symbols), one)
+            for one in bindings
+            if isinstance(one, Assigned | Entered) and one.scope is scope
+            if (value := one.value if isinstance(one, Assigned) else one.context) is not None
+        ]
+        if len(found) < len(bindings) or len(found) < 2:  # noqa: PLR2004
+            return bindings
+        at = site_of(name, scope.module, self._symbols)
+        before = [(place, one) for place, one in found if place < at]
+        return [max(before, key=lambda one: one[0])[1]] if before else bindings
+
     def _parts_of(
         self, node: libcst.BaseExpression, site: Site[libcst.BaseExpression], depth: int = 0
     ) -> Iterator[tuple[libcst.BaseExpression, Path, Site[libcst.BaseExpression]]]:
@@ -432,7 +449,8 @@ class _Doubles:
         for holder, path in _parts(node):
             yield holder, path, site
             name = holder.value if isinstance(holder, libcst.Name) and depth < MANY else ""
-            for one in self._symbols.possible_bindings(name, site.scope)[1] if name else ():
+            bindings = self._symbols.possible_bindings(name, site.scope)[1] if name else ()
+            for one in self._last(cast("libcst.Name", holder), site.scope, bindings) if name else ():
                 if isinstance(one, Assigned) and one.value not in {None, node}:
                     for above, inner, at in self._parts_of(one.value, replace(site, scope=one.scope), depth + 1):
                         yield above, (*inner, *path), at

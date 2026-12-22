@@ -20,7 +20,7 @@ from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.contexts import EVENT_HANDLER, RUN_SYNC, STORE_FACTORY, WITH_SYNC_SESSION
 from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.given_to_sync import context_session
-from kwik_migrate.convert.held_reads import unloaded_reads
+from kwik_migrate.convert.held_reads import GET_PERMISSIONS, unloaded_reads
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.loading import dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE
@@ -90,7 +90,6 @@ UNDER = "`.{}` on the option that loads `{}`, repeated if that one goes on,"
 IN_OPTIONS = "the options of the statement or of `get`"
 LOAD_BEFORE = "load it before, by its name: `{}`"
 REFRESH = '{}.refresh({}, ["{}"])'
-GET_PERMISSIONS = "get them with a query: `await crud_users.get_permissions(user={}, context={})`"
 LOAD_EACH = "load the roles before, and then what each has: `{}`, and for each `role` of `{}.roles` `{}`"
 CHECK_LOADED = "check that what loads the object loads `{}` with it"
 QUERY_APART = "read the related objects with a `select(...)` of their own"
