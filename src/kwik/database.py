@@ -468,16 +468,27 @@ async def async_session_scope[S: AsyncSession](*, session: S, commit: bool = Fal
     Provide a transactional scope around a series of operations on an async session.
 
     With ``commit``, a block that completes commits (a ``KwikAsyncSession`` then runs its
-    after-commit callbacks). Any exception, cancellation included, rolls back. The session is
+    after-commit callbacks). Any exception, cancellation included, rolls back. If the rollback fails
+    in turn, for example because the connection is dead, its error is logged and the original
+    exception is raised; the server rolls back what it had open on the connection. The session is
     always closed; the rollback and the close are shielded from cancellation.
     """
     try:
         yield session
         if commit:
             await session.commit()
-    except BaseException:
+    except BaseException as error:
         with anyio.CancelScope(shield=True):
-            await session.rollback()
+            try:
+                await session.rollback()
+            except Exception as rollback_error:  # noqa: BLE001 - the original exception matters more
+                # No traceback: it would include the original exception, whose text may hold statement parameters.
+                logger.error(
+                    "The rollback after {} failed: {}: {}",
+                    type(error).__name__,
+                    type(rollback_error).__name__,
+                    rollback_error,
+                )
         raise
     finally:
         with anyio.CancelScope(shield=True):

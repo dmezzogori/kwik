@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from functools import partial
@@ -11,6 +12,7 @@ import anyio
 import anyio.lowlevel
 import pytest
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, AsyncSessionTransaction
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
@@ -51,6 +53,7 @@ POOL_RECYCLE_SECONDS = 3600
 DEADLINE_SECONDS = 0.05
 ROLLBACK = "rollback"
 CLOSE = "close"
+MISSING_USER_ID = -1
 
 
 def _add_marker(session: Session | AsyncSession, admin_user: User, names: list[str]) -> None:
@@ -559,6 +562,79 @@ async def test_session_scope_rolls_back_on_cancellation(settings: BaseKwikSettin
         assert await _count_markers(engine, names) == 0
     finally:
         await _cleanup(engine, names)
+
+
+async def test_session_scope_keeps_the_exception_when_the_connection_is_dead(
+    settings: BaseKwikSettings, admin_user: User, loguru_messages: list[str]
+) -> None:
+    """The rollback fails on a connection the server closed; the scope logs that and raises the block's exception."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    names: list[str] = []
+    session = create_async_session(engine)
+
+    async def failing_scope() -> None:
+        async with async_session_scope(session=session, commit=True) as scoped:
+            _add_marker(scoped, admin_user, names)
+            await scoped.flush()
+            backend = await scoped.scalar(select(func.pg_backend_pid()))
+            async with engine.connect() as other:
+                await other.execute(select(func.pg_terminate_backend(backend)))
+            raise ValueError(CALLBACK_ERROR)
+
+    try:
+        with pytest.raises(ValueError, match=CALLBACK_ERROR):
+            await failing_scope()
+        assert not session.in_transaction()
+        assert [
+            message for message in loguru_messages if "rollback after ValueError failed: OperationalError" in message
+        ]
+        assert await _count_markers(engine, names) == 0
+    finally:
+        await _cleanup(engine, names)
+
+
+class _FailingRollbackSession(KwikAsyncSession):
+    """A session whose rollback raises `failure` once it has rolled back."""
+
+    failure: BaseException
+
+    async def rollback(self) -> None:
+        await super().rollback()
+        raise self.failure
+
+
+async def test_session_scope_keeps_the_exception_of_a_failed_commit(
+    settings: BaseKwikSettings,
+    admin_user: User,  # noqa: ARG001 - the tables
+    loguru_messages: list[str],
+) -> None:
+    """When the commit fails and then the rollback too, the scope raises the exception of the commit."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    session = _FailingRollbackSession(bind=engine, expire_on_commit=False)
+    session.failure = RuntimeError(CALLBACK_ERROR)
+    try:
+        with pytest.raises(IntegrityError):
+            async with async_session_scope(session=session, commit=True) as scoped:
+                scoped.add(Role(name=marker_name(), is_active=True, creator_user_id=MISSING_USER_ID))
+        assert [message for message in loguru_messages if f"failed: RuntimeError: {CALLBACK_ERROR}" in message]
+    finally:
+        await engine.dispose()
+
+
+async def test_session_scope_does_not_swallow_a_cancellation_of_the_rollback(
+    settings: BaseKwikSettings,
+    admin_user: User,  # noqa: ARG001 - the tables
+) -> None:
+    """A native cancellation that hits the rollback is raised: only an error of the rollback gives way."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    session = _FailingRollbackSession(bind=engine, expire_on_commit=False)
+    session.failure = asyncio.CancelledError()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            async with async_session_scope(session=session, commit=True):
+                raise ValueError(CALLBACK_ERROR)
+    finally:
+        await engine.dispose()
 
 
 async def test_run_sync_drains_when_fn_raises_after_commit(settings: BaseKwikSettings, admin_user: User) -> None:
