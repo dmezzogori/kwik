@@ -29,8 +29,8 @@ if TYPE_CHECKING:
 
 
 def _sort_query[ModelType: Base](
-    *, model: type[ModelType], stmt: Select[tuple[ModelType]], sort: ParsedSortingQuery
-) -> Select[tuple[ModelType]]:
+    *, model: type[ModelType], stmt: Select[ModelType], sort: ParsedSortingQuery
+) -> Select[ModelType]:
     """Apply `sort_query`; deprecated alias kept for callers of the former private name, removed in kwik 2.0."""
     warnings.warn(
         "kwik.crud.autocrud._sort_query is deprecated: use kwik.crud.sort_query; the alias is removed in kwik 2.0",

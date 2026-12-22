@@ -35,6 +35,7 @@
 "tests/test_concurrency.py" = "tests kwik.concurrency, which 2.0 does not replace"
 "tests/test_database_async.py" = "tests the async half of kwik.database, which 2.0 does not replace, on engines of its own"
 "tests/test_database_pool.py" = "tests the pool settings of kwik.database, which 2.0 does not replace, on engines of its own"
+"tests/test_installed_types.py" = "checks the types of the package it builds: those of 2.0, before the swap in kwik._next"
 "tests/test_relocated_names.py" = "checks that names stay importable from the modules they left, in either version"
 "tests/test_settings_split.py" = "tests kwik.settings, which 2.0 does not replace"
 "tests/utils/test_files.py" = "tests kwik.utils.files, which 2.0 does not replace"

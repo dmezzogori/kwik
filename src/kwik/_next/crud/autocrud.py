@@ -101,7 +101,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 )
                 raise ValueError(msg)
 
-    def _reload_statement(self, primary_key: Sequence[object]) -> Select[tuple[ModelType]]:
+    def _reload_statement(self, primary_key: Sequence[object]) -> Select[ModelType]:
         """
         Return a select of the row with `primary_key` that applies `select_options` and `populate_existing`.
 
@@ -121,7 +121,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """Return the error for an entity ID that no row has."""
         return EntityNotFoundError(detail=f"Entity [{self.model.__tablename__}] with id={entity_id} does not exist")
 
-    async def _all(self, statement: Select[tuple[ModelType]], context: Ctx) -> list[ModelType]:
+    async def _all(self, statement: Select[ModelType], context: Ctx) -> list[ModelType]:
         """
         Run `statement`, a select of the model's rows, and return each row's object once.
 

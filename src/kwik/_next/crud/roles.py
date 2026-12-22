@@ -40,7 +40,7 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
     # roles the class runs goes through `_all`, which selects the current count next to each role, so no
     # ``select_options`` are needed for it.
 
-    async def _all(self, statement: Select[tuple[Role]], context: UserCtx) -> list[Role]:
+    async def _all(self, statement: Select[Role], context: UserCtx) -> list[Role]:
         """Run `statement`, a select of roles, and return each role once, with its current ``user_count`` loaded."""
         return await roles_with_user_count(context.session, statement)
 

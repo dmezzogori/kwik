@@ -60,8 +60,8 @@ def _coerce_filter_value(attribute: object, value: object) -> object:
 
 
 def sort_query[ModelType: Base](
-    *, model: type[ModelType], stmt: Select[tuple[ModelType]], sort: ParsedSortingQuery
-) -> Select[tuple[ModelType]]:
+    *, model: type[ModelType], stmt: Select[ModelType], sort: ParsedSortingQuery
+) -> Select[ModelType]:
     """
     Apply sorting parameters to a SQLAlchemy select statement.
 

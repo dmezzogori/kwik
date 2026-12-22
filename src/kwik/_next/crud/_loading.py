@@ -46,7 +46,7 @@ def one_or_none[T](objects: Sequence[T]) -> T | None:
     return objects[0] if objects else None
 
 
-async def roles_with_user_count(session: AsyncSession, statement: Select[tuple[Role]]) -> list[Role]:
+async def roles_with_user_count(session: AsyncSession, statement: Select[Role]) -> list[Role]:
     """
     Run `statement`, a select of roles, and return each role once, with its current ``user_count`` loaded.
 
