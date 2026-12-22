@@ -9,12 +9,15 @@ from typing import TYPE_CHECKING
 import anyio
 from fastapi import Depends, FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.routing import iter_route_contexts
 from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
-from kwik._callables import describe_callable, is_coroutine_callable
-from kwik._next.auth.store import _check_store_factory
-from kwik._next.dependencies.session import _commit_session
+from kwik._callables import describe_callable, is_coroutine_callable, is_sync_function
+from kwik._next.auth.store import _check_store, _check_store_factory
+from kwik._next.dependencies.api_key import _verify_api_key
+from kwik._next.dependencies.context import _get_no_user_context, _get_user_context
+from kwik._next.dependencies.session import _commit_session, _get_session
 
 # The time zone check lives in a module shared with the 1.x application; its names stay importable from here.
 from kwik.applications._time_zone import (  # noqa: F401
@@ -35,10 +38,11 @@ from kwik.logging import logger
 from kwik.settings import redacted_settings_dump
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
     from contextlib import AbstractAsyncContextManager
 
     from fastapi import APIRouter
+    from fastapi.dependencies.models import Dependant
     from fastapi.requests import HTTPConnection
     from fastapi.telemetry import TelemetryConfig
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,6 +57,9 @@ if TYPE_CHECKING:
 # What the lifespan puts on the application's state, and removes when it ends.
 _LIFESPAN_STATE = ("settings", "SessionLocal")
 
+# The dependencies whose value is an async session or holds one.
+_SESSION_DEPENDENCIES = (_get_session, _get_no_user_context, _get_user_context, _verify_api_key)
+
 
 def _warn_if_overrides_in_production(app: FastAPI, settings: BaseKwikSettings) -> None:
     """Warn when a production application starts with dependency overrides, which slow down every request."""
@@ -63,6 +70,46 @@ def _warn_if_overrides_in_production(app: FastAPI, settings: BaseKwikSettings) -
         "dependency graph, which slows down all of them; keep overrides for tests.",
         ", ".join(describe_callable(dependency) for dependency in app.dependency_overrides),
     )
+
+
+def _with_dependencies(dependant: Dependant) -> Iterator[Dependant]:
+    """Return `dependant` and, at any depth, the dependencies it needs."""
+    yield dependant
+    for dependency in dependant.dependencies:
+        yield from _with_dependencies(dependency)
+
+
+def _gets_a_session(dependant: Dependant) -> bool:
+    """Return whether a function gets a session or a kwik context as an argument, and does not only depend on one."""
+    return any(
+        dependency.name is not None and any(dependency.call is known for known in _SESSION_DEPENDENCIES)
+        for dependency in dependant.dependencies
+    )
+
+
+def _warn_if_sync_functions_get_a_session(app: FastAPI) -> None:
+    """
+    Warn about the endpoints and dependencies that are not async and get an async session, which they cannot await.
+
+    Without the warning such a function fails in silence: a guard that tests the result of a statement lets everyone in.
+    The walk makes FastAPI resolve the included routes, which the first request would do otherwise.
+    """
+    # A dict, not a set, for the order of the routes.
+    found: dict[str, None] = {}
+    for route in iter_route_contexts(app.routes):
+        dependant: Dependant | None = getattr(route, "dependant", None)
+        if dependant is None:
+            continue
+        for each in _with_dependencies(dependant):
+            if _gets_a_session(each) and is_sync_function(each.call):
+                found[describe_callable(each.call)] = None
+    if found:
+        logger.warning(
+            "These functions get an async database session or a kwik context and are not async def: {}. A statement "
+            "that they do not await is not sent, and its result is a coroutine, which is always true. Make them async "
+            "def, also when they only pass the session on.",
+            ", ".join(found),
+        )
 
 
 def _make_lifespan(
@@ -108,6 +155,7 @@ def _make_lifespan(
                     await seed_db(session, settings)
 
             _warn_if_overrides_in_production(app, settings)
+            _warn_if_sync_functions_get_a_session(app)
             logger.debug("Kwik application lifespan started.")
             logger.opt(lazy=True).debug(
                 "Initializing Kwik application with settings: {}",
@@ -163,10 +211,10 @@ class Kwik:
         override. Outside both (`kwik.auth.store_for`) it gets None instead of the request. It is a
         plain function that always returns a store, an object with every method of
         `AuthSessionStore`: whatever else it returns, None included, fails the request with a
-        `TypeError`. An application without a store passes neither argument. The store
-        and the factory are held in `app.state.auth_session_store` and
-        `app.state.auth_session_store_factory`, readable before start-up; either may be assigned
-        there after construction, and the lifespan leaves both alone.
+        `TypeError`. The methods of a store, passed or built, are coroutine functions. An
+        application without a store passes neither argument. The store and the factory are held in
+        `app.state.auth_session_store` and `app.state.auth_session_store_factory`, readable before
+        start-up; either may be assigned there after construction, and the lifespan leaves both alone.
 
         `telemetry` is passed unchanged to `FastAPI(telemetry=...)`, which configures FastAPI's
         native OpenTelemetry instrumentation (for example `{"tracing": False}`); `None` keeps
@@ -175,8 +223,9 @@ class Kwik:
         Raises
         ------
         TypeError
-            When `seed_db` is neither a coroutine function nor an object with an async `__call__`, or
-            `auth_session_store_factory` is a coroutine function, a generator function or an async
+            When `seed_db` is neither a coroutine function nor an object with an async `__call__`,
+            `auth_session_store` is a class, lacks a method or has one that is no coroutine function,
+            or `auth_session_store_factory` is a coroutine function, a generator function or an async
             generator function, none of which returns the store.
         ValueError
             When both `auth_session_store` and `auth_session_store_factory` are given.
@@ -185,6 +234,8 @@ class Kwik:
         if seed_db is not None and not is_coroutine_callable(seed_db):
             msg = f"seed_db must be a coroutine function (async def), and {describe_callable(seed_db)} is not"
             raise TypeError(msg)
+        if auth_session_store is not None:
+            _check_store(auth_session_store)
         if auth_session_store_factory is not None:
             _check_store_factory(auth_session_store_factory)
         if auth_session_store is not None and auth_session_store_factory is not None:

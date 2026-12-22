@@ -79,8 +79,10 @@ class AuthSessionStore(Protocol):
         """Set ``revoked_at`` on the session and on every session whose ``parent_session_id`` is it."""
 
 
-# The methods the result of a store factory must have: those the protocol declares.
+# The methods a store must have: those the protocol declares.
 _STORE_METHODS = ("create", "get", "update", "rotate", "revoke")
+# The methods kwik awaits, on a store that has them.
+_AWAITED_METHODS = (*_STORE_METHODS, "revoke_user")
 
 # What a factory gives instead of a store when it is written as another kind of function, and what gives it away.
 _COROUTINE = "a coroutine, as an async def function does"
@@ -113,16 +115,53 @@ def _check_store_factory(factory: Callable[..., object]) -> None:
         raise _factory_error(factory, _ASYNC_GENERATOR)
 
 
-def _describe_result(result: object, missing: list[str]) -> str:
+def _store_problem(candidate: object) -> str | None:
     """
-    Describe what a factory returned instead of a store: a class, or an object that lacks the `missing` methods.
+    Describe what keeps `candidate` from being a store, or return None when nothing does.
+
+    A class needs to be called first, and every method that kwik awaits must be a coroutine function: a sync one would
+    fail only when its result is awaited, at the first login.
+    """
+    if inspect.isclass(candidate):
+        return f"the class {describe_callable(candidate)} itself"
+    name = describe_callable(type(candidate))
+    missing = [method for method in _STORE_METHODS if not callable(getattr(candidate, method, None))]
+    if missing:
+        return f"{name}, which lacks the store methods {', '.join(missing)}"
+    sync = [
+        method
+        for method in _AWAITED_METHODS
+        if getattr(candidate, method, None) is not None and not is_coroutine_callable(getattr(candidate, method))
+    ]
+    if sync:
+        return f"{name}, whose methods {', '.join(sync)} are not coroutine functions"
+    return None
+
+
+def _check_store(store: object) -> None:
+    """
+    Refuse an object that cannot serve as the application's store.
+
+    Raises:
+        TypeError: If it is a class, lacks a method of ``AuthSessionStore``, or has one that is no coroutine function.
+
+    """
+    problem = _store_problem(store)
+    if problem is not None:
+        msg = f"auth_session_store must be a store whose methods are coroutine functions (async def), not {problem}"
+        raise TypeError(msg)
+
+
+def _describe_result(result: object, problem: str) -> str:
+    """
+    Describe what a factory returned instead of a store, where `problem` is what `_store_problem` says of it.
 
     A coroutine is closed.
     """
     if result is None:
         return _NOTHING
     if inspect.isclass(result):
-        return f"the class {describe_callable(result)} itself: it forgot to call it"
+        return f"{problem}: it forgot to call it"
     if inspect.iscoroutine(result):
         # Closed, so that it is not reported as never awaited.
         result.close()
@@ -131,7 +170,7 @@ def _describe_result(result: object, missing: list[str]) -> str:
         return _GENERATOR
     if inspect.isasyncgen(result):
         return _ASYNC_GENERATOR
-    return f"{describe_callable(type(result))}, which lacks the store methods {', '.join(missing)}"
+    return problem
 
 
 def _application_store(
@@ -143,10 +182,9 @@ def _application_store(
     The factory is called with ``request``, ``session`` and ``settings``. Without ``settings`` it gets
     ``app.state.settings``, which is read only when there is a factory.
 
-    Only an application that configures neither has no store. Whatever a factory returns that lacks a method of
-    ``AuthSessionStore`` is refused, None included: taken for the absence of a store, it would let tokens pass without a
-    check of their session, or a password reset leave the user's sessions active. So is a class, whose methods need an
-    instance.
+    Only an application that configures neither has no store. Whatever a factory returns that is no store, as
+    ``_store_problem`` tells, is refused, None included: taken for the absence of a store, it would let tokens pass
+    without a check of their session, or a password reset leave the user's sessions active.
 
     Raises:
         TypeError: If the factory returns anything that is no store.
@@ -159,9 +197,9 @@ def _application_store(
     if factory is None:
         return None
     built = factory(request, session, app.state.settings if settings is None else settings)
-    missing = [name for name in _STORE_METHODS if not callable(getattr(built, name, None))]
-    if missing or inspect.isclass(built):
-        raise _factory_error(factory, _describe_result(built, missing))
+    problem = _store_problem(built)
+    if problem is not None:
+        raise _factory_error(factory, _describe_result(built, problem))
     return built
 
 
@@ -176,7 +214,7 @@ def store_for(app: FastAPI, session: AsyncSession) -> AuthSessionStore | None:
 
     Raises:
         TypeError: If the factory returns anything that is no store, None included: it must be a plain function that
-            returns an instance with every method of ``AuthSessionStore``.
+            returns an instance with every method of ``AuthSessionStore``, all of them coroutine functions.
 
     """
     return _application_store(app, request=None, session=session)

@@ -21,6 +21,7 @@ import anyio.from_thread
 from sqlalchemy import event
 from sqlalchemy.pool import NullPool
 
+from kwik._callables import describe_callable
 from kwik.database import async_session_scope, create_async_engine, create_async_session
 from kwik.logging import logger
 
@@ -359,10 +360,21 @@ class AsyncRunner:
         `transaction` that needs them calls it, and its value is kept for the life of the runner. If it raises, the
         next `transaction` calls it again.
 
+    Raises
+    ------
+    TypeError
+        When ``settings_factory`` is not callable, as an instance of the settings.
+
     """
 
     def __init__(self, settings_factory: Callable[[], BaseKwikSettings]) -> None:
         """Keep the factory; nothing is called or connected yet."""
+        if not callable(settings_factory):
+            msg = (
+                "AsyncRunner needs a callable that returns the settings, such as the settings class, "
+                f"not an instance of {describe_callable(type(settings_factory))}"
+            )
+            raise TypeError(msg)
         self._settings_factory = settings_factory
         self._settings: BaseKwikSettings | None = None
         self._settings_lock = threading.Lock()

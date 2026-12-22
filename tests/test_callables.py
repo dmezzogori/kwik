@@ -13,6 +13,7 @@ from kwik._callables import (
     is_async_generator_callable,
     is_coroutine_callable,
     is_generator_callable,
+    is_sync_function,
 )
 
 if TYPE_CHECKING:
@@ -120,6 +121,29 @@ def test_generator_callables(fn: Callable[..., Any], *, generator: bool, async_g
     """Generator functions and async generator functions are told apart, also in partials and as a ``__call__``."""
     assert is_generator_callable(fn) is generator
     assert is_async_generator_callable(fn) is async_generator
+
+
+@pytest.mark.parametrize(
+    ("fn", "expected"),
+    [
+        (plain_function, True),
+        (partial(plain_function), True),
+        (generator_function, True),
+        (PlainCallable(), True),
+        (AsyncCallable().plain_method, True),
+        (coroutine_function, False),
+        (partial(coroutine_function), False),
+        (async_generator_function, False),
+        (AsyncCallable(), False),
+        (logged(coroutine_function), False),
+        (partial(logged(coroutine_function)), False),
+        (PlainCallable, False),
+        (partial(PlainCallable), False),
+    ],
+)
+def test_is_sync_function(fn: Callable[..., Any], *, expected: bool) -> None:
+    """What FastAPI runs in a thread counts, except a class; the wrapper of a coroutine function is awaited."""
+    assert is_sync_function(fn) is expected
 
 
 @pytest.mark.parametrize(

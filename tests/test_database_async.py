@@ -10,12 +10,13 @@ import time
 from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import anyio
 import anyio.lowlevel
 import pytest
-from sqlalchemy import delete, event, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, event, func, select, text
+from sqlalchemy.exc import IllegalStateChangeError, IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, AsyncSessionTransaction
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
@@ -29,8 +30,10 @@ from kwik.database import (
     create_async_session,
     create_async_session_factory,
     create_engine,
+    create_session,
     drain_after_commit,
     on_engine_created,
+    session_scope,
 )
 from kwik.models import Role
 from tests.shared import marker_name
@@ -642,6 +645,86 @@ async def test_session_scope_does_not_swallow_a_cancellation_of_the_rollback(
             async with async_session_scope(session=session, commit=True):
                 raise ValueError(CALLBACK_ERROR)
     finally:
+        await engine.dispose()
+
+
+async def test_session_scope_returns_the_connection_of_a_task_that_goes_on(settings: BaseKwikSettings) -> None:
+    """
+    Two tasks that use a session with no connection yet leave none checked out, and the error is of their use.
+
+    The second statement fails while the first still waits for the connection. SQLAlchemy refuses to close the session
+    until the first has it.
+    """
+    engine = create_async_engine(settings)
+    statement = text("SELECT 1")
+    try:
+        with pytest.raises(InvalidRequestError, match="provisioning a new connection"):
+            async with async_session_scope(session=create_async_session(engine)) as session:
+                await asyncio.gather(session.scalar(statement), session.scalar(statement))
+        assert engine.pool.checkedout() == 0
+    finally:
+        await engine.dispose()
+
+
+async def test_session_scope_does_not_wait_without_end_to_close(
+    settings: BaseKwikSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session that SQLAlchemy goes on refusing to close ends the scope with SQLAlchemy's error."""
+    monkeypatch.setattr(database, "_CLOSE_LIMIT_SECONDS", DEADLINE_SECONDS)
+    engine = create_async_engine(settings, poolclass=NullPool)
+    session = create_async_session(engine)
+    monkeypatch.setattr(session, "close", AsyncMock(side_effect=IllegalStateChangeError(CALLBACK_ERROR)))
+    try:
+        with pytest.raises(IllegalStateChangeError, match=CALLBACK_ERROR):
+            async with async_session_scope(session=session):
+                pass
+    finally:
+        await engine.dispose()
+
+
+async def test_session_scopes_refuse_each_others_sessions(settings: BaseKwikSettings) -> None:
+    """A scope for the other kind of session says which one to use, before the block runs."""
+    sync_engine = create_engine(settings)
+    async_engine = create_async_engine(settings, poolclass=NullPool)
+    sync_session = create_session(sync_engine)
+    async_session = create_async_session(async_engine)
+    entered: list[str] = []
+    try:
+        with (
+            pytest.raises(
+                TypeError, match=r"^session_scope needs a sync Session, not KwikAsyncSession.*async_session_scope"
+            ),
+            session_scope(session=async_session, commit=True),  # type: ignore[arg-type]
+        ):
+            entered.append(FIRST)
+        with pytest.raises(TypeError, match=r"^async_session_scope needs .* not Session.*`with session_scope"):
+            async with async_session_scope(session=sync_session, commit=True):  # type: ignore[type-var]
+                entered.append(SECOND)
+        assert entered == []
+    finally:
+        sync_session.close()
+        await async_session.close()
+        sync_engine.dispose()
+        await async_engine.dispose()
+
+
+async def test_after_commit_refuses_what_cannot_be_called(settings: BaseKwikSettings) -> None:
+    """The result of a call, passed in the place of the function, is refused at once and not after the commit."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    session = create_async_session(engine)
+
+    async def notify() -> None:
+        """Return a coroutine that `after_commit` cannot call."""
+
+    coroutine = notify()
+    try:
+        with pytest.raises(TypeError, match=r"after_commit needs a callable and its arguments, not .*coroutine"):
+            after_commit(session, coroutine)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match=r"after_commit needs a callable and its arguments, not NoneType"):
+            after_commit(session, None)  # type: ignore[arg-type]
+    finally:
+        coroutine.close()
+        await session.close()
         await engine.dispose()
 
 

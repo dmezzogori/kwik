@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -41,6 +41,18 @@ def is_generator_callable(fn: object) -> bool:
 def is_async_generator_callable(fn: object) -> bool:
     """Return whether `fn` is an async generator function, or an object whose ``__call__`` is one, also in a partial."""
     return _target_or_call_matches(fn, inspect.isasyncgenfunction)
+
+
+def is_sync_function(fn: object) -> bool:
+    """
+    Return whether FastAPI runs `fn` in a worker thread: a function, or an object, that is neither async nor a class.
+
+    As FastAPI does, a wrapper made with ``functools.wraps`` counts as async when it or what it wraps is. A class does
+    not count, since its constructor cannot be async.
+    """
+    target = inspect.unwrap(cast("Callable[..., object]", _unwrap_partial(fn)))
+    is_async = any(is_coroutine_callable(each) or is_async_generator_callable(each) for each in (fn, target))
+    return not is_async and not inspect.isclass(target)
 
 
 def describe_callable(fn: object) -> str:

@@ -16,12 +16,12 @@ import time
 from dataclasses import dataclass, field
 from functools import partial, wraps
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
 import pytest
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, WebSocket
 from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import SecretStr
 from sqlalchemy import create_engine as sqlalchemy_create_engine
@@ -32,13 +32,20 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool
 from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
+from kwik._next.api import build_api_router
 from kwik._next.applications import Kwik
 from kwik._next.auth import InMemoryAuthSessionStore, open_session, revoke_user_sessions
 from kwik._next.crud import Context, crud_roles, crud_users
-from kwik._next.dependencies import (  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
+from kwik._next.dependencies import (
+    ApiKeyContext,
     AuthSessions,
+    NoUserContext,
     Session,
+    Settings,
+    UserContext,
     current_token,
+    current_user,
+    verify_api_key,
 )
 from kwik._next.dependencies.session import _get_session
 from kwik._next.dependencies.settings import _get_settings
@@ -1197,6 +1204,117 @@ def production(settings: BaseKwikSettings) -> BaseKwikSettings:
     return BaseKwikSettings.model_validate(
         {**settings.model_dump(), "APP_ENV": "production", "SECRET_KEY": PRODUCTION_SECRET_KEY},
     )
+
+
+def guard(session: Session) -> None:
+    """Refuse nobody: the result of a statement that is not awaited is true."""
+
+
+def scoped(session: Session) -> Generator[AsyncSession, None, None]:
+    """Give the session in a generator."""
+    yield session
+
+
+class SyncCallable:
+    """A dependency made by calling an object."""
+
+    def __call__(self, session: Session) -> AsyncSession:
+        """Give the session."""
+        return session
+
+
+class Service:
+    """A class that holds the session: its constructor can only be sync."""
+
+    def __init__(self, session: Session) -> None:
+        """Keep the session."""
+        self.session = session
+
+
+def with_session(session: Session) -> None:
+    """Get the session."""
+
+
+def with_no_user(context: NoUserContext) -> None:
+    """Get a context without a user."""
+
+
+def with_user(context: UserContext) -> None:
+    """Get a context with the user of the token."""
+
+
+def with_api_key(context: ApiKeyContext) -> None:
+    """Get a context with the owner of the API key."""
+
+
+def without_session(user: current_user, settings: Settings, service: Annotated[Service, Depends()]) -> None:
+    """Get what a sync function can use."""
+
+
+async def is_async(
+    session: Session,
+    scoped_session: Annotated[AsyncSession, Depends(scoped)],
+    called_session: Annotated[AsyncSession, Depends(SyncCallable())],
+) -> None:
+    """Get the session, and two dependencies that get it."""
+
+
+@wraps(is_async)
+def wrapper(*args: Any, **kwargs: Any) -> Awaitable[None]:  # noqa: ANN401 - whatever the wrapped function takes
+    """Return a coroutine, which FastAPI awaits."""
+    return is_async(*args, **kwargs)
+
+
+async def socket(websocket: WebSocket, scoped_session: Annotated[AsyncSession, Depends(scoped)]) -> None:
+    """Get a dependency that gets the session."""
+
+
+def router_of_sync_functions() -> APIRouter:
+    """Return routes with the functions above, each of them in more than one."""
+    guarded = APIRouter()
+    guarded.get("/guarded")(ping)
+    guarded.websocket("/socket")(socket)
+    router = APIRouter()
+    router.include_router(guarded, dependencies=[Depends(guard)])
+    # The key is checked, but its context is not given to the endpoint.
+    router.get("/key-only", dependencies=[Depends(verify_api_key)])(without_session)
+    for endpoint in (with_session, is_async, wrapper, with_no_user, with_user, with_api_key):
+        router.get(f"/{endpoint.__qualname__}")(endpoint)
+        router.post(f"/{endpoint.__qualname__}")(endpoint)
+    return router
+
+
+SYNC_FUNCTIONS_WARNING = "are not async def"
+# In the order of the routes.
+SYNC_FUNCTIONS = (guard, scoped, with_session, SyncCallable, with_no_user, with_user, with_api_key)
+
+
+class TestSyncFunctionsWarning:
+    """The start-up names the functions that get an async session and cannot await it."""
+
+    async def test_each_function_is_named_once_in_one_warning(
+        self, settings: BaseKwikSettings, loguru_messages: list[str]
+    ) -> None:
+        """One warning names each endpoint and dependency, of WebSockets and of whole routers too, and no other."""
+        async with running(Kwik(settings=settings, api_router=router_of_sync_functions()).app):
+            warnings = [message for message in loguru_messages if SYNC_FUNCTIONS_WARNING in message]
+
+        assert len(warnings) == 1
+        assert "WARNING" in warnings[0]
+        names = ", ".join(f"{__name__}.{function.__qualname__}" for function in SYNC_FUNCTIONS)
+        assert f": {names}. " in warnings[0]
+
+    async def test_the_functions_of_kwik_are_not_named(
+        self, settings: BaseKwikSettings, loguru_messages: list[str]
+    ) -> None:
+        """The built-in routes with all their dependencies, and an async application, give no warning."""
+        router = build_api_router()
+        router.include_router(api_router)
+
+        async with running(Kwik(settings=settings, api_router=router).app):
+            pass
+
+        assert SYNC_FUNCTIONS_WARNING not in "\n".join(loguru_messages)
 
 
 class TestProductionOverridesWarning:

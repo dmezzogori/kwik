@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import threading
 import time
+from functools import partial
 
 import anyio
 import pytest
@@ -49,6 +50,27 @@ async def test_loop_keeps_ticking_while_a_call_blocks() -> None:
 async def test_runs_in_a_worker_thread() -> None:
     """The callable runs off the thread that runs the loop."""
     assert await run_blocking(threading.get_ident) != threading.get_ident()
+
+
+async def test_a_coroutine_function_is_refused() -> None:
+    """A coroutine function does nothing in a thread, so it is refused by name, also in a partial or as an object."""
+
+    class AsyncCallable:
+        """An object with an async `__call__`."""
+
+        async def __call__(self) -> None:
+            """Do nothing."""
+
+    async def reset_password() -> None:
+        """Do nothing."""
+
+    for fn, name in (
+        (reset_password, "reset_password"),
+        (partial(reset_password), "reset_password"),
+        (AsyncCallable(), "AsyncCallable"),
+    ):
+        with pytest.raises(TypeError, match=rf"^run_blocking needs a blocking callable.*{name} is .*: await it"):
+            _ = await run_blocking(fn)
 
 
 async def test_passes_arguments_and_returns_the_result() -> None:

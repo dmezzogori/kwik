@@ -395,6 +395,14 @@ def test_settings_factory_is_called_once_on_first_use(settings: BaseKwikSettings
     assert calls == [FIRST]
 
 
+def test_settings_in_the_place_of_the_factory_are_refused(settings: BaseKwikSettings) -> None:
+    """An instance of the settings is refused when the runner is made, not at its first transaction."""
+    with pytest.raises(
+        TypeError, match=rf"^AsyncRunner needs a callable .*, not an instance of .*{type(settings).__name__}"
+    ):
+        AsyncRunner(settings)  # type: ignore[arg-type]
+
+
 def test_a_failing_settings_factory_is_called_again(settings: BaseKwikSettings) -> None:
     """An exception of the factory is raised, and the next use tries again."""
     calls: list[str] = []

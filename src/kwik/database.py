@@ -26,6 +26,7 @@ import anyio
 from sqlalchemy import create_engine as _create_engine
 from sqlalchemy import event
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IllegalStateChangeError
 from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction, async_sessionmaker
 from sqlalchemy.ext.asyncio import async_session as _async_session_for
 from sqlalchemy.ext.asyncio import create_async_engine as _create_async_engine
@@ -53,6 +54,10 @@ _END_KEY = "kwik_after_commit_end"
 _COMMITTED = "committed"
 _ROLLED_BACK = "rolled back"
 _QUEUE_KEYS = (_PENDING_KEY, _READY_KEY, _END_KEY)
+# How long `async_session_scope` waits for another task that is still getting the session its connection, and how often
+# it tries to close the session meanwhile. The pool gives up on a connection after POSTGRES_POOL_TIMEOUT, 10 by default.
+_CLOSE_LIMIT_SECONDS = 60.0
+_CLOSE_RETRY_SECONDS = 0.01
 
 # Keyed by a token per registration, so registering the same callback twice gives two registrations.
 _engine_created_callbacks: dict[object, Callable[[Engine | AsyncEngine], object]] = {}
@@ -245,7 +250,21 @@ def create_session(engine: Engine) -> Session:
 
 @contextmanager
 def session_scope(*, session: Session, commit: bool = False) -> Generator[Session, None, None]:
-    """Provide a transactional scope around a series of operations."""
+    """
+    Provide a transactional scope around a series of operations.
+
+    Raises
+    ------
+    TypeError
+        When ``session`` is an ``AsyncSession``, whose commit would not be awaited: use ``async_session_scope``.
+
+    """
+    if isinstance(session, AsyncSession):
+        msg = (
+            f"session_scope needs a sync Session, not {type(session).__name__}, whose commit it would not await: "
+            "use `async with async_session_scope(...)`"
+        )
+        raise TypeError(msg)
     try:
         yield session
         if commit:
@@ -472,7 +491,7 @@ def after_commit[**P](
     ------
     TypeError
         When the session is not a ``KwikAsyncSession`` or the sync session of one: nothing would
-        run the callbacks.
+        run the callbacks. Also when ``fn`` is not callable, as the coroutine that ``fn(...)`` returns.
 
     """
     if isinstance(session, AsyncSession):
@@ -483,6 +502,9 @@ def after_commit[**P](
         sync_session = session
     if not isinstance(proxy, KwikAsyncSession):
         msg = f"after_commit needs a KwikAsyncSession or its sync session, not {type(session).__name__}"
+        raise TypeError(msg)
+    if not callable(fn):
+        msg = f"after_commit needs a callable and its arguments, not {type(fn).__name__}"
         raise TypeError(msg)
     sync_session.info.setdefault(_PENDING_KEY, []).append((fn, args, kwargs))
 
@@ -504,7 +526,7 @@ async def drain_after_commit(session: AsyncSession) -> None:
     with anyio.CancelScope(shield=True):
         for fn, args, kwargs in ready:
             try:
-                if inspect.iscoroutinefunction(fn):
+                if is_coroutine_callable(fn):
                     await fn(*args, **kwargs)
                 else:
                     result = await run_blocking(fn, *args, **kwargs)
@@ -533,6 +555,25 @@ def create_async_session(engine: AsyncEngine) -> KwikAsyncSession:
     return create_async_session_factory(engine)()
 
 
+async def _close_when_connected(session: AsyncSession) -> None:
+    """
+    Close ``session``, after another task that is still getting it its connection has got it.
+
+    SQLAlchemy refuses to close the session before that. The task that goes on would then leave the connection checked
+    out, until the garbage collector finds the session.
+    """
+    deadline = anyio.current_time() + _CLOSE_LIMIT_SECONDS
+    while True:
+        try:
+            await session.close()
+        except IllegalStateChangeError:
+            if anyio.current_time() >= deadline:
+                raise
+        else:
+            return
+        await anyio.sleep(_CLOSE_RETRY_SECONDS)
+
+
 @asynccontextmanager
 async def async_session_scope[S: AsyncSession](*, session: S, commit: bool = False) -> AsyncGenerator[S, None]:
     """
@@ -543,7 +584,22 @@ async def async_session_scope[S: AsyncSession](*, session: S, commit: bool = Fal
     in turn, for example because the connection is dead, its error is logged and the original
     exception is raised; the server rolls back what it had open on the connection. The session is
     always closed; the rollback and the close are shielded from cancellation.
+
+    One session serves one task at a time. When the block ends with an error while another task is still
+    getting the session its connection, as after ``asyncio.gather``, the close waits for that task.
+
+    Raises
+    ------
+    TypeError
+        When ``session`` is a sync ``Session``, whose methods cannot be awaited: use ``session_scope``.
+
     """
+    if isinstance(session, Session):
+        msg = (
+            f"async_session_scope needs an AsyncSession, not {type(session).__name__}, whose commit cannot be awaited: "
+            "use `with session_scope(...)`"
+        )
+        raise TypeError(msg)
     try:
         yield session
         if commit:
@@ -563,7 +619,7 @@ async def async_session_scope[S: AsyncSession](*, session: S, commit: bool = Fal
         raise
     finally:
         with anyio.CancelScope(shield=True):
-            await session.close()
+            await _close_when_connected(session)
 
 
 __all__ = [

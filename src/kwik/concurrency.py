@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 
 import anyio.to_thread
 
+from kwik._callables import describe_callable, is_coroutine_callable
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -44,7 +46,19 @@ async def run_blocking[**P, T](fn: Callable[P, T], /, *args: P.args, **kwargs: P
     T
         What ``fn`` returned.
 
+    Raises
+    ------
+    TypeError
+        When ``fn`` is a coroutine function, or an object whose ``__call__`` is one, also in a
+        ``functools.partial``: the thread would only make a coroutine that nothing runs.
+
     """
+    if is_coroutine_callable(fn):
+        msg = (
+            f"run_blocking needs a blocking callable, and {describe_callable(fn)} is a coroutine function "
+            "or an object with an async __call__: await it instead"
+        )
+        raise TypeError(msg)
     return await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
 
 
