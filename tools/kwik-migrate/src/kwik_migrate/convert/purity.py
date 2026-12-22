@@ -22,6 +22,7 @@ from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.inference import UNIONS, argument, is_none
 from kwik_migrate.convert.mentions import count_mentions
 from kwik_migrate.convert.roots import CONFIGURED, DEPENDENCY
+from kwik_migrate.convert.scopes import Assigned
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterator, Sequence
@@ -29,11 +30,17 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.manifest import Manifest
-    from kwik_migrate.convert.scopes import Scope
+    from kwik_migrate.convert.scopes import Binding, Scope
     from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
     from kwik_migrate.report import Entry
 
-PLAIN_TYPES = frozenset(f"builtins.{name}" for name in ("bool", "bytes", "float", "int", "str"))
+PLAIN_TYPES = frozenset(
+    {
+        *(f"builtins.{name}" for name in ("bool", "bytes", "float", "int", "str")),
+        *(f"datetime.{name}" for name in ("date", "datetime", "time", "timedelta")),
+        *("decimal.Decimal", "uuid.UUID"),
+    }
+)
 PURE_BUILTINS = names.PURE_CALLS | {
     *(f"builtins.{name}" for name in ("all", "any", "bytes", "chr", "divmod", "format", "hash", "ord", "pow", "round")),
     *("datetime.date", "datetime.datetime", "datetime.timedelta", "decimal.Decimal", "uuid.UUID", "uuid.uuid4"),
@@ -44,8 +51,8 @@ ERRORS = frozenset(
     for name, value in vars(builtins).items()
     if isinstance(value, type) and issubclass(value, BaseException)
 ) | {"fastapi.HTTPException", "fastapi.exceptions.HTTPException", "starlette.exceptions.HTTPException"}
-STATUS_CODES = frozenset({"fastapi.status", "starlette.status"})
-"""The modules outside the project whose names are known: all of them are numbers."""
+STATUS_CODES = frozenset({"fastapi.status", "http.HTTPStatus", "starlette.status"})
+"""The modules, and the class, whose names are all numbers."""
 OF_PLAIN = (
     *(libcst.BaseNumber, libcst.SimpleString, libcst.ConcatenatedString, libcst.FormattedString, libcst.Ellipsis),
     *(libcst.UnaryOperation, libcst.BinaryOperation, libcst.Comparison, libcst.Subscript, libcst.Set),
@@ -183,14 +190,8 @@ class _Code:
         match node:
             case libcst.Name(value=name) if name in self._plain:
                 return self._plain[name] or not plain
-            case libcst.Name(value=name):  # a variable of the module, which has no path when it has several values
-                path = self._symbols.lookup(name, self._scope)
-                return not plain and (path is None or bool(self._symbols.variable_bindings(path)))
-            case libcst.Attribute(value=holder):  # the same of another module, by its name there
-                module = self._symbols.resolve(holder, self._scope)
-                path = self._symbols.resolve(node, self._scope)
-                is_variable = module in self._symbols.index.modules and bool(self._symbols.variable_bindings(path))
-                return module in STATUS_CODES or (is_variable and not plain)
+            case libcst.Name() | libcst.Attribute():
+                return self._reads_variable(node, plain=plain)
             case libcst.Tuple() | libcst.List():
                 return all(self._reads(part, plain=plain) for part in _parts(node))
             case libcst.Dict(elements=items) if all(isinstance(item, libcst.DictElement) for item in items):
@@ -205,6 +206,17 @@ class _Code:
                 return self._calls(self._symbols.lookup(name, self._scope) or "", args, plain=plain)
         return isinstance(node, OF_PLAIN) and all(self._reads(part, plain=True) for part in _parts(node))
 
+    def _reads_variable(self, node: libcst.Name | libcst.Attribute, *, plain: bool) -> bool:
+        """Tell the same of a variable of a module: by its name, or as an attribute, whose value is not looked at."""
+        if isinstance(node, libcst.Attribute):
+            module = self._symbols.resolve(node.value, self._scope)
+            bindings = self._symbols.variable_bindings(self._symbols.resolve(node, self._scope))
+            is_variable = module in self._symbols.index.modules and bool(bindings)
+            return module in STATUS_CODES or (is_variable and not plain)
+        path = self._symbols.lookup(node.value, self._scope)  # none when it has several values
+        bindings = self._symbols.variable_bindings(path)
+        return bool(bindings) and all(map(_is_literal, bindings)) if plain else path is None or bool(bindings)
+
     def _calls(self, path: str, args: Sequence[libcst.Arg], *, plain: bool) -> bool:
         if path in PURE_BUILTINS:
             return self._takes(args, plain=True) and not self._purity.blocks(path)
@@ -216,6 +228,14 @@ class _Code:
 
     def _takes(self, args: Sequence[libcst.Arg], *, plain: bool = False) -> bool:
         return all(not arg.star and self._reads(arg.value, plain=plain) for arg in args)
+
+
+def _is_literal(binding: Binding) -> bool:
+    """Tell whether a variable gets a number or a text that is written out."""
+    value = binding.value if isinstance(binding, Assigned) else None
+    if isinstance(value, libcst.UnaryOperation):  # a number with a sign
+        value = value.expression
+    return isinstance(value, libcst.BaseNumber | libcst.SimpleString)
 
 
 def _parts(node: libcst.CSTNode) -> Iterator[libcst.BaseExpression]:

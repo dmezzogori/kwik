@@ -11,7 +11,8 @@ from .snippets import convert_files
 
 HEADER = (
     "import enum, functools, http, os, time\nfrom collections.abc import Iterable, Sequence\n"
-    "from dataclasses import dataclass\nfrom datetime import datetime, timedelta\nfrom decimal import Decimal\n"
+    "from dataclasses import dataclass\nfrom datetime import date, datetime, time as clock, timedelta, tzinfo\n"
+    "from decimal import Decimal\nfrom uuid import UUID\n"
     "from functools import partial\nfrom typing import Annotated, Any, Literal, Optional, Union\nimport requests\n"
     "from fastapi import Depends, FastAPI, HTTPException, Request, status\nfrom kwik.crud import crud_users\n"
     "from kwik.security import get_password_hash\nfrom pydantic import BaseModel\n"
@@ -166,6 +167,8 @@ PURE = [
     "return -x, not x, x and u, 1 if x else u, x in (1, 2), 0 < x <= 5",
     "return (x, 2)[0], 'abc'[x:], {1, x}, b'a' + bytes([x]), 'a' f'{x}'",
     "return MAX, ROWS, CURRENT",
+    "return min(x, MAX), f'{MAX}', x if x > MAX else -MAX",
+    "if x > MAX:\n        raise HTTPException(http.HTTPStatus.NOT_FOUND, f'over {MAX}')\n    return x",
     "return Decimal(x) * 2, str(timedelta(seconds=x))",
     "'''Say what it does.'''\n    a = b = x\n    c: int = a * 2\n    return f'{b}', c + a",
     "x = x + 1\n    return x * 2",
@@ -358,8 +361,9 @@ def test_what_is_not_proven_to_be_pure(tmp_path: Path, body: str) -> None:
     ("annotation", "expected"),
     [
         *((name, True) for name in ("int", "bool", "bytes", "str | None", "'float'", "int | 'str | None'")),
+        *((name, True) for name in ("datetime", "timedelta | None", "Decimal", "date", "clock", "UUID")),
         *((name, True) for name in ("Optional[int]", "Union[int, str]", "Annotated[int, Depends(other)]")),
-        *((name, False) for name in ("list[str]", "dict[str, list[int]]", "Color", "tuple[int, ...]", "datetime")),
+        *((name, False) for name in ("list[str]", "dict[str, list[int]]", "Color", "tuple[int, ...]", "tzinfo")),
         *((name, False) for name in ("Literal['a', 1]", "A", "A | None", "Point", "Computed", "Node", "set[Color]")),
         *(
             (name, False)
@@ -370,7 +374,7 @@ def test_what_is_not_proven_to_be_pure(tmp_path: Path, body: str) -> None:
     ],
 )
 def test_what_an_annotation_proves(tmp_path: Path, annotation: str, expected: bool) -> None:  # noqa: FBT001
-    """Numbers, texts and None are plain, also in a union; nothing else is."""
+    """Numbers, texts, times and None are plain, also in a union; nothing else is."""
     assert is_pure_body(tmp_path, "return f'{x}'", f"x: {annotation}") is expected
 
 
@@ -407,17 +411,28 @@ def test_attributes_that_depend_on_themselves(tmp_path: Path, value: str) -> Non
 
 
 @pytest.mark.parametrize(
-    ("value", "star", "expected"),
+    ("value", "module", "expected"),
     [
         ("abs(1)", "", True),
         ("abs(1)", "from vendor import *\n", False),
-        ("MAX + 1", "", False),
-        ("MAX + 1", "from vendor import *\n", False),
+        ("MAX + 1", "MAX = 1\n", True),
+        ("MAX + 1", "MAX: int = -1.5\n", True),
+        ("MAX + 'a'", "MAX = 'a'\n", True),
+        ("MAX + 1", "from app.limits import HIGH as MAX\n", True),
+        # it may be anything, or something else by then
+        ("MAX + 1", "MAX = 1\nfrom vendor import *\n", False),
+        ("MAX + 1", "MAX = other()\n", False),
+        ("MAX + 1", "MAX = [1]\n", False),
+        ("MAX + 1", "MAX = 1\nMAX = other()\n", False),
+        ("MAX + 1", "MAX = 1\nMAX += other()\n", False),
+        ("MAX + 1", "MAX = 1\ndef change(x):\n    global MAX\n    MAX = x\n", False),
+        ("MAX + 1", "MAX: int\n", False),
+        ("MAX + 1", "def MAX(): ...\n", False),
     ],
 )
-def test_a_name_of_the_module(tmp_path: Path, value: str, star: str, expected: bool) -> None:  # noqa: FBT001
-    """It may be anything after ``import *`` of a module that is not known; a variable may be anything anyway."""
-    symbols = build_with(tmp_path, f"MAX = 1\n{star}def f():\n    return {value}\n")
+def test_a_name_of_the_module(tmp_path: Path, value: str, module: str, expected: bool) -> None:  # noqa: FBT001
+    """One that only gets numbers or texts that are written out is plain; ``import *`` may give it another value."""
+    symbols = project(tmp_path, LIMITS | {"src/app/m.py": f"{module}def f():\n    return {value}\n"})
     assert is_pure(symbols.functions["app.m.f"], symbols, symbols.manifest, Config.load(tmp_path)) is expected
 
 
@@ -429,8 +444,8 @@ LIMITS = {
     ),
 }
 MODULES = (
-    "import app.limits\nimport starlette.status\nfrom app import limits\nfrom app import limits as lim\n"
-    "from fastapi import HTTPException, status\nfrom vendor import settings\n"
+    "import app.limits, http\nimport starlette.status\nfrom app import limits\nfrom app import limits as lim\n"
+    "from fastapi import HTTPException, status\nfrom http import HTTPStatus\nfrom vendor import settings\n"
 )
 
 
@@ -441,11 +456,13 @@ MODULES = (
         ("return limits.HIGH, [lim.HIGH], {'a': app.limits.HIGH}", True),
         ("return limits.LOW, limits.TWO", True),
         ("return limits.HIGH if x else limits.HIGH is x", True),
-        # it may be anything, as a name of the module itself
+        # it is not looked at, and may be anything
         ("return limits.HIGH + 1", False),
         ("return str(limits.HIGH)", False),
         ("raise HTTPException(limits.HIGH)", False),
+        ("return http.LIMIT", False),
         # the status codes are numbers
+        ("return http.HTTPStatus.OK + HTTPStatus.CREATED", True),
         ("return x + status.HTTP_200_OK, f'{starlette.status.HTTP_200_OK}'", True),
         (
             "if x < 0:\n        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='x')\n    return x",
@@ -465,7 +482,7 @@ MODULES = (
     ],
 )
 def test_an_attribute_of_a_module(tmp_path: Path, body: str, expected: bool) -> None:  # noqa: FBT001
-    """It is read as a name of the module is."""
+    """It may be given back or put into something, and nothing else is done with it."""
     symbols = project(tmp_path, LIMITS | {"src/app/m.py": f"{MODULES}def f(x: int):\n    {body}\n"})
     assert is_pure(symbols.functions["app.m.f"], symbols, symbols.manifest, Config.load(tmp_path)) is expected
 
