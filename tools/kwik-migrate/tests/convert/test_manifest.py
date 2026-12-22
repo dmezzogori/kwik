@@ -145,3 +145,18 @@ def test_invalid_table_rows_name_the_row(tmp_path: Path, text: str, message: str
     table = write(tmp_path / "table.toml", text)
     with pytest.raises(ValueError, match=message):
         Manifest.load(table)
+
+
+def test_the_packaged_table_is_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every load has tables of its own, so what one caller does to them does not reach another."""
+    first = Manifest.load()
+
+    def fail(*_: object, **__: object) -> str:
+        raise AssertionError
+
+    monkeypatch.setattr(Path, "read_text", fail)
+    second = Manifest.load()
+    assert second == first
+    for table in (second.symbols, second.protocols, second.fixtures, second.session_methods):
+        table.clear()
+    assert Manifest.load() == first

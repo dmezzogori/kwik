@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import tomllib
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -215,7 +216,19 @@ class Manifest:
             ValueError: If a file cannot be read, a row does not fit the schema, or a name or alias is given twice.
 
         """
-        path = PACKAGED_TABLE if path is None else path
+        table = _packaged() if path is None else cls._of(path)
+        symbols = dict(table.symbols)
+        for overlay in overlays:
+            extra = _read(overlay)
+            if extra.keys() - {"symbol"}:
+                msg = f"{overlay}: an overlay holds only [[symbol]] rows"
+                raise ValueError(msg)
+            _add_symbols(symbols, extra, overlay)
+        return cls(symbols, dict(table.protocols), dict(table.fixtures), dict(table.session_methods))
+
+    @classmethod
+    def _of(cls, path: Path) -> Manifest:
+        """Read the table at ``path``."""
         table = _read(path)
         if unknown := table.keys() - SCHEMAS.keys():
             msg = f"{path}: unknown section(s): {', '.join(sorted(unknown))}"
@@ -223,12 +236,6 @@ class Manifest:
 
         symbols: dict[str, Symbol] = {}
         _add_symbols(symbols, table, path)
-        for overlay in overlays:
-            extra = _read(overlay)
-            if extra.keys() - {"symbol"}:
-                msg = f"{overlay}: an overlay holds only [[symbol]] rows"
-                raise ValueError(msg)
-            _add_symbols(symbols, extra, overlay)
 
         protocols: dict[str, tuple[str, ...]] = {}
         for where, row in _rows(table, "protocol", path):
@@ -273,3 +280,9 @@ class Manifest:
         """Return whether calling ``name`` blocks the calling thread."""
         symbol = self.symbols.get(name)
         return symbol is not None and symbol.blocking
+
+
+@cache
+def _packaged() -> Manifest:
+    """Return the packaged table, which is read once: ``Manifest.load`` copies its sections, and rows cannot change."""
+    return Manifest._of(PACKAGED_TABLE)  # noqa: SLF001
