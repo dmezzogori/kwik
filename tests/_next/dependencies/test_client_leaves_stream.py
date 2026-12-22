@@ -32,6 +32,12 @@ if TYPE_CHECKING:
 
 STREAM_PATH = "/stream"
 SLOW_STATEMENT = "SELECT pg_sleep(30)"
+# The connection of a client that left is closed, but the server may go on with the statement, and a later test that
+# clones the database would be refused. This ends it, and waits for that for up to 10 seconds.
+END_SLOW_STATEMENT = text(
+    "SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity "
+    "WHERE datname = current_database() AND query = :statement"
+).bindparams(statement=SLOW_STATEMENT)
 LEFT_LINE = "Nothing was committed after the response"
 
 
@@ -117,6 +123,7 @@ async def test_client_that_leaves_during_a_statement_is_no_error(
         assert names == [kept]
     finally:
         async with create_async_session(engine) as cleanup:
+            await cleanup.execute(END_SLOW_STATEMENT)
             await cleanup.execute(delete(Role).where(Role.name.in_([kept, lost])))
             await cleanup.commit()
 
