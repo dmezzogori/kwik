@@ -41,6 +41,30 @@ def helper():
     pass
 """
 
+NESTED_TESTS = """
+if condition:
+    def test_if():
+        pass
+else:
+    def test_else():
+        pass
+
+try:
+    import thing
+except ImportError:
+    class TestFallback:
+        with context:
+            def test_with(self):
+                pass
+
+    def test_except():
+        pass
+finally:
+    if condition:
+        def test_finally():
+            pass
+"""
+
 COMPLETE_PORT = """
 async def test_top():
     pass
@@ -172,7 +196,6 @@ def test_all_passes_over_the_tests_of_the_swap(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("arguments", [[], ["--all"]])
 @pytest.mark.parametrize(
     ("entry", "problem"),
     [
@@ -185,13 +208,46 @@ def test_all_passes_over_the_tests_of_the_swap(tmp_path: Path) -> None:
         ('"tests/crud/test_x.py" = "ported anyway"', "is ported"),
     ],
 )
-def test_invalid_keep_entry_fails(tmp_path: Path, entry: str, problem: str, arguments: list[str]) -> None:
+def test_invalid_keep_entry_fails(tmp_path: Path, entry: str, problem: str) -> None:
     """A `[keep]` entry needs a reason and must name an existing 1.x test file without a port."""
     make_tree(tmp_path, COMPLETE_PORT, kept=entry + "\n")
-    result = run_check(tmp_path, *arguments)
+    result = run_check(tmp_path)
     assert result.returncode == FAILED
     assert "invalid [keep] entry" in result.stdout
     assert problem in result.stdout
+
+
+def test_a_removed_file_cannot_have_a_port(tmp_path: Path) -> None:
+    """A `[remove]` entry for a file with a port fails here already, not only at the swap."""
+    make_tree(tmp_path, COMPLETE_PORT, removed='"tests/crud/test_x.py" = "a reason"\n')
+    result = run_check(tmp_path)
+    assert result.returncode == FAILED
+    assert "invalid [remove] entry 'tests/crud/test_x.py': the file is ported" in result.stdout
+
+
+def test_files_with_the_other_name_pytest_collects_count(tmp_path: Path) -> None:
+    """A file `x_test.py` is a test file too: its port has to be complete, and with `--all` it needs one."""
+    make_tree(tmp_path, COMPLETE_PORT, kept=f'"{UNPORTED}" = "a reason"\n')
+    write(tmp_path / "tests" / "crud" / "ported_test.py", "def test_a():\n    pass\n")
+    write(tmp_path / "tests" / "_next" / "crud" / "ported_test.py", "")
+    write(tmp_path / "tests" / "crud" / "alone_test.py", "def test_a():\n    pass\n")
+    result = run_check(tmp_path, "--all")
+    assert result.returncode == FAILED
+    assert result.stdout.splitlines() == [
+        "not ported and not listed under [dropped]: tests/crud/ported_test.py::test_a",
+        "not ported and not listed under [remove] or [keep]: tests/crud/alone_test.py",
+    ]
+
+
+def test_tests_inside_other_statements_count(tmp_path: Path) -> None:
+    """A test that is defined under an `if`, a `try` or a `with` is one that the port needs, at any depth."""
+    make_tree(tmp_path, COMPLETE_PORT)
+    write(tmp_path / "tests" / "crud" / "test_nested.py", NESTED_TESTS)
+    write(tmp_path / "tests" / "_next" / "crud" / "test_nested.py", "def test_else():\n    pass\n")
+    result = run_check(tmp_path)
+    assert result.returncode == FAILED
+    nodes = [line.partition("::")[2] for line in result.stdout.splitlines()]
+    assert nodes == ["TestFallback::test_with", "test_except", "test_finally", "test_if"]
 
 
 def test_a_file_cannot_be_kept_and_removed(tmp_path: Path) -> None:

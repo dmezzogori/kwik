@@ -4,7 +4,8 @@ Tests for `scripts/swap_next.py`, which turns the tree into the 2.0 tree, and fo
 The 2.0 request stack is built in `kwik._next`, and its tests in `tests._next`, next to the 1.x code they replace. An
 import in them must mean the same before and after the swap: it may not import a 1.x module that a `_next` twin
 replaces at the swap (its own 1.x counterpart included), climb out of `_next` with a relative import, or name the
-`_next` package in a form the swap does not rewrite.
+`_next` package in a form the swap does not rewrite. Neither they nor the 1.x files that stay may import a file that
+the swap deletes.
 """
 
 from __future__ import annotations
@@ -19,15 +20,16 @@ import signal
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 import kwik
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
 ROOT = Path(__file__).resolve().parents[1]
 SWAP_SCRIPT = ROOT / "scripts" / "swap_next.py"
@@ -38,6 +40,11 @@ NEXT_TREES = ((Path("src", "kwik"), "kwik"), (Path("tests"), "tests"))
 NEXT_NAME = re.compile(rf"(?<!\w){NEXT}(?!\w)")
 # It finds out from its own module name whether the swap has been made.
 NEXT_AWARE_PLUGIN = "src/kwik/testing/plugin.py"
+# The tables of `DROPPED_TESTS.toml` that name what the swap deletes.
+REMOVAL_TABLES = ("remove", "remove_modules")
+# The 1.x modules that the swap leaves as they are although they import one that it replaces: the first makes the
+# default application, the second runs one, and the last imports a type only.
+MODULES_FOR_BOTH_VERSIONS = {"src/kwik/__main__.py", "src/kwik/applications/run.py", "src/kwik/crud/_query.py"}
 # Dropped at the swap, so its imports never run in the 2.0 tree.
 EXPAND_ONLY_CONFTEST = Path("tests", NEXT, "conftest.py")
 SWAPPED_IMPORTS = (
@@ -69,8 +76,11 @@ LOOP_SCOPE_LINE = 'asyncio_default_fixture_loop_scope = "session"'
 COPY_RUN_TIMEOUT_SECONDS = 900
 # How long a run that timed out may take to stop its workers and remove its containers before it is killed.
 CLEAN_UP_SECONDS = 60
+# How much of each output of a run that was given up is shown.
+NOTED_CHARACTERS = 4000
 # A run that times out takes the processes it started with it: a child that outlives it, and how long to wait.
 HUNG_CHILD_SECONDS = 60
+LAST_OUTPUT = "the-last-line"
 SHORT_TIMEOUT_SECONDS = 1
 REAP_SECONDS = 10
 POLL_SECONDS = 0.05
@@ -109,53 +119,91 @@ def file_module(path: Path, root: Path) -> str:
     raise ValueError(path)
 
 
+def removed_files(root: Path) -> list[Path]:
+    """Return the files that the removal tables of the tree at `root` list, relative to it."""
+    path = root / "tests" / NEXT / "DROPPED_TESTS.toml"
+    tables = tomllib.loads(path.read_text("utf-8")) if path.is_file() else {}
+    return [Path(key) for table in REMOVAL_TABLES for key in tables.get(table, {})]
+
+
+def imported_modules(node: ast.Import | ast.ImportFrom, package: str, root: Path) -> list[str]:
+    """Return the dotted names of the modules that one import statement of a module in `package` imports."""
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    base = node.module or ""
+    if node.level:
+        parts = package.split(".")
+        parts = parts[: len(parts) - node.level + 1]
+        base = ".".join([*parts, node.module] if node.module else parts)
+    submodules = [f"{base}.{alias.name}" for alias in node.names]
+    return [submodule if module_file(submodule, root) is not None else base for submodule in submodules]
+
+
 def import_problems(node: ast.Import | ast.ImportFrom, package: str, next_package: str, root: Path) -> list[str]:
     """Return what is wrong with one import statement of a module in `package`, inside `next_package`."""
-    if isinstance(node, ast.Import):
-        return [f"imports {name}, which {path.relative_to(root)} replaces" for name, path in twins(node, root)]
-    if node.level:
-        base_parts = package.split(".")[: len(package.split(".")) - node.level + 1]
-        base = ".".join([*base_parts, node.module] if node.module else base_parts)
-        if base != next_package and not base.startswith(f"{next_package}."):
-            return [f"relative import resolves to {base}, outside {next_package}"]
-        return []
+    modules = imported_modules(node, package, root)
+    if isinstance(node, ast.ImportFrom) and node.level:
+        return sorted(
+            {
+                f"relative import resolves to {module}, outside {next_package}"
+                for module in modules
+                if module != next_package and not module.startswith(f"{next_package}.")
+            }
+        )
     problems: list[str] = []
-    for alias in node.names:
-        if alias.name == NEXT:
+    for alias, module in zip(node.names, modules, strict=True):
+        if isinstance(node, ast.ImportFrom) and alias.name == NEXT:
             problems.append(f"imports {NEXT} from {node.module}; the swap rewrites only the dotted form")
             continue
-        submodule = f"{node.module}.{alias.name}"
-        imported = submodule if module_file(submodule, root) is not None else node.module or ""
-        replacement = twin(imported, root)
+        replacement = twin(module, root)
         if replacement is not None:
-            problems.append(f"imports {imported}, which {replacement.relative_to(root)} replaces")
+            problems.append(f"imports {module}, which {replacement.relative_to(root)} replaces")
     return problems
 
 
-def twins(node: ast.Import, root: Path) -> list[tuple[str, Path]]:
-    """Return each module `import a.b` names that a `_next` twin replaces, with the twin."""
-    return [(alias.name, path) for alias in node.names if (path := twin(alias.name, root)) is not None]
+def import_statements(path: Path, root: Path) -> list[tuple[ast.Import | ast.ImportFrom, str]]:
+    """Return each import statement of the module at `path`, at any depth, with the package the module is in."""
+    own = file_module(path, root)
+    package = own if path.name == "__init__.py" else own.rpartition(".")[0]
+    tree = ast.parse(path.read_text("utf-8"))
+    return [(node, package) for node in ast.walk(tree) if isinstance(node, ast.Import | ast.ImportFrom)]
+
+
+def staying_files(directory: Path, root: Path) -> list[Path]:
+    """Return the 1.x modules under `directory`, relative to `root`, that the swap neither replaces nor deletes."""
+    removed = {root / path for path in removed_files(root)}
+    return [
+        path
+        for path in sorted((root / directory).rglob("*.py"))
+        if NEXT not in path.relative_to(root).parts
+        and path not in removed
+        and twin(file_module(path, root), root) is None
+    ]
 
 
 def import_violations(root: Path) -> list[str]:
-    """Name each import in `kwik._next` and `tests._next` whose meaning the swap would change or break."""
+    """
+    Name each import that the swap would break or give another meaning.
+
+    In `kwik._next` and `tests._next` these are the imports of a module that the swap replaces, and those that it does
+    not rewrite. There and in the 1.x files that stay, these are also the imports of a file that the swap deletes.
+    """
+    removed = {file_module(root / path, root) for path in removed_files(root)}
     found: list[str] = []
     for directory, package in NEXT_TREES:
-        next_root = root / directory / NEXT
         next_package = f"{package}.{NEXT}"
-        if not next_root.is_dir():
-            continue
-        for path in sorted(next_root.rglob("*.py")):
+        next_files = sorted((root / directory / NEXT).rglob("*.py"))
+        for path in (*next_files, *staying_files(directory, root)):
             if path == root / EXPAND_ONLY_CONFTEST:
                 continue
-            own = file_module(path, root)
-            current = own if path.name == "__init__.py" else own.rpartition(".")[0]
-            for node in ast.walk(ast.parse(path.read_text("utf-8"))):
-                if isinstance(node, ast.Import | ast.ImportFrom):
-                    found.extend(
-                        f"{path.relative_to(root).as_posix()}:{node.lineno}: {problem}"
-                        for problem in import_problems(node, current, next_package, root)
-                    )
+            for node, current in import_statements(path, root):
+                problems = import_problems(node, current, next_package, root) if path in next_files else []
+                problems += [
+                    f"imports {module}, which the swap deletes"
+                    for module in imported_modules(node, current, root)
+                    if module in removed
+                ]
+                found.extend(f"{path.relative_to(root).as_posix()}:{node.lineno}: {problem}" for problem in problems)
     return found
 
 
@@ -218,8 +266,24 @@ def test_no_import_violations() -> None:
     assert import_violations(ROOT) == []
 
 
+def test_only_modules_made_for_both_versions_stay_and_use_a_replaced_one() -> None:
+    """
+    A 1.x module that stays and imports a replaced one works with the 2.0 one after the swap, so it is known here.
+
+    Any other was written for the 1.x one, and belongs in `[remove_modules]` or into `kwik._next`.
+    """
+    users = {
+        path.relative_to(ROOT).as_posix()
+        for path in staying_files(Path("src", "kwik"), ROOT)
+        for node, package in import_statements(path, ROOT)
+        if any(twin(module, ROOT) is not None for module in imported_modules(node, package, ROOT))
+    }
+
+    assert users == MODULES_FOR_BOTH_VERSIONS
+
+
 def test_import_check_finds_each_violation(tmp_path: Path) -> None:
-    """The check reports imports of replaced 1.x modules, relative imports out of `_next` and `_next` by name."""
+    """It reports imports of replaced and of deleted 1.x modules, relative ones out of `_next`, and `_next` itself."""
     kwik = tmp_path / "src" / "kwik"
     for module in ("__init__", "shared", "settings", "api/__init__", "crud/__init__", "crud/autocrud", "crud/_query"):
         write(kwik / f"{module}.py", "")
@@ -241,6 +305,16 @@ def test_import_check_finds_each_violation(tmp_path: Path) -> None:
     write(tests / NEXT / "conftest.py", "from tests import test_x\n")
     write(tests / NEXT / "test_x.py", "from ..shared import y\nfrom tests.shared import *\nfrom tests import test_x\n")
     write(tests / NEXT / "test_y.py", "from tests._next.support import x\nfrom . import test_x\n")
+    for path in (kwik / "old" / "seed.py", tests / "helpers.py"):
+        write(path, "")
+    write(kwik / NEXT / "late.py", "def f():\n    from kwik.old.seed import seed\n    import kwik.old.seed\n")
+    write(tests / NEXT / "test_z.py", "from kwik.old import seed\nfrom tests.helpers import h\n")
+    # Two 1.x files that stay, and two that the swap replaces and deletes.
+    for path in (kwik / "stays.py", kwik / "crud" / "autocrud.py", kwik / "old" / "seed.py"):
+        write(path, "from kwik.old import seed\n")
+    write(tests / "sub" / "__init__.py", "from ..helpers import h\n")
+    tables = '[remove]\n"tests/helpers.py" = "gone"\n\n[remove_modules]\n"src/kwik/old/seed.py" = "gone"\n'
+    write(tests / NEXT / "DROPPED_TESTS.toml", tables)
 
     assert import_violations(tmp_path) == [
         "src/kwik/_next/__init__.py:2: relative import resolves to kwik.settings, outside kwik._next",
@@ -250,9 +324,15 @@ def test_import_check_finds_each_violation(tmp_path: Path) -> None:
         "src/kwik/_next/crud/autocrud.py:1: imports kwik.crud.autocrud, which src/kwik/_next/crud/autocrud.py replaces",
         "src/kwik/_next/crud/users.py:1: imports kwik.crud.autocrud, which src/kwik/_next/crud/autocrud.py replaces",
         "src/kwik/_next/crud/users.py:2: imports kwik.crud.autocrud, which src/kwik/_next/crud/autocrud.py replaces",
+        "src/kwik/_next/late.py:2: imports kwik.old.seed, which the swap deletes",
+        "src/kwik/_next/late.py:3: imports kwik.old.seed, which the swap deletes",
         "src/kwik/_next/pkg/m.py:1: relative import resolves to kwik.shared, outside kwik._next",
+        "src/kwik/stays.py:1: imports kwik.old.seed, which the swap deletes",
         "tests/_next/test_x.py:1: relative import resolves to tests.shared, outside tests._next",
         "tests/_next/test_x.py:3: imports tests.test_x, which tests/_next/test_x.py replaces",
+        "tests/_next/test_z.py:1: imports kwik.old.seed, which the swap deletes",
+        "tests/_next/test_z.py:2: imports tests.helpers, which the swap deletes",
+        "tests/sub/__init__.py:1: imports tests.helpers, which the swap deletes",
     ]
 
 
@@ -301,14 +381,14 @@ def test_swapped_root_package(swapped: Path) -> None:
 
 
 def test_swapped_tree_has_nothing_of_the_expand_phase(swapped: Path) -> None:
-    """In a swapped copy no file but the plugin's names a `_next` package, and the modules 2.0 deletes are gone."""
-    from tests.test_api_table import DELETED_MODULES  # noqa: PLC0415 - that module is skipped where the tool is missing
-
+    """In a swapped copy no file but the plugin's names a `_next` package, and what the removal tables list is gone."""
+    removed = removed_files(ROOT)
     files = [path for directory, _ in NEXT_TREES for path in (swapped / directory).rglob("*") if path.is_file()]
     naming = {path.relative_to(swapped).as_posix() for path in files if NEXT_NAME.search(path.read_text("utf-8"))}
 
     assert naming == {NEXT_AWARE_PLUGIN}
-    assert [module for module in DELETED_MODULES if module_file(module, swapped) is not None] == []
+    assert removed
+    assert [path for path in removed if (swapped / path).exists()] == []
 
 
 def child_environment() -> dict[str, str]:
@@ -320,34 +400,53 @@ def child_environment() -> dict[str, str]:
     }
 
 
+@contextlib.contextmanager
+def interruptible_children() -> Generator[None, None, None]:
+    """Let the processes that the block starts be interrupted also when this one ignores SIGINT, which they inherit."""
+    # A shell without job control starts its background jobs so. A handler in Python is the default one in a child.
+    is_ignored = signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+    if is_ignored:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        if is_ignored:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
 def run_in_process_group(
     argv: list[str], *, environment: dict[str, str], timeout: float
 ) -> subprocess.CompletedProcess[str]:
     """
     Run `argv` in a process group of its own and return the result.
 
-    On a timeout the command is interrupted as by Ctrl-C, on which a pytest run tears its fixtures down and so removes
-    its containers. Then the whole group is killed, so a command that starts others, as `uv run` starts pytest, leaves
-    none behind, and the timeout is re-raised.
+    On a timeout, or any other exception here, the command is interrupted as by Ctrl-C, on which a pytest run tears
+    its fixtures down and so removes its containers. Then the whole group is killed, so a command that starts others,
+    as `uv run` starts pytest, leaves none behind. The exception is raised with the end of the output as a note.
     """
-    with subprocess.Popen(  # noqa: S603 - the argument list is this test's own
-        argv,
-        env=environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    ) as process:
+    with interruptible_children():
+        process = subprocess.Popen(  # noqa: S603 - the argument list is this test's own
+            argv,
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+    with process:
         try:
             stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            # Not the group: `uv run` passes the signal on, and pytest does not tear down when a second one comes.
-            process.send_signal(signal.SIGINT)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                process.communicate(timeout=CLEAN_UP_SECONDS)
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.communicate()
+        except BaseException as error:
+            try:
+                # Not the group: `uv run` passes the signal on, and pytest does not tear down when a second one comes.
+                process.send_signal(signal.SIGINT)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.communicate(timeout=CLEAN_UP_SECONDS)
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            for name, output in zip(("stdout", "stderr"), process.communicate(), strict=True):
+                error.add_note(f"The end of its {name}:\n{output[-NOTED_CHARACTERS:]}")
             raise
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
@@ -381,6 +480,14 @@ def process_is_running(pid: int) -> bool:
         # The process exists and belongs to another user.
         return True
     return not is_zombie(pid)
+
+
+def wait_until(condition: Callable[[], bool]) -> None:
+    """Return when `condition` holds; fail when it does not within `REAP_SECONDS`."""
+    deadline = time.monotonic() + REAP_SECONDS
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(POLL_SECONDS)
 
 
 def run_in_copy(copy: Path, *command: str) -> subprocess.CompletedProcess[str]:
@@ -429,10 +536,7 @@ def test_process_is_running_tells_a_live_process_from_a_dead_one() -> None:
             assert process_is_running(process.pid)
         finally:
             process.kill()
-        deadline = time.monotonic() + REAP_SECONDS
-        while time.monotonic() < deadline and not is_zombie(process.pid):
-            time.sleep(POLL_SECONDS)
-        assert is_zombie(process.pid)
+        wait_until(lambda: is_zombie(process.pid))
         assert not process_is_running(process.pid)
         process.wait()
     assert not process_is_running(process.pid)
@@ -446,20 +550,67 @@ def test_a_timed_out_run_leaves_no_process_behind(tmp_path: Path) -> None:
         run_in_process_group(["sh", "-c", script], environment=child_environment(), timeout=SHORT_TIMEOUT_SECONDS)
 
     child = int(pid_file.read_text("utf-8"))
-    deadline = time.monotonic() + REAP_SECONDS
-    while time.monotonic() < deadline and process_is_running(child):
-        time.sleep(POLL_SECONDS)
-    assert not process_is_running(child)
+    wait_until(lambda: not process_is_running(child))
 
 
-def test_a_timed_out_run_can_clean_up(tmp_path: Path) -> None:
-    """When a run times out, the command is interrupted before it is killed, so it can put away what it made."""
-    cleaned = tmp_path / "cleaned"
-    script = f"trap 'touch {cleaned}; exit' INT; sleep {HUNG_CHILD_SECONDS} >/dev/null 2>&1 & wait"
-    with pytest.raises(subprocess.TimeoutExpired):
-        run_in_process_group(["sh", "-c", script], environment=child_environment(), timeout=SHORT_TIMEOUT_SECONDS)
+@pytest.fixture(params=[signal.SIG_IGN, signal.default_int_handler], ids=["ignored", "handled"])
+def own_sigint_handler(request: pytest.FixtureRequest) -> Generator[Any, None, None]:
+    """Return the handler of SIGINT in this process, one after the other: a background job of a shell ignores it."""
+    previous = signal.signal(signal.SIGINT, request.param)
+    try:
+        yield request.param
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
-    assert cleaned.exists()
+
+def script_that_cleans_up(directory: Path) -> list[str]:
+    """
+    Return a command that hangs with a child of its own, and creates `directory / "cleaned"` when it is interrupted.
+
+    Once it hangs, `directory / "child.pid"` names the child.
+    """
+    script = (
+        f"trap 'touch {directory}/cleaned; exit' INT; echo {LAST_OUTPUT}; "
+        f"sleep {HUNG_CHILD_SECONDS} >/dev/null 2>&1 & echo $! > {directory}/new.pid; "
+        f"mv {directory}/new.pid {directory}/child.pid; wait"
+    )
+    return ["sh", "-c", script]
+
+
+def test_a_timed_out_run_can_clean_up(tmp_path: Path, own_sigint_handler: object) -> None:
+    """A run that times out is interrupted before it is killed, so it can put away what it made; its output is kept."""
+    with pytest.raises(subprocess.TimeoutExpired) as raised:
+        run_in_process_group(
+            script_that_cleans_up(tmp_path), environment=child_environment(), timeout=SHORT_TIMEOUT_SECONDS
+        )
+
+    assert (tmp_path / "cleaned").exists()
+    assert LAST_OUTPUT in "".join(raised.value.__notes__)
+    assert signal.getsignal(signal.SIGINT) is own_sigint_handler
+
+
+def test_a_run_that_is_interrupted_with_the_tests_can_clean_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When this process gives up on a run, as at Ctrl-C, the run can clean up as well, and leaves no process behind."""
+    communicate = subprocess.Popen.communicate
+    pid_file = tmp_path / "child.pid"
+    interruptions = [KeyboardInterrupt()]
+
+    def interrupt_once(process: subprocess.Popen[str], *args: Any, **kwargs: Any) -> tuple[str, str]:  # noqa: ANN401 - as `communicate`
+        if interruptions:
+            wait_until(pid_file.exists)
+            raise interruptions.pop()
+        return communicate(process, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupt_once)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_in_process_group(
+            script_that_cleans_up(tmp_path), environment=child_environment(), timeout=HUNG_CHILD_SECONDS
+        )
+
+    assert (tmp_path / "cleaned").exists()
+    child = int(pid_file.read_text("utf-8"))
+    wait_until(lambda: not process_is_running(child))
 
 
 def test_child_environment_drops_the_run_variables(monkeypatch: pytest.MonkeyPatch) -> None:

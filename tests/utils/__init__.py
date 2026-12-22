@@ -1,10 +1,1 @@
-"""Test utilities for the kwik framework tests."""
-
-from __future__ import annotations
-
-# Import utilities that remain in tests/utils/
-from .helpers import create_test_user
-
-__all__ = [
-    "create_test_user",
-]
+"""Tests for the utilities of `kwik.utils`."""

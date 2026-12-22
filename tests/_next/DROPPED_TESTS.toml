@@ -19,9 +19,7 @@
 "tests/testing/test_client_auth.py::TestPasswordFormFallback::test_regular_user_specific_password" = "the password-form login of IdentityAwareTestClient is removed in 2.0, and with it the guessed passwords"
 
 [remove]
-"tests/examples/__init__.py" = "the package has never held a test"
 "tests/testing/test_worker_client.py" = "WorkerClient and its registry are removed in 2.0; test_app_client.py has the tests of what replaces them, the threads and tasks left by a lifespan included"
-"tests/utils/helpers.py" = "create_test_user is used by no test, and calls Scenario.build, a coroutine function in 2.0, without await"
 
 [remove_modules]
 "src/kwik/testing/_seed_sync.py" = "the synchronous seed of the 1.x fixtures; it calls the CRUD classes without await, and the 2.0 seed is kwik.testing.seed"

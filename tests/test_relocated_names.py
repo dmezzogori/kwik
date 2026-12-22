@@ -22,7 +22,7 @@ import kwik.testing.fixtures
 from kwik import _security_core
 
 # The names the former modules re-export in 1.x and keep re-exporting in 2.0. The fixtures package's
-# `seed_admin_user` is left out: in 2.0 that name is a coroutine, and the sync seed stays in `_seed_sync`.
+# `seed_admin_user` is left out: 2.0 has a coroutine function of that name, and no shared module with a sync one.
 MOVED_NAMES = {
     kwik.applications._time_zone: {
         kwik.applications.kwik: (
