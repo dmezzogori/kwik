@@ -220,6 +220,16 @@ class Facts:
                 self.await_kwik.append(use.holder)
             elif use.kind == "loop":
                 self.starts_loop.add(use.holder)
+        self.await_kwik += self._left_in_tasks()
+
+    def _left_in_tasks(self) -> Iterator[str]:
+        """
+        Yield the functions in a task that is split now that call what an earlier run made a coroutine.
+
+        That run left the task with all that is in it; otherwise it would have converted them with what they call.
+        """
+        for target in sorted(self.asynchronous & self.callers.keys()):
+            yield from filter(self._is_in_split_task, self.callers[target])
 
     @cached_property
     def references(self) -> References:
@@ -340,8 +350,12 @@ class Facts:
         ``converted`` function, or a task of Celery that is split. An earlier run may have converted what they call.
         Code that is ``async def`` already is taken as it is, and so are the other tasks, ``in_task``.
         """
-        is_code_converted = use.holder in converted or use.holder in self.split_tasks
+        is_code_converted = use.holder in converted or self._is_in_split_task(use.holder)
         return use.target in converted or (is_code_converted and use.target in self.asynchronous)
+
+    def _is_in_split_task(self, name: str) -> bool:
+        """Tell whether a function is a task that is split, or in one: both are a part of the code that is converted."""
+        return name.partition(f".{LOCALS}.")[0] in self.split_tasks
 
     @cached_property
     def _awaitable(self) -> dict[libcst.CSTNode, Use]:

@@ -213,7 +213,8 @@ def _obstacle(
     Return why the body of a task cannot run in an event loop of its own: it, or what it calls, needs another one.
 
     ``edges`` has the calls of each function in its own thread, and ``starting`` the functions that start an event
-    loop, with the reason.
+    loop, with the reason. What may take the place of a function that is called counts like the function: an override,
+    and the wrapper of a decorator.
     """
     functions = around.symbols.functions
     own = [task.name, *(name for name in functions if name.startswith(f"{task.name}.{LOCALS}."))]
@@ -233,6 +234,8 @@ def _obstacle(
                 variable = next((variable for _, variable in around.shared_by(functions[name])), None)
                 reason, fix = None if variable is None else SHARES.format(variable), SHARE_BY_HAND
                 following += [(edge.callee, first) for edge in edges.get(name, ())]
+                others = (*around.graph.overrides.get(name, ()), *around.graph.wrappers.get(name, ()))
+                following += [(other, first) for other in others]
             if reason is not None:
                 return Problem("CV042", CallSite(first.module, *astuple(first.span)), THROUGH.format(name, reason), fix)
         level = following

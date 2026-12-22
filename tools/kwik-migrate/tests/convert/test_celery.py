@@ -1049,6 +1049,27 @@ LEFT = {
             ("lambda: create_session(shared)", "Repo().load()", "uses `app.tasks.shared`"),
         )
     },
+    **{
+        f"calls what may be another function: {other}": (
+            (
+                "import asyncio\nfrom sqlalchemy.orm import Session\nshared = create_engine(make_settings())\n"
+                "def around(function):\n    def wrapper(*args):\n        with shared.connect() as c:\n"
+                "            c.scalar(1)\n        return function(*args)\n    return wrapper\n"
+                "class Base:\n    def run(self): ...\n"
+                "class Left(Base):\n    def run(self):\n        asyncio.run(log())\n"
+                "class Right(Base):\n    def run(self):\n        create_session(shared).flush()\n"
+                "def pick(n) -> Base: ...\n@around\ndef go(): ...\n"
+                f"{TASK}        {call}\n"
+            ).replace(f"class {left_out}(Base)", f"class {left_out}"),
+            "CV042",
+            f"it calls `app.tasks.{why}",
+        )
+        for other, call, left_out, why in (
+            ("a method that starts a loop", "pick(x).run()", "Right", "Left.run`, which starts an event loop"),
+            ("a method with the engine", "pick(x).run()", "Left", "Right.run`, which uses `app.tasks.shared`"),
+            ("a wrapper", "go()", "Left", "around.<locals>.wrapper`, which uses `app.tasks.shared`"),
+        )
+    },
     "calls a function that makes an object with such a default": (
         (
             f"{DATACLASSES}shared = create_engine(make_settings())\n@dataclass\nclass Repo:\n"

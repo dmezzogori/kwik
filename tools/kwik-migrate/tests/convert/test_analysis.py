@@ -973,6 +973,26 @@ def test_a_task_of_a_supported_shape(tmp_path: Path) -> None:
     }
 
 
+def test_a_function_beside_a_task_that_calls_what_is_async_already(tmp_path: Path) -> None:
+    """Only one in the task is converted for it, and no other one there: the earlier run left the whole task."""
+    note, go = ADD.replace("def add", "def note"), "def go():\n            note(s)\n        go()\n"
+    beside = f"def beside(s: Session):\n    if s:\n        {go}"
+    other = "def other():\n            return plain()\n        other()\n"
+    source = f"{HEADER}{note}def plain():\n    return 1\n{KEEP}        {go}        {other}{beside}"
+    a = analyse_(tmp_path, project(tmp_path, WITH_RUNNER | {"src/app/m.py": source}))
+    assert names(a) == {"load", "keep.<locals>.go"}
+    assert awaited(a) == [KWIK, "s.flush()", "note(s)", "go()"]
+
+
+def test_a_generator_in_a_function_of_a_task(tmp_path: Path) -> None:
+    """What an earlier run converted is reported there as in the task itself, since nothing can await it."""
+    lazy = "def lazy():\n            return list(note(s) for _ in 'ab')\n        lazy()\n"
+    source = f"{HEADER}{ADD.replace('def add', 'def note')}{KEEP}        {lazy}"
+    a = analyse_(tmp_path, project(tmp_path, WITH_RUNNER | {"src/app/m.py": source}))
+    check_invariants(a)
+    assert ("note(s)", "CV034") in blocked(a)
+
+
 def test_a_task_that_calls_what_is_async_already(tmp_path: Path) -> None:
     """An earlier run converted it, as it does before there is a runner for the tasks."""
     files = {"src/app/m.py": f"{HEADER}{ADD.replace('def add', 'def note')}{KEEP}        note(s)\n"}

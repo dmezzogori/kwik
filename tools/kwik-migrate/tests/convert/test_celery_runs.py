@@ -421,6 +421,17 @@ AGAIN = {
         {TASKS: ADDS, JOBS: "", "pyproject.toml": ""},
         {JOBS: ("", SUPPORT[JOBS]), "pyproject.toml": ("", SUPPORT["pyproject.toml"])},
     ),
+    "a runner is made for a task with a function in it": (
+        {
+            TASKS: (
+                f"from app.books import add\n{OWN}        def go(n):\n            add(db, n)\n            return n\n"
+                "        def all_of(names):\n            return [go(name) for name in names]\n        log(all_of(x))\n"
+            ),
+            JOBS: "",
+            "pyproject.toml": "",
+        },
+        {JOBS: ("", SUPPORT[JOBS]), "pyproject.toml": ("", SUPPORT["pyproject.toml"])},
+    ),
     "a runner is written so that it can be read": (
         {TASKS: ADDS, JOBS: SUPPORT[JOBS].replace("(make_settings)", "(lambda: make_settings(*()))")},
         {JOBS: ("lambda: make_settings(*())", "make_settings")},
