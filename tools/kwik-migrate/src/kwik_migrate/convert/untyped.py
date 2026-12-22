@@ -203,6 +203,7 @@ class UntypedReader:
         for site in (*self._calls.get(scope, ()), *self._handed.get(scope, ())):
             if only is not None and site.node not in only:
                 continue
+            yield from ((site, *handler) for handler in self._handler_of(site.node, scope, given))
             call = call_in_thread(site.node, scope, self._symbols) or site.node
             for function, passing in self._run_by(call, self._callees.get(site.node, ())):
                 values = self._symbols.origins.passed(function, passing, scope, given)
@@ -211,6 +212,16 @@ class UntypedReader:
                 # A function in this one sees its variables, whatever it is given.
                 if kept or function.enclosing is scope:
                     yield site, function, kept
+
+    def _handler_of(self, call: libcst.Call, scope: Scope, given: Given) -> Iterator[tuple[RawFunction, Given]]:
+        """Yield the method ``x.write`` in ``event.listen(target, "...", x.write)``, with ``x`` as its object."""
+        is_listener = self._symbols.resolve(call.func, scope) == names.EVENT_LISTEN
+        handler = argument(call, 2, "fn") if is_listener else None
+        if isinstance(handler, libcst.Attribute):
+            holder = self._bare(self._symbols.origins.value_for(handler.value, scope, given), scope)
+            for function in self._symbols.definitions_behind(handler, scope) if holder != PLAIN else ():
+                if function.scope.self_name is not None:
+                    yield function, ((function.scope.self_name, holder),)
 
     def _run_by(self, call: libcst.Call, callees: Iterable[str]) -> Iterator[tuple[RawFunction, libcst.Call]]:
         """

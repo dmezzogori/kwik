@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import builtins
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from kwik_migrate.convert.manifest import Manifest
-    from kwik_migrate.convert.scopes import Binding, ModuleScopes, ParameterKind, RawFunction, Scope
+    from kwik_migrate.convert.scopes import Binding, Derived, ModuleScopes, ParameterKind, RawFunction, Scope
 
 UNKNOWN = "<unknown>"
 """Stands for a base class or a decorator that cannot be named."""
@@ -527,6 +528,20 @@ class Inference:
         """Return the bindings of a module or class variable of the project, none for any other name."""
         variable = self._variable(name or "")
         return [] if variable is None else variable[0].bindings[variable[1]]
+
+    def added_to(self, name: str) -> Sequence[Derived]:
+        """Return what code anywhere adds to the container that a module or class variable of the project stands for."""
+        return self._added.get(name, ())
+
+    @cached_property
+    def _added(self) -> dict[str, list[Derived]]:
+        found: dict[str, list[Derived]] = {}
+        classes = (cls.scope for cls in self._raw_classes.values())
+        for scope in (*self.module_scopes.values(), *classes, *self.raw_functions):
+            for name, added in scope.added.items():
+                if (target := self.lookup(name, scope)) is not None:  # no variable of a function
+                    found.setdefault(target, []).extend(added)
+        return found
 
     def bindings_of(self, name: str, scope: Scope) -> tuple[Scope, Sequence[Binding]] | None:
         """Return the scope whose binding of ``name`` the code of ``scope`` sees, with its bindings of the name."""

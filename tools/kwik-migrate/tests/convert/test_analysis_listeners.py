@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from kwik_migrate.convert.analysis import Analysis
+from kwik_migrate.convert.findings import OF_HANDLER
 
 from .conftest import analyse_
 from .snippets import ROUTE, blocked, copy_converted, source_analysis, text_at
@@ -237,6 +238,68 @@ def test_a_handler_that_uses_the_session_around_it(tmp_path: Path, source: str, 
     assert (text_at(a, item.site), item.code) == (call, "CV030")
     assert item.fix is not None
     assert "`s`" in item.fix
+
+
+def audit(parameter: str, target: str, handler: str, write: str = "...") -> str:
+    """Return a class whose object keeps what it gets, and calls its method ``fire`` before each commit."""
+    name = parameter.partition(":")[0]
+    return (
+        f"class Audit:\n    def __init__(self, {parameter}):\n        self.{name} = {name}\n"
+        f"        event.listen({target}, 'before_commit', self.fire)\n    def fire(self, s):\n        {handler}\n"
+        f"    def write(self, n=1):\n        {write}\n"
+    )
+
+
+OWN, OF_CONTEXT = "self.session.execute(1)", "self.ctx.session.execute(1)"
+ADD = "def add(db: Session):\n    db.execute(1)\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "given", "call"),
+    [
+        # a method that the handler calls uses the session, also through another one
+        (audit("session: Session", "session", "self.write()", OWN), "session", OWN),
+        (
+            f"{audit('session: Session', 'session', 'self.write()', 'self.n()')}    def n(self):\n        {OWN}\n",
+            "session",
+            OWN,
+        ),
+        # nothing but the call says what the object has
+        (audit("session", "session", OWN), "session", OWN),
+        (audit("session", "session", "self.write()", OWN), "session", OWN),
+        # the session is that of another object
+        (audit("ctx: Context", "ctx.session", OF_CONTEXT), "ctx", OF_CONTEXT),
+        (audit("ctx: Context", "ctx.session", "self.write()", OF_CONTEXT), "ctx", OF_CONTEXT),
+        # another function gets it
+        (f"{ADD}{audit('session: Session', 'session', 'add(self.session)')}", "session", "add(self.session)"),
+    ],
+)
+def test_a_handler_whose_object_has_the_session(tmp_path: Path, source: str, given: str, call: str) -> None:
+    """One finding where it is used says to use the one that SQLAlchemy gives the handler."""
+    a = source_analysis(tmp_path, f"{source}{ROUTE}Audit({given})\n    session.commit()\n")
+    [item] = a.blocked
+    assert (text_at(a, item.site), item.code, item.reason) == (call, "CV030", OF_HANDLER)
+    assert item.fix is not None
+    assert "`s`" in item.fix
+
+
+def test_a_handler_that_starts_a_coroutine(tmp_path: Path) -> None:
+    """What a method awaits already is no matter of the handler that calls it."""
+    source = audit("session: Session", "session", "asyncio.create_task(self.write())", f"await {OWN}")
+    source = source.replace("def write", "async def write")
+    a = source_analysis(tmp_path, f"{source}{ROUTE}Audit(session)\n    session.commit()\n")
+    assert OWN not in [text for text, _ in blocked(a)]
+
+
+@pytest.mark.parametrize(
+    ("use", "given"),
+    [("s.execute(1)", "session"), ("self.write(s)", "session"), ("self.write(self.session)", "Session(eng)")],
+)
+def test_a_handler_whose_object_is_right(tmp_path: Path, use: str, given: str) -> None:
+    """It uses the session of the event, also through another method, or its object has a sync one."""
+    source = audit("session", "session", use, "n.execute(1)")
+    a = source_analysis(tmp_path, f"{source}{ROUTE}Audit({given})\n    session.commit()\n")
+    assert blocked(a) == []
 
 
 def test_a_handler_that_follows_the_finding_for_a_coroutine(tmp_path: Path) -> None:

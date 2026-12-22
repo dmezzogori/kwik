@@ -401,6 +401,200 @@ def test_a_test_that_gives_a_factory_a_sync_engine(tmp_path: Path) -> None:
     assert_nothing_left(a)
 
 
+# -- factories in a table that functions fill --------------------------------------------------------------------
+
+ENGINE_FOR = "def engine_for(kind):\n    if kind not in ENGINES:\n        ENGINES[kind] = create_engine(kind)\n"
+IN_ENGINES = f"{ROUTE}with create_session(engine_for('a')) as s:\n        return s.scalar(1)\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"ENGINES = {{}}\n{ENGINE_FOR}    return ENGINES[kind]\n{IN_ENGINES}",
+        f"ENGINES: dict[str, Engine] = {{}}\n{ENGINE_FOR}    return ENGINES[kind]\n{IN_ENGINES}",
+        f"ENGINES = {{}}\n{ENGINE_FOR}    return ENGINES.get(kind)\n{IN_ENGINES}",
+        f"ENGINES = dict()\n{ENGINE_FOR}    return ENGINES[kind]\n{IN_ENGINES}",
+        f"ENGINES = {{}}\ndef engine_for(kind):\n    return ENGINES.setdefault(kind, create_engine(2))\n{IN_ENGINES}",
+        f"ENGINES = {{}}\nENGINES[1] = create_engine(2)\ndef engine_for(kind):\n    return ENGINES[1]\n{IN_ENGINES}",
+        (
+            "ENGINES = []\ndef engine_for(kind):\n    ENGINES.append(create_engine(2))\n    return ENGINES[0]\n"
+            f"{IN_ENGINES}"
+        ),
+    ],
+)
+def test_the_engines_that_a_module_keeps(tmp_path: Path, source: str) -> None:
+    """Each of them becomes async, wherever the code is that adds it."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}")
+    changed = converted(a).partition("engine = create_engine(1)\n")[2]  # nothing uses that one
+    assert "async with create_async_session(engine_for('a')) as s:\n        return await s.scalar(1)" in changed
+    assert "create_engine(" not in changed
+    assert codes(a) == []
+
+
+@pytest.mark.parametrize("made", ["create_session_factory(engine)", "create_session_factory(create_engine(2))"])
+def test_the_session_factories_that_a_module_keeps(tmp_path: Path, made: str) -> None:
+    """The sessions that they make are entered and awaited."""
+    source = f"MADE = {{}}\ndef factory_for(kind):\n    return MADE.setdefault(kind, {made})\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}{ROUTE}with factory_for('a')() as s:\n        s.commit()\n")
+    changed = converted(a)
+    assert "async with factory_for('a')() as s:\n        await s.commit()" in changed
+    assert "setdefault(kind, create_async_session_factory(" in changed
+    assert codes(a) == []
+
+
+@pytest.mark.parametrize("made", ["ENGINES['a'] = create_engine(2)", "ENGINES.update({'a': create_engine(2)})"])
+def test_a_function_that_only_fills_the_table(tmp_path: Path, made: str) -> None:
+    """The entry is the one of a function that makes the engine for a ``global`` variable, also in another module."""
+    source = f"ENGINES = {{}}\ndef engine_for(kind):\n    return ENGINES[kind]\n{IN_ENGINES}"
+    fill = f"from app.m import ENGINES\ndef fill():\n    {made}\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}", other=fill)
+    [entry] = a.entries
+    assert (entry.code, entry.path.name) == ("CV022", "other.py")
+    assert "`kwik.database.create_engine`" in entry.message
+
+
+@pytest.mark.parametrize(
+    ("added", "is_converted"),
+    [
+        ("ENGINES['old'] = eng", False),
+        ("from app.m import ENGINES as all_\n    all_['old'] = eng", False),
+        ("ENGINES = {}\n    ENGINES['old'] = eng", True),
+    ],
+)
+def test_a_table_with_a_sync_engine(tmp_path: Path, added: str, *, is_converted: bool) -> None:
+    """The route may get that one, so all stays as it was; a variable of the function is another table."""
+    source = f"ENGINES = {{}}\n{ENGINE_FOR}    return ENGINES[kind]\ndef other():\n    {added}\n{IN_ENGINES}"
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}")
+    assert ("route" in names(a), blocked(a)) == (is_converted, [])
+
+
+KEEPS = (
+    "class Engines:\n    def __init__(self):\n        self._made = {{}}\n    def of(self, kind):\n"
+    "        if kind not in self._made:\n            {}\n        return self._made[kind]\nengines = Engines()\n"
+)
+OF_ENGINES = f"{ROUTE}with create_session(engines.of('a')) as s:\n        return s.scalar(1)\n"
+
+
+NEEDS_ENGINE = "it needs an async engine"
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        "self._made[kind] = create_engine(2)",
+        "self._made.setdefault(kind, create_engine(2))",
+        "one = create_engine(2)\n            self._made[kind] = one",
+        "self._made.update({kind: create_engine(2)})",
+    ],
+)
+def test_the_engines_that_an_object_keeps(tmp_path: Path, added: str) -> None:
+    """They are not followed, so one entry where they are made names what has to be called instead."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{KEEPS.format(added)}{OF_ENGINES}")
+    assert blocked(a) == [("create_engine(2)", "CV011")]
+    [entry] = a.entries
+    assert "`self._made`" in entry.message
+    assert "call `kwik.database.create_async_engine`" in entry.fix
+    assert NEEDS_ENGINE not in entry.fix
+
+
+def test_the_engines_that_a_constructor_keeps(tmp_path: Path) -> None:
+    """It does not run in the event loop, and a method that does takes them out."""
+    made = "self._made = {}\n        self._made['a'] = create_engine(2)"
+    source = KEEPS.format("pass").replace("self._made = {}", made)
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}{OF_ENGINES}")
+    assert blocked(a) == [("create_engine(2)", "CV011")]
+
+
+def test_the_session_factories_that_an_object_keeps(tmp_path: Path) -> None:
+    """The one entry is at the outer call, which cannot be async with a sync engine."""
+    keeps = KEEPS.format("self._made[kind] = create_session_factory(create_engine(2))")
+    a = source_analysis(tmp_path, f"{IMPORTS}{keeps}{ROUTE}engines.of('a')\n    session.flush()\n")
+    assert blocked(a) == [("create_session_factory(create_engine(2))", "CV011")]
+    assert "call `kwik.database.create_async_session_factory`" in a.entries[0].fix
+    assert a.entries[0].fix.endswith(NEEDS_ENGINE)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"{KEEPS.format('self._made[kind] = create_engine(2)')}def script():\n    return engines.of('a')\n{USED}",
+        f"{KEEPS.format('self._made[kind] = eng')}{ROUTE}return session.scalar(engines.of('a').name)\n",
+        # The function gives it back too, and so it is followed.
+        (
+            "class Engines:\n    def __init__(self):\n        self._made = {}\n    def of(self, kind):\n"
+            "        one = self._made.get(kind)\n        if one is None:\n            one = create_engine(2)\n"
+            f"            self._made[kind] = one\n        return one\nengines = Engines()\n{OF_ENGINES}"
+        ),
+    ],
+)
+def test_an_object_whose_engines_are_right(tmp_path: Path, source: str) -> None:
+    """Only sync code uses them, they are none of kwik, or they become async."""
+    assert blocked(source_analysis(tmp_path, f"{IMPORTS}{source}")) == []
+
+
+def test_an_object_that_keeps_what_it_reads(tmp_path: Path) -> None:
+    """It has data in it and no session, which has its own finding where it is used."""
+    made = "self._made = {}\n        self._made['a'] = made(create_session(engine))"
+    source = f"{KEEPS.format('pass').replace('self._made = {}', made)}{ROUTE}engines.of('a')\n    session.flush()\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}")
+    assert "CV011" not in {code for _, code in blocked(a)}
+
+
+# -- a factory of kwik that is a value ---------------------------------------------------------------------------
+
+NEW = "Callable[[Engine], Session]"
+TAKES = (
+    f"class Db:\n    def __init__(self, new: {NEW}):\n        self.new = new\n"
+    "    def go(self):\n        with self.new(engine) as s:\n            s.commit()\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("source", "line"),
+    [
+        (f"def go(new: {NEW} = create_session):\n    new(engine).commit()\n{ROUTE}go()\n", "def go(new: "),
+        (f"def go(*, new=create_session):\n    new(engine).commit()\n{ROUTE}go()\n", "def go(*, "),
+        (f"@dataclass\nclass Db:\n    new: {NEW} = create_session\n{ROUTE}Db().new(engine).commit()\n", "    new: "),
+        (f"{TAKES}{ROUTE}Db(create_session).go()\n", "    Db("),
+        (f"{TAKES}{ROUTE}Db(new=ctx.state or create_session).go()\n", "    Db("),
+        (f"{TAKES}db = Db(create_session)\n{ROUTE}db.go()\n", "db = "),
+        (f"def go(new):\n    new(engine).commit()\n{ROUTE}go(create_session)\n", "    go("),
+        (f"{ROUTE}anyio.to_thread.run_sync(create_session, engine)\n", "    anyio."),
+    ],
+)
+def test_a_factory_that_is_a_value(tmp_path: Path, source: str, line: str) -> None:
+    """Only its calls change, so one entry says what to give in its place."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}    create_session(engine).flush()\n")
+    [entry] = [entry for entry in a.entries if "create_session" in entry.message]
+    assert entry.code == "CV011"
+    assert f"{HEADER}{IMPORTS}{source}".splitlines()[entry.line - 1].startswith(line)
+    assert "give `kwik.database.create_async_session`" in entry.fix
+    assert entry.fix.endswith(NEEDS_ENGINE)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"make = partial(create_session, engine)\n{ROUTE}make().commit()\n    ",
+        f"{ROUTE}make = create_session\n    make(engine).commit()\n    ",
+        f"{ROUTE}print(callable(create_session), isinstance(create_session, type))\n    ",
+        f"{TAKES}class Own(Hook):\n    def fire(self):\n        Db(create_session)\n{ROUTE}",
+        f"class Own(Hook):\n    def fire(self, new=create_session):\n        new(eng).commit()\n{ROUTE}",
+    ],
+)
+def test_a_factory_that_is_no_value(tmp_path: Path, source: str) -> None:
+    """It is rewritten where it is called, or nothing calls it, or it is in code that stays sync."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}create_session(engine).flush()\n")
+    assert [entry for entry in a.entries if "create_session" in entry.message] == []
+
+
+def test_a_factory_that_is_a_value_in_a_project_that_stays_sync(tmp_path: Path) -> None:
+    """Nothing changes there, so there is nothing to give in its place."""
+    source = f"{TAKES}def script():\n    Db(create_session).go()\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}", kept=f"from app.m import Db\nDb(create_session)\n{USED}")
+    assert codes(a) == []
+
+
 # -- models that get sessions of both kinds --------------------------------------------------------------------
 
 MODEL = (

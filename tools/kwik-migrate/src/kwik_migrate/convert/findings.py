@@ -2,25 +2,30 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import libcst
 from libcst import matchers
 from libcst.metadata import PositionProvider
 
+from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
+from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.roots import LAMBDA
+from kwik_migrate.convert.symbols import ClassInfo
 from kwik_migrate.convert.uses import code_of
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from libcst.metadata import MetadataWrapper
 
     from kwik_migrate.convert.analysis import Blocked
     from kwik_migrate.convert.fixpoint import Facts, Stay
     from kwik_migrate.convert.roots import Unfollowed
-    from kwik_migrate.convert.symbols import SymbolIndex
+    from kwik_migrate.convert.sites import Site
+    from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
     from kwik_migrate.convert.uses import CallSite, Part
     from kwik_migrate.report import Entry
 
@@ -151,6 +156,9 @@ AWAIT_BELOW = "make `{}` an `async def` wrapper that awaits it, chosen with `ins
 UNFIT = "give it another name, or make it a coroutine"
 SPLIT_FACTORY = "make a sync one of its own for the code that stays sync"
 BRIDGE = "run the coroutine through `kwik.bridge`, or keep a sync version of what it needs"
+KEPT_IN_ATTRIBUTE = "`{}` makes a sync object for `{}`, and what code takes out of that is not followed"
+GIVEN_AWAY = "`{}` is given to other code here: only its calls change, so it goes on making sync objects"
+IN_ITS_PLACE = "{} `{}` in its place where async code uses what it makes, and await what is done with that"
 HIDING = "`from {} import *` may give another value to {}: what they are below it is not known, and not converted"
 NAME_THEM = "import by name what is used of `{}`, or put each star import that gives its names above the other imports"
 FOLLOW = "check by hand what it runs, or add that function to `async_roots`"
@@ -160,6 +168,13 @@ RUN_AS_TASK = (
 )
 MANY = 3
 """How many targets a message names."""
+
+
+def in_its_place(verb: str, factory: str) -> str:
+    """Return what to do about a factory of kwik that is not rewritten: ``call`` or ``give`` its async counterpart."""
+    text = IN_ITS_PLACE.format(verb, names.ASYNC_FACTORIES[factory])
+    makes_session = names.FACTORY_RESULTS.get(factory, names.ENGINE) != names.ENGINE
+    return f"{text}; it needs an async engine" if makes_session else text
 
 
 def listed(parts: Sequence[str]) -> str:
@@ -201,8 +216,8 @@ def _kinds(parts: Sequence[Part]) -> str:
     return ", and ".join(ends)
 
 
-def _names(names: Sequence[str]) -> str:
-    unique = list(dict.fromkeys(names))
+def _names(given: Sequence[str]) -> str:
+    unique = list(dict.fromkeys(given))
     rest = len(unique) - MANY
     return ", ".join(f"`{name}`" for name in unique[:MANY]) + (f" and {rest} more" if rest > 0 else "")
 
@@ -221,7 +236,7 @@ class Findings:
         info = self._facts.symbols.functions[function]
         return self._entry(code, info.module, info.span.line, message, fix)
 
-    def entry_for(  # noqa: C901, PLR0911
+    def entry_for(  # noqa: C901, PLR0911, PLR0912
         self,
         key: tuple[str, object],
         items: Sequence[Blocked],
@@ -263,6 +278,9 @@ class Findings:
             case "script" | "stack":
                 message = f"`{first.target}` becomes a coroutine, and {first.reason}"
                 return self._entry("CV022", *place, message, first.fix or "")
+            case "kept":
+                message = KEPT_IN_ATTRIBUTE.format(first.target, first.reason)
+                return self._entry("CV011", *place, message, first.fix or "")
             case "table":
                 return self._table(subject[0], items)  # type: ignore[index]
             case "lost":
@@ -341,6 +359,28 @@ class Findings:
             yield self._entry(
                 "CV011", star.module, line, HIDING.format(star.library, where), NAME_THEM.format(star.library)
             )
+
+    def factories_as_values(self, stays: Callable[[Site[libcst.BaseExpression]], bool]) -> Iterator[Entry]:
+        """Yield an entry for each factory of kwik that is an argument or a default, but in code that ``stays`` sync."""
+        symbols, code = self._facts.symbols, self._facts.graph.code
+        # A default counts for the function, or the class with the field, that has it.
+        owners: dict[libcst.BaseExpression | None, FunctionInfo | ClassInfo | None] = {
+            param.default: symbols.function_of[raw.scope]
+            for raw in symbols.raw_functions.values()
+            for _, param in raw.parameters
+        }
+        owners |= {one.node.value: one.owner for one in code.declared if isinstance(one.owner, ClassInfo)}
+        for site, _, call in code.named:
+            name = symbols.resolve(site.node, site.scope) or ""
+            if name not in names.ASYNC_FACTORIES or (call is None and site.node not in owners):
+                continue
+            callee = "" if call is None else symbols.resolve(call.func, site.scope) or ""
+            is_followed = callee == names.PARTIAL and call is not None and argument(call, 0) is site.node
+            if is_followed or callee in names.ONLY_LOOKED_AT:
+                continue
+            if not stays(replace(site, owner=owners.get(site.node, site.owner))):
+                line = symbols.span_of(site.module, site.node).line
+                yield self._entry("CV011", site.module, line, GIVEN_AWAY.format(name), in_its_place("give", name))
 
     def unfollowed(self) -> Iterator[Entry]:
         """

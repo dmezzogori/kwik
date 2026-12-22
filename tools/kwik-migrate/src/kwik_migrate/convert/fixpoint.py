@@ -765,7 +765,7 @@ class Facts:
         for expression, name in names_in(node, scope, self.symbols):
             if not self.symbols.variable_bindings(name):
                 continue  # what a function makes is reported there
-            factories = self._makes(expression, scope)
+            factories = self.makes(expression, scope)
             shared = frozenset(
                 site
                 for site in factories
@@ -786,9 +786,9 @@ class Facts:
         if any(factory.site in use.needs for use in self.by_holder.get(owner.name, ()) if not use.is_done):
             return False
         raw = self.symbols.raw_functions[owner.scope]
-        return any(factory.site in self._makes(node, owner.scope) for node in (*raw.returned, *raw.yielded))
+        return any(factory.site in self.makes(node, owner.scope) for node in (*raw.returned, *raw.yielded))
 
-    def _makes(self, expression: libcst.BaseExpression, scope: Scope) -> frozenset[CallSite]:
+    def makes(self, expression: libcst.BaseExpression, scope: Scope) -> frozenset[CallSite]:
         """Return the factories of a session, or of those in an object: not of the data that was read from one."""
         value = self.symbols.origins.value(expression, scope)
         while value.item is not None and value.cls is None:

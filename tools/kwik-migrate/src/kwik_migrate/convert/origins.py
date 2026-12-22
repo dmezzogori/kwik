@@ -449,6 +449,8 @@ class Origins:
         args = [arg for arg in call.args if arg.keyword is None]
         if (same := self._given_back(call, callee, scope, given)) is not None:
             return same
+        if callee in names.MAKES_TABLE and not call.args:
+            return contain([])  # as ``{}``
         if callee in FIRST_ITEM and call.args:
             value = self._value(call.args[0].value, scope, given)
             return value if value.item is None else value.item
@@ -476,23 +478,22 @@ class Origins:
         given = given if binder in {None, scope} else ()
         key = ("name", binder, scope if name in scope.inner_names else None, name, given)
         added = [] if binder is None else binder.added.get(name, [])
+        return self._solve(key, lambda: self._bound(bindings, added, given)) if bindings else PLAIN
 
-        def compute() -> Value:
-            found = unite(self._binding(binding, given) for binding in bindings)
-            if found.item is None or not added:
-                return found
-            more = contain(self._taken(binding, given) for binding in added)
-            return without_keys(replace(unite([found, more]), cls=found.cls, given=found.given))
-
-        return self._solve(key, compute) if bindings else PLAIN
+    def _bound(self, bindings: Iterable[Binding], added: Sequence[Derived], given: Given) -> Value:
+        """Return what is known of a variable from its ``bindings``, and from what is ``added`` to a container."""
+        found = unite(self._binding(binding, given) for binding in bindings)
+        if found.item is None or not added:
+            return found
+        more = contain(self._taken(binding, given) for binding in added)
+        return without_keys(replace(unite([found, more]), cls=found.cls, given=found.given))
 
     def _definition(self, name: str) -> Value:
         """Return what is known of a variable, function or class of a module or class."""
         if bindings := self._symbols.variable_bindings(name):
+            added = self._symbols.added_to(name)
             # Any code may give another item to one of its keys.
-            return self._solve(
-                ("variable", name), lambda: without_keys(unite(self._binding(binding, ()) for binding in bindings))
-            )
+            return self._solve(("variable", name), lambda: without_keys(self._bound(bindings, added, ())))
         return self._function(name)
 
     def _function(self, name: str) -> Value:
@@ -849,9 +850,11 @@ class Origins:
             return SYNC
         if self._is_async(maker) or factory.state != State.ASYNC:
             return factory
-        if derive(bound).state == State.DOUBT:
+        others = derive(bound)
+        if others.state == State.DOUBT:
             return derive([factory, *bound])
-        return factory if is_async else factory.needing([Site(scope, call, names.SESSIONMAKER)])
+        made = factory.needing(others.conditions)  # an async session needs an async engine
+        return made if is_async else made.needing([Site(scope, call, names.SESSIONMAKER)])
 
     def _passed_to(self, function: RawFunction, call: libcst.Call, scope: Scope, given: Given) -> Given:
         """Return what a call of a function or method passes, with the object whose method it is."""

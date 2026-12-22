@@ -9,7 +9,7 @@ from kwik_migrate.convert.pipeline import HOOKS
 from kwik_migrate.convert.transform import ModuleTransformer
 
 from .conftest import analyse_, project
-from .snippets import convert_module
+from .snippets import convert_files, convert_module
 
 HEADER = (
     "import collections.abc\nimport typing\nfrom collections.abc import Callable, Generator, Iterable, Iterator\n"
@@ -244,3 +244,18 @@ def test_the_parameters_that_the_table_lists(tmp_path: Path, parameter: str, exp
     module = symbols.index.modules["app.m"]
     transformer = ModuleTransformer(analysis, symbols.manifest, Config.load(tmp_path), module, HOOKS)
     assert transformer.rewrite().endswith(f"def f({expected}): ...\n")
+
+
+def test_a_factory_in_the_place_of_a_callable(tmp_path: Path) -> None:
+    """The annotation and what is done with the session change, so an entry says that the default has to change too."""
+    source = (
+        "def f(new: Callable[[Engine], Session] = create_session):\n"
+        "    with new(create_engine(1)) as s:\n        s.commit()\n"
+    )
+    done = convert_files(tmp_path, {"src/app/m.py": f"{HEADER}{source}"})
+    assert done.files["src/app/m.py"].endswith(
+        "async def f(new: Callable[[AsyncEngine], AsyncSession] = create_session):\n"
+        "    async with new(create_async_engine(1)) as s:\n        await s.commit()\n"
+    )
+    assert done.codes == ["CV011"]
+    assert "give `kwik.database.create_async_session` in its place" in done.entries[0].fix
