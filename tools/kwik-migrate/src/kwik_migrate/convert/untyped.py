@@ -15,7 +15,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, resolve_call
-from kwik_migrate.convert.uses import CallSite
+from kwik_migrate.convert.uses import CallSite, call_in_thread
 from kwik_migrate.convert.values import PLAIN, State
 
 if TYPE_CHECKING:
@@ -69,7 +69,7 @@ class UntypedReader:
         self._overrides = graph.overrides
         self._callees: dict[libcst.CSTNode, list[str]] = {}
         for edge in graph.edges:
-            if edge.kind in {"call", "unproven"}:
+            if edge.kind in {"call", "unproven", "thread"}:
                 self._callees.setdefault(edge.node, []).append(edge.callee)
         properties = {edge.node: edge.callee for edge in graph.edges if edge.kind == "implicit"}
         self._reads: dict[Scope, list[tuple[Site[libcst.Attribute], str]]] = {}
@@ -111,10 +111,11 @@ class UntypedReader:
                     yield function, ((function.scope.self_name, holder),)
         for site in self._calls.get(scope, ()):
             callees = self._callees.get(site.node, ())
+            call = call_in_thread(site.node, scope, self._symbols) or site.node
             # The object may be of a class that overrides the method.
             for callee in dict.fromkeys(name for one in callees for name in (one, *self._overrides.get(one, ()))):
                 for function in self._symbols.definitions_of(callee, rebound=True):
-                    values = self._symbols.origins.passed(function, site.node, scope, given)
+                    values = self._symbols.origins.passed(function, call, scope, given)
                     bare = ((name, self._bare(value)) for name, value in values)
                     kept = tuple((name, value) for name, value in bare if value != PLAIN)
                     # A function in this one sees its variables, whatever it is given.

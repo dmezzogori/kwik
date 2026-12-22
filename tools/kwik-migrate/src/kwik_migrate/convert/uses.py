@@ -392,7 +392,8 @@ class _Finder:
     def _read_passed(self, site: Site[libcst.Call]) -> None:
         """Note what a call passes to a function of the project, with the object whose method it calls."""
         found: set[CallSite] = set()
-        for node in given_to(site.node):
+        call = call_in_thread(site.node, site.scope, self._symbols) or site.node
+        for node in given_to(call):
             found |= self._sites(self._symbols.origins.value(node, site.scope))
             if self._symbols.origins.holds_sync(node, site.scope):
                 self.sync_calls.add(site.node)
@@ -448,16 +449,32 @@ def _coroutines(node: libcst.BaseExpression) -> Iterable[libcst.BaseExpression]:
             yield node
 
 
+def call_in_thread(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> libcst.Call | None:
+    """
+    Return the call that a thread makes, None when ``call`` starts none or does not show what the thread runs.
+
+    It has the arguments of ``partial``, when the function is in one, before those of ``call``.
+    """
+    given = argument(call, 0, "func") if symbols.resolve(call.func, scope) in names.THREAD_OFFLOADS else None
+    if given is None:
+        return None
+    args = [arg for arg in call.args if arg.value is not given]
+    if isinstance(given, libcst.Call) and symbols.resolve(given.func, scope) == names.PARTIAL:
+        function = argument(given, 0)
+        if function is None:
+            return None
+        return libcst.Call(function, [*(arg for arg in given.args if arg.value is not function), *args])
+    return libcst.Call(given, args)
+
+
 def direct_offload(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> str | None:
     """
     Return the function that ``call`` runs in a thread when its name is written there, also inside ``partial``.
 
     Only then can the call be replaced by one of the function.
     """
-    given = argument(call, 0, "func")
-    if isinstance(given, libcst.Call) and symbols.resolve(given.func, scope) == names.PARTIAL:
-        given = argument(given, 0)
-    if not isinstance(given, libcst.Name | libcst.Attribute):
+    started = call_in_thread(call, scope, symbols)
+    if started is None or not isinstance(started.func, libcst.Name | libcst.Attribute):
         return None
-    name = symbols.resolve(given, scope)
+    name = symbols.resolve(started.func, scope)
     return name if name in symbols.functions and not symbols.variable_bindings(name) else None

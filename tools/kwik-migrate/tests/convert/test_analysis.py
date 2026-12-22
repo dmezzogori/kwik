@@ -203,6 +203,25 @@ def test_a_thread_that_runs_a_decorated_function(tmp_path: Path) -> None:
     assert (len(a.offload_sites), blocked(a)) == (1, [])
 
 
+@pytest.mark.parametrize(
+    "call",
+    [
+        "asyncio.to_thread(use, {})",
+        "asyncio.to_thread(use, session={})",
+        "asyncio.to_thread(partial(use, {}))",
+        "anyio.to_thread.run_sync(partial(use, session={}), limiter=None)",
+    ],
+)
+def test_what_a_thread_gives_to_its_function(tmp_path: Path, call: str) -> None:
+    """The arguments are those of a call of the function."""
+    untyped = "def use(session):\n    session.flush()\n"
+    a = source_analysis(tmp_path, f"{untyped}async def f(s: Session):\n    await {call.format('s')}\n")
+    assert blocked(a) == [("session.flush()", "CV022")]
+    typed = "def use(session: Session):\n    session.flush()\n"
+    a = source_analysis(tmp_path, f"{typed}async def f(s: Session):\n    await {call.format('Session(eng)')}\n")
+    assert (a.to_async, list(a.pinned), a.blocked) == (frozenset(), ["app.m.use"], ())
+
+
 def test_a_thread_that_gets_a_function_through_a_variable(tmp_path: Path) -> None:
     """The call that starts it cannot be replaced by a call of the function."""
     a = source_analysis(tmp_path, f"{LOAD}async def main():\n    p = partial(load)\n    await asyncio.to_thread(p)\n")
