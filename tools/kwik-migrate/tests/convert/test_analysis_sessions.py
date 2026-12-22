@@ -229,6 +229,21 @@ def test_a_closure_of_a_function_that_converted_code_calls(tmp_path: Path) -> No
     assert source_analysis(tmp_path, f"{source}{used.replace(KWIK, '1')}").blocked == ()
 
 
+def test_a_closure_that_only_an_overridden_method_leads_to(tmp_path: Path) -> None:
+    """The method is converted with the one that overrides it, and what it calls is on both sides then."""
+    source = (
+        f"{READ}def held(session: Session):\n    def inner():\n        return read(session)\n    return inner()\n"
+        "class Base:\n    def __init__(self, session: Session):\n        self.session = session\n"
+        "    def run(self):\n        return held(self.session)\n"
+        "    @property\n    def size(self):\n        return held(Session(eng))\n"
+        "class Left(Base):\n    def run(self):\n        return self.session.scalar(2)\n"
+    )
+    a = source_analysis(tmp_path, f"{source}{ROUTE}return Left(session).run()\n")
+    assert names(a) == {"Base.run", "Left.run", "route"}
+    assert a.split_needed.keys() == {"app.m.read", "app.m.held", "app.m.held.<locals>.inner"}
+    assert codes(a) == ["CV020"] * len(a.split_needed)
+
+
 def test_a_closure_that_gives_its_session_to_an_untyped_function(tmp_path: Path) -> None:
     """That one has a sync session then, and an async one when both sides call the function around the closure."""
     source = (

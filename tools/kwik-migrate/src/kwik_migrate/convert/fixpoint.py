@@ -280,7 +280,8 @@ class Facts:
         """
         Return what async code leads to, when all that can be converted is: also what no root leads to.
 
-        A function that awaits something, or calls one that does, runs in the event loop once it is converted.
+        A function that awaits something, or calls one that does, runs in the event loop once it is converted, and so do
+        the methods that are converted with it.
         """
         starts, awaiting = {*self.loop_starts, *self.forced}, set(self.await_kwik)
         while True:
@@ -289,7 +290,7 @@ class Facts:
                 name = pending.pop()
                 if name in self.symbols.functions and name not in starts | self.outside and name not in self.pinned:
                     starts.add(name)
-                    pending += self.callers.get(name, ())
+                    pending += (*self.callers.get(name, ()), *self.families.of(name))
             reached = set(nearest({name: name for name in starts}, leads, without=self.apart))
             more = {name for name in reached if name in self.session_uses} - awaiting
             if not more:
