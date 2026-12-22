@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import replace
-from functools import reduce
+from functools import partial, reduce
 from typing import TYPE_CHECKING
 
 import libcst
@@ -35,9 +35,9 @@ from kwik_migrate.convert.loaded import (
     Statement,
     Track,
     change,
+    entities,
     fixed,
     iterate,
-    keys_in,
     load,
     many,
     merged,
@@ -48,7 +48,7 @@ from kwik_migrate.convert.models import MODEL, SELECT_OPTIONS, SQLALCHEMY
 from kwik_migrate.convert.session_calls import shown
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
     from kwik_migrate.convert.loaded import Step, Value, Values
     from kwik_migrate.convert.objects import ObjectReader
@@ -70,21 +70,26 @@ KEEP_ROWS = frozenset(
 )
 """The methods of a statement after which its rows have the same columns."""
 
-LOADERS = frozenset({"selectinload", "joinedload", "subqueryload", "contains_eager", "immediateload"})
+UNDEFER = "undefer"
+LOADERS = frozenset({"selectinload", "joinedload", "subqueryload", "contains_eager", "immediateload", UNDEFER})
 NOT_LOADING = frozenset({"defaultload", "lazyload"})
 """Options for a relationship that do not load it."""
 REFUSING = frozenset({"raiseload", "noload"})
 """Those after which reading it loads nothing either: it fails or is empty today, too."""
 OTHER_OPTIONS = frozenset(
     {
-        *("load_only", "defer", "undefer", "undefer_group", "with_expression", "with_loader_criteria"),
+        *("load_only", "defer", "undefer_group", "with_expression", "with_loader_criteria"),
         *("selectin_polymorphic", "Load"),
     }
 )
 
 SESSION_GETS = frozenset({"get", "get_one"})
-SESSION_COLUMNS = frozenset({"scalars", "stream_scalars"})
-SESSION_ROWS = frozenset({"execute", "stream"})
+RESULTS: dict[str, Callable[[Rows], Values]] = {
+    **dict.fromkeys(("scalars", "stream_scalars"), lambda rows: many(rows.first)),
+    **dict.fromkeys(("execute", "stream"), lambda rows: frozenset({rows})),
+    "scalar": lambda rows: rows.first,
+}
+"""What the methods of a session that run a statement take from its rows."""
 CRUD_DELETE = "delete"
 CRUD_ONE = frozenset({"get", "get_if_exist", "create", "create_if_not_exist", "update", CRUD_DELETE})
 CRUD_MANY = "get_multi"
@@ -128,6 +133,8 @@ class CallReader(ABC):
         self._scope = scope
         self._depth = depth
         self._receiver = receiver
+        function = reader.symbols.function_of.get(scope)
+        self._runs_in_loop = function is not None and reader.sessions.runs_in_loop(function.name)
         self._state: State | None = State()
         """None where the function does not get."""
 
@@ -157,7 +164,9 @@ class CallReader(ABC):
         if session is not None:
             self.value(func.value)  # type: ignore[attr-defined]
             given = self._arguments(node, skip_lambdas=session.method == names.RUN_SYNC)
-            return self._session_call(node, session.method, given) if session.state == "async" else NOTHING
+            is_async = session.state == "async"
+            found = self._session_call(node, session.method, given, is_async=is_async)
+            return found if is_async else change(found, lambda one: replace(one, on_access=True))
         if isinstance(func, libcst.Attribute):
             method = func.attr.value
             if (found := self._crud_call(node, func)) is not None:
@@ -167,7 +176,7 @@ class CallReader(ABC):
             holder = self._attribute(func.value, method) if is_attribute else self.value(func.value)
             if is_attribute and method in WITHOUT_LOADING:
                 self._relate(node.args)
-            if not all(isinstance(value, Model) for value in holder):
+            if not all(isinstance(value, Model | Entity) for value in holder):
                 given = self._arguments(node, iterate(holder))
                 if method in FILLS and isinstance(func.value, libcst.Name):
                     self._fill(func.value.value, method, given)
@@ -260,28 +269,29 @@ class CallReader(ABC):
 
     # Sessions.
 
-    def _session_call(self, node: libcst.Call, method: str, given: dict[libcst.CSTNode, Values]) -> Values:
+    def _session_call(
+        self, node: libcst.Call, method: str, given: dict[libcst.CSTNode, Values], *, is_async: bool
+    ) -> Values:
+        """Return what a method of a session gives; in a sync one, what an expiration or a flush removes loads again."""
         if method in SESSION_GETS:
             options = argument(node, None, "options")
             is_unpacked = any(arg.star for arg in node.args)
             loads = UNSEEN if options is None and is_unpacked else self._options([options], given)
             entity = argument(node, 0, "entity")
             return self._objects(self._model(entity, given), loads, node)
-        statement = argument(node, 0, "statement")
-        if method in SESSION_COLUMNS:
-            return self._each_statement(statement, given, node, lambda rows: many(rows.first))
-        if method in SESSION_ROWS:
-            return self._each_statement(statement, given, node, lambda rows: frozenset({rows}))
-        if method == "scalar":
-            return self._each_statement(statement, given, node, lambda rows: rows.first)
         match method:
+            case _ if method in RESULTS:
+                rows = self._rows(node, given.get(argument(node, 0, "statement"), NOTHING))
+                return NOTHING.union(*map(RESULTS[method], rows))
             case "add" | "add_all":
                 self._add(node)
             case "flush":
-                self._flush(node)
-            case "expire" | "refresh":
-                self._reload(node, given, is_refresh=method == "refresh")
-            case "expire_all":
+                self._flush(node, is_async=is_async)
+            case "refresh":
+                self._reload(node, given, is_refresh=True)
+            case "expire" if is_async:
+                self._reload(node, given, is_refresh=False)
+            case "expire_all" if is_async:
                 self._expire_all(node)
         return NOTHING
 
@@ -305,25 +315,14 @@ class CallReader(ABC):
             Entity(model.cls, at, loads, place, is_alias=model.is_alias) for model in models if isinstance(model, Model)
         )
 
-    def _each_statement(
-        self,
-        node: libcst.BaseExpression | None,
-        given: dict[libcst.CSTNode, Values],
-        call: libcst.Call,
-        give: Callable[[Rows], Values],
-    ) -> Values:
-        """Return what ``give`` takes from the rows of each statement that is run."""
-        values = given.get(node, NOTHING) if node is not None else NOTHING
-        statements = [value for value in values if isinstance(value, Statement)] or [Statement(None, UNSEEN)]
-        found: set[Value] = set()
-        for statement in statements:
-            unknown = self._objects(frozenset({Model(None)}), statement.loads, call)
+    def _rows(self, node: libcst.Call, values: Values) -> Iterator[Rows]:
+        """Yield what a session gives that runs each statement among some values: any other value may be one."""
+        for statement in [one for one in values if isinstance(one, Statement)] or [Statement(None, UNSEEN)]:
+            unknown = self._objects(frozenset({Model(None)}), statement.loads, node)
             items = statement.items
-            known = None if items is None else tuple(self._objects(item, statement.loads, call) for item in items)
-            found |= give(Rows(known, unknown))
-        return frozenset(found)
+            yield Rows(items and tuple(self._objects(item, statement.loads, node) for item in items), unknown)
 
-    def _flush(self, node: libcst.Call) -> None:
+    def _flush(self, node: libcst.Call, *, is_async: bool) -> None:
         cause, state = self._cause(node, is_flush=True), self.state
         for name, track in state.tracks.items():
             is_new = state.is_new(name)
@@ -332,57 +331,57 @@ class CallReader(ABC):
             is_update = track.is_changed and not is_new
             classes = self._classes_under(name) if track.is_added or is_update else ()
             made = frozenset().union(*(self._models.made_by_database(cls, is_update=is_update) for cls in classes))
-            state.tracks[name] = track.flush(made, cause)
-            state.forget(state.keys(name), made | track.computed)
+            if is_async:
+                state.tracks[name] = track.flush(made, cause)
+                state.forget(state.keys(name), made | track.computed)
             if track.is_added:
-                state.change(name, lambda one: replace(one, stage="made") if one.stage == "new" else one)
+                written = partial(replace, stage="made", on_access=not is_async)
+                state.change(name, lambda one, written=written: written(one) if one.stage == "new" else one)
 
     def _classes_under(self, name: str) -> set[str | None]:
         """Return the classes of the objects that a name may hold, None among them for one that is not known."""
         known = {one.cls for one in self.state.objects(name)}
-        return known or {self._symbols.type_of(libcst.Name(name), self._scope)}
+        return known or {self._symbols.type_of(libcst.parse_expression(name), self._scope)}
 
     def _expire_all(self, node: libcst.Call) -> None:
         cause, state = self._cause(node), self.state
-        # A name that is bound later is there too, and what happened to it is forgotten then.
-        given = {
-            name
-            for name in self._scope.bindings.keys() - state.values.keys()
-            if any(cls and self._models.is_mapped(cls) for cls in self._classes_under(name))
-        }
         for name in state.values:
             state.change(name, lambda one: one if one.stage == "new" else replace(one, held=NAMES, expired=cause))
-        for name in given | state.tracks.keys():
+        for name in state.tracks:
             if not state.is_new(name):
                 state.tracks[name] = Track(expired=cause)
-        state.noted = frozenset()
+        state.noted, state.expired = frozenset(), cause
 
     def _reload(self, node: libcst.Call, given: dict[libcst.CSTNode, Values], *, is_refresh: bool) -> None:
         """Read ``refresh(x)`` or ``expire(x)``, of some attributes or of all."""
         holder, attributes = argument(node, 0, "instance"), argument(node, 1, "attribute_names")
         names, state, cause = _strings(attributes), self.state, self._cause(node)
-        if is_refresh and names is not None and holder is not None:
-            keys = keys_in(given.get(holder, NOTHING))
+        name, objects = dotted(holder), given.get(holder, NOTHING)
+        keys = {one.key for one in entities(objects)}
+        if is_refresh and names is not None:
             for other, values in state.values.items():
                 # Another name may stand for the object, or for another one that the same place gives.
+                before = NOTHING if f"{name}.".startswith(f"{other}.") else values
                 if not other.startswith(ITEMS):
-                    state.values[other] = united(values | load(values, keys, names))
-        if not isinstance(holder, libcst.Name):
+                    state.values[other] = united(before | load(values, keys, names))
+        if not name:
             return
-        name = holder.value
         # Names that are not in sight may be those of relationships.
         loads = Loads(is_open=attributes is not None)
 
         def changed(one: Entity) -> Entity:
             if names is not None:
                 return replace(one, held=one.held.union(names) if is_refresh else one.held.difference(names))
-            expired = None if is_refresh else cause
-            return replace(one, loads=one.loads | loads, held=NAMES, expired=expired, stage="loaded")
+            expired, stage = None if is_refresh else cause, "given" if one.stage == "given" else "loaded"
+            return replace(one, loads=one.loads | loads, held=NAMES, expired=expired, stage=stage)
 
-        state.forget(state.keys(name), names)
-        state.change(name, changed)
-        track = state.tracks.get(name, Track())
-        state.tracks[name] = track.refresh(names) if is_refresh else track.expire(names, cause)
+        # An object that the function is given is the same one under every name.
+        is_named = all(one.stage == "given" and one.place and not one.via for one in entities(objects))
+        for other in {name, *(other for other in state.values if is_named and state.keys(other) == keys)}:
+            state.forget(state.keys(other), names)
+            state.change(other, changed)
+            track = state.tracks.get(other, Track())
+            state.tracks[other] = track.refresh(names) if is_refresh else track.expire(names, cause)
 
     def _add(self, node: libcst.Call) -> None:
         given, state = argument(node, 0, "instance", "instances"), self.state
@@ -406,23 +405,28 @@ class CallReader(ABC):
         if not self._models.is_crud(cls):
             return None
         target = symbols.find_method(cls, method, after=parent) or ""
-        if target in symbols.functions:
+        is_own, is_of_kwik = target in symbols.functions, target.startswith("kwik.")
+        if not self._runs_in_loop and (not is_own or self._sessions.runs_in_loop(target)):
+            return NOTHING  # the call of a coroutine in sync code, which has an entry of its own
+        if is_own:
             return self._method_call(node, target, cls) or None
-        is_of_kwik = target.startswith("kwik.")
         if method not in {*CRUD_ONE, CRUD_MANY} and not (is_of_kwik and method in names.CRUD_READS):
             return None
         # Where it is not that of kwik, a base that is not known may have a method of that name.
         loads = self._select_options(cls) if is_of_kwik else UNSEEN
+        model, place = names.CRUD_READS.get(method), None
         if method in names.CRUD_READS:
-            model, place = names.CRUD_READS[method], None
             loads = Loads(is_open=loads != Loads() and model is None)
-            one = self._objects(frozenset({Model(model or self._models.model_of(cls))}), loads, node, place)
-            return one if model is None else many(one)
-        place = DELETED if method == CRUD_DELETE else None
-        if cls in symbols.classes:
+        elif cls in symbols.classes:
             place = f"the `{SELECT_OPTIONS}` of `{cls.rpartition('.')[2]}`"
-        one = self._objects(frozenset({Model(self._models.model_of(cls))}), loads, node, place)
-        return fixed((NOTHING, many(one))) if method == CRUD_MANY else one
+        elif method == CRUD_DELETE:
+            place, loads = DELETED, UNSEEN  # the session may have had it with everything loaded
+        one = self._objects(frozenset({Model(model or self._models.model_of(cls))}), loads, node, place)
+        if not names.CRUD_MODELS.keys().isdisjoint(symbols.mro(cls)):  # these load the deferred columns as well
+            one = change(one, lambda one: replace(one, held=frozenset(name for _, name in names.KWIK_DEFERRED)))
+        if method == CRUD_MANY:
+            return fixed((NOTHING, many(one)))
+        return one if model is None else many(one)
 
     def _method_call(self, node: libcst.Call, method: str, cls: str) -> Values:
         """
@@ -434,7 +438,7 @@ class CallReader(ABC):
         info, at, place = self._symbols.functions[method], self._at(node), f"the statement of `{method}`"
         declared, model = self._models.declared(info), self._models.model_of(cls)
         # A statement of a base for several models cannot name one of them in its options.
-        is_shared = model is not None and self._models.model_of(method.rpartition(".")[0]) != model
+        is_shared = self._models.model_of(method.rpartition(".")[0]) != model
         shared = SHARED.format(cls.rpartition(".")[2], method)
         if declared is not None and (model is None or not self._symbols.is_subclass(model, declared.cls or "")):
             model = declared.cls
@@ -485,7 +489,8 @@ class CallReader(ABC):
             if arg.keyword is not None:
                 continue
             if isinstance(arg.value, libcst.SimpleString):
-                return frozenset({Option(replace(loads, has_all=option not in NOT_LOADING), path)})
+                loads |= Loads(has_all=option not in NOT_LOADING and option != UNDEFER, is_open=option == UNDEFER)
+                return frozenset({Option(loads, path)})
             step = self._step(arg.value)
             if step is None:
                 return frozenset({Option(replace(loads, is_open=True), path)})
@@ -561,9 +566,8 @@ class CallReader(ABC):
         *_, added = (NOTHING, *given.values())
         # What is not known may be a loader option.
         added = (iterate(added) if method == "extend" else added) or frozenset({Option(UNSEEN)})
-        lists = [one for one in self.state.values.get(name, NOTHING) if isinstance(one, Many | Fixed)]
-        if lists:
-            self.state.values[name] = united(NOTHING.union(*(many(iterate(frozenset({one})) | added) for one in lists)))
+        lists = [frozenset({one}) for one in self.state.values.get(name, NOTHING) if isinstance(one, Many | Fixed)]
+        self.state.values[name] = united(NOTHING.union(*(many(iterate(one) | added) for one in lists)))
 
     # Functions of Python.
 
@@ -585,6 +589,16 @@ class CallReader(ABC):
             named, value = argument(node, 1), argument(node, 2)
             self._write(node.args[0].value, None if named is None else _string(named), value)
         return NOTHING
+
+
+def dotted(node: libcst.BaseExpression | None) -> str:
+    """Return the name that an expression is, as ``ctx.user``, empty for any other."""
+    match node:
+        case libcst.Name(value=name):
+            return name
+        case libcst.Attribute(value=holder, attr=libcst.Name(value=attribute)) if name := dotted(holder):
+            return f"{name}.{attribute}"
+    return ""
 
 
 def _of_rows(rows: Rows, method: str) -> Values:

@@ -646,7 +646,7 @@ CRUD = (
 OBJECTS = (
     "from sqlalchemy import insert, select, text\nfrom sqlalchemy.orm import (\n"
     "    aliased, contains_eager, defaultload,\n"
-    "    immediateload, joinedload, load_only, selectinload, subqueryload, Load\n)\n"
+    "    immediateload, joinedload, load_only, selectinload, subqueryload, undefer, Load\n)\n"
     "from app.crud import books, deep, loaded, plain\n"
     "from app.models import Book, Card, Case, Label, Link, Node, Novel, Shelf, Tale, Volume\n"
 )
@@ -817,6 +817,8 @@ def test_relationship_that_is_loaded(tmp_path: Path, loaded: str) -> None:
         "return session.get(Card, 1, options=[selectinload(Card.case)]).case.card  # CV045",
         "return session.get(Case, 1, options=[selectinload(Case.card)]).card.case",
         "return session.get(Case, 1, options=[selectinload(Case.card)]).card.case.label  # CV045",
+        # Up to four relationships in a row.
+        f"return session.get(Node, 1).left.left.left.left.left.left.left  # {' '.join(['CV045'] * 5)}",
         # A write is no read, and what is written is there.
         "book = session.get(Book, 1)\nbook.shelf = given\nreturn book.shelf",
         "book = session.get(Book, 1)\nbook.shelf, given.x = given, 1",
@@ -860,6 +862,23 @@ def test_relationship_that_is_loaded(tmp_path: Path, loaded: str) -> None:
         (
             "if flag:\n    stmt = select(Book)\nelse:\n    stmt = select(Book).options(selectinload(Book.shelf))\n"
             "return session.scalar(stmt).shelf  # CV038"
+        ),
+        (
+            "stmt = select(Book)\nif flag:\n    stmt = stmt.options(joinedload('*'))\n"
+            "return session.scalar(stmt).shelf  # CV038"
+        ),
+        *(
+            (
+                f"stmt = select(Book){one}\nif flag:\n    stmt = select(Book){two}\n"
+                f"return session.scalar(stmt).shelf  # {code}"
+            )
+            for one, two, code in (
+                (".options(joinedload('*'))", "", "CV038"),
+                (".options(joinedload(Book.shelf))", "", "CV038"),
+                ("", ".options(joinedload(Book.shelf))", "CV038"),
+                (".options(*given)", "", "CV045"),
+                ("", ".options(*given)", "CV045"),
+            )
         ),
         "book = session.get(Book, 1)\nif flag:\n    session.refresh(book, ['shelf'])\nreturn book.shelf  # CV038",
         ("book = session.get(Book, 1)\nif flag:\n    book = given\n    return book.shelf\nreturn book.shelf  # CV045"),
@@ -961,6 +980,10 @@ SHELF = "shelf = session.get(Shelf, 1)\n"
             "one, two = session.get(Book, 1), session.get(Book, 2)\nbook = one if flag else two\n"
             "return book.shelf, book.shelf  # CV045"
         ),
+        (
+            "one, two = session.get(Book, 1), session.get(Book, 2)\nmade(one.shelf, two.shelf)  # CV045 CV045\n"
+            "return (one if flag else two).shelf"
+        ),
         # Where a loop does not run, its items are not there.
         (
             "found = session.scalars(select(Book)).all()\nfor book in found:\n    made(book.shelf)  # CV045\n"
@@ -995,6 +1018,11 @@ SHELF = "shelf = session.get(Shelf, 1)\n"
             "made([b.title for b in found])  # CV037\nreturn found[0].title"
         ),
         "session.expire(given)\nmade(given.name)  # CV037\nsession.expire(given)\nreturn given.name  # CV037",
+        "x = given\nsession.expire(x)\nmade(x.name)  # CV037\nx = made()\nreturn x.name",
+        (
+            "session.expire(given.book)\nmade(given.book.title, given.book.title)  # CV037\ngiven = made()\n"
+            "return given.book.title"
+        ),
         (
             f"{BOOK}session.expire(book)\nmade(book.title, book.visits)  # CV037 CV037\n"
             "session.expire(book, ['title'])\nreturn book.title, book.visits  # CV037"
@@ -1047,9 +1075,12 @@ REFRESH = "session.refresh(book, ['shelf'])"
             "found = session.scalars(select(Book)).all()\nmade([b.shelf for b in found if b.title])  # CV045\n"
             "return [b.shelf for b in found]  # CV045"
         ),
-        (
-            "found = session.scalars(select(Book)).all()\nmade([b for b in found if flag if b.shelf])  # CV045\n"
-            "return [b.shelf for b in found]  # CV045"
+        *(
+            (
+                f"found = session.scalars(select(Book)).all()\nmade([b for b in found if {condition}])  # CV045\n"
+                "return [b.shelf for b in found]  # CV045"
+            )
+            for condition in ("flag if b.shelf", "flag and b.shelf", "flag or b.shelf")
         ),
         (
             "found = session.scalars(select(Book)).all()\n"
@@ -1084,8 +1115,22 @@ FOUND = "found = session.scalars(select(Book)).all()\n"
         f"{FOUND}for book in found:\n    if flag:\n        continue\n    {REFRESH}\nreturn found[0].shelf  # CV038",
         f"{FOUND}for book in found:\n    made(book.shelf)  # CV045\n    {REFRESH}",
         f"{FOUND}for book in found:\n    book = given\n    {REFRESH}\nreturn found[0].shelf  # CV045",
+        # What it loads of the object that another one leads to.
+        (
+            "book = session.get(Book, 1, options=[joinedload(Book.shelf)])\nsession.refresh(book.shelf, ['label'])\n"
+            "return book.shelf.label"
+        ),
+        (
+            f"{FOUND}for book in found:\n    {REFRESH}\n    session.refresh(book.shelf, ['label'])\n"
+            "return found[0].shelf.label"
+        ),
+        f"{FOUND}for book in found:\n    return book.title\nreturn found[0].shelf  # CV045",
+        f"{FOUND}for book in found:\n    made(book.title)\nelse:\n    return found[0].shelf  # CV045",
         # Another name may stand for the object, or for another one of the same list.
         f"{BOOK}other = book\n{REFRESH}\nreturn other.shelf  # CV038",
+        f"{BOOK}other = book\nsession.expire(book, ['shelf'])\nreturn other.shelf  # CV045",
+        f"{BOOK}other = session.get(Book, 2)\n{REFRESH}\nreturn other.shelf  # CV045",
+        f"{BOOK}{FOUND}for other in found:\n    session.refresh(other, ['shelf'])\nreturn book.shelf  # CV045",
         f"{FOUND}book = found[0]\n{REFRESH}\nreturn found[1].shelf  # CV038",
         f"{FOUND}session.refresh(found[0], ['shelf'])\nreturn found[0].shelf  # CV038",
         # A list that is filled.
@@ -1106,6 +1151,14 @@ FOUND = "found = session.scalars(select(Book)).all()\n"
         "opts = []\nopts.append(selectinload(Book.shelf))\nreturn session.get(Book, 1, options=opts).shelf",
         "opts = []\nopts.append(joinedload(Book.other))\nreturn session.get(Book, 1, options=opts).shelf  # CV045",
         "opts = []\nopts.append(given)\nreturn session.get(Book, 1, options=opts).shelf  # CV038",
+        (
+            "opts = [joinedload(Book.other)]\nopts.append(given)\n"
+            "return session.get(Book, 1, options=opts).shelf  # CV038"
+        ),
+        (
+            "opts = [joinedload(Book.other)]\nopts.count(given)\n"
+            "return session.get(Book, 1, options=opts).shelf  # CV045"
+        ),
         (
             "opts = []\nif flag:\n    opts.append(joinedload(Book.other))\nopts.append(joinedload(Book.shelf))\n"
             "book = session.get(Book, 1, options=opts)\nreturn book.shelf, book.other  # CV038"
@@ -1268,6 +1321,7 @@ def test_functions_with_many_paths(tmp_path: Path, body: str) -> None:
         "found: list[Book] = session.scalars(stmt).all()\nreturn found[0].shelf or found[0].books  # CV038",
         "stmt = made(select(Book))\nreturn session.scalar(stmt).shelf  # CV038",
         "return session.scalar(select(Book).of_vendor(1)).shelf  # CV038",
+        "return (session.scalar(stmt) or session.get(Book, 1)).shelf  # CV045",
         "return session.get(given, 1).title",
         "return session.get(given, 1).shelf()",
         "return session.get(given, 1, options=[selectinload(given.shelf)]).shelf",
@@ -1429,6 +1483,13 @@ UNDER = "`.{}`, after the option that loads `{}`, {}"
             "return session.get(Book, 1).shelf.label  # CV045 CV045",
             f"`selectinload(Book.shelf).selectinload(Shelf.label)` {IN}",
         ),
+        (
+            (
+                "book = session.scalar(select(Book).options(defaultload(Book.shelf).selectinload(Shelf.label)))\n"
+                "return book.shelf.label.book  # CV038 CV045"
+            ),
+            f"`selectinload(Book.shelf).selectinload(Shelf.label).selectinload(Label.book)` {IN}",
+        ),
         # What leads back to an object is that object.
         (
             (
@@ -1453,6 +1514,13 @@ UNDER = "`.{}`, after the option that loads `{}`, {}"
             )
         ),
         # Two objects, each with the options of its own.
+        (
+            (
+                "book = session.get(Book, 1, options=[selectinload(Book.shelf), selectinload(Book.other)])\n"
+                "return (book.shelf if flag else book.other).label  # CV045"
+            ),
+            " and ".join(UNDER.format("selectinload(Shelf.label)", f"Book.{name}", IN) for name in ("other", "shelf")),
+        ),
         (
             (
                 "one = session.get(Book, 1)\nbook = one if flag else books.get(entity_id=1, context=ctx)\n"
@@ -1537,11 +1605,34 @@ KWIK_MODELS = "from kwik.crud import crud_roles\nfrom kwik.models import ApiKey,
         "return crud_users.get_by_email(email='x', context=ctx).roles  # CV045",
         "return crud_roles.get_by_name(name='x', context=ctx).users  # CV045",
         "return crud_users.get_multi(context=ctx)[1][0].roles  # CV045",
-        "return crud_users.delete(entity_id=1, context=ctx).roles  # CV045",
+        "return crud_users.delete(entity_id=1, context=ctx).roles  # CV038",
         "return crud_users.get_roles(user=given, context=ctx)[0].permissions  # CV045",
         "return [user.roles for user in crud_roles.get_users_with(role=given, context=ctx)]  # CV045",
         "return crud_users.get_permissions(user=given, context=ctx)[0].roles  # CV045",
         "return crud_users.is_active(given).roles",
+        # The property of a user that reads its roles and their permissions.
+        "return session.get(User, 1).permissions  # CV045",
+        "return session.get(User, 1, options=[selectinload(User.roles)]).permissions  # CV045",
+        "return session.get(User, 1, options=[joinedload(User.roles).selectinload(Role.permissions)]).permissions",
+        "user = session.get(User, 1)\nsession.refresh(user, ['roles'])\nreturn user.permissions  # CV038",
+        (
+            "user = session.get(User, 1, options=[selectinload(User.roles).selectinload(Role.permissions)])\n"
+            "return [permission.roles for permission in user.permissions]  # CV045"
+        ),
+        "return crud_users.get(entity_id=1, context=ctx).permissions, User.permissions  # CV045",
+        # The count of the users of a role, a column that no query loads by itself.
+        "return session.get(Role, 1).user_count  # CV045",
+        "return session.get(Role, 1, options=[undefer(Role.user_count)]).user_count",
+        "return session.get(Role, 1, options=[undefer(Role.name), undefer('*')]).user_count  # CV038",
+        "role = session.get(Role, 1)\nsession.refresh(role, ['user_count'])\nreturn role.user_count",
+        "role = Role(name='x')\nsession.add(role)\nsession.flush()\nreturn role.user_count  # CV045",
+        (
+            "user = session.get(User, 1, options=[selectinload(User.roles).undefer(Role.user_count)])\n"
+            "return user.roles[0].user_count"
+        ),
+        "return crud_roles.get(entity_id=1, context=ctx).user_count",
+        "return crud_users.get_roles(user=given, context=ctx)[0].user_count",
+        "role = crud_roles.get(entity_id=1, context=ctx)\nsession.refresh(role)\nreturn role.user_count  # CV045",
     ],
 )
 def test_relationships_of_the_models_of_kwik(tmp_path: Path, body: str) -> None:
@@ -1549,11 +1640,310 @@ def test_relationships_of_the_models_of_kwik(tmp_path: Path, body: str) -> None:
     check_body(tmp_path, body, before=KWIK_MODELS)
 
 
+MEMBER = (
+    "class Member(User):\n    book: Mapped[Book] = relationship()\n    boss: Mapped[User] = relationship()\n"
+    "    @property\n    def chief(self) -> User: ...\n"
+)
+SERVICE = (
+    "class Service:\n    def __init__(self, user: User, ctx: Context):\n        self.user = user\n"
+    "        self.ctx = ctx\n        self.actor: User = user\n"
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # The user of a context, whatever name it has.
+        "return ctx.user.name, ctx.user.roles  # CV045",
+        "user = ctx.user\nmade(user.roles)  # CV045\nreturn ctx.user.roles",
+        "return [role.permissions for role in ctx.user.roles]  # CV045 CV045",
+        "return ctx.user.permissions  # CV045",
+        "return ctx.user.permissions, ctx.user.roles  # CV045 CV045",
+        "if ctx.user and ctx.user.roles:  # CV045\n    return ctx.user.roles",
+        "return [user.roles for user in (ctx.user, ctx.user)]  # CV045",
+        (
+            "if flag:\n    made(ctx.user.roles)  # CV045\nelse:\n    made(ctx.user.roles)  # CV045\n"
+            "return ctx.user.roles"
+        ),
+        # Loaded by its name.
+        "session.refresh(ctx.user, ['roles'])\nreturn ctx.user.roles",
+        "session.refresh(ctx.user, ['roles'])\nuser = ctx.user\nreturn user.roles",
+        "user = ctx.user\nsession.refresh(ctx.user, ['roles'])\nreturn user.roles",
+        "user = ctx.user\nsession.refresh(user, ['roles'])\nreturn ctx.user.roles",
+        "session.refresh(ctx.user, ['name'])\nreturn ctx.user.roles  # CV045",
+        "session.refresh(ctx.user)\nreturn ctx.user.roles  # CV045",
+        "if flag:\n    session.refresh(ctx.user, ['roles'])\nreturn ctx.user.roles  # CV038",
+        "if flag:\n    session.refresh(user, ['roles'])\n    made(user.roles)\nreturn user.roles  # CV038",
+        "if flag:\n    session.expire(user)\nreturn user.name  # CV037",
+        "if flag:\n    session.expire_all()\nreturn user.name, ctx.user.name  # CV037 CV037",
+        "if flag:\n    made()\nelse:\n    session.expire_all()\nreturn ctx.user.name  # CV037",
+        # A method that is not known passes the options of a statement on.
+        (
+            "stmt = user.visible(select(Book).options(joinedload(Book.other)))\nbook = session.scalar(stmt)\n"
+            "return book.other, book.shelf  # CV038"
+        ),
+        "session.refresh(ctx.user, ['roles'])\nreturn ctx.user.permissions  # CV038",
+        (
+            "session.refresh(ctx.user, ['roles'])\nfor role in ctx.user.roles:\n"
+            "    session.refresh(role, ['permissions'])\nreturn [role.permissions for role in ctx.user.roles]"
+        ),
+        (
+            "session.refresh(user, ['roles'])\nfor role in user.roles:\n    session.refresh(role, ['permissions'])\n"
+            "made(user.permissions)\nsession.expire_all()\nsession.refresh(user, ['roles'])\n"
+            "return user.permissions  # CV038"
+        ),
+        "session.refresh(key.user, ['roles'])\nreturn key.user.roles",
+        (
+            "found = session.get(User, 1, options=[selectinload(User.roles).selectinload(Role.permissions)])\n"
+            "session.expire_all()\nreturn found.permissions  # CV045"
+        ),
+        # Expired like any other object.
+        "session.expire_all()\nreturn ctx.user.name  # CV037",
+        "made(ctx.user.name)\nsession.expire_all()\nreturn ctx.user.name  # CV037",
+        "session.expire(ctx.user, ['name'])\nreturn ctx.user.id, ctx.user.name  # CV037",
+        "session.expire(user)\nreturn user.name  # CV037",
+        # A context that the function makes, or gets from elsewhere, may have a user with its roles.
+        "own = Context(session=session, user=given)\nreturn own.user.roles  # CV038",
+        "ctx = Context(session=session, user=given)\nreturn ctx.user.roles  # CV038",
+        "return shared.user.roles  # CV038",
+        "return [one.user.roles for one in [ctx]]",
+        # Any other object of a class that is certain.
+        "return user.roles, user.name  # CV038",
+        "return user.permissions  # CV038",
+        "made(user.roles)  # CV038\nuser = given\nreturn user.roles",
+        "return [user.roles for user in team]  # CV038",
+        # One object under two names, and two objects that the same place gives.
+        "other = user\nsession.refresh(user, ['roles'])\nreturn other.roles",
+        "other = user\nsession.expire(other)\nreturn user.name  # CV037",
+        "one, two = team[0], team[1]\nsession.refresh(one, ['roles'])\nreturn two.roles  # CV038",
+        (
+            "session.refresh(user, ['roles'])\none, two = user.roles[0], user.roles[1]\n"
+            "session.refresh(one, ['permissions'])\nreturn two.permissions  # CV038"
+        ),
+        "for user in team:\n    session.refresh(user, ['roles'])\nreturn team[0].roles",
+        "return actor.roles, resolved.roles  # CV038 CV038",
+        "return maybe.roles if maybe else None  # CV038",
+        "return role.users, role.permissions, role.user_count  # CV038 CV038",
+        "return permission.roles  # CV038",
+        "return key.user.roles  # CV038",
+        "return service.user.roles, service.actor.roles  # CV038 CV038",
+        "return service.ctx.user.roles  # CV045",
+        "return load_user(session).roles  # CV038",
+        "made(load_user(session).roles)  # CV038\nreturn load_user(session).roles  # CV038",
+        "load_user(session)\nreturn made().x.roles",
+        "if flag:\n    session.refresh(user, ['roles'])\n    me = user\nreturn me.roles",
+        "found = load_user(session)\nreturn found.roles  # CV038",
+        "found = load_user(session)\ndef inner():\n    return found.roles  # CV038\nreturn inner()",
+        "user = given\nreturn user.roles",
+        "session.refresh(user, ['roles'])\nreturn user.roles",
+        "session.refresh(user, ['roles'])\nuser = load_user(session)\nreturn user.roles  # CV038",
+        (
+            "session.refresh(service.user, ['roles'])\nmade(service.user.roles)\nservice.user = given\n"
+            "return service.user.roles  # CV038"
+        ),
+        "session.refresh(service.user, ['roles'])\nservice = Service(given, ctx)\nreturn service.user.roles  # CV038",
+        # Relationships of the project load as its own code says, which is not in sight.
+        "return member.roles, member.book, member.boss.roles  # CV038 CV038",
+        "return member.chief.roles  # CV038",
+        "return book.shelf, book.shelf.label",
+        # No object of a model of kwik, or one that is known.
+        "return given.roles, [user.roles for user in given]",
+        "return User.roles, select(User.roles)",
+        "user = session.get(User, 1, options=[selectinload(User.roles)])\nreturn user.roles",
+        "return actor.roles if (actor := session.get(User, 1)) else None  # CV045",
+    ],
+)
+def test_relationships_of_kwik_on_any_object(tmp_path: Path, body: str) -> None:
+    """In 2.0 they raise on an object that comes from elsewhere as well, unless it was loaded with them."""
+    source = (
+        f"{OBJECTS}{KWIK_MODELS}from app.models import Member\n"
+        "from kwik.dependencies import current_user, resolved_user\n"
+        "shared = Context(session=made, user=made)\n"
+        "def load_user(session: Session) -> User:\n    return session.scalar(made)\n"
+        f"@router.get('/user')\ndef use_user(session: Session):\n    load_user(session)\n{SERVICE}"
+        f"{GET}def route(\n    session: Session, ctx: Context, flag: bool, given, user: User, actor: current_user,\n"
+        "    resolved: resolved_user, role: Role, permission: Permission, key: ApiKey, service: Service,\n"
+        f"    member: Member, book: Book, team: list[User], maybe: User | None = None,\n):\n{indent(body, '    ')}\n"
+    )
+    check(tmp_path, source, models=f"{MODELS}from kwik.models import User\n{MEMBER}", crud=CRUD)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # What raises does so in any session.
+        "return user.roles, ctx.user.roles  # CV038 CV045",
+        "return session.get(User, 1).roles, session.get(User, 1).permissions  # CV045 CV045",
+        "return [user.roles for user in session.scalars(select(User))]  # CV045",
+        "user = User(name='x')\nsession.add(user)\nsession.flush()\nreturn user.roles  # CV045",
+        "return session.get(Member, 1).book, session.get(Member, 1).boss.roles  # CV045",
+        "return session.get(User, 1, options=[selectinload(User.roles)]).roles",
+        "session.refresh(user, ['roles'])\nreturn user.roles",
+        # Everything else loads on access there.
+        (
+            "book = session.get(Book, 1)\nmade(book.shelf, book.labels)\nbook.title = 'x'\nsession.flush()\n"
+            "made(book.changed)\nsession.expire(book)\nmade(book.title)\nsession.expire_all()\nreturn book.title"
+        ),
+        "return session.get(Role, 1).user_count, session.get(given, 1).roles",
+        # The call of a coroutine there has an entry of its own.
+        "return crud_users.get(entity_id=1, context=ctx).roles",
+    ],
+)
+@pytest.mark.parametrize("stays_sync", [True, False])
+def test_relationships_of_kwik_in_code_with_a_sync_session(tmp_path: Path, body: str, *, stays_sync: bool) -> None:
+    """They raise there as well, in a function that stays sync, and with a sync session in the event loop."""
+    if stays_sync:
+        start = "def main(session: Session, user: User, ctx: Context, given):"
+    elif "crud_users" in body:
+        body, start = "...", "def main():"
+    else:
+        body = f"with Session(eng) as session:\n{indent(body, '    ')}"
+        start = f"{GET}def main(user: User, ctx: Context, given):"
+    uses_session = "session" in body
+    source = (
+        f"{OBJECTS}{KWIK_MODELS}from app.models import Member\n{start}{'  # CV021' if uses_session else ''}\n"
+        f"{indent(body, '    ')}\n"
+    )
+    files = {"models": f"{MODELS}from kwik.models import User\n{MEMBER}", "crud": CRUD}
+    check(tmp_path, "" if stays_sync else source, **files, **({"kept": source} if stays_sync else {}))
+
+
+def test_objects_of_a_crud_class_for_a_model_of_kwik(tmp_path: Path) -> None:
+    """Its methods are read in sync code too, and only the classes of kwik load the count of the users of a role."""
+    crud = (
+        "from kwik.crud import AutoCRUD, UserCtx\nfrom kwik.crud.roles import CRUDRole\nfrom sqlalchemy import select\n"
+        "from sqlalchemy.orm import selectinload\nfrom kwik.crud.users import _CRUDUsers\n"
+        "from kwik.models import Role, User\nclass Roles(AutoCRUD[UserCtx, Role, BaseModel, BaseModel, int]):\n"
+        "    name = 'roles'\nroles = Roles()\n"
+        "class OwnRoles(CRUDRole): ...\nown = OwnRoles()\n"
+        "class Users(_CRUDUsers):\n    select_options = (selectinload(User.roles),)\nusers = Users()\n"
+    )
+    source = (
+        "from app.crud import own, roles, users\n"
+        f"{GET}def route(ctx: Context):\n    made(own.get(entity_id=1, context=ctx).user_count)\n"
+        "    made(roles.get(entity_id=1, context=ctx).user_count)  # CV045\n"
+        "    made(users.get(entity_id=1, context=ctx).roles)\n"
+        "    made(users.get_roles(user=ctx.user, context=ctx)[0].permissions)  # CV045\n"
+        "    return users.get_by_email(email='x', context=ctx).roles  # CV038\n"
+    )
+    kept = (
+        "from app.kept_crud import roles\ndef main(session: Session):\n    return roles.find(session).users  # CV045\n"
+    )
+    tool = '[tool.kwik-migrate]\nkeep_sync = ["app.kept", "app.kept_crud"]\n'
+    find = "    def find(self, session: Session):  # CV021\n        return session.scalar(select(Role))\n"
+    kept_crud = crud.replace("    name = 'roles'\n", find)
+    check(tmp_path, source, tool=tool, crud=crud, kept=kept, kept_crud=kept_crud)
+
+
+def test_relationships_of_kwik_in_a_function_that_run_sync_calls(tmp_path: Path) -> None:
+    """The session that SQLAlchemy gives it is a sync one."""
+    source = (
+        "def read(session: Session):\n    return session.get(User, 1).roles  # CV045\n"
+        "async def go(session: Session):\n    return await session.run_sync(read)\n"
+    )
+    check(tmp_path, KWIK_MODELS + source)
+
+
+def test_relationships_of_kwik_in_a_test(tmp_path: Path) -> None:
+    """The fixtures of kwik give users with everything loaded, and what a test loads is like any other object."""
+    tests = (
+        "def test_one(session, admin_user: User, admin_context: Context):\n    assert admin_user.roles\n"
+        "    assert [role.permissions for role in admin_context.user.roles]\n    assert admin_user.permissions\n"
+        "    assert session.get(User, 1).roles  # CV045\n"
+        "def test_two(sync_session, regular_user: User):\n    assert regular_user.roles\n"
+        "    assert sync_session.get(User, 1).roles  # CV045\n"
+        "def test_three(session, regular_user: User):\n    session.expire_all()\n"
+        "    assert regular_user.name  # CV037\n"
+    )
+    check(tmp_path, LOAD, KWIK_MODELS + tests)
+
+
+def test_relationships_of_kwik_in_kwik_itself(tmp_path: Path) -> None:
+    """Its own definitions count there."""
+    models = (
+        "from sqlalchemy.orm import DeclarativeBase, Mapped, relationship\nclass Base(DeclarativeBase): ...\n"
+        "class User(Base):\n    __tablename__ = 'users'\n"
+        "    roles: Mapped[list['Role']] = relationship(lazy='selectin')\n"
+        "    @property\n    def permissions(self): ...\n"
+        "class Role(Base):\n    __tablename__ = 'roles'\n    users: Mapped[list[User]] = relationship()\n"
+    )
+    write(tmp_path / "src/kwik/models/user.py", models)
+    write(tmp_path / "src/kwik/__init__.py", "")
+    write(tmp_path / "src/kwik/models/__init__.py", "from .user import Role, User\n")
+    source = (
+        f"from kwik.models.user import Role, User\n{GET}def route(session: Session, user: User, role: Role):\n"
+        "    made(user.roles, user.permissions, role.users)\n    return session.get(User, 1).permissions\n"
+    )
+    check(tmp_path, source)
+
+
+def test_messages_on_the_relationships_of_any_object(tmp_path: Path) -> None:
+    """The entry says where the object comes from, and has a call that loads what is read."""
+    raises = 'which is `lazy="raise"` in 2.0, so the read raises'
+    source = (
+        f"{OBJECTS}{KWIK_MODELS}{GET}def route(session: Session, ctx: Context, user: User, flag):\n"
+        "    one = ctx.user if flag else session.get(User, 1)\n    made(one.roles)  # CV045\n"
+        "    made(ctx.user.roles)  # CV045\n    made(user.roles)  # CV038\n"
+        "    made(ctx.user.permissions)  # CV045\n    made(user.permissions)  # CV038\n"
+        "    session.refresh(ctx.user)\n"
+        "    for role in ctx.user.roles:  # CV045\n        made(role.permissions)  # CV045\n"
+        "    made(session.get(User, 1).permissions, session.get(Role, 1).user_count)  # CV045 CV045\n"
+        "    made(crud_users.get(entity_id=1, context=ctx).permissions)  # CV045\n"
+    )
+    first = HEADER.count("\n") + source.partition("    made(")[0].count("\n")
+    mixed, own, given, all_of_own, all_of_given, _again, nested, column, property_, crud = check(
+        tmp_path, source, models=MODELS, crud=CRUD
+    )
+    context = "kwik loads none of the relationships of the user of a context"
+    assert own.message == f"`ctx.user.roles` reads `User.roles`, {raises}: {context}"
+    assert own.fix == 'load it before, by its name: `await session.refresh(ctx.user, ["roles"])`'
+    assert (own.severity, own.family) == ("edit", "prepare")
+    assert given.message == (
+        f"`user.roles` reads `User.roles`, {raises}: it is not certain that the function gets the object with it"
+    )
+    assert given.fix == 'load it before, by its name: `await session.refresh(user, ["roles"])`'
+    assert (given.severity, given.family) == ("review", "prepare")
+    assert all_of_own.message == f"`ctx.user.permissions` reads `User.roles`, {raises}: {context}"
+    assert all_of_own.fix == ("get them with a query: `await crud_users.get_permissions(user=ctx.user, context=ctx)`")
+    assert all_of_given.fix == "get them with a query: `await crud_users.get_permissions(user=user, context=...)`"
+    assert nested.fix == 'load it before, by its name: `await session.refresh(role, ["permissions"])`'
+    assert nested.message.endswith(context)
+    assert mixed.message.endswith(f"the object from line {first} does not have it")
+    assert mixed.fix == 'load it before, by its name: `await session.refresh(one, ["roles"])`'
+    load = "load it with the object: {} in the options of the statement or of `get`"
+    assert property_.fix == load.format("`selectinload(User.roles).selectinload(Role.permissions)`")
+    assert column.message == (
+        "`session.get(Role, 1).user_count` reads `Role.user_count`, which is a deferred column, and an async session "
+        f"loads none on access: the object from line {first + 9} does not have it"
+    )
+    assert column.fix == load.format("`undefer(Role.user_count)`")
+    assert crud.fix == "get them with a query: `await crud_users.get_permissions(user=..., context=...)`"
+
+
+def test_messages_on_the_relationships_of_kwik_in_sync_code(tmp_path: Path) -> None:
+    """Nothing is awaited there, and the methods of the CRUD classes are coroutines."""
+    kept = (
+        f"{OBJECTS}{KWIK_MODELS}def main(session: Session, ctx: Context, user: User):  # CV021\n"
+        "    made(ctx.user.roles)  # CV045\n    made(user.permissions)  # CV038\n"
+        "    made(session.get(User, 1).permissions)  # CV045\n"
+    )
+    _, own, given, loaded = check(tmp_path, "", kept=kept, models=MODELS, crud=CRUD)
+    assert own.fix == 'load it before, by its name: `session.refresh(ctx.user, ["roles"])`'
+    assert given.fix == (
+        'load the roles before, and then what each has: `session.refresh(user, ["roles"])`, and for each `role` of '
+        '`user.roles` `session.refresh(role, ["permissions"])`'
+    )
+    assert loaded.fix == (
+        "load it with the object: `selectinload(User.roles).selectinload(Role.permissions)` "
+        "in the options of the statement or of `get`"
+    )
+
+
 def test_messages_on_the_relationships_of_kwik(tmp_path: Path) -> None:
     """The entry says that the read raises, and how to load what it reads."""
     source = (
         "made(session.get(User, 1).roles)  # CV045\nmade(crud_users.get(entity_id=1, context=ctx).roles)  # CV045\n"
-        "user = crud_users.delete(entity_id=1, context=ctx)\nmade(user.roles)  # CV045"
+        "user = crud_users.delete(entity_id=1, context=ctx)\nmade(user.roles)  # CV038"
     )
     first = OBJECTS.count("\n") + HEADER.count("\n") + ROUTE.count("\n") + KWIK_MODELS.count("\n") + 1
     loaded, crud, deleted = check_body(tmp_path, source, before=KWIK_MODELS)
@@ -1882,6 +2272,12 @@ CHANGED = "item.title = 'x'\nsession.flush()\n"
         ),
         ("class Item(User):\n    part: Mapped['Item'] = relationship()\n", "return session.get(Item, 1).part  # CV045"),
         ("class Item(User):\n    part: Mapped['Item'] = relationship()\n", "return session.get(User, 1).part"),
+        # What a class replaces of a model of kwik.
+        ("class Item(User): ...\n", "return session.get(Item, 1).permissions  # CV045"),
+        (
+            "class Item(User):\n    @property\n    def permissions(self): ...\n",
+            "return session.get(Item, 1).permissions",
+        ),
     ],
 )
 def test_definitions_of_models(tmp_path: Path, models: str, body: str) -> None:
@@ -1969,6 +2365,8 @@ STORE = (
     "    def get_loose(self, context: UserCtx) -> M:\n        return context.session.scalar(context.stmt)\n"
     "    def newest(self, context: UserCtx):\n        return context.session.scalar(self._ordered())\n"
     "    def get_user(self, context: UserCtx):\n        return context.session.scalar(select(User))\n"
+    "    def get_label(self, context: UserCtx):\n"
+    "        return context.session.scalar(select(self.model)).shelf.label  # CV038\n"
     "    def _ordered(self):\n        return select(self.model).options(*self.select_options).order_by(self.model.id)\n"
     "class Shelves(AutoCRUD[UserCtx, Shelf, BaseModel, BaseModel, int]):\n"
     "    def _select(self):\n        return select(Shelf).options(selectinload(Shelf.books))\n"
@@ -2012,7 +2410,7 @@ USES = "from app.store import eager, older, bare, shelves\n" + "".join(
                 for name in ("put", "count", "get_ids", "get_again", "rows", "book_of", "get_extra")
             ),
             *("bare.get_or_404(1, ctx)", "bare.get_loose(ctx)", "eager.newest(ctx)"),
-            *("bare.get_user(ctx)", "eager.get_eager(ctx)"),
+            *("bare.get_user(ctx)", "eager.get_eager(ctx)", "bare.get_label(ctx)"),
             *("shelves.create(obj_in=1, context=ctx)", "shelves.update(entity_id=1, obj_in=1, context=ctx)"),
             "older.get(entity_id=1, context=ctx)",
             "eager.get_if_exist(entity_id=1, context=ctx)",
@@ -2075,11 +2473,11 @@ def test_message_on_what_a_method_loads(tmp_path: Path) -> None:
         "made(shelves.get_full(ctx)[0].label)  # CV045\nmade(bare.get_or_404(1, ctx).shelf)  # CV045\n"
         "made(shelves.put(ctx).books)  # CV045\nmade(shelves.get_raw(ctx).label)  # CV038\n"
         "made(bare.newest(ctx).shelf)  # CV045\nmade(bare.get_user(ctx).roles)  # CV045\n"
-        "made(older.get_eager(ctx).other)  # CV045"
+        "made(older.get_eager(ctx).other)  # CV045\nmade(bare.get_label(ctx).book)  # CV038"
     )
     source = f"{OBJECTS}from app.store import bare, older, shelves\n{ROUTE}{indent(body, '    ').strip()}\n"
     files = {"models": MODELS, "crud": CRUD, "store": STORE, "uses": USES}
-    statement, options, new, unseen, shared, fixed, inherited, _ = check(tmp_path, source, **files)
+    statement, options, new, unseen, shared, fixed, inherited, below, *_ = check(tmp_path, source, **files)
     load = "load it with the object: `selectinload({})` in {}"
     assert statement.fix == load.format("Shelf.label", "the statement of `app.store.Shelves.get_full`")
     assert options.fix == load.format("Book.shelf", "the `select_options` of `Bare`")
@@ -2092,6 +2490,8 @@ def test_message_on_what_a_method_loads(tmp_path: Path) -> None:
         "the `select_options` of `Bare`, unless they have it, which the statement of `app.store.Top.newest` "
         "has to apply: `.options(*self.select_options)`",
     )
+    assert "`Label.book`" in below.message
+    assert "in the `select_options` of `Bare`, unless they have it" in below.fix
     assert fixed.fix == load.format("User.roles", "the statement of `app.store.Top.get_user`")
     assert inherited.fix == load.format("Book.other", "the statement of `app.store.Eager.get_eager`")
 

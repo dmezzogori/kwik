@@ -19,8 +19,8 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.contexts import WITH_SYNC_SESSION
 from kwik_migrate.convert.fixpoint import nearest
-from kwik_migrate.convert.loading import DELETED
-from kwik_migrate.convert.models import DYNAMIC, RAISE
+from kwik_migrate.convert.loading import DELETED, dotted
+from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE
 from kwik_migrate.convert.objects import WITH_QUERY, LazyRead, ObjectReader, StaleRead
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE
 from kwik_migrate.convert.session_calls import ASYNC_SESSION, SessionCalls, is_inside, shown
@@ -55,11 +55,14 @@ LAZY = "loads lazily, which an async session cannot do"
 HOW_LOADED = {
     RAISE: 'is `lazy="raise"` in 2.0, so the read raises',
     WITH_QUERY: "only a query loads, and an async session sends none on access",
+    DEFERRED: "is a deferred column, and an async session loads none on access",
 }
 """What a message says of a relationship; ``LAZY`` for any other."""
 READS = "`{}` reads `{}`"
 WITHOUT = "{}, which {}: the object from line {} does not have it"
 UNCERTAIN = "{}, which {}: it is not certain that the object from line {} has it"
+OF_CONTEXT = "{}, which {}: kwik loads none of the relationships of the user of a context"
+OF_GIVEN = "{}, which {}: it is not certain that the function gets the object with it"
 CLASS_UNKNOWN = (
     "`{}` may read a relationship that is not loaded: some model has one of that name, and the class of the object "
     "from line {} is not known"
@@ -70,7 +73,9 @@ OF_ALIAS = "{}, where `alias` is the `aliased(...)` that the statement selects,"
 IN_OPTIONS = "the options of the statement or of `get`"
 LOAD_BEFORE = "load it before, by its name: `{}`"
 LOAD_BEFORE_DELETED = "load it before the object is deleted, by its name: `{}`"
-REFRESH = 'await session.refresh({}, ["{}"])'
+REFRESH = 'session.refresh({}, ["{}"])'
+GET_PERMISSIONS = "get them with a query: `await crud_users.get_permissions(user={}, context={})`"
+LOAD_EACH = "load the roles before, and then what each has: `{}`, and for each `role` of `{}.roles` `{}`"
 CHECK_LOADED = "check that what loads the object loads `{}` with it"
 QUERY_APART = "read the related objects with a `select(...)` of their own"
 
@@ -213,61 +218,81 @@ class _Rules:
         proven: the class of the object, or its options, are not in sight, or it is loaded on another path. An object is
         one that a method of an async session or of a CRUD class gives, or that the function makes and flushes. Those
         of kwik apply ``select_options``; the methods of the project are read for what they load, with the functions
-        that make their statements. To assign a collection reads the old one. The relationships of the models of kwik
-        that are ``lazy="raise"`` in 2.0 count; one with ``lazy="write_only"`` never loads on access.
+        that make their statements. To assign a collection reads the old one, and ``lazy="write_only"`` never loads.
 
-        Not seen: an object that the function is given, gets from a function that is no method of a CRUD class, or keeps
-        in an attribute or dictionary, but for its expiration; one that is expired under another name, or is in a
-        collection when it is flushed or expired by name; one from ``session.merge``, or that ``get`` finds in the
-        session, where its options do nothing. Deferred columns and ``load_only``. Association proxies, and any other
-        property or method that reads an attribute, which ``prepare lazy-loads`` lists; ``getattr`` and a collection
-        that ``setattr`` assigns. What an insert leaves out where the mapper has ``eager_defaults: False``. A model
-        outside the project or inside a function, and a relationship made by ``backref`` or ``declared_attr``. A flush
-        by a query, a commit or a method of kwik, and the expiration by ``rollback()``. What ``first, *rest = ...``
-        binds, what ``map``, ``filter`` and ``zip`` give, and the defaults, decorators and base classes of functions
-        and classes inside the function, or what these read. What ``.query(...)`` gives has a code of its own. Code
-        whose session stays sync, where a relationship of kwik raises as well.
+        The relationships of the models of kwik that are ``lazy="raise"`` in 2.0 count on any object whose class is
+        certain, with a sync session too; ``User.permissions`` reads two of them. Kwik loads none with the user of a
+        context, so this is a ``CV045`` when the function is given the context, and a ``CV038`` for any other object
+        that comes from elsewhere. Tests are given objects by the fixtures of kwik, with everything loaded.
+
+        A ``CV045`` can stand at a read that works: where the session has the related object already, after
+        ``awaitable_attrs``, and where another function, a comprehension or a lambda loaded the relationship. So can a
+        ``CV037`` after ``refresh(x, ["shelf"])`` of an expired object, which loads its columns as well.
+
+        Not seen: a relationship of the project on an object that comes from elsewhere, and ``user_count`` of such a
+        role. An object that is expired, or refreshed as a whole, under another name, or that is in a collection then;
+        one from ``session.merge``, ``partitions()`` or ``mappings()``, or that a relationship adds to the session; one
+        that ``get`` finds there, where its options do nothing. What ``model_validate(x)`` or a response model reads, an
+        attribute of a subclass on an object loaded as its base, deferred columns and ``load_only``, what ``lazyload``
+        switches off, association proxies, and any other property or method that reads an attribute, which ``prepare
+        lazy-loads`` lists; ``getattr`` and a collection that ``setattr`` assigns. What an insert leaves out where the
+        mapper has ``eager_defaults: False``. A model outside the project or inside a function, and a relationship made
+        by ``backref`` or ``declared_attr``. A flush by a query, a commit, another function or a method of kwik, the
+        expiration by ``rollback()``, and any with a sync session, after which what raises has to be loaded again. What
+        ``first, *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and ``+`` give, what is more than four
+        relationships away, and a variable that may hold very many different values. The defaults, decorators and base
+        classes of functions and classes inside the function, or what these read. What ``.query(...)`` gives has a code
+        of its own.
         """
         reader = ObjectReader(self._sessions)
         for info in self._symbols.function_of.values():
-            if info.name not in self._analysis.in_event_loop or is_inside(info.name, self._analysis.excluded):
+            if is_inside(info.name, self._analysis.excluded):
                 continue
+            is_test, is_async = self._facts.is_test_code(info.name), self._sessions.runs_in_loop(info.name)
             for read in reader.read(info):
-                yield (self._lazy_entry if isinstance(read, LazyRead) else self._stale_entry)(info.module, read)
+                if isinstance(read, StaleRead):
+                    yield self._stale_entry(info.module, read)
+                elif not is_test or read.missing[0].stage != "given":
+                    yield self._lazy_entry(info.module, read, is_async=is_async)
 
     def _stale_entry(self, module: str, read: StaleRead) -> Entry:
         effect, fix = (FLUSHED, LOAD_FLUSHED) if read.cause.is_flush else (EXPIRED, LOAD_AGAIN)
         message = STALE.format(self._shown(module, read.node), read.cause.code, read.cause.line, effect)
         line = self._line(module, read.node.attr)
-        return self._entry("CV037", module, line, message, fix.format(self._refresh(module, read.node)))
+        call = REFRESH.format(dotted(read.node.value) or "...", read.node.attr.value)
+        return self._entry("CV037", module, line, message, fix.format(f"await {call}"))
 
-    def _refresh(self, module: str, node: libcst.Attribute) -> str:
-        """Return the call that loads an attribute, without the object where that has no name."""
-        holder = self._shown(module, node.value) if isinstance(node.value, libcst.Name) else "..."
-        return REFRESH.format(holder, node.attr.value)
-
-    def _lazy_entry(self, module: str, read: LazyRead) -> Entry:
+    def _lazy_entry(self, module: str, read: LazyRead, *, is_async: bool) -> Entry:
         text, attribute = self._shown(module, read.node), read.node.attr.value
-        lines = " or ".join(map(str, sorted({one.at[0] for one in read.missing})))
+        lines = " or ".join(map(str, sorted({one.at[0] for one in read.missing if one.stage != "given"})))
         if read.doubt == "class":
             message, fix = CLASS_UNKNOWN.format(text, lines), CHECK_LOADED.format(attribute)
         else:
-            template = WITHOUT if read.doubt is None else UNCERTAIN
+            certain, uncertain = (WITHOUT, UNCERTAIN) if lines else (OF_CONTEXT, OF_GIVEN)
+            template = certain if read.doubt is None else uncertain
             message = template.format(READS.format(text, read.relationship), HOW_LOADED.get(read.lazy, LAZY), lines)
-            fix = QUERY_APART if read.lazy == DYNAMIC else self._load(module, read)
+            fix = QUERY_APART if read.lazy == DYNAMIC else self._load(read, is_async=is_async)
         code = "CV045" if read.doubt is None else "CV038"
         return self._entry(code, module, self._line(module, read.node.attr), message, fix)
 
-    def _load(self, module: str, read: LazyRead) -> str:
+    @staticmethod
+    def _load(read: LazyRead, *, is_async: bool) -> str:
         """Return what loads a relationship: the options of each object that has some, or else a refresh by name."""
-        places = {one.place for one in read.missing}
+        # Options do nothing for an object that is given, or that is expired since.
+        places = {None if one.stage == "given" or one.under == len(one.via) else one.place for one in read.missing}
+        holder, wait = dotted(read.node.value) or "...", "await " if is_async else ""
+        if places.isdisjoint({None, DELETED}):
+            # Of the statements of one line, that with the most options says after which one the others go.
+            objects = {(one.at, one.via): one for one in sorted(read.missing, key=lambda one: one.under)}
+            options = dict.fromkeys(_options_of(objects[key], read.lazy) for key in sorted(objects))
+            return LOAD_WITH.format(" and ".join(options))
+        if read.is_far and is_async:
+            return GET_PERMISSIONS.format(holder, holder.removesuffix(".user") if holder.endswith(".user") else "...")
+        if read.is_far:
+            return LOAD_EACH.format(REFRESH.format(holder, "roles"), holder, REFRESH.format("role", "permissions"))
         if DELETED in places:
-            return LOAD_BEFORE_DELETED.format(REFRESH.format("...", read.node.attr.value))
-        if None in places:
-            return LOAD_BEFORE.format(self._refresh(module, read.node))
-        # Of the statements of one line, that with the most options says after which one the others go.
-        objects = {one.at: one for one in sorted(read.missing, key=lambda one: one.under)}
-        return LOAD_WITH.format(" and ".join(dict.fromkeys(map(_options_of, (objects[at] for at in sorted(objects))))))
+            return LOAD_BEFORE_DELETED.format(wait + REFRESH.format("...", read.node.attr.value))
+        return LOAD_BEFORE.format(wait + REFRESH.format(holder, read.node.attr.value))
 
     # -- legacy queries ----------------------------------------------------------------------------------------
 
@@ -406,9 +431,11 @@ class _Rules:
         return "nothing in sight runs it in the event loop", root
 
 
-def _options_of(missing: Entity) -> str:
-    """Return the loader options that load an object that is missing, and where they go."""
-    text = ".".join(f"selectinload({step})" for step in missing.via[missing.under :])
+def _options_of(missing: Entity, lazy: str) -> str:
+    """Return the loader options that load what is missing, and where they go."""
+    *way, last = missing.via[missing.under :]
+    last = f"undefer({last})" if lazy == DEFERRED else f"selectinload({last})"
+    text = ".".join([*(f"selectinload({step})" for step in way), last])
     text = UNDER.format(text, missing.via[missing.under - 1]) if missing.under else f"`{text}`"
     if missing.is_alias:
         text = OF_ALIAS.format(text)

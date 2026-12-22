@@ -110,11 +110,15 @@ class Entity:
     ``at`` is the line and column where the function gets it. ``place`` says where its loader options are, empty for
     those of a statement or ``get``, None when there are none. ``via`` has the relationships that lead to it from the
     object that the query names, as loader options name them, of which options load the first ``under``. ``back`` is
-    the one that leads back to an object which the session has, with that object. ``held`` has the attributes that got a
-    value since, by an assignment or a ``refresh`` that names them, and ``expired`` is what removed all values since.
+    the one that leads back to an object which the session has, with that object. ``held`` has the attributes that got
+    a value since, by an assignment or a ``refresh`` that names them, with those of the objects that they lead to as
+    ``shelf.label``. ``expired`` is what removed all values since.
 
     One that the function makes is ``new`` until a flush has ``made`` its row: it has what it was given then, and none
     of the relationships that a query loads with an object. ``computed`` are the attributes that it was given as SQL.
+    One that is ``given`` to the function has its name as ``place``, if it has one, and nothing is known of it but its
+    class. What an object lacks may load ``on_access`` when its session is a sync one or not known: only what raises
+    counts then.
     """
 
     cls: str | None
@@ -127,13 +131,14 @@ class Entity:
     is_alias: bool = False
     held: frozenset[str] = NAMES
     expired: Cause | None = None
-    stage: Literal["new", "made", "loaded"] = "loaded"
+    stage: Literal["new", "made", "loaded", "given"] = "loaded"
     computed: frozenset[str] = NAMES
+    on_access: bool = False
 
     @property
     def key(self) -> Key:
         """What tells the object from others."""
-        return (self.at, self.via)
+        return (self.at, self.place, self.via)
 
     def has(self, attribute: str, is_related: Callable[[str, str], bool]) -> bool:
         """Tell whether a relationship is loaded."""
@@ -231,8 +236,17 @@ def change(values: Values, function: Callable[[Entity], Entity]) -> Values:
 
 
 def load(values: Values, keys: Collection[Key], names: Iterable[str]) -> Values:
-    """Return values in which the objects with some ``keys`` have the attributes ``names``."""
-    return change(values, lambda one: replace(one, held=one.held.union(names)) if one.key in keys else one)
+    """Return values in which the objects with some ``keys`` have attributes, also for the objects that lead to them."""
+
+    def loaded(one: Entity) -> Entity:
+        held = one.held
+        for at, place, via in keys:
+            if (at, place, via[: len(one.via)]) == one.key:
+                way = "".join(f"{step.rpartition('.')[2]}." for step in via[len(one.via) :])
+                held = held.union(f"{way}{name}" for name in names)
+        return replace(one, held=held)
+
+    return change(values, loaded)
 
 
 def entities(values: Values) -> list[Entity]:
@@ -392,16 +406,18 @@ class State:
     """
     What the names of a function may hold at one point of it, and what became of the objects under them.
 
-    ``noted`` has what is reported already.
+    ``noted`` has what is reported already, and ``expired`` is what removed the values of all objects of the session,
+    also of those that are read later.
     """
 
     values: dict[str, Values] = field(default_factory=dict)
     tracks: dict[str, Track] = field(default_factory=dict)
     noted: frozenset[Note] = frozenset()
+    expired: Cause | None = None
 
     def copy(self) -> State:
         """Return a state that changes on its own."""
-        return State(dict(self.values), dict(self.tracks), self.noted)
+        return State(dict(self.values), dict(self.tracks), self.noted, self.expired)
 
     def has(self, name: str) -> bool:
         """Tell whether a name is known to be bound at this point."""
@@ -425,6 +441,15 @@ class State:
         """Return what tells the objects under a name from others."""
         return {one.key for one in self.objects(name)} or {name}
 
+    def unbind(self, name: str) -> None:
+        """Forget what a name or dotted name holds, and what its attributes do."""
+        for other in [one for one in {name, *self.values, *self.tracks} if f"{one}.".startswith(f"{name}.")]:
+            # An object that is given is told from others by the name, which another one has now.
+            keys = {key for of, _ in self.noted for key in of if isinstance(key, tuple) and key[1] == other}
+            self.forget({other, *keys})
+            self.values.pop(other, None)
+            self.tracks.pop(other, None)
+
     def forget(self, keys: set[Key], names: Iterable[str] | None = None) -> None:
         """Forget that attributes of some objects are reported, all or those with ``names``: they changed since."""
         self.noted = frozenset(
@@ -445,9 +470,15 @@ def join(states: Iterable[State | None]) -> State | None:
             # Nothing became of an object without a track; a name that is not bound yet has no object.
             both = [one.tracks.get(name, Track()) for one in (joined, state) if one.has(name)]
             joined.tracks[name] = reduce(Track.__or__, both)
-        for name, values in state.values.items():
-            joined.values[name] = united(joined.values.get(name, NOTHING) | values)
+        for name in dict.fromkeys((*joined.values, *state.values)):
+            both = [one.values.get(name) for one in (joined, state)]
+            known = NOTHING.union(*filter(None, both))
+            # Where a path has not read an object that the function is given, it is as it was.
+            unread = [one.expired for one, values in zip((joined, state), both, strict=True) if values is None]
+            fresh = [one for one in entities(known) if unread and one.place == name]
+            joined.values[name] = united(known | {replace(one, held=NAMES, expired=unread[0]) for one in fresh})
         joined.noted &= state.noted
+        joined.expired = joined.expired or state.expired
     return joined
 
 

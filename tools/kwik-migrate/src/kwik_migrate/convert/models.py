@@ -21,7 +21,7 @@ from kwik_migrate.index import ProjectIndex
 from kwik_migrate.prepare import lazy_static
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
     from kwik_migrate.convert.scopes import Binding, Scope
     from kwik_migrate.convert.symbols import ClassInfo, SymbolIndex
@@ -32,6 +32,7 @@ DYNAMIC = "dynamic"
 WRITE_ONLY = "write_only"
 """The kinds of relationships that are read with a query of their own: ``write_only`` never loads on access."""
 RAISE = "raise"
+DEFERRED = "deferred"
 
 Moment = Literal["flush", "update"]
 """After which statements an attribute that the database makes has no value: any of a flush, or an update."""
@@ -39,7 +40,7 @@ Moment = Literal["flush", "update"]
 COMPUTED = "Computed"
 ON_UPDATE = "onupdate"
 SERVER_ON_UPDATE = "server_onupdate"
-"""What gives a column a value when its row is updated: the first is an argument without a name."""
+"""What gives a column a value when its row is updated."""
 COLUMN_PROPERTY = "column_property"
 RELATIONSHIP = "relationship"
 MAPPED_BY = frozenset(
@@ -79,6 +80,7 @@ class Models:
     def __init__(self, symbols: SymbolIndex) -> None:
         """Read the relationships of the classes of a project."""
         self._symbols = symbols
+        self._mapped: dict[str, bool] = {}
         self._lazy = {(item.model, item.attribute): item.lazy for item in self._lazy_relationships()}
         self.lazy_names = {name: RAISE for (_, name), (_, is_many) in names.KWIK_RELATIONSHIPS.items() if is_many}
         for (_, attribute), lazy in sorted(self._lazy.items(), key=lambda item: item[1] != DYNAMIC):
@@ -109,6 +111,11 @@ class Models:
 
     def is_mapped(self, cls: str) -> bool:
         """Tell whether a class is a model: a base says so, or its body has a table or an attribute that is mapped."""
+        if cls not in self._mapped:
+            self._mapped[cls] = self._is_mapped(cls)
+        return self._mapped[cls]
+
+    def _is_mapped(self, cls: str) -> bool:
         for name in self._symbols.mro(cls):
             info = self._symbols.classes.get(name)
             if info is None:
@@ -154,13 +161,22 @@ class Models:
         if info is not None:
             lazy = self._lazy.get((info.name, attribute))
             return None if lazy == WRITE_ONLY else lazy
-        target = self._of_kwik(cls, attribute)
-        return RAISE if target is not None and target.is_many else None
+        return RAISE if self.raises(cls, attribute) else self._of_kwik(names.KWIK_DEFERRED, cls, attribute)
 
-    def _of_kwik(self, cls: str, attribute: str) -> Target | None:
-        """Return what a relationship of a model of kwik gives, which the project does not define itself."""
-        found = (names.KWIK_RELATIONSHIPS.get((name, attribute)) for name in self._symbols.mro(cls))
-        return next((Target(*target) for target in found if target is not None), None)
+    def raises(self, cls: str, attribute: str) -> bool:
+        """Tell whether an attribute is a relationship of a model of kwik that raises where it is not loaded."""
+        target = self.target(cls, attribute) if self._definition(cls, attribute) is None else None
+        return target is not None and target.is_many is True
+
+    def reads(self, cls: str | None, attribute: str) -> tuple[str, ...]:
+        """Return the relationships that lead to what an attribute gives: itself, but for a property of kwik."""
+        is_own = cls is None or self._definition(cls, attribute) is not None
+        return (None if is_own else self._of_kwik(names.KWIK_PROPERTIES, cls, attribute)) or (attribute,)
+
+    def _of_kwik[Row](self, table: Mapping[tuple[str, str], Row], cls: str, attribute: str) -> Row | None:
+        """Return what a table says of an attribute of a model of kwik, or of a class of the project that is one too."""
+        names_of_kwik = (name for name in self._symbols.mro(cls) if name not in self._symbols.classes)
+        return next((table[name, attribute] for name in names_of_kwik if (name, attribute) in table), None)
 
     def inverse(self, cls: str, attribute: str) -> str | None:
         """
@@ -169,7 +185,7 @@ class Models:
         It leads to one object then, by a key that is not on the side of ``cls``: the session has the object already.
         """
         info, target = self._definition(cls, attribute), self.target(cls, attribute)
-        has_key = not (target and target.is_many) and self._definition(cls, f"{attribute}_id") is not None
+        has_key = self._definition(cls, f"{attribute}_id") is not None
         if info is None or target is None or target.cls is None or has_key:
             return None
         for call, _ in self._calls_of(info.scope.bindings[attribute]):
@@ -183,7 +199,8 @@ class Models:
         """Return what a relationship gives, None when the attribute is no relationship or is read with a query."""
         info = self._definition(cls, attribute)
         if info is None:
-            return self._of_kwik(cls, attribute)
+            given = self._of_kwik(names.KWIK_RELATIONSHIPS, cls, attribute)
+            return None if given is None else Target(*given)
         bindings = info.scope.bindings[attribute]
         calls = self._calls_of(bindings)
         made = next((made for made in calls if self._last_name(made[0].func, made[1]) == RELATIONSHIP), None)
@@ -294,7 +311,7 @@ class Models:
             name = None if arg.keyword is None else arg.keyword.value
             is_computed = isinstance(arg.value, libcst.Call) and self._last_name(arg.value.func, scope) == COMPUTED
             is_made = name == SERVER_ON_UPDATE and not is_none(arg.value)
-            if (name is None and is_computed) or is_made or (name == ON_UPDATE and self.is_sql(arg.value, scope)):
+            if is_computed or is_made or (name == ON_UPDATE and self.is_sql(arg.value, scope)):
                 return "update"
         return None
 

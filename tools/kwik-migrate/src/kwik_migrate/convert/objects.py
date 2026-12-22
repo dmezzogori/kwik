@@ -6,14 +6,17 @@ A function is read from its first statement to its last, with what each name may
 of a relationship that loads lazily, on an object that was loaded without it, and of an attribute whose value a flush or
 an expiration has removed. What an object lacks is one missing load, so it is found once on each path.
 
-Only names are followed, and the collections, rows and relationships that lead to an object from one. An object that is
-kept in an attribute or a dictionary, or that another function is given or returns, is not: but for the methods of
-CRUD classes, whose code is read to see what they load.
+Only names are followed, and the collections, rows and relationships that lead to an object from one, and the methods of
+CRUD classes, whose code is read to see what they load. Of an object that comes from anywhere else, as a parameter, an
+attribute or the result of another function, only the class is known, when its type says it: what counts then are the
+relationships of kwik that raise unless they are loaded.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from functools import reduce
+from itertools import accumulate
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -25,6 +28,7 @@ from kwik_migrate.convert.loaded import (
     NOTHING,
     UNSEEN,
     Entity,
+    Loads,
     Many,
     Option,
     State,
@@ -41,22 +45,22 @@ from kwik_migrate.convert.loaded import (
     started,
     united,
 )
-from kwik_migrate.convert.loading import MAX_DEPTH, WITHOUT_LOADING, CallReader
-from kwik_migrate.convert.models import DYNAMIC, RAISE, UNMAPPED, Models
+from kwik_migrate.convert.loading import MAX_DEPTH, WITHOUT_LOADING, CallReader, dotted
+from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE, UNMAPPED, Models
+from kwik_migrate.convert.names import CONTEXT
 from kwik_migrate.convert.scopes import Assigned, bound_names, parameters_of
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
-    from collections.abc import Set as AbstractSet
+    from collections.abc import Sequence
 
-    from kwik_migrate.convert.loaded import Cause, Key, Note, Value, Values
+    from kwik_migrate.convert.loaded import Cause, Note, Value, Values
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.session_calls import SessionCalls
     from kwik_migrate.convert.symbols import FunctionInfo
 
 WITH_QUERY = "with a query"
 """How a relationship is loaded that comes with its object, for one that no query gave."""
-PROVEN = frozenset({"select", "True", DYNAMIC, RAISE, WITH_QUERY})
+PROVEN = frozenset({"select", "True", DYNAMIC, RAISE, DEFERRED, WITH_QUERY})
 """The values of ``lazy`` with which a relationship is not there; any other is one that cannot be read."""
 
 MAX_STEPS = 4
@@ -72,8 +76,9 @@ class LazyRead:
     """
     A read of a ``relationship`` that an object does not have; ``lazy`` says how it is loaded.
 
-    ``missing`` is what it would give, for each object that may be read. ``doubt`` says what is not proven: the class of
-    the object, or that it lacks the relationship. The assignment of a collection is a read, of the old one.
+    ``missing`` is what the attribute would give, for each object that may be read: a property of kwik ``is_far`` from
+    the relationship. ``doubt`` says what is not proven: the class of the object, or that it lacks the relationship. The
+    assignment of a collection is a read, of the old one.
     """
 
     node: libcst.Attribute = field(compare=False)
@@ -81,6 +86,7 @@ class LazyRead:
     lazy: str
     doubt: Doubt | None
     missing: tuple[Entity, ...]
+    is_far: bool
 
 
 @dataclass(frozen=True)
@@ -155,7 +161,15 @@ class _Walker(CallReader):
     # -- statements --------------------------------------------------------------------------------------------
 
     def run_function(self, node: libcst.FunctionDef) -> None:
-        """Read the body of a function."""
+        """Read the body of a function, whose parameters have the class that their annotation names."""
+        outer = self._symbols.raw_functions[self._scope].outer
+        for _, param in parameters_of(node.params):
+            target = None if param.annotation is None else self._models.named_in(param.annotation.annotation, outer)
+            if target is not None:
+                name, at = param.name.value, self._at(param)
+                place = "" if target.is_many else name
+                one: Values = frozenset({Entity(target.cls, at, UNSEEN, place, stage="given", on_access=True)})
+                self._bind(name, many(one) if target.is_many else one)
         self._run(node.body)
 
     def _run(self, body: libcst.BaseSuite | libcst.Else | libcst.Finally) -> None:
@@ -182,10 +196,8 @@ class _Walker(CallReader):
                 if orelse is not None:
                     self._statement(orelse) if isinstance(orelse, libcst.If) else self._run(orelse)
                 self._state = join([end, self._state])
-            case libcst.For(iter=source):
-                self._for(node, iterate(self.value(source)))
-            case libcst.While(test=test):
-                self._loop(node, lambda: self._test(test)[1:])
+            case libcst.For() | libcst.While():
+                self._loop(node)
             case libcst.Try() | libcst.TryStar():
                 self._try(node)
             case libcst.With(items=items, body=body):
@@ -235,42 +247,15 @@ class _Walker(CallReader):
             case _:
                 self._visit(node)
 
-    def _for(self, node: libcst.For, items: Values) -> None:
-        """Read a loop over ``items``, which are there before it runs: what expires all objects expires them as well."""
-        name = f"{ITEMS}{self._at(node)}"
+    def _loop(self, node: libcst.For | libcst.While) -> None:
+        items = iterate(self.value(node.iter)) if isinstance(node, libcst.For) else NOTHING
+        name, keys = f"{ITEMS}{self._at(node)}", keys_in(items)
+        # The items are there before the loop runs: what expires all objects expires them as well.
         self.state.values[name] = items
-
-        def start() -> tuple[State, State]:
-            left = self.state.copy()
-            self._store(node.target, self.state.values[name])
-            return self.state, left
-
-        keys = keys_in(items)
-        end = self._loop(node, start, keys)
-        if self._state is None:
-            return
-        del self._state.values[name]
-        # What the loop loaded for each item is there in the list that has them.
-        last = [] if end is None else [one for bound in bound_names(node.target) for one in end.objects(bound.value)]
-        for key in keys & {one.key for one in last}:
-            names = frozenset.intersection(*(one.held for one in last if one.key == key))
-            self._state.values = {other: load(values, {key}, names) for other, values in self._state.values.items()}
-
-    def _loop(
-        self,
-        node: libcst.For | libcst.While,
-        start: Callable[[], tuple[State | None, ...]],
-        items: AbstractSet[Key] = frozenset(),
-    ) -> State | None:
-        """
-        Read a loop, and return what holds at the end of its body, None when something else may end the loop.
-
-        ``start`` gives what holds where the body runs, and where the loop ends before it.
-        """
         head, breaks = self.state, []
         for _ in range(MAX_ROUNDS):
             self._state = head.copy()
-            self._state, _ = start()
+            self._start(node, name)
             self._breaks.append([])
             self._continues.append([])
             self._run(node.body)
@@ -280,14 +265,29 @@ class _Walker(CallReader):
             if end is None or following == head:
                 break
             # Where the loop does not run there are no items, so what is noted of them is so on each path.
-            noted = frozenset(note for note in end.noted if note[0] <= items)
+            noted = frozenset(note for note in end.noted if note[0] <= keys)
             head = replace(following, noted=following.noted | noted)
         self._state = head.copy()
-        _, self._state = start()
+        self._state = self._start(node, name)
         if node.orelse is not None:
             self._run(node.orelse)
         self._state = join([self._state, *breaks])
-        return None if breaks else end
+        if self._state is None or end is None or breaks or not items:
+            return
+        # What the loop loaded for each item is there in the list that has them.
+        last = [one for bound in bound_names(node.target) for one in end.objects(bound.value)]
+        for key in {one.key for one in last}:
+            names = frozenset.intersection(*(one.held for one in last if one.key == key))
+            self._state.values = {other: load(values, {key}, names) for other, values in self._state.values.items()}
+
+    def _start(self, node: libcst.For | libcst.While, items: str) -> State | None:
+        """Begin a round of a loop over what the name ``items`` holds, and return what holds where it ends instead."""
+        if isinstance(node, libcst.While):
+            _, self._state, left = self._test(node.test)
+            return left
+        left = self.state.copy()
+        self._store(node.target, self.state.values[items])
+        return left
 
     def _try(self, node: libcst.Try | libcst.TryStar) -> None:
         raised: State | None = self.state.copy()
@@ -342,6 +342,8 @@ class _Walker(CallReader):
                 replaced = [one for one in entities(self.value(holder)) if self._is_collection(one, attribute, source)]
                 if replaced:
                     self._read(target, replaced)
+                if name := dotted(target):
+                    self.state.unbind(name)
                 if isinstance(holder, libcst.Name):
                     self._write(holder, attribute, source)
             case _:
@@ -359,9 +361,8 @@ class _Walker(CallReader):
         state = self.state
         track = state.tracks.get(source.value) if isinstance(source, libcst.Name) else None
         track = started(values) if track is None else track
-        state.forget({name})
+        state.unbind(name)
         state.values[name] = values
-        state.tracks.pop(name, None)
         if track is not None:
             state.tracks[name] = track
 
@@ -396,7 +397,7 @@ class _Walker(CallReader):
             case libcst.Attribute():
                 return self._attribute(node)
             case libcst.Call():
-                return self._call(node)
+                return self._call(node) or self._given(node)
             case libcst.Await(expression=inner):
                 return self.value(inner)
             case libcst.NamedExpr(target=target, value=inner):
@@ -454,8 +455,23 @@ class _Walker(CallReader):
                 self._visit(child)
 
     def _name(self, node: libcst.Name) -> Values:
-        values = self.state.values.get(node.value)
-        return self._defined(node) if values is None else values
+        return self.state.values.get(node.value) or self._given(node) or self._defined(node)
+
+    def _given(self, node: libcst.BaseExpression) -> Values:
+        """Return the object that a function gets from elsewhere, of which its type says the class and nothing else."""
+        cls, name, state = self._type(node), dotted(node), self.state
+        if cls is None or not self._models.is_mapped(cls):
+            return NOTHING
+        root = name.partition(".")[0]
+        is_own = not name or state.has(root) or self._symbols.resolve(libcst.Name(root), self._scope) is not None
+        # Nothing is loaded with the user of a context, but the function may have made the context itself.
+        holder = self._type(node.value) if isinstance(node, libcst.Attribute) and not is_own else None
+        loads = Loads(is_open=not self._symbols.is_subclass(holder or "", CONTEXT))
+        at, expired = (0, 0) if name else self._at(node), None if is_own else state.expired
+        found: Values = frozenset({Entity(cls, at, loads, name, expired=expired, stage="given", on_access=True)})
+        if name:
+            state.values[name] = found
+        return found
 
     def _collection(self, node: libcst.BaseExpression, elements: Sequence[libcst.BaseElement]) -> Values:
         items = [self.value(element.value) for element in elements]
@@ -519,8 +535,10 @@ class _Walker(CallReader):
         values, attribute = self.value(node.value), node.attr.value
         objects = entities(values)
         self._read(node, objects, method)
+        if (known := self.state.values.get(dotted(node))) is not None:
+            return known
         if not objects:
-            return self._other_attribute(node, values)
+            return self._given(node) or self._other_attribute(node, values)
         if method in WITHOUT_LOADING and isinstance(node.value, libcst.Name) and objects[0].stage == "new":
             self._hold(node.value.value, attribute)
         found: set[Value] = set()
@@ -528,32 +546,39 @@ class _Walker(CallReader):
             if one.back is not None and one.back[0] == attribute:
                 found.add(one.back[1])
                 continue
-            target = None if one.cls is None else self._models.target(one.cls, attribute)
-            if target is None or len(one.via) == MAX_STEPS:
+            *way, last = self._models.reads(one.cls, attribute)
+            holder = reduce(self._related, way, one)
+            target = None if holder.cls is None else self._models.target(holder.cls, last)
+            if target is None or len(one.via) >= MAX_STEPS:
                 continue
-            given = self._related(one, attribute, target.cls)
+            given = self._related(holder, last)
             if target.is_many is not False:
                 found.add(Many(frozenset({given})))
             if not target.is_many:
                 found.add(given)
-        return frozenset(found)
+        return frozenset(found) or self._given(node)
 
-    def _related(self, one: Entity, attribute: str, cls: str | None) -> Entity:
-        """Return the object of ``cls`` that a relationship of another one gives."""
+    def _related(self, one: Entity, attribute: str) -> Entity:
+        """Return the object that a relationship of another one gives."""
+        target = None if one.cls is None else self._models.target(one.cls, attribute)
+        cls = None if target is None else target.cls
         is_related, is_first = self._reader.is_related, not one.via
         below = one.loads.below(one.cls, attribute, is_related)
         if attribute in one.held:
             below |= UNSEEN  # another object may have been assigned
+        held = frozenset(name.removeprefix(f"{attribute}.") for name in one.held if name.startswith(f"{attribute}."))
         is_under = one.under == len(one.via) and one.loads.cover(one.cls, attribute, is_related)
         via = (*one.via, f"{'alias' if one.is_alias and is_first else _last(one.cls)}.{attribute}")
         inverse = self._models.inverse(one.cls or "", attribute)
         back = None if inverse is None else (inverse, one)
-        return Entity(cls, one.at, below, one.place, via, one.under + is_under, back, one.is_alias)
+        under, stage = one.under + is_under, "given" if one.stage == "given" else "loaded"
+        return Entity(
+            cls, one.at, below, one.place, via, under, back, one.is_alias, held, stage=stage, on_access=one.on_access
+        )
 
     def _read(self, node: libcst.Attribute, objects: Sequence[Entity], method: str | None = None) -> None:
         """Note the read of an attribute that an object does not have, unless a read before it is noted for the same."""
-        attribute, state = node.attr.value, self.state
-        name = node.value.value if isinstance(node.value, libcst.Name) else ""
+        attribute, state, name = node.attr.value, self.state, dotted(node.value)
         keys = frozenset(one.key for one in objects) or frozenset({name})
         left = [one for one in objects if (frozenset({one.key}), attribute) not in state.noted]
         if (objects and not left) or (keys, attribute) in state.noted:
@@ -570,7 +595,8 @@ class _Walker(CallReader):
     def _stale(self, node: libcst.Attribute, name: str, objects: Sequence[Entity]) -> Cause | None:
         """Return the flush or expiration that removed the value of an attribute."""
         attribute, track = node.attr.value, self.state.tracks.get(name)
-        if attribute in UNMAPPED or attribute.startswith("__"):
+        is_property = any(len(self._models.reads(one.cls, attribute)) > 1 for one in objects)
+        if is_property or attribute in UNMAPPED or attribute.startswith("__"):
             return None
         cause = next((one.expired for one in objects if one.expired), None) if track is None else track.cause(attribute)
         if cause is None:
@@ -581,31 +607,39 @@ class _Walker(CallReader):
 
     def _lazy(self, node: libcst.Attribute, objects: Sequence[Entity], method: str | None) -> LazyRead | None:
         """Return the read of a relationship that some object lacks."""
-        attribute, related = node.attr.value, self._reader.is_related
-        left = [
-            (one, lazy)
-            for one in objects
-            if one.stage != "new" and not one.has(attribute, related)
-            if (lazy := self._how_loaded(one, attribute)) is not None
-            if lazy != DYNAMIC or method not in WITHOUT_LOADING
-        ]
+        attribute, reads = node.attr.value, self._models.reads
+        lacking = [(one, self._lacking(one, attribute)) for one in objects if one.stage != "new"]
+        left = [(one, lack) for one, lack in lacking if lack and (lack[2] != DYNAMIC or method not in WITHOUT_LOADING)]
         if not left:
             return None
-        one, lazy = left[0]
+        _, (one, name, lazy) = left[0]
         is_doubtful = (
-            one.loads.is_open or len(left) < len(objects) or lazy not in PROVEN or self._may_be_none(one, attribute)
+            one.loads.is_open or len(left) < len(objects) or lazy not in PROVEN or self._may_be_none(one, name)
         )
         doubt: Doubt | None = "class" if one.cls is None else "loads" if is_doubtful else None
-        missing = tuple(self._related(one, attribute, None) for one, _ in left)
-        return LazyRead(node, f"{_last(one.cls)}.{attribute}", lazy, doubt, missing)
+        missing = tuple(reduce(self._related, reads(one.cls, attribute), one) for one, _ in left)
+        is_far = any(len(reads(one.cls, attribute)) > 1 for one, _ in left)
+        return LazyRead(node, f"{_last(one.cls)}.{name}", lazy, doubt, missing, is_far)
+
+    def _lacking(self, one: Entity, attribute: str) -> tuple[Entity, str, str] | None:
+        """Return the first relationship that an attribute needs and that is not there: its object, name and kind."""
+        reads = self._models.reads(one.cls, attribute)
+        for holder, name in zip(accumulate(reads[:-1], self._related, initial=one), reads, strict=True):
+            lazy, is_expired = self._how_loaded(holder, name), holder.expired and name not in holder.held
+            if lazy is not None and (is_expired or not holder.has(name, self._reader.is_related)):
+                return holder, name, lazy
+        return None
 
     def _may_be_none(self, one: Entity, attribute: str) -> bool:
         """Tell whether a relationship of an object made here may be None for want of a key, which takes no query."""
         target = None if one.cls is None else self._models.target(one.cls, attribute)
-        return one.stage == "made" and not (target and target.is_many) and f"{attribute}_id" not in one.held
+        is_one = target is not None and not target.is_many
+        return one.stage == "made" and is_one and f"{attribute}_id" not in one.held
 
     def _how_loaded(self, one: Entity, attribute: str) -> str | None:
         """Return how a relationship is loaded when the object may not have it, None for any other attribute."""
+        if one.on_access:
+            return RAISE if one.cls is not None and self._models.raises(one.cls, attribute) else None
         if one.cls is None:
             return self._models.lazy_names.get(attribute)
         lazy = self._models.lazy(one.cls, attribute)

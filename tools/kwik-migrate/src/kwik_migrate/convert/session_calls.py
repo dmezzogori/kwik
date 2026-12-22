@@ -91,6 +91,10 @@ class SessionCalls:
         is_async = site.caller in self._analysis.in_event_loop and needs <= self._rewritten
         return SessionCall(site, found.target, "async" if is_async else "unchanged", needs)
 
+    def runs_in_loop(self, function: str | None) -> bool:
+        """Tell whether a function runs in the event loop."""
+        return function in self._analysis.in_event_loop
+
     def is_rewritten(self, needs: frozenset[CallSite]) -> bool:
         """Tell whether a session comes from factories of kwik, and all of them are rewritten."""
         return bool(needs) and needs <= self._rewritten

@@ -180,11 +180,14 @@ CLASS_ALIASES = {
     "kwik.dependencies.api_key.ApiKeyContext": CONTEXT,
     "kwik.dependencies.session.Session": ASYNC_SESSION,
     "kwik.dependencies.token.AuthSessions": "kwik.auth.store.AuthSessionStore",
+    "kwik.dependencies.users.current_user": "kwik.models.user.User",
+    "kwik.dependencies.users.resolved_user": "kwik.models.user.User",
 }
 """Rows of the table that are a class under another name in 2.0: they are taken as subclasses of it."""
 
 ATTRIBUTE_TYPES = {
     (CONTEXT, "session"): ASYNC_SESSION,
+    (CONTEXT, "user"): "kwik.models.user.User",
     (KWIK, "app"): FASTAPI,
     (FASTAPI, "router"): API_ROUTER,
 }
@@ -226,6 +229,12 @@ What each relationship of the models of kwik gives, and whether it gives many.
 
 Those that give many are ``lazy="raise"`` in 2.0; the user of a key is loaded with it.
 """
+
+KWIK_PROPERTIES = {("kwik.models.user.User", "permissions"): ("roles", "permissions")}
+"""The properties of these models that read relationships, with those that lead to what they give."""
+
+KWIK_DEFERRED = {("kwik.models.user.Role", "user_count"): "deferred"}
+"""The columns of these models that no query loads by itself; the CRUD classes of kwik load this one with a role."""
 
 SESSION_CONTEXTS = {
     "kwik.database.session_scope": SESSION,
