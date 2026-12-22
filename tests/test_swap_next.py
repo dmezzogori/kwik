@@ -57,6 +57,7 @@ SWAPPED_IMPORTS = (
     "kwik.testing",
     "kwik.testing.fixtures",
 )
+TEST_TOOLS = {"_pytest", "docker", "pytest", "testcontainers"}
 FAILED = 1
 # Runs a test suite inside a swapped copy, which first installs the copy's environment: opt in with KWIK_SWAP_SUITE=1.
 requires_swap_suite = pytest.mark.skipif(
@@ -378,6 +379,13 @@ def test_swapped_root_package(swapped: Path) -> None:
 
     assert exported == kwik.__all__
     assert missing == []
+
+
+def test_swapped_root_package_loads_no_test_tools(swapped: Path) -> None:
+    """In a swapped copy an application starts without pytest and the Docker client, which only `kwik.testing` needs."""
+    script = f"import sys, kwik, kwik.database, kwik.runner; print(sorted({TEST_TOOLS!r} & sys.modules.keys()))"
+
+    assert output_in_copy(swapped, script) == "[]"
 
 
 def test_swapped_tree_has_nothing_of_the_expand_phase(swapped: Path) -> None:

@@ -1,5 +1,5 @@
 """
-Helpers and fixtures of the 2.0 test suite that its root conftest star-imports.
+Helpers and fixtures of the 2.0 test suite, a plugin that its root conftest activates.
 
 The lazy-raise emulation: in 2.0 a relationship that a query did not load raises when read, instead of emitting a
 query of its own, which an async session cannot do. Until the models declare it, the suite emulates it on the test

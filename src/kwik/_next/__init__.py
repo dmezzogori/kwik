@@ -10,8 +10,24 @@ The testing module provides enhanced testing utilities for Kwik applications:
 
 from __future__ import annotations
 
-from . import testing
+from importlib import import_module
+from typing import TYPE_CHECKING
+
 from .api.api import api_router
 from .applications import Kwik, run
+
+if TYPE_CHECKING:
+    from types import ModuleType
+
+    from . import testing
+else:
+    # Not for type checkers, which would take every other name for one that the module has.
+    def __getattr__(name: str) -> ModuleType:
+        """Import the testing module on first use: it needs pytest and Docker's client, and an application does not."""
+        if name == "testing":
+            return import_module(f"{__name__}.testing")
+        msg = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(msg)
+
 
 __all__ = ["Kwik", "api_router", "run", "testing"]

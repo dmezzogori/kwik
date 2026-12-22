@@ -1,7 +1,7 @@
 """
 Fixtures and helpers shared by the 1.x and the 2.0 test suites.
 
-They have no 2.0 counterpart, so both root conftests star-import this module.
+They have no 2.0 counterpart: the 1.x root conftest star-imports this module, and the 2.0 one activates it as a plugin.
 """
 
 from __future__ import annotations

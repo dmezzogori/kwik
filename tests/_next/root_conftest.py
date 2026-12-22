@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from tests._next.support import *  # noqa: F403
-from tests.shared import *  # noqa: F403
-
-pytest_plugins = ("kwik._next.testing.fixtures", "pytester")
+# The modules with the suite's own fixtures are plugins too. An import of them here would import the testing plugin
+# before pytest can rewrite its asserts.
+pytest_plugins = ("kwik._next.testing.fixtures", "pytester", "tests._next.support", "tests.shared")
