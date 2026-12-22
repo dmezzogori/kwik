@@ -196,6 +196,17 @@ MADE = [
         "def f(x):\n    class A:\n        s: Session\n        def __init__(self, s):\n            self.s = s\n"
         f"{BODY.replace('create_session(1)', 'A(create_session(1)).s')}"
     ),
+    # and so does the module with the value of an alias
+    *(
+        f"{MAKE}from typing import Annotated, TypeAlias\n"
+        f"try:\n    import nothing\n    {SESSION}except ImportError:\n    Session = None\n"
+        f"{alias}\n{JOB.replace('s.commit()', f'{use}.commit()')}"
+        for alias, use in (
+            ("Many = list[Session]", "y: Many = [s]\n        y[0]"),
+            ("Dep = Annotated[Session, 1]", "y: Dep = s\n        y"),
+            ("Dep: TypeAlias = Session", "y: Dep = s\n        y"),
+        )
+    ),
 ]
 
 

@@ -168,8 +168,9 @@ class ImportEdits:
         Return the imports that may give a scope the first word of ``old``, those of the longest path first.
 
         The second value tells whether nothing else may. ``name = None``, for an import that fails, gives nothing that
-        code could use, but an annotation that is evaluated may well be None. In a class body, a name of the module may
-        take the place of one that the class does not have yet. Code that runs sees no import for a type checker.
+        code could call, but an annotation or the value of an alias may well be None when it is evaluated. In a class
+        body, a name of the module may take the place of one that the class does not have yet. Code that runs sees no
+        import for a type checker.
         """
         local = old.partition(".")[0]
         binder, bindings = self._symbols.possible_bindings(local, scope)
@@ -180,7 +181,8 @@ class ImportEdits:
             local in self._symbols.names_from_stars(binder) or any(path in modules for path, _ in binder.stars)
         )
         is_only_read = self._is_only_read(scope)
-        is_evaluated = not is_only_read and any(isinstance(node, libcst.Annotation) for node in self._parents)
+        is_called = bool(self._parents) and isinstance(self._parents[-1], libcst.Call)
+        is_evaluated = not is_only_read and not is_called
         has_none = is_evaluated or local in self._bindings.none
         others = [binding for binding in bindings if has_none or not binds_none(binding)]
         is_seen = is_only_read or not all(item.is_typing for item in found)

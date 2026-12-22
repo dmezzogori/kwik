@@ -76,6 +76,8 @@ class _Elsewhere:
 
         Its value names one of the classes, for the object itself or for what is in it, as in ``list[Session]``.
         ``DbSession = Session`` never changes: its name stands for the class itself, and is replaced where it is used.
+        An alias inside another one is not followed when either is a container, as in ``Many = list[SessionDep]`` or
+        ``Maybe = Optional[Many]``: both stay as they are.
         """
         for module, scope in self._symbols.module_scopes.items():
             for name, bindings in scope.bindings.items():
