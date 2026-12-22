@@ -1208,9 +1208,9 @@ def test_long_chains_are_typed_in_linear_time(tmp_path: Path) -> None:
         f"stmt = select(Book){calls}\ndeep = x.{attributes}\n"
         f"def f(y):\n    stmt = select(Book){calls}\n    deep = y.{attributes}\n    deep.run()\n"
     )
-    start = time.perf_counter()
+    start = time.process_time()
     s = project(tmp_path, {"src/app/m.py": source})
-    assert time.perf_counter() - start < CHAIN_SECONDS
+    assert time.process_time() - start < CHAIN_SECONDS
     assert local(s, "app.m.f", "stmt") is None
 
 
@@ -1228,14 +1228,14 @@ def test_names_with_several_paths_to_their_definition(tmp_path: Path) -> None:
         f"from vendor import v\nclass A: ...\nx0 = v()\nx0 = v.b\n{twice}a0 = v.a\nb0 = v.b\n{branches}"
         f"r0 = v.r\n{ring}def f(x0):\n{body}def g(x0: A):\n{body}"
     )
-    start = time.perf_counter()
+    start = time.process_time()
     s = project(tmp_path, {"src/app/m.py": source})
     unknown, known = s.functions["app.m.f"].scope, s.functions["app.m.g"].scope
     last = f"x{CHAIN}"
     assert s.resolve(expression(f"{last}.run"), unknown) is None
     assert (s.lookup(last, unknown), s.lookup(last, known)) == (None, None)
     assert s.type_of(expression(last), known) == "app.m.A"
-    assert time.perf_counter() - start < CHAIN_SECONDS
+    assert time.process_time() - start < CHAIN_SECONDS
 
 
 def test_star_imports_with_several_paths(tmp_path: Path) -> None:
@@ -1246,9 +1246,9 @@ def test_star_imports_with_several_paths(tmp_path: Path) -> None:
         for side in "ab"
     }
     files |= {f"src/app/a{CHAIN}.py": "class Book: ...\n", f"src/app/b{CHAIN}.py": "from .a0 import *\n"}
-    start = time.perf_counter()
+    start = time.process_time()
     s = project(tmp_path, files)
-    assert time.perf_counter() - start < CHAIN_SECONDS
+    assert time.process_time() - start < CHAIN_SECONDS
     assert s.module_globals["app.a0"] == {"Book": f"app.a{CHAIN}.Book"}
 
 
@@ -1275,9 +1275,9 @@ def test_long_chains_that_rebind_their_own_name(tmp_path: Path, statement: str, 
     """A chain that starts from the name it binds is evaluated a few times, not once per path through it."""
     header = "from sqlalchemy import select\nfrom vendor import Book, y\n" + ("def f():\n" if indent else "")
     source = f"{header}{indent}x = select(Book)\n{indent}{statement}\n{indent}{statement}\n"
-    start = time.perf_counter()
+    start = time.process_time()
     s = project(tmp_path, {"src/app/m.py": source})
-    assert time.perf_counter() - start < CHAIN_SECONDS
+    assert time.process_time() - start < CHAIN_SECONDS
     scope = s.functions["app.m.f"].scope if indent else s.module_scopes["app.m"]
     assert s.type_of(expression("x"), scope) is None
 

@@ -344,11 +344,11 @@ def test_a_session_with_many_paths_to_its_origin(tmp_path: Path) -> None:
         "from sqlalchemy.orm import Session\ndef g0(s: Session) -> Session:\n    return s\n"
         f"{functions}def f(s0: Session, q):\n{steps}    s{CHAIN}.flush()\n"
     )
-    start = time.perf_counter()
+    start = time.process_time()
     s = project(tmp_path, {"src/app/m.py": source})
     assert resolve_in(s, "app.m.f") == Resolved("flush", "session_awaitable")
     assert resolve_in(s, "app.m.f", f"g{CHAIN}(s0).flush()") == Resolved("flush", "session_awaitable")
-    assert time.perf_counter() - start < CHAIN_SECONDS
+    assert time.process_time() - start < CHAIN_SECONDS
 
 
 @pytest.mark.parametrize(
@@ -389,10 +389,10 @@ def test_functions_called_with_many_kinds_of_objects(
         "class H:\n    def __init__(self, s: Session, h: 'H | None'):\n        self.s = s\n        self.h = h\n"
         f"{''.join(functions)}def f(s: Session): ...\n"
     )
-    start = time.perf_counter()
+    start = time.process_time()
     s = project(tmp_path, {"src/app/m.py": source})
     found = resolve_in(s, "app.m.f", call)
-    assert time.perf_counter() - start < CHAIN_SECONDS
+    assert time.process_time() - start < CHAIN_SECONDS
     assert found == Resolved("flush", "session_awaitable")
     assert len(found.conditions) == count
 
@@ -2138,10 +2138,10 @@ def test_functions_that_wrap_their_arguments_and_call_each_other(tmp_path: Path,
         "class H:\n    def __init__(self, s: Session, h: 'H | None'):\n        self.s = s\n        self.h = h\n"
         f"{functions}def plain(h: H) -> H:\n    return h\ndef f(s: Session): ...\n"
     )
-    start = time.perf_counter()
+    start = time.process_time()
     s = project(tmp_path, {"src/app/m.py": source})
     assert resolve_in(s, "app.m.f", "g0(H(s, None), H(s, None)).s.flush()") == Unresolved("flush")
     assert not s.origins.holds_sync(libcst.parse_expression("g0(H(s, None), H(s, None))"), s.functions["app.m.f"].scope)
-    assert time.perf_counter() - start < MANY_SECONDS
+    assert time.process_time() - start < MANY_SECONDS
     # Other functions are not affected.
     assert resolve_in(s, "app.m.f", "plain(H(s, None)).s.flush()") == AWAITABLE
