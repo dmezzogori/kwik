@@ -11,10 +11,14 @@ SESSION = "sqlalchemy.orm.Session"
 SESSIONMAKER = "sqlalchemy.orm.sessionmaker"
 ENGINE = "sqlalchemy.Engine"
 CONNECTION = "sqlalchemy.Connection"
+SESSION_TRANSACTION = "sqlalchemy.orm.SessionTransaction"
+TRANSACTION = "sqlalchemy.Transaction"
 ASYNC_SESSION = "sqlalchemy.ext.asyncio.AsyncSession"
 ASYNC_SESSIONMAKER = "sqlalchemy.ext.asyncio.async_sessionmaker"
 ASYNC_ENGINE = "sqlalchemy.ext.asyncio.AsyncEngine"
 ASYNC_CONNECTION = "sqlalchemy.ext.asyncio.AsyncConnection"
+ASYNC_SESSION_TRANSACTION = "sqlalchemy.ext.asyncio.AsyncSessionTransaction"
+ASYNC_TRANSACTION = "sqlalchemy.ext.asyncio.AsyncTransaction"
 API_ROUTER = "fastapi.APIRouter"
 FASTAPI = "fastapi.FastAPI"
 STARLETTE = "starlette.applications.Starlette"
@@ -49,10 +53,15 @@ SPELLINGS = {
     "sqlalchemy.engine.base.Engine": ENGINE,
     "sqlalchemy.engine.Connection": CONNECTION,
     "sqlalchemy.engine.base.Connection": CONNECTION,
+    "sqlalchemy.orm.session.SessionTransaction": SESSION_TRANSACTION,
+    "sqlalchemy.engine.Transaction": TRANSACTION,
+    "sqlalchemy.engine.base.Transaction": TRANSACTION,
     "sqlalchemy.ext.asyncio.session.AsyncSession": ASYNC_SESSION,
     "sqlalchemy.ext.asyncio.session.async_sessionmaker": ASYNC_SESSIONMAKER,
     "sqlalchemy.ext.asyncio.engine.AsyncEngine": ASYNC_ENGINE,
     "sqlalchemy.ext.asyncio.engine.AsyncConnection": ASYNC_CONNECTION,
+    "sqlalchemy.ext.asyncio.session.AsyncSessionTransaction": ASYNC_SESSION_TRANSACTION,
+    "sqlalchemy.ext.asyncio.engine.AsyncTransaction": ASYNC_TRANSACTION,
     "fastapi.routing.APIRouter": API_ROUTER,
     "fastapi.applications.FastAPI": FASTAPI,
     "sqlalchemy.orm.base.Mapped": MAPPED,
@@ -80,16 +89,39 @@ LIBRARY_FACTORIES = {
 }
 """What a call of each factory of SQLAlchemy gives."""
 
+TRANSACTIONS = {
+    (cls, method): made
+    for cls, made in (
+        (SESSION, SESSION_TRANSACTION),
+        (CONNECTION, TRANSACTION),
+        (ASYNC_SESSION, ASYNC_SESSION_TRANSACTION),
+        (ASYNC_CONNECTION, ASYNC_TRANSACTION),
+    )
+    for method in ("begin", "begin_nested")
+}
+"""The transactions that a call of a method, an ``await`` of it, and ``with`` all give."""
+TRANSACTION_METHODS = {
+    "AsyncSessionTransaction": frozenset({"commit", "rollback"}),
+    "AsyncTransaction": frozenset({"close", "commit", "prepare", "rollback"}),
+}
+"""The coroutines of the async transactions, which have no row in the table."""
+
 METHOD_RESULTS = {
     (ENGINE, "connect"): CONNECTION,
+    (ENGINE, "execution_options"): ENGINE,
     (SESSION, "connection"): CONNECTION,
+    (CONNECTION, "execution_options"): CONNECTION,
     (ASYNC_ENGINE, "connect"): ASYNC_CONNECTION,
+    (ASYNC_ENGINE, "execution_options"): ASYNC_ENGINE,
+    **TRANSACTIONS,
 }
 """What a call of a method gives, by the class that defines it."""
 
 AWAITED_RESULTS = {
     (ASYNC_ENGINE, "connect"): ASYNC_CONNECTION,
     (ASYNC_SESSION, "connection"): ASYNC_CONNECTION,
+    (ASYNC_CONNECTION, "execution_options"): ASYNC_CONNECTION,
+    **TRANSACTIONS,
 }
 """What awaiting the call of a method gives."""
 
@@ -99,8 +131,19 @@ ENTERED_RESULTS = {
     (ASYNC_ENGINE, "connect"): ASYNC_CONNECTION,
     (ASYNC_ENGINE, "begin"): ASYNC_CONNECTION,
     (ASYNC_RUNNER, "transaction"): ASYNC_SESSION,
+    **TRANSACTIONS,
 }
 """What ``with <instance>.<method>(...) as target`` binds."""
+
+STARTED_CONNECTIONS = frozenset({("AsyncSession", "connection"), ("AsyncConnection", "execution_options")})
+"""
+The coroutines that give a connection which is started already.
+
+Only one that is not can be entered with ``async with``, and none can be with ``with``.
+"""
+
+EXECUTION_OPTIONS = "execution_options"
+"""The method of a connection that gives it back: an async one is awaited, and has to be started before."""
 
 CLASS_ALIASES = {
     "kwik.crud.context.UserCtx": CONTEXT,
@@ -217,6 +260,29 @@ THREAD_CONSUMERS = frozenset({"threading.Thread", "threading.Timer"})
 THREAD_CONSUMER_METHODS = frozenset({"submit", "run_in_executor"})
 """The methods that do."""
 
+PASSED_ARGUMENTS = {
+    "submit": 0,
+    "run_in_executor": 1,
+    "call_soon": 0,
+    "call_soon_threadsafe": 0,
+    "call_later": 1,
+    "call_at": 1,
+    "add_task": 0,
+}
+"""The methods that call a function with the arguments after it, with its position."""
+PASSED_ITEMS = {
+    **dict.fromkeys(("builtins.map", "builtins.filter", "functools.reduce"), 0),
+    **dict.fromkeys((f"itertools.{name}" for name in ("dropwhile", "filterfalse", "takewhile")), 0),
+    **dict.fromkeys((f"itertools.{name}" for name in ("accumulate", "groupby")), 1),
+}
+"""The functions that call one with the items of their other arguments, with its position."""
+PASSED_UNPACKED = "itertools.starmap"
+"""The one that calls it with the items of each item."""
+KEY_CALLERS = frozenset(f"builtins.{name}" for name in ("sorted", "min", "max"))
+"""The functions that call their argument ``key`` with the items of the others."""
+STARTED_THREADS = {"threading.Thread": 1, "threading.Timer": 1}
+"""The classes that call a function with the arguments in ``args`` and ``kwargs``, with its position."""
+
 THREAD_ONLY_KEYWORDS = {THREAD_RUN_SYNC: frozenset({"abandon_on_cancel", "cancellable", "limiter"})}
 """The arguments of these functions that are for the thread; all the others go to the function that runs in it."""
 
@@ -235,8 +301,21 @@ SYNC_OBJECT_KEYWORD = "autoload_with"
 SYNC_MAKERS = (SESSION, SESSIONMAKER)
 """The classes of SQLAlchemy, with those that derive from them, that make a sync session of whatever engine."""
 
+CONFIGURE = "configure"
+"""The method of a session factory that gives it an engine later."""
+ASYNC_MAKERS = frozenset(
+    {
+        *(ASYNC_SESSION, ASYNC_SESSIONMAKER, ASYNC_ENGINE, ASYNC_CONNECTION),
+        *(name for name, made in {**FACTORY_RESULTS, **LIBRARY_FACTORIES}.items() if ".asyncio." in made),
+        *(name for name, made in SESSION_CONTEXTS.items() if made == ASYNC_SESSION),
+    }
+)
+"""What makes an object of one of the async classes in 1.x too."""
+
 EVENT_DECORATOR = "sqlalchemy.event.listens_for"
 EVENT_LISTEN = "sqlalchemy.event.listen"
+EVENT_QUERIES = frozenset({"sqlalchemy.event.contains", "sqlalchemy.event.remove"})
+"""The functions that only look a handler up, and never call it."""
 CONTEXT_MANAGER = "contextlib.contextmanager"
 ASYNC_CONTEXT_MANAGER = "contextlib.asynccontextmanager"
 
@@ -256,6 +335,24 @@ ASKS_FOR_COROUTINE = frozenset(
 )
 WRAPPER_ARGUMENTS = {"functools.update_wrapper": 0, "typing.cast": 1}
 """The functions that give back one of their arguments, with its position."""
+
+SAME_ITEMS = {
+    **dict.fromkeys(
+        (f"builtins.{name}" for name in ("list", "tuple", "set", "frozenset", "sorted", "reversed", "iter")), 0
+    ),
+    "copy.copy": 0,
+    "collections.deque": 0,
+    "builtins.filter": 1,
+}
+"""The functions that give the items of one of their arguments, with its position."""
+JOINED_ITEMS = frozenset({"builtins.enumerate", "builtins.zip"})
+"""Those whose items are tuples of the items of their arguments."""
+CHAINED_ITEMS = "itertools.chain"
+ITEM_METHODS = frozenset({"get", "pop", "popleft", "setdefault"})
+"""The methods of a container that give one of its items."""
+SAME_ITEMS_METHODS = frozenset({"copy", "values"})
+PAIR_METHOD = "items"
+"""The method of a dictionary whose items are tuples with an item of it."""
 
 CONTAINERS = frozenset(f"builtins.{name}" for name in ("dict", "list", "set", "tuple"))
 CONTAINER_METHODS = frozenset(

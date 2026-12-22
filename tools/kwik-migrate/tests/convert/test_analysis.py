@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from kwik_migrate.convert import tasks
 from kwik_migrate.convert.analysis import Analysis, extend_with_fixtures
+from kwik_migrate.convert.contexts import EVENT_HANDLER
 from kwik_migrate.convert.names import SESSION
 from kwik_migrate.convert.tasks import Task
 
@@ -859,9 +860,6 @@ def test_an_object_that_may_be_a_session(tmp_path: Path) -> None:
     a = source_analysis(tmp_path, f"{source}    get_session().flush()\n")
     assert awaited(a) == ["get_session().flush()"]
     assert blocked(a) == [("s.execute(1)", "CV022")]
-    # The transaction of a session has the names of its methods.
-    a = source_analysis(tmp_path, f"{ROUTE}with session.begin_nested() as nested:\n        nested.rollback()\n")
-    assert (awaited(a), blocked(a)) == ([], [("nested.rollback()", "CV022")])
 
 
 @pytest.mark.parametrize(
@@ -1189,6 +1187,11 @@ OWN = "class Own(Hook):\n    def check(self):\n        return {}\n"
         ("self._one() + self._two()", {"_one": KWIK, "_two": KWIK}, ["_one", "_two"], 2),
         ("self._one()", {"_one": "self._two()", "_two": KWIK}, ["_one", "_two"], 1),
         (f"self._one() + {KWIK}", {"_one": KWIK}, ["_one"], 2),
+        # To name one is to use it: nothing else knows of it.
+        ("[read() for read in (self._one, self._two)]", {"_one": KWIK, "_two": "1"}, ["_one"], 1),
+        ("list(map(self._one, 'ab'))", {"_one": KWIK}, ["_one"], 1),
+        ("sorted('ab', key=self._one)", {"_one": "self._two", "_two": KWIK}, ["_one", "_two"], 1),
+        ("made(self._one)", {"_one": KWIK}, ["_one"], 1),
     ],
 )
 def test_the_private_methods_of_an_external_override(
@@ -1203,6 +1206,18 @@ def test_the_private_methods_of_an_external_override(
     assert "AutoCRUD.get`" in entry.message
     assert [code for _, code in blocked(a)] == ["CV031"] * left
     assert names(a) == {"load"}
+
+
+def test_a_private_method_of_two_external_overrides(tmp_path: Path) -> None:
+    """Each of them reaches the coroutine, and the helper has nothing to add to that."""
+    more = OWN.replace("check", "more").removeprefix("class Own(Hook):\n").format("self._one()")
+    source = f"{OWN.format('self._one()')}{more}    def _one(self):\n        return {KWIK}\n"
+    a = source_analysis(tmp_path, source)
+    assert codes(a) == ["CV031", "CV031"]
+    for name, entry in zip(("check", "more"), a.entries, strict=True):
+        assert f"`app.m.Own.{name}` is called by a library" in entry.message
+        assert "through `app.m.Own._one`" in entry.message
+    assert [item.entry for item in a.blocked] == [a.entries[0]]
 
 
 @pytest.mark.parametrize(
@@ -1650,6 +1665,20 @@ def test_the_first_root_by_name_is_reported(tmp_path: Path) -> None:
         tmp_path / "other", f"{source}def zeta():\n    b(Session(eng))\ndef alpha():\n    c(Session(eng))\n"
     )
     assert a.pinned == {"app.m.b": "app.m.zeta", "app.m.c": "app.m.alpha", "app.m.read": "app.m.alpha"}
+
+
+@pytest.mark.parametrize("query", ["event.contains", "event.remove"])
+@pytest.mark.parametrize("place", ["{0}\n{1}\n", "{1}\n{0}\n"])
+def test_a_handler_that_is_looked_up_as_well(tmp_path: Path, query: str, place: str) -> None:
+    """SQLAlchemy calls it with the sync session all the same."""
+    uses = place.format(f"{query}(Session, 'x', on)", "event.listen(Session, 'x', on)")
+    a = source_analysis(tmp_path, f"{READ}def on(session: Session):\n    session.execute(1)\n    read(session)\n{uses}")
+    assert a.sync_only == {"app.m.on": EVENT_HANDLER}
+    assert set(a.pinned) == {"app.m.on", "app.m.read"}
+    assert (a.retyped_functions, a.blocked) == ({}, ())
+    # One that is only looked up is a function as any other.
+    a = source_analysis(tmp_path, f"{LOAD}{query}(Session, 'x', load)\n")
+    assert (names(a), a.sync_only) == ({"load"}, {})
 
 
 def test_a_forced_method_given_as_a_callback(tmp_path: Path) -> None:

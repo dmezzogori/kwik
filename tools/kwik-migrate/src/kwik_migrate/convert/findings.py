@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.analysis import Blocked
     from kwik_migrate.convert.fixpoint import Facts, Stay
-    from kwik_migrate.convert.uses import CallSite
+    from kwik_migrate.convert.uses import CallSite, Part
     from kwik_migrate.report import Entry
 
 MADE_HERE = frozenset({"CV011", "CV020", "CV022", "CV031", "CV054"})
@@ -38,6 +38,9 @@ FAKED = "it becomes a coroutine, and the method in its place stays sync"
 SHARED = "it is on the side of code that stays sync, and async code uses the same engine or session factory"
 NEEDS_SYNC = "it needs a sync engine, connection or session, and gets an async one"
 MIXED = "the object is a sync one from one of its sources, and an async one from another"
+STARTED = (
+    "an async connection that a coroutine gives is started already, so neither `with` nor `async with` can enter it"
+)
 MANAGES = "it is a context manager that makes a sync session, which async code would have to be able to await"
 ENTRY_POINT = "`pyproject.toml` names it as a script or entry point, which calls it without awaiting it"
 KEPT = "in a function that the `keep_sync` setting keeps sync"
@@ -80,6 +83,7 @@ AWAIT_HIDDEN = "await the call, once what is between it and the function gives t
 ADD_ROOT = "add it to `async_roots` when what calls it awaits it"
 AWAIT_CLOSURE = "await what a call of the function that `{}` gives returns"
 SPLIT = "split it by hand: an async version for the first and a sync one for the second"
+SPLIT_CALL = "make both async, or do what works on the sync one in a function of its own"
 OWN_SYNC = "give it a sync engine or session of its own"
 FIX_TEST = "make the test async, with the fixtures of kwik, or test a function that stays sync with `sync_session`"
 AWAIT_IN_TEST = "await it in the test, or give what calls it a function that stays sync"
@@ -110,6 +114,17 @@ def listed(parts: Sequence[str]) -> str:
 def describe(stay: Stay) -> str:
     """Return why a function stays sync, as the end of a sentence."""
     return KINDS[stay.kind].format(stay.detail)
+
+
+def _kinds(parts: Sequence[Part]) -> str:
+    """Return which of the objects that a call passes are sync and which are async, and where they come from."""
+    ends = []
+    for kind, end in (("sync", "sync"), ("async", "async"), ("either", "one or the other")):
+        own = [part for part in parts if part.kind == kind]
+        texts = [f"`{part.text}`" + (f" (`{part.made}` in `{part.place}`)" if part.made else "") for part in own[:MANY]]
+        if texts:
+            ends.append(f"{listed(texts)} {'is' if len(texts) == 1 else 'are'} {end}")
+    return ", and ".join(ends)
 
 
 def _names(names: Sequence[str]) -> str:
@@ -149,7 +164,7 @@ class Findings:
         if kind == "CV020":
             return self._split(subject if isinstance(subject, tuple) else (), split)
         if kind == "external":
-            return self._external(str(subject), items, path)
+            return self._external(subject[0], items, path)  # type: ignore[index]
         first = next((item for item in items if item.cause is None), items[0])
         targets = _names([item.target for item in items])
         place = (first.site.module, first.site.line)
@@ -161,6 +176,9 @@ class Findings:
             case "test":
                 message = f"`{first.holder}` uses {targets}: {first.reason}"
                 return self._entry("CV054", *place, message, first.fix or FIX_TEST)
+            case "started":
+                message = f"`{first.holder}` enters what `{first.target}` gives: {first.reason}"
+                return self._entry("CV022", *place, message, first.fix or "")
             case "script":
                 message = f"`{first.target}` becomes a coroutine, and {first.reason}"
                 return self._entry("CV022", *place, message, first.fix or "")
@@ -177,11 +195,17 @@ class Findings:
         first, *others = names
         async_root, sync_root = split[first]
         is_root = sync_root in self._facts.sync_roots
+        fix = SPLIT
         why = "which stays sync" if is_root else "which gives it, or what calls it, a sync session"
         message = f"`{first}` is reached from `{async_root}`, which is async, and from `{sync_root}`, {why}"
+        given = next((given for name in names if (given := self._facts.given_both.get(name)) is not None), None)
+        if given is not None and not is_root:
+            caller, parts = given
+            message = f"`{first}` gets a sync session and an async one from one call in `{caller}`: {_kinds(parts)}"
+            fix = SPLIT_CALL
         if others:
             message += f"; the same goes for {_names(others)}, which it overrides or is overridden by"
-        return self._at_function("CV020", first, message, SPLIT)
+        return self._at_function("CV020", first, message, fix)
 
     def _external(self, method: str, items: Sequence[Blocked], path: Sequence[str]) -> Entry:
         message = f"`{method}` is called by a library, which does not await it, and reaches a coroutine"

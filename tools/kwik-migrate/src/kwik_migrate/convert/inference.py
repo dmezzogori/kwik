@@ -25,6 +25,7 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.imports import CONFTEST, is_test_module
 from kwik_migrate.convert.scopes import (
+    LOCALS,
     Assigned,
     Defined,
     Entered,
@@ -37,7 +38,7 @@ from kwik_migrate.convert.scopes import (
 from kwik_migrate.convert.solver import NOTHING, Solver, join
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.scopes import Binding, ModuleScopes, ParameterKind, RawFunction, Scope
@@ -85,6 +86,21 @@ YIELDED_TYPES = {
 }
 """For each decorator that makes a context manager, the generic types whose first argument is what ``with`` binds."""
 ITEM_TYPES = frozenset().union(*YIELDED_TYPES.values())
+CONTAINER_MODULES = frozenset({"builtins", "collections", *TYPING})
+MAPPING_TYPES = frozenset({"dict", "defaultdict", "ordereddict", "mapping", "mutablemapping"})
+CONTAINER_TYPES = MAPPING_TYPES | {
+    *("list", "tuple", "set", "frozenset", "deque", "sequence", "mutablesequence", "collection", "abstractset"),
+    *("mutableset", "iterable", "iterator", "valuesview"),
+}
+"""The last part, in lower case, of the names of the generic types whose arguments are those of their items."""
+NOT_OF_THE_VALUE = frozenset(
+    {
+        "builtins.type",
+        "collections.abc.Callable",
+        *(f"{module}.{name}" for module in TYPING for name in ("Callable", "Type", "Literal")),
+    }
+)
+"""The generic types whose arguments say nothing of the value or of its items."""
 FIRST_ITEM = frozenset({"builtins.next", "builtins.anext"})
 
 PLUGIN = (3, 0, 0)
@@ -380,9 +396,64 @@ class Inference:
         """Return the class an annotation names."""
         return self._annotated(annotation, scope) or None
 
-    def named_class(self, annotation: libcst.BaseExpression, scope: Scope) -> str | None:
-        """Return the qualified name in an annotation, as ``Parameter.annotation`` has it: aliases are not followed."""
-        return self._annotated(annotation, scope, follow=False) or None
+    def classes_in(self, annotation: libcst.BaseExpression, scope: Scope) -> frozenset[str]:
+        """
+        Return the names written in an annotation that say what the value is, or what is in it.
+
+        They are those of ``Session`` and ``list`` in ``list[Session] | None``. Aliases are not followed, and what a
+        callable takes and gives, or a class given as a value, does not count.
+        """
+        found: set[str] = set()
+        pending: list[libcst.BaseExpression | None] = [annotation]
+        while pending:
+            match current := pending.pop():
+                case libcst.SimpleString():
+                    pending.append(self.parse(current))
+                case libcst.BinaryOperation(left=left, right=right):
+                    pending += [left, right]
+                case libcst.Subscript(value=form):
+                    name = self.resolve(form, scope) or ""
+                    if name not in NOT_OF_THE_VALUE:
+                        pending += [form, *_elements(current)[: 1 if name.endswith(".Annotated") else None]]
+                case libcst.Name() | libcst.Attribute():
+                    found.add(self.canonical(self.resolve(current, scope) or ""))
+        return frozenset(found)
+
+    def annotated_items(
+        self, annotation: libcst.BaseExpression, scope: Scope
+    ) -> tuple[list[tuple[libcst.BaseExpression, Scope]], bool]:
+        """
+        Return the annotations of the items when one is that of a container, also through an alias; else none.
+
+        The second value tells whether they are those of the items of a tuple, each in its place.
+        """
+        found: list[tuple[libcst.BaseExpression, Scope]] = []
+        is_fixed = True
+        pending: list[tuple[libcst.BaseExpression | None, Scope]] = [(annotation, scope)]
+        seen: set[str] = set()
+        while pending:
+            current, at = pending.pop()
+            match current:
+                case libcst.SimpleString():
+                    pending.append((self.parse(current), at))
+                case libcst.BinaryOperation(left=left, right=right):
+                    pending += [(right, at), (left, at)]
+                case libcst.Subscript(value=form):
+                    name, elements = self.resolve(form, at) or "", _elements(current)
+                    kind = name.rpartition(".")[2].lower()
+                    if name in WRAPPERS or name in UNIONS:
+                        pending += [(element, at) for element in elements[: None if name in UNIONS else 1]]
+                    elif name.partition(".")[0] in CONTAINER_MODULES and kind in CONTAINER_TYPES:
+                        is_open = any(isinstance(element, libcst.Ellipsis) for element in elements)
+                        is_fixed = kind == "tuple" and not is_open and not found
+                        given = elements[1:] if kind in MAPPING_TYPES else elements
+                        found += [(element, at) for element in given if not isinstance(element, libcst.Ellipsis)]
+                case libcst.Name() | libcst.Attribute():
+                    name = self.resolve(current, at) or ""
+                    bindings = [] if name in seen else self.variable_bindings(name)
+                    seen.add(name)
+                    pending += [(b.value, b.scope) for b in bindings if isinstance(b, Assigned | TypeAliased)]
+        return found, is_fixed
 
     def annotated_result(self, function: RawFunction) -> str | None:
         """Return the class in the return annotation of a function, or in the iterator that a generator gives."""
@@ -415,6 +486,12 @@ class Inference:
             for raw in self._definitions_of.get(name, [])
             if OVERLOADS.isdisjoint(self._decorated(raw)) and not is_accessor(raw.node)
         ]
+
+    def calls_below(self, function: RawFunction) -> Iterator[tuple[libcst.Call, Scope]]:
+        """Yield the calls in the body of a function, also those in the functions defined in it, with their scopes."""
+        prefix = f"{function.name}.{LOCALS}."
+        for raw in (function, *(raw for raw in self.raw_functions.values() if raw.name.startswith(prefix))):
+            yield from ((call, raw.scope) for call in raw.calls)
 
     def variable_bindings(self, name: str | None) -> Sequence[Binding]:
         """Return the bindings of a module or class variable of the project, none for any other name."""
@@ -1423,8 +1500,8 @@ class Inference:
         found = self._entered_result(context, scope, is_async=is_async) if isinstance(context, libcst.Call) else None
         if found is None:
             found = self._type(context, scope)
-            # A session gives itself; what any other object gives is not known.
-            sessions = (names.SESSION, names.ASYNC_SESSION)
+            # A session or connection gives itself; what any other object gives is not known.
+            sessions = (names.SESSION, names.ASYNC_SESSION, names.CONNECTION, names.ASYNC_CONNECTION)
             if found and not any(self.is_subclass(found, session) for session in sessions):
                 return None
         return names.ASYNC_SESSION if is_async and found == names.SESSION else found

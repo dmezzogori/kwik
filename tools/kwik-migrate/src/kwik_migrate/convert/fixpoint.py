@@ -23,7 +23,7 @@ from kwik_migrate.convert.contexts import (
     is_run_in_thread,
 )
 from kwik_migrate.convert.families import Families, find_forced, find_stores, store_sessions
-from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, is_in_tests
+from kwik_migrate.convert.roots import BACKGROUND_TASK, EXTERNAL_OVERRIDE, is_in_tests
 from kwik_migrate.convert.scopes import LOCALS, parameters_of
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.tasks import classify_tasks, find_tasks
@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.roots import Roots
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.symbols import SymbolIndex
-    from kwik_migrate.convert.uses import Factory, Use
+    from kwik_migrate.convert.uses import Factory, Part, Use
 
 StayKind = Literal["external", "context", "sync", "task", "excluded"]
 STAY_KINDS: tuple[StayKind, ...] = ("external", "sync", "context", "task", "excluded")
@@ -127,10 +127,10 @@ class Facts:
         """The functions that never get an async session, whoever calls them."""
         self.outside = self.apart | self.kept.keys()
         """Those, and the sync roots: none of them counts as run in the event loop."""
-        self.loop_starts = sorted((roots.async_roots.keys() | self.split_tasks) - self.outside)
         self.called = self.calls_that(lambda edge: edge.caller not in with_sync_session or self.passes_parameter(edge))
         """What each function calls, in whatever way; what SQLAlchemy calls only counts with the session it is given."""
         self.pinned, self.failing, self.shares = self._sync_side(with_sync_session)
+        self.loop_starts = sorted((roots.async_roots.keys() | self.split_tasks) - self.outside - self._only_with_sync())
         self.idle = {
             name: found
             for name in self.wrapped
@@ -139,7 +139,9 @@ class Facts:
             if (found := frozenset(self.uses.decorators.of(symbols.functions[name]).idle))
         }
         """For each function that may be converted, the variants of its wrappers that do not run once it is."""
-        self.leads_to = self.calls_that(self.in_loop, with_idle=False)
+        self.on_both_sides: frozenset[str] = frozenset()
+        """The pinned functions that async code leads to as well, among those whose closures use what they are given."""
+        self.leads_to = self._find_leads()
         """What each function calls that runs in the event loop, or in a thread it waits for, when it does."""
         self.leads_directly_to = self.calls_that(lambda _: True, with_threads=False, with_idle=False)
         """What each function calls in its own thread, whatever it passes."""
@@ -160,19 +162,25 @@ class Facts:
 
     def _sort_uses(self) -> None:
         """Fill the tables that say what each function awaits."""
+        self.given_both: dict[str, tuple[str, tuple[Part, ...]]] = {}
+        """The functions that one call gives a sync session and an async one, with its function and what it passes."""
+        for edge in self.edges:
+            if edge.node in self.uses.both:
+                self.given_both.setdefault(edge.callee, (edge.caller, self.uses.both[edge.node]))
         self.by_holder: dict[str, list[Use]] = {}
         self.callers: dict[str, list[str]] = {}
         self.await_kwik: list[str] = []
         """The functions, and other code, that call a coroutine of kwik directly in their body."""
         self.starts_loop: set[str] = set()
         """The functions that call ``asyncio.run`` directly in their body."""
-        self.session_needs: dict[str, list[frozenset[CallSite]]] = {}
+        self.session_uses: dict[str, list[Use]] = {}
+        """What each function awaits or enters on sessions directly in its body."""
         for use in self.uses.uses:
             self.by_holder.setdefault(use.holder, []).append(use)
             if use.place != "body" or use.is_done or use.is_untold or use.is_mixed or use.runner is not None:
                 continue
-            if use.kind == "session":
-                self.session_needs.setdefault(use.holder, []).append(use.needs)
+            if use.kind in {"session", "started"}:
+                self.session_uses.setdefault(use.holder, []).append(use)
             elif use.kind == "project" and self.is_sync_test_call(use):
                 continue
             elif use.kind == "project" and not self.symbols.functions[use.target].is_generator:
@@ -181,6 +189,11 @@ class Facts:
                 self.await_kwik.append(use.holder)
             elif use.kind == "loop":
                 self.starts_loop.add(use.holder)
+
+    @property
+    def edges(self) -> tuple[CallEdge, ...]:
+        """The calls in the source, and those that something else makes of the functions it is given."""
+        return (*self.graph.edges, *(call.edge for call in self.uses.handed))
 
     def is_for_tests(self, module: str, function: str) -> bool:
         """Tell whether code of ``module`` says nothing of ``function``: the one is of the tests, the other is not."""
@@ -194,21 +207,48 @@ class Facts:
         """Tell whether a function awaits something on a session it does not make: a parameter, or an attribute."""
         factories = self.uses.factories
         own = (
-            {site for site in needs if site not in factories or factories[site].name not in names.SESSION_SCOPES}
-            for needs in self.session_needs.get(name, ())
+            {site for site in use.needs if site not in factories or factories[site].name not in names.SESSION_SCOPES}
+            for use in self.session_uses.get(name, ())
         )
         return not all(own)
 
     def is_sync_test_call(self, use: Use) -> bool:
         """Tell whether a test gives a sync session to a function of the application."""
-        return use.code.node in self.uses.sync_calls and self.is_for_tests(use.code.module, use.target)
+        return self.passes_sync(use.code.node) and self.is_for_tests(use.code.module, use.target)
 
     # -- calls -------------------------------------------------------------------------------------------------
 
     def in_loop(self, edge: CallEdge) -> bool:
         """Tell whether what is called runs in the event loop, with an async session, when the caller does."""
-        is_sync = edge.node in self.uses.sync_calls or edge.node in self.uses.in_run_sync
-        return edge.kind != "run_sync" and not is_sync
+        if edge.kind == "run_sync" or edge.node in self.uses.in_run_sync:
+            return False
+        is_mixed = edge.node in self.uses.both or not self.on_both_sides.isdisjoint(self.uses.taken.get(edge.node, ()))
+        return is_mixed or not self.passes_sync(edge.node)
+
+    def passes_sync(self, call: libcst.CSTNode) -> bool:
+        """Tell whether a call passes a session that is sync for certain: its own, or one of a pinned function."""
+        return call in self.uses.sync_calls or not self.pinned.keys().isdisjoint(self.uses.taken.get(call, ()))
+
+    def _only_with_sync(self) -> set[str]:
+        """Return the background tasks that are given a sync session wherever they are added."""
+        added: dict[str, bool] = {}
+        for edge in self.edges:
+            is_sync = self.passes_sync(edge.node) and edge.node not in self.uses.both
+            added[edge.callee] = added.get(edge.callee, True) and is_sync
+        reasons = self.roots.async_reasons
+        return {name for name, is_sync in added.items() if is_sync and set(reasons.get(name, ())) == {BACKGROUND_TASK}}
+
+    def _find_leads(self) -> dict[str, tuple[str, ...]]:
+        """Return ``leads_to``, and find the functions on both sides, whose closures lead there too."""
+        taken = (*self.uses.taken.values(), *(use.takes for use in self.uses.uses))
+        owners = frozenset().union(*taken) & self.pinned.keys()
+        while True:
+            leads = self.calls_that(self.in_loop, with_idle=False)
+            starts = {name: name for name in (*self.loop_starts, *self.forced)}
+            found = owners & nearest(starts, leads, without=self.apart).keys()
+            if found == self.on_both_sides:
+                return leads
+            self.on_both_sides = frozenset(found)
 
     def passes_parameter(self, edge: CallEdge) -> bool:
         """
@@ -237,10 +277,15 @@ class Facts:
         for edge in self.graph.edges:
             if follow(edge) and (with_threads or edge.kind != "thread"):
                 found.setdefault(edge.caller, {})[edge.callee] = None
+        handed = {call.reference: call for call in self.uses.handed}
         for reference in self.graph.references:
-            if consumer_of(reference, self.symbols) == CALLBACK and (
+            is_run = consumer_of(reference, self.symbols) == CALLBACK and (
                 with_threads or not is_run_in_thread(reference, self.symbols)
-            ):
+            )
+            # What another method of its class does with a private method is all that is ever done with it.
+            is_helper = reference.function in self.roots.helpers
+            is_followed = reference not in handed or follow(handed[reference].edge)
+            if (is_run or is_helper) and is_followed:
                 found.setdefault(reference.holder, {})[reference.function] = None
         for table in (self.graph.overrides, self.graph.wrappers):
             for name, others in table.items():
@@ -258,11 +303,12 @@ class Facts:
     def _given_awaits(self, function: str) -> bool:
         """Tell whether a wrapper uses, as a session, a parameter that only the function says to be one."""
         info = self.symbols.functions[function]
-        reader = UntypedReader(self.symbols, self.graph, self.uses, frozenset())
+        reader = UntypedReader(self.symbols, self.graph, self.uses, frozenset(), frozenset())
         return any(
             use.code.caller == around.wrapper.name
             for around in self.uses.decorators.of(info).around
-            if around.wrapper is not None and (given := given_to_wrapper(around.wrapper, around.calls, info))
+            if around.wrapper is not None
+            and (given := given_to_wrapper(around.wrapper, around.calls, info, self.symbols))
             for use in reader.read((), [(around.wrapper, given)])
         )
 
@@ -308,7 +354,7 @@ class Facts:
             if self.config.matches_keep_sync(edge.caller):
                 roots[edge.callee] = min(edge.caller, roots.get(edge.callee, edge.caller))
         given: dict[str, str] = {name: name for name in with_sync_session}
-        for edge in self.graph.edges:
+        for edge in self.edges:
             in_lambda = edge.node in self.uses.in_run_sync and self.passes_parameter(edge)
             is_sync = edge.node in self.uses.sync_calls or in_lambda
             if is_sync and not self.is_for_tests(edge.module, edge.callee):
@@ -316,6 +362,10 @@ class Facts:
         self.sync_roots = frozenset(roots.values())
         """The labels of the sync side that stand for code that stays sync; the others give a sync session."""
         starts = given | roots
+        pinned = self._pinned_by(starts)
+        while (more := self._given_by_closures(pinned)).keys() - starts.keys():
+            starts = more | starts
+            pinned = self._pinned_by(starts)
         self.sole_roots = self._sole_roots(starts)
         by_roots = self._pinned_by(roots)
         failing = {
@@ -329,7 +379,20 @@ class Facts:
         for module, scope in self.symbols.module_scopes.items():
             if self.config.matches_keep_sync(module):
                 shares[module] = self._shared_by(self.symbols.index.modules[module].wrapper.module, scope)
-        return self._pinned_by(starts), failing, {name: found for name, found in shares.items() if found}
+        return pinned, failing, {name: found for name, found in shares.items() if found}
+
+    def _given_by_closures(self, pinned: Mapping[str, str]) -> dict[str, str]:
+        """
+        Return the functions that a closure of a pinned one gives its session to, each with the root of that one.
+
+        What the callers of the outer function give is sync, wherever the closure runs.
+        """
+        found: dict[str, str] = {}
+        for edge in self.edges:
+            labels = [pinned[name] for name in self.uses.taken.get(edge.node, ()) if name in pinned]
+            if labels and not self.is_for_tests(edge.module, edge.callee):
+                found[edge.callee] = min(*labels, found.get(edge.callee, labels[0]))
+        return found
 
     def _module_of(self, function: str) -> str:
         return self.symbols.functions[function].module
@@ -365,6 +428,18 @@ class Facts:
         if isinstance(owner, FunctionInfo):
             return by_roots.get(owner.name)
         return factory.code.module if self.config.matches_keep_sync(factory.code.caller) else None
+
+    def roots_outside(self, name: str) -> tuple[str, ...]:
+        """Return the methods called by a library that lead to a function: all for a private one of their class."""
+        if name not in self.roots.helpers:
+            root = self.sole_roots.get(name, "")
+            return (root,) if self.kept.get(root) == EXTERNAL_OVERRIDE else ()
+        callers: dict[str, list[str]] = {}
+        for caller, callees in self.called.items():
+            for callee in callees:
+                callers.setdefault(callee, []).append(caller)
+        reached = nearest({name: name}, callers, without=self.forced)
+        return tuple(sorted(one for one in reached if self.kept.get(one) == EXTERNAL_OVERRIDE))
 
     def _definitions(self, name: str) -> Iterator[FunctionInfo]:
         for info in self.symbols.redefinitions.get(name, (self.symbols.functions[name],)):
@@ -510,7 +585,7 @@ def solve(facts: Facts, *, with_pins: bool) -> Solution:
     outside = facts.outside if with_pins else facts.apart
     failed = set(facts.failing) if with_pins else set()
     while True:
-        converted, running, inside = _convert(facts, stays, outside, failed)
+        converted, running, inside = _convert(facts, stays, outside, failed, facts.pinned if with_pins else {})
         pending = [
             site
             for site, factory in facts.uses.factories.items()
@@ -569,9 +644,13 @@ def _stays(facts: Facts, pinned: Mapping[str, str]) -> dict[str, Stay]:
 
 
 def _convert(
-    facts: Facts, stays: Mapping[str, Stay], outside: Collection[str], failed: set[CallSite]
+    facts: Facts, stays: Mapping[str, Stay], outside: Collection[str], failed: set[CallSite], pinned: Collection[str]
 ) -> tuple[set[str], set[str], set[str]]:
-    """Return the converted functions, those that run in the event loop, and those that ``async def`` code runs."""
+    """
+    Return the converted functions, those that run in the event loop, and those that ``async def`` code runs.
+
+    What a closure takes from a ``pinned`` function is no async session, wherever the closure runs.
+    """
     converted: set[str] = set()
     running: set[str] = set()
     inside: set[str] = set()
@@ -602,8 +681,9 @@ def _convert(
             pending += [(callee, running) for callee in facts.leads_to.get(name, ())]
             if name in facts.asynchronous:
                 pending.append((name, inside))
-            needs = [one for holder in own(name) for one in facts.session_needs.get(holder, ())]
-            if name in facts.needed_by_wrappers or any(one.isdisjoint(failed) for one in needs):
+            uses = [use for holder in own(name) for use in facts.session_uses.get(holder, ())]
+            is_given = any(use.needs.isdisjoint(failed) and (use.needs or use.takes.isdisjoint(pinned)) for use in uses)
+            if name in facts.needed_by_wrappers or is_given:
                 pending.append((name, converted))
         else:
             pending += [(callee, inside) for callee in facts.leads_directly_to.get(name, ())]

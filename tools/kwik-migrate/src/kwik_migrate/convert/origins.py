@@ -13,7 +13,7 @@ through the functions, classes, dependencies and fixtures of the project. It is 
 
 from __future__ import annotations
 
-from dataclasses import astuple, dataclass, field
+from dataclasses import astuple, dataclass, field, replace
 from itertools import takewhile
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -25,18 +25,24 @@ from kwik_migrate.convert.scopes import Assigned, Defined, Derived, Entered, Imp
 from kwik_migrate.convert.solver import Solver
 from kwik_migrate.convert.values import (
     ASYNC,
+    ITEM,
     LITERAL_NONE,
     NONE,
     PLAIN,
     SYNC,
+    TUPLE,
     UNPROVEN,
     UNTOLD,
+    Handed,
     Site,
     State,
     Value,
     build,
+    contain,
     derive,
     hold,
+    item_of,
+    pack,
     put_back,
     rise,
     set_aside,
@@ -66,8 +72,16 @@ one or "not proven", and ``holds_sync`` may miss a sync object. Ask in a fixed o
 OTHERS = "*"
 """Stands for the parameter of what a call passes by position, or unpacked, to a constructor that is generated."""
 
-ASYNC_CLASSES = (names.ASYNC_SESSION, names.ASYNC_ENGINE, names.ASYNC_CONNECTION, names.ASYNC_SESSIONMAKER)
-SYNC_CLASSES = frozenset({names.SESSION, names.ENGINE, names.CONNECTION, names.SESSIONMAKER})
+ASYNC_CLASSES = (
+    *(names.ASYNC_SESSION, names.ASYNC_ENGINE, names.ASYNC_CONNECTION, names.ASYNC_SESSIONMAKER),
+    *(names.ASYNC_SESSION_TRANSACTION, names.ASYNC_TRANSACTION),
+)
+SYNC_CLASSES = frozenset(
+    {
+        *(names.SESSION, names.ENGINE, names.CONNECTION, names.SESSIONMAKER),
+        *(names.SESSION_TRANSACTION, names.TRANSACTION),
+    }
+)
 CONVERTED_ANNOTATIONS = frozenset({names.SESSION, names.SESSIONMAKER})
 """The sync classes that the conversion replaces in annotations."""
 KINDS = {
@@ -75,10 +89,14 @@ KINDS = {
     names.ENGINE: names.ENGINE,
     names.CONNECTION: names.CONNECTION,
     names.SESSIONMAKER: names.SESSIONMAKER,
+    names.SESSION_TRANSACTION: names.SESSION_TRANSACTION,
+    names.TRANSACTION: names.TRANSACTION,
     names.ASYNC_SESSION: names.SESSION,
     names.ASYNC_ENGINE: names.ENGINE,
     names.ASYNC_CONNECTION: names.CONNECTION,
     names.ASYNC_SESSIONMAKER: names.SESSIONMAKER,
+    names.ASYNC_SESSION_TRANSACTION: names.SESSION_TRANSACTION,
+    names.ASYNC_TRANSACTION: names.TRANSACTION,
 }
 """The sync class that stands for either one of each pair."""
 SYNC_CONTEXTS = frozenset(path for path, cls in names.SESSION_CONTEXTS.items() if cls == names.SESSION)
@@ -115,6 +133,7 @@ class Origins:
         self._symbols = symbols
         self._solver = Solver(NONE, rise)
         self._kinds: dict[RawFunction, set[Given]] = {}
+        self._having: dict[str, bool] = {}
 
     # -- the questions -----------------------------------------------------------------------------------------
 
@@ -167,6 +186,7 @@ class Origins:
                 site.call,
             )
             for site in value.conditions
+            if isinstance(site, Site)
         ]
         return tuple(sorted(found, key=lambda item: (item.module, astuple(item.span))))
 
@@ -195,6 +215,38 @@ class Origins:
         """Return what is known of the values a function returns, or of the items it yields, whoever calls it."""
         return self._result(function, ())
 
+    def object_of(self, cls: str) -> Value:
+        """Return an object that is known to be a ``cls``, and nothing more."""
+        return replace(PLAIN, cls=cls)
+
+    def may_have_session(self, cls: str) -> bool:
+        """Tell whether an object of a class has a session or the like that becomes async, for what is known of it."""
+        if cls not in self._having:
+            known = dict.fromkeys([*self._symbols.declared_fields(cls), *self._symbols.written_attributes(cls)])
+            self._having[cls] = self._symbols.is_subclass(cls, names.CONTEXT) or any(
+                self.attribute(cls, name).state == State.ASYNC for name in known
+            )
+        return self._having[cls]
+
+    def sessions_in(self, value: Value, path: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], Value]]:
+        """Yield the sessions, engines and the like that a value is or has, each with the attributes that lead to it."""
+        if value.state in {State.ASYNC, State.SYNC} or (value.state == State.DOUBT and value.kind in KINDS):
+            yield path, value
+        elif value.cls == TUPLE:
+            for place, inner in value.given or ():
+                yield from self.sessions_in(inner, (*path, place))
+        elif value.item is not None:
+            yield from self.sessions_in(value.item, (*path, ITEM))
+        elif value.cls is not None and value.given is not None:
+            known = [*self._symbols.declared_fields(value.cls), *self._symbols.written_attributes(value.cls)]
+            for name in dict.fromkeys(
+                [*known, *dict(value.given)] if value.cls not in self._symbols.classes else known
+            ):
+                type_ = self._followed(self._symbols.attribute_type(value.cls, name))
+                inner = self._attribute_of(value, name, type_, value.cls)
+                if inner.depth < value.depth or inner.kind in KINDS:
+                    yield from self.sessions_in(inner, (*path, name))
+
     def attribute(self, cls: str, name: str) -> Value:
         """Return what is known of an attribute of an object that is known to be a ``cls``."""
         type_ = self._followed(self._symbols.attribute_type(cls, name))
@@ -222,6 +274,25 @@ class Origins:
     def _kind(self, type_: str | None) -> str | None:
         """Return the sync class that stands for a class of sessions, engines, connections or session factories."""
         return next((kind for cls, kind in KINDS.items() if type_ and self._symbols.is_subclass(type_, cls)), None)
+
+    def _declared_items(self, annotation: libcst.BaseExpression | None, scope: Scope) -> Value | None:
+        """Return the container an annotation gives, None when it is of none with sessions or the like in it."""
+        found = []
+        items, is_fixed = ([], False) if annotation is None else self._symbols.annotated_items(annotation, scope)
+        for item, at in items:
+            inner = self._declared_items(item, at)
+            type_ = self._followed(self._symbols.annotated_type(item, at))
+            found.append(self._declared(PLAIN, type_) if inner is None else inner)
+        is_known = any(item.state != State.PLAIN or item.item is not None for item in found)
+        if not is_known:
+            return None
+        return pack(found) if is_fixed else contain(found)
+
+    def _with_items(self, value: Value, annotation: libcst.BaseExpression | None, scope: Scope) -> Value:
+        """Return a value with the items that its annotation gives, when nothing else is known of them."""
+        is_open = value.state == State.PLAIN and (value.item is None or value.item.state == State.NONE)
+        found = self._declared_items(annotation, scope) if is_open else None
+        return value if found is None else found.needing(value.conditions)
 
     def _declared(self, value: Value, type_: str | None) -> Value:
         """Return a value whose type an annotation gives: the annotation decides when nothing else is known of it."""
@@ -255,10 +326,88 @@ class Origins:
                 return self._attribute(expression, scope, given)
             case libcst.Call():
                 return self._call(expression, scope, given)
-            case libcst.List() | libcst.Tuple() | libcst.Set() | libcst.Dict():
-                return hold(self._values(_parts(expression), scope, given))
             case _:
-                return derive(self._values(_parts(expression), scope, given))
+                return self._of_containers(expression, scope, given) or derive(
+                    self._values(_parts(expression), scope, given)
+                )
+
+    # -- containers --------------------------------------------------------------------------------------------
+
+    def _of_containers(self, expression: libcst.BaseExpression, scope: Scope, given: Given) -> Value | None:
+        """Return the container that an expression gives, or the item of one, None when it is about none."""
+        match expression:
+            case libcst.List() | libcst.Tuple() | libcst.Set() | libcst.Dict():
+                return self._container(expression, scope, given)
+            case (
+                libcst.ListComp(elt=item)
+                | libcst.SetComp(elt=item)
+                | libcst.GeneratorExp(elt=item)
+                | libcst.DictComp(value=item)
+            ):
+                return self._comprehension(expression, item, scope, given)
+            case libcst.Subscript(value=holder, slice=[libcst.SubscriptElement(slice=part)]):
+                value = self._value(holder, scope, given)
+                if value.item is None or isinstance(part, libcst.Slice):
+                    return None if value.item is None else replace(value, cls=None, given=None)
+                index = part.value if isinstance(part, libcst.Index) else None
+                return item_of(value, index.evaluated_value if isinstance(index, libcst.Integer) else None)
+            case libcst.BinaryOperation(left=left, right=right):
+                containers = [value for value in self._values((left, right), scope, given) if value.item is not None]
+                return unite(containers) if containers else None
+        return None
+
+    def _container(self, expression: libcst.BaseExpression, scope: Scope, given: Given) -> Value:
+        """Return what is known of a container that is written out; an item of a dictionary is one of its values."""
+        items: list[Value] = []
+        others: list[Value] = []
+        for element in expression.elements:  # type: ignore[attr-defined]
+            value = self._value(element.value, scope, given)
+            is_starred = isinstance(element, libcst.StarredElement | libcst.StarredDictElement)
+            items.append(item_of(value) if is_starred else value)
+            if isinstance(element, libcst.DictElement):
+                key = self._value(element.key, scope, given)
+                (items if key.state >= State.ASYNC else others).append(key)
+        is_fixed = isinstance(expression, libcst.Tuple) and not any(
+            isinstance(element, libcst.StarredElement) for element in expression.elements
+        )
+        return pack(items) if is_fixed else contain(items, others)
+
+    def _comprehension(
+        self, expression: libcst.BaseExpression, item: libcst.BaseExpression, scope: Scope, given: Given
+    ) -> Value:
+        """Return what is known of a comprehension, whose state is that of what it is made from."""
+        found = contain([self._value(item, scope, given)])
+        return replace(derive(self._values(_parts(expression), scope, given)), item=found.item)
+
+    def _taken(self, binding: Derived, given: Given) -> Value:
+        """Return what an unpacking, a loop or a pattern takes out of a value."""
+        source, path = binding.source, binding.path
+        # In a tuple that is written out, each item has its place.
+        while path and isinstance(path[0], int) and isinstance(source, libcst.Tuple | libcst.List):
+            elements = source.elements
+            if path[0] >= len(elements) or any(isinstance(e, libcst.StarredElement) for e in elements):
+                break
+            source, path = elements[path[0]].value, path[1:]
+        value = self._value(source, binding.scope, given)
+        for place in path:
+            value = item_of(value, place)
+        return value
+
+    def _collected(self, call: libcst.Call, callee: str, scope: Scope, given: Given) -> Value | None:
+        """Return what a function of Python makes of the items of others, or the first of them; else None."""
+        args = [arg for arg in call.args if arg.keyword is None]
+        if callee in FIRST_ITEM and call.args:
+            value = self._value(call.args[0].value, scope, given)
+            return value if value.item is None else value.item
+        if callee in names.SAME_ITEMS:
+            args = args[names.SAME_ITEMS[callee] :][:1]
+        elif callee not in names.JOINED_ITEMS and callee != names.CHAINED_ITEMS:
+            return None
+        values = self._values((arg.value for arg in args), scope, given)
+        if not any(value.item is not None or value.state >= State.ASYNC for value in values):
+            return None
+        items = [item_of(value) for value in values]
+        return contain([contain(items)] if callee in names.JOINED_ITEMS else items, values)
 
     # -- names -------------------------------------------------------------------------------------------------
 
@@ -273,11 +422,16 @@ class Origins:
         # What a call passes to an enclosing function is not known here.
         given = given if binder in {None, scope} else ()
         key = ("name", binder, scope if name in scope.inner_names else None, name, given)
-        return (
-            self._solve(key, lambda: unite(self._binding(binding, given) for binding in bindings))
-            if bindings
-            else PLAIN
-        )
+        added = [] if binder is None else binder.added.get(name, [])
+
+        def compute() -> Value:
+            found = unite(self._binding(binding, given) for binding in bindings)
+            if found.item is None or not added:
+                return found
+            more = contain(self._taken(binding, given) for binding in added)
+            return replace(unite([found, more]), cls=found.cls, given=found.given)
+
+        return self._solve(key, compute) if bindings else PLAIN
 
     def _definition(self, name: str) -> Value:
         """Return what is known of a variable, function or class of a module or class."""
@@ -290,18 +444,20 @@ class Origins:
             case Received(function=function, position=position):
                 name = function.parameters[position][1].name.value
                 passed = dict(given).get(name)
-                return self._received(function, position) if passed is None else passed
+                return self._received(function, position).needing([Handed(function.name)]) if passed is None else passed
             case Assigned(value=value, scope=scope, annotation=annotation):
                 found = PLAIN if value is None else self._value(value, scope, given)
                 # The conversion does not change the annotations of the variables of a module.
                 if annotation is None or scope.kind == "module":
                     return found
                 type_ = self._followed(self._symbols.annotated_type(annotation, scope))
-                return self._declared(PLAIN if found.state == State.NONE else found, type_)
+                found = self._declared(PLAIN if found.state == State.NONE else found, type_)
+                return self._with_items(found, annotation, scope)
             case Entered(context=context, scope=scope, is_async=is_async):
                 return self._entered(context, scope, given, is_async=is_async)
-            case Derived(source=source, scope=scope):
-                return derive([self._value(source, scope, given)])
+            case Derived(path=path):
+                found = self._taken(binding, given)
+                return found if path or found.item is not None else derive([found])
             case Defined(name=name):
                 return derive([self._results(name)])
             case _:
@@ -330,10 +486,31 @@ class Origins:
         dependencies = self._dependencies(param.default, function.enclosing, annotation, function.outer)
         if dependencies is not None:
             return self._declared(dependencies, type_)
-        declared = self._declared(PLAIN, type_)
-        if param.default is None:
-            return declared
-        return unite([declared, self._declared(self._value(param.default, function.enclosing, ()), type_)])
+        declared = self._with_items(self._declared(PLAIN, type_), annotation, function.outer)
+        if type_ == names.ENGINE and (makers := self._given_to_factories(function, parameter.name)):
+            declared = ASYNC.needing(makers).of_kind(names.ENGINE)
+        if param.default is not None:
+            return unite([declared, self._declared(self._value(param.default, function.enclosing, ()), type_)])
+        return contain([declared]) if function.parameters[position][0].startswith("var_") else declared
+
+    def _given_to_factories(self, function: RawFunction, name: str) -> list[Site]:
+        """
+        Return the factories of kwik that a function gives its parameter ``name`` to, also in its closures.
+
+        Once they are rewritten, they need an async engine, so the callers give one.
+        """
+        found = []
+        for call, scope in self._symbols.calls_below(function):
+            factory = self._symbols.resolve(without_subscript(call.func), scope) or ""
+            made = names.FACTORY_RESULTS.get(factory, "")
+            if not made or self._is_async(made):
+                continue
+            for arg in call.args:
+                if isinstance(arg.value, libcst.Name) and arg.value.value == name:
+                    binder, bindings = self._symbols.possible_bindings(name, scope)
+                    if binder is function.scope and len(bindings) == 1:
+                        found.append(Site(scope, call, factory))
+        return found
 
     def _dependencies(
         self,
@@ -439,27 +616,50 @@ class Origins:
         positional = [*takewhile(lambda arg: not arg.star and arg.keyword is None, call.args)]
         by_position = [None] * (receiver is not None) + [arg.value for arg in positional]
         by_name = {arg.keyword.value: arg.value for arg in call.args if arg.keyword is not None}
-        unpacked = [arg.value for arg in call.args if arg.star]
+        unpacked = [(self._value(arg.value, scope, given), arg.star) for arg in call.args if arg.star]
         found = []
         for position, (kind, param) in enumerate(function.parameters):
             name = param.name.value
             type_ = self._followed(self._symbols.function_of[function.scope].parameters[position].type)
             if kind.startswith("var_"):
-                values = self._values((arg.value for arg in call.args), scope, given)
-                found.append((name, hold(values)))
+                others = self._values((arg.value for arg in call.args), scope, given)
+                own = by_position[position:] if kind == "var_positional" else self._unnamed(function, by_name)
+                items = [receiver if value is None else self._value(value, scope, given) for value in own]
+                stars = "*" if kind == "var_positional" else "**"
+                items += [item_of(value) for value, star in unpacked if star == stars]
+                found.append((name, contain((self._declared(item or PLAIN, type_) for item in items), others)))
             elif position < len(by_position) and kind != "keyword_only":
                 value = by_position[position]
                 known = receiver if value is None else self._value(value, scope, given)
-                found.append((name, self._declared(known, type_)))
+                found.append((name, self._given_as(known or PLAIN, function, position, type_)))
             elif name in by_name:
-                found.append((name, self._declared(self._value(by_name[name], scope, given), type_)))
+                known = self._value(by_name[name], scope, given)
+                found.append((name, self._given_as(known, function, position, type_)))
             else:
-                possible = [derive(self._values(unpacked, scope, given))] if unpacked else []
+                possible = self._unpacked(unpacked, position - len(by_position), kind)
                 if param.default is not None:
                     possible.append(self._received(function, position))
                 if possible:
                     found.append((name, self._declared(unite(possible), type_)))
         return tuple(found)
+
+    def _unpacked(self, unpacked: Sequence[tuple[Value, str]], place: int, kind: str) -> list[Value]:
+        """Return what unpacked arguments may give a parameter: ``place`` is that in the first one, if it is one."""
+        stars = {"keyword_only": {"**"}, "positional_only": {"*"}}.get(kind, {"*", "**"})
+        values = [(value, star) for value, star in unpacked if star in stars]
+        is_first = bool(values) and values[0][1] == "*"
+        return [item_of(value, place if is_first and not index else None) for index, (value, _) in enumerate(values)]
+
+    def _given_as(self, value: Value, function: RawFunction, position: int, type_: str | None) -> Value:
+        """Return a value that is passed for a parameter, which may be all that says what it is."""
+        annotation = function.parameters[position][1].annotation
+        declared = self._declared(value, type_)
+        return self._with_items(declared, None if annotation is None else annotation.annotation, function.outer)
+
+    def _unnamed(self, function: RawFunction, by_name: dict[str, libcst.BaseExpression]) -> list[libcst.BaseExpression]:
+        """Return the arguments with a name that no parameter of a function has."""
+        own = {param.name.value for kind, param in function.parameters if not kind.startswith("var_")}
+        return [value for name, value in by_name.items() if name not in own]
 
     # -- calls -------------------------------------------------------------------------------------------------
 
@@ -480,11 +680,11 @@ class Origins:
             return hold(self._values((arg.value for arg in call.args), scope, given))
         if (maker := self._type(func, scope)) is not None:
             return self._from_maker(call, maker, scope, given)
-        if callee in FIRST_ITEM and call.args:
-            return self._value(call.args[0].value, scope, given)
+        if (taken := self._collected(call, callee, scope, given)) is not None:
+            return taken
         if type_ is not None and self._is_async(type_) and callee not in self._symbols.functions:
             holder = PLAIN if callee in {type_, *self._symbols.classes} else self._holder(call, scope, given)
-            return self._declared(holder, type_)
+            return self._declared(holder, type_).of_kind(self._kind(type_))
         if callee in self._symbols.classes:
             classes, _ = self._symbols.classes_read(without_subscript(func), scope)
             return unite(self._object(call, cls, scope, given) for cls in classes or (callee,))
@@ -507,8 +707,12 @@ class Origins:
         """Return the session of a session factory, or connection of an engine, that only its origin shows to be one."""
         func = call.func
         if isinstance(func, libcst.Attribute):
-            holder = self._value(func.value, scope, given)
-            made = names.METHOD_RESULTS.get((holder.kind or "", func.attr.value))
+            holder, method = self._value(func.value, scope, given), func.attr.value
+            if holder.item is not None and method in names.ITEM_METHODS:
+                return holder.item
+            if holder.item is not None and method in {*names.SAME_ITEMS_METHODS, names.PAIR_METHOD}:
+                return contain([holder]) if method == names.PAIR_METHOD else holder
+            made = names.METHOD_RESULTS.get((holder.kind or "", method))
             return None if made is None else holder.of_kind(made)
         if self._value(func, scope, given).kind == names.SESSIONMAKER:
             return self._from_maker(call, names.SESSIONMAKER, scope, given)
@@ -588,7 +792,7 @@ class Origins:
         classes, after = self._symbols.classes_read(holder, scope)
         if instance.given is not None and instance.cls is not None:
             classes = (instance.cls,)
-        elif not classes and (cls := self._symbols.type_of(holder, scope)) is not None:
+        elif not classes and (cls := self._symbols.type_of(holder, scope) or instance.cls) is not None:
             classes = self._symbols.family(cls)
         found: dict[tuple[Binding, bool], None] = {}
         for cls in classes:
@@ -720,6 +924,8 @@ class Origins:
         if instance.state == State.NONE:
             return NONE
         if instance.given is None or instance.cls is None:
+            if cls is None and instance.cls is not None:  # only what a caller passes says what it is
+                cls, type_ = instance.cls, self._followed(self._symbols.attribute_type(instance.cls, name))
             return self._read(name, type_, instance, () if cls is None else self._symbols.family(cls))
         passed = dict(instance.given)
         if name in passed and self._constructor(instance.cls) is None:
@@ -761,6 +967,8 @@ class Origins:
             is_set = any(not is_declaration(binding) for bindings in members.values() for binding, _ in bindings)
             found = [NONE if is_set and not is_declared else PLAIN]
             found = [self._declared(value, type_) if is_declared else value for value in found]
+        for binding in [binding for bindings in members.values() for binding, _ in bindings if is_annotated(binding)]:
+            found = [self._with_items(value, binding.annotation, binding.scope) for value in found]
         if instance is not None and (instance.given is None or self._constructor(instance.cls or "") is None):
             # How the object was made is not known: it may have been given anything it is made from.
             found = [value.needing(instance.conditions) for value in found]

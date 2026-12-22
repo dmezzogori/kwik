@@ -15,9 +15,9 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import argument
-from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, resolve_call
-from kwik_migrate.convert.uses import CallSite, call_in_thread
-from kwik_migrate.convert.values import ASYNC, PLAIN, State
+from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, method_of, resolve_call
+from kwik_migrate.convert.uses import CallSite, call_in_thread, handed_to
+from kwik_migrate.convert.values import ASYNC, PLAIN, State, pack
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.values import Value
 
 ENTERED = (names.SESSION, names.CONNECTION)
+BY_PLACE = frozenset({"positional_only", "positional"})
+"""The kinds of parameters that an unpacked argument fills."""
 MAX_READINGS = 32
 """How many kinds of values a function is read for."""
 
@@ -53,31 +55,67 @@ def awaitable_name(method: str, kind: str | None, symbols: SymbolIndex, *, is_en
     """
     owner = CONVERTED_OWNERS.get(kind or "")
     for candidate in CONVERTED_OWNERS.values() if owner is None else (owner,):
-        known = symbols.manifest.session_methods.get((candidate, method))
+        known = method_of(candidate, method, symbols.manifest)
         if known is not None and (known.context_manager if is_entered else known.awaitable):
             return f"{candidate}.{method}" if owner is not None else method
     return None
 
 
-def given_to_wrapper(wrapper: RawFunction, calls: Iterable[libcst.Call], function: FunctionInfo) -> Given:
-    """Return the parameters of a wrapper that it passes on, in ``calls``, as the async objects of ``function``."""
+def given_to_wrapper(
+    wrapper: RawFunction, calls: Iterable[libcst.Call], function: FunctionInfo, symbols: SymbolIndex
+) -> Given:
+    """
+    Return the parameters of a wrapper that it passes on, in ``calls``, as the async objects of ``function``.
+
+    They are its sessions, engines and connections, and the objects that have one, as ``self`` may.
+    """
     own = {param.name.value for _, param in wrapper.parameters}
+    values = [_declared(function, position, symbols) for position in range(len(function.parameters))]
     found: dict[str, Value] = {}
     for call in calls:
         for position, parameter in enumerate(function.parameters):
             passed = argument(call, None if parameter.kind == "keyword_only" else position, parameter.name)
-            if parameter.annotation in CONVERTED_OWNERS and isinstance(passed, libcst.Name) and passed.value in own:
-                found[passed.value] = ASYNC.of_kind(parameter.annotation)
+            if values[position] != PLAIN and isinstance(passed, libcst.Name) and passed.value in own:
+                found[passed.value] = values[position]
+        for position, arg in enumerate(call.args):
+            if arg.star == "*" and isinstance(arg.value, libcst.Name) and arg.value.value in own:
+                given = [value for value, one in zip(values, function.parameters, strict=True) if one.kind in BY_PLACE]
+                if any(value != PLAIN for value in given[position:]):
+                    found[arg.value.value] = pack(given[position:])
+                break
     return tuple(sorted(found.items()))
+
+
+def _declared(function: FunctionInfo, position: int, symbols: SymbolIndex) -> Value:
+    """Return what the definition of a function says of a parameter: an async object, one that has some, or neither."""
+    parameter = function.parameters[position]
+    if parameter.annotation in CONVERTED_OWNERS:
+        return ASYNC.of_kind(parameter.annotation)
+    is_self = position == 0 and function.scope.self_name is not None and function.scope.receiver == "instance"
+    cls = function.class_name if is_self else parameter.type
+    return symbols.origins.object_of(cls) if cls is not None and symbols.origins.may_have_session(cls) else PLAIN
 
 
 class UntypedReader:
     """Follows the async objects that calls pass."""
 
-    def __init__(self, symbols: SymbolIndex, graph: CallGraph, uses: Uses, rewritten: AbstractSet[CallSite]) -> None:
-        """Follow the calls of ``graph``; an object is async when the factories it comes from are ``rewritten``."""
+    def __init__(
+        self,
+        symbols: SymbolIndex,
+        graph: CallGraph,
+        uses: Uses,
+        rewritten: AbstractSet[CallSite],
+        pinned: AbstractSet[str],
+    ) -> None:
+        """
+        Follow the calls of ``graph``.
+
+        An object is async when the factories it comes from are ``rewritten``, unless a closure of a ``pinned``
+        function takes it from there.
+        """
         self._symbols = symbols
         self._rewritten = rewritten
+        self._pinned = pinned
         self._uses = uses
         self._overrides = graph.overrides
         self._wrappers = graph.wrappers
@@ -94,6 +132,10 @@ class UntypedReader:
         for site in graph.code.calls:
             if not site.is_quoted:
                 self._calls.setdefault(site.scope, []).append(site)
+        self._handed: dict[Scope, list[Site[libcst.Call]]] = {}
+        for call in uses.handed:
+            self._handed.setdefault(call.site.scope, []).append(call.site)
+            self._callees[call.site.node] = [call.edge.callee]
         self._entered: dict[Scope, list[Site[libcst.BaseExpression]]] = {}
         for item in graph.code.entered:
             self._entered.setdefault(item.scope, []).append(item)
@@ -126,47 +168,65 @@ class UntypedReader:
     def _passed(self, scope: Scope, given: Given) -> Iterator[tuple[RawFunction, Given]]:
         """Yield the functions that the code of a function gives async objects to, with what they are given."""
         for read, name in self._reads.get(scope, ()):
-            holder = self._bare(self._symbols.origins.value_for(read.node.value, scope, given))
+            holder = self._bare(self._symbols.origins.value_for(read.node.value, scope, given), scope)
             for function in self._symbols.definitions_of(name, rebound=True) if holder != PLAIN else ():
                 if function.scope.self_name is not None:
                     yield function, ((function.scope.self_name, holder),)
-        for site in self._calls.get(scope, ()):
-            callees = self._callees.get(site.node, ())
+        for site in (*self._calls.get(scope, ()), *self._handed.get(scope, ())):
             call = call_in_thread(site.node, scope, self._symbols) or site.node
-            # The object may be of a class that overrides the method, and a decorator may have a wrapper in its place.
-            behind = [name for one in callees for name in (one, *self._overrides.get(one, ()))]
-            for callee in dict.fromkeys(name for one in behind for name in (one, *self._wrappers.get(one, ()))):
-                for function in self._symbols.definitions_of(callee, rebound=True):
-                    values = self._symbols.origins.passed(function, call, scope, given)
-                    bare = ((name, self._bare(value)) for name, value in values)
-                    kept = tuple((name, value) for name, value in bare if value != PLAIN)
-                    # A function in this one sees its variables, whatever it is given.
-                    if kept or function.enclosing is scope:
-                        yield function, kept
+            for function, passing in self._run_by(call, self._callees.get(site.node, ())):
+                values = self._symbols.origins.passed(function, passing, scope, given)
+                bare = ((name, self._bare(value, scope)) for name, value in values)
+                kept = tuple((name, value) for name, value in bare if value != PLAIN)
+                # A function in this one sees its variables, whatever it is given.
+                if kept or function.enclosing is scope:
+                    yield function, kept
 
-    def _bare(self, value: Value) -> Value:
+    def _run_by(self, call: libcst.Call, callees: Iterable[str]) -> Iterator[tuple[RawFunction, libcst.Call]]:
+        """
+        Yield the functions that a call may run, each with the call as that function gets it.
+
+        The object may be of a class that overrides the method, and a decorator may have a wrapper in its place, which
+        gets the object as its first argument.
+        """
+        for name in dict.fromkeys(name for one in callees for name in (one, *self._overrides.get(one, ()))):
+            for function in self._symbols.definitions_of(name, rebound=True):
+                yield function, call
+            info = self._symbols.functions[name]
+            is_method = info.scope.receiver == "instance" and isinstance(call.func, libcst.Attribute)
+            first = [libcst.Arg(call.func.value)] if is_method and isinstance(call.func, libcst.Attribute) else []
+            for wrapper in self._wrappers.get(name, ()):
+                for function in self._symbols.definitions_of(wrapper, rebound=True):
+                    yield function, call.with_changes(args=[*first, *call.args]) if first else call
+
+    def _bare(self, value: Value, scope: Scope) -> Value:
         """Return a value without the factories it comes from, and as a plain one when nothing in it is async."""
         if value.state == State.ASYNC:
-            is_async = self._uses.sites_of(value) <= self._rewritten
-            return replace(value, conditions=frozenset(), cls=None, given=None) if is_async else PLAIN
-        inner = tuple((name, self._bare(item)) for name, item in value.given or ())
-        if all(item == PLAIN for _, item in inner):
+            sites = self._uses.sites_of(value)
+            is_async = bool(sites) or handed_to(value, scope.name).isdisjoint(self._pinned)
+            found = replace(value, conditions=frozenset(), cls=None, given=None, item=None)
+            return found if is_async and sites <= self._rewritten else PLAIN
+        if value.given is None and value.cls is not None and self._symbols.origins.may_have_session(value.cls):
+            return self._symbols.origins.object_of(value.cls)
+        inner = tuple((name, self._bare(item, scope)) for name, item in value.given or ())
+        item = None if value.item is None else self._bare(value.item, scope)
+        if all(one == PLAIN for _, one in inner) and item in {None, PLAIN}:
             return PLAIN
-        return replace(value, conditions=frozenset(), given=inner)
+        return replace(value, conditions=frozenset(), given=inner or None, item=item)
 
     def _uses_in(self, scope: Scope, given: Given) -> Iterator[UntypedUse]:  # noqa: C901
         for site in self._calls.get(scope, ()):
             # A call of a factory is replaced, so what kwik does in its own is of no matter.
             if site.node in self._factories and scope.name not in names.FACTORY_RESULTS:
                 values = (self._symbols.origins.value_for(arg.value, scope, given) for arg in site.node.args)
-                if any(self._bare(value).state == State.ASYNC for value in values):
+                if any(self._bare(value, scope).state == State.ASYNC for value in values):
                     self.stale.add(self._factories[site.node])
             func = site.node.func
             if not isinstance(func, libcst.Attribute) or (site.node, "await") in self._known:
                 continue
             if (site.node, "enter") in self._known or site.node in self._settled:
                 continue
-            holder = self._symbols.origins.value_for(func.value, scope, given)
+            holder = self._value(func.value, scope, given)
             is_entered = any(item.node is site.node for item in self._entered.get(scope, ()))
             if holder.state == State.ASYNC and self._is_unproven(site):
                 target = awaitable_name(func.attr.value, holder.kind, self._symbols, is_entered=is_entered)
@@ -175,9 +235,12 @@ class UntypedReader:
         for item in self._entered.get(scope, ()):
             if (item.node, "enter") in self._known or item.node in self._settled or isinstance(item.node, libcst.Call):
                 continue
-            value = self._symbols.origins.value_for(item.node, scope, given)
+            value = self._value(item.node, scope, given)
             if value.state == State.ASYNC and value.kind in ENTERED:
                 yield UntypedUse(self._at(item), item, (value.kind or "").rpartition(".")[2])
+
+    def _value(self, node: libcst.BaseExpression, scope: Scope, given: Given) -> Value:
+        return self._bare(self._symbols.origins.value_for(node, scope, given), scope)
 
     def _is_unproven(self, site: Site[libcst.Call]) -> bool:
         found = resolve_call(

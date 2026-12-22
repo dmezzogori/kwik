@@ -6,7 +6,7 @@ Nothing is resolved here: a binding keeps the syntax that gives the name its val
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -26,6 +26,11 @@ LOCALS = "<locals>"
 IMPLICIT_CLASS_METHODS = frozenset({"__new__", "__init_subclass__", "__class_getitem__"})
 DECLARED = "declared_attr"
 """SQLAlchemy calls a method under ``declared_attr``, or under a modifier of it, with the class."""
+ADDING: dict[str, tuple[int | None, ...]] = {
+    **dict.fromkeys(("add", "append", "appendleft", "insert", "put", "put_nowait", "setdefault"), ()),
+    **dict.fromkeys(("extend", "extendleft", "update"), (None,)),
+}
+"""The methods of containers that add their last argument, or its items, each with the path to what is added."""
 HYBRID_CLASS_LEVEL = (".expression", ".comparator")
 """SQLAlchemy calls a method under ``<hybrid>.expression``, also ``<hybrid>.inplace.expression``, with the class."""
 
@@ -81,10 +86,15 @@ class Received:
 
 @dataclass(frozen=True, eq=False)
 class Derived:
-    """A name bound to a part of ``source``, or to what it gives: an unpacking, a loop, a pattern."""
+    """
+    A name bound to a part of ``source``, or to what it gives: an unpacking, a loop, a pattern.
+
+    ``path`` leads there from the source, from item to item: each step is the position of the item, or None for any.
+    """
 
     source: libcst.BaseExpression
     scope: Scope
+    path: tuple[int | None, ...] = ()
 
 
 @dataclass(frozen=True, eq=False)
@@ -117,6 +127,8 @@ class Scope:
     """Names bound by a comprehension or a lambda directly in this scope: inside it they may be another object."""
     inner_bindings: dict[str, list[Binding]] = field(default_factory=dict)
     """What those comprehensions bind them to."""
+    added: dict[str, list[Derived]] = field(default_factory=dict)
+    """What the code of this scope adds to the container that a name stands for, as in ``x.append(value)``."""
     redirects: dict[str, Scope] = field(default_factory=dict)
     """The scope of each name declared ``global`` or ``nonlocal``."""
     nonlocals: set[str] = field(default_factory=set)
@@ -163,6 +175,8 @@ class RawFunction:
     returned: list[libcst.BaseExpression] = field(default_factory=list)
     """The values of its ``return`` statements."""
     yielded: list[libcst.BaseExpression] = field(default_factory=list)
+    calls: list[libcst.Call] = field(default_factory=list)
+    """All calls in its own code."""
     constructor_calls: list[libcst.Call] = field(default_factory=list)
     """Its calls of ``<something>.__init__``."""
 
@@ -313,9 +327,9 @@ class _Collector(libcst.CSTVisitor):
         self.scope.inner_names.update(param.name.value for _, param in parameters_of(node.params))
 
     def visit_CompFor(self, node: libcst.CompFor) -> None:
-        for name in bound_names(node.target):
+        for name, path in _bound_items(node.target, (None,)):
             self.scope.inner_names.add(name.value)
-            self.scope.inner_bindings.setdefault(name.value, []).append(Derived(node.iter, self.scope))
+            self.scope.inner_bindings.setdefault(name.value, []).append(Derived(node.iter, self.scope, path))
 
     def visit_Yield(self, node: libcst.Yield) -> None:
         if self.function is not None:
@@ -325,8 +339,15 @@ class _Collector(libcst.CSTVisitor):
                 self.function.yielded.append(value)
 
     def visit_Call(self, node: libcst.Call) -> None:
-        if self.function is not None and isinstance(node.func, libcst.Attribute) and node.func.attr.value == "__init__":
-            self.function.constructor_calls.append(node)
+        if self.function is not None:
+            self.function.calls.append(node)
+            if isinstance(node.func, libcst.Attribute) and node.func.attr.value == "__init__":
+                self.function.constructor_calls.append(node)
+        match node:
+            case libcst.Call(
+                func=libcst.Attribute(value=libcst.Name(value=name), attr=libcst.Name(value=method)), args=[*_, last]
+            ) if method in ADDING:
+                self.scope.added.setdefault(name, []).append(Derived(last.value, self.scope, ADDING[method]))
 
     def visit_Return(self, node: libcst.Return) -> None:
         if self.function is not None and node.value is not None:
@@ -354,8 +375,13 @@ class _Collector(libcst.CSTVisitor):
                     binding = Derived(value, self.scope)
                 case Entered(context=context):
                     binding = Derived(context, self.scope)
-            for element in target.elements:
-                self._bind_target(element.value, binding)
+            for element, step in zip(target.elements, _steps(target), strict=True):
+                inner = replace(binding, path=(*binding.path, *step)) if isinstance(binding, Derived) else binding
+                self._bind_target(element.value, inner)
+        elif isinstance(target, libcst.Subscript) and isinstance(target.value, libcst.Name):
+            source = binding.value if isinstance(binding, Assigned) else None
+            if source is not None:
+                self.scope.added.setdefault(target.value.value, []).append(Derived(source, self.scope))
 
     def _owner_of(self, receiver: libcst.BaseExpression) -> RawClass | None:
         """Return the class whose instance ``receiver`` is, when it is the ``self`` of an enclosing method."""
@@ -390,7 +416,7 @@ class _Collector(libcst.CSTVisitor):
                 self._bind_target(item.asname.name, Entered(item.item, self.scope, node.asynchronous is not None))
 
     def visit_For(self, node: libcst.For) -> None:
-        self._bind_target(node.target, Derived(node.iter, self.scope))
+        self._bind_target(node.target, Derived(node.iter, self.scope, (None,)))
 
     def visit_ExceptHandler(self, node: libcst.ExceptHandler) -> None:
         if node.name is not None:
@@ -461,9 +487,26 @@ class _Collector(libcst.CSTVisitor):
 
 def bound_names(target: libcst.BaseExpression) -> Iterator[libcst.Name]:
     """Yield the names an assignment to ``target`` binds."""
+    yield from (name for name, _ in _bound_items(target, ()))
+
+
+def _bound_items(
+    target: libcst.BaseExpression, path: tuple[int | None, ...]
+) -> Iterator[tuple[libcst.Name, tuple[int | None, ...]]]:
+    """Yield the names an assignment to ``target`` binds, with the path to their items from what is at ``path``."""
     if isinstance(target, libcst.Name):
-        yield target
+        yield target, path
     elif isinstance(target, libcst.Tuple | libcst.List):
-        elements: Sequence[libcst.BaseElement] = target.elements
-        for element in elements:
-            yield from bound_names(element.value)
+        for element, step in zip(target.elements, _steps(target), strict=True):
+            yield from _bound_items(element.value, (*path, *step))
+
+
+def _steps(target: libcst.Tuple | libcst.List) -> Iterator[tuple[int | None, ...]]:
+    """Yield the step to what each element of a target gets: a starred one gets a list of items."""
+    is_counted = True
+    for position, element in enumerate(target.elements):
+        if isinstance(element, libcst.StarredElement):
+            is_counted = False
+            yield ()
+        else:
+            yield (position if is_counted else None,)

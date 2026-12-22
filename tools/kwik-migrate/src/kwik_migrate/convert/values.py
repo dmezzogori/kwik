@@ -20,11 +20,15 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.scopes import Scope
 
 MAX_DEPTH = 3
-"""How many objects inside each other keep what their constructors were given."""
+"""How many objects inside each other keep what their constructors were given, and containers their items."""
 
 
 UNTOLD = ""
 """The kind of a value that may be of several."""
+ITEM = "[...]"
+"""Stands for any item of a container in the place of a parameter."""
+TUPLE = "builtins.tuple"
+"""The class of a container whose items are known by their place: ``given`` has them, as ``[0]`` and so on."""
 
 
 class State(IntEnum):
@@ -67,7 +71,14 @@ class Passed:
     path: tuple[str, ...]
 
 
-Need = Site | Passed
+@dataclass(frozen=True)
+class Handed:
+    """Stands for the callers of ``function``, a qualified name: they give it the value, or what it is made from."""
+
+    function: str
+
+
+Need = Site | Passed | Handed
 
 
 @dataclass(frozen=True)
@@ -75,10 +86,11 @@ class Value:
     """
     What is known of a value.
 
-    ``conditions`` are the calls that must be rewritten for it to be async. ``kind`` is the sync class of SQLAlchemy
-    that a session, engine, connection or session factory is of, also when no annotation says so: None for any other
-    value, and ``UNTOLD`` when its sources do not agree. ``given`` is what the constructor of an
-    object of the class ``cls`` received, by parameter, and None for an object whose construction is not known.
+    ``conditions`` are the calls that must be rewritten for it to be async, and the functions that are given it.
+    ``kind`` is the sync class of SQLAlchemy that a session, engine, connection, transaction or session factory is of,
+    also when no annotation says so: None for any other value, and ``UNTOLD`` when its sources do not agree. ``given``
+    is what the constructor of an object of the class ``cls`` received, by parameter, and None for an object whose
+    construction is not known. ``item`` is what is known of any item of a container, and None for any other value.
     """
 
     state: State
@@ -87,6 +99,7 @@ class Value:
     cls: str | None = None
     given: tuple[tuple[str, Value], ...] | None = None
     kind: str | None = None
+    item: Value | None = None
 
     @property
     def is_sync(self) -> bool:
@@ -95,12 +108,13 @@ class Value:
 
     @cached_property
     def depth(self) -> int:
-        """How many objects are inside each other in it."""
-        return 0 if self.given is None else 1 + max((value.depth for _, value in self.given), default=0)
+        """How many objects and containers are inside each other in it."""
+        inner = [value.depth for _, value in self.given or ()] + ([] if self.item is None else [self.item.depth])
+        return 0 if self.given is None and self.item is None else 1 + max(inner, default=0)
 
     @cached_property
     def _hash(self) -> int:
-        return hash((self.state, self.holds, self.conditions, self.cls, self.given, self.kind))
+        return hash((self.state, self.holds, self.conditions, self.cls, self.given, self.kind, self.item))
 
     def __hash__(self) -> int:
         """Return the hash of all fields, computed once: a value is a part of many keys."""
@@ -143,10 +157,15 @@ def unite(values: Iterable[Value]) -> Value:
     given = None
     if first.given is not None and all(value.cls == first.cls and _names(value) == _names(first) for value in others):
         given = tuple((name, unite(dict(value.given or ())[name] for value in known)) for name in _names(first))
-    cls = None if given is None else first.cls
+    is_object = all(value.given is None and value.cls == first.cls for value in known)
+    cls = first.cls if is_object or given is not None else None
     kinds = {value.kind for value in known}
     kind = kinds.pop() if len(kinds) == 1 else UNTOLD
-    return Value(state, max(value.holds for value in known), _conditions(known), cls, given, kind)
+    items = {value.item for value in known if value.item is not None}
+    if items and any(value.item is None for value in known):
+        items.add(PLAIN)  # what another object gives is not known
+    item = unite(items) if items else None
+    return Value(state, max(value.holds for value in known), _conditions(known), cls, given, kind, item)
 
 
 def rise(values: Iterable[Value]) -> Value:
@@ -176,6 +195,32 @@ def hold(parts: Iterable[Value]) -> Value:
     return Value(derive(parts).state, holds, _conditions(parts))
 
 
+def contain(items: Iterable[Value], others: Iterable[Value] = ()) -> Value:
+    """Return a container of ``items``, made from these and ``others``."""
+    items = [_shallow(value) if value.depth >= MAX_DEPTH else value for value in items]
+    return replace(hold([*items, *others]), item=unite(items))
+
+
+def pack(items: Iterable[Value]) -> Value:
+    """Return a tuple of ``items``, each in its place."""
+    kept = [_shallow(value) if value.depth >= MAX_DEPTH else value for value in items]
+    given = tuple((f"[{place}]", value) for place, value in enumerate(kept))
+    return replace(contain(kept), cls=TUPLE, given=given)
+
+
+def item_of(value: Value, place: int | None = None) -> Value:
+    """
+    Return what is known of the item of a value at a place, or of any item.
+
+    A session is no container: when one is read as such, it is what a generator yields.
+    """
+    if value.cls == TUPLE and place is not None and (found := dict(value.given or ()).get(f"[{place}]")) is not None:
+        return found
+    if value.item is not None:
+        return value.item
+    return value if value.state >= State.ASYNC and value.kind is not None else derive([value])
+
+
 def build(cls: str, given: Iterable[tuple[str, Value]], others: Iterable[Value] = ()) -> Value:
     """Return a new object of ``cls`` made from the arguments ``given``, by parameter, and ``others``."""
     kept = tuple((name, _shallow(value) if value.depth >= MAX_DEPTH else value) for name, value in given)
@@ -192,14 +237,15 @@ def set_aside(value: Value, path: tuple[str, ...], kept: dict[Need, frozenset[Ne
     mark = Passed(path)
     kept[mark] = value.conditions
     given = value.given and tuple((name, set_aside(inner, (*path, name), kept)) for name, inner in value.given)
-    return replace(value, conditions=frozenset({mark}), given=given)
+    item = value.item and set_aside(value.item, (*path, ITEM), kept)
+    return replace(value, conditions=frozenset({mark}), given=given, item=item)
 
 
 def put_back(value: Value, kept: dict[Need, frozenset[Need]]) -> Value:
     """Return ``value`` with the conditions ``set_aside`` has taken out."""
     conditions = frozenset().union(*(kept.get(condition, {condition}) for condition in value.conditions))
     given = value.given and tuple((name, put_back(inner, kept)) for name, inner in value.given)
-    return replace(value, conditions=conditions, given=given)
+    return replace(value, conditions=conditions, given=given, item=value.item and put_back(value.item, kept))
 
 
 def _shallow(value: Value) -> Value:

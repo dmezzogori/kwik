@@ -220,6 +220,46 @@ def test_a_wrapper_that_uses_the_session(tmp_path: Path, wrapper: str, use: str,
         assert [(text_at(a, item.site), item.code, item.cause) for item in others] == [(use, "CV022", cause.site)]
 
 
+METHODS = (
+    "class Service:\n    def __init__(self, session: Session, name: str):\n        self.session = session\n"
+    "    @deco\n    def idle(self):\n        return 1\n    @deco\n    def load(self, more=None):\n"
+    "        return self.session.scalar(1)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("parameters", "call", "use"),
+    [
+        ("self, *args", "fn(self, *args)", "self.session.commit()"),
+        ("*args", "fn(*args)", "args[0].session.commit()"),
+        ("service: 'Service'", "fn(service)", "service.session.commit()"),
+    ],
+)
+@pytest.mark.parametrize("method", ["idle", "load"])
+def test_a_wrapper_that_uses_the_session_of_an_object(
+    tmp_path: Path, parameters: str, call: str, use: str, method: str
+) -> None:
+    """The object has one as a parameter may be one, also when the method itself awaits nothing."""
+    wrapper = f"def deco(fn):\n    def inner({parameters}):\n        r = {call}\n        {use}\n        return r\n"
+    a = source_analysis(
+        tmp_path, f"{wrapper}    return inner\n{METHODS}{ROUTE}service = Service(session, '')\n    service.{method}()\n"
+    )
+    assert names(a) == {f"Service.{method}", "route"}
+    assert f"service.{method}()" in awaited(a)
+    assert set(blocked(a)) == {(call, "CV022"), (use, "CV022")}
+    [entry] = a.entries
+    assert "`AsyncSession.commit`" in entry.message
+
+
+def test_a_wrapper_that_uses_an_object_without_a_session(tmp_path: Path) -> None:
+    """There is nothing to await on it, nor on one that is given a sync session."""
+    wrapper = "def deco(fn):\n    def inner(self):\n        self.session.commit()\n        return fn(self)\n"
+    plain = "class Service:\n    def __init__(self, session):\n        self.session = session\n"
+    source = f"{wrapper}    return inner\n{plain}    @deco\n    def load(self):\n        return 1\n{ROUTE}"
+    assert source_analysis(tmp_path, f"{source}Service(made()).load()\n").blocked == ()
+    assert source_analysis(tmp_path, f"{source}Service(Session(eng)).load()\n").blocked == ()
+
+
 def test_a_pair_that_is_there_twice(tmp_path: Path) -> None:
     """Its sync variant runs where the outer one gets a plain wrapper, although the inner one does not run it."""
     guard = (

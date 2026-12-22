@@ -61,8 +61,11 @@ def find_sync_only(symbols: SymbolIndex, roots: Roots, is_ignored: Callable[[str
     for reference in roots.graph.references:
         reason = consumer_of(reference, symbols)
         is_async = symbols.functions[reference.function].is_async
-        if reason is not None and not is_async and not is_ignored(reference.module, reference.function):
-            found.setdefault(reference.function, reason)
+        if reason is None or is_async or is_ignored(reference.module, reference.function):
+            continue
+        if reason == EVENT_HANDLER:  # it is given the sync session, whatever else is done with it
+            found[reference.function] = reason
+        found.setdefault(reference.function, reason)
     for name in {name for others in roots.graph.wrappers.values() for name in others}:
         info = symbols.functions[name]
         if not info.is_async and symbols.raw_functions[info.scope].enclosing.kind == "function":
@@ -78,6 +81,8 @@ def consumer_of(reference: ValueReference, symbols: SymbolIndex) -> str | None:
     name = symbols.resolve(call.func, symbols.scope_named(reference.holder, reference.module)) or ""
     if name == names.EVENT_LISTEN:
         return EVENT_HANDLER
+    if name in names.EVENT_QUERIES:
+        return None
     method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
     if name in names.SYNC_CONSUMERS or method in names.SYNC_CONSUMER_METHODS:
         return CALLBACK

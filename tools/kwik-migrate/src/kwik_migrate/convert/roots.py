@@ -181,6 +181,8 @@ class Roots:
     """Each async root with all its reasons."""
     unfollowed: tuple[Unfollowed, ...]
     """In the order of the source, module by module."""
+    helpers: frozenset[str]
+    """The private methods of classes with an external base that only other methods of the class use."""
     graph: CallGraph = field(repr=False, compare=False)
 
 
@@ -214,6 +216,7 @@ def find_roots(symbols: SymbolIndex, config: Config, manifest: Manifest) -> Root
         unfollowed=tuple(
             sorted(found.unfollowed, key=lambda item: (item.module, astuple(item.span), item.kind, item.problem))
         ),
+        helpers=frozenset(helpers - sync_roots.keys()),
         graph=graph,
     )
 
@@ -246,8 +249,9 @@ def _find_helpers(symbols: SymbolIndex, graph: CallGraph, bases: _Bases) -> set[
     """
     Return the private methods of classes with an external base that other methods of the class lead to.
 
-    The library knows nothing of them. A private method that no other one calls may be one of its hooks, and so may
-    all those of a circle that nothing else enters.
+    The library knows nothing of them, also when a method only names one, to give it to something that calls it. A
+    private method that no other one uses may be one of its hooks, and so may all those of a circle that nothing else
+    enters.
     """
     calls: dict[str, set[str]] = {}
     methods = {
@@ -255,16 +259,13 @@ def _find_helpers(symbols: SymbolIndex, graph: CallGraph, bases: _Bases) -> set[
         for name, info in symbols.functions.items()
         if info.class_name is not None and bases.has_foreign_base(info.class_name)
     }
-    for edge in graph.edges:
-        caller = edge.caller.partition(f".{LOCALS}.")[0]
-        cls, own = methods.get(caller), methods.get(edge.callee)
-        if (
-            caller != edge.callee
-            and cls
-            and own
-            and (own in symbols.order_behind(cls) or cls in symbols.order_behind(own))
-        ):
-            calls.setdefault(caller, set()).update((edge.callee, *graph.overrides.get(edge.callee, ())))
+    used = [(edge.caller, edge.callee) for edge in graph.edges]
+    used += [(reference.holder, reference.function) for reference in graph.references]
+    for holder, callee in used:
+        caller = holder.partition(f".{LOCALS}.")[0]
+        cls, own = methods.get(caller), methods.get(callee)
+        if caller != callee and cls and own and (own in symbols.order_behind(cls) or cls in symbols.order_behind(own)):
+            calls.setdefault(caller, set()).update((callee, *graph.overrides.get(callee, ())))
     private = {name for name in methods if _is_private(name.rpartition(".")[2])}
     called = {callee for callees in calls.values() for callee in callees}
     found: set[str] = set()

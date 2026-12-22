@@ -15,12 +15,14 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.uses import handed_to
 from kwik_migrate.convert.values import State
 
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.fixpoint import Facts
+    from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.uses import CallSite
     from kwik_migrate.convert.values import Value
 
@@ -72,10 +74,15 @@ class Annotations:
         return found
 
     def _annotated(self, info: FunctionInfo) -> list[str]:
-        """Return the parameters of a function, and ``RETURN``, whose annotation is one of the classes."""
-        found = [parameter.name for parameter in info.parameters if parameter.annotation in RETYPED]
-        returned = self._facts.symbols.annotated_result(self._facts.symbols.raw_functions[info.scope])
-        return [*found, RETURN] if returned in RETYPED else found
+        """Return the parameters of a function, and ``RETURN``, whose annotation has one of the classes in it."""
+        raw = self._facts.symbols.raw_functions[info.scope]
+        annotated = [(param.name.value, param.annotation) for _, param in raw.parameters]
+        annotated.append((RETURN, raw.node.returns))
+        return [name for name, node in annotated if node is not None and self._has_class(node.annotation, raw.outer)]
+
+    def _has_class(self, annotation: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether an annotation names one of the classes for the value or its items, and not by an alias."""
+        return not self._facts.symbols.classes_in(annotation, scope).isdisjoint(RETYPED)
 
     def _of(self, info: FunctionInfo) -> set[str]:
         origins = self._facts.symbols.origins
@@ -85,41 +92,75 @@ class Annotations:
             if name == RETURN:
                 value = origins.result(self._facts.symbols.raw_functions[info.scope])
                 # What it makes is async whoever calls it; what it is given, only in the event loop.
-                is_async = self._is_async(value) and (is_running or bool(value.conditions))
+                is_async = self._is_async(value, info.name) and (is_running or bool(self._facts.uses.sites_of(value)))
             else:
-                is_async = is_running and self._is_async(origins.value(libcst.Name(name), info.scope))
+                is_async = is_running and self._is_async(origins.value(libcst.Name(name), info.scope), info.name)
             if is_async:
                 found.add(name)
         return found
 
-    def _is_async(self, value: Value) -> bool:
-        return value.state == State.ASYNC and self._facts.uses.sites_of(value) <= self._rewritten
+    def _is_async(self, value: Value, holder: str) -> bool:
+        """
+        Tell whether a value in the code of ``holder`` is async, or is a container and all sessions in it are.
+
+        What a pinned function around the holder takes is not.
+        """
+        if value.item is not None:
+            return self._is_async(value.item, holder)
+        if value.state != State.ASYNC:
+            return False
+        sites = self._facts.uses.sites_of(value)
+        return sites <= self._rewritten and (bool(sites) or handed_to(value, holder).isdisjoint(self._facts.pinned))
 
     def attributes(self) -> dict[str, tuple[str, ...]]:
         """
         Return, for each class, the attributes in its body whose annotation changes.
 
-        Only the classes that code in the event loop uses count, and none that has an object with a sync session.
+        Only the classes that code in the event loop uses count, and no attribute that is a sync session in some object.
+        """
+        symbols = self._facts.symbols
+        in_loop = [symbols.functions[name] for name in self._running]
+        made, sync = self._read_objects()
+        used = {cls for info in in_loop for cls in (info.class_name, *info.local_types.values()) if cls} | made
+        used |= {base for cls in used if cls in symbols.classes for base in symbols.order_behind(cls)}
+        found = {}
+        for cls in sorted(used & symbols.classes.keys()):
+            attributes = [name for name in symbols.classes[cls].annotations if self._names_class(cls, name)]
+            kept = [name for name in sorted(attributes) if (cls, name) not in sync]
+            changed = tuple(name for name in kept if self._is_async(symbols.origins.attribute(cls, name), cls))
+            if changed:
+                found[cls] = changed
+        return found
+
+    def _read_objects(self) -> tuple[set[str], set[tuple[str, str]]]:
+        """
+        Return the classes of which code in the event loop makes objects, and the attributes that get a sync session.
+
+        An object that a function on the sync side makes has a sync session too, unless a factory is known to make it.
         """
         facts, symbols = self._facts, self._facts.symbols
-        in_loop = [symbols.functions[name] for name in self._running]
-        used = {cls for info in in_loop for cls in (info.class_name, *info.local_types.values()) if cls}
-        used |= {base for cls in used if cls in symbols.classes for base in symbols.order_behind(cls)}
-        mixed = {symbols.functions[name].class_name for name in facts.pinned}
-        found = {}
-        for cls in sorted(used & symbols.classes.keys() - mixed):
-            attributes = [name for name in symbols.classes[cls].annotations if self._names_class(cls, name)]
-            kept = tuple(name for name in sorted(attributes) if self._is_async(symbols.origins.attribute(cls, name)))
-            if kept:
-                found[cls] = kept
-        return found
+        made: set[str] = set()
+        sync: set[tuple[str, str]] = set()
+        for site in facts.graph.code.calls:
+            value = symbols.origins.value(site.node, site.scope)
+            if value.cls not in symbols.classes or value.given is None:
+                continue
+            if site.caller in self._running:
+                made.add(value.cls)
+            if site.module in facts.test_modules and symbols.classes[value.cls].module not in facts.test_modules:
+                continue  # what a test makes keeps nothing of the application sync
+            for path, part in symbols.origins.sessions_in(value):
+                is_known = bool(facts.uses.sites_of(part)) or site.caller not in facts.pinned
+                if part.state != State.ASYNC or not is_known:
+                    sync |= {(cls, path[0]) for cls in symbols.order_behind(value.cls)}
+        return made, sync
 
     def _names_class(self, cls: str, attribute: str) -> bool:
         """Tell whether the annotation of an attribute has the name of one of the classes, and not of an alias."""
-        symbols, scope = self._facts.symbols, self._facts.symbols.classes[cls].scope
+        scope = self._facts.symbols.classes[cls].scope
         annotations = [
             binding.annotation
             for binding in scope.bindings[attribute]
             if isinstance(binding, Assigned) and binding.annotation is not None
         ]
-        return any(symbols.named_class(annotation, scope) in RETYPED for annotation in annotations)
+        return any(self._has_class(annotation, scope) for annotation in annotations)

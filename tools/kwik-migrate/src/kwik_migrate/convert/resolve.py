@@ -15,6 +15,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import MARKS, OVERLOADS, TRANSPARENT_DECORATORS, WITHOUT_MEMBERS
+from kwik_migrate.convert.manifest import SessionMethod
 from kwik_migrate.convert.scopes import Received
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.values import State
@@ -26,17 +27,21 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.symbols import ClassInfo, SymbolIndex
 
 TargetKind = Literal["kwik", "project", "session_awaitable", "session_sync", "session_unknown"]
-Owner = Literal["AsyncSession", "AsyncEngine", "AsyncConnection"]
+Owner = Literal["AsyncSession", "AsyncEngine", "AsyncConnection", "AsyncSessionTransaction", "AsyncTransaction"]
 
 OWNERS: dict[str, Owner] = {
     names.ASYNC_SESSION: "AsyncSession",
     names.ASYNC_ENGINE: "AsyncEngine",
     names.ASYNC_CONNECTION: "AsyncConnection",
+    names.ASYNC_SESSION_TRANSACTION: "AsyncSessionTransaction",
+    names.ASYNC_TRANSACTION: "AsyncTransaction",
 }
 CONVERTED_OWNERS: dict[str, Owner] = {
     names.SESSION: "AsyncSession",
     names.ENGINE: "AsyncEngine",
     names.CONNECTION: "AsyncConnection",
+    names.SESSION_TRANSACTION: "AsyncSessionTransaction",
+    names.TRANSACTION: "AsyncTransaction",
 }
 """The async class that takes the place of each sync one."""
 
@@ -302,9 +307,16 @@ def _async_owner(cls: str, method: str, symbols: SymbolIndex, *, after: str | No
     return None
 
 
+def method_of(owner: str, method: str, manifest: Manifest) -> SessionMethod | None:
+    """Return what is known of a method of an async class of SQLAlchemy, None for one that is not known."""
+    if owner in names.TRANSACTION_METHODS:
+        return SessionMethod(method in names.TRANSACTION_METHODS[owner], context_manager=False)
+    return manifest.session_methods.get((owner, method))
+
+
 def _session_method(method: str, owner: Owner, manifest: Manifest) -> Resolved | None:
     """Return the target a method of ``owner`` is; the table does not list the special methods, which stay sync."""
-    known = manifest.session_methods.get((owner, method))
+    known = method_of(owner, method, manifest)
     if known is None and method.startswith("__"):
         return None
     if known is None:

@@ -64,6 +64,8 @@ class Code:
     """The attributes that are read, without those that are called."""
     entered: list[Site[libcst.BaseExpression]] = field(default_factory=list)
     """The context managers of ``with`` and ``async with``."""
+    aliases: list[tuple[libcst.BaseExpression, str]] = field(default_factory=list)
+    """What ``with`` enters, with the name that it gives it."""
     decorators: list[tuple[Site[libcst.BaseExpression], FunctionInfo]] = field(default_factory=list)
     """Each decorator with the function it is written on."""
     stored: list[tuple[libcst.BaseExpression, Site[libcst.BaseExpression]]] = field(default_factory=list)
@@ -237,6 +239,8 @@ class _Collector(libcst.CSTVisitor):
 
     def visit_WithItem(self, node: libcst.WithItem) -> None:
         self.code.entered.append(self._site(node.item))
+        if node.asname is not None and isinstance(node.asname.name, libcst.Name):
+            self.code.aliases.append((node.item, node.asname.name.value))
 
     def visit_Assign(self, node: libcst.Assign) -> None:
         self._refer(node.value)
