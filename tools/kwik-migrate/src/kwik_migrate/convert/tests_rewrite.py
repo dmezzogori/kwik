@@ -25,8 +25,18 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.analysis import analyse
 from kwik_migrate.convert.client_uses import ClientUses
 from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
-from kwik_migrate.convert.inference import argument
-from kwik_migrate.convert.patches import ASYNC_MOCK, Patches, is_left, listed, reported_places, split_tasks
+from kwik_migrate.convert.patches import (
+    ASYNC_MOCK,
+    Patches,
+    is_inside,
+    is_left,
+    is_session_dependency,
+    listed,
+    overrides_in,
+    reported_calls,
+    site_of,
+    split_tasks,
+)
 from kwik_migrate.convert.scopes import GET_FIXTURE, LOCALS, Assigned
 from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
 from kwik_migrate.convert.tests_graph import FixtureGraph
@@ -37,6 +47,7 @@ if TYPE_CHECKING:
     from collections.abc import Container, Iterable, Iterator, Sequence
 
     from kwik_migrate.convert.analysis import Analysis
+    from kwik_migrate.convert.roots import Roots, Unfollowed
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.sites import Code, Site
     from kwik_migrate.convert.symbols import SymbolIndex
@@ -60,6 +71,25 @@ RUNS_TASK = "`{}` starts an event loop with its runner, and is run here where on
 AWAIT_BODY = "`await {}(...)` in its place, in a test with the fixture `task_runner`"
 WITHOUT_RUNNER = "`{}` awaits `{}`, which needs the fixture `task_runner` outside a worker"
 FOR_EACH_TEST = "make it a fixture for each test, without a wider `scope`, and request `task_runner` in it"
+
+
+def without_session_overrides(roots: Roots, graph: FixtureGraph, symbols: SymbolIndex) -> Roots:
+    """
+    Return the roots without what is not followed of a function that a test puts in the place of ``_get_session``.
+
+    The finding for that, which is made here, says to remove it, whatever it runs.
+    """
+    items = [
+        (site_of(value, module, symbols), is_session_dependency(dependency, site.scope, symbols))
+        for module, code in graph.clients.code.items()
+        for site, dependency, value in overrides_in(code, symbols)
+    ]
+
+    def is_settled(one: Unfollowed) -> bool:
+        inside = [is_session for place, is_session in items if is_inside(place, one)]
+        return bool(inside) and all(inside)
+
+    return replace(roots, unfollowed=tuple(one for one in roots.unfollowed if not is_settled(one)))
 
 
 # -- tasks -----------------------------------------------------------------------------------------------------
@@ -201,8 +231,9 @@ class CallsInTests(Hook):
         found = [*patches.findings, *uses.read(self.context.module.name, self._code), *self._run_in_loop(self._code)]
         found += [
             Finding("CV055", site.node, OWN_SESSION, REMOVE_IT)
-            for site, dependency, _ in patches.overrides(self._code)
-            if self._is_session(dependency, site.scope) and site.caller not in self._made_by_hand
+            for site, dependency, _ in overrides_in(self._code, self.context.symbols)
+            if is_session_dependency(dependency, site.scope, self.context.symbols)
+            if site.caller not in self._made_by_hand
         ]
         for finding in found:
             self.context.report(*finding)
@@ -213,7 +244,7 @@ class CallsInTests(Hook):
         """Yield the calls that fail where an event loop runs: they set up an async fixture, or start a runner."""
         analysis = self.context.analysis
         bodies = _bodies_of_tasks(analysis)
-        running, reported = _in_loop(analysis), reported_places(analysis)
+        running, reported = _in_loop(analysis), reported_calls(analysis)
         for site in code.calls:
             func = site.node.func
             if site.caller not in running or not isinstance(func, libcst.Attribute):
@@ -229,19 +260,13 @@ class CallsInTests(Hook):
     def _missing(self, site: Site[libcst.Call]) -> list[str]:
         """Return the fixtures for which ``getfixturevalue`` has to await something, in some test that leads there."""
         graph, symbols, found = self._graph, self.context.symbols, dict[str, None]()
-        is_literal = isinstance(argument(site.node, 0, "argname"), libcst.SimpleString)
         for test in sorted(_tests_behind({site.caller}, self.context.analysis)):
             raw = symbols.raw_functions[symbols.functions[test].scope]
-            for name in (symbols.names_asked(raw, site.node) or ()) if is_literal or site.node in raw.asked else ():
+            for name in symbols.names_asked(raw, site.node) or ():
                 missing = graph.set_up_for(name, test) - graph.set_up_by(test)
                 if any(one.is_async or one.function in graph.clients.removed for one in missing):
                     found[name] = None
         return [*found]
-
-    def _is_session(self, node: libcst.BaseExpression, scope: Scope) -> bool:
-        """Tell whether an expression is the dependency that gives a request its session."""
-        symbols = self.context.symbols
-        return symbols.canonical(symbols.resolve(node, scope) or "") == names.GET_SESSION
 
     # -- edits -------------------------------------------------------------------------------------------------
 

@@ -116,15 +116,15 @@ class Clients:
         """Tell whether an expression is kwik's client, or the one that sends its requests as a user."""
         return self.is_client(expression, scope) or bool(self._classes_as_a_user(expression, scope))
 
-    def is_in(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
-        """Tell whether an expression is a tuple that has a client in it, however deep."""
+    def has_client(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether an expression is a client, or a tuple that has one in it, however deep."""
         pending, seen = [(expression, scope)], set[libcst.BaseExpression]()
         while pending:
             part, at = pending.pop()
             if part in seen:
                 continue
             seen.add(part)
-            if part is not expression and self.is_any_client(part, at):
+            if self.is_any_client(part, at):
                 return True
             pending += self._reader.parts_behind(part, at)
         return False

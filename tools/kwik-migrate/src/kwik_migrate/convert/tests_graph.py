@@ -1300,8 +1300,9 @@ class _Overrides:
             fixture.name == names.CLIENT
             and function is not None
             and any(
-                symbols.resolve(site.node.func, site.scope) in names.TEST_CLIENTS
+                symbols.is_subclass(symbols.resolve(site.node.func, site.scope) or "", cls)
                 for site in self._analysis.facts.graph.code.calls
                 if site.scope is function.scope
+                for cls in names.TEST_CLIENTS
             )
         )

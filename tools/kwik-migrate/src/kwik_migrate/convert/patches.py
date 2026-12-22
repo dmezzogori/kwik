@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from kwik_migrate.convert.analysis import Analysis
+    from kwik_migrate.convert.roots import Unfollowed
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.sites import Code, Site
     from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
@@ -243,7 +244,7 @@ class Patches:
         for holder, ones in in_tasks.items():
             message = OF_TASK.format(holder, listed([one.text for one in ones]))
             self.findings.append(Finding("CV044", ones[0].site.node, message, TAKE_RUNNER))
-        for site, dependency, value in self.overrides(code):
+        for site, dependency, value in overrides_in(code, self._symbols):
             symbols, coroutines = self._symbols, self._coroutines_given_by(dependency, site.scope)
             # The analysis reports what is no function or class of the project.
             if coroutines and (symbols.functions_behind(value, site.scope) or symbols.classes_named(value, site.scope)):
@@ -298,34 +299,6 @@ class Patches:
         calls = [one.decorator for one in decorators if one.decorator in self._injecting]
         place = position - int(cls is not None)
         return calls[place] if 0 <= place < len(calls) else None
-
-    def overrides(self, code: Code) -> Iterator[_Override]:
-        """Yield the dependencies that a module overrides, as items or in a dictionary: where, which, and with what."""
-        for target, site in code.stored:
-            match target:
-                case libcst.Subscript(
-                    value=libcst.Attribute(attr=libcst.Name(value=name)),
-                    slice=[libcst.SubscriptElement(slice=libcst.Index(value=key))],
-                ) if name == OVERRIDES:
-                    yield replace(site, node=target), key, site.node
-                case libcst.Attribute(attr=libcst.Name(value=name)) if name == OVERRIDES:
-                    yield from self._items(site.node, site)
-        for site in code.calls:
-            func, args = site.node.func, [arg.value for arg in site.node.args]
-            method = func.attr.value if isinstance(func, libcst.Attribute) else ""
-            if method in SETTERS | UPDATERS and m.findall(site.node, m.Name(value=OVERRIDES)):
-                if method in SETTERS and len(args) > 1:
-                    yield site, args[-2], args[-1]
-                yield from (item for arg in args for item in self._items(arg, site))
-
-    def _items(self, node: libcst.BaseExpression, site: Site[libcst.BaseExpression]) -> Iterator[_Override]:
-        """Yield the items of a dictionary that is written out, there or in the value of a variable."""
-        name = node.value if isinstance(node, libcst.Name) else ""
-        bindings = self._symbols.possible_bindings(name, site.scope)[1] if name else ()
-        for value in (node, *(one.value for one in bindings if isinstance(one, Assigned))):
-            for item in value.elements if isinstance(value, libcst.Dict) else ():
-                if isinstance(item, libcst.DictElement):
-                    yield replace(site, node=item), item.key, item.value
 
     def _is_left(self, site: Site[libcst.BaseExpression]) -> bool:
         """Tell whether a test is left as it is, since it uses code that stays sync: see ``is_left``."""
@@ -789,6 +762,41 @@ class Patches:
         return self._symbols.resolve(func, scope)
 
 
+def overrides_in(code: Code, symbols: SymbolIndex) -> Iterator[_Override]:
+    """Yield the dependencies that a module overrides, as items or in a dictionary: where, which, and with what."""
+    for target, site in code.stored:
+        match target:
+            case libcst.Subscript(
+                value=libcst.Attribute(attr=libcst.Name(value=name)),
+                slice=[libcst.SubscriptElement(slice=libcst.Index(value=key))],
+            ) if name == OVERRIDES:
+                yield replace(site, node=target), key, site.node
+            case libcst.Attribute(attr=libcst.Name(value=name)) if name == OVERRIDES:
+                yield from _items(site.node, site, symbols)
+    for site in code.calls:
+        func, args = site.node.func, [arg.value for arg in site.node.args]
+        method = func.attr.value if isinstance(func, libcst.Attribute) else ""
+        if method in SETTERS | UPDATERS and m.findall(site.node, m.Name(value=OVERRIDES)):
+            if method in SETTERS and len(args) > 1:
+                yield site, args[-2], args[-1]
+            yield from (item for arg in args for item in _items(arg, site, symbols))
+
+
+def _items(node: libcst.BaseExpression, site: Site[libcst.BaseExpression], symbols: SymbolIndex) -> Iterator[_Override]:
+    """Yield the items of a dictionary that is written out, there or in the value of a variable."""
+    name = node.value if isinstance(node, libcst.Name) else ""
+    bindings = symbols.possible_bindings(name, site.scope)[1] if name else ()
+    for value in (node, *(one.value for one in bindings if isinstance(one, Assigned))):
+        for item in value.elements if isinstance(value, libcst.Dict) else ():
+            if isinstance(item, libcst.DictElement):
+                yield replace(site, node=item), item.key, item.value
+
+
+def is_session_dependency(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> bool:
+    """Tell whether an expression is the dependency that gives a request its session."""
+    return symbols.canonical(symbols.resolve(node, scope) or "") == names.GET_SESSION
+
+
 class _Names(NameReader):
     def __init__(self) -> None:
         super().__init__()
@@ -811,10 +819,17 @@ def site_of(node: libcst.CSTNode, module: str, symbols: SymbolIndex) -> CallSite
     return CallSite(module, *astuple(symbols.span_of(module, node)))
 
 
-def reported_places(analysis: Analysis) -> set[CallSite]:
-    """Return the calls and registrations that the analysis reports: what else is wrong there follows from that."""
-    found = {item.site for item in analysis.blocked if item.code is not None and item.cause is None}
-    return found | {CallSite(item.module, *astuple(item.span)) for item in analysis.facts.roots.unfollowed}
+def reported_calls(analysis: Analysis) -> set[CallSite]:
+    """Return the calls that the analysis reports: what else is wrong there follows from that."""
+    return {item.site for item in analysis.blocked if item.code is not None and item.cause is None}
+
+
+def is_inside(place: CallSite, one: Unfollowed) -> bool:
+    """Tell whether a place is in the code of a registration that is not followed."""
+    start, end = (place.line, place.column), (place.end_line, place.end_column)
+    span = one.span
+    is_there = (span.line, span.column) <= start and end <= (span.end_line, span.end_column)
+    return place.module == one.module and is_there
 
 
 def split_tasks(analysis: Analysis) -> dict[str, Shape]:

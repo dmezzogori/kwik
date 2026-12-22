@@ -41,7 +41,7 @@ from kwik_migrate.convert.patches import (
     Patches,
     is_left,
     listed,
-    reported_places,
+    reported_calls,
     site_of,
 )
 from kwik_migrate.convert.scopes import Assigned, Entered, RawFunction, Received
@@ -134,7 +134,7 @@ class _Doubles:
         self._analysis, self._graph, self._patches = analysis, graph, patches
         self._symbols = analysis.facts.symbols
         self._calls: dict[RawFunction, list[tuple[libcst.Call, str, set[str]]]] = {}
-        self._places = reported_places(analysis)
+        self._places = reported_calls(analysis)
         self._reported: set[libcst.Call | str] = set()
         """The calls that make mocks, and the names of the classes of fakes."""
 
@@ -208,15 +208,21 @@ class _Doubles:
     def _unfit(
         self, made: Iterable[Made], wanted: Sequence[Awaited], site: Site[libcst.BaseExpression]
     ) -> Iterator[tuple[list[Awaited], str]]:
-        """Yield what each mock or fake without an entry yet lacks of ``wanted``, with the class of a fake."""
+        """
+        Yield what each mock or fake without an entry yet lacks of ``wanted``, with the class of a fake.
+
+        Where the object may be one of several, as under a name that is defined again, the same is said once.
+        """
+        said = set[tuple[str, tuple[Awaited, ...]]]()
         for call, scope in made:
             lacking: dict[str, list[Awaited]] = {}
             for one in wanted:
                 if (fake := self._lacking(call, scope, one[1], site)) is not None:
                     lacking.setdefault(fake, []).append(one)
             for fake, found in lacking.items():
-                if (made_by := fake or call) not in self._reported:
+                if (made_by := fake or call) not in self._reported and (fake, (*found,)) not in said:
                     self._reported.add(made_by)
+                    said.add((fake, (*found,)))
                     yield found, fake.rpartition(".")[2]
 
     def _on_result(self, mocks: Iterable[Made], site: Site[libcst.BaseExpression]) -> Iterator[Entry]:

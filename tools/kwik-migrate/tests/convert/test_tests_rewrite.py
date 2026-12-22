@@ -104,6 +104,7 @@ APP = {
             blurb: Mapped[str] = mapped_column(deferred=True)
             pages: Mapped[list["Page"]] = relationship()
             covers: Mapped[list["Page"]] = relationship(lazy="selectin")
+            drafts: Mapped[list["Page"]] = relationship(lazy="dynamic")
             summary: Mapped[str] = deferred(mapped_column())
         class Novel(Book): ...
         class Page(Base):
@@ -339,6 +340,7 @@ async def give_async(): return 1
             patch("app.services.Gateway", return_value=MagicMock())
             patch("app.services.Gateway", return_value=unknown)
             patch("app.services.Gateway", autospec=True, return_value=MagicMock())
+            patch("app.services.gateway", MagicMock(return_value=Other()))
             patch("app.services.Gateway", MagicMock(return_value=MagicMock()))
             monkeypatch.setattr(services, "Gateway", Mock(return_value=json.JSONDecoder()))
             """,
@@ -394,9 +396,10 @@ def test_a_function_of_a_fixture_in_the_place_of_something(tmp_path: Path) -> No
         patch("app.services.gateway", SimpleNamespace(send=make))
         patch("app.services.gateway", Mock(other=make))
         services.gateway = Mock(other=make)
+        services.add_book = user_factory
     """
-    calls = dedent(lines).strip().splitlines()
-    tests = "".join(f"def test_{number}(monkeypatch, make, unknown): {line}\n" for number, line in enumerate(calls))
+    calls, given = dedent(lines).strip().splitlines(), "monkeypatch, make, user_factory, unknown"
+    tests = "".join(f"def test_{number}({given}): {line}\n" for number, line in enumerate(calls))
     source = f"""{PATCHES.lstrip()}from types import SimpleNamespace
 @pytest.fixture
 def make(admin_context):
@@ -1010,6 +1013,11 @@ def test_a_mock_under_a_name_that_is_bound_again(tmp_path: Path) -> None:
             report(own, None)
             own = MagicMock()
             report(own, 1)
+        def test_c():
+            def give(): return MagicMock()
+            report(give(), 2)
+            def give(): return MagicMock()
+            report(give(), 3)
     """
     found = with_shelves(tmp_path, test_a=source)
     lines = dedent(source).lstrip().splitlines()
@@ -1018,6 +1026,8 @@ def test_a_mock_under_a_name_that_is_bound_again(tmp_path: Path) -> None:
         "mock.return_value.label.return_value = 7",
         "report(own, None)",
         "report(own, 1)",
+        "report(give(), 2)",
+        "report(give(), 3)",
     ]
 
 
@@ -1165,8 +1175,10 @@ def both(client): return client, 1
             calls = [identity.get_as]
             unknown.client, unknown.number = client, 1
             first, *rest = client, 1
+            tail = *STATE, client
             for one in (client, other): one.get("/")
             wrap((client, 1))
+            def each(): yield client, 1
             wrap(both)
             wrap(*both)
             pairs = [both]
@@ -1246,7 +1258,8 @@ def test_what_the_analysis_reports_has_no_second_entry(tmp_path: Path) -> None:
         from unittest.mock import MagicMock
         from fastapi import BackgroundTasks
         from app import services
-        def test_a(client):
+        def test_a(request):
+            client = request.getfixturevalue("client")
             def act(tasks: BackgroundTasks):
                 tasks.add_task(client.get, "/")
         def test_b():
@@ -1372,6 +1385,41 @@ def test_a(make, given, request, admin_context):
     assert "CV052" not in found.codes
 
 
+def test_a_fixture_that_takes_the_place_of_the_one_it_requests(tmp_path: Path) -> None:
+    """It is set up with that of kwik, which has to be awaited."""
+    source = """
+        import pytest
+        @pytest.fixture
+        def client(client):
+            client.headers["X-Name"] = "a"
+            return client
+        def test_a(request, session):
+            session.flush()
+            assert request.getfixturevalue("client").get("/")
+    """
+    found = converted(tmp_path, test_a=source)
+    line = 'assert request.getfixturevalue("client").get("/")'
+    assert entries_at(found, "test_a", source)[line] == "CV052"
+
+
+def test_fixtures_that_a_mark_names(tmp_path: Path) -> None:
+    """One that gives a function has the finding for that, and no second one."""
+    source = """
+        import pytest
+        from app.services import add_book
+        @pytest.fixture
+        def make(admin_context):
+            def _make(): return add_book(admin_context)
+            return _make
+        @pytest.mark.parametrize("name", ["make"])
+        def test_a(request, session, name):
+            session.flush()
+            assert request.getfixturevalue(name)()
+    """
+    found = converted(tmp_path, test_a=source)
+    assert entries_at(found, "test_a", source) == {"assert request.getfixturevalue(name)()": "CV011"}
+
+
 OVERRIDES = """
 import pytest
 from fastapi import FastAPI
@@ -1392,6 +1440,12 @@ def current(): ...
         ("app.dependency_overrides.update({_get_session: own})", True),
         ("app.dependency_overrides.setdefault(_get_session, own)", True),
         ("monkeypatch.setitem(app.dependency_overrides, _get_session, own)", True),
+        # What takes its place has to go, so nothing else is said of it.
+        ("app.dependency_overrides[_get_session] = lambda: session", True),
+        ("app.dependency_overrides = {_get_session: lambda: session}", True),
+        ("app.dependency_overrides.update({_get_session: lambda: session})", True),
+        ("app.dependency_overrides.setdefault(_get_session, unknown)", True),
+        ("monkeypatch.setitem(app.dependency_overrides, _get_session, lambda: session)", True),
         ("app.dependency_overrides[current] = own", False),
         ("app.dependency_overrides.pop(_get_session)", False),
         ("app.dependency_overrides.clear()", False),
@@ -1400,7 +1454,7 @@ def current(): ...
 )
 def test_overrides_of_the_session(tmp_path: Path, override: str, is_reported: bool) -> None:  # noqa: FBT001
     """An application has its own sessions in 2.0, on the connection of the test."""
-    source = f"{OVERRIDES.lstrip()}def test_a(session, monkeypatch):\n    {override}\n"
+    source = f"{OVERRIDES.lstrip()}def test_a(session, monkeypatch, unknown):\n    {override}\n"
     found = converted(tmp_path, test_a=source)
     assert entries_at(found, "test_a", source) == ({override: "CV055"} if is_reported else {})
 
@@ -1562,6 +1616,21 @@ def test_patched_names_that_a_module_of_tasks_had(tmp_path: Path) -> None:
     }
 
 
+def test_a_client_of_a_class_of_its_own(tmp_path: Path) -> None:
+    """It takes the place of kwik's as any other one that is made by hand."""
+    source = """
+        import pytest
+        from fastapi.testclient import TestClient
+        class Own(TestClient): ...
+        class TestIn:
+            @pytest.fixture
+            def client(self, kwik_app): return Own(kwik_app.app)
+            def test_a(self, client): assert client.get("/")
+    """
+    found = converted(tmp_path, test_a=source)
+    assert entries_at(found, "test_a", source) == {"def client(self, kwik_app): return Own(kwik_app.app)": "CV061"}
+
+
 def test_a_client_beside_that_of_kwik(tmp_path: Path) -> None:
     """One with another name has headers and cookies of its own: the entry says how to get such a client in 2.0."""
     source = """
@@ -1634,6 +1703,15 @@ def test_how_to_load_what_a_request_unloads(tmp_path: Path) -> None:
         "await crud_users.get_permissions(user=user, context=...)",
         'await session.refresh(role, ["permissions"])',
     ]
+
+
+def test_a_relationship_that_is_read_with_a_query(tmp_path: Path) -> None:
+    """A request unloads nothing of it: the finding is that of the attribute, as anywhere else."""
+    source = (
+        "from app.crud import crud_books\ndef test_a(client, admin_context):\n"
+        "    one = crud_books.create(obj_in=1, context=admin_context)\n    client.get('/')\n    one.drafts\n"
+    )
+    assert entries_at(converted(tmp_path, test_a=source), "test_a", source) == {"one.drafts": "CV045"}
 
 
 def test_the_tables_of_the_client() -> None:

@@ -98,7 +98,8 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
     index = ProjectIndex.build(indexed_paths(root, config), root=root, exclude=config.exclude)
     symbols = SymbolIndex.build(index, manifest, tests_path=config.tests_path)
     fixtures = tests_graph.FixtureGraph.build(symbols, config, manifest)
-    analysis = analyse(symbols, find_roots(symbols, config, manifest), config, manifest, fixtures)
+    roots = tests_rewrite.without_session_overrides(find_roots(symbols, config, manifest), fixtures, symbols)
+    analysis = analyse(symbols, roots, config, manifest, fixtures)
     analysis = tests_rewrite.with_task_calls(analysis)
     analysis, entries = purity.with_pure_dependencies(analysis, config)
     entries += [

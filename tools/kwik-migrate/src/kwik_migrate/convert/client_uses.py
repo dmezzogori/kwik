@@ -17,7 +17,7 @@ from libcst.metadata import ParentNodeProvider
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
-from kwik_migrate.convert.patches import code_of, is_covered, reported_places, site_of
+from kwik_migrate.convert.patches import code_of, is_covered, is_inside, site_of
 from kwik_migrate.convert.sites import Code
 from kwik_migrate.convert.symbols import FunctionInfo
 
@@ -109,7 +109,8 @@ class ClientUses:
             if one.name == names.CLIENT and one.function is not None
         }
         """The fixtures in the place of ``client``, by their function."""
-        self._reported = reported_places(analysis)
+        self._registered = analysis.facts.roots.unfollowed
+        """The registrations that the analysis reports, as it does not know what they are given."""
         self._mixed: set[tuple[str, str]] = set()
         """What has an entry because it is kwik's client for some callers only, by the function that uses it."""
 
@@ -124,7 +125,8 @@ class ClientUses:
         yield from self._entered(code)
         for finding in (*self._called(code), *self._read(code), *self._given(code)):
             place = site_of(finding.node, module, self._symbols)
-            if finding.node not in in_threads and place not in self._reported:
+            is_reported = any(is_inside(place, one) for one in self._registered)
+            if finding.node not in in_threads and not is_reported:
                 yield finding
 
     def _without_covered(self, code: Code) -> Code:
@@ -153,8 +155,6 @@ class ClientUses:
             if not is_client or site.caller in self._clients.removed:
                 continue
             if (fixture := self.made_by_hand.get(site.caller)) is not None:
-                if name not in names.TEST_CLIENTS:
-                    continue  # the fixture is reported as an override
                 is_for_one = scope_of(fixture) == FUNCTION
                 message, fix = (IN_PLACE, TAKE_KWIKS) if is_for_one else (FOR_SEVERAL, TAKE_ONE_EACH)
                 yield Finding("CV061", site.node, message.format(site.caller), fix)
@@ -212,7 +212,7 @@ class ClientUses:
         """Yield the places that give the client to something that is not followed."""
         for site, where in (*self._leaving(code), *self._unpacked(code), *self._kept(code)):
             node, scope = site.node, site.scope
-            if self._clients.is_any_client(node, scope) or self._clients.is_in(node, scope):
+            if self._clients.has_client(node, scope):
                 yield Finding("CV011", node, GIVEN.format(code_of(node), where), CHECK_REQUESTS)
             elif self._clients.is_client_for_some(node, scope):
                 yield from self._for_some(site, node)
