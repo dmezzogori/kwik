@@ -377,6 +377,30 @@ def test_a_factory_that_gets_its_engine_from_a_caller(tmp_path: Path, helpers: s
     kept = "from app.m import engine, opened\ndef report():\n    opened(engine)\n"
     a = source_analysis(tmp_path, f"{OPENED}{ROUTE}create_session(engine).flush()\n", kept=kept)
     assert (codes(a), a.entries[0].path.name) == (["CV020"], "kept.py")
+    helper = "def helper(e):\n    e.dispose()\n"
+    kept = "from app.m import engine, helper\ndef report():\n    helper(engine)\n"
+    a = source_analysis(tmp_path, f"{OPENED}{helper}{ROUTE}create_session(engine).flush()\n", kept=kept)
+    assert (codes(a), a.entries[0].path.name) == (["CV020"], "kept.py")
+
+
+def test_a_caller_that_gives_an_async_engine_to_a_factory_that_stays_sync(tmp_path: Path) -> None:
+    """Other code needs the sync session, so the caller is reported."""
+    source = f"{OPENED}def script():\n    return opened(engine)\n{ROUTE}create_session(engine).flush()\n"
+    a = source_analysis(tmp_path, source, kept="from app.m import opened\ndef report():\n    opened(eng)\n")
+    assert factories(a) == ["create_engine(1)", "create_session(engine)"]
+    assert blocked(a) == [("opened(engine)", "CV022")]
+
+
+def test_the_factories_of_kwik_itself(tmp_path: Path) -> None:
+    """A call of one is replaced by one of its async counterpart, so the source of the sync one stays as it is."""
+    database = (
+        "from sqlalchemy.orm import Session, sessionmaker\ndef create_engine(url): ...\n"
+        "def create_session_factory(engine):\n    return sessionmaker(bind=engine)\n"
+        "def create_session(engine) -> Session:\n    make = create_session_factory(engine)\n    return make()\n"
+    )
+    source = f"engine = create_engine(1)\n{ROUTE}create_session(engine).flush()\n"
+    a = analyse_(tmp_path, project(tmp_path, {"src/kwik/database.py": database, "src/app/m.py": HEADER + source}))
+    assert factories(a) == ["create_engine(1)", "create_session(engine)"]
 
 
 # -- the sync side ---------------------------------------------------------------------------------------------
@@ -1185,6 +1209,14 @@ def test_the_private_methods_of_an_external_override(
             ["_one", "_two"],
         ),
         ("    def __call__(self):\n        return self._one()\n    def _one(self): ...\n", ["__call__"]),
+        ("    def _one(self):\n        return self._two()\n    def _two(self): ...\n", ["_one"]),
+        (
+            (
+                "    def go(self):\n        def inner():\n            return self._one()\n        return inner()\n"
+                "    def _one(self): ...\n"
+            ),
+            ["go"],
+        ),
         ("    def go(self):\n        return super()._one()\n    def _one(self): ...\n", ["_one", "go"]),
         ("    def go(self):\n        return 1\n    def other(self):\n        return self.go()\n", ["go", "other"]),
     ],
@@ -1326,7 +1358,12 @@ MIXED = (
         ("with (legacy() if flag else make()).begin():\n        pass", ["(legacy() if flag else make()).begin()"]),
         ("read(legacy() if flag else make())", ["legacy() if flag else make()"]),
         ("s = legacy() if flag else make()\n    crud_users.get(entity_id=1, context=s)", ["s"]),
+        (
+            "s = legacy() if flag else make()\n    crud_users.get(entity_id=1, context=Context(session=s))",
+            ["Context(session=s)"],
+        ),
         ("s = legacy() if flag else make()\n    s.add(1)", []),
+        ("s = legacy() if flag else make()\n    note(s)", []),
         ("s = legacy() if flag else made()\n    s.scalar(1)", []),
         ("s = legacy()\n    s.scalar(1)", []),
     ],
@@ -1334,7 +1371,8 @@ MIXED = (
 def test_an_object_that_is_sync_or_async(tmp_path: Path, body: str, left: list[str]) -> None:
     """When one of its sources is certainly sync and another becomes async, no ``await`` is right for both."""
     source = (
-        f"{MIXED}{READ}@router.get('/')\ndef route(session: Session, flag):\n    make().flush()\n    read(session)\n"
+        f"{MIXED}{READ}def note(s): ...\n@router.get('/')\ndef route(session: Session, flag):\n"
+        "    make().flush()\n    read(session)\n"
     )
     a = source_analysis(tmp_path, f"{source}    {body}\n")
     assert "route" in names(a)
@@ -1434,9 +1472,25 @@ def test_the_annotations_that_change(tmp_path: Path) -> None:
         (
             (
                 "class K:\n    s: Session\n    def __init__(self, s: Session):\n        self.s = s\n"
-                "ROUTE K(session), K(Session(eng))\n"
+                "ROUTE k = K(session)\n    K(Session(eng))\n"
             ),
             {"route": ("session",)},
+        ),
+        ("def pick(s: Session) -> Session:\n    return s\n", {}),
+        (
+            (
+                "def make(s: Session):\n    @functools.cache\n    def inner():\n        s.flush()\n    inner()\n"
+                "ROUTE make(session)\n"
+            ),
+            {"route": ("session",)},
+        ),
+        (
+            (
+                "def new() -> Session:\n    return Local()\ndef old() -> Session:\n    return Session(eng)\n"
+                "if made():\n    def f(a: Session = Depends(new), b: Session = Depends(new)): ...\n"
+                "else:\n    def f(a: Session = Depends(new), b: Session = Depends(old)): ...\nx = Depends(f)\n"
+            ),
+            {"new": ("return",), "f": ("a",)},
         ),
         # The coroutine that nothing awaits there was one before.
         (

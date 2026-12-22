@@ -312,9 +312,9 @@ class _Around(libcst.CSTVisitor):
             name = _assigned_name(statement)
             if is_whole and not all(self._preparation.is_pure(arg.value) for arg in calls[0].args):
                 self._add([RUNS_BEFORE])
-            if is_whole and name is not None:
+            if name is not None:
                 self._results.add(name)
-            elif not (is_whole and isinstance(statement, libcst.Return)):
+            if not is_whole or (name is None and not isinstance(statement, libcst.Return)):
                 self._add([READS])
         elif isinstance(statement, libcst.Return):
             if not (isinstance(value, libcst.Name) and value.value in self._results):

@@ -64,12 +64,19 @@ class Stack:
     gives_coroutine: bool = True
     """Whether a call certainly gives the coroutine, or one that awaits it, once what is ``around`` it is corrected."""
     around: list[Around] = field(default_factory=list)
-    idle: set[str] = field(default_factory=set)
-    """The sync variants of wrappers that only run around a function that is not a coroutine function."""
+    running: set[str] = field(default_factory=set)
+    """The wrappers that run."""
+    others: set[str] = field(default_factory=set)
+    """The sync variants that a decorator does not choose; one that is there twice may still choose it once."""
     kinds: frozenset[bool] = frozenset({True})
     """Whether what the decorators read so far give is a coroutine function; it may be both."""
     plain: RawFunction | None = None
     """The last plain wrapper."""
+
+    @property
+    def idle(self) -> set[str]:
+        """The sync variants that only run around a function that is not a coroutine function."""
+        return self.others - self.running
 
 
 def inner_functions(expression: libcst.BaseExpression, raw: RawFunction, symbols: SymbolIndex) -> list[RawFunction]:
@@ -289,7 +296,8 @@ class Decorators:
                 stack.around.append(Around(raw, calls, doings=does, below=below))
             plain = plain if is_async[one] else raw
         idle = [one.wrapper for one in wrappers if not is_async[one] and one not in running]
-        stack.idle |= {raw.name for raw in idle if raw is not None}
+        stack.others |= {raw.name for raw in idle if raw is not None}
+        stack.running |= {one.wrapper.name for one in running if one.wrapper is not None}
         stack.kinds, stack.plain = frozenset(kinds), plain
         return True
 

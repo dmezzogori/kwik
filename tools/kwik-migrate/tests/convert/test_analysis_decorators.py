@@ -140,6 +140,7 @@ def test_a_wrapper_that_only_passes_the_coroutine_on(tmp_path: Path, body: str) 
         ("made()\n        return fn(*args)", "before it"),
         ("print(1)\n        return fn(*args)", "before it"),
         ("inner.calls += 1\n        return fn(*args)", "before it"),
+        ("LOCK['n'] = 1\n        return fn(*args)", "before it"),
         ("return fn(made(), *args)", "before it"),
         ("x = fn(*args)\n        made(x)\n        return x", "what it gives"),
         ("return [fn(*args)]", "what it gives"),
@@ -169,6 +170,8 @@ def test_what_a_wrapper_does_is_said_once(tmp_path: Path) -> None:
     )
     a = source_analysis(tmp_path, WRAPS.format(f"{body}            made()") + CALLED)
     assert ": it handles what it raises and runs `finally` after it, and gets" in a.entries[0].message
+    a = source_analysis(tmp_path, WRAPS.format("x = made(fn(*args))\n        return x") + CALLED)
+    assert ": it works on what it gives, and gets" in a.entries[0].message
 
 
 def test_a_decorator_written_in_the_class_that_uses_it(tmp_path: Path) -> None:
@@ -215,6 +218,51 @@ def test_a_wrapper_that_uses_the_session(tmp_path: Path, wrapper: str, use: str,
         assert text_at(a, cause.site) == "fn(session, *args)"
         others = [item for item in a.blocked if item.cause is not None]
         assert [(text_at(a, item.site), item.code, item.cause) for item in others] == [(use, "CV022", cause.site)]
+
+
+def test_a_pair_that_is_there_twice(tmp_path: Path) -> None:
+    """Its sync variant runs where the outer one gets a plain wrapper, although the inner one does not run it."""
+    guard = (
+        "import inspect\ndef guard(fn):\n    async def outer(session: Session):\n        return await fn(session)\n"
+        "    def inner(session: Session):\n        session.scalar(1)\n        return fn(session)\n"
+        "    return outer if inspect.iscoroutinefunction(fn) else inner\n"
+    )
+    source = f"{guard}{PASSED}@guard\n@deco\n@guard\ndef load(session: Session):\n    session.flush()\n"
+    a = source_analysis(tmp_path, f"{source}{ROUTE}load(session)\n")
+    assert names(a) == {"load", "route"}
+    assert blocked(a) == [("session.scalar(1)", "CV022"), ("fn(session)", "CV022")]
+
+
+def test_a_wrapper_around_a_callback(tmp_path: Path) -> None:
+    """The function cannot be converted, and no call shows the session: its own annotation does."""
+    source = f"{AFTER.format('session, *args')}@deco\ndef load(session: Session):\n    return session.info\n"
+    a = source_analysis(tmp_path, f"{source}{ROUTE}list(map(load, [session]))\n")
+    assert (a.to_async, blocked(a)) == (frozenset(), [("session.commit()", "CV030")])
+
+
+def test_a_wrapper_that_uses_a_session_of_an_untyped_function(tmp_path: Path) -> None:
+    """The call of the function shows what the wrapper gets."""
+    source = f"{AFTER.format('session, *args')}@deco\ndef load(db):\n    return 1\n"
+    a = source_analysis(tmp_path, f"{source}{ROUTE}load(session)\n")
+    assert ("session.commit()", "CV030") in blocked(a)
+
+
+@pytest.mark.parametrize(
+    ("code", "left"),
+    [
+        (KWIK, KWIK),
+        ("more()", "more()"),
+        ("asyncio.run(fetch())", "asyncio.run(fetch())"),
+    ],
+)
+def test_a_wrapper_that_needs_a_coroutine(tmp_path: Path, code: str, left: str) -> None:
+    """The function it is around is converted, for an ``async def`` wrapper to be chosen, and not the wrapper."""
+    wrapper = WRAPS.format(f"{code}\n        return fn(*args)")
+    source = f"async def fetch(): ...\n{LOAD.replace('load', 'more')}{wrapper}"
+    a = source_analysis(tmp_path, f"{source}@deco\ndef load():\n    return 1\nasync def f():\n    load()\n")
+    assert names(a) == {"load", "more"}
+    assert awaited(a) == [KWIK, "load()"]
+    assert (blocked(a), codes(a)) == ([(left, "CV022"), ("fn(*args)", "CV022")], ["CV022"])
 
 
 def test_a_wrapper_of_code_that_stays_sync(tmp_path: Path) -> None:

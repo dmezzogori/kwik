@@ -17,7 +17,13 @@ depend on what is converted:
 - the functions that stay sync because of what they are (``contexts``), the tasks of Celery (``tasks``) and those that
   work on a sync connection.
 
-A family with a member in one of the last two sets stays sync as a whole, unless it is forced.
+A family with a member in one of the last two sets stays sync as a whole, unless it is forced. What the tests do says
+nothing of the application: neither a callback in a test nor a fake there keeps a function outside the tests sync.
+
+The plain wrappers of decorators are among those that stay sync, because they may be around sync functions too
+(``wrappers``, ``decorators``). When one would await, the function it is around is converted instead, so that an
+``async def`` wrapper can be chosen for it; the calls of the function are awaited, and the wrapper is one finding unless
+it only gives the coroutine back.
 
 **The rules**, for a set of factories of sessions that are taken as rewritten:
 
@@ -37,7 +43,8 @@ be awaited), nor at the level of a module or class; when it is in a function tha
 that stays sync; or when a factory it is given fails. The rules are then applied again from nothing without the failed
 ones. A factory fails once and more conversions never make one fail, so this ends, with the largest set of factories
 that is consistent. Of these, the ones that a session of async code comes from are rewritten, with all they depend on
-and all that depends on them. Code on the sync side that uses what a module makes with one is then reported.
+and all that depends on them, also when a caller gives them the engine. Code on the sync side that uses what a module
+makes with one is then reported.
 
 **Twice.** Everything is done once as if the sync side pinned nothing. What is converted then and not with the pins was
 kept sync by them: such a function that an async root leads to, other than a test, has to be split by hand.
@@ -139,7 +146,11 @@ class Analysis:
     split_needed: dict[str, tuple[str, str]]
     """The functions that both sides need: each with an async root and a sync root that lead to it."""
     sync_tests: dict[str, tuple[str, ...]]
-    """The tests, or modules of tests, that stay sync in some place, with what they use there that becomes async."""
+    """
+    The tests, or modules of tests, that stay sync in some place, with what they use there that becomes async.
+
+    A method of a fake in the tests that stays sync is one too, with the method whose place it takes.
+    """
     retyped_functions: dict[str, tuple[str, ...]]
     """
     The parameters whose annotation changes, by function, with ``return`` for what it returns or yields.
@@ -695,7 +706,7 @@ class _Outcome:
         given = [
             (around.wrapper, given_to_wrapper(around.wrapper, around.calls, info))
             for info in infos
-            if info.name in self.converted
+            if self._runs_async(info)
             for around in facts.uses.decorators.of(info).around
             if around.wrapper is not None
         ]
