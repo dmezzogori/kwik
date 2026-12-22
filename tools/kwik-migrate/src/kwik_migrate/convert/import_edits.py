@@ -1,33 +1,39 @@
 """
 The names that new code uses, and the imports that go with them.
 
-A name of 2.0 is reached through the module object where the old one was, as in ``db.create_session``. Otherwise it is
-imported beside the import of the old name: in the same function, and under the same ``if TYPE_CHECKING``. The old
-import goes when the rewrite took the last use of its name in the module, and nothing else needs it: it stays in an
-``__init__.py``, when ``__all__`` lists it, and when another module of the project takes the name from this one. What
-had no use before stays too.
+A name of 2.0 is reached through the module object where the old one was, as in ``db.create_session``. Otherwise the
+module may have it already, which counts when the statement that binds it has always run before the code that needs it.
+If not, it is imported beside the import of the old name, and beside each of them when it is not certain which one has
+run: in the same function or branch, and under the same ``if TYPE_CHECKING``. When there is none, or the old name comes
+from anywhere else, the new one is imported at the top of the module, beside an import from the same module if there is
+one, or at the start of the function that binds the old one. What the finished module does not use is not imported.
+
+The old import goes when the rewrite took the last use of its name in the module, and nothing else needs it: it stays
+in an ``__init__.py``, when ``__all__`` lists it, and when another module of the project takes the name from this one.
+What had no use before stays too.
 """
 
 from __future__ import annotations
 
 import re
 from collections import Counter
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field
+from itertools import chain, count, takewhile
+from typing import TYPE_CHECKING, cast
 
 import libcst
-from libcst.codemod import CodemodContext
-from libcst.codemod.visitors import AddImportsVisitor
+import libcst.matchers as m
 from libcst.helpers import get_absolute_module_from_package_for_import, get_full_name_for_node
 
-from kwik_migrate.convert.calls import CallGraph
-from kwik_migrate.convert.import_blocks import Change, edit_imports, new_import
-from kwik_migrate.convert.mentions import NameReader
-from kwik_migrate.convert.scopes import Imported
+from kwik_migrate.convert.import_blocks import Change, ImportEditor, NewImport, new_statements, with_imports
+from kwik_migrate.convert.mentions import NameReader, names_taken
+from kwik_migrate.convert.places import IMPORTS, WITHOUT_STATEMENTS, Bindings, place_of, run_together, runs_before
+from kwik_migrate.convert.scopes import TypeAliased
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
+    from kwik_migrate.convert.places import ImportedName, Place
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.symbols import SymbolIndex
     from kwik_migrate.index import ModuleInfo
@@ -35,58 +41,41 @@ if TYPE_CHECKING:
     Statement = libcst.Import | libcst.ImportFrom
 
 WORD = re.compile(r"[^\W\d]\w*")
-QUOTING_CALLS = frozenset({"cast", "TypeVar", "NewType", "ForwardRef"})
-"""The functions of ``typing`` that take a type in quotes."""
 
 
-@dataclass(frozen=True, eq=False)
-class _Import:
-    """A name that an import statement binds; ``is_typing`` when only a type checker runs the statement."""
-
-    statement: Statement
-    alias: libcst.ImportAlias
-    local: str
-    scope: Scope
-    is_typing: bool
-
-
-@dataclass(frozen=True)
+@dataclass
 class _Added:
-    """A name of 2.0 to import in ``scope``, beside ``home``, or at the top of the module without one."""
+    """A name of 2.0 to import in a scope: beside each of ``homes``, or at the start."""
 
     new: str
-    local: str
-    scope: Scope
-    is_typing: bool
-    home: Statement | None
+    homes: list[ImportedName] = field(default_factory=list)
+    is_at_start: bool = False
 
 
 class ImportEdits:
     """The imports of one module: what the hooks ask for, and what is done once the module is rewritten."""
 
-    def __init__(self, module: ModuleInfo, symbols: SymbolIndex) -> None:
-        """Start without any change."""
+    def __init__(self, module: ModuleInfo, symbols: SymbolIndex, parents: Sequence[libcst.CSTNode]) -> None:
+        """Start without any change; ``parents`` always has the original nodes around ``here``."""
         self.renamed: Mapping[str, str] = {}
         """The new name of what has another one in 2.0: no import of the old name can stay."""
+        self.here: libcst.CSTNode = module.wrapper.module
+        """The original node that is visited."""
+        self._parents = parents
         self._module = module
         self._symbols = symbols
         self._top = symbols.module_scopes[module.name]
+        self._is_package = module.path.name == "__init__.py"
         self._package = module.name if self._is_package else module.name.rpartition(".")[0]
-        self._added: list[_Added] = []
+        self._added: dict[tuple[Scope, str], _Added] = {}
         self._left: dict[Statement, Statement] = {}
-        self._found: list[_Import] | None = None
-        self._bound: set[str] | None = None
+        self._found: Bindings | None = None
 
     @property
-    def _is_package(self) -> bool:
-        return self._module.path.name == "__init__.py"
-
-    @property
-    def _imports(self) -> list[_Import]:
+    def _bindings(self) -> Bindings:
         if self._found is None:
-            finder = _Finder(self._symbols, self._top)
-            self._module.wrapper.module.visit(finder)
-            self._found = finder.found
+            self._found = Bindings(self._symbols, self._module.name)
+            self._module.wrapper.module.visit(self._found)
         return self._found
 
     # -- what the hooks ask for --------------------------------------------------------------------------------
@@ -101,132 +90,226 @@ class ImportEdits:
         module, _, name = new.rpartition(".")
         if isinstance(old, libcst.Attribute) and self._symbols.resolve(old.value, scope) == module:
             return old.with_changes(attr=old.attr.with_changes(value=name))
-        root = old
-        while isinstance(root, libcst.Attribute):
-            root = root.value
-        home = self._home(root.value, scope) if isinstance(root, libcst.Name) else None
-        local = self._name_for(new, scope, home)
+        local = self._name_for(new, scope, get_full_name_for_node(old) or "")
         return libcst.Name(local, lpar=getattr(old, "lpar", ()), rpar=getattr(old, "rpar", ()))
 
     def name_for(self, new: str, scope: Scope) -> str:
-        """Return the name that ``new`` has for the code of ``scope``, and import it at the top when it has none."""
-        return self._name_for(new, scope, None)
+        """Return the name that ``new`` has for the code of ``scope``; it is imported at the top when it has none."""
+        return self._name_for(new, scope, "")
 
-    def _name_for(self, new: str, scope: Scope, home: _Import | None) -> str:
-        is_typing = home is not None and home.is_typing
-        known = self._known(new, scope, is_typing=is_typing)
+    def name_inside(self, new: str, scope: Scope) -> tuple[str, libcst.SimpleStatementLine | None]:
+        """
+        Return the name that ``new`` has for the code of ``scope``, a function that imports it for itself.
+
+        The second value is the import, for the function to have; None when the module has one already.
+        """
+        known = self._known(new, scope, place_of([*self._parents, self.here]), ())
         if known is not None:
+            return known, None
+        local = self._free_name(new, scope, scope)
+        self._added.setdefault((scope, local), _Added(new))  # no other name can be the same now
+        return local, libcst.SimpleStatementLine(new_statements([NewImport.of(new, local)]))
+
+    def _name_for(self, new: str, scope: Scope, old: str) -> str:
+        here = place_of([*self._parents, self.here])
+        homes, are_all = self._homes(old, scope)
+        if (known := self._known(new, scope, here, homes if are_all else ())) is not None:
             return known
-        where = self._top if home is None else home.scope
-        around = list(_around(scope))
-        for added in self._added:
-            if added.new == new and added.scope in around and (is_typing or not added.is_typing):
-                return added.local
-        local = self._free_name(new)
-        self._added.append(_Added(new, local, where, is_typing, None if home is None else home.statement))
+        always = [home for home in homes if self._has_run(home.place, here, scope, home.scope)]
+        chosen = always[:1] or (homes if are_all else [])
+        target = homes[0].scope if homes and (chosen or homes[0].scope.kind == "function") else self._top
+        if not chosen and target is self._top:
+            chosen = self._beside(new.rpartition(".")[0], here, scope)
+        local = self._free_name(new, scope, target)
+        added = self._added.setdefault((target, local), _Added(new))
+        statements = {home.statement for home in added.homes}
+        added.homes += [home for home in chosen if home.statement not in statements]
+        added.is_at_start = added.is_at_start or not chosen
         return local
 
-    def _known(self, new: str, scope: Scope, *, is_typing: bool) -> str | None:
-        """Return the name that ``new`` has already in a scope, at run time too unless it is only needed for typing."""
-        names = [new.rpartition(".")[2], *(item.local for item in self._imports)]
-        for local in dict.fromkeys(names):
-            if self._symbols.lookup(local, scope) != new:
+    def _beside(self, module: str, here: Place, scope: Scope) -> list[ImportedName]:
+        """Return a name that the module imports from ``module`` at its top, before the code that needs another."""
+        for item in self._bindings.imports:
+            is_from = isinstance(item.statement, libcst.ImportFrom) and _is_direct(item.place)
+            if is_from and self._has_run(item.place, here, scope, self._top) and self._path_of(item) == module:
+                return [item]
+        return []
+
+    def _path_of(self, item: ImportedName) -> str | None:
+        """Return the module that a name is imported from."""
+        return get_absolute_module_from_package_for_import(self._package, item.statement)  # type: ignore[arg-type]
+
+    def _has_run(self, place: Place, here: Place, scope: Scope, binder: Scope) -> bool:
+        """Tell whether a statement that binds a name in ``binder`` has always run before the code of ``scope``."""
+        is_later = binder is self._top and any(one.kind == "function" for one in _around(scope))
+        return runs_before(place, here, is_later=is_later)
+
+    def _homes(self, old: str, scope: Scope) -> tuple[list[ImportedName], bool]:
+        """
+        Return the imports that may give a scope the first word of ``old``, those of the longest path first.
+
+        The second value tells whether nothing else may.
+        """
+        local = old.partition(".")[0]
+        binder, bindings = self._symbols.possible_bindings(local, scope)
+        found = [item for item in self._bindings.imports if item.local == local and item.scope is binder]
+        are_all = 0 < len(found) == len(bindings) and not (binder is None or binder.stars)
+        return sorted(found, key=lambda item: -len(item.path) * f"{old}.".startswith(f"{item.path}.")), are_all
+
+    def _known(self, new: str, scope: Scope, here: Place, homes: Sequence[ImportedName]) -> str | None:
+        """Return the name that ``new`` has already at a place, or wherever one of ``homes`` gives the old name."""
+        module, _, name = new.rpartition(".")
+        locals_ = [
+            local
+            for local in dict.fromkeys([name, *(item.local for item in self._bindings.imports)])
+            if self._symbols.lookup(local, scope) == new and local not in self._bindings.deleted
+        ]
+        if module == self._module.name and name in locals_:
+            return name  # which it cannot import from itself
+        found = [(self._symbols.possible_bindings(local, scope)[0], local) for local in locals_]
+        found += [key for key, added in self._added.items() if added.new == new]
+        for binder, local in found:
+            if binder is None or binder not in _around(scope) or self._is_hidden(local, scope, binder):
                 continue
-            binder, _ = self._symbols.possible_bindings(local, scope)
-            imports = [item for item in self._imports if item.local == local and item.scope is binder]
-            if is_typing or not imports or not all(item.is_typing for item in imports):
+            places = self._places(binder, local)
+            if any(self._has_run(place, here, scope, binder) for place in places) or (
+                homes and all(any(run_together(place, home.place, here) for place in places) for home in homes)
+            ):
                 return local
         return None
 
-    def _home(self, name: str, scope: Scope) -> _Import | None:
-        """Return the import that gives the code of a scope a name; the last one, when there are several."""
-        binder, _ = self._symbols.possible_bindings(name, scope)
-        return next((item for item in reversed(self._imports) if item.local == name and item.scope is binder), None)
+    def _places(self, scope: Scope, local: str) -> list[Place]:
+        """Return where a scope gets a name, in the source or by what is added."""
+        added = self._added.get((scope, local), _Added(""))
+        start: list[Place] = [()] if added.is_at_start else []
+        return [*start, *(home.place for home in added.homes), *self._bindings.places_of(scope, local)]
 
-    def _free_name(self, new: str) -> str:
+    def _is_hidden(self, local: str, scope: Scope, binder: Scope) -> bool:
+        """Tell whether the code of ``scope`` sees another binding of a name than that of ``binder``."""
+        inner = takewhile(lambda one: one is not binder, _around(scope))
+        return any(local in {*one.bindings, *one.inner_names} or (one, local) in self._added for one in inner)
+
+    def _free_name(self, new: str, scope: Scope, target: Scope) -> str:
         """Return the last part of ``new``, or a name made from it when the module gives that one to something else."""
-        if self._bound is None:
-            self._bound = {name for scope in self._scopes() for name in (*scope.bindings, *scope.inner_names)}
         module, _, name = new.rpartition(".")
-        others = {added.local for added in self._added if added.new != new}
         top = module.partition(".")[0]
         longer = f"{top.capitalize()}{name}" if name[0].isupper() else f"{top}_{name}"
-        candidates = [name, longer, *(f"{longer}_{number}" for number in range(2, len(self._bound) + len(others) + 3))]
-        return next(one for one in candidates if one not in others and not self._is_taken(one, new))
+        candidates = chain((name, longer), (f"{longer}_{number}" for number in count(2)))
+        return next(one for one in candidates if not self._is_taken(one, new, scope, target))
 
-    def _is_taken(self, name: str, new: str) -> bool:
-        """Tell whether the module binds a name to anything but ``new``, in any scope."""
-        if name in (self._bound or ()):
-            return not all(
-                self._symbols.lookup(name, scope) == new
-                for scope in self._scopes()
-                if name in scope.bindings or name in scope.inner_names
-            )
-        return self._symbols.lookup(name, self._top) is not None  # from a star import, or of Python
+    def _is_taken(self, name: str, new: str, scope: Scope, target: Scope) -> bool:
+        """Tell whether a name in ``target`` may be anything but ``new``, for the code of ``scope`` or any other."""
+        lookup = self._symbols.lookup
+        if name in self._bindings.deleted or self._is_hidden(name, scope, target):
+            return True
+        if any(local == name and added.new != new for (_, local), added in self._added.items()):
+            return True
+        # A function that imports a name loses the one that it sees around it.
+        if target.kind == "function" and name not in target.bindings and (target, name) not in self._added:
+            is_around = self._symbols.possible_bindings(name, target)[0] is not None
+            if is_around or (self._top, name) in self._added:
+                return True
+        bound = [one for one in self._scopes() if name in {*one.bindings, *one.inner_names}]
+        return lookup(name, self._top) not in {None, new} or any(lookup(name, one) != new for one in bound)
 
     def _scopes(self) -> Iterator[Scope]:
         yield self._top
         for info in self._symbols.owners.values():
             if info.module == self._module.name:
                 yield info.scope
+                if info.scope.parent is not None and info.scope.parent.kind == "type_parameters":
+                    yield info.scope.parent
+        aliases = (binding for bindings in self._top.bindings.values() for binding in bindings)
+        yield from (alias.scope for alias in aliases if isinstance(alias, TypeAliased))
 
     # -- once the module is rewritten --------------------------------------------------------------------------
 
     def left(self, original: Statement, updated: object) -> None:
         """Take what the hooks have made of an import statement."""
-        if isinstance(updated, libcst.Import | libcst.ImportFrom):
+        if isinstance(updated, IMPORTS):
             self._left[original] = updated
+
+    def left_function(self, scope: Scope, updated: libcst.FunctionDef) -> libcst.FunctionDef:
+        """Return a function, once its body is rewritten, with the names that it imports at its start."""
+        new = []
+        for (where, local), added in self._added.items():
+            if where is scope and added.is_at_start:
+                added.is_at_start = False
+                new.append(NewImport.of(added.new, local))
+        return with_imports(updated, new) if new else updated
 
     def apply(self, module: libcst.Module) -> libcst.Module:
         """Return the rewritten module with the imports it needs, and without those it has no use for any more."""
+        # A later hook may have dropped the code that an earlier one asked for a name.
+        words = set(WORD.findall(module.code)) if self._added else set()
+        self._added = {key: added for key, added in self._added.items() if key[1] in words}
         changes: dict[Statement, Change] = {}
-        without_use = self._without_use(module)
-        for item in without_use:
-            changes.setdefault(self._left[item.statement], Change()).removed.add(item.local)
-        for item, new in self._stale(without_use):
-            path, _, name = new.rpartition(".")
+        start: list[NewImport] = []
+        gone = self._without_use(module)
+        for item, new in self._stale(gone):
             change = changes.setdefault(self._left[item.statement], Change())
-            change.removed.add(item.local)
-            change.added.append((path, new_import(name, None if name == item.local else item.local)))
-        context = CodemodContext()
-        at_top = False
-        for added in self._added:
-            path, _, name = added.new.rpartition(".")
-            alias = None if added.local == name else added.local
-            home = None if added.home is None else self._left.get(added.home)
-            if home is None:
-                AddImportsVisitor.add_needed_import(context, path, name, alias)
-                at_top = True
-            else:
-                changes.setdefault(home, Change()).added.append((path, new_import(name, alias)))
-        if changes:
-            module = edit_imports(module, changes, self._package)
-        return AddImportsVisitor(context).transform_module(module) if at_top else module
+            change.removed.add(item.path)
+            change.added.append(NewImport.of(new, item.local, item.path))
+        for (scope, local), added in self._added.items():
+            homes = self._needed(scope, local)
+            for home in homes:
+                if home.statement in self._left:
+                    change = changes.setdefault(self._left[home.statement], Change())
+                    change.added.append(NewImport.of(added.new, local, home.path))
+            if added.is_at_start or any(home.statement not in self._left for home in homes):
+                start.append(NewImport.of(added.new, local))
+            if added.is_at_start or any(_is_direct(home.place) for home in homes):
+                same = (item for item in self._bindings.imports if (item.scope, item.local) == (scope, local))
+                gone += [item for item in same if item.is_typing and item.statement in self._left]
+        for item in gone:
+            changes.setdefault(self._left[item.statement], Change()).removed.add(item.path)
+        changed = module.visit(ImportEditor(changes, self._package)) if changes else module
+        return with_imports(changed, start) if start else changed
 
-    def _without_use(self, module: libcst.Module) -> list[_Import]:
+    def _needed(self, scope: Scope, local: str) -> list[ImportedName]:
+        """Return where a name is added, without the places that have it already when they run, or need it no more."""
+        places = self._places(scope, local)
+        has_direct = any(map(_is_direct, places))
+        return [
+            home
+            for home in self._added[scope, local].homes
+            if not (home.is_typing and has_direct) and not any(runs_before(place, home.place) for place in places)
+        ]
+
+    def _without_use(self, module: libcst.Module) -> list[ImportedName]:
         """Return the imports whose last use the rewrite took, and that nothing else needs."""
         words = Counter(WORD.findall(self._module.code))
         words.subtract(WORD.findall(module.code))
-        fewer = [item for item in self._imports if words[item.local] > 0 and item.statement in self._left]
+        fewer = [item for item in self._bindings.imports if words[item.local] > 0 and item.statement in self._left]
         if not fewer:
             return []
-        before = _Uses(fewer, {item.statement: item.statement for item in fewer})
+        before = _Uses(self._symbols, fewer, {item.statement: item.statement for item in fewer})
         self._module.wrapper.module.visit(before)
-        after = _Uses(fewer, self._left)
+        after = _Uses(self._symbols, fewer, self._left)
         module.visit(after)
-        return [item for item in fewer if before.count[item] and not after.count[item] and not self._is_needed(item)]
+        gone: list[ImportedName] = []
+        for item in fewer:
+            is_unused = before.count[item] and not after.count[item]
+            # ``import a.b`` binds ``a``, which other code may need.
+            if is_unused and not self._is_needed(item) and (not after.first[item] or self._has_another(item, gone)):
+                gone.append(item)
+        return gone
 
-    def _stale(self, without: Iterable[_Import]) -> Iterator[tuple[_Import, str]]:
+    def _has_another(self, item: ImportedName, gone: Sequence[ImportedName]) -> bool:
+        """Tell whether an ``import a.c`` before ``import a.b`` stays, so that code after both has ``a``."""
+        same = [other for other in self._bindings.imports if (other.scope, other.local) == (item.scope, item.local)]
+        return any(runs_before(other.place, item.place) for other in same if other not in gone)
+
+    def _stale(self, without: Iterable[ImportedName]) -> Iterator[tuple[ImportedName, str]]:
         """Yield the other imports of a name that has a new one, which the module still uses or offers as the old."""
-        for item in self._imports if self.renamed else ():
+        for item in self._bindings.imports if self.renamed else ():
             if item in without or item.statement not in self._left or not isinstance(item.statement, libcst.ImportFrom):
                 continue
-            path = get_absolute_module_from_package_for_import(self._package, item.statement)
-            new = self.renamed.get(f"{path}.{item.alias.evaluated_name}")
+            new = self.renamed.get(f"{self._path_of(item)}.{item.alias.evaluated_name}")
             if new is not None:
                 yield item, new
 
-    def _is_needed(self, item: _Import) -> bool:
+    def _is_needed(self, item: ImportedName) -> bool:
         """Tell whether an import is there for others than the code of its module."""
         if item.scope is not self._top:
             return False
@@ -234,100 +317,47 @@ class ImportEdits:
         return (
             self._is_package
             or is_offered
-            or item.local in _listed(self._module.wrapper.module)
+            or ("__all__" in self._module.code and item.local in _listed(self._module.wrapper.module))
             or item.local in names_taken(self._symbols).get(self._module.name, ())
         )
 
 
-def _around(scope: Scope | None) -> Iterator[Scope]:
-    """Yield the scopes whose names the code of a scope sees: those of a class only in its own body."""
-    sees_class = True
+def _around(scope: Scope | None) -> list[Scope]:
+    """Return the scopes whose names the code of a scope sees: those of a class only in its own body."""
+    found, sees_class = [], True
     while scope is not None:
         if scope.kind != "class" or sees_class:
-            yield scope
+            found.append(scope)
         sees_class = sees_class and scope.kind == "type_parameters"
         scope = scope.parent
-
-
-def _last_name(node: libcst.BaseExpression) -> str:
-    return (get_full_name_for_node(node) or "").rpartition(".")[2]
-
-
-def _locals(statement: Statement) -> Iterator[tuple[libcst.ImportAlias, str]]:
-    """Yield the names a statement binds, each with its alias; none for ``from module import *``."""
-    if isinstance(statement.names, libcst.ImportStar):
-        return
-    for alias in statement.names:
-        name = alias.evaluated_alias or alias.evaluated_name
-        yield alias, name.partition(".")[0] if isinstance(statement, libcst.Import) else name
-
-
-class _Finder(libcst.CSTVisitor):
-    """Finds the import statements of a module, with the scope of each."""
-
-    def __init__(self, symbols: SymbolIndex, scope: Scope) -> None:
-        super().__init__()
-        self.found: list[_Import] = []
-        self._symbols = symbols
-        self._scopes = [scope]
-        self._typing: list[libcst.If] = []
-
-    def on_visit_attribute(self, node: libcst.CSTNode, attribute: str) -> None:
-        if attribute != "body":
-            return
-        if isinstance(node, libcst.FunctionDef | libcst.ClassDef):
-            self._scopes.append(self._symbols.owners[node].scope)
-        elif isinstance(node, libcst.If) and _last_name(node.test) == "TYPE_CHECKING":
-            self._typing.append(node)
-
-    def on_leave_attribute(self, original_node: libcst.CSTNode, attribute: str) -> None:
-        if attribute != "body":
-            return
-        if isinstance(original_node, libcst.FunctionDef | libcst.ClassDef):
-            self._scopes.pop()
-        elif self._typing and self._typing[-1] is original_node:
-            self._typing.pop()
-
-    def _add(self, node: Statement) -> bool:
-        self.found += [
-            _Import(node, alias, local, self._scopes[-1], bool(self._typing)) for alias, local in _locals(node)
-        ]
-        return False
-
-    def visit_Import(self, node: libcst.Import) -> bool:
-        return self._add(node)
-
-    def visit_ImportFrom(self, node: libcst.ImportFrom) -> bool:
-        return self._add(node)
-
-    def visit_Expr(self, node: libcst.Expr) -> bool:  # noqa: ARG002
-        return False
+    return found
 
 
 class _Uses(NameReader):
     """
-    Counts the uses of the names that imports bind.
+    Counts the uses of what imports bind: in ``count``, and in ``first`` those of its first name alone.
 
     A name in a function is that of the innermost one around it that imports the name itself, and else that of the
     module. Names in quotes count where a type may be, and so does any variable of the same name: when in doubt an
     import stays.
     """
 
-    def __init__(self, imports: Iterable[_Import], statements: Mapping[Statement, Statement]) -> None:
-        super().__init__()
-        self.count: Counter[_Import] = Counter()
-        self._by_statement: dict[Statement, list[_Import]] = {}
+    def __init__(
+        self, symbols: SymbolIndex, imports: Iterable[ImportedName], statements: Mapping[Statement, Statement]
+    ) -> None:
+        super().__init__(symbols)
+        self.count: Counter[ImportedName] = Counter()
+        self.first: Counter[ImportedName] = Counter()
+        self._by_statement: dict[Statement, list[ImportedName]] = {}
         for item in imports:
-            if item.statement in statements:
-                self._by_statement.setdefault(statements[item.statement], []).append(item)
-        self._frames: list[dict[str, list[_Import]]] = []
-        self._quoting = 0
+            self._by_statement.setdefault(statements[item.statement], []).append(item)
+        self._frames: list[dict[str, list[ImportedName]]] = []
 
     def _enter(self, node: libcst.CSTNode) -> None:
         own = _Own()
         for child in node.children:
             child.visit(own)
-        frame: dict[str, list[_Import]] = {}
+        frame: dict[str, list[ImportedName]] = {}
         for statement in own.found:
             for item in self._by_statement.get(statement, ()):
                 frame.setdefault(item.local, []).append(item)
@@ -344,49 +374,12 @@ class _Uses(NameReader):
         super().visit_body(node)
         self._frames.pop()
 
-    def _read(self, name: str) -> None:
-        frame = next((frame for frame in reversed(self._frames) if name in frame), {})
-        self.count.update(frame.get(name, ()))
-
     def read(self, node: libcst.Name | libcst.Attribute) -> None:
-        if isinstance(node, libcst.Name):
-            self._read(node.value)
-
-    # -- names in quotes ---------------------------------------------------------------------------------------
-
-    def _visit_quoting(self, *nodes: libcst.CSTNode) -> None:
-        self._quoting += 1
-        for node in nodes:
-            node.visit(self)
-        self._quoting -= 1
-
-    def visit_Annotation(self, node: libcst.Annotation) -> bool:
-        self._visit_quoting(node.annotation)
-        return False
-
-    def visit_TypeAlias(self, node: libcst.TypeAlias) -> bool:
-        self._visit_quoting(node.value)
-        return False
-
-    def visit_Subscript(self, node: libcst.Subscript) -> bool:
-        node.value.visit(self)
-        self._visit_quoting(*node.slice)
-        return False
-
-    def visit_Call(self, node: libcst.Call) -> bool:
-        node.func.visit(self)
-        is_quoting = _last_name(node.func) in QUOTING_CALLS
-        if is_quoting:
-            self._visit_quoting(*node.args)
-        else:
-            for arg in node.args:
-                arg.visit(self)
-        return False
-
-    def visit_SimpleString(self, node: libcst.SimpleString) -> None:
-        if self._quoting:
-            for name in WORD.findall(node.raw_value):
-                self._read(name)
+        path = get_full_name_for_node(node) or ""
+        local = path.partition(".")[0]
+        found = next((frame[local] for frame in reversed(self._frames) if local in frame), ())
+        self.count.update(item for item in found if item.path == path)
+        self.first.update(found if path == local else ())
 
 
 class _Own(libcst.CSTVisitor):
@@ -396,79 +389,19 @@ class _Own(libcst.CSTVisitor):
         super().__init__()
         self.found: list[Statement] = []
 
-    def visit_FunctionDef(self, node: libcst.FunctionDef) -> bool:  # noqa: ARG002
-        return False
-
-    def visit_Expr(self, node: libcst.Expr) -> bool:  # noqa: ARG002
-        return False
-
-    def visit_Import(self, node: libcst.Import) -> None:
-        self.found.append(node)
-
-    def visit_ImportFrom(self, node: libcst.ImportFrom) -> None:
-        self.found.append(node)
+    def on_visit(self, node: libcst.CSTNode) -> bool:
+        if isinstance(node, IMPORTS):
+            self.found.append(node)
+        return not isinstance(node, WITHOUT_STATEMENTS | libcst.FunctionDef)
 
 
 def _listed(module: libcst.Module) -> set[str]:
-    """Return the strings in the statements at the top of a module that say what ``__all__`` is or add to it."""
-    found: set[str] = set()
-    for line in module.body:
-        for statement in line.body if isinstance(line, libcst.SimpleStatementLine) else ():
-            strings = _Strings()
-            statement.visit(strings)
-            if strings.has_all:
-                found |= strings.found
-    return found
+    """Return the strings in the statements of a module that say what ``__all__`` is or add to it."""
+    statements = m.findall(module, m.Assign() | m.AnnAssign() | m.AugAssign() | m.Expr())
+    listing = (one for one in statements if m.findall(one, m.Name("__all__")))
+    return {cast("libcst.SimpleString", text).raw_value for one in listing for text in m.findall(one, m.SimpleString())}
 
 
-class _Strings(libcst.CSTVisitor):
-    def __init__(self) -> None:
-        super().__init__()
-        self.found: set[str] = set()
-        self.has_all = False
-
-    def visit_Name(self, node: libcst.Name) -> None:
-        self.has_all = self.has_all or node.value == "__all__"
-
-    def visit_SimpleString(self, node: libcst.SimpleString) -> None:
-        self.found.add(node.raw_value)
-
-
-def names_taken(symbols: SymbolIndex) -> Mapping[str, set[str]]:
-    """Return the names of each module that other modules of the project import from it or read as its attributes."""
-    if symbols.names_taken is None:
-        found: dict[str, set[str]] = {}
-        for module, name in (*_imported_names(symbols), *_names_read(symbols)):
-            found.setdefault(module, set()).add(name)
-        symbols.names_taken = found
-    return symbols.names_taken
-
-
-def _imported_names(symbols: SymbolIndex) -> Iterator[tuple[str, str]]:
-    """Yield each name that a ``from`` import takes, with the module; ``*`` takes all."""
-    scopes = [*symbols.module_scopes.values(), *(info.scope for info in symbols.owners.values())]
-    for scope in scopes:
-        for bindings in scope.bindings.values():
-            for binding in bindings:
-                if isinstance(binding, Imported) and binding.name is not None and binding.path is not None:
-                    yield binding.path, binding.name
-        for path, _ in scope.stars:
-            if path in symbols.module_scopes:
-                yield from ((path, name) for name in symbols.module_scopes[path].bindings)
-
-
-def _names_read(symbols: SymbolIndex) -> Iterator[tuple[str, str]]:
-    """Yield each name that is read as the attribute of a module, with the module."""
-    imported = {
-        name
-        for scope in symbols.module_scopes.values()
-        for name, bindings in scope.bindings.items()
-        if any(isinstance(binding, Imported) for binding in bindings)
-    }
-    code = CallGraph.build(symbols).code
-    called = ((site.node.func, site.scope) for site in code.calls)
-    for node, scope in (*((site.node, site.scope) for site in code.reads), *called):
-        if isinstance(node, libcst.Attribute) and node.attr.value in imported:
-            module = symbols.resolve(node.value, scope)
-            if module in symbols.module_scopes:
-                yield module, node.attr.value
+def _is_direct(place: Place) -> bool:
+    """Tell whether a statement is in no block of its module."""
+    return len(place) <= 1

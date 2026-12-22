@@ -1,10 +1,17 @@
 """Tests for the imports of converted modules: where the new names come from, and which old imports go."""
 
+from collections.abc import Callable
 from pathlib import Path
 
+import libcst
 import pytest
+from kwik_migrate.convert.config import Config
+from kwik_migrate.convert.rewrite_core import CoreRewrites
+from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.transform import Hook, ModuleTransformer
 
-from .snippets import convert_files, convert_module
+from .conftest import analyse_, project
+from .snippets import convert_files, convert_module, imported
 
 JOB = "def f(engine):\n    s = create_session(engine)\n    s.commit()\n"
 JOB_AFTER = "async def f(engine):\n    s = create_async_session(engine)\n    await s.commit()\n"
@@ -60,11 +67,11 @@ IMPORTS = [
         "from sqlalchemy.ext.asyncio import AsyncSession as Live\n",
         READ_AFTER.replace("AsyncSession", "Live"),
     ),
-    # beside other names, in the order of the alphabet
+    # beside other names, in the place of the old one
     (
         "from kwik.database import create_engine, create_session, session_scope\n",
         f"{JOB}print(create_engine)\n",
-        "from kwik.database import create_async_session, create_engine, session_scope\n",
+        "from kwik.database import create_engine, create_async_session, session_scope\n",
         f"{JOB_AFTER}print(create_engine)\n",
     ),
     (
@@ -82,7 +89,10 @@ IMPORTS = [
     (
         "from kwik.database import (\n    create_session,\n    session_scope,\n)\n",
         JOB.replace("s = create_session(engine)", "print(create_session)\n    s = create_session(engine)"),
-        "from kwik.database import (\n    create_async_session,\n    create_session,\n    session_scope,\n)\n",
+        (
+            "from kwik.database import create_async_session\n"
+            "from kwik.database import (\n    create_session,\n    session_scope,\n)\n"
+        ),
         JOB_AFTER.replace("s = create_a", "print(create_session)\n    s = create_a"),
     ),
     (
@@ -92,8 +102,8 @@ IMPORTS = [
         ),
         READ,
         (
-            "from sqlalchemy.ext.asyncio import (\n    AsyncEngine,  # one\n    AsyncSession,\n)\n"
-            "from sqlalchemy.orm import relationship\n"
+            "from sqlalchemy.ext.asyncio import (\n    AsyncEngine,  # one\n)\n"
+            "from sqlalchemy.ext.asyncio import AsyncSession\nfrom sqlalchemy.orm import relationship\n"
         ),
         READ_AFTER,
     ),
@@ -109,7 +119,7 @@ IMPORTS = [
         f"{ASYNC_SESSION}from sqlalchemy.orm import (\n    relationship,\n)\n",
         READ_AFTER,
     ),
-    # one statement for the names of a module, whatever they come from
+    # each old statement gets its own, also for names of one module: the sorter of the project joins them
     (
         "from sqlalchemy import Engine\nfrom sqlalchemy.orm import Session\n",
         (
@@ -130,8 +140,8 @@ IMPORTS = [
             "def f():\n    h().commit()\n"
         ),
         (
-            "from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession\n"
-            "from kwik.database import create_async_engine, create_async_session\n"
+            "from sqlalchemy.ext.asyncio import AsyncEngine\n"
+            f"from kwik.database import create_async_engine, create_async_session\n{ASYNC_SESSION}"
         ),
         (
             "def g() -> AsyncEngine:\n    return create_async_engine(1)\n"
@@ -148,13 +158,13 @@ IMPORTS = [
     (
         "import os\n\n# database\nfrom sqlalchemy.orm import Session, relationship  # noqa: F401\n",
         READ,
-        f"import os\n\n# database\nfrom sqlalchemy.orm import relationship  # noqa: F401\n{ASYNC_SESSION}",
+        f"import os\n\n# database\n{ASYNC_SESSION}from sqlalchemy.orm import relationship  # noqa: F401\n",
         READ_AFTER,
     ),
     (
         f"import os\n\n{SESSION.strip()}; import re\n",
         f"{READ}print(os, re)\n",
-        f"import os\n\n{ASYNC_SESSION}import re\n",
+        f"import os\n\n{ASYNC_SESSION.strip()}; import re\n",
         f"{READ_AFTER}print(os, re)\n",
     ),
     (
@@ -252,7 +262,7 @@ IMPORTS = [
     (
         f"from typing import TYPE_CHECKING\n{SESSION}if TYPE_CHECKING:\n    {ASYNC_SESSION}",
         READ,
-        f"from typing import TYPE_CHECKING\n{ASYNC_SESSION}if TYPE_CHECKING:\n    {ASYNC_SESSION}",
+        f"from typing import TYPE_CHECKING\n{ASYNC_SESSION}if TYPE_CHECKING:\n    pass\n",
         READ_AFTER,
     ),
     (
@@ -282,10 +292,7 @@ IMPORTS = [
     (
         f"{TYPED}{SESSION}if TYPE_CHECKING:\n    {ASYNC_SESSION}def g():\n    {ASYNC_SESSION}    return AsyncSession\n",
         READ,
-        (
-            f"{TYPED}{ASYNC_SESSION}if TYPE_CHECKING:\n    {ASYNC_SESSION}def g():\n    {ASYNC_SESSION}"
-            "    return AsyncSession\n"
-        ),
+        (f"{TYPED}{ASYNC_SESSION}if TYPE_CHECKING:\n    pass\ndef g():\n    {ASYNC_SESSION}    return AsyncSession\n"),
         READ_AFTER,
     ),
     (
@@ -313,7 +320,7 @@ IMPORTS = [
     (
         f"{TYPED}from sqlalchemy.orm import Session as S\nif TYPE_CHECKING:\n    {SESSION}",
         "def f(x: 'Session'):\n    x.commit()\ndef g(x: S):\n    x.commit()\n",
-        f"{TYPED}{ASYNC_SESSION}if TYPE_CHECKING:\n    {ASYNC_SESSION}",
+        f"{TYPED}{ASYNC_SESSION}if TYPE_CHECKING:\n    pass\n",
         "async def f(x: 'AsyncSession'):\n    await x.commit()\nasync def g(x: AsyncSession):\n    await x.commit()\n",
     ),
     # the session of kwik keeps its name
@@ -327,7 +334,7 @@ IMPORTS = [
     (
         '"""Doc."""\nfrom __future__ import annotations\nfrom app.tools import *\n',
         READ,
-        f'"""Doc."""\nfrom __future__ import annotations\nfrom app.tools import *\n{ASYNC_SESSION}\n',
+        f'"""Doc."""\nfrom __future__ import annotations\nfrom app.tools import *\n{ASYNC_SESSION}',
         READ_AFTER,
     ),
     # ``asyncio`` has no use left, and the thread has none
@@ -349,7 +356,8 @@ def test_imports(tmp_path: Path, header: str, body: str, new_header: str, new_bo
     """A new name is imported where the old one was, which goes with its last use."""
     changed = convert_module(tmp_path, header + body, tools=TOOLS)
     assert changed == new_header + new_body
-    compile(changed, "m", "exec")
+    with imported(tmp_path) as module:
+        assert module
 
 
 KEPT = [
@@ -430,8 +438,8 @@ def test_an_import_without_a_use_before(tmp_path: Path) -> None:
 def test_a_name_that_another_module_takes(tmp_path: Path, other: str, stays: bool) -> None:  # noqa: FBT001
     """An import stays for the other modules of the project that take the name from there."""
     changed = convert_module(tmp_path, f"from kwik.database import create_session\n{JOB}", other=other)
-    expected = "create_async_session, create_session" if stays else "create_async_session"
-    assert changed == f"from kwik.database import {expected}\n{JOB_AFTER}"
+    old = "from kwik.database import create_session\n" if stays else ""
+    assert changed == f"from kwik.database import create_async_session\n{old}{JOB_AFTER}"
 
 
 def test_a_package_keeps_its_imports(tmp_path: Path) -> None:
@@ -441,7 +449,9 @@ def test_a_package_keeps_its_imports(tmp_path: Path) -> None:
         "src/app/sub/__init__.py": f"from kwik.database import create_session\n{JOB}",
     }
     changed = convert_files(tmp_path, files).files["src/app/sub/__init__.py"]
-    assert changed == f"from kwik.database import create_async_session, create_session\n{JOB_AFTER}"
+    assert changed == (
+        "from kwik.database import create_async_session\nfrom kwik.database import create_session\n" + JOB_AFTER
+    )
 
 
 @pytest.mark.parametrize(
@@ -533,3 +543,137 @@ def test_a_function_whose_import_has_no_use_left(tmp_path: Path) -> None:
         "from kwik.database import create_async_session\n"
         "async def f(e):\n    if e:\n        pass\n        # late\n    await create_async_session(e).commit()\n"
     )
+
+
+# -- what other hooks ask for ----------------------------------------------------------------------------------
+
+
+def rewritten(tmp_path: Path, source: str, *hooks: type[Hook], **files: str) -> str:
+    """Rewrite ``app.m``, whose functions are async, with the core and then ``hooks``; the result can be imported."""
+    others = {f"src/app/{name}.py": text for name, text in files.items()}
+    roots = '[tool.kwik-migrate]\nasync_roots = ["app.m"]\n'
+    symbols = project(tmp_path, {"src/app/m.py": source, "pyproject.toml": roots} | others)
+    module = symbols.index.modules["app.m"]
+    config = Config.load(tmp_path)
+    transformer = ModuleTransformer(
+        analyse_(tmp_path, symbols), symbols.manifest, config, module, (CoreRewrites, *hooks)
+    )
+    changed = transformer.rewrite()
+    (tmp_path / "src/app/m.py").write_text(changed)
+    with imported(tmp_path) as converted:
+        assert converted
+    return changed
+
+
+def _named(ask: Callable[[Hook, FunctionInfo], str]) -> type[Hook]:
+    """Return a hook that puts the name that ``ask`` gives in the place of ``PLACE``."""
+
+    class Named(Hook):
+        def leave_Name(self, original: libcst.Name, updated: libcst.Name) -> libcst.Name:  # noqa: N802
+            return updated.with_changes(value=ask(self, self.context.owner)) if original.value == "PLACE" else updated
+
+    return Named
+
+
+AtTheTop = _named(lambda hook, _: hook.context.imports.name_for("app.jobs.runner", hook.context.scope))
+JOBS = "runner = other = 1\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # beside the first statement at the top that imports from the module, when the code runs after it
+        ("import os\nfrom app.jobs import other\nimport re\n{}", "import os\nfrom app.jobs import runner\n"),
+        ("import os\nfrom .jobs import other  # why\n{}", "import os\nfrom app.jobs import runner\nfrom .jobs"),
+        # else at the start: there is none, it is not at the top, or it comes too late for the code
+        ("import os\n{}", "import os\nfrom app.jobs import runner\n"),
+        ("import os\nif os:\n    from app.jobs import other\n{}", "import os\nfrom app.jobs import runner\nif"),
+        ("PLACE = 1\nx = PLACE\nfrom app.jobs import other\n{}", "from app.jobs import runner\nrunner = 1"),
+        # there already
+        ("from app.jobs import other, runner\n{}", "from app.jobs import other, runner\ndef f"),
+    ],
+)
+def test_a_name_that_takes_the_place_of_none(tmp_path: Path, source: str, expected: str) -> None:
+    """It is imported at the top of the module."""
+    changed = rewritten(tmp_path, source.format("def f():\n    return PLACE\n"), AtTheTop, jobs=JOBS)
+    assert changed.startswith(expected)
+    assert changed.endswith("def f():\n    return runner\n")
+
+
+class _Drops(Hook):
+    """Leaves out what ``drop(...)`` has in it, whatever the hooks before have made of it."""
+
+    def leave_Call(self, original: libcst.Call, updated: libcst.BaseExpression) -> libcst.BaseExpression:  # noqa: N802
+        """Leave a call out."""
+        is_dropped = isinstance(original.func, libcst.Name) and original.func.value == "drop"
+        return libcst.Name("None") if is_dropped else updated
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # nothing uses the new name in the end, and nothing the old one
+        ("    drop(create_session(e))\n", ""),
+        ("    drop(create_session(e))\n    create_session(e).commit()\n", "create_async_session"),
+        ("    drop(create_session(e))\n    print(create_session)\n", "create_session"),
+    ],
+)
+def test_a_name_that_no_code_has_in_the_end(tmp_path: Path, body: str, expected: str) -> None:
+    """A later hook may drop what an earlier one has edited."""
+    changed = rewritten(
+        tmp_path, f"from vendor import drop\nfrom kwik.database import create_session\ndef f(e):\n{body}", _Drops
+    )
+    imports = changed.partition("def f")[0].removesuffix("async ")
+    assert imports == (f"from kwik.database import {expected}\n" if expected else "")
+
+
+class _Inside(Hook):
+    """Has each function with ``PLACE`` in it import the runner for itself, and use one more name of that word."""
+
+    def leave_Name(self, original: libcst.Name, updated: libcst.Name) -> libcst.Name:  # noqa: N802
+        """Ask for the name, and then for another that ends in the same word."""
+        if original.value == "OTHER":
+            return updated.with_changes(value=self.context.imports.name_for("vendor.runner", self.context.scope))
+        if original.value != "PLACE":
+            return updated
+        return updated.with_changes(value=self.context.imports.name_inside("app.jobs.runner", self.context.scope)[0])
+
+    def leave_FunctionDef(  # noqa: N802
+        self, original: libcst.FunctionDef, updated: libcst.FunctionDef
+    ) -> libcst.FunctionDef:
+        """Put the import first."""
+        scope = self.context.symbols.owners[original].scope
+        _, statement = self.context.imports.name_inside("app.jobs.runner", scope)
+        lines = [] if statement is None else [statement]
+        return updated.with_changes(body=updated.body.with_changes(body=[*lines, *updated.body.body]))
+
+
+INSIDE = [
+    ("def f():\n    return PLACE\n", "def f():\n    from app.jobs import runner\n    return runner\n"),
+    # the module has it, for every function
+    ("from app.jobs import runner\ndef f():\n    return PLACE\n", "return runner\n"),
+    ("def f():\n    return PLACE\nfrom app import jobs\nfrom app.jobs import runner as run\n", "return run\n"),
+    # not always, or something else
+    (
+        "if 1:\n    from app.jobs import runner\ndef f():\n    return PLACE\n",
+        "def f():\n    from app.jobs import runner as app_runner\n    return app_runner\n",
+    ),
+    (
+        "runner = 1\ndef f():\n    return PLACE\n",
+        "def f():\n    from app.jobs import runner as app_runner\n    return app_runner\n",
+    ),
+    # a name that is asked for later cannot be the same
+    (
+        "def f():\n    return PLACE, OTHER, PLACE\n",
+        "def f():\n    from app.jobs import runner\n    return runner, vendor_runner, runner\n",
+    ),
+]
+
+
+@pytest.mark.parametrize(("source", "expected"), INSIDE)
+def test_a_name_that_a_function_imports_for_itself(tmp_path: Path, source: str, expected: str) -> None:
+    """The hook gets the statement, unless the module has the name, and the same name each time it asks."""
+    changed = rewritten(tmp_path, source, _Inside, jobs=JOBS)
+    assert expected in changed
+    with imported(tmp_path) as module:
+        assert module.f() in {1, (1, module.vendor_runner, 1) if "OTHER" in source else 1}

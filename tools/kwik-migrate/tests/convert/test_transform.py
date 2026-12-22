@@ -86,7 +86,7 @@ def test_hooks(tmp_path: Path) -> None:
     source = f"{USERS}from vendor import pause\n{method}{LOAD}"
     changed, transformer = rewritten(tmp_path, source, CoreRewrites, _Sleeps, _Negates, _AfterRemoval)
     assert changed == (
-        f"{USERS}from anyio import sleep\n\nclass A:\n    async def f(self):\n        x = not await sleep(1)\n"
+        f"{USERS}from anyio import sleep\nclass A:\n    async def f(self):\n        x = not await sleep(1)\n"
         f"async def load(ctx):\n    return not await {CALL}\n"
     )
     [entry] = transformer.context.entries
@@ -192,7 +192,7 @@ def test_where_a_hook_is(tmp_path: Path) -> None:
     _Places.seen.clear()
     changed, _ = rewritten(tmp_path, source, CoreRewrites, _Places)
     assert sorted(_Places.seen) == ["", "", "", "app.m.A", "app.m.f", "app.m.f"]
-    assert changed.startswith("from kwik.database import create_async_session\n\n@deco(1)\nasync def f(")
+    assert changed.startswith("from kwik.database import create_async_session\n@deco(1)\nasync def f(")
 
 
 def test_without_a_change(tmp_path: Path) -> None:

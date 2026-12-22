@@ -76,13 +76,13 @@ class ModuleContext:
         """Start at the top of ``module``."""
         self.analysis, self.manifest, self.config, self.module = analysis, manifest, config, module
         self.symbols = analysis.facts.symbols
-        self.imports = ImportEdits(module, self.symbols)
+        self.parents: list[libcst.CSTNode] = []
+        """The original nodes around the original node, the innermost last."""
+        self.imports = ImportEdits(module, self.symbols, self.parents)
         self.scope: Scope = self.symbols.module_scopes[module.name]
         """The scope that evaluates the original node: for a decorator, default or annotation, the one around it."""
         self.owner: FunctionInfo | ClassInfo | None = None
         """The function or class of that scope, None at the top of the module."""
-        self.parents: list[libcst.CSTNode] = []
-        """The original nodes around the original node, the innermost last."""
         self.entries: list[Entry] = []
         self.functions_converted = 0
         self.awaits_inserted = 0
@@ -211,6 +211,7 @@ class ModuleTransformer(libcst.CSTTransformer):
 
     def on_visit(self, node: libcst.CSTNode) -> bool:
         """Tell the hooks of a node."""
+        self.context.imports.here = node
         for visit in self._visit.get(type(node).__name__, ()):
             visit(node)
         self.context.parents.append(node)
@@ -218,8 +219,12 @@ class ModuleTransformer(libcst.CSTTransformer):
 
     def on_leave(self, original_node: libcst.CSTNode, updated_node: libcst.CSTNode) -> Left:
         """Give a node to each hook in turn."""
-        self.context.parents.pop()
+        context = self.context
+        context.parents.pop()
+        context.imports.here = original_node
         result: Left = updated_node
+        if isinstance(updated_node, libcst.FunctionDef):
+            result = context.imports.left_function(context.symbols.owners[original_node].scope, updated_node)
         for leave in self._leave.get(type(original_node).__name__, ()):
             if not isinstance(result, libcst.CSTNode):
                 break
@@ -227,7 +232,7 @@ class ModuleTransformer(libcst.CSTTransformer):
             if isinstance(original_node, ONE_FOR_ONE) and not isinstance(result, type(original_node)):
                 raise TypeError(self._refused(leave, original_node))
         if isinstance(original_node, libcst.Import | libcst.ImportFrom):
-            self.context.imports.left(original_node, result)
+            context.imports.left(original_node, result)
         return result
 
     def _refused(self, leave: Callable[..., Left], original: libcst.CSTNode) -> str:

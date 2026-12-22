@@ -1,8 +1,18 @@
 """A module written in a test, with the usual imports, what its analysis says of its code, and its conversion."""
 
+import importlib
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
+from typing import Self
+from unittest.mock import patch
 
+import fastapi  # noqa: F401 - what a converted module imports stays loaded between two of them
+import sqlalchemy.event
+import sqlalchemy.orm  # noqa: F401
 from kwik_migrate.convert.analysis import Analysis, CallSite
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
@@ -92,6 +102,7 @@ def convert_files(tmp_path: Path, files: dict[str, str]) -> Project:
     result = convert(tmp_path, config, manifest)
     for path, source in result.sources.items():
         path.write_bytes(source.encode(result.encodings[path]))
+    assert not any("was not converted" in entry.message for entry in result.entries)
     again = convert(tmp_path, config, manifest)
     assert again.sources == {}
     assert {entry.code for entry in again.entries} <= {entry.code for entry in result.entries}
@@ -105,3 +116,79 @@ def convert_module(tmp_path: Path, source: str, **files: str) -> str:
     """Return the new source of ``app.m``, which has no imports but its own, in a project with other modules."""
     others = {f"src/app/{name}.py": text for name, text in files.items()}
     return convert_files(tmp_path, {"src/app/m.py": source} | others).files["src/app/m.py"]
+
+
+# -- what a converted module runs with -------------------------------------------------------------------------
+
+
+class AsyncStandIn:
+    """What a factory of kwik 2.0 gives: a session that is awaited and entered as an async one, and keeps a log."""
+
+    def __init__(self, *_: object, **__: object) -> None:
+        """Start without any call."""
+        self.log: list[str] = []
+
+    async def commit(self) -> None:
+        """Note the call."""
+        self.log.append("commit")
+
+    async def __aenter__(self) -> Self:
+        """Give the session."""
+        self.log.append("enter")
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        """Note the end."""
+        self.log.append("exit")
+
+
+class SyncStandIn:
+    """What a factory of kwik 1.x gives."""
+
+    def __init__(self, *_: object, **__: object) -> None:
+        """Take anything."""
+
+    def commit(self) -> None:
+        """Do nothing."""
+
+    def __enter__(self) -> Self:
+        """Give the session."""
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        """Do nothing."""
+
+
+class _StandIn(ModuleType):
+    """A module that has every name: sessions for those that start with ``create``, a class for the others."""
+
+    __path__: tuple[str, ...] = ()
+
+    def __getattr__(self, name: str) -> object:
+        """Make a name the first time that it is read."""
+        if name.startswith("__"):
+            raise AttributeError(name)
+        made = AsyncStandIn if name.startswith("create_async") else SyncStandIn
+        value = made if name.startswith("create_") else type(name, (), {"__init__": lambda *_, **__: None})
+        setattr(self, name, value)
+        return value
+
+
+STAND_INS = (
+    *("kwik", "kwik.crud", "kwik.database", "kwik.dependencies", "kwik.new", "kwik.old"),
+    *("sqlalchemy.ext.asyncio", "vendor"),
+)
+"""The last but one needs a library that the tool has no use for."""
+
+
+@contextmanager
+def imported(root: Path, name: str = "app.m") -> Iterator[ModuleType]:
+    """Import a module of the project at ``root`` as Python does, with stand-ins for kwik and others while it runs."""
+    stand_ins = {one: _StandIn(one) for one in STAND_INS}
+    for one, module in stand_ins.items():
+        package, _, last = one.rpartition(".")
+        if package in stand_ins:
+            setattr(stand_ins[package], last, module)
+    with patch.dict(sys.modules, stand_ins), patch.object(sys, "path", [str(root / "src"), *sys.path]):
+        importlib.invalidate_caches()
+        yield importlib.import_module(name)

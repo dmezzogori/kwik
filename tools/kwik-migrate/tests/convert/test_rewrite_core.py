@@ -257,6 +257,28 @@ WITHS = [
             "            async_session_scope(session=db) as b\n        ):\n            await b.scalar(a)"
         ),
     ),
+    (
+        (
+            "with (  # all\n        # the file\n        lock() as a,  # sync\n        # the session\n"
+            "        session_scope(session=db) as b,  # async\n        # the last\n        lock(b),\n"
+            "        # end\n    ):\n"
+            "        b.scalar(a)"
+        ),
+        (
+            "with (  # all\n        # the file\n        lock() as a,  # sync\n    ):\n        async with (\n"
+            "            # the session\n            async_session_scope(session=db) as b,  # async\n        ):\n"
+            "            with (\n                # the last\n                lock(b),\n"
+            "                # end\n            ):\n"
+            "                await b.scalar(a)"
+        ),
+    ),
+    (
+        "with (lock() as a,\n        # the session\n        session_scope(session=db) as b):\n        b.scalar(a)",
+        (
+            "with (lock() as a):\n        async with (\n            # the session\n"
+            "            async_session_scope(session=db) as b):\n            await b.scalar(a)"
+        ),
+    ),
     # what is entered is a session that a coroutine gives
     ("with opened(db) as b:\n        b.scalar(1)", "async with await opened(db) as b:\n        await b.scalar(1)"),
     ("with opened(db)as b:\n        b.scalar(1)", "async with (await opened(db))as b:\n        await b.scalar(1)"),
@@ -351,3 +373,74 @@ def test_loops(tmp_path: Path, call: str, expected: str) -> None:
     changed = convert_module(tmp_path, f"{header}def f(ctx):\n    y = {call}\n    return y\n{footer}")
     comment = "# all\n    " if "# all" in call else ""
     assert changed.partition("async def f(ctx):\n    ")[2].startswith(f"{comment}y = {expected}\n    return y\n")
+
+
+THREAD = "await asyncio.to_thread(load,  # {}\n                                ctx)"
+COMMENTS = [
+    # the header of a compound statement has them above it, and not in its body
+    ("for y in {one}: print(y)", "# one\n    for y in await load(ctx): print(y)"),
+    ("if {one}:\n        print(1)", "# one\n    if await load(ctx):\n        print(1)"),
+    (
+        "if ctx:\n        print(1)\n    elif {one}:\n        print(2)",
+        "if ctx:\n        print(1)\n    # one\n    elif await load(ctx):\n        print(2)",
+    ),
+    (
+        "while {one}:\n        # in\n        {two}",
+        "# one\n    while await load(ctx):\n        # in\n        # two\n        await load(ctx)",
+    ),
+    ("async with make({one}) as y:\n        pass", "# one\n    async with make(await load(ctx)) as y:\n        pass"),
+    (
+        "match {one}:\n        case 1 if {two}:\n            pass",
+        "# one\n    # two\n    match await load(ctx):\n        case 1 if await load(ctx):\n            pass",
+    ),
+    (
+        "try:\n        {one}\n    finally:\n        {two}",
+        "try:\n        # one\n        await load(ctx)\n    finally:\n        # two\n        await load(ctx)",
+    ),
+    (
+        "if ctx: y = {one}\n    else: y = {two}",
+        "# one\n    # two\n    if ctx: y = await load(ctx)\n    else: y = await load(ctx)",
+    ),
+    # decorators, defaults and bases, with what is above them already
+    ("# deco\n    @make({one})\n    def g(): ...", "# deco\n    # one\n    @make(await load(ctx))\n    def g(): ..."),
+    ("def g(y={one}):\n        return y", "# one\n    def g(y=await load(ctx)):\n        return y"),
+    ("class A(make({one})):\n        y = 1", "# one\n    class A(make(await load(ctx))):\n        y = 1"),
+    # the last statement of its block, and one call in another
+    ("if ctx:\n        return {one}", "if ctx:\n        # one\n        return await load(ctx)"),
+    ("y = await asyncio.to_thread(load, {one})", "# one\n    y = await load(await load(ctx))"),
+    (
+        "y = await asyncio.to_thread(load,  # two\n        {one})  # one",
+        "# one\n    # two\n    y = await load(await load(ctx))  # one",
+    ),
+    (
+        "y = await asyncio.to_thread(load,  # same\n        [1,  # same\n         2])",
+        "# same\n    y = await load([1,  # same\n         2])",
+    ),
+]
+
+
+@pytest.mark.parametrize(("code", "expected"), COMMENTS)
+def test_the_comments_of_a_call_that_is_replaced(tmp_path: Path, code: str, expected: str) -> None:
+    """They go above the statement that has the call, each once."""
+    source = code.format(one=THREAD.format("one"), two=THREAD.format("two"))
+    header = f"import asyncio\nfrom vendor import make\n{USERS}print(asyncio)\ndef load(ctx):\n    return {GET}\n"
+    changed = convert_module(tmp_path, f"{header}async def f(ctx):\n    {source}\nclass B:\n    x = 1\n")
+    assert changed.partition("async def f(ctx):\n    ")[2] == f"{expected}\nclass B:\n    x = 1\n"
+    compile(changed, "m", "exec")
+
+
+def test_the_comments_of_a_result_that_loses_an_argument(tmp_path: Path) -> None:
+    """Each stays with its argument; that of the one that goes is above the function."""
+    header = (
+        "from collections.abc import Generator\nfrom fastapi import Depends\nfrom sqlalchemy.orm import Session\n"
+        "from app.db import make\n"
+    )
+    source = (
+        "# gives one\ndef g(s: Session) -> Generator[  # all\n    # the item\n    Session,  # one\n    None,  # sent\n"
+        "    None,  # returned\n]:\n    yield s\n    s.close()\ndef h(s=Depends(g)): ...\n"
+    )
+    changed = convert_module(tmp_path, header + source, db="make = 1\n")
+    assert changed.partition("import make\n")[2] == (
+        "# gives one\n# returned\nasync def g(s: AsyncSession) -> AsyncGenerator[  # all\n    # the item\n"
+        "    AsyncSession,  # one\n    None,  # sent\n]:\n    yield s\n    await s.close()\ndef h(s=Depends(g)): ...\n"
+    )

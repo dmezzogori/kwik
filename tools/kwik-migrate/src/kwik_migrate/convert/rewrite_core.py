@@ -9,6 +9,7 @@ One edit shows in what the code does: ``f"{load()=}"`` prints the text of its ex
 
 from __future__ import annotations
 
+from collections import Counter
 from itertools import groupby
 from operator import itemgetter
 from typing import TYPE_CHECKING, cast
@@ -17,11 +18,11 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.annotations import RETURN
+from kwik_migrate.convert.brackets import NO_SPACE, Listed
 from kwik_migrate.convert.calls import CallGraph
 from kwik_migrate.convert.codes import entry
-from kwik_migrate.convert.import_blocks import without_comments
 from kwik_migrate.convert.inference import argument, without_subscript
-from kwik_migrate.convert.mentions import is_read
+from kwik_migrate.convert.mentions import NameReader
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.scopes import Imported
 from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.scopes import Scope
+    from kwik_migrate.convert.symbols import SymbolIndex
     from kwik_migrate.convert.transform import ModuleContext
     from kwik_migrate.report import Entry
 
@@ -42,7 +44,6 @@ if TYPE_CHECKING:
     """Returns what takes the place of an expression, given what the edits inside it have made of it."""
     Edits = dict[libcst.CSTNode, Edit]
 
-NO_SPACE = libcst.SimpleWhitespace("")
 YIELDED_AND_SENT = 2
 """How many arguments ``AsyncGenerator`` has: it returns nothing."""
 
@@ -55,12 +56,18 @@ class CoreRewrites(Hook):
         super().__init__(context)
         self._edits: Edits = {}
         """What is known of an expression before it is visited: names that are replaced, for the most part."""
-        self._comments: list[libcst.Comment] = []
-        """The comments in the calls that were replaced, for the line above."""
+        self._comments: dict[libcst.CSTNode, list[libcst.Comment]] = {}
+        """The comments of what was replaced in each original statement, for the lines above it."""
+        self._noted: set[libcst.Comment] = set()
+        """All of them."""
         self._elsewhere = frozenset(context.analysis.retyped_elsewhere)
         symbols = context.manifest.symbols
         self._renamed = {name: symbol for name, symbol in symbols.items() if symbol.fate == "renamed"}
         context.imports.renamed = {name: symbol.replacement for name, symbol in self._renamed.items()}
+        self._read = _Read(context.symbols)
+        """The names that the code uses, when one of them may have another name."""
+        if self._renamed:
+            context.module.wrapper.module.visit(self._read)
 
     # -- functions ---------------------------------------------------------------------------------------------
 
@@ -83,6 +90,7 @@ class CoreRewrites(Hook):
 
     def leave_FunctionDef(self, original: libcst.FunctionDef, updated: libcst.FunctionDef) -> libcst.FunctionDef:
         """Make a function a coroutine, or a generator an async one."""
+        updated = self._commented(original, updated)
         if self._info(original).name not in self.context.analysis.to_async:
             return updated
         self.context.functions_converted += 1
@@ -134,7 +142,7 @@ class CoreRewrites(Hook):
         if of_generator:
             form = without_subscript(annotation)
             if new := names.ASYNC_ITERATORS.get(symbols.resolve(form, scope) or ""):
-                edits[annotation] = _without_result
+                edits[annotation] = self._without_result
                 edits[form] = self._replacing(form, new, scope)
         for name in type_names(annotation, scope, symbols) if retypes else ():
             if isinstance(name, libcst.SimpleString):
@@ -142,6 +150,20 @@ class CoreRewrites(Hook):
             elif new := names.ASYNC_CLASSES.get(symbols.resolve(name, scope) or ""):
                 edits[name] = self._replacing(name, new, scope)
         return edits
+
+    def _without_result(self, updated: libcst.BaseExpression) -> libcst.BaseExpression:
+        """Return ``Generator[item, sent, result]`` without the result, and any other iterator as it is."""
+        if not isinstance(updated, libcst.Subscript) or len(updated.slice) <= YIELDED_AND_SENT:
+            return updated
+        items = Listed.of(updated.slice, updated.lbracket, updated.rbracket)
+        arguments, comments = items.without(YIELDED_AND_SENT)
+        self._note(comments)
+        written, opening, closing = arguments.written()
+        return updated.with_changes(
+            slice=written,
+            lbracket=updated.lbracket.with_changes(whitespace_after=opening),
+            rbracket=updated.rbracket.with_changes(whitespace_before=closing),
+        )
 
     # -- names -------------------------------------------------------------------------------------------------
 
@@ -171,7 +193,7 @@ class CoreRewrites(Hook):
     def _renamed_or_edited(
         self, original: libcst.BaseExpression, updated: libcst.BaseExpression
     ) -> libcst.BaseExpression:
-        if original in self._edits or not self._renamed or not is_read(original, self.context.parents[-1]):
+        if original in self._edits or original not in self._read.found:
             return self._edited(original, updated)
         scope, symbols = self.context.scope, self.context.symbols
         symbol = self._renamed.get(symbols.resolve(original, scope) or "")
@@ -213,23 +235,36 @@ class CoreRewrites(Hook):
         offload = self.context.symbols.resolve(original.func, self.context.scope) or ""
         return names.THREAD_ONLY_KEYWORDS.get(offload, frozenset())
 
+    # -- comments ----------------------------------------------------------------------------------------------
+
     def _keeping_comments[Node: libcst.BaseExpression](self, original: libcst.CSTNode, new: Node) -> Node:
         """Return ``new``, and note the comments that it no longer has."""
-        kept = {comment.value for comment in _comments_in(new)}
-        self._comments += [comment for comment in _comments_in(original) if comment.value not in kept]
+        kept = Counter(comment.value for comment in _comments_in(new))
+        lost = []
+        for comment in _comments_in(original):
+            if kept[comment.value]:
+                kept[comment.value] -= 1
+            elif comment not in self._noted:
+                lost.append(comment)
+        self._note(lost)
         return new
 
-    def leave_SimpleStatementLine(
-        self,
-        original: libcst.SimpleStatementLine,  # noqa: ARG002
-        updated: libcst.SimpleStatementLine,
-    ) -> libcst.SimpleStatementLine:
-        """Put the comments of the calls that were replaced above the line."""
-        if not self._comments:
+    def _note(self, comments: Sequence[libcst.Comment]) -> None:
+        """Keep the comments of what is replaced for the statement that has it, simple or compound."""
+        around = next(node for node in reversed(self.context.parents) if isinstance(node, libcst.BaseStatement))
+        self._comments.setdefault(around, []).extend(comments)
+        self._noted.update(comments)
+
+    def _commented[Node: libcst.BaseStatement](self, original: Node, updated: Node) -> Node:
+        """Put the comments of what was replaced in a statement above it."""
+        comments = self._comments.pop(original, ())
+        if not comments:
             return updated
-        lines = [libcst.EmptyLine(comment=comment) for comment in self._comments]
-        self._comments = []
-        return updated.with_changes(leading_lines=[*updated.leading_lines, *lines])
+        lines = [libcst.EmptyLine(comment=comment) for comment in comments]
+        return updated.with_changes(leading_lines=[*updated.leading_lines, *lines])  # type: ignore[attr-defined]
+
+    leave_SimpleStatementLine = leave_If = leave_For = leave_While = leave_Match = _commented  # noqa: N815
+    leave_Try = leave_TryStar = leave_ClassDef = _commented  # noqa: N815
 
     # -- with --------------------------------------------------------------------------------------------------
 
@@ -240,23 +275,34 @@ class CoreRewrites(Hook):
         When only some of the items are async, each run of items of one kind gets a ``with`` of its own, inside the one
         before it, so that an item still sees the names of those before.
         """
+        updated = self._commented(original, updated)
         kinds = [self.context.is_entered(item) for item in original.items]
         if not any(kinds):
             return updated
-        items = zip(kinds, updated.items, strict=True)
-        groups = [(kind, [item for _, item in group]) for kind, group in groupby(items, key=itemgetter(0))]
-        if len(groups) == 1:
+        places = [(kind, [place for place, _ in group]) for kind, group in groupby(enumerate(kinds), itemgetter(1))]
+        if len(places) == 1:
             return updated.with_changes(asynchronous=libcst.Asynchronous())
-        last = len(groups) - 1
+        items = Listed.of(updated.items, updated.lpar, updated.rpar)
         parts = [
-            _with_parts(updated, own, is_first=place == 0, is_last=place == last)
+            _with_items(updated, items.part(own[0], own[-1] + 1))
             | {"asynchronous": libcst.Asynchronous() if is_async else None}
-            for place, (is_async, own) in enumerate(groups)
+            for is_async, own in places
         ]
         body: libcst.BaseSuite = updated.body
-        for own in reversed(parts[1:]):
-            body = libcst.IndentedBlock([libcst.With(**own, body=body)])
+        for part in reversed(parts[1:]):
+            body = libcst.IndentedBlock([libcst.With(**part, body=body)])
         return updated.with_changes(**parts[0], body=body)
+
+
+class _Read(NameReader):
+    """Finds the names that the code uses."""
+
+    def __init__(self, symbols: SymbolIndex) -> None:
+        super().__init__(symbols)
+        self.found: set[libcst.CSTNode] = set()
+
+    def read(self, node: libcst.Name | libcst.Attribute) -> None:
+        self.found.add(node)
 
 
 class _Editor(libcst.CSTTransformer):
@@ -279,14 +325,6 @@ def _in_quotes(node: libcst.SimpleString, parsed: libcst.BaseExpression, edits: 
         return updated.with_changes(value=f"{node.prefix}{node.quote}{code}{node.quote}")
 
     return edit
-
-
-def _without_result(updated: libcst.BaseExpression) -> libcst.BaseExpression:
-    """Return ``Generator[item, sent, result]`` without the result, and any other iterator as it is."""
-    if not isinstance(updated, libcst.Subscript) or len(updated.slice) <= YIELDED_AND_SENT:
-        return updated
-    item, sent, *_ = updated.slice
-    return updated.with_changes(slice=[item, sent.with_changes(comma=libcst.MaybeSentinel.DEFAULT)])
 
 
 def _with_options_first(updated: libcst.Call) -> libcst.Call:
@@ -348,33 +386,13 @@ def _on_one_line(args: Sequence[libcst.Arg]) -> list[libcst.Arg]:
 # -- the items of a with ---------------------------------------------------------------------------------------
 
 
-def _with_parts(
-    node: libcst.With, items: Sequence[libcst.WithItem], *, is_first: bool, is_last: bool
-) -> dict[str, object]:
-    """Return the items and parentheses of one of the statements that a ``with`` is split into; no comment is twice."""
-    lpar, rpar = node.lpar, node.rpar
-    if not isinstance(lpar, libcst.LeftParen) or not isinstance(rpar, libcst.RightParen):
-        *others, last = items
-        return {"items": [*others, last.with_changes(comma=libcst.MaybeSentinel.DEFAULT)]}
-    if not is_first:
-        lpar = lpar.with_changes(whitespace_after=without_comments(lpar.whitespace_after))
-    if not is_last:
-        *others, last = items
-        items = [*others, last.with_changes(comma=_last_comma(last.comma, rpar.whitespace_before))]
-        rpar = libcst.RightParen()
-    return {"items": items, "lpar": lpar, "rpar": rpar}
-
-
-def _last_comma(
-    comma: libcst.Comma | libcst.MaybeSentinel, end: libcst.BaseParenthesizableWhitespace
-) -> libcst.Comma | libcst.MaybeSentinel:
-    """Return the comma after the last item before a parenthesis: none on one line, else with ``end`` as its indent."""
-    space = comma.whitespace_after if isinstance(comma, libcst.Comma) else None
-    if not isinstance(space, libcst.ParenthesizedWhitespace) or not isinstance(comma, libcst.Comma):
-        return libcst.MaybeSentinel.DEFAULT
-    if isinstance(end, libcst.ParenthesizedWhitespace):
-        space = space.with_changes(indent=end.indent, last_line=end.last_line)
-    return comma.with_changes(whitespace_after=space)
+def _with_items(node: libcst.With, items: Listed[libcst.WithItem]) -> dict[str, object]:
+    """Return the items and parentheses of one of the statements that a ``with`` is split into."""
+    written, opening, closing = items.written()
+    if not isinstance(node.lpar, libcst.LeftParen) or not isinstance(node.rpar, libcst.RightParen):
+        return {"items": written}
+    lpar, rpar = node.lpar.with_changes(whitespace_after=opening), node.rpar.with_changes(whitespace_before=closing)
+    return {"items": written, "lpar": lpar, "rpar": rpar}
 
 
 # -- what is reported ------------------------------------------------------------------------------------------
