@@ -21,7 +21,7 @@ from kwik_migrate.convert.tables import Tables, parameter_of
 from kwik_migrate.convert.wrappers import calls_function, calls_of, without_await
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.calls import CallGraph, ValueReference
@@ -153,6 +153,17 @@ class References:
         while call is not None and self._symbols.resolve(call.func, scope) == names.PARTIAL:
             node, call = call, self._graph.code.receivers.get(call)
         return None if call is None else self._given(call, node, scope)
+
+    def receiving(self, reference: ValueReference) -> Iterator[tuple[RawFunction, str]]:
+        """Yield the functions of the project that are given one, each with the parameter that it is certain to be."""
+        scope, node, call = self._scope(reference), reference.node, reference.call
+        while call is not None and self._symbols.resolve(call.func, scope) == names.PARTIAL:
+            node, call = call, self._graph.code.receivers.get(call)
+        for receiver in () if call is None else self._receivers(call.func, scope):
+            is_bound = self._is_bound(receiver, call.func, scope)  # type: ignore[union-attr]
+            parameter = parameter_of(receiver, call, node, is_bound=is_bound)  # type: ignore[arg-type]
+            if parameter is not None:
+                yield receiver, parameter
 
     def _given(self, call: libcst.Call, node: libcst.BaseExpression, scope: Scope) -> Given | None:
         """Return what the function of the project that ``call`` runs does with ``node``, one of its arguments."""

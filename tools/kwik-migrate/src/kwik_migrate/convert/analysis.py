@@ -86,6 +86,7 @@ from kwik_migrate.convert.flow import Flow, Transactions
 from kwik_migrate.convert.held_managers import HeldManagers
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.listeners import Listeners
+from kwik_migrate.convert.out_of_sight import OutOfSight
 from kwik_migrate.convert.registries import Registries
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, TEST
@@ -243,6 +244,11 @@ class Analysis:
     """The classes that store auth sessions."""
     uncalled: tuple[str, ...]
     """The converted functions that nothing in sight calls, names or registers: scripts, or code without a use."""
+    out_of_sight: dict[str, str]
+    """
+    The functions that stay sync, use a session that they are given, and may be given an async one by code that is not
+    in sight, each with the place that gives one away: the end of a sentence for ``CV021``.
+    """
     blocked: tuple[Blocked, ...]
     """What is not awaited although it is a coroutine, in the order of the source."""
     entries: tuple[Entry, ...]
@@ -397,6 +403,7 @@ def _analyse(facts: Facts) -> Analysis:
     outcome.place_sync_tests_of_factories()
     outcome.place_tests_of_sync_code()
     outcome.place_entry_points()
+    outcome.place_parameters()
     annotations = outcome.annotations()
     outcome.place_models(annotations)
     outcome.place_handlers(annotations)
@@ -428,6 +435,7 @@ def _analyse(facts: Facts) -> Analysis:
         tasks=facts.tasks,
         stores=facts.stores,
         uncalled=outcome.uncalled(),
+        out_of_sight=outcome.out_of_sight(),
         blocked=blocked,
         entries=entries,
         facts=facts,
@@ -478,6 +486,7 @@ class _Outcome:
         self.stale: set[CallSite] = set()
         """The factories that stay sync, and that a caller gives an engine or session which becomes async."""
         self._rewrite_stale()
+        self.unseen = OutOfSight(facts, self.rewritten, self._runs_async)
         self.sharing = {
             name: min(places, key=lambda place: place.site)
             for name, found in facts.shares.items()
@@ -1372,6 +1381,24 @@ class _Outcome:
         scope = symbols.scope_named(reference.holder, reference.module)
         return call is not None and symbols.resolve(call.func, scope) in names.ONLY_LOOKED_AT
 
+    def place_parameters(self) -> None:
+        """Record the calls of parameters that are given an async session and that nothing awaits."""
+        for site, parameter in self.unseen.parameters():
+            place, reason = _at(self.facts, site), findings.CALLS_WITH_ASYNC.format(parameter)
+            blocked = Blocked(place, parameter, site.caller, "CV011", reason, fix=findings.MAKE_IT_ASYNC)
+            self._record(blocked, ("parameter", place))
+
+    def out_of_sight(self) -> dict[str, str]:
+        """Return the functions that stay sync and may be given an async session, each with the reason."""
+        facts = self.facts
+        settled = self.converted | facts.asynchronous | self.final.running | facts.pinned.keys() | facts.apart
+        return self.unseen.reasons(
+            name for name in sorted(facts.with_sessions.keys() - settled) if self._is_given(name)
+        )
+
+    def _is_given(self, name: str) -> bool:
+        return name in self.facts.symbols.functions and self.facts.uses_given_session(name)
+
     def _place_registered(self) -> set[str]:
         """Record the functions that decorators keep or give away, with one finding for each place, and return them."""
         facts, found = self.facts, set()
@@ -1379,7 +1406,8 @@ class _Outcome:
         for name in filter(self._is_unrooted, sorted(self.converted)):
             if (place := registries.place_of(name)) is not None:
                 site = CallSite(place.scope.module, *astuple(facts.symbols.span_of(place.scope.module, place.node)))
-                self._record(Blocked(site, name, place.scope.name, "CV011", findings.REGISTERED), ("registry", site))
+                reason = findings.REGISTERED.format(place.scope.name, "it")
+                self._record(Blocked(site, name, place.scope.name, "CV011", reason), ("registry", site))
                 found.add(name)
         return found
 
@@ -1787,7 +1815,7 @@ class _Outcome:
         return {
             blocked.holder
             for blocked, key in self.blocked.values()
-            if blocked.cause is None and key[0] not in {"lost", "registry", "table", "value"}
+            if blocked.cause is None and key[0] not in {"lost", "parameter", "registry", "table", "value"}
         }
 
     def _to_edit_before(self) -> set[str]:

@@ -320,17 +320,16 @@ class Tables:
         elif classes := self._classes_made(holders):
             for one in sorted(classes):
                 found |= self._solver.solve((one, name), partial(self._of_objects, one, name))
-        elif name in self._read_as and self._is_unknown(node, scope):
+        elif name in self._read_as and node not in self._named and self.is_unknown(node.value, scope):
             self._unknown[node] = scope
             found |= {Thing(node, scope)}
         return found | _all(map(self._bound, bindings))
 
-    def _is_unknown(self, node: libcst.Attribute, scope: Scope) -> bool:
-        """Tell whether nothing says what an attribute is read of: it is no module or class either."""
-        holder = self._symbols.resolve(node.value, scope)
-        is_object = holder is None or bool(self._symbols.variable_bindings(holder))
-        is_open = is_object and node not in self._named and self._symbols.type_of(node.value, scope) is None
-        return is_open and not self._is_foreign(node.value, scope)
+    def is_unknown(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether nothing says what an object is: it is no module or class either."""
+        name = self._symbols.resolve(node, scope)
+        is_object = name is None or bool(self._symbols.variable_bindings(name))
+        return is_object and self._symbols.type_of(node, scope) is None and not self._is_foreign(node, scope)
 
     def _is_foreign(self, node: libcst.BaseExpression, scope: Scope) -> bool:
         """

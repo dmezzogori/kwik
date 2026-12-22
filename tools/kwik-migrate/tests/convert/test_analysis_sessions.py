@@ -539,6 +539,29 @@ def test_an_untyped_function_that_is_passed_on_with_a_session(tmp_path: Path, us
     assert a.blocked == ()
 
 
+COMMITTING = (
+    "def committing(fn):\n    def wrapper(session: Session):\n        found = fn(session)\n        session.commit()\n"
+    "        return found\n    return wrapper\n"
+)
+GIVING_BACK = "def back(fn):\n    def wrapper(*args):\n        return fn(*args)\n    return wrapper\n"
+
+
+@pytest.mark.parametrize(
+    ("decorator", "names_"),
+    [
+        (f"{COMMITTING}@committing\n", ["session.commit()", "session.scalar(1)"]),
+        (f"{GIVING_BACK}@back\n", ["session.scalar(1)"]),
+        ("@wrap\n", ["session.scalar(1)"]),
+        ("", ["session.scalar(1)"]),
+    ],
+)
+def test_a_decorated_function_that_is_given_to_map(tmp_path: Path, decorator: str, names_: list[str]) -> None:
+    """What it does with the session is no coroutine that anything awaits, and neither is what its wrapper does."""
+    a = source_analysis(tmp_path, f"{decorator}{READ}{ROUTE}return sum(map(read, [session]))\n")
+    assert blocked(a) == [(name, "CV030") for name in names_]
+    assert (names(a), codes(a)) == (set(), [])
+
+
 @pytest.mark.parametrize(
     ("source", "use"),
     [

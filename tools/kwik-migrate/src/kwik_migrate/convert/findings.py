@@ -140,6 +140,10 @@ AWAIT_GIVEN = "await it in `{}`, or give it a function that stays sync"
 AWAIT_ATTRIBUTE = "await what is called from there, or put a function that stays sync in its place"
 AWAIT_TABLE = "await what is called from the table, and add its functions to `async_roots`"
 AWAIT_LOST = "leave it if it is awaited or run from there, and await the call if its result is needed"
+MAY_BE_GIVEN = "`{}` gives an async session to what may be this function, or may call it, in line {}{}"
+GIVEN_BY_DECORATOR = "a decorator gives it to other code in line {}{}, which may call it with an async session"
+CALLS_WITH_ASYNC = "gives an async session to its parameter `{}`, and does not await it"
+MAKE_IT_ASYNC = "make what is given there `async def`, and await the call"
 REGISTERED = "a decorator keeps {1}, or gives {1} to other code, in `{0}`: what calls {1} from there must await {1}"
 AWAIT_REGISTERED = "await what is called from there, and add what the decorator is written on to `async_roots`"
 AWAIT_CLOSURE = "await what a call of the function that `{}` gives returns"
@@ -297,6 +301,8 @@ class Findings:
                 return self._entry("CV011", *place, message, first.fix or "")
             case "table":
                 return self._table(subject[0], items)  # type: ignore[index]
+            case "parameter":
+                return self._entry("CV011", *place, f"`{first.holder}` {first.reason}", first.fix or "")
             case "registry":
                 return self._registered(items)
             case "lost":

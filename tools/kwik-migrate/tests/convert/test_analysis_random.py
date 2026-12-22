@@ -1661,7 +1661,8 @@ def check_entries(first: Analysis, result: ConvertResult, second: Analysis, last
     What was left may have another code then, or be reported at a function that leads to it, since the code around it is
     async: it is the same use of the same coroutine, or a call of a function that has one. The body of a task that was
     split has another name. A hook leaves to the analysis what that reports, and may be the one that reports it in the
-    second run. Of a function that nothing in sight runs, it only knows then that the session is an async one.
+    second run. Of a function that nothing in sight runs, it only knows then that the session is an async one. A
+    function that stays sync, and that had an entry for something in it, may be reported as a whole.
     """
     now = names_after(first)
     known = {(entry.code, now(entry.message.split("`")[1])) for entry in result.entries}
@@ -1670,6 +1671,8 @@ def check_entries(first: Analysis, result: ConvertResult, second: Analysis, last
     for entry in last.entries:
         holder = entry.message.split("`")[1]
         if entry.severity == "edit" and (entry.code, holder) not in known:
+            if entry.code == "CV021" and holder in holders:
+                continue
             places = {(item.holder, item.target) for item in second.blocked if _covers(entry, item, second)}
             if not places and entry not in second.entries:
                 assert holder in holders or holder not in map(now, first.in_event_loop), entry

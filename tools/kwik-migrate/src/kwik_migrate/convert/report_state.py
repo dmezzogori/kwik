@@ -54,6 +54,8 @@ OWN_SESSION = "give it a sync engine or session of its own: it cannot use one of
 NOTHING_TO_DO = "its session needs no change while it stays sync"
 ADD_ROOT = "add it to `async_roots` when async code runs it"
 ONLY_TASKS = "only tasks of Celery that stay sync lead to it"
+AWAIT_THERE = f"add it to `async_roots`, and await it there, or {OWN_SESSION.partition(':')[0]}"
+"""What to do about a function that may be given an async session: its entry has to be read, and is no question."""
 REMOVE = "remove it, with what uses it"
 
 LAZY = "loads lazily, which an async session cannot do"
@@ -451,9 +453,11 @@ class _Rules:
         ``add`` and the like, or when it only gives a transaction, the function works with either session. A call whose
         coroutine something runs, as in ``bridge.wait(session.flush())``, is one of an async session, and right. A sync
         session that blocks the event loop has a finding of the special rewrites, and so has a method that is missing.
-        A function that SQLAlchemy, or the bridge of kwik, gives the sync session inside an async one is as it has to
-        be, and so is one of the tests that has a sync session. A task of Celery that is not split has rules of its own,
-        with the functions in it and those that only it leads to; one that is split is a coroutine function here.
+        One that code out of sight may give an async session loses what it does with it: its entry is one to correct,
+        and no question. A function that SQLAlchemy, or the bridge of kwik, gives the sync session inside an async one
+        is as it has to be, and so is one of the tests that has a sync session. A task of Celery that is not split has
+        rules of its own, with the functions in it and those that only it leads to; one that is split is a coroutine
+        function here.
 
         Not seen: a function that only makes a session, or passes one on, to code that is reported itself or that is
         not in the project; code of a module or class; engines and connections; a session that nothing in the function
@@ -465,7 +469,7 @@ class _Rules:
         on_async_engine = {
             site.caller
             for site in self._code.calls
-            if self._symbols.type_of(site.node, site.scope) in {names.SESSION, names.SESSIONMAKER}
+            if (self._is_session(made := self._symbols.type_of(site.node, site.scope)) or made == names.SESSIONMAKER)
             and any(self._symbols.type_of(arg.value, site.scope) == names.ASYNC_ENGINE for arg in site.node.args)
         }
         for info, uses in self._kept.items():
@@ -475,7 +479,8 @@ class _Rules:
             if reason == ONLY_TASKS and info.name in self._from_left_tasks and not is_async:
                 continue
             message = f"`{info.name}` stays sync and uses a session, as in `{uses[0].text}`: {reason}"
-            yield self._entry("CV021", info.module, info.span.line, message, fix)
+            found = self._entry("CV021", info.module, info.span.line, message, fix)
+            yield replace(found, severity="edit") if fix == AWAIT_THERE else found
 
     @cached_property
     def _kept(self) -> dict[FunctionInfo, list[_Use]]:
@@ -632,6 +637,8 @@ class _Rules:
             return "its session is a sync one", fix
         if function in self._from_tasks:
             return ONLY_TASKS, fix
+        if (reason := self._analysis.out_of_sight.get(function)) is not None:
+            return reason, AWAIT_THERE
         root = f"{ADD_ROOT}: {NOTHING_TO_DO}" if has_own else f"{ADD_ROOT}, or {OWN_SESSION.partition(':')[0]}"
         return "nothing in sight runs it in the event loop", root
 

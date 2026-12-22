@@ -737,6 +737,7 @@ def second_run(tmp_path: Path, **files: str) -> dict[str, Entry]:
         ("with Session(engine) as session:\n    session.scalar(1)", "CV021"),
         ("given.scalar(1)\nSession(engine).scalar(1)", "CV021"),
         ("sqlalchemy.orm.sessionmaker(engine)().scalar(1)", "CV021"),
+        ("class Own(Session): ...\nwith Own(engine) as session:\n    session.scalar(1)", "CV021"),
     ],
 )
 def test_session_on_an_engine_that_became_async(tmp_path: Path, body: str, of_script: str) -> None:
