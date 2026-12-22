@@ -26,10 +26,15 @@ DEFAULT_BLOCKING_MODULES = (
     "requests",
     "urllib3",
     "httpx.Client",
+    *(f"httpx.{name}" for name in ("delete", "get", "head", "options", "patch", "post", "put", "request", "stream")),
     "redis.Redis",
     "redis.StrictRedis",
     "bcrypt",
     "passlib",
+    *(f"pathlib.Path.{name}" for name in ("open", "read_bytes", "read_text", "write_bytes", "write_text")),
+    "psycopg.connect",
+    "psycopg2",
+    "sqlite3",
 )
 DEFAULT_EXCLUDE = ("alembic/**", "**/alembic/**")
 

@@ -1,5 +1,6 @@
 """Tests for the report of blocking calls that run in the event loop, and of handlers of events that make some."""
 
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -7,21 +8,27 @@ import pytest
 from kwik_migrate.convert.report_blocking import report
 from kwik_migrate.report import Entry
 
+from tests.conftest import write
+
 from .conftest import analyse_, analyse_backwards, project
 from .snippets import KWIK, source_analysis
 
 IMPORTS = (
-    "import bcrypt, httpx, redis, requests, smtplib, socket, subprocess, threading, time, vendor\n"
+    "import bcrypt, httpx, itertools, psycopg, redis, requests, signal, smtplib, socket, sqlite3, subprocess\n"
+    "import threading, time, vendor\nfrom pathlib import Path\n"
     "from fastapi.responses import StreamingResponse\nfrom kwik.concurrency import run_blocking\n"
-    "from kwik.database import after_commit\n"
+    "from kwik.database import after_commit\nimport typing\nfrom typing import Annotated, Any\n"
 )
-KEPT = "import time\ndef job():\n    time.sleep(1)\ndef other():\n    time.sleep(2)\n"
+SHARED = "shared = redis.Redis()\nshared_db = psycopg.connect('x')\n"
+KEPT = "import time\ndef job():\n    time.sleep(1)\nasync def later():\n    time.sleep(2)\n"
 SLOW = "def slow(*args):\n    time.sleep(1)\n"
 A = "async def a(x):\n    "
-WITH_SESSION = (
-    "from sqlalchemy.ext.asyncio import AsyncSession\nasync def a(s: AsyncSession):\n    await s.run_sync({})\n"
-)
+RUNS_SYNC = "from sqlalchemy.ext.asyncio import AsyncSession\nasync def a(s: AsyncSession):\n    await s.run_sync({})\n"
 ON = "@event.listens_for(Session, 'x')\ndef on(s):\n    "
+PROPERTY = (
+    "class C:\n    @property\n    def p(self):\n        return 1\n"
+    "    @p.setter\n    def p(self, v):\n        time.sleep(1)\n"
+)
 ROWS = "def rows():\n    yield open('f')\n"
 CACHE = "class C:\n    r = None\n    def __init__(self):\n        self.r = redis.Redis()\n"
 
@@ -78,7 +85,10 @@ def test_override_that_a_library_calls(tmp_path: Path) -> None:
     [entry] = entries_of(tmp_path, "class H(Hook):\n    def run(self, url):\n        return requests.get(url)\n")
     message = "`requests.get` blocks the event loop: `app.m.H.run`; a library calls `app.m.H.run`"
     assert (entry.code, entry.message) == ("CV070", message)
-    assert (entry.fix or "").startswith("`kwik.bridge.wait(run_blocking(requests.get, ...))` in `app.m.H.run`")
+    assert entry.fix == (
+        "call the library through `await kwik.bridge.call_sync(session, library_call, ...)`, and use "
+        "`kwik.bridge.wait(run_blocking(requests.get, ...))` in `app.m.H.run`, with `kwik.concurrency.run_blocking`"
+    )
 
 
 def test_event_handler(tmp_path: Path) -> None:
@@ -89,7 +99,9 @@ def test_event_handler(tmp_path: Path) -> None:
     assert line_of(entry) == "def on_flush(session, context):"
     assert "`app.m.on_flush` is a handler" in entry.message
     assert entry.message.endswith(f"calls `open` (line {entry.line + 1})")
-    assert "`kwik.database.after_commit(session, fn, ...)`" in (entry.fix or "")
+    assert (entry.fix or "").startswith(
+        "take it out of the handler: `kwik.database.after_commit(session, fn, ...)`, called in async code before the c"
+    )
 
 
 # -- which calls block -----------------------------------------------------------------------------------------
@@ -113,6 +125,19 @@ def test_event_handler(tmp_path: Path) -> None:
         ("socket.gethostname()\n    socket.getaddrinfo(x, 1)", ["socket.getaddrinfo"]),
         ("s = socket.socket()\n    s.settimeout(1)\n    s.connect(x)", ["socket.socket.connect"]),
         ("import urllib.request as u\n    u.urlopen(u.Request(x)).read()", ["urllib.request.urlopen"]),
+        ("httpx.get(x)\n    httpx.Timeout(1)", ["httpx.get"]),
+        ("Path(x).read_text()\n    Path(x).exists()", ["pathlib.Path.read_text"]),
+        ("p = Path(x).resolve().parent / 'f'\n    p.write_bytes(x)", ["pathlib.Path.write_bytes"]),
+        ("psycopg.connect(x)", ["psycopg.connect"]),
+        ("c = shared_db.cursor()\n    c.execute(x)\n    c.fetchall()", ["psycopg.Cursor.execute"]),
+        ("with shared_db.transaction():\n        pass", ["psycopg.Connection.transaction"]),
+        ("psycopg.Connection.connect(x)", ["psycopg.Connection.connect"]),
+        ("await psycopg.AsyncConnection.connect(x)", []),
+        (
+            "import psycopg2.extras as e\n    e.execute_values(x, x, x)\n    e.Json(x)",
+            ["psycopg2.extras.execute_values"],
+        ),
+        ("import anyio\n    anyio.Path(x).read_text()", []),
         # The parts of a name count as a whole, and a definition of the project or a variable has the name otherwise.
         ("import requests_mock\n    requests_mock.get(x)", []),
         ("open = made()\n    open(x)", []),
@@ -127,6 +152,14 @@ def test_event_handler(tmp_path: Path) -> None:
         ("with httpx.Client() as c:\n        c.get(x)", ["httpx.Client.get"]),
         # A local annotation is not evaluated.
         ("y: made(open(x)) = 1", []),
+        ("shared.get_encoder()\n    shared.lock(x)", []),
+        ("with shared.lock(x):\n        pass", ["redis.Redis.lock"]),
+        ("lock = shared.lock(x)\n    with lock:\n        pass", ["redis.Redis.lock"]),
+        ("lock = shared.lock(x)\n    lock.acquire()", ["redis.Redis.lock.acquire"]),
+        ("from passlib.hash import bcrypt as b\n    b.identify(x)\n    b.using(rounds=1)", []),
+        ("from passlib.hash import bcrypt as b\n    b.using(rounds=1).hash(x)", ["passlib.hash.bcrypt.hash"]),
+        ("s = smtplib.SMTP()\n    s.has_extn(x)\n    s.close()", []),
+        ("with httpx.stream('GET', x) as r:\n        r.headers.get(x)", ["httpx.stream"]),
         # One expression that makes a client and uses it is one call.
         ("smtplib.SMTP(x).send_message(x)", ["smtplib.SMTP.send_message"]),
         ("s = smtplib.SMTP(x)\n    s.send_message(x)", ["smtplib.SMTP", "smtplib.SMTP.send_message"]),
@@ -138,7 +171,7 @@ def test_event_handler(tmp_path: Path) -> None:
 )
 def test_calls_that_block(tmp_path: Path, body: str, expected: list[str]) -> None:
     """A call blocks by the name of what it calls, whatever name the module has for it."""
-    assert targets(entries_of(tmp_path, f"shared = redis.Redis()\n{A}{body}\n")) == expected
+    assert targets(entries_of(tmp_path, f"{SHARED}{A}{body}\n")) == expected
 
 
 @pytest.mark.parametrize(
@@ -166,6 +199,14 @@ def test_calls_that_block(tmp_path: Path, body: str, expected: list[str]) -> Non
         "async def b():\n    await a(redis.Redis())\nasync def a(r):\n    r.get(1)\n",
         "def f() -> redis.Redis:\n    return made()\nasync def b():\n    await a(f())\nasync def a(r):\n    r.get(1)\n",
         "from app.clients import r\n" + A + "r.get(x)\n",
+        "def dep():\n    return redis.Redis()\nasync def a(r: Annotated[object, Depends(dep)]):\n    r.get(1)\n",
+        "def dep():\n    return redis.Redis()\nR = Annotated[Any, Depends(dep)]\nasync def a(r: R):\n    r.get(1)\n",
+        (
+            "class P(typing.Protocol):\n    def get(self): ...\ndef dep() -> P:\n    return redis.Redis()\n"
+            "async def a(r: P = Depends(dep)):\n    r.get(1)\n"
+        ),
+        # A value may be made from itself.
+        A + "r = x\n    r = r or redis.Redis()\n    r.get(1)\n",
     ],
 )
 def test_client_wherever_it_was_made(tmp_path: Path, source: str) -> None:
@@ -180,9 +221,11 @@ def test_client_wherever_it_was_made(tmp_path: Path, source: str) -> None:
         "class Other:\n    def get(self, x):\n        return x\nasync def a(o: Other):\n    o.get(1)\n",
         "async def a(o, d: dict):\n    o.get(1)\n    d.get(1)\n",
         "class C(redis.Redis):\n    def get(self, x):\n        return x\nasync def a(c: C):\n    c.get(1)\n",
+        "class C(redis.Redis):\n    def get(self, x):\n        return x\nasync def a(c=Depends(C)):\n    c.get(1)\n",
         "import redis.asyncio as r\ndef dep():\n    return r.Redis()\nasync def a(c=Depends(dep)):\n    c.get(1)\n",
         "def init(app):\n    app.state.r = redis.Redis()\nasync def a(request):\n    request.app.state.other.get(1)\n",
         "def init(app):\n    app.state.r = redis.Redis()\nasync def a(other):\n    other.r.get(1)\n",
+        "def init(app):\n    app.other.r = redis.Redis()\nasync def a(request):\n    request.app.state.r.get(1)\n",
         "r = redis.Redis()\nasync def a(rs):\n    return [r.get(1) for r in rs]\n",
     ],
 )
@@ -218,7 +261,8 @@ def test_method_that_only_has_the_same_name(tmp_path: Path, source: str) -> None
         ("await run_blocking(crunch, x)", []),
         # A name that is given to say more than the default does for its module.
         ("socket.gethostname()", ["socket.gethostname"]),
-        ("httpx.get(x)\n    httpx.Timeout(1)", ["httpx.get"]),
+        ("httpx.Timeout(1)\n    httpx.Limits(1)", []),
+        ("vendor.fetch(x).headers.get(1)\n    shared.headers.update(x)", ["vendor.fetch"]),
     ],
 )
 def test_modules_of_the_configuration(tmp_path: Path, body: str, expected: list[str]) -> None:
@@ -254,6 +298,8 @@ def test_modules_of_the_configuration(tmp_path: Path, body: str, expected: list[
         ("@router.get('/')\ndef route():\n    time.sleep(1)\nasync def a():\n    route()\n", ["a -> route"]),
         # A function that ``keep_sync`` keeps runs where it is called.
         ("from app.kept import job\n" + A + "job()\n", ["a -> app.kept.job"]),
+        # An ``async def`` of such a module is no start; what async code calls in it is followed.
+        ("from app.kept import later\n" + A + "await later()\n", ["a -> app.kept.later"]),
         # The shortest chain, the first by name.
         (SLOW + "def c():\n    slow()\ndef b():\n    slow()\n" + A + "c(); b()\n", ["a -> b -> slow"]),
         (SLOW + "def b():\n    slow()\n" + A + "b()\nasync def z():\n    slow()\n", ["z -> slow"]),
@@ -279,7 +325,23 @@ def test_modules_of_the_configuration(tmp_path: Path, body: str, expected: list[
         (A + "x.add_task(lambda: time.sleep(1))\n", []),
         (A + "await run_blocking(list, (requests.get(u) for u in x))\n", []),
         (A + "await run_blocking(print, requests.get(x))\n", ["a"]),
-        (A + "made(lambda: time.sleep(1))\n", ["a"]),
+        (SLOW + A + "x.run_in_executor(None, slow)\n    x.run_in_executor(None, lambda: slow())\n", []),
+        # A lambda runs where what calls it is known to run it.
+        (
+            A + "made(lambda: time.sleep(1))\n    x.append(lambda: time.sleep(1))\n    return lambda: time.sleep(1)\n",
+            [],
+        ),
+        (SLOW + A + "made(lambda: slow())\n", []),
+        (A + "f = lambda: time.sleep(1)\n    f()\n", ["a"]),
+        (A + "sorted(x, key=lambda y: time.sleep(1))\n", ["a"]),
+        (A + "made(time.sleep(1) for _ in x)\n", ["a"]),
+        (A + "f = lambda: time.sleep(1)\n    await run_blocking(f)\n    f()\n", ["a"]),
+        (A + "sorted(x, key=lambda y: map(requests.get, y))\n", ["a"]),
+        # So does a function of a library that is given by name.
+        (A + "map(requests.get, x)\n    sorted(x, key=partial(socket.gethostbyname))\n", ["a", "a"]),
+        (A + "made(requests.get)\n    await run_blocking(requests.get, x)\n    x.submit(requests.get)\n", []),
+        # What runs at the exit, or when an object goes, is not in the loop.
+        (SLOW + A + "import atexit, weakref\n    atexit.register(slow)\n    weakref.finalize(x, lambda: slow())\n", []),
         # A plain generator that a response or a thread reads.
         (ROWS + A + "return StreamingResponse(rows())\n", []),
         (ROWS + A + "r = rows()\n    return StreamingResponse(content=r)\n", []),
@@ -289,10 +351,12 @@ def test_modules_of_the_configuration(tmp_path: Path, body: str, expected: list[
         # One of two definitions.
         ("if made():\n    async def a():\n        time.sleep(1)\nelse:\n    def a():\n        time.sleep(1)\n", ["a"]),
         # ``run_sync`` runs its function in the event loop.
-        (SLOW + WITH_SESSION.format("slow"), ["a -> slow"]),
-        (WITH_SESSION.format("lambda s: open('f')"), ["a"]),
+        (SLOW + RUNS_SYNC.format("slow"), ["a -> slow"]),
+        (RUNS_SYNC.format("lambda s: open('f')"), ["a"]),
+        (PROPERTY + "async def a(c: C):\n    c.p\n", []),
+        (PROPERTY + "async def a(c: C):\n    c.p = 1\n", ["a -> C.p.setter"]),
         (
-            (WITH_SESSION.format("b") + "def b(c: sqlalchemy.Connection):\n    open('f')\n"),
+            (RUNS_SYNC.format("b") + "def b(c: sqlalchemy.Connection):\n    open('f')\n"),
             [],
         ),
         # A task of Celery has a process, unless async code runs it itself.
@@ -316,6 +380,11 @@ BOTH = (
     "            return await fn()\n        return outer\n    def inner():\n        time.sleep(1)\n"
     "        return fn()\n    return inner\n"
 )
+THREAD = "def deco(fn):\n    async def w(*p):\n        return {}\n    return w\n"
+CALLED = "@deco\ndef slow():\n    time.sleep(1)\nasync def a():\n    slow()\n"
+AWAITED = CALLED.replace("    slow()", "    await slow()")
+LATER = CALLED.replace("    slow()", "    await asyncio.gather(slow(), slow())")
+CALLS = "async def a():\n    await slow()\n"
 ONE = "def deco(fn):\n    def inner():\n        time.sleep(1)\n        return fn()\n    return inner\n"
 
 
@@ -325,6 +394,78 @@ ONE = "def deco(fn):\n    def inner():\n        time.sleep(1)\n        return fn
         (ONE + "@deco\nasync def a():\n    pass\n", ["a -> deco.<locals>.inner"]),
         (BOTH + "@deco\nasync def a():\n    pass\n", []),
         (BOTH + "@deco\ndef b():\n    pass\nasync def a():\n    b()\n", ["a -> b -> deco.<locals>.inner"]),
+        # The wrapper decides where the function runs.
+        (THREAD.format("await asyncio.to_thread(fn, *p)") + AWAITED, []),
+        (THREAD.format("await run_blocking(lambda: fn(*p))") + AWAITED, []),
+        (THREAD.format("await asyncio.get_running_loop().run_in_executor(None, partial(fn, *p))") + AWAITED, []),
+        (THREAD.format("fn(*p)") + AWAITED, ["a -> slow"]),
+        (THREAD.format("await made(fn, *p)") + AWAITED, []),
+        ("def deco(fn):\n    def w():\n        threading.Thread(target=fn).start()\n    return w\n" + CALLED, []),
+        (
+            (
+                "def deco(fn):\n    async def w():\n        def run():\n            return fn()\n"
+                "        return await run_blocking(run)\n    return w\n" + AWAITED
+            ),
+            [],
+        ),
+        (
+            (
+                "def deco(fn):\n    async def w():\n        def run():\n            return fn()\n"
+                "        return run()\n    return w\n" + AWAITED
+            ),
+            ["a -> slow"],
+        ),
+        (
+            "def deco(fn):\n    async def w():\n        time.sleep(1)\n        await run_blocking(fn)\n    return w\n"
+            + AWAITED,
+            ["deco.<locals>.w"],
+        ),
+        ("from asgiref.sync import sync_to_async as deco\n" + AWAITED, []),
+        (
+            "from asgiref.sync import sync_to_async as deco\n"
+            + CALLED.replace("slow()\n", "x = slow()\n    await x\n"),
+            [],
+        ),
+        ("from asgiref.sync import sync_to_async as deco\n" + LATER, []),
+        (
+            THREAD.format("await asyncio.to_thread(fn, *p)")
+            + "@deco\ndef slow():\n    b()\ndef b():\n    open(1)\n"
+            + CALLS,
+            [],
+        ),
+        (
+            THREAD.format("await run_blocking(fn)")
+            + BOTH.replace("def deco", "def both")
+            + "@both\nasync def a():\n    open(1)\n",
+            ["a"],
+        ),
+        (
+            (
+                "import inspect\ndef deco(fn):\n    if inspect.iscoroutinefunction(fn):\n        async def own():\n"
+                "            return await fn()\n        return own\n    async def w():\n"
+                "        await run_blocking(fn)\n"
+                "    return w\n@deco\nasync def a():\n    time.sleep(1)\n"
+            ),
+            ["a"],
+        ),
+        (
+            "def deco(fn):\n    def w():\n        threading.Thread(target=partial(fn, 1)).start()\n    return w\n"
+            + CALLED,
+            [],
+        ),
+        (
+            (
+                "def deco(fn):\n    async def w():\n        def run(fn):\n            fn()\n        run(print)\n"
+                "        await run_blocking(fn)\n    return w\n" + AWAITED
+            ),
+            [],
+        ),
+        # A cache runs the function where it is called.
+        ("deco = functools.lru_cache\n" + AWAITED.replace("@deco", "@functools.lru_cache"), ["a -> slow"]),
+        # Of a decorator that is not known, a call that is awaited says that it does something else.
+        ("from vendor import deco\n" + AWAITED, []),
+        ("from vendor import deco\n" + LATER, []),
+        ("from vendor import deco\n" + CALLED, ["a -> slow"]),
     ],
 )
 def test_wrappers_of_decorators(tmp_path: Path, source: str, expected: list[str]) -> None:
@@ -343,6 +484,7 @@ def test_wrappers_of_decorators(tmp_path: Path, source: str, expected: list[str]
         ("class H(Hook):\n    def __init__(self):\n        open('f')\n", []),
         ("class H(Hook):\n    async def run(self):\n        open('f')\n", ["H.run"]),
         ("class H(Hook):\n    def run(self):\n        go()\nasync def go():\n    open('f')\n", ["go"]),
+        ("from app.kept import later\nclass H(Hook):\n    def run(self):\n        later()\n", []),
         ("class H:\n    def run(self):\n        open('f')\n", []),
         ("class H(threading.Thread):\n    def run(self):\n        open('f')\n", []),
         # The class of a client that blocks runs where it is called.
@@ -351,6 +493,8 @@ def test_wrappers_of_decorators(tmp_path: Path, source: str, expected: list[str]
             "class H(httpx.Client):\n    def run(self):\n        self.get(1)\nasync def a(h: H):\n    h.run()\n",
             ["a -> H.run"],
         ),
+        ("class H(httpx.BaseTransport):\n    def handle_request(self, r):\n        open('f')\n", []),
+        ("class H(Path):\n    def load(self):\n        return self.read_text()\n", []),
         ("from redis.client import Redis\nclass H(Redis):\n    def run(self):\n        self.get(1)\n", []),
         ("import abc\nclass H(threading.Thread, abc.ABC):\n    def run(self):\n        open('f')\n", []),
         ("class H(threading.Thread, Hook):\n    def run(self):\n        open('f')\n", ["H.run"]),
@@ -383,11 +527,128 @@ def test_method_that_async_code_and_a_library_call(tmp_path: Path) -> None:
     assert entry.message == "`open` blocks the event loop: `app.m.a` -> `app.m.H.run`; a library calls `app.m.H.run`"
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "class H(Hook):\n    def _x(self):\n        open('f')\n",
+        "class H(made()):\n    def _x(self):\n        open('f')\n",
+    ],
+)
+def test_method_that_a_library_may_call(tmp_path: Path, source: str) -> None:
+    """A private method that nothing calls, or one of a class with a base that is not known, is only a guess."""
+    [entry] = entries_of(tmp_path, source)
+    assert entry.message.endswith("; a library may call `app.m.H._x`")
+    for name in ("x", "__call__"):
+        [entry] = entries_of(tmp_path, source.replace("made()", "Hook").replace("_x", name))
+        assert entry.message.endswith(f"; a library calls `app.m.H.{name}`")
+
+
 def test_override_of_a_module_that_stays_sync(tmp_path: Path) -> None:
     """What ``keep_sync`` keeps counts only when async code calls it."""
     hook = "class H(Hook):\n    def run(self):\n        open('f')\n"
     handler = "@event.listens_for(Session, 'x')\ndef on(s):\n    open('f')\n"
     assert entries_of(tmp_path, "", kept=hook + handler) == []
+
+
+def test_async_def_of_a_module_that_stays_sync(tmp_path: Path) -> None:
+    """An ``async def`` of such a module is neither a start nor named, also when a route calls the same function."""
+    kept = SLOW + "async def go():\n    slow()\nasync def other():\n    slow()\n"
+    assert entries_of(tmp_path, "", kept="import time\n" + kept) == []
+    [entry] = entries_of(tmp_path, f"from app.kept import slow\n{A}slow()\n", kept="import time\n" + kept)
+    assert entry.message == "`time.sleep` blocks the event loop: `app.m.a` -> `app.kept.slow`"
+
+
+CACHED = "@functools.lru_cache\ndef svc():\n    return Svc()\n"
+SERVICE = "class Svc:\n    def go(self):\n        time.sleep(1)\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "@functools.lru_cache\ndef svc() -> Svc:\n    return made()\n" + A + "svc().go()\n",
+        CACHED + A + "svc().go()\n",
+        CACHED + "async def a(s=Depends(svc)):\n    s.go()\n",
+        CACHED + "async def a(s: Annotated[Any, Depends(svc)]):\n    s.go()\n",
+        "def init(app):\n    app.state.svc = Svc()\nasync def a(request):\n    request.app.state.svc.go()\n",
+        "@functools.lru_cache\n@contextmanager\ndef svc():\n    yield Svc()\n"
+        + A
+        + "with svc() as s:\n        s.go()\n",
+        (
+            "class Cm:\n    def __enter__(self):\n        return Svc()\n    def __exit__(self, *p):\n        pass\n"
+            "@functools.lru_cache\ndef cm():\n    return Cm()\n" + A + "with cm() as s:\n        s.go()\n"
+        ),
+    ],
+)
+def test_service_that_a_factory_gives(tmp_path: Path, source: str) -> None:
+    """A method of an object of the project is followed wherever the object was made, as the one of a client is."""
+    assert chains(entries_of(tmp_path, SERVICE + source)) == ["a -> Svc.go"]
+
+
+@pytest.mark.parametrize(
+    ("use", "expected"),
+    [
+        ("svc().size", ["a -> Svc.size"]),
+        ("svc().size = 1", []),
+        ("x.append(svc().go)", []),
+        ("await svc().later()", []),
+    ],
+)
+def test_attribute_of_a_service(tmp_path: Path, use: str, expected: list[str]) -> None:
+    """A property of such an object runs when it is read, and a method only when it is called."""
+    more = "    @property\n    def size(self):\n        time.sleep(1)\n    async def later(self):\n        pass\n"
+    assert chains(entries_of(tmp_path, f"{SERVICE}{more}{CACHED}{A}{use}\n")) == expected
+
+
+def test_client_of_a_service(tmp_path: Path) -> None:
+    """The client in an attribute of such an object is one too, and so is what the object enters."""
+    source = (
+        "class Svc:\n    def __init__(self):\n        self.r = redis.Redis()\n"
+        "    def __enter__(self):\n        time.sleep(1)\n"
+        "@functools.lru_cache\ndef svc():\n    return Svc()\n" + A + "svc().r.get(1)\n    with svc():\n        pass\n"
+    )
+    assert targets(entries_of(tmp_path, source)) == ["time.sleep", "redis.Redis.get"]
+
+
+TASK = "import celery\n@celery.shared_task\ndef task():\n    asyncio.run(work())\nasync def work():\n    slow()\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("", []),
+        ("async def a():\n    await work()\n", ["work -> slow"]),
+        ("@router.get('/')\ndef route():\n    asyncio.run(work())\n", ["work -> slow"]),
+        ("x = Depends(work)\n", ["work -> slow"]),
+        ("asyncio.run(work())\n", ["work -> slow"]),
+        ("TABLE = {'x': work}\n", ["work -> slow"]),
+        # Kwik calls a method in the place of one of its own.
+        (
+            (
+                "from kwik.crud import AutoCRUD\nclass Books(AutoCRUD):\n    def create(self, **p):\n        slow()\n"
+                "@celery.shared_task\ndef t():\n    Books().create()\n"
+            ),
+            ["Books.create -> slow"],
+        ),
+        (
+            "@router.get('/')\nasync def get():\n    slow()\n@celery.shared_task\ndef t():\n    asyncio.run(get())\n",
+            ["get -> slow"],
+        ),
+        ("async def a():\n    slow()\n", ["a -> slow"]),
+        ("async def a():\n    task()\n", ["work -> slow"]),
+        (
+            (
+                "async def a(s=Depends(f)):\n    s.x()\ndef f():\n    return S()\n"
+                "class S:\n    def x(self):\n        work()\n"
+            ),
+            ["work -> slow"],
+        ),
+    ],
+)
+def test_code_that_only_tasks_lead_to(tmp_path: Path, source: str, expected: list[str]) -> None:
+    """A task has the event loop of its worker for itself; what other code runs as well counts, without the task."""
+    entries = entries_of(tmp_path, SLOW + TASK + source)
+    assert chains(entries) == expected
+    assert not [entry for entry in entries if "also from" in entry.message]
 
 
 def test_every_way_in_is_named(tmp_path: Path) -> None:
@@ -405,79 +666,245 @@ def test_every_way_in_is_named(tmp_path: Path) -> None:
 # -- what to do ------------------------------------------------------------------------------------------------
 
 
+MOVE = "move the code that needs it to a function of its own, and `await run_blocking(...)` that"
+SQLITE = "a connection of `sqlite3` works only in the thread that made it: move all that uses it to one function"
+STEP = (
+    "move the whole step to one function without the session, so that one thread does all of it, "
+    "and `await run_blocking(...)` that"
+)
+RUN_SYNC = "`run_sync` runs its function in the event loop: `await run_blocking(...)` before or after it"
+CALLBACK = "a callback of the event loop cannot await: let it start a task of a coroutine that does `await run_blocking"
+SIGNAL = "register it with `loop.add_signal_handler(...)`, and let it start a task of a coroutine that does `await run_"
+GENERATOR = "a generator expression cannot await: give the thread a function that reads all of it"
+TIMES = "class C:\n    def __init__(self):\n        time.sleep(1)\n    def go(self):\n        time.sleep(1)\n"
+
+
 @pytest.mark.parametrize(
     ("source", "fix"),
     [
-        (A + "time.sleep(1)\n", "`await run_blocking(time.sleep, ...)`"),
-        (A + "redis.Redis().ping()\n", "`await run_blocking(redis.Redis().ping)`"),
-        (A + "return [requests.get(u) for u in x]\n", "`await run_blocking(requests.get, ...)`"),
-        (A + "with open(x) as f:\n        f.read()\n", "move the code that needs it to a function of its own"),
-        (A + "smtplib.SMTP(x).send_message(x)\n", "move the code that needs it to a function of its own"),
-        (A + "sorted(x, key=lambda u: requests.get(u))\n", "a lambda cannot await"),
-        (A + "any(requests.get(u) for u in x)\n", "a generator expression cannot await"),
-        (SLOW + A + "any(slow(u) for u in x)\n", "a generator expression cannot await"),
+        (A + "time.sleep(1)\n", "`await run_blocking(time.sleep, ...)`, with"),
+        (A + "redis.Redis().ping()\n", "`await run_blocking(redis.Redis().ping)`, with"),
+        # A thread has to do more than the call: what is read from it later, or what makes its object.
+        (A + "with open(x) as f:\n        f.read()\n", MOVE),
+        (A + "return open(x).read()\n", MOVE),
+        (A + "return Path(x).open()\n", MOVE),
+        (A + "with requests.get(x) as r:\n        pass\n", MOVE),
+        (A + "return sqlite3.connect(x)\n", SQLITE),
+        (A + "return requests.get(x, stream=True)\n", MOVE),
+        (A + "return requests.get(x, stream=False)\n", "`await run_blocking(requests.get, ...)`, with"),
+        (A + "smtplib.SMTP(x).send_message(x)\n", MOVE),
+        (f"{'r' * 61} = redis.Redis()\n{A}{'r' * 61}.get(x)\n", MOVE),
+        (A + "redis.Redis(\n    ).get(x)\n", MOVE),
+        ("c = sqlite3.connect(':memory:')\n" + A + "c.execute(x)\n", SQLITE),
+        ("c = sqlite3.connect(':memory:')\ndef go():\n    c.execute(1)\n" + A + "go()\n", SQLITE),
+        ("def go():\n    sqlite3.connect('f').execute(1)\n" + A + "go()\n", "`await run_blocking(go)` in `app.m.a`"),
+        # One thread for a loop, or for several calls.
+        (A + "return [requests.get(u) for u in x]\n", f"{STEP}: it is in a loop, with"),
+        (A + "for u in x:\n        requests.get(u)\n", f"{STEP}: it is in a loop"),
+        (A + "while x:\n        time.sleep(1)\n", f"{STEP}: it is in a loop"),
+        (A + "for u in requests.get(x):\n        pass\n", "`await run_blocking(requests.get, ...)`, with"),
+        (SLOW + A + "for u in x:\n        slow(u)\n", f"{STEP} in `app.m.a`: it is in a loop"),
+        # What reads a generator expression, or calls a function at once, is what the thread runs.
+        (A + "any(requests.get(u) for u in x)\n", "`await run_blocking(any, ...)`, with"),
+        (SLOW + A + "any(slow(u) for u in x)\n", "`await run_blocking(any, ...)` in `app.m.a`"),
+        (A + "','.join(open(u) for u in x)\n", "`await run_blocking(','.join, ...)`"),
+        (A + "return (requests.get(u) for u in x)\n", GENERATOR),
         (SLOW + A + "sorted(x, key=slow)\n", "`await run_blocking(sorted, ...)` in `app.m.a`"),
+        (SLOW + A + "x.sort(key=slow)\n", "`await run_blocking(x.sort, ...)` in `app.m.a`"),
         (SLOW + A + "f = slow\n    sorted(x, key=slow)\n", "`await run_blocking(sorted, ...)` in `app.m.a`"),
+        (A + "sorted(x, key=lambda u: requests.get(u))\n", "`await run_blocking(sorted, ...)`, with"),
+        (A + "sorted(x, key=requests.get)\n", "`await run_blocking(sorted, ...)`, with"),
+        (A + "sorted(x, key=lambda y: max(y, key=lambda z: open(z)))\n", "`await run_blocking(sorted, ...)`, with"),
+        (A + "sorted(x, key=lambda y: map(requests.get, y))\n", "`await run_blocking(sorted, ...)`, with"),
+        (A + "f = lambda: time.sleep(1)\n    f()\n", "`await run_blocking(f)`, with"),
+        # Where the result is lazy, a thread that only makes it changes nothing.
         (
-            SLOW + A + "await run_blocking(lambda: slow())\n    any(slow() for u in x)\n",
-            "a generator expression cannot",
+            SLOW + A + "map(slow, x)\n",
+            "`await run_blocking(lambda: list(map(...)))` in `app.m.a`: `map` gives its values one",
         ),
         (
-            SLOW + WITH_SESSION.format("slow") + "    made(lambda: slow())\n",
-            "a lambda cannot await",
+            A + "filter(lambda u: requests.get(u), x)\n",
+            "`await run_blocking(lambda: list(filter(...)))`: `filter` gives",
         ),
-        (A + "redis.Redis(\n    ).get(x)\n", "move the code that needs it to a function of its own"),
+        (A + "itertools.starmap(requests.get, x)\n", "`await run_blocking(lambda: list(itertools.starmap(...)))`"),
+        (A + "redis.Redis().sscan_iter(x)\n", "`await run_blocking(lambda: list(redis.Redis().sscan_iter(...)))`"),
+        (A + "redis.Redis().pubsub().listen()\n", MOVE),
+        ("import collections\n" + SLOW + A + "collections.defaultdict(slow)\n", MOVE),
+        # The event loop calls it, or a signal does.
+        (SLOW + A + "asyncio.get_running_loop().call_soon(slow)\n", CALLBACK),
+        (A + "x.add_done_callback(lambda t: time.sleep(1))\n", CALLBACK),
+        (SLOW + A + "signal.signal(1, slow)\n", SIGNAL),
+        # Without a call in the source, or of what is no plain function.
+        (TIMES + A + "C()\n", "`await run_blocking(C)` in `app.m.a`, with"),
+        (TIMES + "async def a(c: C):\n    c.go()\n", "`await run_blocking(c.go)` in `app.m.a`, with"),
         (
-            SLOW + "def b():\n    slow()\n" + A + "any(b() for u in x)\n    b()\n",
-            "`await run_blocking(b)` in `app.m.a`",
+            PROPERTY.replace("return 1", "open('f')") + "async def a(c: C):\n    c.p\n",
+            '`await run_blocking(getattr, ..., "p")` in',
         ),
-        ("class C:\n    def __init__(self):\n        time.sleep(1)\n" + A + "C()\n", "`await run_blocking(C)` in"),
-        (
-            "class C:\n    def go(self):\n        time.sleep(1)\nasync def a(c: C):\n    c.go()\n",
-            "`await run_blocking(c.go)` in `app.m.a`",
-        ),
-        (
-            "class C:\n    @property\n    def p(self):\n        time.sleep(1)\nasync def a(c: C):\n    c.p\n",
-            '`await run_blocking(getattr, ..., "p")` in `app.m.a`',
-        ),
-        (ROWS + A + "made(rows())\n", "`await run_blocking(list, rows(...))` in"),
-        (
-            "@contextmanager\ndef cm():\n    yield open('f')\n" + A + "with cm():\n        pass\n",
-            "move the code that needs",
-        ),
-        (
-            "class C:\n    def __enter__(self):\n        open('f')\n" + A + "with C():\n        pass\n",
-            "move the code that needs",
-        ),
+        (PROPERTY + "async def a(c: C):\n    c.p = 1\n", '`await run_blocking(setattr, ..., "p", ...)` in `app.m.a`'),
+        (ROWS + A + "made(rows())\n", "`await run_blocking(list, rows(...))` in `app.m.a`"),
+        ("@contextmanager\ndef cm():\n    yield open('f')\n" + A + "with cm():\n        pass\n", MOVE),
+        ("class C:\n    def __enter__(self):\n        open('f')\n" + A + "with C():\n        pass\n", MOVE),
         (
             f"import dataclasses as d\n@d.dataclass\nclass C:\n    def __post_init__(self):\n        open(1)\n{A}C()\n",
             "`await run_blocking(C)` in `app.m.a`",
         ),
-        (ONE + "@deco\nasync def a():\n    pass\n", "give the decorator an `async def` wrapper"),
         (
-            SLOW + WITH_SESSION.format("slow"),
-            "`run_sync` runs its function in the event loop: `await run_blocking(...)` before or after it in `app.m.a`",
+            ONE + "@deco\nasync def a():\n    pass\n",
+            "give the decorator an `async def` wrapper for coroutine functions",
         ),
-        (
-            WITH_SESSION.format("lambda s: open('f')"),
-            "`run_sync` runs its function in the event loop",
-        ),
-        (
-            "class H(Hook):\n    def run(self):\n        slow()\n" + SLOW,
-            "`kwik.bridge.wait(run_blocking(slow))` in `app.m.H.run`",
-        ),
-        (
-            "class H(Hook):\n    def run(self):\n        with open('f'):\n            pass\n",
-            "`kwik.bridge.wait(run_blocking(fn, ...))`",
-        ),
-        (f"{'r' * 61} = redis.Redis()\n{A}{'r' * 61}.get(x)\n", "move the code that needs it to a function of its own"),
+        (RUNS_SYNC.format("slow") + SLOW, f"{RUN_SYNC} in `app.m.a`"),
+        (RUNS_SYNC.format("lambda s: open('f')"), f"{RUN_SYNC}, with"),
+        # The ``await`` goes to the last ``async def`` on the way.
+        ("from app.kept import later\n" + A + "await later()\n", "`await run_blocking(time.sleep, ...)`, with"),
     ],
 )
 def test_fix(tmp_path: Path, source: str, fix: str) -> None:
     """The fix is where an ``await`` can stand, and gives the thread all that has to run in it."""
     [entry] = entries_of(tmp_path, source)
     assert (entry.fix or "").startswith(fix)
-    assert "`kwik.concurrency.run_blocking`" in (entry.fix or "")
+    assert (entry.fix or "").endswith("with `kwik.concurrency.run_blocking`")
+
+
+@pytest.mark.parametrize(
+    ("source", "fix"),
+    [
+        # Of several places in the same function, one where the call can be replaced goes first.
+        (SLOW + RUNS_SYNC.format("slow") + "    slow()\n", "`await run_blocking(slow)` in `app.m.a`"),
+        (
+            SLOW + A + "await run_blocking(lambda: slow())\n    any(slow() for u in x)\n",
+            "`await run_blocking(any, ...)`",
+        ),
+        (
+            SLOW + "def z():\n    f = slow\n    min(1, key=slow)\n" + A + "sorted(x, key=slow)\n",
+            "`await run_blocking(sorted",
+        ),
+    ],
+)
+def test_fix_among_several_places(tmp_path: Path, source: str, fix: str) -> None:
+    """The fix is for a place that the chain goes through."""
+    [entry] = entries_of(tmp_path, source)
+    assert (entry.fix or "").startswith(fix)
+
+
+def test_fix_of_one_call_beside_others(tmp_path: Path) -> None:
+    """What a coroutine blocks that a function awaits, or a callback that it leaves, is no step of its own call."""
+    source = f"{A}await b()\n    x.call_soon(lambda: open('f'))\n    time.sleep(1)\nasync def b():\n    time.sleep(2)\n"
+    callback, *others = entries_of(tmp_path, source)
+    assert (callback.fix or "").startswith(CALLBACK)
+    assert {(entry.fix or "").partition(",")[0] for entry in others} == {"`await run_blocking(time.sleep"}
+
+
+def test_fix_of_several_calls(tmp_path: Path) -> None:
+    """A function with several calls that block needs one thread for them, and not one for each."""
+    source = f"{SLOW}{A}slow()\n    time.sleep(1)\nasync def b():\n    slow()\n"
+    first, second = entries_of(tmp_path, source)
+    assert (first.fix or "").startswith(f"{STEP} in `app.m.a`: it has several calls that block")
+    assert (second.fix or "").startswith(f"{STEP}: it has several calls that block")
+
+
+@pytest.mark.parametrize(
+    ("body", "is_one_step"),
+    [
+        ("if x:\n        time.sleep(1)\n    else:\n        slow()", False),
+        ("if x:\n        time.sleep(1)\n        return\n    slow()", False),
+        ("if x:\n        time.sleep(1)\n        raise x\n    slow()", False),
+        ("if x:\n        pass\n    elif made():\n        time.sleep(1)\n    else:\n        slow()", False),
+        ("if x:\n        time.sleep(1)\n    slow()", True),
+        ("if x:\n        time.sleep(1)\n        slow()\n        return", True),
+        ("if x:\n        slow()\n        return\n    time.sleep(1)\n    slow()", True),
+        ("if x:\n        return\n    time.sleep(1)\n    slow()", True),
+        ("if time.sleep(1):\n        slow()\n        return", True),
+    ],
+)
+def test_calls_that_never_run_both(tmp_path: Path, body: str, *, is_one_step: bool) -> None:
+    """Calls in branches that exclude each other need no function in common: only one of them runs."""
+    entries = entries_of(tmp_path, f"{SLOW}{A}{body}\n")
+    assert {(entry.fix or "").startswith(STEP) for entry in entries} == {is_one_step}
+
+
+SESSION = "the session or context has to stay in the event loop: "
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def go(s: Session):\n    s.add(1)\n    time.sleep(1)\nasync def a(s: Session):\n    go(s)\n",
+        "def go(c: Context):\n    time.sleep(1)\nasync def a(c):\n    go(c)\n",
+        "def go(ctx):\n    time.sleep(1)\nasync def a(c):\n    go(c)\n",
+        "db = Session(eng)\ndef go():\n    db.add(1)\n    time.sleep(1)\nasync def a():\n    go()\n",
+        "def go(k):\n    time.sleep(1)\n    use(k)\ndef use(s: Session):\n    s.add(1)\nasync def a(c):\n    go(c)\n",
+        (
+            "class C:\n    def __init__(self, s: Session):\n        self.s = s\n"
+            "    def go(self):\n        made(self.s)\n        time.sleep(1)\nasync def a(c: C):\n    c.go()\n"
+        ),
+        (
+            "class C:\n    def __init__(self, s: Session):\n        self.s = s\n"
+            "    def go(self):\n        self.s.add(1)\n"
+            "        time.sleep(1)\nasync def a(c: C):\n    c.go()\n"
+        ),
+    ],
+)
+def test_session_stays_in_the_event_loop(tmp_path: Path, source: str) -> None:
+    """A function that has a session, or calls one that does, is not given to a thread as a whole."""
+    [entry] = entries_of(tmp_path, source)
+    started = "app.m.C.go" if "class C" in source else "app.m.go"
+    assert (entry.fix or "").startswith(f"{SESSION}move what blocks out of `{started}` to a function without it, ")
+    assert "`await run_blocking(...)` that in `app.m.a`" in (entry.fix or "")
+
+
+def test_session_beside_a_thread(tmp_path: Path) -> None:
+    """A session given to the call itself stays too; one that a function makes for itself goes with it."""
+    source = "def go():\n    s = Session(eng)\n    s.add(1)\n    time.sleep(1)\nasync def a():\n    go()\n"
+    source += "async def b(s: Session):\n    requests.post(1, s)\n"
+    source += (
+        "def run():\n    time.sleep(1)\n    x.run_until_complete(use(None))\nasync def use(s: Session):\n    pass\n"
+    )
+    source += "async def c():\n    run()\n"
+    own, given, loop = entries_of(tmp_path, source)
+    assert (own.fix or "").startswith("`await run_blocking(go)`")
+    assert (loop.fix or "").startswith("`await run_blocking(run)`")
+    assert (given.fix or "").startswith(f"{SESSION}move what blocks to a function without it")
+
+
+CALL_SYNC = "call the library through `await kwik.bridge.call_sync(session, library_call, ...)`, and use "
+
+
+@pytest.mark.parametrize(
+    ("source", "fix"),
+    [
+        (
+            SLOW + "class H(Hook):\n    def run(self):\n        slow()\n",
+            f"{CALL_SYNC}`kwik.bridge.wait(run_blocking(slow))` in",
+        ),
+        (
+            "class H(Hook):\n    def run(self):\n        with open('f'):\n            pass\n",
+            (
+                f"{CALL_SYNC}`kwik.bridge.wait(run_blocking(fn, ...))` in `app.m.H.run`, "
+                "where `fn` has all that blocks and no session, with `kwik.concurrency.run_blocking`"
+            ),
+        ),
+        (
+            "class H(sqlalchemy.TypeDecorator):\n    def process_bind_param(self, value, d):\n        open('f')\n",
+            (
+                "nothing can wait in `app.m.H.process_bind_param`: do the work before or after it, in async code "
+                "that does `await run_blocking(...)`, with `kwik.concurrency.run_blocking`"
+            ),
+        ),
+        (
+            "import logging\nclass H(logging.Handler):\n    def emit(self, r):\n        open('f')\n",
+            "nothing can wait in",
+        ),
+        (
+            "import json\nclass H(json.JSONEncoder):\n    def default(self, o):\n        open('f')\n",
+            "nothing can wait in",
+        ),
+    ],
+)
+def test_fix_in_a_method_that_a_library_calls(tmp_path: Path, source: str, fix: str) -> None:
+    """The bridge waits only when the call into the library goes through it, which some libraries do not allow."""
+    [entry] = entries_of(tmp_path, source)
+    assert (entry.fix or "").startswith(fix)
 
 
 # -- handlers of events ----------------------------------------------------------------------------------------
@@ -533,6 +960,7 @@ def test_handler_has_one_entry_for_all_it_does(tmp_path: Path, source: str, line
         ON + "after_commit(s, open, 1)\n    after_commit(s, lambda: open(1))\n",
         SLOW + "event.listen(Session, 'x', lambda s: asyncio.to_thread(slow))\n",
         SLOW + "event.listen(Session, 'x', lambda s: after_commit(s, lambda: slow()))\n",
+        "event.listen(Session, 'x', made)\n",
         "@made.listens_for(Session, 'x')\ndef on(s):\n    time.sleep(1)\n",
         "def on(s):\n    time.sleep(1)\nmade.listen(Session, 'x', on)\n",
     ],
@@ -540,6 +968,14 @@ def test_handler_has_one_entry_for_all_it_does(tmp_path: Path, source: str, line
 def test_handler_that_does_not_block(tmp_path: Path, source: str) -> None:
     """A handler without blocking calls, one that leaves them to a thread, and one of another library have no entry."""
     assert entries_of(tmp_path, source) == []
+
+
+def test_function_of_a_library_as_a_handler(tmp_path: Path) -> None:
+    """A function that blocks and is given to ``listen`` by name has the entry of a handler."""
+    [entry] = entries_of(tmp_path, "event.listen(Session, 'x', partial(requests.get, 'u'))\n")
+    label = "`requests.get`, given to `listen` in `app.m`,"
+    message = f"{label} is a handler of SQLAlchemy events, which runs in the event loop"
+    assert (entry.code, entry.message) == ("CV071", message)
 
 
 def test_handler_beside_other_code(tmp_path: Path) -> None:
@@ -578,36 +1014,50 @@ def test_call_of_a_handler_and_of_async_code(tmp_path: Path) -> None:
 # -- the whole project -----------------------------------------------------------------------------------------------
 
 
-def test_tests_and_application_apart(tmp_path: Path) -> None:
-    """A test leads to code of the tests, and not to that of the application, whose code it does not explain either."""
+def test_calls_of_a_handler_that_async_code_makes_too(tmp_path: Path) -> None:
+    """None of the calls of a handler has an entry of its own, and they are told in the order of the source."""
+    source = f"def both():\n    open('f')\n    time.sleep(1)\n{A}both()\n{ON}both()\n    requests.get(1)\n"
+    [entry] = entries_of(tmp_path, source)
+    assert entry.code == "CV071"
+    told = re.findall(r"`([a-z.]+)` \(line (\d+)", entry.message)
+    assert [name for name, _ in told] == ["open", "time.sleep", "requests.get"]
+    assert [int(line) for _, line in told] == sorted(int(line) for _, line in told)
+
+
+def test_nothing_in_the_tests(tmp_path: Path) -> None:
+    """What blocks in a test, or because of one, has no entry, whichever way the tests run it."""
     files = {
         "src/app/m.py": (
             "import time\nclass Client:\n    def send(self):\n        time.sleep(1)\n"
             "def export():\n    time.sleep(2)\nasync def zoo(c: Client):\n    c.send()\n"
         ),
         "tests/test_m.py": (
-            "import time\nfrom app.m import Client, export\nclass Fake(Client):\n    def send(self):\n"
-            "        time.sleep(3)\ndef wait():\n    time.sleep(4)\nasync def test_a():\n    wait()\n    export()\n"
-            "    Client().send()\ndef test_b():\n    time.sleep(5)\n"
+            "import time\nfrom sqlalchemy import event\nfrom vendor import Hook\nfrom app.m import Client, export\n"
+            "class Fake(Client):\n    def send(self):\n        time.sleep(3)\ndef wait():\n    time.sleep(4)\n"
+            "async def test_a(session):\n    wait()\n    export()\n    Client().send()\n"
+            "    event.listen(session, 'x', lambda s: export())\nclass H(Hook):\n    def run(self):\n        export()\n"
+            "@event.listens_for(Client, 'x')\ndef on(s):\n    export()\n"
+            "async def test_b(session):\n    event.listen(session, 'x', time.sleep)\n"
         ),
     }
     analysis = analyse_(tmp_path, project(tmp_path, files))
-    entries = report(analysis, analysis.facts.config)
-    assert [(line_of(entry), entry.message.partition(": ")[2]) for entry in entries] == [
-        ("time.sleep(1)", "`app.m.zoo` -> `app.m.Client.send`"),
-        ("time.sleep(4)", "`tests.test_m.test_a` -> `tests.test_m.wait`"),
-    ]
+    [entry] = report(analysis, analysis.facts.config)
+    assert line_of(entry) == "time.sleep(1)"
+    assert entry.message == "`time.sleep` blocks the event loop: `app.m.zoo` -> `app.m.Client.send`"
 
 
-def test_client_of_a_fixture(tmp_path: Path) -> None:
-    """A test gets its client from a fixture of the project."""
+def test_task_that_a_test_or_a_script_runs(tmp_path: Path) -> None:
+    """A test does not make the code of a task count, and an entry point of the project does."""
+    tasks = "import asyncio, time, celery\n@celery.shared_task\ndef task():\n    asyncio.run(work())\n"
     files = {
-        "src/app/m.py": "",
-        "tests/conftest.py": "import pytest\nimport redis\n@pytest.fixture\ndef cache():\n    yield redis.Redis()\n",
-        "tests/test_m.py": "async def test_a(cache):\n    cache.flushdb()\n",
+        "src/app/m.py": tasks + "async def work():\n    time.sleep(1)\n",
+        "tests/test_m.py": "from app.m import work\nasync def test_a():\n    await work()\n",
     }
     analysis = analyse_(tmp_path, project(tmp_path, files))
-    assert targets(report(analysis, analysis.facts.config)) == ["redis.Redis.flushdb"]
+    assert report(analysis, analysis.facts.config) == []
+    write(tmp_path / "pyproject.toml", '[project.scripts]\nwork = "app.m:work"\n')
+    analysis = analyse_(tmp_path)
+    assert chains(report(analysis, analysis.facts.config)) == ["work"]
 
 
 def test_kwik_itself(tmp_path: Path) -> None:

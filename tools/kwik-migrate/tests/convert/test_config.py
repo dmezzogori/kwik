@@ -32,8 +32,13 @@ def test_defaults_without_a_pyproject(tmp_path: Path) -> None:
     assert (cfg.root, cfg.tests_path, cfg.runner) == (tmp_path, "tests", None)
     assert (cfg.keep_sync, cfg.async_roots, cfg.stores, cfg.manifest_overlays) == ((), (), (), [])
     assert {"time.sleep", "builtins.open", "httpx.Client", "redis.Redis", "passlib"} <= set(cfg.blocking_modules)
+    verbs = ("delete", "get", "head", "options", "patch", "post", "put", "request", "stream")
+    files = ("open", "read_bytes", "read_text", "write_bytes", "write_text")
+    assert {f"httpx.{name}" for name in verbs} <= set(cfg.blocking_modules)
+    assert {f"pathlib.Path.{name}" for name in files} <= set(cfg.blocking_modules)
+    assert {"psycopg.connect", "psycopg2", "sqlite3"} <= set(cfg.blocking_modules)
     assert "kwik.security.get_password_hash" in cfg.blocking_modules
-    assert not {"celery", "redis"} & set(cfg.blocking_modules)
+    assert not {"celery", "redis", "httpx", "pathlib", "psycopg"} & set(cfg.blocking_modules)
 
 
 def test_command_line_lists_extend_and_single_values_replace(tmp_path: Path) -> None:

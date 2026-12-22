@@ -291,7 +291,12 @@ SHARED_TASK = "shared_task"
 RUN_BLOCKING = "kwik.concurrency.run_blocking"
 AFTER_COMMIT = "kwik.database.after_commit"
 BRIDGE_WAIT = "kwik.bridge.wait"
-THREADS = THREAD_OFFLOADS | THREAD_CONSUMERS | {RUN_BLOCKING, AFTER_COMMIT, "starlette.background.BackgroundTask"}
+BRIDGE_CALL = "kwik.bridge.call_sync"
+THREADS = (
+    THREAD_OFFLOADS
+    | THREAD_CONSUMERS
+    | {RUN_BLOCKING, AFTER_COMMIT, "asgiref.sync.sync_to_async", "starlette.background.BackgroundTask"}
+)
 """What calls a plain function it is given in another thread, those of kwik 2.0 included."""
 READ_IN_THREAD = (
     *(f"{package}.responses.StreamingResponse" for package in ("starlette", "fastapi")),
