@@ -84,8 +84,8 @@ def resolve_call(
     func = call.func
     if isinstance(func, libcst.Attribute):
         method = func.attr.value
-        if _is_super(func.value, scope, symbols):
-            found = _next_method(method, scope, symbols, manifest)
+        if cls := symbols.super_class(func.value, scope):
+            found = _next_method(method, cls, symbols, manifest)
         else:
             found = _attribute_target(func, scope, symbols, manifest)
         return found or Unresolved(method)
@@ -99,14 +99,25 @@ def resolve_call(
     return Unresolved(None)
 
 
+@dataclass(frozen=True)
+class RunSync:
+    """
+    A call of ``run_sync``, which runs a function with the sync counterpart of a session or connection.
+
+    ``callback`` is the qualified name of a function of the project, also inside ``functools.partial``, or a lambda;
+    None when the function is not found.
+    """
+
+    callback: str | libcst.Lambda | None
+
+
 def run_sync_callback(
     call: libcst.Call, *, module: str, function: FunctionInfo | ClassInfo | None, symbols: SymbolIndex
-) -> str | libcst.Lambda | None:
+) -> RunSync | None:
     """
-    Return the function ``call`` makes a session or connection run with its sync counterpart, None for another call.
+    Return the function ``call`` runs with a sync session or connection, None when it is not a call of ``run_sync``.
 
-    It is the qualified name of a function of the project, also inside ``functools.partial``, or a lambda. The receiver
-    of ``run_sync`` need not be proven to be a session: only the function of AnyIO is another one.
+    The receiver need not be proven to be a session: only the function of AnyIO is another one.
     """
     scope = symbols.module_scopes[module] if function is None else function.scope
     func = call.func
@@ -117,15 +128,15 @@ def run_sync_callback(
     given: libcst.BaseExpression = call
     while isinstance(given, libcst.Call):
         if given is not call and symbols.resolve(given.func, scope) != "functools.partial":
-            return None
+            return RunSync(None)
         first = next((arg for arg in given.args if arg.keyword is None or arg.keyword.value == "fn"), None)
         if first is None or first.star:
-            return None
+            return RunSync(None)
         given = first.value
     if isinstance(given, libcst.Lambda):
-        return given
+        return RunSync(given)
     name = symbols.resolve(given, scope)
-    return name if name in symbols.functions else None
+    return RunSync(name if name in symbols.functions else None)
 
 
 def _is_class(name: str | None, symbols: SymbolIndex, manifest: Manifest) -> bool:
@@ -158,8 +169,8 @@ def _attribute_target(
 
 def _definition(name: str | None, symbols: SymbolIndex, manifest: Manifest) -> Resolved | None:
     """Return the target a qualified name is, None when it names no function, method or class that is known."""
-    if name is None:
-        return None
+    if name is None or symbols.variable_bindings(name):
+        return None  # a function or class that is bound again, as in ``load = retry(load)``, is a variable too
     if name in symbols.functions:
         return Resolved(name, "project") if _is_certain(name, symbols) and not _is_stub(name, symbols) else None
     if name in symbols.classes:
@@ -167,7 +178,7 @@ def _definition(name: str | None, symbols: SymbolIndex, manifest: Manifest) -> R
         return _definition(symbols.find_method(name, "__init__"), symbols, manifest)
     owner, _, method = name.rpartition(".")
     if owner in symbols.classes or owner in symbols.module_scopes:
-        return None  # a variable, or kwik itself is converted and does not define the name
+        return None  # kwik itself is converted, and does not define the name
     symbol = manifest.symbols.get(name)
     if symbol is not None:
         return Resolved(symbol.name, "kwik") if symbol.kind in {"function", "method", "class"} else None
@@ -212,24 +223,8 @@ def _is_transparent(decorator: str, symbols: SymbolIndex) -> bool:
 # -- super() ---------------------------------------------------------------------------------------------------
 
 
-def _is_super(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> bool:
-    """Tell whether ``node`` is a call of the builtin ``super`` for the class of the method and its first parameter."""
-    if not isinstance(node, libcst.Call) or not isinstance(node.func, libcst.Name) or scope.owner is None:
-        return False
-    if node.func.value != "super" or symbols.bindings_of("super", scope) is not None:
-        return False
-    match [arg.value for arg in node.args]:
-        case []:
-            return True
-        case [cls, libcst.Name(value=first)]:
-            return symbols.resolve(cls, scope) == scope.owner.name and first == scope.self_name
-        case _:
-            return False
-
-
-def _next_method(method: str, scope: Scope, symbols: SymbolIndex, manifest: Manifest) -> Resolved | None:
-    """Return the method ``super().<method>`` runs in a method of the class that owns ``scope``."""
-    cls = scope.owner.name
+def _next_method(method: str, cls: str, symbols: SymbolIndex, manifest: Manifest) -> Resolved | None:
+    """Return the method ``super().<method>`` runs in a method of ``cls``."""
     if found := symbols.find_method(cls, method, after=cls):
         return _definition(found, symbols, manifest)
     owner = _async_owner(cls, method, symbols, after=cls)

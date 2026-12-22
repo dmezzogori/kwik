@@ -336,7 +336,13 @@ class Inference:
         return not PROTOCOLS.isdisjoint(self._bases(cls))
 
     def definitions_of(self, name: str) -> Sequence[RawFunction]:
-        """Return the definitions a function of the project has, without overloads and the accessors of a property."""
+        """
+        Return the definitions a function of the project has, without overloads and the accessors of a property.
+
+        There are none when the name is also bound to something else, as in ``load = retry(load)``.
+        """
+        if self._variable(name) is not None:
+            return []
         return [
             raw
             for raw in self._definitions_of.get(name, [])
@@ -353,10 +359,27 @@ class Inference:
         binder = None if name in scope.inner_names else self._binder(name, scope)
         return None if binder is None else (binder, binder.bindings.get(name, []))
 
-    def attribute_bindings(self, cls: str, name: str) -> Sequence[Binding]:
-        """Return the bindings that say what the attribute ``name`` of the instances of ``cls`` is, if any."""
-        owner = self._search(self._order(cls), name, lambda raw: raw.name, lambda _: None)
+    def attribute_bindings(self, expression: libcst.Attribute, scope: Scope) -> Sequence[Binding]:
+        """Return the bindings of the attribute of an instance or class, or of the variable of a module, it reads."""
+        name = expression.attr.value
+        cls, after = self._class_read(expression.value, scope) or (self.type_of(expression.value, scope), None)
+        if cls is None:
+            return self.variable_bindings(self.resolve(expression, scope))
+        order = self._order(cls)
+        order = order if after is None else order[order.index(after) + 1 :]
+        owner = self._search(order, name, lambda raw: raw.name, lambda _: None)
         return self._attribute_sources(self._raw_classes[owner], name) if owner else []
+
+    def possible_bindings(self, name: str, scope: Scope) -> tuple[Scope | None, Sequence[Binding]]:
+        """
+        Return the scope that binds ``name`` for the code of ``scope`` and everything the name may be bound to there.
+
+        Unlike ``bindings_of``, it also answers for the variable of a comprehension, which may be that or a name of the
+        scope.
+        """
+        binder = self._binder(name, scope)
+        bindings = [] if binder is None else binder.bindings.get(name, [])
+        return binder, [*scope.inner_bindings.get(name, []), *bindings]
 
     def _attribute_type(self, cls: str, name: str) -> str | None:
         found = self._search(
@@ -745,14 +768,14 @@ class Inference:
 
     def _member(self, name: str, attribute: str) -> str | None:
         """Return the definition of an attribute of a module, class or instance."""
-        if name in self._raw_functions:
-            return None
-        if name in self._raw_classes:
-            return self._method(name, attribute)
         variable = self._variable(name)
         if variable is not None:
             type_ = self._type_in(*variable)
             return self._method(type_, attribute) if type_ else type_
+        if name in self._raw_functions:
+            return None
+        if name in self._raw_classes:
+            return self._method(name, attribute)
         if self._is_module(name):
             return self._import(name, attribute)
         path = self.canonical(f"{name}.{attribute}")
@@ -857,10 +880,64 @@ class Inference:
                 ambiguous = self._is_ambiguous_submodule(receiver, name, scope)
                 return None if ambiguous else self._imported_type(receiver, name)
             path = self.canonical(f"{receiver}.{name}")
-            if self._variable(path) is not None or self.manifest.class_of_instance(path) is not None:
+            if self.manifest.class_of_instance(path) is not None:
                 return self._instance_type(path)
+        read = self._class_read(expression.value, scope)
+        if read is not None:
+            variable = self._class_variable(*read, name) if read else None
+            return self._instance_type(variable) if variable else NOTHING if read == () else None
         type_ = self._type(expression.value, scope)
         return self._attribute_type(type_, name) if type_ else type_
+
+    def _class_read(self, node: libcst.BaseExpression, scope: Scope) -> tuple[str, str | None] | tuple[()] | None:
+        """
+        Return the class of the project ``node`` stands for, and the class of its order after which to look.
+
+        ``node`` is a name of the class, ``type(x)``, ``x.__class__`` or ``super()``. The result is empty for one that
+        is still unknown, and None for any other expression.
+        """
+        if (cls := self.super_class(node, scope)) is not None:
+            return cls, cls
+        match node:
+            case libcst.Attribute(value=instance, attr=libcst.Name(value="__class__")):
+                found = self._type(instance, scope)
+            case libcst.Call(func=func, args=[libcst.Arg(value=instance)]) if (
+                self._path(func, scope) == "builtins.type"
+            ):
+                found = self._type(instance, scope)
+            case _:
+                path = self._path(node, scope)
+                found = self._denoted(path) if path else path
+        if found == NOTHING:
+            return ()
+        return (found, None) if found in self._raw_classes else None
+
+    def super_class(self, node: libcst.BaseExpression, scope: Scope) -> str | None:
+        """Return the class of a method where ``node`` is ``super()``, or ``super(C, self)`` for its own class."""
+        if not isinstance(node, libcst.Call) or not isinstance(node.func, libcst.Name) or scope.owner is None:
+            return None
+        if node.func.value != "super" or self.bindings_of("super", scope) is not None:
+            return None
+        owner = scope.owner.name
+        match [arg.value for arg in node.args]:
+            case []:
+                return owner
+            case [cls, libcst.Name(value=first)] if first == scope.self_name and self._path(cls, scope) == owner:
+                return owner
+        return None
+
+    def _class_variable(self, cls: str, after: str | None, name: str) -> str | None:
+        """Return the name of the variable a class gives when it is read, in the class that defines it."""
+        order = self._order(cls)
+
+        def in_project(raw: RawClass) -> str | None:
+            # A method may set it for one instance or, through ``cls``, for all.
+            path = f"{raw.name}.{name}"
+            return path if name not in raw.writes and self._variable(path) is not None else None
+
+        return self._search(
+            order if after is None else order[order.index(after) + 1 :], name, in_project, lambda _: None
+        )
 
     def _is_app_session_factory(self, expression: libcst.Attribute, scope: Scope) -> bool:
         """Tell whether an expression is ``app.state.SessionLocal``, for a name or attribute ``app`` or a FastAPI."""
@@ -922,7 +999,7 @@ class Inference:
         class of what the function yields.
         """
         name = self._path(func, scope)
-        if not name or name not in self._raw_functions:
+        if not name or name not in self._raw_functions or self._variable(name) is not None:
             return NOTHING if name == NOTHING else None
         markers = frozenset() if manager is None else frozenset({manager})
         found = self._declared_result(name, markers, is_async=is_async or manager == ASYNC_MANAGER)
@@ -1141,12 +1218,12 @@ class Inference:
 
     def _denoted(self, name: str) -> str | None:
         """Return the class a name denotes, following the aliases of the project; None when it is something else."""
-        if name in self._raw_classes:
-            return name
-        if name in self._raw_functions:
-            return None
-        variable = self._variable(name)
+        variable = self._variable(name)  # also a class or function that is bound again
         if variable is None:
+            if name in self._raw_classes:
+                return name
+            if name in self._raw_functions:
+                return None
             return None if self._is_module(name) else name
         scope, last = variable
         return self._solve(("alias", scope, last), lambda: self._aliased(name, scope.bindings[last]))

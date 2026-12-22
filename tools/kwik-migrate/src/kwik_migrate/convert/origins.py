@@ -8,22 +8,29 @@ built by hand and kwik's sync fixtures stay what they are. The answer therefore 
 
 from __future__ import annotations
 
+from itertools import takewhile
 from typing import TYPE_CHECKING, Literal, cast
 
 import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import is_none, without_subscript
-from kwik_migrate.convert.scopes import Assigned, Defined, Entered, Imported, Received
+from kwik_migrate.convert.scopes import Assigned, Defined, Derived, Entered, Imported, Received
 from kwik_migrate.convert.solver import NOTHING, Solver, join
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.symbols import SymbolIndex
 
 Origin = Literal["async", "sync"]
+View = Literal["local", "apart", "called"]
+"""
+Where an expression is read from: ``local`` is the function that contains it, and there a factory of kwik that is called
+counts as async, since the two are converted together. ``apart`` is any other place, whose conversion does not follow.
+``called`` is the same for the body of a function whose call is in sight: the call says which defaults are used.
+"""
 ASYNC: Origin = "async"
 SYNC: Origin = "sync"
 
@@ -38,12 +45,10 @@ class Origins:
     """
     Follows sessions, engines, connections and session factories to their origin.
 
-    Each question has a ``here``: whether a factory of kwik that is called counts as async. It does for a local
-    variable of the function that uses it, since the two are converted together. It does not for an attribute, a
-    variable of a module or one of an enclosing function: that call may be in code that stays sync.
-
-    An object that is not proven async also marks whatever is made from it: ``Holder(sync_session)`` holds it, so its
-    ``session`` is not proven async either, although the class says it is.
+    The walk answers "async" only for what it understands. An object that is not proven async marks whatever it goes
+    into: ``Holder(sync_session)`` holds it, so its ``session`` is not proven async, although the class says it is. An
+    expression of a form that has no rule here carries the marks of all its parts, and a name bound to a part of a value
+    those of the value.
     """
 
     def __init__(self, symbols: SymbolIndex) -> None:
@@ -53,11 +58,11 @@ class Origins:
 
     def of(self, expression: libcst.BaseExpression, scope: Scope) -> Origin | None:
         """Return whether the object ``expression`` gives in ``scope`` is async or sync, None when it is not proven."""
-        return cast("Origin | None", self._origin(expression, scope, here=True) or None)
+        return cast("Origin | None", self._origin(expression, scope, "local") or None)
 
     def holds_sync(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether ``expression`` is, or may be made from, a session or connection that is not proven async."""
-        return self._mark(expression, scope, here=True) == SYNC
+        return self._mark(expression, scope, "local") == SYNC
 
     def factories(self, expression: libcst.BaseExpression, scope: Scope) -> tuple[libcst.Call, ...]:
         """Return the calls of kwik's sync factories in the function of ``scope`` that ``expression`` comes from."""
@@ -66,24 +71,22 @@ class Origins:
         pending = [(expression, scope)]
         while pending:
             node, at = pending.pop()
-            match node:
-                case libcst.Name(value=name):
-                    key, bindings, is_local = self._sources(name, at) or (name, (), False)
-                    if is_local and key not in seen:
-                        seen.add(key)
-                        pending += [(source, b.scope) for b in bindings if (source := _source(b)) is not None]
-                case libcst.NamedExpr(value=value):
-                    pending.append((value, at))
-                case libcst.IfExp(body=left, orelse=right) | libcst.BooleanOperation(left=left, right=right):
-                    pending += [(left, at), (right, at)]
-                case libcst.Call(func=func):
-                    callee = self._symbols.resolve(without_subscript(func), at)
-                    if names.FACTORY_RESULTS.get(callee) in SYNC_CLASSES or callee in SYNC_CONTEXTS:
-                        found[node] = None
-                    pending.append((func, at))
-                    pending += [(arg.value, at) for arg in node.args]
-                case libcst.Attribute(value=holder):
-                    pending.append((holder, at))
+            if isinstance(node, libcst.Name):
+                binder, bindings = self._symbols.possible_bindings(node.value, at)
+                if binder in {None, at} and (at, node.value) not in seen:
+                    seen.add((at, node.value))
+                    for binding in bindings:
+                        source = _source(binding)
+                        if source is not None:
+                            # What ``async with`` enters is async already, but may be made from what is not.
+                            entered = isinstance(binding, Entered) and binding.is_async
+                            pending += [(part, binding.scope) for part in (_parts(source) if entered else [source])]
+                continue
+            if isinstance(node, libcst.Call):
+                callee = self._symbols.resolve(without_subscript(node.func), at)
+                if names.FACTORY_RESULTS.get(callee) in SYNC_CLASSES or callee in SYNC_CONTEXTS:
+                    found[node] = None
+            pending += [(part, at) for part in _parts(node)]
         return tuple(found)
 
     def _solve(self, question: tuple[object, ...], compute: Callable[[], str | None]) -> str | None:
@@ -97,70 +100,76 @@ class Origins:
         type_ = self._symbols.type_of(expression, scope)
         return type_ if type_ and (type_ in SYNC_CLASSES or self._is_async(type_)) else None
 
-    def _sources(self, name: str, scope: Scope) -> tuple[object, Sequence[Binding], bool] | None:
-        """Return a key for the variable ``name`` is, its bindings, and whether it is a local of ``scope`` itself."""
-        found = self._symbols.bindings_of(name, scope)
-        if found is None:
-            return None
-        binder, bindings = found
-        if binder.kind == "function" and not any(isinstance(binding, Imported) for binding in bindings):
-            return (binder, name), bindings, binder is scope
-        definition = self._symbols.lookup(name, scope)
-        bindings = self._symbols.variable_bindings(definition)
-        return (definition, bindings, False) if bindings else None
+    def _sources(self, name: str, scope: Scope, view: View) -> tuple[object, Sequence[Binding], View]:
+        """Return a key for the variable ``name`` is, what it may be bound to, and the view of those bindings."""
+        binder, bindings = self._symbols.possible_bindings(name, scope)
+        is_local = binder in {None, scope}
+        is_known = binder is None or binder.kind == "function"
+        if is_known and not any(isinstance(binding, Imported) for binding in bindings):
+            return (binder, scope if name in scope.inner_names else None, name), bindings, view if is_local else "apart"
+        definition = self._symbols.lookup(name, scope) or ""
+        found = self._symbols.variable_bindings(definition)
+        if not found and self._symbols.definitions_of(definition):
+            found = [Defined(definition)]
+        return definition or (binder, name), found or bindings, "apart"
 
     # Whether an object is async.
 
-    def _origin(self, expression: libcst.BaseExpression, scope: Scope, *, here: bool) -> str | None:
+    def _origin(self, expression: libcst.BaseExpression, scope: Scope, view: View) -> str | None:
         type_ = self._type(expression, scope)
         if type_ is None:
             return None
         if isinstance(expression, libcst.Name):
-            found = self._sources(expression.value, scope)
-            if found is None:
+            key, bindings, view = self._sources(expression.value, scope, view)
+            if not bindings:
                 return ASYNC if self._is_async(type_) else None
-            key, bindings, is_local = found
-            here = here and is_local
-            return self._solve(("name", key, here), lambda: self._bound(bindings, type_, here=here))
-        return self._solve(("value", expression, scope, here), lambda: self._value(expression, type_, scope, here=here))
+            return self._solve(("name", key, view), lambda: self._bound(bindings, type_, view))
+        return self._solve(("value", expression, scope, view), lambda: self._value(expression, type_, scope, view))
 
-    def _bound(self, bindings: Sequence[Binding], type_: str, *, here: bool) -> str | None:
-        """Return the origin all the bindings of a name or attribute of class ``type_`` agree on."""
-        return join([self._binding(binding, type_, here=here) for binding in bindings])
+    def _bound(self, bindings: Sequence[Binding], type_: str, view: View) -> str | None:
+        """Return the origin all the bindings of a name of class ``type_`` agree on."""
+        return join([self._binding(binding, type_, view) for binding in bindings])
 
-    def _binding(self, binding: Binding, type_: str, *, here: bool) -> str | None:  # noqa: PLR0911
+    def _binding(self, binding: Binding, type_: str, view: View) -> str | None:  # noqa: PLR0911
         match binding:
             case Received(function=function, position=position):
-                return self._received(function, position, type_)
+                return self._received(function, position, type_, view)
             case Assigned(value=value, scope=scope, annotation=annotation):
-                if value is not None and self._type(value, scope) is not None:
-                    return self._origin(value, scope, here=here)
-                if annotation is not None:
-                    if value is not None and self._mark(value, scope, here=here) == SYNC:
-                        return None
-                    # The conversion does not change the variables of a module.
-                    return self._declared(type_) if scope.kind != "module" or self._is_async(type_) else None
-                return NOTHING if is_none(value) else None
-            case Entered(is_async=True):
-                return ASYNC
-            case Entered(context=context, scope=scope):
-                return self._entered(context, type_, scope, here=here)
+                if annotation is None or (value is not None and self._type(value, scope) is not None):
+                    return NOTHING if is_none(value) else self._origin(value, scope, view)
+                if value is not None and self._mark(value, scope, view) == SYNC:
+                    return None
+                # The conversion does not change the variables of a module.
+                return self._declared(type_) if scope.kind != "module" or self._is_async(type_) else None
+            case Entered(context=context, scope=scope, is_async=is_async):
+                return self._entered(context, type_, scope, view, is_async=is_async)
             case Defined(name=name):  # a property
-                return self._returned(name, type_)
+                return self._returned(name, type_, "apart")
             case _:
-                return ASYNC if self._is_async(type_) else None
+                return None
 
     def _declared(self, type_: str) -> str | None:
         """Return the origin of what an annotation, or a fixture of kwik, says is a ``type_``."""
         return ASYNC if type_ in CONVERTED_ANNOTATIONS or self._is_async(type_) else None
 
-    def _received(self, function: RawFunction, position: int, type_: str) -> str | None:
-        """Return the origin of a parameter: what the fixture that fills it gives, else what its annotation says."""
+    def _received(self, function: RawFunction, position: int, type_: str, view: View) -> str | None:
+        """
+        Return the origin of a parameter.
+
+        It is that of what the fixture that fills it gives, else what its annotation says, unless its default says
+        otherwise.
+        """
         parameter = self._symbols.function_of[function.scope].parameters[position]
         if parameter.fixture in names.SYNC_FIXTURES:
             return SYNC
-        fixtures = self._symbols.fixtures_for(function, parameter.name)
-        return join([self._given(fixture, type_) for fixture in fixtures]) if fixtures else self._declared(type_)
+        if fixtures := self._symbols.fixtures_for(function, parameter.name):
+            return join([self._given(fixture, type_) for fixture in fixtures])
+        default = function.parameters[position][1].default
+        if default is None or is_none(default) or view == "called":
+            return self._declared(type_)
+        if self._type(default, function.enclosing) is not None:
+            return join([self._declared(type_), self._origin(default, function.enclosing, "apart")])
+        return None if self._mark(default, function.enclosing, "apart") == SYNC else self._declared(type_)
 
     def _given(self, fixture: RawFunction | None, type_: str) -> str | None:
         """Return the origin of what a fixture of the project gives to a parameter annotated as a ``type_``."""
@@ -169,11 +178,11 @@ class Origins:
         values = [*fixture.returned, *fixture.yielded]
         followed = [value for value in values if self._type(value, fixture.scope) is not None]
         if len(followed) == len(values) > 0:
-            return join([self._origin(value, fixture.scope, here=False) for value in followed])
-        marked = any(self._mark(value, fixture.scope, here=False) == SYNC for value in values)
+            return join([self._origin(value, fixture.scope, "apart") for value in followed])
+        marked = self._result_mark(fixture, "apart") == SYNC
         return ASYNC if self._is_async(type_) and not marked else None
 
-    def _returned(self, name: str, type_: str) -> str | None:
+    def _returned(self, name: str, type_: str, view: View) -> str | None:
         """
         Return the origin of what a function of the project gives, annotated as a ``type_``.
 
@@ -184,8 +193,8 @@ class Origins:
             if is_none(value):
                 return NOTHING
             if self._type(value, scope) is not None:
-                return self._origin(value, scope, here=False)
-            return None if self._mark(value, scope, here=False) == SYNC else self._declared(type_)
+                return self._origin(value, scope, view)
+            return None if self._mark(value, scope, view) == SYNC else self._declared(type_)
 
         def compute() -> str | None:
             found = []
@@ -194,106 +203,119 @@ class Origins:
                 found += [origin(value, raw.scope) for value in values] or [self._declared(type_)]
             return join(found)
 
-        return self._solve(("result", name), compute)
+        return self._solve(("result", name, view), compute)
 
-    def _value(  # noqa: PLR0911
-        self, expression: libcst.BaseExpression, type_: str, scope: Scope, *, here: bool
-    ) -> str | None:
+    def _value(self, expression: libcst.BaseExpression, type_: str, scope: Scope, view: View) -> str | None:
         match expression:
             case libcst.NamedExpr(value=value):
-                return self._origin(value, scope, here=here)
+                return self._origin(value, scope, view)
             case libcst.IfExp(body=left, orelse=right) | libcst.BooleanOperation(left=left, right=right):
                 parts = [part for part in (left, right) if not is_none(part)]
-                return join([self._origin(part, scope, here=here) for part in parts])
+                return join([self._origin(part, scope, view) for part in parts])
             case libcst.Attribute():
-                return self._attribute(expression, type_, scope, here=here)
-            case libcst.Call(func=func) | libcst.Await(expression=libcst.Call(func=func)) if self._is_function(
-                func, scope
-            ):
+                return self._attribute(expression, type_, scope, view)
+            case libcst.Call() | libcst.Await(expression=libcst.Call()):
                 call = expression.expression if isinstance(expression, libcst.Await) else expression
-                return self._called(call, type_, scope, here=here)
-            case _ if self._is_async(type_):
-                return ASYNC
-            case libcst.Call():
-                return self._made(expression, scope, here=here)
+                return self._call(call, type_, scope, view)
             case _:
-                return None
+                return self._unless_marked(ASYNC, _parts(expression), scope, view) if self._is_async(type_) else None
 
-    def _attribute(self, expression: libcst.Attribute, type_: str, scope: Scope, *, here: bool) -> str | None:
+    def _unless_marked(
+        self, origin: str | None, parts: Iterable[libcst.BaseExpression], scope: Scope, view: View
+    ) -> str | None:
+        """Return ``origin``, or None for an async one when a part of the expression is marked."""
+        return None if origin == ASYNC and any(self._mark(part, scope, view) == SYNC for part in parts) else origin
+
+    def _attribute(self, expression: libcst.Attribute, type_: str, scope: Scope, view: View) -> str | None:
         name, holder = expression.attr.value, expression.value
         last = holder.attr.value if isinstance(holder, libcst.Attribute) else None
         if type_ == names.SESSIONMAKER and (last, name) == names.APP_SESSION_FACTORY:
             return ASYNC  # ``Kwik`` creates it
-        found = (
-            self._bound(bindings, type_, here=False)
-            if (bindings := self._attribute_sources(expression, scope))
-            else None
-        )
-        if found is None and self._is_async(type_):
-            found = ASYNC
-        return None if found == ASYNC and self._mark(holder, scope, here=here) == SYNC else found
+        is_built = self._is_built(holder, scope)
+        bindings = self._symbols.attribute_bindings(expression, scope)
+        found = [
+            self._binding(binding, type_, "called" if is_built and _is_in_constructor(binding) else "apart")
+            for binding in bindings
+        ]
+        origin = join(found) if found else ASYNC if self._is_async(type_) else None
+        return self._unless_marked(origin, [holder], scope, view)
 
-    def _attribute_sources(self, expression: libcst.Attribute, scope: Scope) -> Sequence[Binding]:
-        """Return the bindings of a variable read from a module or class, or of an attribute of an instance."""
-        cls = self._symbols.type_of(expression.value, scope)
-        if cls is not None:
-            return self._symbols.attribute_bindings(cls, expression.attr.value)
-        return self._symbols.variable_bindings(self._symbols.resolve(expression, scope))
+    def _is_built(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether an expression only gives objects whose constructor is called in sight."""
+        seen: set[str] = set()
+        pending = [expression]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, libcst.Name):
+                binder, bindings = self._symbols.possible_bindings(node.value, scope)
+                values = [binding.value for binding in bindings if isinstance(binding, Assigned)]
+                if binder is not scope or len(values) != len(bindings) or None in values:
+                    return False
+                if node.value not in seen:
+                    seen.add(node.value)
+                    pending += values
+            elif (
+                not isinstance(node, libcst.Call)
+                or self._symbols.resolve(node.func, scope) not in self._symbols.classes
+            ):
+                return False
+        return True
 
-    def _from_arguments(self, call: libcst.Call, scope: Scope, otherwise: str | None) -> str | None:
-        """Return the origin of what a call makes: sync when it is given a sync object, else ``otherwise``."""
-        followed = [arg.value for arg in call.args if self._type(arg.value, scope) is not None]
-        origins = {self._origin(value, scope, here=True) for value in followed}
-        if NOTHING in origins:
-            return NOTHING
-        if SYNC in origins:
-            return SYNC
-        return None if any(self._mark(arg.value, scope, here=True) == SYNC for arg in call.args) else otherwise
-
-    def _is_function(self, func: libcst.BaseExpression, scope: Scope) -> bool:
-        """Tell whether a callee is a function of the project, and not a property that holds a session factory."""
-        name = self._symbols.resolve(func, scope)
-        is_factory = name in names.FACTORY_RESULTS or name in names.SESSION_CONTEXTS
-        return name in self._symbols.functions and not is_factory and self._type(func, scope) is None
-
-    def _called(self, call: libcst.Call, type_: str, scope: Scope, *, here: bool) -> str | None:
-        """Return the origin of what a call of a function of the project gives; it may give back what it is given."""
-        found = self._returned(self._symbols.resolve(call.func, scope) or "", type_)
-        return None if found == ASYNC and self._mark_of_parts(call, scope, here=here) == SYNC else found
-
-    def _made(self, call: libcst.Call, scope: Scope, *, here: bool) -> str | None:
-        """Return the origin of what a call gives: that of the factory, or of the object whose method it is."""
+    def _call(self, call: libcst.Call, type_: str, scope: Scope, view: View) -> str | None:  # noqa: PLR0911
+        """Return the origin of what a call gives: that of what it calls, or of the object whose method it is."""
         func = call.func
-        callee = self._symbols.resolve(without_subscript(func), scope)
+        callee = self._symbols.resolve(without_subscript(func), scope) or ""
         if callee in names.LIBRARY_FACTORIES:
             return SYNC
         if callee in names.FACTORY_RESULTS:
+            if self._is_async(type_):
+                return ASYNC
             # The conversion leaves ``create_session_factory`` alone.
-            made = ASYNC if here and callee != names.SESSION_FACTORY else None
-        elif self._type(func, scope) is not None:
-            made = self._origin(func, scope, here=here)
-        else:
-            made = self._origin(func.value, scope, here=here) if isinstance(func, libcst.Attribute) else None
-        return self._from_arguments(call, scope, made)
+            made = ASYNC if view == "local" and callee != names.SESSION_FACTORY else None
+            return self._from_arguments(call, scope, view, made)
+        if self._type(func, scope) is not None:  # a session factory
+            return self._from_arguments(call, scope, view, self._origin(func, scope, view))
+        if self._symbols.definitions_of(callee):
+            made = self._returned(callee, type_, "called")
+            return None if made == ASYNC and self._value_mark(call, scope, view) == SYNC else made
+        if callee == type_ or callee in self._symbols.classes:
+            return ASYNC if self._is_async(type_) else self._from_arguments(call, scope, view, None)
+        made = self._origin(func.value, scope, view) if isinstance(func, libcst.Attribute) else None
+        return self._from_arguments(call, scope, view, made)
 
-    def _entered(self, context: libcst.BaseExpression, type_: str, scope: Scope, *, here: bool) -> str | None:
-        """Return the origin of ``target`` in ``with context as target``."""
-        if not isinstance(context, libcst.Call) or self._type(context, scope) is not None:
-            return self._origin(context, scope, here=here)
-        if self._symbols.resolve(context.func, scope) in names.SESSION_CONTEXTS:
-            for arg in context.args:
+    def _from_arguments(self, call: libcst.Call, scope: Scope, view: View, otherwise: str | None) -> str | None:
+        """Return the origin of what a call makes: sync when it is given a sync object, else ``otherwise``."""
+        values = [arg.value for arg in call.args]
+        origins = {self._origin(value, scope, view) for value in values if self._type(value, scope) is not None}
+        if NOTHING in origins:
+            return NOTHING
+        return SYNC if SYNC in origins else self._unless_marked(otherwise, values, scope, view)
+
+    def _entered(
+        self, context: libcst.BaseExpression, type_: str, scope: Scope, view: View, *, is_async: bool
+    ) -> str | None:
+        """Return the origin of ``target`` in ``with context as target``, or in ``async with``."""
+        call = context if isinstance(context, libcst.Call) else None
+        callee = None if call is None else self._symbols.resolve(call.func, scope)
+        if call is not None and callee not in names.SESSION_CONTEXTS and self._symbols.definitions_of(callee or ""):
+            return self._call(call, type_, scope, view)
+        if is_async:
+            # Only an async object can be entered; what it is made from may still say that this one is not.
+            parts = [context] if call is None else [*_receiver(call), *(arg.value for arg in call.args)]
+            return self._unless_marked(ASYNC, parts, scope, view)
+        if call is None or self._type(call, scope) is not None:
+            return self._origin(context, scope, view)
+        if callee in names.SESSION_CONTEXTS:
+            for arg in call.args:
                 if self._type(arg.value, scope) == names.SESSION:
-                    return self._origin(arg.value, scope, here=here)
-            return self._from_arguments(context, scope, ASYNC if here else None)
-        if self._is_function(context.func, scope):
-            return self._called(context, type_, scope, here=here)
+                    return self._origin(arg.value, scope, view)
+            return self._from_arguments(call, scope, view, ASYNC if view == "local" else None)
         # ``engine.begin()``: a connection of that engine.
-        func = context.func
-        return self._origin(func.value, scope, here=here) if isinstance(func, libcst.Attribute) else None
+        return self._origin(call.func.value, scope, view) if isinstance(call.func, libcst.Attribute) else None
 
     # Whether an object that is not async went into another one.
 
-    def _mark(self, expression: libcst.BaseExpression, scope: Scope, *, here: bool) -> str:
+    def _mark(self, expression: libcst.BaseExpression, scope: Scope, view: View) -> str:
         """
         Return ``SYNC`` for an object that is not proven async or may hold one, else ``NOTHING``.
 
@@ -302,76 +324,129 @@ class Origins:
         """
         type_ = self._type(expression, scope)
         if type_ is not None and type_ != names.ENGINE:
-            return SYNC if self._origin(expression, scope, here=here) in {None, SYNC} else NOTHING
+            return SYNC if self._origin(expression, scope, view) in {None, SYNC} else NOTHING
         if isinstance(expression, libcst.Name):
-            found = self._sources(expression.value, scope)
-            if found is None:
-                return NOTHING
-            key, bindings, is_local = found
-            here = here and is_local
-            return self._solve(("mark", key, here), lambda: self._marks_of(bindings, here=here)) or NOTHING
-        question = ("mark", expression, scope, here)
-        return self._solve(question, lambda: self._value_mark(expression, scope, here=here)) or NOTHING
+            key, bindings, view = self._sources(expression.value, scope, view)
+            return self._solve(("mark", key, view), lambda: self._marks_of(bindings, view)) or NOTHING
+        question = ("mark", expression, scope, view)
+        return self._solve(question, lambda: self._value_mark(expression, scope, view)) or NOTHING
 
-    def _marks_of(self, bindings: Sequence[Binding], *, here: bool) -> str:
-        return _any_sync(self._binding_mark(binding, here=here) for binding in bindings)
+    def _marks_of(self, bindings: Iterable[Binding], view: View) -> str:
+        return _any_sync(self._binding_mark(binding, view) for binding in bindings)
 
-    def _binding_mark(self, binding: Binding, *, here: bool) -> str:
+    def _binding_mark(self, binding: Binding, view: View) -> str:
         if isinstance(binding, Received):
-            parameter = self._symbols.function_of[binding.function.scope].parameters[binding.position]
-            if parameter.fixture in names.SYNC_FIXTURES:
-                return SYNC
-            fixtures = self._symbols.fixtures_for(binding.function, parameter.name)
-            return _any_sync(self._result_mark(fixture) for fixture in fixtures if fixture is not None)
+            return self._received_mark(binding.function, binding.position, view)
         if isinstance(binding, Defined):
-            return _any_sync(map(self._result_mark, self._symbols.definitions_of(binding.name)))
+            return self._results_mark(binding.name, "apart")
         source = _source(binding)
-        return NOTHING if source is None else self._mark(source, binding.scope, here=here)
+        return NOTHING if source is None else self._mark(source, binding.scope, view)
 
-    def _result_mark(self, function: RawFunction) -> str:
-        """Return the mark of what a function returns or yields."""
+    def _received_mark(self, function: RawFunction, position: int, view: View) -> str:
+        parameter = self._symbols.function_of[function.scope].parameters[position]
+        if parameter.fixture in names.SYNC_FIXTURES:
+            return SYNC
+        if fixtures := self._symbols.fixtures_for(function, parameter.name):
+            return _any_sync(self._result_mark(fixture, "apart") for fixture in fixtures if fixture is not None)
+        default = function.parameters[position][1].default
+        return NOTHING if default is None or view == "called" else self._mark(default, function.enclosing, "apart")
+
+    def _results_mark(self, name: str, view: View) -> str:
+        """Return the mark of what a function of the project gives."""
+        return _any_sync(self._result_mark(raw, view) for raw in self._symbols.definitions_of(name))
+
+    def _result_mark(self, function: RawFunction, view: View) -> str:
+        """Return the mark of what a definition returns or yields."""
         values = [*function.returned, *function.yielded]
-        return (
-            self._solve(
-                ("mark", function), lambda: _any_sync(self._mark(value, function.scope, here=False) for value in values)
-            )
-            or NOTHING
+
+        def compute() -> str:
+            return _any_sync(self._mark(value, function.scope, view) for value in values)
+
+        return self._solve(("mark", function, view), compute) or NOTHING
+
+    def _value_mark(self, expression: libcst.BaseExpression, scope: Scope, view: View) -> str:
+        own: str | None = None
+        if isinstance(expression, libcst.Attribute):
+            own = self._marks_of(self._symbols.attribute_bindings(expression, scope), "apart")
+            own = own or self._results_mark(self._symbols.resolve(expression, scope) or "", "apart")
+        elif isinstance(expression, libcst.Call):
+            own = self._call_mark(expression, scope)
+            callee = self._symbols.resolve(expression.func, scope) or ""
+            if self._symbols.definitions_of(callee):
+                # The call says which defaults are used, and the function is not otherwise a part of the result.
+                parts = [*_receiver(expression), *(arg.value for arg in expression.args)]
+                return own or _any_sync(self._mark(part, scope, view) for part in parts)
+        return own or _any_sync(self._mark(part, scope, view) for part in _parts(expression))
+
+    def _call_mark(self, call: libcst.Call, scope: Scope) -> str:
+        """Return the mark of what a function gives by itself, and of the defaults the call leaves in use."""
+        callee = self._symbols.resolve(without_subscript(call.func), scope) or ""
+        if callee in names.LIBRARY_FACTORIES:
+            return SYNC
+        is_class = callee in self._symbols.classes
+        function = self._symbols.find_method(callee, "__init__") if is_class else callee
+        definitions = self._symbols.definitions_of(function or "")
+        skipped = [is_class or not self._is_unbound(call.func, raw, scope) for raw in definitions]
+        defaults = (
+            (raw, default)
+            for raw, is_given in zip(definitions, skipped, strict=True)
+            for default in _defaults_in_use(call, raw, is_given=is_given)
         )
+        own = _any_sync(self._mark(default, raw.enclosing, "apart") for raw, default in defaults)
+        return own or (NOTHING if is_class else self._results_mark(callee, "called"))
 
-    def _value_mark(self, expression: libcst.BaseExpression, scope: Scope, *, here: bool) -> str:
-        match expression:
-            case libcst.NamedExpr(value=value) | libcst.Await(expression=value):
-                return self._mark(value, scope, here=here)
-            case libcst.IfExp(body=left, orelse=right) | libcst.BooleanOperation(left=left, right=right):
-                return _any_sync(self._mark(part, scope, here=here) for part in (left, right))
-            case libcst.Attribute(value=holder):
-                own = self._marks_of(self._attribute_sources(expression, scope), here=False)
-                return own or self._mark(holder, scope, here=here)
-            case libcst.Call(func=func):
-                callee = self._symbols.resolve(func, scope)
-                if callee in names.LIBRARY_FACTORIES:
-                    return SYNC
-                results = map(self._result_mark, self._symbols.definitions_of(callee or ""))
-                return self._mark_of_parts(expression, scope, here=here) or _any_sync(results)
-            case _:
-                return NOTHING
+    def _is_unbound(self, func: libcst.BaseExpression, function: RawFunction, scope: Scope) -> bool:
+        """Tell whether ``func`` is a method read from its class, whose first argument is the instance."""
+        if not isinstance(func, libcst.Attribute) or function.scope.receiver == "class":
+            return False
+        return self._symbols.type_of(func.value, scope) is None and self._symbols.super_class(func.value, scope) is None
 
-    def _mark_of_parts(self, call: libcst.Call, scope: Scope, *, here: bool) -> str:
-        """Return the mark of the arguments of a call and of the object whose method it calls."""
-        parts = [arg.value for arg in call.args]
-        if isinstance(call.func, libcst.Attribute):
-            parts.append(call.func.value)
-        return _any_sync(self._mark(part, scope, here=here) for part in parts)
+
+def _defaults_in_use(call: libcst.Call, function: RawFunction, *, is_given: bool) -> Iterator[libcst.BaseExpression]:
+    """
+    Yield the default of each parameter that ``call`` does not certainly pass.
+
+    ``is_given`` tells whether Python itself passes the first parameter of a method.
+    """
+    passed = {arg.keyword.value for arg in call.args if arg.keyword is not None}
+    certain = takewhile(lambda arg: not arg.star and arg.keyword is None, call.args)
+    positional = len(list(certain)) + (function.scope.owner is not None and is_given)
+    for position, (kind, param) in enumerate(function.parameters):
+        by_position = kind in {"positional_only", "positional"} and position < positional
+        if param.default is not None and not by_position and param.name.value not in passed:
+            yield param.default
 
 
 def _source(binding: Binding) -> libcst.BaseExpression | None:
-    """Return the expression a binding takes its value from; what ``async with`` enters is async already."""
+    """Return the expression a binding takes its value from, or a part of it."""
     match binding:
-        case Assigned(value=value):
-            return value
-        case Entered(context=context, is_async=False):
-            return context
+        case Assigned(value=source) | Entered(context=source) | Derived(source=source):
+            return source
     return None
+
+
+def _is_in_constructor(binding: Binding) -> bool:
+    return isinstance(binding, Assigned) and binding.scope.name.endswith(".__init__")
+
+
+def _receiver(call: libcst.Call) -> list[libcst.BaseExpression]:
+    return [call.func.value] if isinstance(call.func, libcst.Attribute) else []
+
+
+def _parts(node: libcst.CSTNode) -> Iterator[libcst.BaseExpression]:
+    """Yield the outermost expressions inside a node that are values: not the names it binds or gives to a keyword."""
+    match node:
+        case libcst.Attribute(value=value) | libcst.NamedExpr(value=value) | libcst.Arg(value=value):
+            yield value
+        case libcst.Param(default=default):
+            if default is not None:
+                yield default
+        case _:
+            for child in node.children:
+                if isinstance(child, libcst.BaseExpression):
+                    yield child
+                else:
+                    yield from _parts(child)
 
 
 def _any_sync(marks: Iterable[str]) -> str:

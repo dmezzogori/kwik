@@ -54,6 +54,8 @@ def test_owner_is_not_compared() -> None:
     assert with_owner != Resolved("execute", "session_sync", SESSION)
 
 
+AWAITABLE = Resolved("flush", "session_awaitable")
+STAYS_SYNC = Resolved("flush", "session_sync")
 OTHER = "import sqlalchemy\nengine = sqlalchemy.create_engine('x')\n"
 SESSION_HEADER = (
     "import sqlalchemy as sa\nimport sqlalchemy.orm\nimport kwik.dependencies\n"
@@ -67,7 +69,8 @@ SESSION_HEADER = (
     "    create_session, create_session_factory, session_scope, async_session_scope)\n"
     "from kwik.dependencies import ApiKeyContext, NoUserContext, UserContext, Session as Request\n"
     "from vendor import make\n"
-    "from vendor import vendor_scope\nfrom app import other\nfrom app.other import engine as imported\n"
+    "from kwik.testing.fixtures import rolled_back_session\nfrom vendor import made, vendor_scope\n"
+    "from app import other\nfrom app.other import engine as imported\n"
     "sa_engine = sa_create_engine('x')\nrenamed = sa_engine\nkwik_engine = create_engine(make())\n"
     "noted: Session = make()\n"
     "class Db:\n    engine = sa.create_engine('x')\n"
@@ -185,6 +188,12 @@ SESSION_HEADER = (
             Resolved("flush", "session_awaitable"),
             SESSION,
         ),
+        (
+            "",
+            "async with rolled_back_session(made) as s:\n    def inner():\n        s.flush()",
+            Resolved("flush", "session_awaitable"),
+            SESSION,
+        ),
         ("e", "with vendor_scope(e) as s:\n    s.flush()", Unresolved("flush"), None),
         ("s: Odd", "s.flush()", Unresolved("flush"), None),
         ("s: Mine", "s.flush()", Unresolved("flush"), None),
@@ -275,8 +284,6 @@ RETURNED = (
     "class Keeper:\n    def __init__(self, e):\n        self.session = passed(create_session(e))\n"
     "def sync_repo() -> Repo:\n    return Repo(Session(engine))\n"
 )
-AWAITABLE = Resolved("flush", "session_awaitable")
-STAYS_SYNC = Resolved("flush", "session_sync")
 
 
 @pytest.mark.parametrize(
@@ -564,6 +571,182 @@ def test_targets(tmp_path: Path, call: str, expected: Resolved | Unresolved) -> 
     assert resolve_in(s, "app.m.f", call) == expected
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def load() -> A: ...\nload = made.task(load)\n",
+        "def load() -> A: ...\nload = retry(load)\n",
+        "if made:\n    def load() -> A: ...\nelse:\n    load = made()\n",
+        "def load() -> A: ...\nfor load in made: ...\n",
+        "def load() -> A: ...\ndef change():\n    global load\n    load = made()\n",
+        "class load(A): ...\nload = retry(load)\n",
+        "class load(A):\n    def __init__(self): ...\nload = retry(load)\n",
+        "if made:\n    class load(A): ...\nelse:\n    load = made()\n",
+    ],
+)
+def test_a_name_rebound_by_a_call_is_not_its_definition(tmp_path: Path, source: str) -> None:
+    """What a call returned may not be the function or class it was given, here or where it is imported."""
+    head = "from vendor import made, retry\nclass A:\n    @staticmethod\n    def go(): ...\n"
+    s = project(
+        tmp_path,
+        {
+            "src/app/m.py": f"{head}{source}def f(): ...\n",
+            "src/app/n.py": "from app.m import load\nfrom app import m\ndef f(): ...\n",
+        },
+    )
+    for call, name in (("load()", "load"), ("load().go()", "go"), ("load.go()", "go")):
+        assert resolve_in(s, "app.m.f", call) == Unresolved(name), call
+        assert resolve_in(s, "app.n.f", call) == Unresolved(name), call
+    assert resolve_in(s, "app.n.f", "m.load()") == Unresolved("load")
+    assert resolve_in(s, "app.m.f", "A.go()") == Resolved("app.m.A.go", "project")
+
+
+def test_a_method_rebound_by_a_call_is_not_its_definition(tmp_path: Path) -> None:
+    """The same holds in the body of a class."""
+    source = (
+        "from vendor import retry\nclass A:\n    def go(self) -> 'A': ...\n    go = retry(go)\n    def run(self): ...\n"
+        "def f(a: A): ...\n"
+    )
+    s = project(tmp_path, {"src/app/m.py": source})
+    assert resolve_in(s, "app.m.f", "a.go()") == Unresolved("go")
+    assert resolve_in(s, "app.m.f", "a.go().run()") == Unresolved("run")
+    assert resolve_in(s, "app.m.f", "a.run()") == Resolved("app.m.A.run", "project")
+
+
+FLOWS = (
+    "from collections.abc import AsyncIterator\nfrom contextlib import asynccontextmanager\n"
+    "from dataclasses import dataclass, field\nfrom fastapi import Depends\nimport sqlalchemy as sa\n"
+    "from sqlalchemy.orm import Session\nfrom sqlalchemy.ext.asyncio import AsyncSession\n"
+    "from kwik.database import create_session, async_session_scope\n"
+    "from kwik.testing.fixtures import rolled_back_session\nfrom vendor import made, call\n"
+    "eng = sa.create_engine('x')\nsync = Session(eng)\n"
+    "class Holder:\n    def __init__(self, session: Session):\n        self.session = session\n"
+    "class Unit:\n    def __init__(self, sessions):\n        self.session: Session = sessions[0]\n"
+    "class Default:\n    def __init__(self, x=1, session: Session = Session(eng)):\n        self.session = session\n"
+    "    def m(self):\n        self.session.flush()\n"
+    "class Later:\n    def open(self, s: Session = Session(eng)):\n        self.session = s\n"
+    "@dataclass\nclass Data:\n    session: Session = field(default_factory=lambda: Session(eng))\n"
+    "def sync_db():\n    yield Session(eng)\n"
+    "def passed(s: Session = Session(eng)) -> Session:\n    return s\n"
+    "async def aget(s: Session) -> Session:\n    return s\n"
+    "@asynccontextmanager\nasync def ascope(s: Session) -> AsyncIterator[Session]:\n    yield s\n"
+    "@asynccontextmanager\nasync def sync_scope() -> AsyncIterator[Session]:\n"
+    "    with Session(eng) as c:\n        yield c\n"
+    "@asynccontextmanager\nasync def sync_connection() -> AsyncIterator[sa.Connection]:\n"
+    "    with eng.connect() as c:\n        yield c\n"
+    "class Db:\n    engine = sa.create_engine('x')\n    shared: Session = sync\n"
+    "    @classmethod\n    def c(cls):\n        with create_session(cls.engine) as s:\n            s.flush()\n"
+    "    def i(self):\n        with create_session(type(self).engine) as s:\n            s.flush()\n"
+    "    def d(self):\n        with create_session(self.__class__.engine) as s:\n            s.flush()\n"
+    "class TestDb(Db):\n    def u(self):\n        with create_session(super().engine) as s:\n            s.flush()\n"
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Holder(*[sync]).session.flush()",
+        "Holder(**{'session': sync}).session.flush()",
+        "p = (sync, 1)\nHolder(p[0]).session.flush()",
+        "p = {'s': sync}\nHolder(p['s']).session.flush()",
+        "p = [sync]\nHolder(p[-1]).session.flush()",
+        "a, b = sync, 1\nHolder(a).session.flush()",
+        "(a, *b), c = (sync, 1), 2\nHolder(b).session.flush()",
+        "for a in [sync]:\n    Holder(a).session.flush()",
+        "for a, b in made([sync]):\n    Holder(a).session.flush()",
+        "[Holder(a).session.flush() for a in [sync]]",
+        "[Holder(a).session.flush() for a, _ in zip([sync], q)]",
+        "with made(sync) as (a, b):\n    Holder(a).session.flush()",
+        "async with made(sync) as a:\n    Holder(a).session.flush()",
+        "match (sync, 1):\n    case (a, _):\n        Holder(a).session.flush()",
+        "match made(sync):\n    case {'s': a, **rest}:\n        Holder(rest).session.flush()",
+        "match [sync]:\n    case [*a]:\n        Holder(a).session.flush()",
+        "a = []\na += [sync]\nHolder(a).session.flush()",
+        "Holder((a := sync)).session.flush()",
+        "Holder([sync][0] if q else s).session.flush()",
+        "Holder((lambda: sync)()).session.flush()",
+        "Holder(made(lambda: sync)).session.flush()",
+        "Holder([x for x in [sync]][0]).session.flush()",
+        "Holder(f'{sync}').session.flush()",
+        "Holder((await call(sync))).session.flush()",
+        "Holder(call(key=[sync])).session.flush()",
+        "Holder(not sync).session.flush()",
+        "Holder([sync] + q).session.flush()",
+        "Unit([sync]).session.flush()",
+        "Default().session.flush()",
+        "Default(1).session.flush()",
+        "Default(*q).session.flush()",
+        "Default(**q).session.flush()",
+        "h = Default()\nh.session.flush()",
+        "h.session.flush()",
+        "Later().session.flush()",
+        "Data().session.flush()",
+        "passed().flush()",
+        "unpassed.flush()",
+        "depends.flush()",
+        "x = await aget(sync)\nx.flush()",
+        "async with ascope(sync) as x:\n    x.flush()",
+        "async with ascope(*[sync]) as x:\n    x.flush()",
+        "async with sync_scope() as x:\n    x.flush()",
+        "async with sync_connection() as x:\n    x.commit()",
+        "async with async_session_scope(session=sync) as x:\n    x.flush()",
+        "with create_session(Db.engine) as x:\n    x.flush()",
+        "with create_session(TestDb.engine) as x:\n    x.flush()",
+        "with create_session(type(t).engine) as x:\n    x.flush()",
+        "TestDb.engine.dispose()",
+        "TestDb.shared.flush()",
+    ],
+)
+def test_a_sync_object_is_followed_through_any_expression(tmp_path: Path, body: str) -> None:
+    """An expression the walk knows nothing of carries what its parts carry."""
+    lines = "".join(f"    {line}\n" for line in body.splitlines())
+    signature = "s: Session, q, h: Default, t: TestDb, unpassed: Session = sync, depends: Session = Depends(sync_db)"
+    s = project(tmp_path, {"src/app/m.py": f"{FLOWS}async def f({signature}):\n{lines}"})
+    found = resolve_in(s, "app.m.f")
+    assert not isinstance(found, Resolved) or (found.kind, found.owner) == ("session_sync", None)
+
+
+@pytest.mark.parametrize("function", ["Db.c", "Db.i", "Db.d", "TestDb.u", "Default.m"])
+def test_a_sync_class_variable_is_followed_from_a_method(tmp_path: Path, function: str) -> None:
+    """A class is read through ``cls``, ``type(self)``, ``self.__class__`` and ``super()`` too."""
+    s = project(tmp_path, {"src/app/m.py": FLOWS})
+    found = resolve_in(s, f"app.m.{function}")
+    assert not isinstance(found, Resolved) or (found.kind, found.owner) == ("session_sync", None)
+
+
+@pytest.mark.parametrize(
+    ("body", "factories"),
+    [
+        ("Holder(*[s]).session.flush()", []),
+        ("Holder(**{'session': s}).session.flush()", []),
+        ("a, b = s, 1\nHolder(a).session.flush()", []),
+        ("Unit([s]).session.flush()", []),
+        ("Default(1, s).session.flush()", []),
+        ("Default(session=s).session.flush()", []),
+        ("passed(s).flush()", []),
+        ("(await aget(s)).flush()", []),
+        ("async with ascope(s) as x:\n    x.flush()", []),
+        ("depends.flush()", []),
+        ("optional.flush()", []),
+        ("x = await aget(create_session(e))\nx.flush()", ["create_session(e)"]),
+        ("Holder(*[create_session(e)]).session.flush()", ["create_session(e)"]),
+        ("a, b = create_session(e), 1\nHolder(a).session.flush()", ["create_session(e)"]),
+        ("Holder([a for a in [create_session(e)]][0]).session.flush()", ["create_session(e)"]),
+        ("async with ascope(create_session(e)) as x:\n    x.flush()", ["create_session(e)"]),
+        ("async with async_session_scope(session=create_session(e)) as x:\n    x.flush()", ["create_session(e)"]),
+        ("async with rolled_back_session(e) as x:\n    x.flush()", []),
+    ],
+)
+def test_an_async_session_is_followed_through_any_expression(tmp_path: Path, body: str, factories: list[str]) -> None:
+    """The same forms keep an async session proven, and name the factories it needs."""
+    lines = "".join(f"    {line}\n" for line in body.splitlines())
+    signature = "s: Session, e, depends: Session = Depends(made), optional: Session | None = None"
+    s = project(tmp_path, {"src/app/m.py": f"{FLOWS}async def f({signature}):\n{lines}"})
+    found = resolve_in(s, "app.m.f")
+    assert found == AWAITABLE
+    assert [libcst.Module([]).code_for_node(call) for call in found.needs_factory] == factories
+
+
 def test_scopes_and_hierarchies(tmp_path: Path) -> None:
     """The function decides what a name means, and only bases certain to come first are followed."""
     s = project(tmp_path, {"src/app/m.py": TARGETS, "src/app/auth.py": STORE})
@@ -683,8 +866,12 @@ def test_the_factories_a_session_needs(tmp_path: Path, signature: str, body: str
         ("s.run_sync(lambda session: work(session))", "lambda session: work(session)"),
         ("c.run_sync(work)", "app.m.work"),
         ("unknown.run_sync(work)", "app.m.work"),
-        ("s.run_sync(unknown)", None),
-        ("s.run_sync()", None),
+        # A call of ``run_sync`` whose function is not found.
+        ("s.run_sync(unknown)", ""),
+        ("s.run_sync()", ""),
+        ("s.run_sync(*unknown)", ""),
+        ("s.run_sync(unknown(work))", ""),
+        ("run_sync(work)", None),
         ("s.execute(work)", None),
         ("to_thread.run_sync(work)", None),
         ("anyio.to_thread.run_sync(work)", None),
@@ -702,4 +889,10 @@ def test_the_callbacks_of_run_sync(tmp_path: Path, call: str, expected: str | No
     s = project(tmp_path, {"src/app/m.py": source})
     node = libcst.ensure_type(libcst.parse_expression(call), libcst.Call)
     found = run_sync_callback(node, module="app.m", function=s.functions["app.m.f"], symbols=s)
-    assert (libcst.Module([]).code_for_node(found) if isinstance(found, libcst.Lambda) else found) == expected
+    if expected is None:
+        assert found is None
+    else:
+        target = found.callback
+        assert (
+            libcst.Module([]).code_for_node(target) if isinstance(target, libcst.Lambda) else target or ""
+        ) == expected

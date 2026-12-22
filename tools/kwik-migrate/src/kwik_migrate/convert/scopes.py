@@ -79,11 +79,19 @@ class Received:
 
 
 @dataclass(frozen=True, eq=False)
+class Derived:
+    """A name bound to a part of ``source``, or to what it gives: an unpacking, a loop, a pattern."""
+
+    source: libcst.BaseExpression
+    scope: Scope
+
+
+@dataclass(frozen=True, eq=False)
 class Opaque:
-    """A name bound in a way that says nothing about its value: a loop, an unpacking or a pattern."""
+    """A name bound in a way that says nothing about its value."""
 
 
-Binding = Imported | Defined | Assigned | TypeAliased | Entered | Received | Opaque
+Binding = Imported | Defined | Assigned | TypeAliased | Entered | Received | Derived | Opaque
 OPAQUE = Opaque()
 
 
@@ -98,6 +106,8 @@ class Scope:
     bindings: dict[str, list[Binding]] = field(default_factory=dict)
     inner_names: set[str] = field(default_factory=set)
     """Names bound by a comprehension or a lambda directly in this scope: inside it they may be another object."""
+    inner_bindings: dict[str, list[Binding]] = field(default_factory=dict)
+    """What those comprehensions bind them to."""
     redirects: dict[str, Scope] = field(default_factory=dict)
     """The scope of each name declared ``global`` or ``nonlocal``."""
     nonlocals: set[str] = field(default_factory=set)
@@ -230,6 +240,7 @@ class _Collector(libcst.CSTVisitor):
         self.scopes: list[Scope] = []
         self.scope = self.module
         self.function: RawFunction | None = None
+        self.subjects: list[libcst.BaseExpression] = []
 
     # -- scopes ------------------------------------------------------------------------------------------------
 
@@ -287,7 +298,9 @@ class _Collector(libcst.CSTVisitor):
         self.scope.inner_names.update(param.name.value for _, param in _parameters(node.params))
 
     def visit_CompFor(self, node: libcst.CompFor) -> None:
-        self.scope.inner_names.update(name.value for name in _names(node.target))
+        for name in _names(node.target):
+            self.scope.inner_names.add(name.value)
+            self.scope.inner_bindings.setdefault(name.value, []).append(Derived(node.iter, self.scope))
 
     def visit_Yield(self, node: libcst.Yield) -> None:
         if self.function is not None:
@@ -316,8 +329,13 @@ class _Collector(libcst.CSTVisitor):
             if owner is not None:
                 owner.writes.setdefault(target.attr.value, []).append(binding)
         elif isinstance(target, libcst.Tuple | libcst.List):
+            match binding:
+                case Assigned(value=value) if value is not None:
+                    binding = Derived(value, self.scope)
+                case Entered(context=context):
+                    binding = Derived(context, self.scope)
             for element in target.elements:
-                self._bind_target(element.value, OPAQUE)
+                self._bind_target(element.value, binding)
 
     def _owner_of(self, receiver: libcst.BaseExpression) -> RawClass | None:
         """Return the class whose instance ``receiver`` is, when it is the ``self`` of an enclosing method."""
@@ -338,7 +356,7 @@ class _Collector(libcst.CSTVisitor):
         self._bind_target(node.target, Assigned(node.value, self.scope, node.annotation.annotation))
 
     def visit_AugAssign(self, node: libcst.AugAssign) -> None:
-        self._bind_target(node.target, OPAQUE)
+        self._bind_target(node.target, Derived(node.value, self.scope))
 
     def visit_NamedExpr(self, node: libcst.NamedExpr) -> None:
         self._bind_target(node.target, Assigned(node.value, self.scope))
@@ -352,7 +370,7 @@ class _Collector(libcst.CSTVisitor):
                 self._bind_target(item.asname.name, Entered(item.item, self.scope, node.asynchronous is not None))
 
     def visit_For(self, node: libcst.For) -> None:
-        self._bind_target(node.target, OPAQUE)
+        self._bind_target(node.target, Derived(node.iter, self.scope))
 
     def visit_ExceptHandler(self, node: libcst.ExceptHandler) -> None:
         if node.name is not None:
@@ -362,9 +380,15 @@ class _Collector(libcst.CSTVisitor):
         if node.name is not None:
             self._bind_target(node.name.name, OPAQUE)
 
+    def visit_Match(self, node: libcst.Match) -> None:
+        self.subjects.append(node.subject)
+
+    def leave_Match(self, original_node: libcst.Match) -> None:  # noqa: ARG002
+        self.subjects.pop()
+
     def _bind_pattern(self, name: libcst.Name | None) -> None:
         if name is not None:
-            self.scope.bind(name.value, OPAQUE)
+            self.scope.bind(name.value, Derived(self.subjects[-1], self.scope))
 
     def visit_MatchAs(self, node: libcst.MatchAs) -> None:
         self._bind_pattern(node.name)
