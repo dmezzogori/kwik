@@ -130,7 +130,7 @@ class _Report:
         self._code = analysis.facts.graph.code
         self._blocking = BlockingCalls(self._symbols, analysis.facts.graph, config)
         self._reach = Reach(analysis, self._blocking)
-        self._fixes = Fixes(analysis, self._reach)
+        self._fixes = Fixes(analysis, self._reach, self._blocking)
         self._hooks = frozenset(
             name
             for name, reason in self._facts.kept.items()

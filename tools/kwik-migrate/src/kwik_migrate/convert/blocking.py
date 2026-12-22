@@ -264,6 +264,10 @@ class BlockingCalls:
         """Return the classes of the project that an object may be of, by where it was made."""
         return sorted({name for name in self._objects(node, scope) if name in self._symbols.classes})
 
+    def returned(self, function: str) -> Iterator[str]:
+        """Yield the names of what made the object that a function of the project returns, or yields."""
+        return self._returned(function, set())
+
     def is_typed(self, node: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether a type says what an object is; what takes the place of a protocol may be known otherwise."""
         cls = self._symbols.type_of(node, scope)

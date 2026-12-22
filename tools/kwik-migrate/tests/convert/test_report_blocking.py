@@ -366,6 +366,7 @@ def test_modules_of_the_configuration(tmp_path: Path, body: str, expected: list[
         (SLOW + A + "await run_blocking(print, next(map(slow, x)))\n", ["a -> slow"]),
         (ROWS + REPORT + A + "x.add_task(print, Report(rows()))\n", ["a -> rows"]),
         (ROWS + REPORT + A + "await run_blocking(Report, rows())\n", []),
+        (ROWS + A + "await run_blocking(next, rows(), None)\n", []),
         # One of two definitions.
         ("if made():\n    async def a():\n        time.sleep(1)\nelse:\n    def a():\n        time.sleep(1)\n", ["a"]),
         # ``run_sync`` runs its function in the event loop.
@@ -721,7 +722,8 @@ def test_every_way_in_is_named(tmp_path: Path) -> None:
 MOVE = "move the code that needs it to a function of its own, and `await run_blocking(...)` that"
 SQLITE = (
     "a connection of `sqlite3` works only in the thread that made it: move all that uses it to one function, or one "
-    "for each side of an `await`, with a connection of its own that it commits, and `await run_blocking(...)` that"
+    "for each side of an `await`, with a connection of its own that it commits (two transactions), and "
+    "`await run_blocking(...)` that"
 )
 ONE_THREAD = (
     "to one function without the session, so that one thread does all of it, and `await run_blocking(...)` that"
@@ -732,6 +734,7 @@ SPLIT = (
     "the loop also awaits: where a round needs the one before, `await run_blocking(...)` each call; "
     f"otherwise load the data first, and move what blocks {ONE_THREAD}"
 )
+NEXT = "`await run_blocking(next, ..., None)`"
 RUN_SYNC = "`run_sync` runs its function in the event loop: `await run_blocking(...)` before or after it"
 CALLBACK = "a callback of the event loop cannot await: let it start a task of a coroutine that does `await run_blocking"
 SIGNAL = "register it with `loop.add_signal_handler(...)`, and let it start a task of a coroutine that does `await run_"
@@ -778,7 +781,17 @@ TIMES = "class C:\n    def __init__(self):\n        time.sleep(1)\n    def go(se
         (A + "any(requests.get(u) for u in x)\n", "`await run_blocking(any, ...)`, with"),
         (SLOW + A + "any(slow(u) for u in x)\n", "`await run_blocking(any, ...)` in `app.m.a`"),
         (A + "','.join(open(u) for u in x)\n", "`await run_blocking(','.join, ...)`"),
-        (A + "next(requests.get(u) for u in x)\n", "`await run_blocking(next, ...)`, with"),
+        # A list is no iterator, and the thread cannot raise ``StopIteration``.
+        (A + "next(requests.get(u) for u in x)\n", f"{NEXT}: a `StopIteration` cannot leave the thread"),
+        (A + "next((requests.get(u) for u in x), 1)\n", "`await run_blocking(next, ...)`, with"),
+        (ROWS + A + "next(rows())\n", f"{NEXT} in `app.m.a`: a `StopIteration`"),
+        (ROWS + A + "await run_blocking(print, next(rows(), 1))\n", "`await run_blocking(next, ...)` in `app.m.a`"),
+        (SLOW + A + "next(map(slow, x))\n", f"{NEXT} in `app.m.a`: a `StopIteration`"),
+        (A + "next(redis.Redis().sscan_iter(x))\n", f"{NEXT}: a `StopIteration`"),
+        (SLOW + A + "next(slow(x))\n", "`await run_blocking(slow, ...)` in `app.m.a`"),
+        (ROWS + A + "g = rows()\n    next(g)\n    list(g)\n", "`await run_blocking(lambda: iter(list(rows(...))))` in"),
+        (SLOW + A + "g = map(slow, x)\n    next(g)\n", "`await run_blocking(lambda: iter(list(map(...))))` in"),
+        (ROWS + A + "frozenset(rows())\n", "`await run_blocking(list, rows(...))` in `app.m.a`"),
         (A + "return (requests.get(u) for u in x)\n", GENERATOR),
         (SLOW + A + "sorted(x, key=slow)\n", "`await run_blocking(sorted, ...)` in `app.m.a`"),
         (SLOW + A + "x.sort(key=slow)\n", "`await run_blocking(x.sort, ...)` in `app.m.a`"),
@@ -919,6 +932,24 @@ def test_connection_that_the_function_makes(tmp_path: Path, use: str) -> None:
     source = f"{A}c = sqlite3.connect(x)\n    rows = c.execute(x).fetchall()\n    {use}\n"
     fixes = {(entry.fix or "").partition(", with `")[0] for entry in entries_of(tmp_path, source)}
     assert fixes == {SQLITE}
+
+
+@pytest.mark.parametrize(
+    ("end", "is_given"),
+    [
+        ("return c", True),
+        ("return c.cursor()", True),
+        ("yield c", True),
+        ("return c.execute(1).fetchall()", False),
+        ("for row in c.execute(1):\n        yield row", False),
+    ],
+)
+def test_connection_that_a_helper_gives(tmp_path: Path, end: str, *, is_given: bool) -> None:
+    """A thread cannot run a function that makes a connection of ``sqlite3`` for the event loop to use."""
+    helper = f"def helper():\n    c = sqlite3.connect('f')\n    c.execute('pragma')\n    {end}\n"
+    fixes = {(entry.fix or "").partition(" in `")[0] for entry in entries_of(tmp_path, f"{helper}{A}helper()\n")}
+    alone = "`await run_blocking(list, helper(...))`" if "yield" in end else "`await run_blocking(helper)`"
+    assert fixes == {SQLITE if is_given else alone}
 
 
 def test_calls_around_a_loop_that_awaits(tmp_path: Path) -> None:

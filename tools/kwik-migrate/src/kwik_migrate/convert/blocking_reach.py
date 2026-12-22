@@ -168,6 +168,14 @@ class Reach:
         self.tests = frozenset(name for name in symbols.functions if facts.is_test_code(name))
         self._given = self._find_given()
         """What each lambda, generator expression and call that is an argument is given to, and what that does."""
+        self.nexts = {
+            node: site.node
+            for site in code.calls
+            if symbols.resolve(site.node.func, site.scope) == "builtins.next"
+            for arg in site.node.args[:1]
+            for node in (site.node, *self._inline(arg.value, site.scope))
+        }
+        """The calls of ``next``, each by itself and by the calls that make what it reads, also in a variable."""
         self.lambdas = {self._name_of(node): site for node, (how, site) in self._given.items() if how == LISTEN}
         """The lambdas that handle an event, by the names they have here, with the call of ``listen``."""
         self.steps: dict[str, list[Step]] = {}

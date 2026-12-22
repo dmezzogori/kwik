@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Iterator, Sequence
 
     from kwik_migrate.convert.analysis import Analysis
+    from kwik_migrate.convert.blocking import BlockingCalls
     from kwik_migrate.convert.blocking_reach import Blocker, Chain, Reach
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.sites import Code, Site
@@ -53,9 +54,10 @@ SESSION_IN = (
 )
 SQLITE = (
     "a connection of `sqlite3` works only in the thread that made it: move all that uses it to one function, or one "
-    f"for each side of an `await`, with a connection of its own that it commits, {THAT}"
+    f"for each side of an `await`, with a connection of its own that it commits (two transactions), {THAT}"
 )
 LAZY = "the values are made one by one, as they are read, and the thread has to read them"
+NEXT = "a `StopIteration` cannot leave the thread, so `next` needs a default"
 GENERATOR = f"a generator expression cannot await: give the thread a function that reads all of it, {THAT}"
 WRAPPER = "give the decorator an `async def` wrapper for coroutine functions, which can `await run_blocking(...)`"
 RUN_SYNC = "`run_sync` runs its function in the event loop: `await run_blocking(...)` before or after it"
@@ -102,10 +104,11 @@ MAX_CALLEE = 60
 class Fixes:
     """Says what to do about each call that blocks, given the way to it."""
 
-    def __init__(self, analysis: Analysis, reach: Reach) -> None:
+    def __init__(self, analysis: Analysis, reach: Reach, blocking: BlockingCalls) -> None:
         """Read the code of the functions of ``reach`` for what they do besides."""
         self._symbols = analysis.facts.symbols
         self._reach = reach
+        self._blocking = blocking
         code = analysis.facts.graph.code
         self._entered = {site.node for site in code.entered}
         converted = analysis.await_sites.keys() | analysis.enter_sites.keys()
@@ -192,12 +195,20 @@ class Fixes:
         source = self._symbols.index.modules[place.module].wrapper.module.code_for_node(call.func)
         if "\n" in source or len(source) > MAX_CALLEE:
             return None
-        if place.how == "call" and info is not None and info.is_generator:
-            return f"list, {source}(...)"
+        is_generator = place.how == "call" and info is not None and info.is_generator
         is_lazy_method = place.how == "call" and info is None and blocker.target.endswith(LAZY_METHODS)
-        if place.how == "lazy" or is_lazy_method:
-            return f"lambda: list({source}(...))"
+        if place.how == "lazy" or is_generator or is_lazy_method or self._reach.nexts.get(call) is call:
+            return self._values(call, source, is_generator=is_generator)
         return f"{source}, ..." if call.args else source
+
+    def _values(self, call: libcst.Call, source: str, *, is_generator: bool) -> str:
+        """Return the arguments for a call of ``source`` that makes its values as they are read, or for ``next``."""
+        reader = self._reach.nexts.get(call)
+        if reader is None:
+            return f"list, {source}(...)" if is_generator else f"lambda: list({source}(...))"
+        if call not in {reader, reader.args[0].value}:  # in a variable, which other code may read too
+            return f"lambda: iter(list({source}(...)))"
+        return "next, ..." if len(reader.args) > 1 else "next, ..., None"
 
     def _is_whole(self, blocker: Blocker) -> bool:
         """Tell whether nothing is left to do for a call that blocks once a thread has run it."""
@@ -256,19 +267,25 @@ class Fixes:
         arguments = self._arguments(blocker, place, callee) if text is None else None
         if arguments is None:
             return None, f"{text or MOVE}{where}"
-        why = f": {LAZY}" if arguments.startswith("lambda") else ""
-        return arguments, f"`await run_blocking({arguments})`{where}{why}"
+        why = LAZY if arguments.startswith("lambda") else NEXT if arguments == "next, ..., None" else None
+        return arguments, f"`await run_blocking({arguments})`{where}{f': {why}' if why else ''}"
 
     def _step(self, first: str, callee: str) -> Step:
         steps = [step for step in self._reach.steps[first] if step.callee == callee]
         return min(steps, key=lambda step: HOW.index(step.place.how))
 
     def _needs_connection(self, functions: Sequence[str], blocker: Blocker) -> bool:
-        """Tell whether ``functions``, what a thread can run, do not both make and use the ``sqlite3`` connection."""
+        """
+        Tell whether a call needs a connection of ``sqlite3`` that is not only for ``functions``, what a thread can run.
+
+        That is so unless they make it, use it, and do not return it.
+        """
         if not is_below(canonical(blocker.target), SQLITE_CONNECT.partition(".")[0]):
             return False
         made = {canonical(other.target) for name in functions for other in self._reach.all_blockers(name).values()}
-        return SQLITE_CONNECT not in made or made == {SQLITE_CONNECT}
+        given = self._blocking.returned(functions[0]) if functions else ()
+        is_given = any(is_below(canonical(name), SQLITE_CONNECT) for name in given)
+        return is_given or SQLITE_CONNECT not in made or made == {SQLITE_CONNECT}
 
     def _passes_session(self, site: Site[libcst.BaseExpression]) -> bool:
         call = site.node
