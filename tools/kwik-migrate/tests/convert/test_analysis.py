@@ -17,8 +17,22 @@ from kwik_migrate.convert.tasks import Task
 from tests.conftest import write
 
 from .conftest import FIXTURES, analyse_, analyse_backwards, check_invariants, last_call, project, roots_of
-from .rewriting import assert_nothing_left, converted_sources, copy_converted
-from .snippets import HEADER, KWIK, LOAD, READ, ROUTE, awaited, blocked, codes, names, source_analysis, text_at
+from .snippets import (
+    HEADER,
+    KWIK,
+    LOAD,
+    READ,
+    ROUTE,
+    assert_nothing_left,
+    awaited,
+    blocked,
+    codes,
+    converted_sources,
+    copy_converted,
+    names,
+    source_analysis,
+    text_at,
+)
 
 MANY = 300
 SECONDS = 3.5
@@ -300,7 +314,8 @@ def test_a_function_that_is_added_after_a_conversion(tmp_path: Path) -> None:
     first = source_analysis(tmp_path / "one", f"{READ}{ROUTE}read(session)\n")
     root = copy_converted(first, tmp_path / "two")
     path = root / "src/app/m.py"
-    later = "@router.get('/later')\ndef later(session: Session):\n    session.flush()\n    return read(session)\n"
+    later = "from sqlalchemy.orm import Session\n"  # the first run took it away with its last use
+    later += "@router.get('/later')\ndef later(session: Session):\n    session.flush()\n    return read(session)\n"
     path.write_text(f"{path.read_text()}{later}")
     a = analyse_(root)
     check_invariants(a)

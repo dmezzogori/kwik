@@ -1,7 +1,14 @@
-"""A module written in a test, with the usual imports, what its analysis says of its code, and its conversion."""
+"""
+A module written in a test, with the usual imports, what its analysis says of its code, and its conversion.
+
+A project that is analysed here is converted by the core of the rewriting, which does what the tables say and nothing
+else: a second analysis finds nothing left to change in any of them.
+"""
 
 import importlib
+import shutil
 import sys
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -17,12 +24,13 @@ from kwik_migrate.convert.analysis import Analysis, CallSite
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.pipeline import ConvertResult, convert
+from kwik_migrate.convert.rewrite_core import CoreRewrites
+from kwik_migrate.convert.transform import ModuleTransformer
 from kwik_migrate.report import Entry
 
 from tests.conftest import write
 
 from .conftest import analyse_, check_invariants, project, write_files
-from .rewriting import assert_nothing_left
 
 HEADER = (
     "import asyncio\nimport functools\nfrom contextlib import contextmanager\nfrom functools import partial\n"
@@ -48,6 +56,46 @@ def source_analysis(tmp_path: Path, source: str, **files: str) -> Analysis:
     check_invariants(a)
     assert_nothing_left(a)
     return a
+
+
+EDITS = (
+    *("to_async", "await_sites", "enter_sites", "factory_sites", "loop_sites", "offload_sites"),
+    *("retyped_functions", "retyped_attributes", "retyped_elsewhere"),
+)
+"""The tables of an analysis that change the source."""
+
+
+def edits(analysis: Analysis) -> dict[str, object]:
+    """Return the tables that change something, by name."""
+    return {name: table for name in EDITS if (table := getattr(analysis, name))}
+
+
+def converted_sources(analysis: Analysis) -> dict[Path, str]:
+    """Return the new source of each module that changes by what the tables of an analysis say, by its path."""
+    facts, found = analysis.facts, {}
+    for module in facts.symbols.index.iter_modules():
+        transformer = ModuleTransformer(analysis, facts.manifest, facts.config, module, [CoreRewrites])
+        source = transformer.rewrite()
+        if source != module.code:
+            compile(source, module.name, "exec", dont_inherit=True)
+            found[module.path] = source
+    return found
+
+
+def copy_converted(analysis: Analysis, directory: Path) -> Path:
+    """Write the converted project below a directory, and return its root."""
+    root = analysis.facts.config.root
+    target = Path(shutil.copytree(root, directory / root.name))
+    for path, source in converted_sources(analysis).items():
+        (target / path.resolve().relative_to(root.resolve())).write_text(source, encoding="utf-8")
+    return target
+
+
+def assert_nothing_left(analysis: Analysis) -> None:
+    """Assert that the conversion of a converted project changes nothing."""
+    with tempfile.TemporaryDirectory() as directory:
+        left = edits(analyse_(copy_converted(analysis, Path(directory))))
+    assert left == {}, left
 
 
 def text_at(analysis: Analysis, site: CallSite) -> str:

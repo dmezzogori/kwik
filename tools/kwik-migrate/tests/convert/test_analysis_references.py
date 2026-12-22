@@ -10,8 +10,18 @@ from kwik_migrate.convert.config import Config
 from tests.conftest import write
 
 from .conftest import analyse_, check_invariants, project, roots_of
-from .rewriting import assert_nothing_left
-from .snippets import HEADER, KWIK, LOAD, ROUTE, awaited, blocked, codes, names, source_analysis
+from .snippets import (
+    HEADER,
+    KWIK,
+    LOAD,
+    ROUTE,
+    assert_nothing_left,
+    awaited,
+    blocked,
+    codes,
+    names,
+    source_analysis,
+)
 
 MORE = LOAD.replace("load", "more")
 
