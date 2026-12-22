@@ -543,11 +543,15 @@ class Runnable(Rewrite):
 
     @override
     def leave_Element(self, original_node: libcst.Element, updated_node: libcst.Element) -> libcst.Element:
-        """Leave out a function in a table, when it is reported or nothing says that async code calls it."""
+        """
+        Leave out a function in a table that is not converted, or that is reported.
+
+        Nothing follows a call through a table, so what the function does with an async session is not known.
+        """
         name = self.symbols.resolve(original_node.value, self.symbols.module_scopes[self.module])
         if name not in self.symbols.functions:
             return updated_node
-        is_left = name not in self.a.in_event_loop or self.at(original_node.value) in self.neutral
+        is_left = name not in self.a.to_async or self.at(original_node.value) in self.neutral
         return updated_node.with_changes(value=libcst.parse_expression("Neutral()")) if is_left else updated_node
 
 
