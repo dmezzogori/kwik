@@ -159,6 +159,8 @@ ENTERED_RESULTS = {
     (CONNECTION, OPTIONS): CONNECTION,
     (ASYNC_ENGINE, "connect"): ASYNC_CONNECTION,
     (ASYNC_ENGINE, "begin"): ASYNC_CONNECTION,
+    (SESSIONMAKER, "begin"): SESSION,
+    (ASYNC_SESSIONMAKER, "begin"): ASYNC_SESSION,
     (ASYNC_RUNNER, "transaction"): ASYNC_SESSION,
     **TRANSACTIONS,
 }
@@ -428,6 +430,8 @@ EVENT_QUERIES = frozenset({"sqlalchemy.event.contains", "sqlalchemy.event.remove
 """The functions that only look a handler up, and never call it."""
 CONTEXT_MANAGER = "contextlib.contextmanager"
 ASYNC_CONTEXT_MANAGER = "contextlib.asynccontextmanager"
+ENTER_ASYNC = "enter_async_context"
+"""The method of ``contextlib.AsyncExitStack`` that does what ``async with`` does."""
 ABSTRACT = "abc.abstractmethod"
 
 CACHES = frozenset({"functools.lru_cache", "functools.cache", "cachetools.cached"})

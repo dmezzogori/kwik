@@ -225,6 +225,12 @@ SESSION_HEADER = (
         ("x", "create_engine(x).connect().execute(q)", Resolved("execute", "session_awaitable"), CONNECTION),
         ("s: Session", "c = s.connection()\nc.scalar(q)", Resolved("scalar", "session_awaitable"), CONNECTION),
         ("c: AsyncConnection", "c.scalar(q)", Resolved("scalar", "session_awaitable"), CONNECTION),
+        (
+            "e: AsyncEngine",
+            "c = await e.connect()\nasync with c as d:\n    d.scalar(q)",
+            Resolved("scalar", "session_awaitable"),
+            CONNECTION,
+        ),
         ("e: Engine", "e.dispose()", Unresolved("dispose"), None),
         ("c: Connection", "c.execute(q)", Unresolved("execute"), None),
         ("c: sa.Connection", "c.execute(q)", Unresolved("execute"), None),

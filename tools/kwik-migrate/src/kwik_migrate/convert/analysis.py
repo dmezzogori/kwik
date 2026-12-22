@@ -156,7 +156,8 @@ class Analysis:
     """The calls of ``asyncio.run`` in converted functions, which an ``await`` of what they are given replaces."""
     offload_sites: dict[CallSite, str]
     """
-    The calls that run a converted function in a thread, which a call of the function replaces.
+    The calls that run a converted function, a coroutine of kwik or one of a session in a thread, which a call of the
+    function replaces.
 
     ``names.THREAD_ONLY_KEYWORDS`` has the arguments that are for the thread and not for the function.
     """
@@ -437,9 +438,11 @@ class _Outcome:
                 use.kind == "project" and self.facts.gives_coroutine(use, self.converted)
             )
             sites = use.needs if use.is_of_session else use.passes if is_coroutine else frozenset()
+            stuck = sites & failed
+            if stuck and use.is_offload and use.is_of_session:
+                continue  # a thread uses the sync session as before
             for site in sites:
                 found[site] = min(use.holder, found.get(site, use.holder))
-            stuck = sites & failed
             needed |= sites - stuck - {need for site in stuck if site in factories for need in factories[site].needs}
         return found, needed
 
@@ -524,6 +527,9 @@ class _Outcome:
         """Decide for each use whether it is awaited, run by something else, or left and why."""
         for use in self.facts.uses.uses:
             owner = use.code.owner
+            if use.is_offload:
+                self._place_offload(use)
+                continue
             if use.is_done or (use.place == "run_sync" and use.is_of_session):
                 continue
             outer = None if use.needs or not use.is_of_session else min(use.takes & self.split.keys(), default=None)
@@ -536,6 +542,23 @@ class _Outcome:
                 self._leave(use)
             elif self._gives_coroutine(use) and not self._block_special(use):
                 self._place_coroutine(use)
+
+    def _place_offload(self, use: Use) -> None:
+        """
+        Replace a call that runs a coroutine in a thread, where the code awaits or runs what the call gives.
+
+        A session that stays sync is used in the thread as before.
+        """
+        if not self._gives_coroutine(use):
+            return
+        if (use.is_done or use.runner is not None) and not self._keeps_offloads(use.holder):
+            self.offloaded[use.site] = use.target
+        else:
+            self._block(use.code, use.target, use.site, detail=findings.IN_THREAD)
+
+    def _keeps_offloads(self, holder: str) -> bool:
+        """Tell whether the source of a function is left as it is, with what it runs in threads."""
+        return holder in self.facts.kept or holder in self.facts.in_task or holder in self.facts.excluded
 
     def _block_special(self, use: Use) -> bool:
         """Record what an ``await`` would not make right wherever it is, and tell whether ``use`` is of that kind."""
@@ -729,7 +752,7 @@ class _Outcome:
                 self._place_given(edge, code, site)
                 continue
             if edge.kind == "thread":
-                is_kept = code.caller in {*facts.kept, *facts.in_task, *facts.excluded}
+                is_kept = self._keeps_offloads(code.caller)
                 gives_it = facts.uses.decorators.give_coroutine(facts.symbols.functions[edge.callee])
                 is_direct = direct_offload(edge.node, code.scope, facts.symbols) == edge.callee
                 if gives_it and is_direct and not is_kept:
@@ -912,6 +935,8 @@ class _Outcome:
             function = reference.function
             if function not in self.converted or (reference.receiver, function) in in_threads:
                 continue
+            if self._is_looked_at(reference):
+                continue
             # A fixture gives its closure to the calls that are known.
             if (function in given and reference.use == "value") or self._place_passed(reference):
                 continue
@@ -928,6 +953,12 @@ class _Outcome:
                 self._place_value(reference, is_called=facts.families.of(function)[0] in called)
         for name in sorted(self.converted - seen - kept) if with_values else ():
             self._place_decorated(name, called)
+
+    def _is_looked_at(self, reference: ValueReference) -> bool:
+        """Tell whether a function is named only to say something of it, as ``iscoroutinefunction(load)`` does."""
+        symbols, call = self.facts.symbols, reference.receiver
+        scope = symbols.scope_named(reference.holder, reference.module)
+        return call is not None and symbols.resolve(call.func, scope) in names.ONLY_LOOKED_AT
 
     def _place_value(self, reference: ValueReference, *, is_called: bool) -> None:
         """Record a function that is a value: it may be called from anywhere."""

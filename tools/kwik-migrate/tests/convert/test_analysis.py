@@ -82,6 +82,42 @@ def test_dispatch_table_caller_reported(convert_roots: Path) -> None:
     assert any(e.code == "CV022" and "list_things" in e.message for e in analyse_(convert_roots).entries)
 
 
+def test_a_question_for_a_coroutine_function_is_no_use(tmp_path: Path) -> None:
+    """A function that is named only to ask what it is has no caller that could await it."""
+    analysis = source_analysis(
+        tmp_path, f"import inspect\n{LOAD}def f():\n    return inspect.iscoroutinefunction(load)\n"
+    )
+    assert names(analysis) == {"load"}
+    assert codes(analysis) == []
+
+
+def test_a_coroutine_in_a_thread(tmp_path: Path) -> None:
+    """The call of the thread is replaced where its result is awaited or run, and converts nothing around it."""
+    kwik, commit = f"asyncio.to_thread({KWIK.replace('(', ', ', 1)}", "asyncio.to_thread(session.commit)"
+    source = f"@router.get('/')\nasync def f(session: Session):\n    await asyncio.gather({kwik}, {commit})\n"
+    source += f"    job = {commit}\n    await job\n    return await {kwik}\n"
+    analysis = source_analysis(tmp_path, source)
+    assert [text_at(analysis, site) for site in analysis.offload_sites] == [kwik, commit, commit, kwik]
+    assert (analysis.await_sites, names(analysis), codes(analysis)) == ({}, set(), [])
+
+
+def test_a_thread_whose_result_goes_elsewhere(tmp_path: Path) -> None:
+    """In its place, nothing in the function would await the coroutine: the next run would convert the function."""
+    kwik, commit = f"asyncio.to_thread({KWIK.replace('(', ', ', 1)}", "asyncio.to_thread(session.commit)"
+    source = f"def g():\n    return {kwik}\n@router.get('/')\nasync def f(session: Session):\n    return {commit}\n"
+    analysis = source_analysis(tmp_path, source)
+    assert (analysis.offload_sites, names(analysis)) == ({}, set())
+    assert blocked(analysis) == [(kwik, "CV022"), (commit, "CV022")]
+    assert all("it runs in a thread, where nothing awaits it" in entry.message for entry in analysis.entries)
+
+
+def test_a_sync_session_that_only_a_thread_uses(tmp_path: Path) -> None:
+    """A function that stays sync makes it, and nothing asks for an async one: it works in the thread as before."""
+    made = "def f(engine):\n    s = create_session(engine)\n    return asyncio.to_thread(s.commit)\n"
+    analysis = source_analysis(tmp_path, f"{made}async def g(engine):\n    await f(engine)\n")
+    assert (names(analysis), analysis.factory_sites, blocked(analysis)) == (set(), {}, [])
+
+
 def test_already_async_entry_seeds_helper(convert_roots: Path) -> None:
     """A function that is ``async def`` already leads to coroutines as a route does."""
     assert "app.already.helper" in analyse_(convert_roots).to_async

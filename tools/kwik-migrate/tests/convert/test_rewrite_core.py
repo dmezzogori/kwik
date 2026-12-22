@@ -304,6 +304,12 @@ WITHS = [
         "with engine.connect().execution_options(isolation_level='AUTOCOMMIT') as c:\n        c.scalar(1)",
         "async with engine.execution_options(isolation_level='AUTOCOMMIT').connect() as c:\n        await c.scalar(1)",
     ),
+    # a session factory opens a session with its transaction
+    ("with factory.begin() as b:\n        b.scalar(1)", "async with factory.begin() as b:\n        await b.scalar(1)"),
+    (
+        "with maker.begin() as b:\n        db.scalar(b.scalar(1))",
+        "with maker.begin() as b:\n        await db.scalar(b.scalar(1))",
+    ),
 ]
 
 
@@ -311,10 +317,11 @@ WITHS = [
 def test_with(tmp_path: Path, block: str, expected: str) -> None:
     """A ``with`` of async items is ``async with``; one of both kinds is split, so that each item sees the others."""
     header = (
-        "from kwik.database import create_engine, session_scope\n"
-        "from kwik.testing.fixtures import rolled_back_session\nfrom sqlalchemy.orm import Session\n"
+        "from kwik.database import create_engine, create_session_factory, session_scope\n"
+        "from kwik.testing.fixtures import rolled_back_session\nfrom sqlalchemy.orm import Session, sessionmaker\n"
         "from sqlalchemy import create_engine as plain\nfrom vendor import lock\n"
-        "engine = create_engine(1)\nold = plain('x')\n"
+        "engine = create_engine(1)\nold = plain('x')\nfactory = create_session_factory(engine)\n"
+        "maker = sessionmaker(old)\n"
         "def opened(db: Session) -> Session:\n    db.scalar(1)\n    return db\n"
     )
     changed = convert_module(tmp_path, f"{header}def f(db: Session):\n    {block}\n")
@@ -339,6 +346,18 @@ OFFLOADS = [
         "await asyncio.to_thread(\n        load,  # slow\n        ctx,\n        x=[1,  # one\n           2],\n    )",
         "await load(ctx, x=[1,  # one\n           2])",
     ),
+    # a coroutine of kwik, and a method of an async session
+    ("await run_in_threadpool(crud_users.get, entity_id=1, context=ctx)", f"await {GET}"),
+    (
+        "await anyio.to_thread.run_sync(partial(crud_users.get, entity_id=1, context=ctx), limiter=LIMIT)",
+        f"await {GET}",
+    ),
+    (
+        "await asyncio.gather(asyncio.to_thread(crud_users.get, entity_id=1, context=ctx))",
+        f"await asyncio.gather({GET})",
+    ),
+    ("await asyncio.to_thread(ctx.session.commit)", "await ctx.session.commit()"),
+    ("await run_in_threadpool(partial(ctx.session.scalar, more), 1)", "await ctx.session.scalar(more, 1)"),
 ]
 
 
@@ -356,6 +375,66 @@ def test_offloads(tmp_path: Path, call: str, expected: str) -> None:
     comment = "# slow\n    " if "# slow" in call else ""
     assert changed.partition("async def f(ctx):\n    ")[2] == f"{comment}y = {expected}\n    return y\n"
     compile(changed, "m", "exec")
+
+
+OFFLOADED_SESSIONS = [
+    # what the thread uses says that the session, and what makes it, have to be async
+    (
+        "s = create_session(engine)\n    await asyncio.to_thread(s.commit)",
+        "s = create_async_session(engine)\n    await s.commit()",
+    ),
+    (
+        "s = create_session(engine)\n    await asyncio.to_thread(crud_users.get, context=Context(session=s))",
+        "s = create_async_session(engine)\n    await crud_users.get(context=Context(session=s))",
+    ),
+    # a sync one is used in the thread as before, and so is a method that is not awaited
+    ("await asyncio.to_thread(old.commit)", None),
+    ("await asyncio.to_thread(ctx.session.add, 1)", None),
+    ("await asyncio.to_thread(ctx.session.begin)", None),
+    ("await asyncio.to_thread(get_password_hash, 'x')", None),
+    ("await asyncio.to_thread(partial(partial(old.scalar, 1), 2))", None),
+]
+
+
+@pytest.mark.parametrize(("body", "expected"), OFFLOADED_SESSIONS)
+def test_offloaded_sessions(tmp_path: Path, body: str, expected: str | None) -> None:
+    """A session that a thread used is async when what makes it is; one that stays sync stays in the thread."""
+    header = (
+        "import asyncio\nfrom functools import partial\nfrom kwik.crud import Context, crud_users\n"
+        "from kwik.database import create_session\nfrom kwik.security import get_password_hash\n"
+        "from sqlalchemy import create_engine\n"
+        "from sqlalchemy.orm import Session\nold = Session(create_engine('x'))\n"
+    )
+    changed = convert_module(tmp_path, f"{header}async def f(ctx, engine):\n    {body}\n")
+    assert changed.partition("async def f(ctx, engine):\n    ")[2] == f"{expected or body}\n"
+
+
+def test_an_offload_in_code_that_stays_sync(tmp_path: Path) -> None:
+    """In a module that is kept sync, nothing changes, and the coroutine that no thread can run is reported."""
+    source = (
+        f"import asyncio\nfrom sqlalchemy.orm import Session\n{USERS}"
+        "def f(ctx):\n    return asyncio.to_thread(crud_users.get, entity_id=1, context=ctx)\n"
+        "def g(session: Session):\n    return asyncio.to_thread(session.commit)\n"
+    )
+    files = {"pyproject.toml": '[tool.kwik-migrate]\nkeep_sync = ["app.m"]\n', "src/app/m.py": source}
+    project = convert_files(tmp_path, files)
+    assert project.files["src/app/m.py"] == source
+    assert project.codes == ["CV022"]
+
+
+ENTERED_LATER = [
+    "c = engine.connect()\n    async with c:\n        await c.scalar(1)",
+    "c = await stack.enter_async_context(engine.connect())\n    await c.scalar(1)",
+    "c = await engine.connect()\n    await c.close()",
+]
+
+
+@pytest.mark.parametrize("body", ENTERED_LATER)
+def test_a_connection_that_is_entered_later(tmp_path: Path, body: str) -> None:
+    """Code of 2.0 stays as it is: what ``async with`` enters must not be open already."""
+    header = "from kwik.database import create_async_engine\nengine = create_async_engine(1)\n"
+    source = f"{header}async def f(stack):\n    {body}\n"
+    assert convert_module(tmp_path, source) == source
 
 
 LOOPS = [

@@ -28,7 +28,7 @@ from kwik_migrate.convert.scopes import Imported
 from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
 from kwik_migrate.convert.transform import Hook
 from kwik_migrate.convert.type_names import type_names
-from kwik_migrate.convert.uses import connection_with_options, joined_arguments
+from kwik_migrate.convert.uses import call_in_thread, connection_with_options, joined_arguments
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -402,17 +402,19 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
     """
     Return an entry for each call of a function of kwik that lacks a parameter added in 2.0, converted or not.
 
+    A call that a thread makes counts as one: it takes the place of the thread.
     ``**kwargs`` does not count as giving it: what fills the mapping was written before the parameter was there.
     """
     symbols = analysis.facts.symbols
     manifest, found = symbols.manifest, []
     for site in CallGraph.build(symbols).code.calls:
-        target = resolve_call(site.node, module=site.module, function=site.owner, symbols=symbols, manifest=manifest)
+        call = call_in_thread(site.node, site.scope, symbols) or site.node
+        target = resolve_call(call, module=site.module, function=site.owner, symbols=symbols, manifest=manifest)
         is_kwik = isinstance(target, Resolved) and target.kind == "kwik"
         symbol = manifest.symbols.get(target.target) if is_kwik else None
         if symbol is None or site.is_quoted:
             continue
-        given = {*symbol.optional_params, *(_keyword(arg) for arg in site.node.args)}
+        given = {*symbol.optional_params, *(_keyword(arg) for arg in call.args)}
         if lacking := [name for name in symbol.added_params if name not in given]:
             listed = " and ".join(f"`{name}`" for name in lacking)
             line = symbols.span_of(site.module, site.node).line

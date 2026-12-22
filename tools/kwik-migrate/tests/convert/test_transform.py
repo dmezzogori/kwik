@@ -468,6 +468,17 @@ def test_a_call_without_a_new_parameter(tmp_path: Path, call: str, is_reported: 
     assert not is_reported or f"return await {call}" in done.files["src/app/m.py"]
 
 
+@pytest.mark.parametrize(("given", "count"), [("", 1), (", context=ctx", 0)])
+def test_a_thread_that_calls_without_a_new_parameter(tmp_path: Path, given: str, count: int) -> None:
+    """The call takes the place of the thread, so the first run says already what it lacks."""
+    calls = f"asyncio.to_thread(crud_users.has_roles, user=1, roles=2{given})"
+    partial = f"asyncio.to_thread(partial(crud_users.has_roles, user=1{given}), roles=2)"
+    source = f"import asyncio\nfrom functools import partial\n{USERS}async def f(ctx):\n    await {{}}\n"
+    for name, call in (("call", calls), ("partial", partial)):
+        done = convert_files(tmp_path / name, {"src/app/m.py": source.format(call)})
+        assert done.codes == ["CV023"] * count
+
+
 def test_a_class_with_a_new_parameter(tmp_path: Path) -> None:
     """The table says which of them a call may leave out."""
     row = symbol_row(

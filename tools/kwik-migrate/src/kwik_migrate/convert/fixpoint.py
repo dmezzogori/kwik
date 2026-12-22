@@ -178,7 +178,9 @@ class Facts:
         """The same with what is not proven to be async, or is so for some sources of the session only."""
         for use in self.uses.uses:
             self.by_holder.setdefault(use.holder, []).append(use)
-            if use.place != "body" or use.is_done or (use.runner is not None and self.handling(use) == "run"):
+            is_run = use.runner is not None and self.handling(use) == "run"
+            # The coroutine that replaces that of a thread asks for nothing else in the code around it.
+            if use.place != "body" or use.is_done or use.is_offload or is_run:
                 continue
             if use.is_of_session:
                 self.with_sessions.setdefault(use.holder, []).append(use)

@@ -116,6 +116,8 @@ class Use:
     """The function that is given the coroutine and runs it, or ``AWAITED_LATER``."""
     fix: str | None = None
     """What to write instead, when it is made of the code itself."""
+    is_offload: bool = False
+    """The call runs a coroutine of ``kwik``, or of a ``session``, in a thread: it is replaced, not awaited."""
 
     @property
     def holder(self) -> str:
@@ -263,6 +265,7 @@ class _Finder:
         self._entered = {site.node for site in graph.code.entered}
         self._opened = {connect for node in self._entered if (connect := connection_with_options(node)) is not None}
         """The calls of ``connect`` whose connection gets options before ``with`` enters it."""
+        self._entered_later = set(self._find_entered_later())
         self._readers: dict[libcst.CSTNode, str] = {}
         self._callbacks: set[libcst.CSTNode] = set()
         self._known: frozenset[CallSite] = frozenset()
@@ -322,6 +325,7 @@ class _Finder:
         is_untold: bool = False,
         is_mixed: bool = False,
         fix: str | None = None,
+        is_offload: bool = False,
     ) -> None:
         """Add a use of what ``target`` names; ``values`` are the sessions it depends on."""
         values = list(values)
@@ -350,6 +354,7 @@ class _Finder:
                 is_mixed=is_mixed,
                 runner=self.held.runners.get(site.node),
                 fix=fix,
+                is_offload=is_offload,
             )
         )
 
@@ -374,6 +379,7 @@ class _Finder:
         if self._symbols.resolve(call.func, scope) == names.ASYNCIO_RUN:
             self._add(site, "await", "loop", names.ASYNCIO_RUN)
         self._read_sync_object(site)
+        self._read_offload(site)
         found = self._resolved(site)
         if found is None:
             if (callee := self._decorated(site)) is not None:
@@ -394,8 +400,8 @@ class _Finder:
     def _read_session_method(self, site: Site[libcst.Call], owner: str, method: str) -> None:
         """Add the call of a method of a session, engine, connection or transaction that is async."""
         call = site.node
-        if call in self._opened:
-            return  # ``async with`` opens it, and enters what gives it the options
+        if call in self._opened or call in self._entered_later:
+            return  # ``async with`` opens it, itself or what gives it the options
         known = method_of(owner, method, self._symbols.manifest)
         if known is None or not isinstance(call.func, libcst.Attribute):
             return
@@ -407,6 +413,33 @@ class _Finder:
             self._add_started(site, target, values)
         elif known.awaitable or (known.context_manager and self._is_kept(site)):
             self._add(site, "await", "session", target, values=values)
+
+    def _find_entered_later(self) -> Iterable[libcst.BaseExpression]:
+        """Yield what ``async with`` enters through a variable, or an ``AsyncExitStack``: it cannot be open by then."""
+        for site in self._code.entered:
+            if site.node in self._code.awaited and isinstance(site.node, libcst.Name):
+                _, bindings = self._symbols.possible_bindings(site.node.value, site.scope)
+                yield from (one.value for one in bindings if isinstance(one, Assigned) and one.value is not None)
+        for call in self._calls:
+            if isinstance(call.func, libcst.Attribute) and call.func.attr.value == names.ENTER_ASYNC:
+                yield from (arg.value for arg in call.args)
+
+    def _read_offload(self, site: Site[libcst.Call]) -> None:
+        """
+        Add a coroutine of kwik, or of a session, that a call runs in a thread and that is named there.
+
+        For the functions of the project, the graph of the calls has the thread.
+        """
+        call = call_in_thread(site.node, site.scope, self._symbols)
+        found = None if call is None else self._resolved(replace(site, node=call))
+        if call is None or found is None:
+            return
+        if found.kind == "kwik" and self._symbols.manifest.is_coroutine(found.target):
+            self._add_mixed(site, call, found.target)
+            self._add(site, "await", "kwik", found.target, passes=self._passed(call, site.scope), is_offload=True)
+        elif found.kind == "session_awaitable" and isinstance(call.func, libcst.Attribute):
+            values = [self._symbols.origins.value(call.func.value, site.scope)]
+            self._add(site, "await", "session", f"{found.owner}.{found.target}", values=values, is_offload=True)
 
     def _is_kept(self, site: Site[libcst.Call]) -> bool:
         """
@@ -592,7 +625,7 @@ class _Finder:
         if is_scope and node in self._code.awaited:
             return  # one that has the same name in 2.0
         if type_ is None and not is_scope and not self._gives_generator(site):
-            type_ = self._symbols.origins.value(node, scope).kind
+            type_ = self._symbols.origins.entered(node, scope).kind
         if not is_scope and (type_ is None or not self._is_entered(type_)):
             return
         if isinstance(node, libcst.Call):
