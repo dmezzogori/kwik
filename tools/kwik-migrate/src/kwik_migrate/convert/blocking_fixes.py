@@ -57,7 +57,7 @@ SQLITE = (
     f"for each side of an `await`, with a connection of its own that it commits (two transactions), {THAT}"
 )
 LAZY = "the values are made one by one, as they are read, and the thread has to read them"
-NEXT = "a `StopIteration` cannot leave the thread, so `next` needs a default"
+NEXT = "the generator has to end in the thread, and no `StopIteration` can leave it, so `next` needs a default"
 GENERATOR = f"a generator expression cannot await: give the thread a function that reads all of it, {THAT}"
 WRAPPER = "give the decorator an `async def` wrapper for coroutine functions, which can `await run_blocking(...)`"
 RUN_SYNC = "`run_sync` runs its function in the event loop: `await run_blocking(...)` before or after it"
@@ -93,6 +93,7 @@ LAZY_METHODS = ("_iter", "iterdump")
 """How the names of the methods end that only make an iterator, those of a client of Redis among them."""
 STREAM = "stream"
 SQLITE_CONNECT = "sqlite3.connect"
+SQLITE_CONNECTION, SQLITE_CURSOR = "sqlite3.Connection", "sqlite3.Cursor"
 STAYS_IN_LOOP = (names.SESSION, names.ASYNC_SESSION, names.CONNECTION, names.ASYNC_CONNECTION, names.CONTEXT)
 
 COMPREHENSIONS = (libcst.ListComp, libcst.SetComp, libcst.DictComp)
@@ -111,6 +112,7 @@ class Fixes:
         self._blocking = blocking
         code = analysis.facts.graph.code
         self._entered = {site.node for site in code.entered}
+        self._receivers = code.receivers
         converted = analysis.await_sites.keys() | analysis.enter_sites.keys()
         self._waits = code.awaited | {
             site.node
@@ -204,11 +206,12 @@ class Fixes:
     def _values(self, call: libcst.Call, source: str, *, is_generator: bool) -> str:
         """Return the arguments for a call of ``source`` that makes its values as they are read, or for ``next``."""
         reader = self._reach.nexts.get(call)
-        if reader is None:
-            return f"list, {source}(...)" if is_generator else f"lambda: list({source}(...))"
-        if call not in {reader, reader.args[0].value}:  # in a variable, which other code may read too
-            return f"lambda: iter(list({source}(...)))"
-        return "next, ..." if len(reader.args) > 1 else "next, ..., None"
+        if reader is not None and call in {reader, reader.args[0].value}:
+            read = "..." if call is reader else f"{source}(...)"
+            return "lambda: next(...)" if len(reader.args) > 1 else f"lambda: next({read}, None)"
+        if reader is not None or (call in self._receivers and call not in self._reach.looped):
+            return f"lambda: iter(list({source}(...)))"  # for code that may use ``next``
+        return f"list, {source}(...)" if is_generator else f"lambda: list({source}(...))"
 
     def _is_whole(self, blocker: Blocker) -> bool:
         """Tell whether nothing is left to do for a call that blocks once a thread has run it."""
@@ -267,7 +270,7 @@ class Fixes:
         arguments = self._arguments(blocker, place, callee) if text is None else None
         if arguments is None:
             return None, f"{text or MOVE}{where}"
-        why = LAZY if arguments.startswith("lambda") else NEXT if arguments == "next, ..., None" else None
+        why = NEXT if arguments.endswith(", None)") else LAZY if arguments.startswith("lambda") else None
         return arguments, f"`await run_blocking({arguments})`{where}{f': {why}' if why else ''}"
 
     def _step(self, first: str, callee: str) -> Step:
@@ -278,14 +281,18 @@ class Fixes:
         """
         Tell whether a call needs a connection of ``sqlite3`` that is not only for ``functions``, what a thread can run.
 
-        That is so unless they make it, use it, and do not return it.
+        That is so unless they make it, use it, and do not return it. A cursor that a generator yields stands for its
+        rows, as in ``yield from cursor``.
         """
         if not is_below(canonical(blocker.target), SQLITE_CONNECT.partition(".")[0]):
             return False
         made = {canonical(other.target) for name in functions for other in self._reach.all_blockers(name).values()}
-        given = self._blocking.returned(functions[0]) if functions else ()
-        is_given = any(is_below(canonical(name), SQLITE_CONNECT) for name in given)
-        return is_given or SQLITE_CONNECT not in made or made == {SQLITE_CONNECT}
+        if SQLITE_CONNECT not in made or made == {SQLITE_CONNECT}:
+            return True
+        info = self._symbols.functions[functions[0]]
+        gives_rows = info.is_generator and names.CONTEXT_MANAGER not in info.decorators
+        kept = {SQLITE_CONNECTION} if gives_rows else {SQLITE_CONNECTION, SQLITE_CURSOR}
+        return not kept.isdisjoint(self._blocking.returned(functions[0]))
 
     def _passes_session(self, site: Site[libcst.BaseExpression]) -> bool:
         call = site.node

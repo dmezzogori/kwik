@@ -176,6 +176,10 @@ class Reach:
             for node in (site.node, *self._inline(arg.value, site.scope))
         }
         """The calls of ``next``, each by itself and by the calls that make what it reads, also in a variable."""
+        self.looped = {
+            arg.value for site in code.calls if self._reads_all(site.node, site.scope) for arg in site.node.args
+        }
+        """What is given to a function that is known to loop over it, or to ``next``."""
         self.lambdas = {self._name_of(node): site for node, (how, site) in self._given.items() if how == LISTEN}
         """The lambdas that handle an event, by the names they have here, with the call of ``listen``."""
         self.steps: dict[str, list[Step]] = {}

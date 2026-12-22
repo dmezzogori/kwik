@@ -366,7 +366,9 @@ def test_modules_of_the_configuration(tmp_path: Path, body: str, expected: list[
         (SLOW + A + "await run_blocking(print, next(map(slow, x)))\n", ["a -> slow"]),
         (ROWS + REPORT + A + "x.add_task(print, Report(rows()))\n", ["a -> rows"]),
         (ROWS + REPORT + A + "await run_blocking(Report, rows())\n", []),
-        (ROWS + A + "await run_blocking(next, rows(), None)\n", []),
+        (ROWS + A + "await run_blocking(lambda: next(rows(), None))\n", []),
+        (SLOW + A + "await run_blocking(lambda: next((slow(u) for u in x), None))\n", []),
+        (A + "await run_blocking(lambda: next(redis.Redis().sscan_iter(x), None))\n", []),
         # One of two definitions.
         ("if made():\n    async def a():\n        time.sleep(1)\nelse:\n    def a():\n        time.sleep(1)\n", ["a"]),
         # ``run_sync`` runs its function in the event loop.
@@ -734,7 +736,8 @@ SPLIT = (
     "the loop also awaits: where a round needs the one before, `await run_blocking(...)` each call; "
     f"otherwise load the data first, and move what blocks {ONE_THREAD}"
 )
-NEXT = "`await run_blocking(next, ..., None)`"
+NEXT = "the generator has to end in the thread, and no `StopIteration` can leave it, so `next` needs a default"
+PARSE = "def parse(lines):\n    head = next(lines)\n    return [head, *lines]\n"
 RUN_SYNC = "`run_sync` runs its function in the event loop: `await run_blocking(...)` before or after it"
 CALLBACK = "a callback of the event loop cannot await: let it start a task of a coroutine that does `await run_blocking"
 SIGNAL = "register it with `loop.add_signal_handler(...)`, and let it start a task of a coroutine that does `await run_"
@@ -781,17 +784,27 @@ TIMES = "class C:\n    def __init__(self):\n        time.sleep(1)\n    def go(se
         (A + "any(requests.get(u) for u in x)\n", "`await run_blocking(any, ...)`, with"),
         (SLOW + A + "any(slow(u) for u in x)\n", "`await run_blocking(any, ...)` in `app.m.a`"),
         (A + "','.join(open(u) for u in x)\n", "`await run_blocking(','.join, ...)`"),
-        # A list is no iterator, and the thread cannot raise ``StopIteration``.
-        (A + "next(requests.get(u) for u in x)\n", f"{NEXT}: a `StopIteration` cannot leave the thread"),
-        (A + "next((requests.get(u) for u in x), 1)\n", "`await run_blocking(next, ...)`, with"),
-        (ROWS + A + "next(rows())\n", f"{NEXT} in `app.m.a`: a `StopIteration`"),
-        (ROWS + A + "await run_blocking(print, next(rows(), 1))\n", "`await run_blocking(next, ...)` in `app.m.a`"),
-        (SLOW + A + "next(map(slow, x))\n", f"{NEXT} in `app.m.a`: a `StopIteration`"),
-        (A + "next(redis.Redis().sscan_iter(x))\n", f"{NEXT}: a `StopIteration`"),
+        # A list is no iterator, and the generator has to end in the thread, without a ``StopIteration``.
+        (A + "next(requests.get(u) for u in x)\n", f"`await run_blocking(lambda: next(..., None))`: {NEXT}, with"),
+        (A + "next((requests.get(u) for u in x), 1)\n", "`await run_blocking(lambda: next(...))`: the values are"),
+        (ROWS + A + "next(rows())\n", f"`await run_blocking(lambda: next(rows(...), None))` in `app.m.a`: {NEXT}"),
+        (ROWS + A + "await run_blocking(print, next(rows(), 1))\n", "`await run_blocking(lambda: next(...))` in `app"),
+        (SLOW + A + "next(map(slow, x))\n", f"`await run_blocking(lambda: next(map(...), None))` in `app.m.a`: {NEXT}"),
+        (
+            A + "next(redis.Redis().sscan_iter(x))\n",
+            f"`await run_blocking(lambda: next(redis.Redis().sscan_iter(...), None))`: {NEXT}",
+        ),
         (SLOW + A + "next(slow(x))\n", "`await run_blocking(slow, ...)` in `app.m.a`"),
         (ROWS + A + "g = rows()\n    next(g)\n    list(g)\n", "`await run_blocking(lambda: iter(list(rows(...))))` in"),
         (SLOW + A + "g = map(slow, x)\n    next(g)\n", "`await run_blocking(lambda: iter(list(map(...))))` in"),
+        # So may code that is not known to loop over what it gets.
+        (ROWS + PARSE + A + "parse(rows())\n", "`await run_blocking(lambda: iter(list(rows(...))))` in"),
+        (SLOW + PARSE + A + "parse(map(slow, x))\n", "`await run_blocking(lambda: iter(list(map(...))))` in"),
+        (ROWS + REPORT + A + "Report(rows())\n", "`await run_blocking(lambda: iter(list(rows(...))))` in"),
+        (ROWS + A + "next(rows() if x else x)\n", "`await run_blocking(lambda: iter(list(rows(...))))` in"),
+        (ROWS + A + "made(rows())\n", "`await run_blocking(lambda: iter(list(rows(...))))` in"),
         (ROWS + A + "frozenset(rows())\n", "`await run_blocking(list, rows(...))` in `app.m.a`"),
+        (ROWS + A + "for row in rows():\n        pass\n", "`await run_blocking(list, rows(...))` in `app.m.a`"),
         (A + "return (requests.get(u) for u in x)\n", GENERATOR),
         (SLOW + A + "sorted(x, key=slow)\n", "`await run_blocking(sorted, ...)` in `app.m.a`"),
         (SLOW + A + "x.sort(key=slow)\n", "`await run_blocking(x.sort, ...)` in `app.m.a`"),
@@ -822,7 +835,6 @@ TIMES = "class C:\n    def __init__(self):\n        time.sleep(1)\n    def go(se
         (TIMES + A + "C()\n", "`await run_blocking(C)` in `app.m.a`, with"),
         (TIMES + "async def a(c: C):\n    c.go()\n", "`await run_blocking(c.go)` in `app.m.a`, with"),
         (PROPERTY + "async def a(c: C):\n    c.p = 1\n", f"{MOVE} in `app.m.a`"),
-        (ROWS + A + "made(rows())\n", "`await run_blocking(list, rows(...))` in `app.m.a`"),
         ("@contextmanager\ndef cm():\n    yield open('f')\n" + A + "with cm():\n        pass\n", MOVE),
         ("class C:\n    def __enter__(self):\n        open('f')\n" + A + "with C():\n        pass\n", MOVE),
         (
@@ -941,6 +953,9 @@ def test_connection_that_the_function_makes(tmp_path: Path, use: str) -> None:
         ("return c.cursor()", True),
         ("yield c", True),
         ("return c.execute(1).fetchall()", False),
+        ("return c.execute(1).lastrowid", False),
+        ("return c.total_changes", False),
+        ("yield from c.execute(1)", False),
         ("for row in c.execute(1):\n        yield row", False),
     ],
 )
@@ -950,6 +965,14 @@ def test_connection_that_a_helper_gives(tmp_path: Path, end: str, *, is_given: b
     fixes = {(entry.fix or "").partition(" in `")[0] for entry in entries_of(tmp_path, f"{helper}{A}helper()\n")}
     alone = "`await run_blocking(list, helper(...))`" if "yield" in end else "`await run_blocking(helper)`"
     assert fixes == {SQLITE if is_given else alone}
+
+
+@pytest.mark.parametrize("given", ["c", "c.cursor()"])
+def test_connection_that_a_context_manager_gives(tmp_path: Path, given: str) -> None:
+    """What such a function yields is for the ``with``, unlike the rows that a generator takes from a cursor."""
+    helper = f"def helper():\n    c = sqlite3.connect('f')\n    c.execute('pragma')\n    yield {given}\n"
+    entries = entries_of(tmp_path, f"@contextmanager\n{helper}{A}with helper():\n        pass\n")
+    assert {(entry.fix or "").partition(" in `")[0] for entry in entries} == {SQLITE}
 
 
 def test_calls_around_a_loop_that_awaits(tmp_path: Path) -> None:
