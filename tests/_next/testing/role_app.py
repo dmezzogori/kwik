@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime  # noqa: TC003 - SQLAlchemy resolves the mapped annotations at runtime
 from typing import TYPE_CHECKING
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, BackgroundTasks, Request
 from sqlalchemy import DateTime, String, delete, func, select, text, update
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -33,6 +33,7 @@ ROLES_PATH = f"{API}/roles"
 CRASH_PATH = f"{API}/crash"
 HELD_PATH = f"{API}/held"
 ASLEEP_PATH = f"{API}/asleep"
+RELAYED_PATH = f"{API}/relayed"
 CALLER_PATH = f"{API}/caller"
 CRASH = "the endpoint failed after its commit"
 HEALTHY = {"status": "ok"}
@@ -147,6 +148,14 @@ async def rename_role_and_wait(request: Request, role_id: int, name: str, sessio
     await session.commit()
     request.app.state.reached()
     await request.app.state.release.wait()
+
+
+@router.put("/relayed/{role_id}")
+async def rename_role_by_request(request: Request, role_id: int, name: str, background: BackgroundTasks) -> None:
+    """Rename the role with a request of the state's `client`, and in the background with another, to the name twice."""
+    client = request.app.state.client
+    await client.put(f"{ROLES_PATH}/{role_id}", params={"name": name})
+    background.add_task(client.put, f"{ROLES_PATH}/{role_id}", params={"name": name * 2})
 
 
 @router.get("/asleep")

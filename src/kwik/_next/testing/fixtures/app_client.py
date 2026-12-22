@@ -408,12 +408,13 @@ def sibling_session(session: KwikAsyncSession) -> AbstractAsyncContextManager[Kw
     It sees what `session` flushed, as the application's sessions do, and what it commits is rolled back with the
     test. What it has not committed when the block ends is discarded. The block can be entered once.
 
-    The two sessions share one connection, so the transaction of `other`, which its first statement begins, holds all
-    that others write until it ends. Commit or roll back `other` before `session` writes and before a request:
+    The two sessions share one connection, where a transaction that begins later must end first. So commit or roll back
+    `other`, whose first statement or flush begins a transaction, before `session` or `client` is used again: until
+    then a request, and any statement, flush, `connection()`, commit or rollback of `session`, fails the test at once.
+    Not seen are statements on a connection that `session.connection()` returned before, and other sessions that the
+    test itself takes from the application.
 
-    - `client` refuses to send a request while `other` has changes or is in a transaction. After a request, the
-      objects `other` holds are read again like those of `session`.
-    - The test fails at the end of the block when `session` or the application wrote inside a transaction of `other`
-      that was not committed: that work is gone.
+    Before a request, `other` may have no changes that are not flushed, and after it the objects `other` holds are read
+    again, both like `session`.
     """
     return _SiblingBlock(session)

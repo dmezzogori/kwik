@@ -18,14 +18,17 @@ Async HTTP clients that call an ASGI application in process, for tests.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import anyio
 import httpx2
 import pytest
 from sqlalchemy import inspect as sqlalchemy_inspect
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from kwik._next.auth import open_session, store_for
 from kwik._next.security import create_token
@@ -36,7 +39,6 @@ from kwik.settings import BaseKwikSettings
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator
 
-    from sqlalchemy.ext.asyncio import AsyncSession
     from starlette.types import ASGIApp
 
     from kwik._next.auth import AuthSessionStore
@@ -45,6 +47,10 @@ if TYPE_CHECKING:
 BASE_URL = "http://testserver"
 USER_AGENT = "testclient"
 CLIENT_ADDRESS = ("testclient", 50000)
+
+# The task that sends the request this code is part of. A task started meanwhile inherits the value but is another one:
+# what it sends can overlap with the request.
+_sending: ContextVar[asyncio.Task[object] | None] = ContextVar("kwik_sending", default=None)
 
 
 class KwikClient(httpx2.AsyncClient):
@@ -62,10 +68,13 @@ class KwikClient(httpx2.AsyncClient):
     - Before it, the test fails when its session has changes that are not flushed, which the application would not see
       (`fail_on_pending_changes` says what counts), or when a sibling session is in a transaction.
     - After it, the callbacks registered with `after_request` run, the session is flushed, and the objects it and its
-      open siblings hold are read again (see `kwik._next.testing.refresh.refresh_held_objects`). This also happens
-      when the application raises or the request is cancelled. When it fails then, the held objects are expired, the
-      first exception comes out, and the other one is a note on it.
+      open siblings hold are read again (see `kwik._next.testing.refresh.refresh_held_objects`). A session that was in
+      no transaction is in none afterwards. This also happens when the application raises or the request is cancelled.
+      When it fails then, the held objects are expired, the first exception comes out, and the other one is a note on
+      it.
     - A second request while one is running fails the test, also from a `sibling`: both would use the one connection.
+      A request that the running one makes in its own task, from an endpoint, a background task or a callback of
+      `after_request`, is a part of it, and is sent without these steps.
 
     A cancellation that hits the application while a statement runs closes the connection. The test's session cannot be
     used after that, and the objects it holds cannot be read. The server may go on with the statement, and keep the
@@ -133,9 +142,9 @@ class KwikClient(httpx2.AsyncClient):
         Call the coroutine function `callback` with the test's session after every request from now on.
 
         It runs once the application has finished with the request, also when the application raised or the request was
-        cancelled, and before the held objects are read again. What it adds to the session is flushed. An application
-        that buffers rows during a request and writes them after it, on a connection of its own, can write them here
-        in its tests.
+        cancelled, and before the held objects are read again. What it adds to the session is flushed. Requests that it
+        makes do not call it again. An application that buffers rows during a request and writes them after it, on a
+        connection of its own, can write them here in its tests.
 
         Raises
         ------
@@ -189,13 +198,8 @@ class KwikClient(httpx2.AsyncClient):
             with anyio.CancelScope(shield=True):
                 for callback in self._after_request:
                     await callback(session)
-                await refresh_held_objects(session)
-                for sibling in siblings_of(session):
-                    idle = not sibling.in_transaction()
-                    await refresh_held_objects(sibling)
-                    if idle and sibling.in_transaction():
-                        # The refresh began that transaction, in which the next request would be refused.
-                        await sibling.commit()
+                for held_by in (session, *siblings_of(session)):
+                    await _refresh(held_by)
         except BaseException:
             for held_by in (session, *siblings_of(session)):
                 held_by.expire_all()
@@ -209,10 +213,16 @@ class KwikClient(httpx2.AsyncClient):
             error.add_note(f"after the request the objects that the test holds could not be read again: {failure!r}")
 
     @contextmanager
-    def _only_request(self, description: str) -> Generator[None, None, None]:
-        """Fail the test when a request of this client or a sibling is running already; else count as one."""
-        if self._session is None:
-            yield
+    def _only_request(self, description: str) -> Generator[bool, None, None]:
+        """
+        Count as the running request of this client and its siblings, or fail the test when there is one already.
+
+        Yields whether the code is inside the running request, and so may send another one as a part of it.
+        """
+        task = asyncio.current_task()
+        inside = bool(self._running) and _sending.get() is task
+        if inside or self._session is None:
+            yield inside
             return
         if self._running:
             pytest.fail(
@@ -221,10 +231,12 @@ class KwikClient(httpx2.AsyncClient):
                 "concurrent_client fixture"
             )
         self._running.append(description)
+        token = _sending.set(task)
         try:
-            yield
+            yield False
         finally:
             self._running.clear()
+            _sending.reset(token)
 
     async def send(
         self,
@@ -232,7 +244,9 @@ class KwikClient(httpx2.AsyncClient):
         **kwargs: Any,  # noqa: ANN401 - forwarded to `httpx2.AsyncClient.send`, whose arguments they are
     ) -> httpx2.Response:
         """Send `request`, running the hooks before it and after the response."""
-        with self._only_request(f"{request.method} {request.url.path}"):
+        with self._only_request(f"{request.method} {request.url.path}") as inside:
+            if inside:
+                return await super().send(request, **kwargs)
             for before in self._before_request:
                 await _call(before, request)
             try:
@@ -247,6 +261,16 @@ class KwikClient(httpx2.AsyncClient):
             for after in self._after_response:
                 await _call(after, response)
             return response
+
+
+async def _refresh(session: AsyncSession) -> None:
+    """Read the objects `session` holds again, without leaving it in a transaction when it was in none."""
+    if session.in_transaction():
+        await refresh_held_objects(session)
+        return
+    # Not `KwikAsyncSession.begin()`, whose commit runs what `after_commit` keeps for the next commit of the test.
+    async with AsyncSession.begin(session):
+        await refresh_held_objects(session)
 
 
 async def _call(hook: Callable[[Any], object], argument: object) -> None:
@@ -417,11 +441,11 @@ class IdentityAwareTestClient:
         """Return a bearer token for ``user``; kept for callers of the pre-1.14 private name."""
         return await self.token_for(user)
 
-    def _only_request(self, description: str) -> AbstractContextManager[None]:
+    def _only_request(self, description: str) -> AbstractContextManager[bool]:
         """Return the wrapped client's guard against overlapping requests; one that is no `KwikClient` has none."""
         if isinstance(self._client, KwikClient):
             return self._client._only_request(description)  # noqa: SLF001 - the two classes belong together
-        return nullcontext()
+        return nullcontext(enter_result=False)
 
     async def _make_authenticated_request(
         self,
@@ -443,9 +467,9 @@ class IdentityAwareTestClient:
             Response object
 
         """
-        with self._only_request(f"{method} {url}"):
+        with self._only_request(f"{method} {url}") as inside:
             # Checked before the token too: `token_for` flushes, which would hide the test's own changes from the check.
-            if self._session is not None:
+            if self._session is not None and not inside:
                 fail_on_pending_changes(self._session)
             token = await self._get_auth_token(user)
 

@@ -1,22 +1,22 @@
 """
 What `sibling_session` allows, and what it refuses instead of losing work.
 
-The sibling and the test's session share one connection, so their transactions are nested savepoints: what others write
-while the sibling is in a transaction is inside it, and is discarded when that transaction is rolled back. A request
-is refused there, and the end of the block fails when something was lost.
+The sibling and the test's session share one connection, so their transactions are nested savepoints. While the sibling
+is in a transaction, the test's session and the client are refused what would use the connection.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from itertools import product
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import select, update
 from sqlalchemy.orm.exc import DetachedInstanceError
 
-from kwik._next.testing import IdentityAwareTestClient
-from kwik._next.testing.fixtures.transactions import joined_session, rolled_back_session
-from kwik.database import KwikAsyncSession
+from kwik._next.testing import IdentityAwareTestClient, KwikClient
+from kwik._next.testing.fixtures.transactions import bind_app_sessions, joined_session, rolled_back_session
 from kwik.models import Role
 from tests._next.testing.role_app import CALLER_PATH, HEALTH_PATH, HEALTHY, ROLES_PATH, count_roles
 
@@ -27,17 +27,16 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine
 
     from kwik._next.applications import Kwik
-    from kwik._next.testing.client import KwikClient
+    from kwik.database import KwikAsyncSession
     from kwik.models import User
 
     type Sibling = AbstractAsyncContextManager[KwikAsyncSession]
-    type Write = Callable[[KwikAsyncSession, Role], Awaitable[None]]
+    type Use = Callable[[KwikAsyncSession, Role], Awaitable[object]]
 
 OLD = "kwik-test-sibling-old"
 NEW = "kwik-test-sibling-new"
 ADDED = "kwik-test-sibling-added"
 IN_TRANSACTION = "sibling session is in a transaction"
-LOST = "inside the transaction of the sibling"
 ONE_ROLE = 1
 
 
@@ -79,26 +78,20 @@ async def add_and_flush(session: KwikAsyncSession, role: Role) -> None:
     await session.flush()
 
 
-async def commit(session: KwikAsyncSession, _role: Role) -> None:
-    """Commit what the session wrote before."""
-    await session.commit()
+async def add_in_bulk(session: KwikAsyncSession, role: Role) -> None:
+    """Add a role without a flush, through the connection of the session's transaction."""
+    await session.run_sync(lambda sync_session: sync_session.bulk_save_objects([another(role)]))
 
 
-async def rename_in_bulk(session: KwikAsyncSession, role: Role) -> None:
-    """Rename the role with a statement, without a flush or a commit."""
+async def add_in_savepoint(session: KwikAsyncSession, role: Role) -> None:
+    """Add a role in a nested transaction."""
+    async with session.begin_nested():
+        session.add(another(role))
+
+
+async def rename(session: KwikAsyncSession, role: Role) -> None:
+    """Rename the role with a statement."""
     await session.execute(update(Role).where(Role.id == role.id).values(name=NEW))
-
-
-async def rename_in_text(session: KwikAsyncSession, role: Role) -> None:
-    """Rename the role with a statement in plain text."""
-    await session.execute(text("UPDATE roles SET name = :name WHERE id = :id"), {"name": NEW, "id": role.id})
-
-
-async def write_inside(sibling_session: Sibling, session: KwikAsyncSession, role: Role, write: Write) -> None:
-    """Open the block, begin the sibling's transaction with a query, and let `session` write inside it."""
-    async with sibling_session as sibling:
-        await read(sibling, role)
-        await write(session, role)
 
 
 class TestRequestsInsideTheBlock:
@@ -176,122 +169,90 @@ class TestRequestsInsideTheBlock:
         assert (await client.get(HEALTH_PATH)).json() == HEALTHY
 
 
-class TestTheEndOfTheBlock:
-    """The rollback of the sibling's transaction must not discard what others wrote inside it."""
+class TestTheSessionOfTheTest:
+    """While the sibling is in a transaction, the test's session leaves the connection alone."""
 
-    @pytest.mark.parametrize("write", [add_and_commit, add_and_flush, rename_in_bulk, rename_in_text])
-    async def test_it_fails_when_the_test_wrote_inside(
-        self, session: KwikAsyncSession, sibling_session: Sibling, role: Role, write: Write
+    @pytest.mark.parametrize(
+        "use",
+        [
+            read,
+            rename,
+            add_and_flush,
+            add_and_commit,
+            add_in_bulk,
+            add_in_savepoint,
+            lambda session, _role: session.connection(),
+        ],
+    )
+    async def test_it_cannot_use_the_connection(
+        self, session: KwikAsyncSession, sibling_session: Sibling, role: Role, use: Use
     ) -> None:
-        """Committed, flushed or sent as a statement: the write is gone, and the session can still be used."""
-        with pytest.raises(pytest.fail.Exception, match=LOST):
-            await write_inside(sibling_session, session, role, write)
-
-        assert await count_roles(session, OLD) == ONE_ROLE
-
-    @pytest.mark.parametrize("write", [add_and_flush, rename_in_bulk])
-    async def test_it_fails_when_the_test_wrote_in_an_older_transaction(
-        self, session: KwikAsyncSession, sibling_session: Sibling, role: Role, write: Write
-    ) -> None:
-        """The transaction of the test's session goes on, without what it wrote inside the sibling's."""
-        await add_and_flush(session, role)
-
-        with pytest.raises(pytest.fail.Exception, match=LOST):
-            await write_inside(sibling_session, session, role, write)
-
-        assert await count_roles(session, ADDED) == ONE_ROLE
-
-    @pytest.mark.filterwarnings("ignore:nested transaction already deassociated")
-    async def test_it_fails_when_the_test_committed_an_older_transaction(
-        self, engine: AsyncEngine, admin_user: User
-    ) -> None:
-        """That commit ends the savepoint of the sibling with its own; the failure says so, not the database."""
-        async with rolled_back_session(engine) as session:
-            role = Role(name=OLD, is_active=True, creator_user_id=admin_user.id)
-            session.add(role)
-            await session.flush()
-
-            with pytest.raises(pytest.fail.Exception, match=LOST):
-                await write_inside(joined_session(session), session, role, commit)
-
-    async def test_it_fails_when_the_application_committed_inside(
-        self, client: KwikClient, sibling_session: Sibling, role: Role
-    ) -> None:
-        """A session of the application that the test opens itself is no request, and is caught here."""
-        async with client.app.state.SessionLocal() as app_session:
-            with pytest.raises(pytest.fail.Exception, match=LOST):
-                await write_inside(sibling_session, app_session, role, add_and_commit)
-
-    async def test_it_fails_when_a_rollback_discarded_the_write_before(
-        self, session: KwikAsyncSession, sibling_session: Sibling, role: Role
-    ) -> None:
-        """The sibling's own rollback discards it as the end of the block does."""
-
-        async def write_and_roll_back() -> None:
-            async with sibling_session as sibling:
-                await read(sibling, role)
-                await add_and_commit(session, role)
-                await sibling.rollback()
-
-        with pytest.raises(pytest.fail.Exception, match=LOST):
-            await write_and_roll_back()
-
-    @pytest.mark.usefixtures("kwik_schema")
-    async def test_it_fails_when_an_open_transaction_ended_with_the_sibling(self, engine: AsyncEngine) -> None:
-        """A commit of the sibling ends a transaction that began inside its own, and nothing can continue that."""
-
-        async def commit_around(session: KwikAsyncSession) -> None:
-            async with joined_session(session) as sibling:
-                await count_roles(sibling, OLD)
-                await count_roles(session, OLD)
-                await sibling.commit()
-
-        async with engine.connect() as connection:
-            await connection.begin()
-            session = KwikAsyncSession(bind=connection, join_transaction_mode="create_savepoint")
-            session.info["kwik_connection"] = connection
-            with pytest.warns(match="nested transaction already"), pytest.raises(pytest.fail.Exception, match=LOST):
-                await commit_around(session)
-
-    async def test_nothing_is_lost_when_the_sibling_commits(
-        self, session: KwikAsyncSession, sibling_session: Sibling, role: Role
-    ) -> None:
-        """Its commit keeps what is inside its transaction, and what is written after it is not inside."""
+        """Whatever needs the connection fails at once; after a commit of the sibling the same works."""
         async with sibling_session as sibling:
-            await read(sibling, role)
-            await add_and_commit(session, role)
+            await add_and_flush(sibling, role)
+            with pytest.raises(pytest.fail.Exception, match=rf"{IN_TRANSACTION}.*commit or roll back"):
+                await use(session, role)
+            assert await count_roles(sibling, ADDED) == ONE_ROLE
+
+            session.expunge_all()
             await sibling.commit()
-            await rename_in_bulk(session, role)
+            await use(session, role)
+
+        assert await count_roles(session, ADDED) >= ONE_ROLE
+
+    @pytest.mark.parametrize(
+        "end",
+        [
+            lambda session, _role: session.commit(),
+            lambda session, _role: session.rollback(),
+            lambda session, _role: session.close(),
+            lambda session, _role: session.get_nested_transaction().rollback(),
+        ],
+    )
+    async def test_it_cannot_end_an_older_transaction(
+        self, session: KwikAsyncSession, sibling_session: Sibling, role: Role, end: Use
+    ) -> None:
+        """The sibling's savepoint is inside its own and would end with it; both keep what they wrote."""
+        await session.begin_nested()
+        await add_and_flush(session, role)
+        async with sibling_session as sibling:
+            await rename(sibling, role)
+            with pytest.raises(pytest.fail.Exception, match=IN_TRANSACTION):
+                await end(session, role)
+            await sibling.commit()
 
         assert await count_roles(session, ADDED) == ONE_ROLE
         assert await count_roles(session, NEW) == ONE_ROLE
 
-    async def test_reading_inside_is_no_loss(
+    async def test_a_refused_commit_leaves_the_changes_unflushed(
         self, session: KwikAsyncSession, sibling_session: Sibling, role: Role
     ) -> None:
-        """The test's session may read while the sibling is in a transaction, also when it was in none before."""
-        assert not session.in_transaction()
+        """They are flushed by the next commit after the sibling's transaction."""
+        added = another(role)
         async with sibling_session as sibling:
-            await add_and_flush(sibling, role)
-            held = await read(session, role)
-            assert await count_roles(session, ADDED) == ONE_ROLE
-            assert await session.scalar(text("SELECT 1")) == 1
+            await read(sibling, role)
+            session.add(added)
+            with pytest.raises(pytest.fail.Exception, match=IN_TRANSACTION):
+                await session.commit()
+            assert added in session.new
+            await sibling.rollback()
+            await session.commit()
 
-        assert held.name == OLD
-        await add_and_commit(session, role)
         assert await count_roles(session, ADDED) == ONE_ROLE
 
-    async def test_an_error_of_the_block_comes_out(
+    async def test_a_sibling_with_unflushed_changes_is_in_no_savepoint(
         self, session: KwikAsyncSession, sibling_session: Sibling, role: Role
     ) -> None:
-        """The failure does not take the place of what made the block end."""
+        """Both may have changes of the same row, and the one that flushes first ends first."""
+        async with sibling_session as sibling:
+            held, held_by_sibling = await read(session, role), await read(sibling, role)
+            await sibling.commit()
+            held.name, held_by_sibling.is_active = NEW, False
+            await session.commit()
+            await sibling.commit()
 
-        async def write_and_raise(on: KwikAsyncSession, role: Role) -> None:
-            await add_and_commit(on, role)
-            raise ZeroDivisionError
-
-        with pytest.raises(ZeroDivisionError):
-            await write_inside(sibling_session, session, role, write_and_raise)
+        await session.refresh(held)
+        assert (held.name, held.is_active) == (NEW, False)
 
 
 async def test_a_second_entry_states_the_rule(sibling_session: Sibling) -> None:
@@ -310,3 +271,92 @@ async def test_a_session_without_a_test_connection_has_no_sibling(session: KwikA
     with pytest.raises(ValueError, match="rolled_back_session"):
         async with joined_session(plain):
             pytest.fail("the block must not run")
+
+
+SESSION, SIBLING, CLIENT = "the test's session", "the sibling", "the client"
+OPERATIONS = [
+    *product([SESSION], ["read", "change", "flush", "commit", "rollback"]),
+    *product([SIBLING], ["read", "write", "commit", "rollback"]),
+    (CLIENT, "request"),
+]
+
+
+@dataclass
+class Reading:
+    """What the operations do when read one by one: the names in the database, or that one is refused."""
+
+    names: set[str]
+    # What a rollback returns to, for each session in a transaction.
+    before: dict[str, set[str]]
+    unflushed: set[str] = field(default_factory=set)
+
+    def refuses(self, actor: str, operation: str) -> bool:
+        """Return whether the operation would lose work, its own or that of the sibling."""
+        flushes, ends = bool(self.unflushed), SESSION in self.before
+        needs_connection = {"read": True, "flush": flushes, "commit": flushes or ends, "rollback": ends}
+        if actor == CLIENT:
+            return flushes or SIBLING in self.before
+        return actor == SESSION and SIBLING in self.before and needs_connection.get(operation, False)
+
+    def apply(self, actor: str, operation: str, name: str) -> None:
+        """Do the operation; what it writes is called `name`."""
+        if operation == "request":
+            self.names.add(name)
+        elif operation == "change":
+            self.unflushed.add(name)
+        elif operation == "rollback":
+            self.names = self.before.pop(actor, self.names)
+            if actor == SESSION:
+                self.unflushed = set()
+        else:
+            flushed = {name} if operation == "write" else self.unflushed if actor == SESSION else set()
+            if flushed or operation == "read":
+                self.before.setdefault(actor, set(self.names))
+            self.names |= flushed
+            self.unflushed -= flushed
+            if operation == "commit":
+                self.before.pop(actor, None)
+
+
+async def perform(target: KwikAsyncSession | KwikClient, operation: str, role: Role) -> None:
+    """Do the operation with a session or the client; what it writes is `role`."""
+    if isinstance(target, KwikClient):
+        await target.post(ROLES_PATH, params={"name": role.name, "creator_id": role.creator_user_id})
+    elif operation == "read":
+        await count_roles(target, role.name)
+    elif operation in ("change", "write"):
+        target.add(role)
+    if operation in ("flush", "commit", "rollback", "write"):
+        await getattr(target, "flush" if operation == "write" else operation)()
+
+
+@pytest.mark.parametrize("in_transaction", [False, True])
+async def test_every_sequence_does_what_it_says_or_is_refused(
+    engine: AsyncEngine, client: KwikClient, admin_user: User, *, in_transaction: bool
+) -> None:
+    """After any two operations the database holds what the code says, and only what would lose work was refused."""
+    for sequence in product(OPERATIONS, repeat=2):
+        async with rolled_back_session(engine) as session, bind_app_sessions(client.app, session):
+            targets = {SESSION: session, CLIENT: KwikClient(client.app)}
+            targets[CLIENT]._bind(session)
+            session.add(Role(name=OLD, is_active=True, creator_user_id=admin_user.id))
+            await (session.flush() if in_transaction else session.commit())
+            reading = Reading({OLD}, {SESSION: set()} if in_transaction else {})
+
+            async with joined_session(session) as targets[SIBLING]:
+                for step, (actor, operation) in enumerate(sequence):
+                    role = Role(name=f"{ADDED}-{step}", is_active=True, creator_user_id=admin_user.id)
+                    refused = False
+                    try:
+                        await perform(targets[actor], operation, role)
+                    except pytest.fail.Exception:
+                        refused = True
+                    assert refused == reading.refuses(actor, operation), sequence
+                    if not refused:
+                        reading.apply(actor, operation, role.name)
+            reading.apply(SIBLING, "rollback", "")
+            await session.commit()
+            reading.apply(SESSION, "commit", "")
+
+            names = await session.scalars(select(Role.name).where(Role.name.startswith("kwik-test-sibling")))
+            assert set(names) == reading.names, sequence

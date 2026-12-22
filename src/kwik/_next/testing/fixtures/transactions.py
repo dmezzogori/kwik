@@ -6,13 +6,11 @@ from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING
 
 import anyio
-import pytest
 from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.orm import Session
 
-from kwik._next.testing.siblings import open_sibling
+from kwik._next.testing.siblings import guard_connection, open_sibling
 from kwik.database import KwikAsyncSession, async_session_scope
 
 if TYPE_CHECKING:
@@ -32,10 +30,6 @@ _JOIN_MODE = "create_savepoint"
 # other of the two would wait for ever.
 _LOCK_TIMEOUT = text("SET LOCAL lock_timeout = '5s'")
 _SYNC_LOCK_TIMEOUT = text("SET lock_timeout = '5s'")
-_SIBLING_LOSS = (
-    "the test's session or the application wrote, or left a transaction open, inside the transaction of the sibling "
-    "session, and that ended with it: commit or roll back the sibling before others write or commit"
-)
 
 
 @asynccontextmanager
@@ -63,6 +57,7 @@ async def rolled_back_session(engine: AsyncEngine) -> AsyncGenerator[KwikAsyncSe
                 join_transaction_mode=_JOIN_MODE,
             )
             session.info[_CONNECTION_KEY] = connection
+            guard_connection(session)
             try:
                 yield session
             finally:
@@ -133,10 +128,8 @@ async def joined_session(session: AsyncSession) -> AsyncGenerator[KwikAsyncSessi
     Yield a second session on the connection of `session`, a session from `rolled_back_session`.
 
     It sees what `session` flushed. What it commits is visible to `session` and is rolled back with it; what it does
-    not commit is discarded when the block exits.
-
-    Its transaction is a savepoint on the shared connection. What `session` or the application writes while it is open
-    is inside it, and would be discarded with it. The test fails at the end of the block when that happened.
+    not commit is discarded when the block exits. While it is in a transaction, `session` cannot use the connection
+    (see `kwik._next.testing.siblings`).
 
     Raises
     ------
@@ -145,27 +138,9 @@ async def joined_session(session: AsyncSession) -> AsyncGenerator[KwikAsyncSessi
 
     """
     sibling = _joining_factory(session, needed_by="a sibling session")()
-    completed = False
-    with open_sibling(session, sibling) as watch:
-        try:
-            async with async_session_scope(session=sibling):
-                yield sibling
-                completed = True
-                if watch.is_open_inside(session):
-                    # Its savepoint must end before the one around it, or no later statement can end it.
-                    if watch.wrote_inside:
-                        await session.rollback()
-                    else:
-                        # It only read: there is nothing to lose, and this commit is no write.
-                        await session.commit()
-                        watch.wrote_inside = False
-        except DBAPIError:
-            # A commit of an older transaction released the sibling's savepoint too: there is none to roll back to.
-            if not (completed and watch.wrote_inside):
-                raise
-            watch.lost = True
-    if watch.lost:
-        pytest.fail(_SIBLING_LOSS, pytrace=False)
+    with open_sibling(session, sibling):
+        async with async_session_scope(session=sibling):
+            yield sibling
 
 
 def _joining_factory(session: AsyncSession, *, needed_by: str) -> async_sessionmaker[KwikAsyncSession]:

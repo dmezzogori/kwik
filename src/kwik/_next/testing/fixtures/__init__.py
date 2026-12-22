@@ -27,15 +27,15 @@ and stops at the end of the test session, where it must leave no thread or task 
 `kwik_app` with a store of its own, or one it builds per request, ignores it. |
 | `client` | function | Binds the application's sessions to the test, fails the test for changes that are not flushed \
 before a request, reads the held objects again after it, and checks for what the test left running. It sends one \
-request at a time; `concurrent_client` is for tests of concurrency. An override extends it by requesting `client`. |
+request at a time, besides those that the running request makes itself; `concurrent_client` is for tests of \
+concurrency. An override extends it by requesting `client`. |
 | `kwik_allowed_thread_prefixes` | session | `DEFAULT_ALLOWED_THREAD_PREFIXES` plus the prefixes of the application's \
 own threads; `client` reads it for each test. |
 | `sync_engine` | session | A sync engine on the worker's database, for code that stays sync. |
 | `sync_session` | function | A sync session on its own rolled-back connection of `sync_engine`; it does not see what \
 `session` flushed. |
 | `sibling_session` | function | A second session on the test's connection, entered once with `async with`. While it \
-is in a transaction a request is refused, and what others write is lost unless it commits: the test fails at the end \
-of the block when that happened. |
+is in a transaction, the test fails at once when it sends a request or uses `session` on the connection. |
 | `client.sibling` | method | `client.sibling(client_address=...)`: a second client of the same application and test, \
 with another peer address. |
 """

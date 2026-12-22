@@ -19,6 +19,7 @@ from sqlalchemy.orm.exc import DetachedInstanceError
 from kwik._next.auth import InMemoryAuthSessionStore
 from kwik._next.testing import IdentityAwareTestClient
 from kwik._next.testing.client import CLIENT_ADDRESS, KwikClient
+from kwik.database import after_commit
 from kwik.models import Role
 from tests._next.testing.role_app import (
     ASLEEP_PATH,
@@ -28,6 +29,7 @@ from tests._next.testing.role_app import (
     HEALTH_PATH,
     HEALTHY,
     HELD_PATH,
+    RELAYED_PATH,
     ROLES_PATH,
     SLEEP,
     count_roles,
@@ -388,6 +390,25 @@ class TestRefreshAfterRequests:
         with pytest.raises(PendingRollbackError):
             await session.scalar(select(Role.name))
 
+    async def test_a_session_in_no_transaction_is_in_none_after_a_request(
+        self, client: KwikClient, session: KwikAsyncSession, role: Role
+    ) -> None:
+        """So the test can roll back without losing the next request, and what waits for its commit goes on waiting."""
+        committed: list[bool] = []
+        await session.commit()
+        after_commit(session, committed.append, True)  # noqa: FBT003 - the argument of `append`
+
+        await client.put(f"{ROLES_PATH}/{role.id}", params={"name": NEW})
+        assert role.name == NEW
+        assert not session.in_transaction()
+        await client.put(f"{ROLES_PATH}/{role.id}", params={"name": ADDED})
+        await session.rollback()
+        assert await count_roles(session, ADDED) == ONE_ROLE
+
+        assert committed == []
+        await session.commit()
+        assert committed == [True]
+
     async def test_a_streamed_response_refreshes_too(self, client: KwikClient, role: Role) -> None:
         """`stream` goes the same way: the application has finished when the block is entered."""
         async with client.stream("PUT", f"{ROLES_PATH}/{role.id}", params={"name": NEW}) as response:
@@ -486,7 +507,8 @@ class TestOverlappingRequests:
     async def test_a_second_request_is_refused_while_one_runs(
         self, client: KwikClient, session: KwikAsyncSession, role: Role, regular_user: User
     ) -> None:
-        """Also from a sibling and as a user; the first one is not disturbed, and the next one is sent."""
+        """Also from a sibling and as a user; the first one is not disturbed, and those before and after it are sent."""
+        await client.get(HEALTH_PATH)
         reached = asyncio.Event()
         client.app.state.reached = reached.set
         client.app.state.release = asyncio.Event()
@@ -530,6 +552,46 @@ class TestOverlappingRequests:
 
         release.set()
         assert (await running).status_code == HTTPStatus.OK
+
+    async def test_a_request_of_the_application_is_part_of_the_running_one(
+        self, client: KwikClient, session: KwikAsyncSession, role: Role
+    ) -> None:
+        """An endpoint and a background task may call the API through the client; what follows a request runs once."""
+        client.app.state.client = client
+        names: list[str] = []
+
+        async def callback(_session: AsyncSession) -> None:
+            names.append(role.name)
+
+        client.after_request(callback)
+        await client.put(f"{RELAYED_PATH}/{role.id}", params={"name": NEW})
+
+        assert names == [OLD]
+        assert role.name == NEW * 2
+        assert await count_roles(session, NEW * 2) == ONE_ROLE
+
+    async def test_a_callback_can_send_requests(
+        self, client: KwikClient, session: KwikAsyncSession, role: Role, regular_user: User
+    ) -> None:
+        """They do not call it again, nor check for its changes; those of another task still overlap."""
+        statuses: list[int] = []
+
+        async def callback(on: AsyncSession) -> None:
+            on.add(Role(name=ADDED, is_active=True, creator_user_id=role.creator_user_id))
+            responses = [
+                await client.get(HEALTH_PATH),
+                await client.sibling(client_address=OTHER_ADDRESS).get(HEALTH_PATH),
+                await IdentityAwareTestClient(client).get_as(regular_user, CALLER_PATH),
+            ]
+            statuses.extend(response.status_code for response in responses)
+            with pytest.raises(pytest.fail.Exception, match=OVERLAPPING):
+                await asyncio.create_task(client.get(HEALTH_PATH))
+
+        client.after_request(callback)
+        await client.get(HEALTH_PATH)
+
+        assert statuses == [HTTPStatus.OK] * 3
+        assert await count_roles(session, ADDED) == ONE_ROLE
 
     async def test_a_client_without_a_session_takes_overlapping_requests(self) -> None:
         """Without a shared connection nothing speaks against them."""

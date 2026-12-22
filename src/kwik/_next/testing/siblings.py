@@ -1,29 +1,33 @@
 """
-The sibling sessions of a test: which are open, and whether the end of one discards the work of others.
+The sibling sessions of a test, and the rule that lets them share its connection.
 
-A sibling shares the connection of the test's session. The transaction of each session there is a savepoint, and
-savepoints nest: whatever any session writes after the savepoint of the sibling began is inside it, and rolling it
-back discards that, committed or not.
+The transaction of each session on the connection is a savepoint, and savepoints nest: ending one ends those that began
+after it. So they must end in the reverse order of their start, and only the innermost one may be used. A sibling's can
+begin inside that of the test's session, which from then on must leave the connection alone until the sibling's ends.
+`guard_connection` fails the test at once when it does not.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import wraps
 from typing import TYPE_CHECKING
 
-from sqlalchemy import TextClause, event
-from sqlalchemy.orm import Session
+import pytest
+from sqlalchemy import event
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
     from sqlalchemy.ext.asyncio import AsyncSession
-    from sqlalchemy.orm import ORMExecuteState, SessionTransaction
+    from sqlalchemy.orm import Session, SessionTransaction
 
-# How a query in plain text begins; any other text counts as a write.
-_TEXT_QUERIES = ("SELECT", "WITH", "SHOW")
 # The key of `session.info` under which a test's session keeps its open siblings.
 _SIBLINGS_KEY = "kwik_siblings"
+# The methods with which a `SessionTransaction` uses the connection: a flush or a nested transaction begins with the
+# first, and a statement or `Session.connection` gets the connection from the second. Then those with which it ends.
+_USES = ("_begin", "_connection_for_bind")
+_ENDS = ("commit", "rollback", "close")
 
 
 def siblings_of(session: AsyncSession) -> Sequence[AsyncSession]:
@@ -31,97 +35,49 @@ def siblings_of(session: AsyncSession) -> Sequence[AsyncSession]:
     return tuple(session.info.get(_SIBLINGS_KEY, ()))
 
 
-class SiblingWatch:
-    """
-    Whether the end of a sibling's transaction takes with it what other sessions on its connection did inside it.
-
-    A write is a commit, a flush, or a statement of the session that writes. It is lost when the transaction is rolled
-    back. A transaction that another session began inside, and that is still open, ends with
-    the sibling's in either case.
-    """
-
-    def __init__(self, sibling: Session) -> None:
-        """Watch nothing until the methods are registered as listeners."""
-        self._sibling = sibling
-        self._in_transaction = False
-        self._committed = False
-        self._open_inside: set[Session] = set()
-        self.wrote_inside = False
-        self.lost = False
-
-    def is_open_inside(self, session: AsyncSession) -> bool:
-        """Return whether `session` began the transaction it is in inside that of the sibling."""
-        return session.sync_session in self._open_inside
-
-    def after_begin(self, session: Session, transaction: SessionTransaction, _connection: object) -> None:
-        """Start to watch when the sibling's savepoint exists, and note the transactions that begin inside it."""
-        if transaction.parent is not None:
-            return
-        if session is self._sibling:
-            self._in_transaction = True
-        elif self._is_inside(session):
-            self._open_inside.add(session)
-
-    def after_commit(self, session: Session) -> None:
-        """Remember the sibling's commit for the end of its transaction; that of another session is a write."""
-        if session is self._sibling:
-            self._committed = True
-        else:
-            self.wrote_inside |= self._is_inside(session)
-
-    def after_flush(self, session: Session, _flush_context: object) -> None:
-        """Note the flush of another session."""
-        self.wrote_inside |= self._is_inside(session)
-
-    def do_orm_execute(self, state: ORMExecuteState) -> None:
-        """Note the writing statement of another session."""
-        if _writes(state):
-            self.wrote_inside |= self._is_inside(state.session)
-
-    def after_transaction_end(self, session: Session, transaction: SessionTransaction) -> None:
-        """Decide what became of the others' work when the outermost transaction of the sibling ends."""
-        if session is not self._sibling:
-            if transaction.parent is None:
-                self._open_inside.discard(session)
-            return
-        committed, self._committed = self._committed, False
-        if transaction.parent is not None:
-            return
-        self.lost |= bool(self._open_inside) or (self.wrote_inside and not committed)
-        self._in_transaction = self.wrote_inside = False
-        self._open_inside.clear()
-
-    def _is_inside(self, session: Session) -> bool:
-        """Return whether `session` is another one on the sibling's connection, during a transaction of the sibling."""
-        return self._in_transaction and session is not self._sibling and session.bind is self._sibling.bind
-
-
-def _writes(state: ORMExecuteState) -> bool:
-    """Return whether the statement writes: an ``INSERT``, ``UPDATE`` or ``DELETE``, or text that is no query."""
-    if isinstance(state.statement, TextClause):
-        return not state.statement.text.lstrip().upper().startswith(_TEXT_QUERIES)
-    return state.is_insert or state.is_update or state.is_delete
-
-
 @contextmanager
-def open_sibling(session: AsyncSession, sibling: AsyncSession) -> Generator[SiblingWatch, None, None]:
-    """Keep `sibling` among the open siblings of `session` inside the block, and watch its transactions."""
+def open_sibling(session: AsyncSession, sibling: AsyncSession) -> Generator[None, None, None]:
+    """Keep `sibling` among the open siblings of `session` inside the block."""
     siblings: list[AsyncSession] = session.info.setdefault(_SIBLINGS_KEY, [])
-    watch = SiblingWatch(sibling.sync_session)
-    listeners = {
-        name: getattr(watch, name)
-        for name in ("after_begin", "after_commit", "after_flush", "do_orm_execute", "after_transaction_end")
-    }
     siblings.append(sibling)
-    # On the class: the sessions of the application are made while the block runs.
-    for name, listener in listeners.items():
-        event.listen(Session, name, listener)
     try:
-        yield watch
+        yield
     finally:
-        for name, listener in listeners.items():
-            event.remove(Session, name, listener)
         siblings.remove(sibling)
 
 
-__all__ = ["SiblingWatch", "open_sibling", "siblings_of"]
+def guard_connection(session: AsyncSession) -> None:
+    """
+    Fail the test when `session` uses its connection, or ends its transaction, while a sibling is in a transaction.
+
+    Every use and every end is a call of a method of the session's transaction, so those methods are made to check
+    first. Nothing has happened yet when the check fails: changes that are not flushed stay as they are.
+    """
+
+    def checked[**P, T](method: Callable[P, T]) -> Callable[P, T]:
+        @wraps(method)
+        def check_first(*args: P.args, **kwargs: P.kwargs) -> T:
+            # The end of a transaction that has not reached the database does nothing to the connection.
+            if (method.__name__ in _USES or _has_savepoint(session)) and any(map(_has_savepoint, siblings_of(session))):
+                pytest.fail(
+                    "the sibling session is in a transaction, and the test's session shares its connection: "
+                    "commit or roll back the sibling first"
+                )
+            return method(*args, **kwargs)
+
+        return check_first
+
+    def guard_transaction(_session: Session, transaction: SessionTransaction) -> None:
+        for name in _USES + _ENDS:
+            setattr(transaction, name, checked(getattr(transaction, name)))
+
+    event.listen(session.sync_session, "after_transaction_create", guard_transaction)
+
+
+def _has_savepoint(session: AsyncSession) -> bool:
+    """Return whether the transaction of `session` has reached the database; unflushed changes alone begin one too."""
+    transaction = session.sync_session.get_transaction()
+    return transaction is not None and bool(transaction._connections)  # noqa: SLF001 - `connections` is new in 2.1.7
+
+
+__all__ = ["guard_connection", "open_sibling", "siblings_of"]
