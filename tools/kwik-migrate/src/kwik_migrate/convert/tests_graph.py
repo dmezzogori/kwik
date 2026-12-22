@@ -20,6 +20,7 @@ fixtures as they are once the project is converted:
 
   - variables, attributes that a fixture of the class sets, helpers that a test gives the value to, and
     ``request.getfixturevalue`` with a literal name;
+  - what a function gives that a fixture of the project returns: ``make_client("ann")`` is what ``_make`` returns;
   - a fixture of the project that returns or yields what another one gives, and nothing else: that other one is the
     answer, whatever is done with the value before, as in ``client.headers.update(...)`` and ``return client``. One that
     makes something of it, as in ``return Wrapped(client)``, is the answer itself;
@@ -456,6 +457,10 @@ class _Reader(CallableReader):
     def _called(self, callee: Thing, passing: Passing, frames: tuple[_Frame, ...], seen: set[object]) -> list[Thing]:
         if callee.kind == "outside" and passing.call is not None:
             self.made.add(passing.call)
+        fixture = self.found[callee.name] if self._stops and callee.kind == "fixture" else None
+        if fixture is not None and fixture.function is not None:
+            given = [one for one in self._passed_on_by(fixture.function) if one.kind != "fixture"]
+            return [thing for one in given for thing in self._called(one, passing, frames, seen)] or [UNKNOWN]
         return super()._called(callee, passing, frames, seen)
 
     def _given_by(self, fixture: RawFunction, seen: set[object]) -> Iterator[Thing]:

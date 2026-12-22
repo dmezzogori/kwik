@@ -627,6 +627,46 @@ def client(client):
     assert "TestClient" not in out["tests/c/test_c.py"]
 
 
+def test_clients_that_a_fixture_makes(tmp_path: Path) -> None:
+    """The requests are awaited of each sibling that such a function gives, and in a function around the client."""
+    out = check(
+        tmp_path,
+        {
+            "tests/test_a.py": """
+                import pytest
+                from fastapi.testclient import TestClient
+                @pytest.fixture
+                def make_client(kwik_app):
+                    def _make(name):
+                        made = TestClient(kwik_app.app)
+                        made.headers["X-Name"] = name
+                        return made
+                    return _make
+                @pytest.fixture
+                def ann(make_client): return make_client("ann")
+                @pytest.fixture
+                def get(client):
+                    def _get(url): return client.get(url)
+                    return _get
+                def test_made(make_client): assert make_client("ann").get("/").json() == "ann"
+                def test_two(make_client):
+                    one, two = make_client("one"), make_client("two")
+                    assert one.get("/").json() + two.get("/").json() == "onetwo"
+                def test_given(ann): assert ann.get("/").json() == "ann"
+                def test_closure(get): assert get("/").json() == "index"
+            """
+        },
+        {},
+        {
+            "def make_client(kwik_app)": "def make_client(client)",
+            "TestClient(kwik_app.app)": 'client.sibling(client_address=("testclient", 50001))',
+        },
+        "CV061",
+    )["tests/test_a.py"]
+    assert "    async def _get(url): return await client.get(url)\n" in out
+    assert 'async def test_closure(get): assert (await get("/")).json() == "index"\n' in out
+
+
 def test_mocks(tmp_path: Path) -> None:
     """A mock in the place of a coroutine has to give one; what replaces a plain function stays."""
     check(
