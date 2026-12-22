@@ -6,13 +6,16 @@ Load the package as a plugin, `pytest_plugins = ("kwik._next.testing.fixtures",)
 `-p no:warnings`, is refused. The plugin's hooks, the bcrypt memo fixtures, the engine registry and the registry of
 lifespans are part of the plugin but not of the public names.
 
-An application overrides a fixture by defining one with the same name, in a conftest or in a test module. What an
-override has to keep, and what it can rely on:
+An application overrides a fixture by defining one with the same name, in a conftest or in a test module. `postgres`,
+`settings`, `engine` and `kwik_schema` are overridden in the root conftest only: a worker has one database, and with an
+override for some of the tests it would depend on their order which one they get. What an override has to keep, and what
+it can rely on:
 
 | Fixture | Scope | Contract |
 |---|---|---|
 | `postgres` | session | Needs `get_container_host_ip()` and `get_exposed_port(5432)`, which `settings` reads. |
-| `settings` | session | Settings of the test database. An override without `postgres` starts no container. |
+| `settings` | session | Settings of the test database. An override without `postgres` starts no container; with \
+pytest-xdist it has to name another database for each worker. |
 | `engine` | session | A pooled `AsyncEngine` on the worker's database. |
 | `kwik_schema` | session | Creates the tables on `engine`; an override may do nothing when they exist. |
 | `admin_user`, `regular_user` | session | Seeded once, idempotently, and shared: every test of a worker gets the same \
@@ -32,7 +35,9 @@ database. |
 | `auth_store` | session | The store of the default `kwik_app`, which alone requests it; an application that overrides \
 `kwik_app` with a store of its own, or one it builds per request, ignores it. |
 | `client` | function | Binds the application's sessions to the test, fails the test for changes that are not flushed \
-before a request, reads the held objects again after it, and checks for what the test left running. It sends one \
+before a request, reads the columns of the held objects again after it, and checks for what the test left running. A \
+request unloads the relationships and deferred columns of those objects: reading one raises, as `MissingGreenlet` for \
+example, until `await session.refresh(shelf, ["books"])` or a query with a loader option loads it again. It sends one \
 request at a time, besides those that the running request makes itself; `concurrent_client` is for tests of \
 concurrency. An override extends it by requesting `client`. |
 | `kwik_allowed_thread_prefixes` | session | `DEFAULT_ALLOWED_THREAD_PREFIXES` plus the prefixes of the application's \

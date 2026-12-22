@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 from sqlalchemy import func, select
 
+from kwik._next.testing import assert_max_queries
 from kwik._security_core import check_password
 from kwik.core.enum import Permissions
 from kwik.models import Role, RolePermission, User, UserRole
@@ -15,10 +16,13 @@ from kwik.schemas import RoleProfile
 if TYPE_CHECKING:
     from kwik._next.crud import UserCtx
     from kwik._next.testing.fixtures.factories import PermissionFactory, RoleFactory, UserFactory
+    from kwik.database import KwikAsyncSession
 
 DEFAULT_PASSWORD = "testpassword123"
 ADMIN_ROLE = "admin"
 ONE_ASSIGNMENT = 1
+# An admin has a role with every built-in permission. With statements for each of those it takes more than fifty.
+MAX_ADMIN_STATEMENTS = 25
 
 
 class TestUserFactory:
@@ -95,6 +99,13 @@ class TestUserFactory:
             select(UserRole.creator_user_id).where(UserRole.user_id == _user.id)
         )
         assert link_creators.all() == [admin_context.user.id]
+
+    async def test_user_factory_adds_an_admin_with_few_statements(
+        self, user_factory: UserFactory, session: KwikAsyncSession
+    ) -> None:
+        """The permissions of the role are linked in one statement."""
+        with assert_max_queries(session, MAX_ADMIN_STATEMENTS):
+            await user_factory(name="testadmin", admin=True)
 
     async def test_user_factory_roles_context_path(
         self,

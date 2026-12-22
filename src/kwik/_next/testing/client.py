@@ -73,8 +73,8 @@ class KwikClient(httpx2.AsyncClient):
     it, the request returns the 500 response: ``client.sibling(raise_server_exceptions=False)``.
 
     A test gets its client from a fixture, or from the `sibling` of that one. A client that is made with this class is
-    bound to no test: next to ``client`` it leaves the objects of the test as they are, and without it the application
-    uses its own sessions, whose commits are real and stay for the next tests.
+    bound to no test: next to ``client`` it does not bring the objects of the test up to date, and without it the
+    application uses its own sessions, whose commits are real and stay for the next tests.
 
     The ``client`` fixture binds its client to the test's session, `kwik_session`. The application has sessions of its
     own on the same connection, so a bound client keeps them in step around every request:
@@ -83,7 +83,8 @@ class KwikClient(httpx2.AsyncClient):
       (`fail_on_pending_changes` says what counts), or when a sibling session or a block of ``task_runner`` is in a
       transaction.
     - After it, the callbacks registered with `after_request` run, the session is flushed, and the objects it and its
-      open siblings hold are read again (see `kwik._next.testing.refresh.refresh_held_objects`). A session that was in
+      open siblings hold are read again, without their relationships and deferred columns, which must be loaded again
+      before they are read (see `kwik._next.testing.refresh.refresh_held_objects`). A session that was in
       no transaction is in none afterwards, and one that had sent no statement in its transaction has no savepoint,
       unless a callback used it. This also happens when the application raises or the request is cancelled. When it
       fails then, the held objects are expired, the first exception comes out, and the other one is a note on it.
@@ -101,6 +102,10 @@ class KwikClient(httpx2.AsyncClient):
     locks of the test, until it ends.
 
     The client of ``concurrent_client`` is bound to no session. It takes no such steps, and its requests may overlap.
+
+    A response is complete when the test gets it, also from ``stream``, so a stream that never ends would hang the test.
+    For a WebSocket use ``starlette.testclient.TestClient(client.app)``: the application has the same sessions there,
+    but none of the steps above are taken.
     """
 
     def __init__(
@@ -450,6 +455,9 @@ class IdentityAwareTestClient:
         application finds the auth session. An endpoint cannot have a new token made with such a store, nor with
         the ``auth_session_store`` argument: that fails the test. With the client of ``concurrent_client`` a store
         on a database session gets a short one that commits, and an endpoint can have a token made too.
+
+        A rollback of the test's session also discards the auth sessions that a store wrote through it, and the
+        application answers a cached token with 401 then: call `clear_token_cache` after the rollback.
 
         Args:
             user: User to authenticate as

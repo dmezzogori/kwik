@@ -40,6 +40,7 @@ def add_role(admin_user):
     async def add_role(**options):
         async with runner.transaction(**options) as session:
             session.add(Role(name=NAME, is_active=True, creator_user_id=admin_user.id))
+            await session.flush()
 
     return add_role
 """
@@ -87,6 +88,24 @@ async def test_inside_a_savepoint_of_a_block(add_role):
                 await count(outer)
                 await add_role()
                 raise ZeroDivisionError
+
+
+async def test_inside_a_released_savepoint_of_a_block_that_fails(add_role):
+    with pytest.raises(ZeroDivisionError):
+        async with runner.transaction() as outer:
+            async with outer.begin_nested():
+                await count(outer)
+                await add_role()
+            raise ZeroDivisionError
+
+
+async def test_after_a_block_that_does_not_commit(add_role):
+    with pytest.raises(ZeroDivisionError):
+        async with runner.transaction() as outer:
+            await count(outer)
+            await add_role(commit=False)
+            await add_role()
+            raise ZeroDivisionError
 
 
 async def test_two_blocks_deep(add_role):

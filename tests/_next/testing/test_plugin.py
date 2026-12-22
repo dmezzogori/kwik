@@ -228,7 +228,7 @@ async def test_that_leaves_connections_open(engine, session):
     await left_open[0].execute(text("SELECT count(*) AS held FROM users"))
     # One that is in no transaction is not in the way.
     left_open.append(await engine.connect())
-    await left_open[1].execute(text("SELECT 1 AS idle"))
+    await left_open[1].execute(text("SELECT 1"))
     await left_open[1].rollback()
 """
 
@@ -247,7 +247,7 @@ def test_a_connection_left_open_does_not_hang_the_end_of_the_run(
     result.stdout.fnmatch_lines(
         ["*cannot drop the tables*", "  pid *idle in transaction, last statement: SELECT count(?) AS held FROM users"]
     )
-    result.stdout.no_fnmatch_line("*AS idle*")
+    assert sum(line.startswith("  pid ") for line in result.outlines) == 1
 
 
 # A directory's ``kwik_app``: a route answers with a dependency the test can override.

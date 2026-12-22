@@ -4,13 +4,15 @@ The seed of the admin and regular users the testing fixtures share.
 Both seeds are coroutines on an ``AsyncSession`` and are idempotent: a user that exists is returned, not created again.
 Users are created through ``crud_users``, so their passwords are hashed in a worker thread, and the admin role and its
 assignment through ``crud_roles``. Each seed returns its user loaded with its roles and the roles' permissions.
+
+`add_admin_role` makes the role of every admin of the tests: the seeded one, and those of the factories and scenarios.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from sqlalchemy import insert, select
+from sqlalchemy import insert, literal, select
 from sqlalchemy.orm import selectinload, undefer
 
 from kwik._next.crud import Context, crud_roles, crud_users
@@ -21,9 +23,10 @@ from kwik.schemas import RoleDefinition, UserRegistration
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from kwik._next.crud import UserCtx
     from kwik.settings import BaseKwikSettings
 
-__all__ = ["ADMIN_ROLE", "load_role", "load_user", "seed_admin_user", "seed_regular_user"]
+__all__ = ["ADMIN_ROLE", "add_admin_role", "load_role", "load_user", "seed_admin_user", "seed_regular_user"]
 
 ADMIN_ROLE = "admin"
 
@@ -50,13 +53,29 @@ async def load_role(session: AsyncSession, role_id: int) -> Role:
     return (await session.scalars(statement)).one()
 
 
+async def add_admin_role(context: UserCtx) -> Role:
+    """
+    Create an `admin` role holding every built-in permission that the database has, as the context's user.
+
+    One statement links the permissions, filling the columns that ``crud_roles.assign_permission`` sets
+    (``creator_user_id``; the timestamps come from their server default). The role is returned without them loaded.
+    """
+    role = await crud_roles.create(obj_in=RoleDefinition(name=ADMIN_ROLE, is_active=True), context=context)
+    built_in = select(literal(role.id), Permission.id, literal(context.user.id)).where(
+        Permission.name.in_([permission.value for permission in Permissions])
+    )
+    await context.session.execute(
+        insert(RolePermission).from_select(["role_id", "permission_id", "creator_user_id"], built_in)
+    )
+    return role
+
+
 async def seed_admin_user(*, session: AsyncSession, settings: BaseKwikSettings) -> User:
     """
     Create the admin user, an admin role holding every permission, and their links. Idempotent.
 
-    The admin's email and password come from ``settings``. The permissions and their role links are inserted in two
-    statements, filling the columns that ``crud_permissions.create`` and ``crud_roles.assign_permission`` set
-    (``creator_user_id``; the timestamps come from their server default).
+    The admin's email and password come from ``settings``. The permissions are inserted in one statement, filling the
+    columns that ``crud_permissions.create`` sets (``creator_user_id``; the timestamps come from their server default).
     """
     no_user_context = Context(session=session, user=None)
 
@@ -83,25 +102,12 @@ async def seed_admin_user(*, session: AsyncSession, settings: BaseKwikSettings) 
 
     admin_context = Context(session=session, user=admin_user)
 
-    # Create admin role
-    admin_role = await crud_roles.create(obj_in=RoleDefinition(name=ADMIN_ROLE, is_active=True), context=admin_context)
-
-    # Assign all permissions to admin role, in bulk
-    permission_ids = (
-        await session.scalars(
-            insert(Permission)
-            .values([{"name": permission.value, "creator_user_id": admin_user.id} for permission in Permissions])
-            .returning(Permission.id),
-        )
-    ).all()
     await session.execute(
-        insert(RolePermission).values(
-            [
-                {"role_id": admin_role.id, "permission_id": permission_id, "creator_user_id": admin_user.id}
-                for permission_id in permission_ids
-            ],
-        ),
+        insert(Permission).values(
+            [{"name": permission.value, "creator_user_id": admin_user.id} for permission in Permissions]
+        )
     )
+    admin_role = await add_admin_role(admin_context)
 
     # Assign admin user to the role
     await crud_roles.assign_user(role=admin_role, user=admin_user, context=admin_context)

@@ -237,6 +237,8 @@ async def test_an_open_connection_is_named(
 
     It is closed when it comes back, so that the next test can clone the database.
     """
+    # Kept, so that no garbage collection closes the connections of the pool that the engine had until then.
+    pool = engine.pool
     async with engine.connect() as connection:
         monkeypatch.setattr(concurrent, "_DISCONNECT_GRACE", SHORT_GRACE)
         await connection.execute(text(f"SET application_name = '{APPLICATION_NAME}'"))
@@ -247,6 +249,7 @@ async def test_an_open_connection_is_named(
                 pytest.fail("the database was cloned")
 
     monkeypatch.undo()
+    assert engine.pool is not pool
     message = str(failure.value)
     assert f"pid {pid}, application '{APPLICATION_NAME}', idle in transaction" in message
     assert "SELECT pg_backend_pid()" in message
@@ -601,8 +604,13 @@ async def test_the_worker_goes_on_with_its_own_database(  # noqa: PLR0913, PLR09
         assert (await client.get(ROLES_PATH, params={"name": name})).json() == {"count": ONE_ROLE}
     with sync_engine.connect() as connection:
         assert connection.scalar(text("SELECT 1")) == 1
-    # The connections that came back wait in the pools for the next use.
+    # The connections that came back wait in the pools for the next use, still open.
     assert (engine.pool.checkedin(), sync_engine.pool.checkedin()) == (1, 1)
+    backends = []
+    for _ in range(2):
+        async with engine.connect() as connection:
+            backends.append(await connection.scalar(text("SELECT pg_backend_pid()")))
+    assert backends[0] == backends[1]
 
 
 # A project of its own whose first test uses the fixture: nothing but the fixture creates the tables and the users. Its

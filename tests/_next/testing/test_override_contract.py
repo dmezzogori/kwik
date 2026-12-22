@@ -60,6 +60,7 @@ TABLE_ROWS = (
     "sync_engine",
     "sync_session",
     "sibling_session",
+    "task_runner",
     "client.sibling",
     "concurrent_client",
 )

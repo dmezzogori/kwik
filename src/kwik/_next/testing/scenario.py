@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from kwik._next.crud import Context, crud_permissions, crud_roles, crud_users
-from kwik._next.testing.seed import load_role, load_user
+from kwik._next.testing.seed import ADMIN_ROLE, add_admin_role, load_role, load_user
 from kwik.core.enum import Permissions
 from kwik.schemas import PermissionDefinition, RoleDefinition, UserRegistration
 
@@ -118,9 +118,9 @@ class Scenario:
         if email is None:
             email = f"{name.lower()}@test.com"
 
-        user_roles = roles or []
+        user_roles = list(roles or [])
         if admin:
-            user_roles.append("admin")
+            user_roles.append(ADMIN_ROLE)
 
         self._user_specs.append(
             UserSpec(
@@ -190,7 +190,7 @@ class Scenario:
             scenario.with_role("editor", permissions=["posts:read", "posts:write"])
 
         """
-        role_permissions = permissions or []
+        role_permissions = list(permissions or [])
 
         # Track custom permissions for creation
         for perm in role_permissions:
@@ -283,27 +283,8 @@ class Scenario:
                 )
 
         # Create admin role if any admin users are specified
-        admin_users = [spec for spec in self._user_specs if spec.admin]
-        if admin_users and "admin" not in result.roles:
-            admin_role = await crud_roles.create(
-                obj_in=RoleDefinition(name="admin", is_active=True),
-                context=admin_context,
-            )
-            result.roles["admin"] = admin_role
-
-            # Assign all permissions to admin role
-            for perm_enum in Permissions:
-                # Get existing permission
-                permission = await crud_permissions.get_by_name(
-                    name=perm_enum.value,
-                    context=admin_context,
-                )
-                if permission:
-                    await crud_roles.assign_permission(
-                        role=admin_role,
-                        permission=permission,
-                        context=admin_context,
-                    )
+        if ADMIN_ROLE not in result.roles and any(spec.admin for spec in self._user_specs):
+            result.roles[ADMIN_ROLE] = await add_admin_role(admin_context)
 
         # Create users using standard CRUD operations
         for user_spec in self._user_specs:

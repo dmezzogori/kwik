@@ -23,40 +23,22 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from sqlalchemy import select
 
 from kwik._next.crud import Context, crud_permissions, crud_roles, crud_users
-from kwik._next.testing.seed import ADMIN_ROLE, load_role, load_user
-from kwik.core.enum import Permissions
-from kwik.models import Permission
+from kwik._next.testing.seed import ADMIN_ROLE, add_admin_role, load_role, load_user
 from kwik.schemas import PermissionDefinition, RoleDefinition, UserRegistration
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Iterable
+    from collections.abc import Callable, Coroutine
 
     from kwik._next.crud import UserCtx
-    from kwik.models import Role, User
+    from kwik.models import Permission, Role, User
 
 __all__ = ["permission_factory", "role_factory", "user_factory"]
 
 type UserFactory = Callable[..., Coroutine[Any, Any, User]]
 type RoleFactory = Callable[..., Coroutine[Any, Any, Role]]
 type PermissionFactory = Callable[..., Coroutine[Any, Any, Permission]]
-
-
-async def _add_role(context: UserCtx, *, name: str, is_active: bool, permissions: Iterable[Permission]) -> Role:
-    """Create a role holding `permissions`, through ``crud_roles``, as the context's user."""
-    role = await crud_roles.create(obj_in=RoleDefinition(name=name, is_active=is_active), context=context)
-    for permission in permissions:
-        role = await crud_roles.assign_permission(role=role, permission=permission, context=context)
-    return role
-
-
-async def _add_admin_role(context: UserCtx) -> Role:
-    """Create a new `admin` role holding every built-in permission the database has."""
-    built_in = [permission.value for permission in Permissions]
-    permissions = await context.session.scalars(select(Permission).where(Permission.name.in_(built_in)))
-    return await _add_role(context, name=ADMIN_ROLE, is_active=True, permissions=permissions.all())
 
 
 @pytest.fixture
@@ -96,7 +78,7 @@ def user_factory(admin_context: UserCtx) -> UserFactory:
                 msg = f"Role '{role_name}' not found for user '{name}'"
                 raise ValueError(msg)
 
-        created_roles = {ADMIN_ROLE: await _add_admin_role(admin_context)} if admin else {}
+        created_roles = {ADMIN_ROLE: await add_admin_role(admin_context)} if admin else {}
 
         # Users are created without a user in the context; role assignments are made by the admin.
         no_user_context = Context(session=admin_context.session, user=None)
@@ -145,7 +127,9 @@ def role_factory(admin_context: UserCtx) -> RoleFactory:
             await crud_permissions.create(obj_in=PermissionDefinition(name=permission), context=admin_context)
             for permission in names
         ]
-        role = await _add_role(admin_context, name=name, is_active=is_active, permissions=created)
+        role = await crud_roles.create(obj_in=RoleDefinition(name=name, is_active=is_active), context=admin_context)
+        for permission in created:
+            await crud_roles.assign_permission(role=role, permission=permission, context=admin_context)
         return await load_role(admin_context.session, role.id)
 
     return _create_role

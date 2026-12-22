@@ -312,12 +312,14 @@ async def client(
     Yield a client of `kwik_app` whose requests run on the connection of the test's `session`.
 
     The application has sessions of its own there: the test sees what a request committed, and all of it is rolled back
-    with `session`. Before each request the test fails if `session` has changes that are not flushed; after each, also
-    a failed or cancelled one, the objects `session` holds are read again. Requests cannot overlap, as they share the
-    connection. A cancellation inside a running statement leaves `session` unusable. `KwikClient` has the details.
+    with `session`. Before each request the test fails if `session` has changes that are not flushed. After each, also
+    a failed or cancelled one, the columns of the objects `session` holds are read again, while their relationships and
+    deferred columns are unloaded: ``await session.refresh(shelf, ["books"])`` loads one again. Requests cannot overlap,
+    as they share the connection. A cancellation inside a running statement leaves `session` unusable. `KwikClient` has
+    the details.
 
-    What the test changes on the application is put back afterwards, and the test fails if it leaves dependency
-    overrides, threads or asyncio tasks behind.
+    The state, the dependency overrides and the middleware of the application are put back afterwards; a route that the
+    test adds stays. The test fails if it leaves dependency overrides, threads or asyncio tasks behind.
     """
     async with bound_client(
         kwik_app.app,
