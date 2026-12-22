@@ -1466,6 +1466,67 @@ def test_tasks_of_other_shapes(tmp_path: Path, name: str) -> None:
     assert _task_in(converted.files["src/app/tasks.py"]) == _task_in(source)
 
 
+API = (
+    "from fastapi import APIRouter\nfrom kwik.dependencies import Session as Db\nfrom sqlalchemy import create_engine\n"
+    "from sqlalchemy.orm import Session\nrouter = APIRouter()\nold = create_engine(1)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("kept", "call"),
+    [
+        ("KEPT = {'load': load}", "KEPT['load'](db)"),
+        ("class Command:\n    def __init__(self, go):\n        self.go = go\nKEPT = Command(load)", "KEPT.go(db)"),
+    ],
+)
+def test_a_kept_function_that_gets_the_session(tmp_path: Path, kept: str, call: str) -> None:
+    """
+    The entry of the task is about that call, and the function has none for it.
+
+    It has one when other code does not await it either, and when the task is left for another reason. The analysis has
+    the call in its list, as every other one of a coroutine that is left in a task.
+    """
+    api = (
+        f"{API}def load(session: Session):\n    session.flush()\n{kept}\n"
+        "@router.get('/')\ndef route(session: Db):\n    load(session)\n"
+    )
+    source = f"from app.api import KEPT\n{TASK}        {call}\n"
+    entries = _convert(tmp_path / "one", source, api=api).entries
+    assert [entry.code for entry in entries if "`app.tasks.t`" in entry.message] == ["CV042"]
+    assert not any(entry.code == "CV022" for entry in entries)
+    files = SUPPORT | {"src/app/tasks.py": HEADER + source, "src/app/api.py": api}
+    a = analyse_(tmp_path / "read", project(tmp_path / "read", files))
+    check_invariants(a)
+    assert ("app.tasks.t", "app.api.load", None) in {(item.holder, item.target, item.code) for item in a.blocked}
+    others = {
+        "bound": (source.replace("@queue.task\ndef t(x)", "@queue.task(bind=True)\ndef t(self, x)"), ["CV040"]),
+        "engine": (f"{source}        create_engine(1)\n", ["CV042"]),
+        "untouched": (f"from app.api import KEPT\n@queue.task\ndef t(db):\n    {call}\n", []),
+    }
+    for name, (other, codes) in others.items():
+        entries = _convert(tmp_path / name, other, api=api).entries
+        assert [entry.code for entry in entries if "`app.tasks.t`" in entry.message] == ["CV022", *codes], name
+    other = f"from app.api import KEPT, Session, old\ndef u():\n    {call.replace('db', 'Session(old)')}\n"
+    entries = _convert(tmp_path / "two", source, api=api, other=other).entries
+    assert [entry.code for entry in entries if "`app.tasks.t`" in entry.message] == ["CV042"]
+    assert [entry.code for entry in entries if "`app.other.u`" in entry.message] == ["CV022"]
+
+
+def test_a_function_that_gets_sessions_of_both_kinds(tmp_path: Path) -> None:
+    """In a task that is left both are sync, so the entry of the function names the code that has one of each."""
+    routes = (
+        f"{API}def copy(first: Session, second: Session):\n    second.add(first.scalar(1))\n    second.flush()\n"
+        "@router.get('/')\ndef route(session: Db):\n    copy(Session(old), session)\n"
+    )
+    source = (
+        "from app.web import Session, copy, old\n"
+        f"@queue.task(bind=True)\ndef t(self):\n{PLAIN_BODY}        copy(Session(old), db)\n"
+    )
+    entries = _convert(tmp_path, source, web=routes).entries
+    assert [entry.code for entry in entries] == ["CV040", "CV020"]
+    assert "from one call in `app.web.route`" in entries[-1].message
+
+
 def test_a_default_in_another_module(tmp_path: Path) -> None:
     """It is read where the class is, and the entry is at the call in the task."""
     repo = (

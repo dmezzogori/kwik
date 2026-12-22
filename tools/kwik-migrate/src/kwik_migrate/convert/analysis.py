@@ -1103,9 +1103,19 @@ class _Outcome:
         return call in self.facts.uses.run_by and self.facts.gives_the_same(function, self.converted)
 
     def _is_run(self, site: Site[libcst.Call], function: str) -> bool:
-        """Tell whether a call of a function is awaited or run, now or once converted, or has a finding of its own."""
-        is_run = site.node in self.facts.graph.code.awaited or self._is_held(site.node, function)
-        return is_run or _at(self.facts, site) in self.covered
+        """
+        Tell whether a call is awaited or run by something, now or once converted, or has a finding of its own.
+
+        It has one too where a task of Celery is not split because of what the call gives to ``function``: this is
+        recorded like the other calls in the task.
+        """
+        facts, place = self.facts, _at(self.facts, site)
+        task = facts.tasks.get(facts.in_task.get(site.caller, ""))
+        if task is not None and task.problem is not None and place.has(task.problem.site):
+            self._record(Blocked(place, function, site.caller, None, findings.TASK), ("", site.caller))
+            return True
+        is_run = site.node in facts.graph.code.awaited or self._is_held(site.node, function)
+        return is_run or place in self.covered
 
     def _kept(self, reference: ValueReference) -> Kept:
         return self.facts.references.kept(reference, lambda site: self._is_run(site, reference.function))

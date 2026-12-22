@@ -238,10 +238,14 @@ class Facts:
 
     @cached_property
     def given_both(self) -> dict[str, tuple[str, tuple[Part, ...]]]:
-        """The functions that one call gives a sync session and an async one, with its function and what it passes."""
+        """
+        The functions that one call gives a sync session and an async one, with its function and what it passes.
+
+        In a task that is not split, both are sync.
+        """
         found: dict[str, tuple[str, tuple[Part, ...]]] = {}
         for edge in self.edges:
-            if self.gives_both(edge):
+            if self.gives_both(edge) and edge.caller not in self.in_task:
                 found.setdefault(edge.callee, (edge.caller, self.uses.both[edge.node]))
         return found
 
