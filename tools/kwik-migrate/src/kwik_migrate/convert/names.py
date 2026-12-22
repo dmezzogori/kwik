@@ -127,6 +127,19 @@ What ``with <call> as target`` binds, for each session context manager of kwik.
 ``AsyncSession``.
 """
 
+DEPENDENCY_MARKERS = frozenset(
+    f"{module}.{name}"
+    for module in ("fastapi", "fastapi.params", "fastapi.param_functions")
+    for name in ("Depends", "Security")
+)
+"""What says, in a default or in ``Annotated``, that FastAPI fills a parameter with the result of a function."""
+
+SESSION_SCOPES = frozenset({"kwik.database.session_scope", "kwik.database.async_session_scope"})
+"""The context managers that give the session they are given."""
+
+LINKS = frozenset({"bind", "get_bind", "engine", "sync_session", "sync_engine", "sync_connection"})
+"""Members of a session, engine or connection that lead to another one; what the others give is data."""
+
 CONTEXT_NAMES = frozenset({"ctx", "context"})
 """Names that hold a kwik context by convention, when nothing says what they are."""
 

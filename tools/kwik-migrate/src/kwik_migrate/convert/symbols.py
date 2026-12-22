@@ -120,6 +120,18 @@ class SymbolIndex(Inference):
         """Index the symbols of the modules of ``index``."""
         return cls(index, manifest)
 
+    def functions_behind(self, expression: libcst.BaseExpression, scope: Scope) -> tuple[FunctionInfo, ...]:
+        """
+        Return the functions of the project a callee may lead to, also when it is not proven to be one of them.
+
+        See ``definitions_behind``: what follows calls uses it where ``resolve`` gives no function.
+        """
+        return tuple(self.function_of[raw.scope] for raw in self.definitions_behind(expression, scope))
+
+    def span_of(self, module: str, node: libcst.CSTNode) -> Span:
+        """Return where a node of an indexed module is."""
+        return self._span(node, self.index.modules[module].wrapper.resolve(PositionProvider))
+
     # -- the tables --------------------------------------------------------------------------------------------
 
     def _fill(self, collected: Mapping[str, ModuleScopes]) -> None:

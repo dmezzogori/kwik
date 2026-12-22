@@ -71,15 +71,24 @@ class _Calls(libcst.CSTVisitor):
         self.found: list[libcst.Call] = []
 
     @override
+    def visit_FunctionDef(self, node: libcst.FunctionDef) -> bool:
+        return False
+
+    @override
     def leave_Call(self, original_node: libcst.Call) -> None:
         self.found.append(original_node)
 
 
-def last_call(node: libcst.CSTNode) -> libcst.Call:
-    """Return the call of ``node`` that ends last, the outer one of a chain."""
+def calls_in(node: libcst.CSTNode) -> list[libcst.Call]:
+    """Return the calls of ``node`` in the order they end, without those of the functions in it."""
     calls = _Calls()
     node.visit(calls)
-    return calls.found[-1]
+    return calls.found
+
+
+def last_call(node: libcst.CSTNode) -> libcst.Call:
+    """Return the call of ``node`` that ends last, the outer one of a chain."""
+    return calls_in(node)[-1]
 
 
 def resolve_in(symbols: SymbolIndex, function: str, snippet: str | None = None) -> Resolved | Unresolved:

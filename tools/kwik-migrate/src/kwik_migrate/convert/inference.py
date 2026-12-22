@@ -73,6 +73,8 @@ YIELDED_TYPES = {
     ),
 }
 """For each decorator that makes a context manager, the generic types whose first argument is what ``with`` binds."""
+ITEM_TYPES = frozenset().union(*YIELDED_TYPES.values())
+FIRST_ITEM = frozenset({"builtins.next", "builtins.anext"})
 
 FIXTURE_DECORATORS = frozenset({"pytest.fixture", "pytest_asyncio.fixture"})
 NAMES, TYPES, EVERYTHING = range(3)
@@ -90,6 +92,7 @@ LOCAL = "<local>"
 ANY_FIXTURE = "*"
 """Stands for a fixture whose name is not a literal: it may have any name."""
 KWIK = "kwik."
+CONFTEST = "conftest"
 PARAMETRIZE = "pytest.mark.parametrize"
 PATCHES = {"unittest.mock.patch": 1, "unittest.mock.patch.object": 2}
 """Decorators that pass a mock as the first free argument, with the position of the argument that prevents it."""
@@ -219,6 +222,10 @@ class Inference:
         self._raw_functions = {
             function.name: function for module in collected.values() for function in module.functions
         }
+        self.raw_functions = {
+            function.scope: function for module in collected.values() for function in module.functions
+        }
+        """The function of each function scope."""
         self._definitions_of: dict[str, list[RawFunction]] = {}
         for function in (function for module in collected.values() for function in module.functions):
             self._definitions_of.setdefault(function.name, []).append(function)
@@ -243,8 +250,8 @@ class Inference:
 
         self._collected = collected
         self._level = EVERYTHING
-        self._solvers = {level: Solver() for level in (NAMES, TYPES, EVERYTHING)}
-        self._definitions = {level: Solver() for level in (NAMES, TYPES, EVERYTHING)}
+        self._solvers = {level: Solver(NOTHING, join) for level in (NAMES, TYPES, EVERYTHING)}
+        self._definitions = {level: Solver(NOTHING, join) for level in (NAMES, TYPES, EVERYTHING)}
         self._orders: dict[str, list[str]] = {}
         self._ancestors_of: dict[str, dict[str, None]] = {}
         self._bases_of: dict[str, tuple[str, ...]] = {}
@@ -327,6 +334,10 @@ class Inference:
 
         return self._search(order, name, in_project, lambda current: self._manifest_method(current, name))
 
+    def annotated_type(self, annotation: libcst.BaseExpression, scope: Scope) -> str | None:
+        """Return the class an annotation names."""
+        return self._annotated(annotation, scope) or None
+
     def attribute_type(self, cls: str, name: str) -> str | None:
         """Return the class of the attribute ``name`` of the instances of ``cls``."""
         return self._attribute_type(cls, name) or None
@@ -335,13 +346,14 @@ class Inference:
         """Tell whether a class of the project is itself a protocol, not only one that names a protocol as a base."""
         return not PROTOCOLS.isdisjoint(self._bases(cls))
 
-    def definitions_of(self, name: str) -> Sequence[RawFunction]:
+    def definitions_of(self, name: str, *, rebound: bool = False) -> Sequence[RawFunction]:
         """
         Return the definitions a function of the project has, without overloads and the accessors of a property.
 
-        There are none when the name is also bound to something else, as in ``load = retry(load)``.
+        There are none when the name is also bound to something else, as in ``load = retry(load)``, unless ``rebound``
+        asks for them.
         """
-        if self._variable(name) is not None:
+        if not rebound and self._variable(name) is not None:
             return []
         return [
             raw
@@ -368,7 +380,82 @@ class Inference:
         order = self._order(cls)
         order = order if after is None else order[order.index(after) + 1 :]
         owner = self._search(order, name, lambda raw: raw.name, lambda _: None)
-        return self._attribute_sources(self._raw_classes[owner], name) if owner else []
+        if not owner:
+            return []
+        raw = self._raw_classes[owner]
+        return [*raw.scope.bindings.get(name, []), *raw.writes.get(name, [])]
+
+    def reads_class(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether ``node`` stands for a class of the project and not for an instance."""
+        return bool(self._class_read(node, scope))
+
+    def definitions_behind(self, expression: libcst.BaseExpression, scope: Scope) -> Sequence[RawFunction]:
+        """
+        Return the functions of the project that a callee may lead to, also when it is not proven to be one.
+
+        It is for what follows calls without relying on their target: a function whose name is bound again (``go =
+        retry(go)``) or a method of a class whose name is (``Shelf = register(Shelf)``) counts, although ``resolve``
+        may give no name for it.
+        """
+        name = self.resolve(expression, scope)
+        if name is not None and (found := self.definitions_of(name, rebound=True)):
+            return found
+        if isinstance(expression, libcst.Attribute):
+            classes = self._classes_behind(expression.value, scope)
+            paths = [f"{owner}.{expression.attr.value}" for owner in classes]
+            return next((found for path in paths if (found := self.definitions_of(path, rebound=True))), [])
+        return [
+            raw for path in self._defined_behind(expression, scope) for raw in self.definitions_of(path, rebound=True)
+        ]
+
+    def _defined_behind(self, expression: libcst.BaseExpression, scope: Scope) -> list[str]:
+        """Return the definitions a name may be bound to."""
+        if not isinstance(expression, libcst.Name):
+            return []
+        _, bindings = self.possible_bindings(expression.value, scope)
+        found = [binding.name for binding in bindings if isinstance(binding, Defined)]
+        imported = [f"{b.path}.{b.name}" for b in bindings if isinstance(b, Imported) and b.name is not None]
+        return [*found, *(name for name in imported if self._is_defined(name))]
+
+    def _classes_behind(self, expression: libcst.BaseExpression, scope: Scope) -> list[str]:
+        """Return the classes, in their order, whose instance or name an expression may be."""
+        if (type_ := self.type_of(expression, scope)) is not None:
+            return self._order(type_)
+        called = expression.func if isinstance(expression, libcst.Call) else expression
+        named = [self.resolve(called, scope) or "", *self._defined_behind(called, scope)]
+        return next((self._order(name) for name in named if name in self._raw_classes), [])
+
+    def annotation_metadata(
+        self, node: libcst.BaseExpression, scope: Scope
+    ) -> list[tuple[libcst.BaseExpression, Scope]]:
+        """Return the arguments of ``Annotated`` after the type, also through the aliases an annotation names."""
+        found: list[tuple[libcst.BaseExpression, Scope]] = []
+        seen: set[str] = set()
+        pending: list[tuple[libcst.BaseExpression | None, Scope]] = [(node, scope)]
+        while pending:
+            current, at = pending.pop()
+            match current:
+                case libcst.SimpleString():
+                    pending.append((self._parse(current), at))
+                case libcst.BinaryOperation(left=left, right=right):
+                    pending += [(left, at), (right, at)]
+                case libcst.Subscript(value=form):
+                    arguments = _elements(current)
+                    if arguments and (self.resolve(form, at) or "").endswith(".Annotated"):
+                        found += [(argument, at) for argument in arguments[1:]]
+                        pending.append((arguments[0], at))
+                    else:
+                        pending += [(argument, at) for argument in arguments]
+                case libcst.Name() | libcst.Attribute():
+                    name = self.resolve(current, at) or ""
+                    if name not in seen:
+                        seen.add(name)
+                        pending += [
+                            (binding.value, binding.scope)
+                            for binding in self.variable_bindings(name)
+                            if isinstance(binding, Assigned | TypeAliased)
+                        ]
+        return found
 
     def possible_bindings(self, name: str, scope: Scope) -> tuple[Scope | None, Sequence[Binding]]:
         """
@@ -856,6 +943,10 @@ class Inference:
                 return found
             case libcst.Attribute():
                 return self._attribute(expression, scope)
+            case libcst.Call(func=func, args=[libcst.Arg(value=libcst.Call() as items), *_]) if (
+                self._path(func, scope) in FIRST_ITEM
+            ):
+                return self._first_item(items, scope)
             case libcst.Call():
                 return self._result(expression, scope)
             case libcst.NamedExpr(value=value):
@@ -982,6 +1073,29 @@ class Inference:
                 return result
         return self._session_from(self._type(call.func, scope))
 
+    def _first_item(self, call: libcst.Call, scope: Scope) -> str | None:
+        """Return the class of what a call of a generator function of the project yields."""
+        name = self._path(call.func, scope)
+        if not name:
+            return name
+        return self._solve(
+            ("item", name), lambda: join([self._given_type(raw) for raw in self.definitions_of(name)] or [None])
+        )
+
+    def _given_type(self, raw: RawFunction) -> str | None:
+        """Return the class of what a function returns, or yields: by its annotation, else by the values it gives."""
+        if raw.node.returns is not None:
+            annotation = raw.node.returns.annotation
+            found = (
+                self._yielded(annotation, raw, ITEM_TYPES)
+                if raw.is_generator
+                else self._annotated(annotation, raw.outer)
+            )
+            if found is not None:
+                return found
+        values = raw.yielded if raw.is_generator else raw.returned
+        return join([self._type(value, raw.scope) for value in values] or [None])
+
     def _session_from(self, factory: str | None) -> str | None:
         """Return the class of the sessions a session factory makes, by its own class."""
         if not factory:
@@ -1034,15 +1148,17 @@ class Inference:
             or self._is_protocol_method(raw, markers)
         ):
             return None
-        annotation: libcst.BaseExpression | None = raw.node.returns.annotation
-        if not yielded:
-            return self._annotated(annotation, raw.outer)
+        annotation = raw.node.returns.annotation
+        return self._yielded(annotation, raw, yielded[0]) if yielded else self._annotated(annotation, raw.outer)
+
+    def _yielded(self, annotation: libcst.BaseExpression | None, raw: RawFunction, forms: frozenset[str]) -> str | None:
+        """Return the class of the items of an iterator, by an annotation that is one of the generic types ``forms``."""
         if isinstance(annotation, libcst.SimpleString):
             annotation = self._parse(annotation)
         if not isinstance(annotation, libcst.Subscript) or not (arguments := _elements(annotation)):
             return None
         form = self._path(annotation.value, raw.outer)
-        return self._annotated(arguments[0], raw.outer) if form in yielded[0] else NOTHING if form == NOTHING else None
+        return self._annotated(arguments[0], raw.outer) if form in forms else NOTHING if form == NOTHING else None
 
     def _is_protocol_method(self, raw: RawFunction, markers: frozenset[str]) -> bool:
         """Tell whether a function is the stub of a method of a protocol; a property of one is an attribute."""
@@ -1275,24 +1391,50 @@ class Inference:
         if param.annotation is not None:
             return self._annotated(param.annotation.annotation, raw.outer)
         name = param.name.value
-        spec = self.manifest.fixtures.get(name)
-        if self._level != EVERYTHING or spec is None or name not in self._fixture_parameters(raw):
+        if self._level != EVERYTHING or name not in self._fixture_parameters(raw):
             return None
-        # A fixture of the project may replace kwik's for this test: the fixture graph decides that.
-        return None if {name, ANY_FIXTURE} & self._project_fixtures().keys() else self._manifest_type(spec.type)
+        # A fixture of the project may replace kwik's for this test.
+        if fixtures := self.fixtures_for(raw, name):
+            return self._solve(
+                ("fixture", raw, name),
+                lambda: join([None if fixture is None else self._given_type(fixture) for fixture in fixtures]),
+            )
+        return self.fixture_type(name)
+
+    def fixture_type(self, name: str) -> str | None:
+        """Return the class of the value of a fixture of kwik."""
+        spec = self.manifest.fixtures.get(name)
+        return None if spec is None else self._manifest_type(spec.type)
 
     def fixtures_for(self, function: RawFunction, name: str) -> Sequence[RawFunction | None]:
         """
         Return the fixtures of the project that may fill the parameter ``name`` of a test or fixture.
 
         None stands for one whose function is not known. The fixtures of kwik are in the manifest, also when kwik itself
-        is the project.
+        is the project. A fixture that asks for its own name extends the next one out, never itself.
         """
         if name not in self._fixture_parameters(function):
             return []
         fixtures = self._project_fixtures()
-        found = [*fixtures.get(name, []), *fixtures.get(ANY_FIXTURE, [])]
+        own = fixtures.get(name, [])
+        if function in own:
+            own = [raw for raw in own if raw is None or self._is_outside(raw, function)]
+        found = [*own, *(raw for raw in fixtures.get(ANY_FIXTURE, []) if raw is not function)]
         return [raw for raw in found if raw is None or not raw.scope.module.startswith(KWIK)]
+
+    def _is_outside(self, fixture: RawFunction, other: RawFunction) -> bool:
+        """Tell whether ``fixture`` is one that ``other``, a fixture of the same name, replaces where it is defined."""
+        if fixture is other:
+            return False
+        module, inner = fixture.scope.module, other.scope.module
+        if module == inner:
+            return fixture.enclosing.kind == "module" and other.enclosing.kind == "class"
+        package, _, last = module.rpartition(".")
+        if last != CONFTEST:  # a plugin is outside everything, a test module is outside nothing
+            return not last.startswith("test_") and not last.endswith("_test")
+        inside, _, inner_last = inner.rpartition(".")
+        is_deeper = not package or f"{inside}.".startswith(f"{package}.")
+        return is_deeper and (inside != package or inner_last != CONFTEST)
 
     def _project_fixtures(self) -> dict[str, list[RawFunction | None]]:
         """Return the functions of the fixtures the project defines, anywhere, by fixture name."""

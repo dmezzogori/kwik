@@ -1,0 +1,2 @@
+[tool.kwik-migrate]
+keep_sync = ["app.export"]

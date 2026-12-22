@@ -1,8 +1,8 @@
 """
 Answers to questions that depend on each other, as the least fixpoint of their equations.
 
-An answer is ``NOTHING`` (nothing is known to give a value yet), one string, or None (unknown: no single answer). It
-starts at ``NOTHING`` and only moves in that order, so an answer changes at most twice and the search ends.
+An answer starts at the lowest one and only moves up, so the search ends. For names and types it is ``NOTHING`` (nothing
+is known to give a value yet), one string, or None (unknown: no single answer), in that order; ``values`` has others.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ def join(values: Iterable[str | None]) -> str | None:
 
 
 @dataclass(eq=False)
-class _Provisional:
+class _Provisional[Answer]:
     """
     An answer that depends on questions still being answered.
 
@@ -40,9 +40,9 @@ class _Provisional:
     """
 
     question: Hashable
-    answer: str | None
+    answer: Answer
     lowest: float
-    container: _Provisional | None = None
+    container: _Provisional[Answer] | None = None
 
     def outermost(self) -> float:
         """Return the depth that counts for this answer."""
@@ -55,7 +55,7 @@ class _Provisional:
         return top.lowest
 
 
-class Solver:
+class Solver[Answer]:
     """
     Solves only the questions that are asked, and those they depend on.
 
@@ -68,22 +68,29 @@ class Solver:
     its questions does not itself go back to an earlier value.
     """
 
-    def __init__(self) -> None:
-        """Start without answers."""
-        self._answers: dict[Hashable, str | None] = {}
+    def __init__(self, nothing: Answer, unite: Callable[[Iterable[Answer]], Answer]) -> None:
+        """
+        Start without answers.
+
+        ``nothing`` is the answer every question starts from, and ``unite`` gives the least answer above several. An
+        answer must not be able to move up without end.
+        """
+        self._nothing = nothing
+        self._unite = unite
+        self._answers: dict[Hashable, Answer] = {}
         self._active: dict[Hashable, int] = {}
         """The questions being answered, with their depth."""
-        self._assumed: dict[Hashable, str | None] = {}
+        self._assumed: dict[Hashable, Answer] = {}
         """The latest answer of each question of an incomplete component."""
-        self._read: dict[Hashable, str | None] = {}
+        self._read: dict[Hashable, Answer] = {}
         """The assumed answers this pass has used."""
-        self._computed: dict[Hashable, _Provisional] = {}
+        self._computed: dict[Hashable, _Provisional[Answer]] = {}
         """The answers of this pass."""
-        self._uncontained: list[_Provisional] = []
+        self._uncontained: list[_Provisional[Answer]] = []
         self._lowest: float = math.inf
         self._outdated = False
 
-    def solve(self, question: Hashable, compute: Callable[[], str | None]) -> str | None:
+    def solve(self, question: Hashable, compute: Callable[[], Answer]) -> Answer:
         """Return the answer to ``question``; ``compute`` gives it from the answers to other questions."""
         if question in self._answers:
             return self._answers[question]
@@ -93,7 +100,7 @@ class Solver:
             return found.answer
         if question in self._active:
             self._lowest = min(self._lowest, self._active[question])
-            return self._read.setdefault(question, self._assumed.get(question, NOTHING))
+            return self._read.setdefault(question, self._assumed.get(question, self._nothing))
         if self._active:
             return self._evaluate(question, compute)
         limit = sys.getrecursionlimit()
@@ -111,13 +118,13 @@ class Solver:
         """
         return question in self._answers
 
-    def _evaluate(self, question: Hashable, compute: Callable[[], str | None]) -> str | None:
+    def _evaluate(self, question: Hashable, compute: Callable[[], Answer]) -> Answer:
         depth = self._active[question] = len(self._active)
         outer_lowest, outer_outdated = self._lowest, self._outdated
         first, first_uncontained = len(self._computed), len(self._uncontained)
         while True:
             self._lowest, self._outdated = math.inf, False
-            answer = join([self._assumed.get(question, NOTHING), compute()])
+            answer = self._unite([self._assumed.get(question, self._nothing), compute()])
             self._outdated |= self._read.pop(question, answer) != answer
             if self._lowest < depth or not self._outdated:
                 break
@@ -142,7 +149,7 @@ class Solver:
             self._lowest, self._outdated = outer_lowest, outer_outdated
         return answer
 
-    def _forget(self, first: int, first_uncontained: int) -> list[_Provisional]:
+    def _forget(self, first: int, first_uncontained: int) -> list[_Provisional[Answer]]:
         """Drop the answers this pass has given since those places, and return them."""
         del self._uncontained[first_uncontained:]
         return [self._computed.popitem()[1] for _ in range(len(self._computed) - first)]

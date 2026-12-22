@@ -15,12 +15,13 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import MARKS, OVERLOADS, TRANSPARENT_DECORATORS, WITHOUT_MEMBERS
-from kwik_migrate.convert.origins import SYNC
 from kwik_migrate.convert.scopes import Received
 from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.values import State
 
 if TYPE_CHECKING:
     from kwik_migrate.convert.manifest import Manifest
+    from kwik_migrate.convert.origins import Condition
     from kwik_migrate.convert.scopes import Binding, Scope
     from kwik_migrate.convert.symbols import ClassInfo, SymbolIndex
 
@@ -49,14 +50,14 @@ class Resolved:
     others it is the name of the method, and ``owner`` the SQLAlchemy class that defines it. A method of an object that
     stays sync is ``session_sync`` without an owner.
 
-    ``needs_factory`` holds the calls of kwik's sync factories (``create_engine``, ``create_session``,
+    ``conditions`` holds the calls of kwik's sync factories (``create_engine``, ``create_session``,
     ``session_scope`` ...) that give the object of a method: it is async only once each of them is rewritten.
     """
 
     target: str
     kind: TargetKind
     owner: Owner | None = field(default=None, compare=False)
-    needs_factory: tuple[libcst.Call, ...] = field(default=(), compare=False, repr=False)
+    conditions: tuple[Condition, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -152,16 +153,33 @@ def _attribute_target(
         return _definition(name, symbols, manifest)
     method = func.attr.value
     if _is_context_session(func.value, scope, symbols):
-        return _session_method(method, "AsyncSession", manifest)
+        return _on_session(func, "AsyncSession", scope, symbols, by_name=True)
     type_ = symbols.type_of(func.value, scope)
     owner = None if type_ is None else CONVERTED_OWNERS.get(type_) or _async_owner(type_, method, symbols)
     if owner is None:
         return _definition(name, symbols, manifest)
-    origin = symbols.origins.of(func.value, scope)
-    if origin == SYNC:
-        return Resolved(method, "session_sync")
-    found = None if origin is None else _session_method(method, owner, manifest)
-    return found and replace(found, needs_factory=symbols.origins.factories(func.value, scope))
+    return _on_session(func, owner, scope, symbols)
+
+
+def _on_session(
+    func: libcst.Attribute,
+    owner: Owner,
+    scope: Scope,
+    symbols: SymbolIndex,
+    *,
+    by_name: bool = False,
+) -> Resolved | None:
+    """
+    Return the target of a method of a session, engine or connection, when it is proven async or sync.
+
+    With ``by_name``, its name says that it is a session, and it is enough that nothing says otherwise.
+    """
+    value = symbols.origins.value(func.value, scope)
+    proven = {State.ASYNC, State.PLAIN} if by_name else {State.ASYNC}
+    if value.state == State.SYNC:
+        return Resolved(func.attr.value, "session_sync")
+    found = _session_method(func.attr.value, owner, symbols.manifest) if value.state in proven else None
+    return found and replace(found, conditions=symbols.origins.conditions_of(value))
 
 
 # -- definitions -----------------------------------------------------------------------------------------------
@@ -241,11 +259,7 @@ def _is_context_session(node: libcst.BaseExpression, scope: Scope, symbols: Symb
             if name not in names.CONTEXT_NAMES or symbols.type_of(holder, scope) is not None:
                 return False
             _, bindings = symbols.bindings_of(name, scope) or (None, [])
-            return (
-                bool(bindings)
-                and all(map(_is_bare_parameter, bindings))
-                and not symbols.origins.holds_sync(holder, scope)
-            )
+            return bool(bindings) and all(map(_is_bare_parameter, bindings))
     return False
 
 

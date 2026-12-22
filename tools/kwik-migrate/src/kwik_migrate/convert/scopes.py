@@ -154,6 +154,8 @@ class RawFunction:
     returned: list[libcst.BaseExpression] = field(default_factory=list)
     """The values of its ``return`` statements."""
     yielded: list[libcst.BaseExpression] = field(default_factory=list)
+    constructor_calls: list[libcst.Call] = field(default_factory=list)
+    """Its calls of ``<something>.__init__``."""
 
 
 @dataclass(eq=False)
@@ -305,8 +307,13 @@ class _Collector(libcst.CSTVisitor):
     def visit_Yield(self, node: libcst.Yield) -> None:
         if self.function is not None:
             self.function.is_generator = True
-            if isinstance(node.value, libcst.BaseExpression):
-                self.function.yielded.append(node.value)
+            value = node.value.item if isinstance(node.value, libcst.From) else node.value
+            if value is not None:
+                self.function.yielded.append(value)
+
+    def visit_Call(self, node: libcst.Call) -> None:
+        if self.function is not None and isinstance(node.func, libcst.Attribute) and node.func.attr.value == "__init__":
+            self.function.constructor_calls.append(node)
 
     def visit_Return(self, node: libcst.Return) -> None:
         if self.function is not None and node.value is not None:
