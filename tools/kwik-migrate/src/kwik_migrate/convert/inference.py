@@ -533,6 +533,15 @@ class Inference:
             raw for path in self._defined_behind(expression, scope) for raw in self.definitions_of(path, rebound=True)
         ]
 
+    def classes_named(self, expression: libcst.BaseExpression, scope: Scope) -> list[str]:
+        """Return the classes of the project a name may stand for, also when it is bound again to something else."""
+        found = (self.resolve(expression, scope) or "", *self._defined_behind(expression, scope))
+        return [name for name in dict.fromkeys(found) if name in self._raw_classes]
+
+    def order_behind(self, cls: str) -> list[str]:
+        """Return the order of a class, with the classes that a base whose name is bound again may be."""
+        return self._order_behind(cls, set())
+
     def _defined_behind(self, expression: libcst.BaseExpression, scope: Scope) -> list[str]:
         """Return the definitions a name may be bound to."""
         if not isinstance(expression, libcst.Name):
@@ -594,7 +603,7 @@ class Inference:
         while pending:
             match current := pending.pop():
                 case libcst.SimpleString():
-                    pending.append(self._parse(current))
+                    pending.append(self.parse(current))
                 case libcst.BinaryOperation(left=left, right=right):
                     pending += [right, left]
                 case libcst.Subscript():
@@ -629,7 +638,7 @@ class Inference:
             current, at = pending.pop()
             match current:
                 case libcst.SimpleString():
-                    pending.append((self._parse(current), at))
+                    pending.append((self.parse(current), at))
                 case libcst.BinaryOperation(left=left, right=right):
                     pending += [(left, at), (right, at)]
                 case libcst.Subscript(value=form):
@@ -1347,7 +1356,7 @@ class Inference:
     def _yielded(self, annotation: libcst.BaseExpression | None, raw: RawFunction, forms: frozenset[str]) -> str | None:
         """Return the class of the items of an iterator, by an annotation that is one of the generic types ``forms``."""
         if isinstance(annotation, libcst.SimpleString):
-            annotation = self._parse(annotation)
+            annotation = self.parse(annotation)
         if not isinstance(annotation, libcst.Subscript) or not (arguments := _elements(annotation)):
             return None
         form = self._path(annotation.value, raw.outer)
@@ -1442,7 +1451,7 @@ class Inference:
     def _instance_attribute(self, binding: Binding) -> str | None:
         """Return the type of an attribute read through an instance, where ``Mapped[X]`` gives an ``X``."""
         if isinstance(binding, Assigned) and isinstance(annotation := binding.annotation, libcst.BaseExpression):
-            parsed = self._parse(annotation) if isinstance(annotation, libcst.SimpleString) else annotation
+            parsed = self.parse(annotation) if isinstance(annotation, libcst.SimpleString) else annotation
             if isinstance(parsed, libcst.Subscript) and (arguments := _elements(parsed)):
                 form = self._path(parsed.value, binding.scope)
                 if form == NOTHING:
@@ -1459,7 +1468,7 @@ class Inference:
         """Return the class an annotation names, ``NOTHING`` for None; without ``follow``, aliases are not replaced."""
         match node:
             case libcst.SimpleString():
-                parsed = self._parse(node)
+                parsed = self.parse(node)
                 return None if parsed is None else self._annotated(parsed, scope, follow=follow)
             case libcst.Name(value="None"):
                 return NOTHING
@@ -1496,7 +1505,7 @@ class Inference:
         """Return the class of ``X`` in ``Mapped[X]``; that of a collection, as in ``Mapped[list[X]]``, is unknown."""
         match node:
             case libcst.SimpleString():
-                parsed = self._parse(node)
+                parsed = self.parse(node)
                 return None if parsed is None else self._mapped(parsed, scope)
             case libcst.BinaryOperation(left=left, operator=libcst.BitOr(), right=right):
                 return join([self._mapped(left, scope), self._mapped(right, scope)])
@@ -1509,7 +1518,8 @@ class Inference:
             case _:
                 return self._annotated(node, scope)
 
-    def _parse(self, node: libcst.SimpleString) -> libcst.BaseExpression | None:
+    def parse(self, node: libcst.SimpleString) -> libcst.BaseExpression | None:
+        """Return the expression in a quoted annotation, None when it is not one."""
         text = (_string(node) or "").strip()
         if text not in self._parsed:
             try:

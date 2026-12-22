@@ -128,7 +128,7 @@ def run_sync_callback(
         return None
     given: libcst.BaseExpression = call
     while isinstance(given, libcst.Call):
-        if given is not call and symbols.resolve(given.func, scope) != "functools.partial":
+        if given is not call and symbols.resolve(given.func, scope) != names.PARTIAL:
             return RunSync(None)
         first = next((arg for arg in given.args if arg.keyword is None or arg.keyword.value == "fn"), None)
         if first is None or first.star:

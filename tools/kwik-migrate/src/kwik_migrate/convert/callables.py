@@ -1,0 +1,269 @@
+"""
+What an expression may stand for, when it is a function, a class or an object that is passed on to something else.
+
+``SymbolIndex.resolve`` gives the one definition a name proves. Here every value the expression may have counts, also
+through variables, the results of functions, and the parameters of a function whose callers are known.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+import libcst
+
+from kwik_migrate.convert import names
+from kwik_migrate.convert.inference import PROPERTIES, TYPING, is_none, without_subscript
+from kwik_migrate.convert.scopes import Assigned, Defined, Imported, Received
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping, Sequence
+
+    from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
+    from kwik_migrate.convert.symbols import SymbolIndex
+
+ThingKind = Literal["function", "class", "instance", "outside", "made", "lambda", "unknown"]
+
+MAX_FRAMES = 4
+"""How many calls inside each other are followed to what they return."""
+
+UNTYPED = frozenset(
+    {
+        "builtins.object",
+        "builtins.type",
+        "collections.abc.Callable",
+        *(f"{module}.{name}" for module in TYPING for name in ("Any", "Callable", "Type")),
+    }
+)
+"""The annotations that do not say what a value is."""
+
+GIVEN_BACK = frozenset({names.PARTIAL, "contextlib.asynccontextmanager", "contextlib.contextmanager"})
+"""The functions whose result calls their first argument."""
+
+
+@dataclass(frozen=True)
+class Thing:
+    """
+    One value an expression may have.
+
+    ``name`` is the qualified name of a ``function`` or ``class`` of the project, or the class of an ``instance``. An
+    ``outside`` name is not of the project, and what is ``made`` is the result of calling one.
+    """
+
+    kind: ThingKind
+    name: str = ""
+
+
+UNKNOWN = Thing("unknown")
+
+
+@dataclass(frozen=True, eq=False)
+class Passing:
+    """What a function is given: by ``call``, evaluated in ``scope``, or as the decorator of ``decorated``."""
+
+    scope: Scope
+    call: libcst.Call | None = None
+    decorated: str = ""
+
+
+@dataclass(frozen=True, eq=False)
+class _Frame:
+    """A function whose returned values are read for one call of it."""
+
+    function: RawFunction
+    passing: Passing
+    outer: tuple[_Frame, ...]
+
+
+class CallableReader:
+    """Finds what expressions stand for; without ``callers``, a parameter is unknown."""
+
+    def __init__(self, symbols: SymbolIndex, callers: Mapping[RawFunction, Sequence[Passing]] | None = None) -> None:
+        """Answer for the expressions of a project, given the known callers of its functions."""
+        self._symbols = symbols
+        self._callers = callers
+        self._packages = {name.partition(".")[0] for name in symbols.module_scopes}
+
+    def read(self, expression: libcst.BaseExpression, scope: Scope) -> list[Thing]:
+        """Return everything ``expression`` may stand for in ``scope``; nothing stands for None."""
+        return list(dict.fromkeys(self._read(expression, scope, (), set())))
+
+    def returned(self, function: str) -> list[Thing]:
+        """Return everything a function of the project may return, whatever it is given."""
+        definitions = self._symbols.definitions_of(function, rebound=True)
+        return list(dict.fromkeys(thing for raw in definitions for thing in self._given(raw, (), set())))
+
+    def is_outside(self, name: str) -> bool:
+        """Tell whether a dotted name is one of a library."""
+        return name.partition(".")[0] not in self._packages
+
+    def _read(  # noqa: PLR0911
+        self, expression: libcst.BaseExpression, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]
+    ) -> list[Thing]:
+        key = (expression, scope, frames)
+        if is_none(expression) or key in seen:
+            return []
+        seen.add(key)
+        match expression:
+            case libcst.IfExp(body=left, orelse=right) | libcst.BooleanOperation(left=left, right=right):
+                return [*self._read(left, scope, frames, seen), *self._read(right, scope, frames, seen)]
+            case libcst.NamedExpr(value=value) | libcst.Await(expression=value):
+                return self._read(value, scope, frames, seen)
+            case libcst.Lambda():
+                return [Thing("lambda")]
+            case libcst.Subscript(value=value):
+                found = self._read(value, scope, frames, seen)
+                return [thing if thing.kind in {"class", "outside"} else UNKNOWN for thing in found]
+            case libcst.Name() | libcst.Attribute():
+                return self._reference(expression, scope, frames, seen)
+            case libcst.Call():
+                return self._result(expression, scope, frames, seen)
+            case _:
+                return [UNKNOWN]
+
+    def _type(self, expression: libcst.BaseExpression, scope: Scope) -> str | None:
+        type_ = self._symbols.type_of(expression, scope)
+        return None if type_ in UNTYPED else type_
+
+    # -- names -------------------------------------------------------------------------------------------------
+
+    def _reference(
+        self,
+        expression: libcst.Name | libcst.Attribute,
+        scope: Scope,
+        frames: tuple[_Frame, ...],
+        seen: set[object],
+    ) -> list[Thing]:
+        if type_ := self._type(expression, scope):
+            return [Thing("instance", type_)]
+        name = self._symbols.resolve(expression, scope) or ""
+        bindings = self._symbols.variable_bindings(name)
+        if not bindings and (thing := self._defined(name)) is not None:
+            if thing.kind == "function" and not PROPERTIES.isdisjoint(self._symbols.functions[name].decorators):
+                return [found for raw in self._symbols.definitions_of(name) for found in self._given(raw, frames, seen)]
+            return [thing]
+        if not bindings and isinstance(expression, libcst.Name):
+            _, bindings = self._symbols.possible_bindings(expression.value, scope)
+        elif not bindings and (holder := self._type(expression.value, scope)):
+            bindings = [binding for binding, _ in self._symbols.attribute_bindings(holder, expression.attr.value)]
+        if bindings and not all(isinstance(binding, Imported) for binding in bindings):
+            return [thing for binding in bindings for thing in self._bound(binding, frames, seen)]
+        return [Thing("outside", name) if name and self.is_outside(name) else UNKNOWN]
+
+    def _defined(self, name: str) -> Thing | None:
+        if name in self._symbols.functions:
+            return Thing("function", name)
+        return Thing("class", name) if name in self._symbols.classes else None
+
+    def _bound(self, binding: Binding, frames: tuple[_Frame, ...], seen: set[object]) -> Iterable[Thing]:
+        match binding:
+            case Assigned(value=value, scope=scope) if value is not None:
+                return self._read(value, scope, frames, seen)
+            case Defined(name=name):
+                return [self._defined(name) or UNKNOWN]
+            case Imported(path=str(path), name=str(name)) if self.is_outside(path):
+                return [Thing("outside", f"{path}.{name}")]
+            case Received(function=function, position=position):
+                return self._parameter(function, position, frames, seen)
+            case _:
+                return [UNKNOWN]
+
+    # -- parameters --------------------------------------------------------------------------------------------
+
+    def _parameter(
+        self, function: RawFunction, position: int, frames: tuple[_Frame, ...], seen: set[object]
+    ) -> list[Thing]:
+        """Return what the callers of a function pass for a parameter: the one that is read, or all that are known."""
+        for frame in frames:
+            if frame.function is function:
+                return self._argument(function, position, frame.passing, frame.outer, seen)
+        key = (function, position)
+        if key in seen:
+            return []
+        seen.add(key)
+        passed = [
+            thing
+            for passing in (self._callers or {}).get(function, ())
+            for thing in self._argument(function, position, passing, (), seen)
+        ]
+        return passed if (self._callers or {}).get(function) else [UNKNOWN]
+
+    def _argument(
+        self,
+        function: RawFunction,
+        position: int,
+        passing: Passing,
+        frames: tuple[_Frame, ...],
+        seen: set[object],
+    ) -> list[Thing]:
+        kind, param = function.parameters[position]
+        call = passing.call
+        if kind.startswith("var_"):
+            return [UNKNOWN]
+        if call is None:
+            return [Thing("function", passing.decorated)] if position == self._skipped(function, passing) else [UNKNOWN]
+        place = position - self._skipped(function, passing)
+        for index, arg in enumerate(call.args):
+            if arg.star:
+                return [UNKNOWN]
+            if arg.keyword is None and index == place and kind != "keyword_only":
+                return self._read(arg.value, passing.scope, frames, seen)
+            if arg.keyword is not None and arg.keyword.value == param.name.value:
+                return self._read(arg.value, passing.scope, frames, seen)
+        return [UNKNOWN] if param.default is None else self._read(param.default, function.enclosing, frames, seen)
+
+    def _skipped(self, function: RawFunction, passing: Passing) -> int:
+        """Return how many parameters Python fills before the arguments of a call: the object of a method."""
+        if function.scope.owner is None:
+            return 0
+        func = None if passing.call is None else passing.call.func
+        if isinstance(func, libcst.Attribute) and function.scope.receiver == "instance":
+            is_super = self._symbols.super_class(func.value, passing.scope) is not None
+            return int(is_super or not self._symbols.reads_class(func.value, passing.scope))
+        return 1
+
+    # -- calls -------------------------------------------------------------------------------------------------
+
+    def _result(self, call: libcst.Call, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]) -> list[Thing]:
+        """Return what a call gives."""
+        func = without_subscript(call.func)
+        if self._symbols.resolve(func, scope) in GIVEN_BACK:
+            first = next((arg.value for arg in call.args if arg.keyword is None and not arg.star), None)
+            return [UNKNOWN] if first is None else self._read(first, scope, frames, seen)
+        if type_ := self._type(call, scope):
+            return [Thing("instance", type_)]
+        return [
+            thing
+            for callee in self._read(func, scope, frames, seen)
+            for thing in self._called(callee, Passing(scope, call), frames, seen)
+        ]
+
+    def _called(self, callee: Thing, passing: Passing, frames: tuple[_Frame, ...], seen: set[object]) -> list[Thing]:
+        if callee.kind == "class":
+            return [Thing("instance", callee.name)]
+        if callee.kind == "outside":
+            return [UNKNOWN if self._gives_away(passing) else Thing("made", callee.name)]
+        name = callee.name if callee.kind == "function" else None
+        if callee.kind == "instance":
+            name = self._symbols.find_method(callee.name, "__call__")
+        definitions = self._symbols.definitions_of(name or "", rebound=True)
+        if not definitions or len(frames) == MAX_FRAMES:
+            return [UNKNOWN]
+        return [
+            thing for raw in definitions for thing in self._given(raw, (_Frame(raw, passing, frames), *frames), seen)
+        ]
+
+    def _given(self, function: RawFunction, frames: tuple[_Frame, ...], seen: set[object]) -> list[Thing]:
+        """Return what a function returns."""
+        if function.is_generator:
+            return [UNKNOWN]
+        return [thing for value in function.returned for thing in self._read(value, function.scope, frames, seen)]
+
+    def _gives_away(self, passing: Passing) -> bool:
+        """Tell whether a call passes a function or class of the project, which its result may then call."""
+        args = () if passing.call is None else passing.call.args
+        return any(
+            isinstance(arg.value, libcst.Lambda)
+            or self._defined(self._symbols.resolve(arg.value, passing.scope) or "") is not None
+            for arg in args
+        )

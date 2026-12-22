@@ -17,6 +17,8 @@ ASYNC_ENGINE = "sqlalchemy.ext.asyncio.AsyncEngine"
 ASYNC_CONNECTION = "sqlalchemy.ext.asyncio.AsyncConnection"
 API_ROUTER = "fastapi.APIRouter"
 FASTAPI = "fastapi.FastAPI"
+STARLETTE = "starlette.applications.Starlette"
+KWIK = "kwik.applications.kwik.Kwik"
 ASYNC_RUNNER = "kwik.runner.AsyncRunner"
 MAPPED = "sqlalchemy.orm.Mapped"
 DECLARATIVE_BASE = "sqlalchemy.orm.declarative_base"
@@ -112,8 +114,12 @@ CLASS_ALIASES = {
 }
 """Rows of the table that are a class under another name in 2.0: they are taken as subclasses of it."""
 
-ATTRIBUTE_TYPES = {(CONTEXT, "session"): ASYNC_SESSION}
-"""The types of attributes of kwik classes in 2.0."""
+ATTRIBUTE_TYPES = {
+    (CONTEXT, "session"): ASYNC_SESSION,
+    (KWIK, "app"): FASTAPI,
+    (FASTAPI, "router"): API_ROUTER,
+}
+"""The types of attributes of the classes of kwik, in 2.0, and of FastAPI."""
 
 SESSION_CONTEXTS = {
     "kwik.database.session_scope": SESSION,
@@ -154,6 +160,18 @@ RUN_SYNC = "run_sync"
 
 THREAD_RUN_SYNC = "anyio.to_thread.run_sync"
 """A function of the same name that runs another one in a thread."""
+
+THREAD_OFFLOADS = frozenset(
+    {
+        THREAD_RUN_SYNC,
+        "asyncio.to_thread",
+        "starlette.concurrency.run_in_threadpool",
+        "fastapi.concurrency.run_in_threadpool",
+    }
+)
+"""The functions that run their first argument in a thread."""
+
+PARTIAL = "functools.partial"
 
 APP_SESSION_FACTORY = ("state", "SessionLocal")
 """The attributes that lead from the FastAPI application to the session factory ``Kwik`` creates."""

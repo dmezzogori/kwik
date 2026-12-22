@@ -11,6 +11,7 @@ import pytest
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.resolve import Resolved, Unresolved, resolve_call
+from kwik_migrate.convert.roots import Roots, find_roots
 from kwik_migrate.convert.symbols import SymbolIndex
 from kwik_migrate.index import ProjectIndex
 
@@ -113,3 +114,15 @@ def resolve_snippet(path: Path, snippet: str, where: str | None) -> Resolved | U
 def convert_index() -> Path:
     """Return the fixture project with a package of CRUD objects, a store, a service and a keep-sync module."""
     return FIXTURES / "convert_index"
+
+
+@pytest.fixture
+def convert_roots() -> Path:
+    """Return the fixture project with one function for each way the event loop or sync code reaches an application."""
+    return FIXTURES / "convert_roots"
+
+
+def roots_of(path: Path, symbols: SymbolIndex | None = None) -> Roots:
+    """Return the roots of the project at ``path``."""
+    symbols = build(path) if symbols is None else symbols
+    return find_roots(symbols, Config.load(path), symbols.manifest)

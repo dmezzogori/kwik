@@ -1,0 +1,219 @@
+"""
+The calls between the functions of a project.
+
+An edge is recorded wherever a function may be run, also where the resolver does not trust the call: its ``kind`` says
+which. What it leads to is the static definition; ``overrides`` has what other classes of the family put in its place.
+"""
+
+from __future__ import annotations
+
+from dataclasses import astuple, dataclass, field
+from typing import TYPE_CHECKING, Literal
+
+import libcst
+
+from kwik_migrate.convert import names
+from kwik_migrate.convert.callables import CallableReader, Passing, Thing
+from kwik_migrate.convert.inference import PROPERTIES, without_subscript
+from kwik_migrate.convert.resolve import Resolved, resolve_call, run_sync_callback
+from kwik_migrate.convert.sites import collect_code
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping, Sequence
+
+    from kwik_migrate.convert.scopes import RawFunction
+    from kwik_migrate.convert.sites import Code, Site
+    from kwik_migrate.convert.symbols import Span, SymbolIndex
+
+EdgeKind = Literal["call", "unproven", "thread", "run_sync", "implicit"]
+"""
+How a function is run.
+
+``call``: the resolver proves the target. ``unproven``: it does not, but the call may lead there. ``thread``: in another
+thread, which calls it with the arguments it is given. ``run_sync``: with the sync session inside an async one.
+``implicit``: without a call in the source, as for a property, a context manager or ``__post_init__``.
+"""
+
+CONSTRUCTORS = ("__init__", "__new__", "__post_init__")
+MANAGERS = ("__enter__", "__exit__", "__aenter__", "__aexit__")
+
+
+@dataclass(frozen=True)
+class CallEdge:
+    """
+    A place where ``caller`` runs ``callee``.
+
+    ``caller`` is the innermost function around the place, which a lambda or comprehension is a part of; for code
+    outside functions, it is the class or the module. ``node`` is the call, or the expression that makes the call
+    without being one.
+    """
+
+    caller: str
+    callee: str
+    module: str
+    span: Span
+    kind: EdgeKind
+    node: libcst.CSTNode = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True, eq=False)
+class CallGraph:
+    """The calls of a project."""
+
+    edges: tuple[CallEdge, ...]
+    """In the order of the source, module by module."""
+    overrides: Mapping[str, tuple[str, ...]]
+    """For each method, those that a class of the project has in its place."""
+    wrappers: Mapping[str, tuple[str, ...]]
+    """For each function under a decorator of the project, the functions the decorator puts in its place."""
+    callers: Mapping[RawFunction, Sequence[Passing]] = field(repr=False)
+    """What each function is known to be given, by a call or as a decorator."""
+    code: Code = field(repr=False)
+    _outgoing: Mapping[str, tuple[CallEdge, ...]] = field(repr=False)
+
+    @classmethod
+    def build(cls, symbols: SymbolIndex) -> CallGraph:
+        """Find the calls of the project ``symbols`` describes."""
+        builder = _Builder(symbols)
+        edges = tuple(sorted(builder.edges, key=lambda edge: (edge.module, astuple(edge.span), edge.callee, edge.kind)))
+        outgoing: dict[str, list[CallEdge]] = {}
+        for edge in edges:
+            outgoing.setdefault(edge.caller, []).append(edge)
+        return cls(
+            edges,
+            _overrides(symbols),
+            {name: tuple(sorted(found)) for name, found in sorted(builder.wrappers.items())},
+            builder.callers,
+            builder.code,
+            {caller: tuple(found) for caller, found in outgoing.items()},
+        )
+
+    def edges_from(self, caller: str) -> tuple[CallEdge, ...]:
+        """Return the calls in the body of a function, class or module."""
+        return self._outgoing.get(caller, ())
+
+
+def _overrides(symbols: SymbolIndex) -> dict[str, tuple[str, ...]]:
+    """Return, for each method, the methods that run in its place for the objects of some class."""
+    found: dict[str, set[str]] = {}
+    for cls in symbols.classes:
+        first: dict[str, str] = {}
+        for current in symbols.order_behind(cls):
+            info = symbols.classes.get(current)
+            for name in () if info is None else info.scope.bindings:
+                method = f"{current}.{name}"
+                # An object is made by the constructor of its own class.
+                if method not in symbols.functions or name in CONSTRUCTORS:
+                    continue
+                if first.setdefault(name, method) != method:
+                    found.setdefault(method, set()).add(first[name])
+    return {method: tuple(sorted(others)) for method, others in sorted(found.items())}
+
+
+class _Builder:
+    """Finds the edges of a project."""
+
+    def __init__(self, symbols: SymbolIndex) -> None:
+        self.symbols = symbols
+        self.code = collect_code(symbols)
+        self.edges: set[CallEdge] = set()
+        self.callers: dict[RawFunction, list[Passing]] = {}
+        self.wrappers: dict[str, set[str]] = {}
+        self._reader = CallableReader(symbols)
+        for site in self.code.calls:
+            if not site.is_quoted:
+                self._add_call(site)
+        for site in self.code.reads:
+            self._add_read(site)
+        for site in self.code.entered:
+            self._add_methods(site, symbols.type_of(site.node, site.scope), MANAGERS)
+        for site, info in self.code.decorators:
+            passing = Passing(site.scope, decorated=info.name)
+            for thing in self._reader.read(site.node, site.scope):
+                if thing.kind != "function":
+                    continue
+                self._add_caller(thing.name, passing)
+                for given in self._reader.returned(thing.name):
+                    if given.kind == "function" and given.name != info.name:
+                        self.wrappers.setdefault(info.name, set()).add(given.name)
+
+    def _add(self, site: Site[libcst.CSTNode], callee: str | None, kind: EdgeKind) -> None:
+        if callee is not None and callee in self.symbols.functions:
+            span = self.symbols.span_of(site.module, site.anchor)
+            self.edges.add(CallEdge(site.caller, callee, site.module, span, kind, site.node))
+
+    def _add_methods(self, site: Site[libcst.CSTNode], cls: str | None, methods: Sequence[str]) -> None:
+        if cls is not None and cls in self.symbols.classes:
+            for method in methods:
+                self._add(site, self.symbols.find_method(cls, method), "implicit")
+
+    def _add_caller(self, callee: str, passing: Passing) -> None:
+        for raw in self.symbols.definitions_of(callee, rebound=True):
+            self.callers.setdefault(raw, []).append(passing)
+
+    # -- calls -------------------------------------------------------------------------------------------------
+
+    def _add_call(self, site: Site[libcst.Call]) -> None:
+        call, scope = site.node, site.scope
+        found = resolve_call(
+            call, module=site.module, function=site.owner, symbols=self.symbols, manifest=self.symbols.manifest
+        )
+        if isinstance(found, Resolved):
+            callees, kind = [found.target] if found.kind == "project" else [], "call"
+        else:
+            callees, kind = list(dict.fromkeys(self._behind(site))), "unproven"
+        for callee in callees:
+            self._add(site, callee, kind)
+            self._add_caller(callee, Passing(scope, call))
+        for cls in self.symbols.classes_named(without_subscript(call.func), scope):
+            self._add_methods(site, cls, CONSTRUCTORS[1:])
+        self._add_passed(site)
+
+    def _behind(self, site: Site[libcst.Call]) -> Iterator[str]:
+        """Yield the functions a call may run when the resolver does not prove which."""
+        symbols, func, scope = self.symbols, site.node.func, site.scope
+        infos = symbols.functions_behind(func, scope)
+        yield from (info.name for info in infos)
+        if infos:
+            return
+        made, _ = symbols.classes_read(without_subscript(func), scope)
+        for cls in (*symbols.classes_named(without_subscript(func), scope), *made):
+            yield symbols.find_method(cls, "__init__") or ""
+        if (cls := symbols.type_of(func, scope)) is not None:
+            yield symbols.find_method(cls, "__call__") or ""
+        if isinstance(func, libcst.Attribute):
+            # A method that only the classes deriving from this one have.
+            classes, after = symbols.classes_read(func.value, scope)
+            if not classes and (holder := symbols.type_of(func.value, scope)) is not None:
+                classes = symbols.family(holder)
+            yield from (symbols.find_method(cls, func.attr.value, after=after) or "" for cls in classes)
+        else:
+            yield from self._runs(self._reader.read(func, scope))
+
+    def _add_passed(self, site: Site[libcst.Call]) -> None:
+        """Add the function a call passes to a thread, or to ``run_sync``."""
+        call = site.node
+        callback = run_sync_callback(call, module=site.module, function=site.owner, symbols=self.symbols)
+        if callback is not None and isinstance(callback.callback, str):
+            self._add(site, callback.callback, "run_sync")
+        if self.symbols.resolve(call.func, site.scope) not in names.THREAD_OFFLOADS:
+            return
+        given = next((arg for arg in call.args if arg.keyword is None or arg.keyword.value == "func"), None)
+        if given is not None and not given.star:
+            for callee in self._runs(self._reader.read(given.value, site.scope)):
+                self._add(site, callee, "thread")
+
+    def _runs(self, things: Sequence[Thing]) -> Iterator[str]:
+        """Yield the functions that a call of any of ``things`` runs."""
+        for thing in things:
+            if thing.kind == "function":
+                yield thing.name
+            elif thing.kind in {"class", "instance"}:
+                method = "__init__" if thing.kind == "class" else "__call__"
+                yield self.symbols.find_method(thing.name, method) or ""
+
+    def _add_read(self, site: Site[libcst.Attribute]) -> None:
+        name = self.symbols.resolve(site.node, site.scope)
+        info = self.symbols.functions.get(name or "")
+        if info is not None and not PROPERTIES.isdisjoint(info.decorators):
+            self._add(site, name, "implicit")
