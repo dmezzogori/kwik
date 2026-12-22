@@ -38,6 +38,21 @@ def calls_of(wrapper: RawFunction, function: str) -> tuple[libcst.Call, ...]:
     return tuple(code.calls)
 
 
+def calls_function(func: libcst.BaseExpression, function: str) -> bool:
+    """Tell whether a call of ``func`` calls ``function``: also ``function.__call__(...)`` and ``partial(...)(...)``."""
+    match func:
+        case libcst.Name(value=value):
+            return value == function
+        case libcst.Attribute(value=inner, attr=libcst.Name(value="__call__")):
+            return calls_function(inner, function)
+        case libcst.Call(
+            func=libcst.Name(value="partial") | libcst.Attribute(attr=libcst.Name(value="partial")),
+            args=[libcst.Arg(value=inner, keyword=None, star=""), *_],
+        ):
+            return calls_function(inner, function)
+    return False
+
+
 def without_await(wrapper: RawFunction, function: str, symbols: SymbolIndex) -> tuple[libcst.Call, ...]:
     """Return the calls of ``function`` that a coroutine neither awaits nor gives to what runs it."""
     code = _Calls(function)
@@ -65,10 +80,6 @@ def doings(wrapper: RawFunction, function: str, *, of_generator: bool = False) -
     is_open = reader.read(_flat(wrapper.node.body), is_called=False) is not None
     found = [*reader.found, *([RETURNS] if is_open else [])]
     return tuple(dict.fromkeys(doing for doing in found if doing == READS or not of_generator))
-
-
-def _is_name(node: libcst.CSTNode | None, name: str) -> bool:
-    return isinstance(node, libcst.Name) and node.value == name
 
 
 def _flat(block: libcst.BaseSuite) -> list[libcst.CSTNode]:
@@ -102,7 +113,7 @@ class _Calls(libcst.CSTVisitor):
         self.assigned: list[tuple[str, libcst.BaseExpression]] = []
 
     def visit_Call(self, node: libcst.Call) -> None:
-        (self.calls if _is_name(node.func, self.function) else self.others).append(node)
+        (self.calls if calls_function(node.func, self.function) else self.others).append(node)
 
     def visit_Await(self, node: libcst.Await) -> None:
         self.awaited.append(node.expression)

@@ -233,21 +233,24 @@ class Origins:
         """Return the attribute of an object of a class that is an async session, or the first of the fewest to one."""
         if cls in self._leading:
             return self._leading[cls]
-        pending: list[tuple[str, str | None]] = [(cls, None)]
-        seen = {cls}
-        for current, first in pending:  # it grows
+        pending = [cls]
+        before: dict[str, tuple[str, str] | None] = {cls: None}
+        """How each class was found: from an attribute of an object of another one."""
+        for current in pending:  # it grows
             known = dict.fromkeys([*self._symbols.declared_fields(current), *self._symbols.written_attributes(current)])
             own = (name for name in known if self.attribute(current, name).state == State.ASYNC)
             found = CONTEXT_SESSION if self._symbols.is_subclass(current, names.CONTEXT) else next(own, None)
             if found is not None:
-                self._leading[cls] = first or found
+                self._leading[current] = found
+                while (step := before[current]) is not None:
+                    current, self._leading[step[0]] = step  # noqa: PLW2901
                 return self._leading[cls]
             for name in known:
                 type_ = self._symbols.attribute_type(current, name)
-                if type_ is not None and type_ not in seen:
-                    seen.add(type_)
-                    pending.append((type_, first or name))
-        self._leading.update(dict.fromkeys(seen))
+                if type_ is not None and type_ not in before:
+                    before[type_] = current, name
+                    pending.append(type_)
+        self._leading.update(dict.fromkeys(before))
         return None
 
     def sessions_in(self, value: Value, type_: str | None = None) -> Iterator[tuple[tuple[str, ...], Value]]:
@@ -860,18 +863,19 @@ class Origins:
             return self._built(cls, constructor, passed[1:])
         named = [(arg.keyword.value, self._value(arg.value, scope, given)) for arg in call.args if arg.keyword]
         others = self._values((arg.value for arg in call.args if not arg.keyword), scope, given)
-        fields = [] if any(arg.star for arg in call.args) else self._fields_by_place(cls)
+        fields = [] if any(arg.star for arg in call.args) else self.fields_by_place(cls)
         if len(others) <= len(fields):
             return build(cls, [*zip(fields, others, strict=False), *named])
         return build(cls, [*named, *([(OTHERS, derive(others))] if others else [])], others)
 
-    def _fields_by_place(self, cls: str) -> list[str]:
+    def fields_by_place(self, cls: str) -> list[str]:
         """Return the fields of a dataclass in the order of its generated constructor, none when that is not certain."""
         infos = [self._symbols.classes[one] for one in self._symbols.mro(cls) if one in self._symbols.classes]
         fields = self._symbols.declared_fields(cls)
         for info in infos:
             options = [d.decorator for d in info.node.decorators if isinstance(d.decorator, libcst.Call)]
-            if info.decorators != (names.DATACLASS,) or any(arg.keyword for call in options for arg in call.args):
+            named = {"" if arg.keyword is None else arg.keyword.value for call in options for arg in call.args}
+            if info.decorators != (names.DATACLASS,) or not named <= names.HARMLESS_OPTIONS:
                 return []
         bindings = [binding for info in infos for name in fields for binding in info.scope.bindings.get(name, [])]
         for binding in bindings:

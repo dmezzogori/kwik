@@ -72,9 +72,11 @@ def _with_imports(module: libcst.Module) -> str:
     """Return the code of a module with the names of 2.0 imported after its docstring and future imports."""
     place = 0
     for position, statement in enumerate(module.body):
-        code = module.code_for_node(statement).lstrip()
-        if (position == 0 and code.startswith(('"', "'"))) or code.startswith("from __future__"):
-            place = position + 1
+        match statement:
+            case libcst.SimpleStatementLine(body=[libcst.Expr(value=libcst.SimpleString()), *_]) if position == 0:
+                place = 1
+            case libcst.SimpleStatementLine(body=[libcst.ImportFrom(module=libcst.Name(value="__future__")), *_]):
+                place = position + 1
     added = libcst.parse_module(IMPORTS).body
     return module.with_changes(body=[*module.body[:place], *added, *module.body[place:]]).code
 

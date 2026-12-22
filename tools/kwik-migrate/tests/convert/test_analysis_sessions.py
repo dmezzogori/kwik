@@ -89,8 +89,8 @@ KNOWN = (
 )
 RUN = "    def run(self):\n        self.copy_from(Session(eng))\n"
 SERVICE = (
-    "class Service:\n    def __init__(self, {0}):\n        self.{1} = {1}\n    def copy_from(self, old: Session):\n"
-    "        old.flush()\n        self.{1}.session.commit()\n"
+    "class Service:\n    def __init__(self, {0}):\n        self.size = 1\n        self.{1} = {1}\n"
+    "    def copy_from(self, old: Session):\n        old.flush()\n        self.{1}.session.commit()\n"
 )
 BOOKS = "class Books:\n    def copy(self, ctx: Context, old: Session):\n        ctx.session.add(old.scalar(1))\n"
 
@@ -174,6 +174,12 @@ def test_classes_that_have_each_other(tmp_path: Path) -> None:
     a = source_analysis(tmp_path, f"{source}def use(unit: Unit):\n    copy(unit, Session(eng))\n")
     assert blocked(a) == [("unit.repo.session.commit()", "CV020")]
     assert "`unit.repo.session` is async" in a.entries[0].message
+    # Each object is made with the other one.
+    source = "class Repo:\n    def __init__(self):\n        self.unit = Unit(self, made())\n"
+    source += "class Unit:\n    def __init__(self, repo: Repo, session: Session):\n        self.repo = repo\n"
+    source += f"        self.session = session\n{ROUTE}use(made())\ndef copy(repo: Repo, old: Session):\n"
+    source += "    repo.unit.session.commit()\ndef use(repo: Repo):\n    copy(repo, Session(eng))\n"
+    assert blocked(source_analysis(tmp_path, source)) == [("repo.unit.session.commit()", "CV020")]
 
 
 def test_a_closure_with_an_object_that_its_outer_function_gets(tmp_path: Path) -> None:
@@ -791,6 +797,23 @@ def test_an_engine_that_an_async_factory_gets_already(tmp_path: Path) -> None:
                 f"{ROUTE}Box(1, session, Session(eng)).session.flush()\n"
             ),
             {"app.m.Box": ("session",)},
+        ),
+        (
+            (
+                "from dataclasses import dataclass\n@dataclass(frozen=True)\nclass Box:\n"
+                "    session: Session\n    old: Session\n"
+                f"{ROUTE}Box(session, Session(eng)).session.flush()\n"
+            ),
+            {"app.m.Box": ("session",)},
+        ),
+        # With this option, the places are not those of the fields.
+        (
+            (
+                "from dataclasses import dataclass\n@dataclass(kw_only=True)\nclass Box:\n"
+                "    session: Session\n    old: Session\n"
+                f"{ROUTE}Box(session, Session(eng))\n    session.flush()\n"
+            ),
+            {},
         ),
         # The constructor of such a class is not known, so either of them may get the sync one.
         (

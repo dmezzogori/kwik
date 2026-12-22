@@ -1038,10 +1038,17 @@ def test_a_random_project_that_goes_on_after_its_conversion(tmp_path: Path, seed
     # What a function expected of its session then is no matter now.
     sources = {name: re.sub(r"(?m)^ *expect\(.*\n", "", source) for name, source in rewritten(first).items()}
     functions = first.facts.symbols.functions
+    # Of a function under a decorator that has been corrected, it may not be proven what a call gives.
     plain = [name for name in functions if re.fullmatch(r"app\.(one|two|three)\.(f\d|leaf)", name)]
     called = {name.rpartition(".")[2]: name for name in plain if not functions[name].decorators}
+    found = {cls: first.facts.symbols.find_method(f"app.two.{cls}", "run") or "" for cls in CLASSES}
+    classes = [cls for cls, method in found.items() if not functions[method].decorators]
+    calls = [call for call in CALLS if classes or "{c}" not in call]
     rng = random.Random(seed)
-    lines = [rng.choice(CALLS).format(f=rng.choice(sorted(called)), c=rng.choice(CLASSES), s="session") for _ in CALLS]
+    lines = [
+        rng.choice(calls).format(f=rng.choice(sorted(called)), c=rng.choice(classes or [""]), s="session")
+        for _ in CALLS
+    ]
     body = "\n    ".join(["t = 0", "t += session.execute(1)", *lines, "return t"])
     imports = "from app.others import aleaf\nfrom app.two import Base, Left, Right\n"
     imports += "".join(f"from {name.rpartition('.')[0]} import {short}\n" for short, name in called.items())

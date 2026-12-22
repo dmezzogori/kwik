@@ -192,6 +192,13 @@ def argument(call: libcst.Call, position: int | None, *keywords: str) -> libcst.
     return None
 
 
+def parametrized_names(call: libcst.Call) -> list[str] | None:
+    """Return the parameters that a call of ``pytest.mark.parametrize`` gives values, None when it does not say."""
+    given = argument(call, 0, "argnames")
+    text = None if given is None else _string(given)
+    return _strings(given) if text is None else [name.strip() for name in text.split(",")]
+
+
 def _merge(sequences: list[list[str]]) -> list[str] | None:
     """Merge the orders of the bases as Python linearizes them, or return None when no order is consistent."""
     merged: list[str] = []
@@ -2017,9 +2024,7 @@ class Inference:
                     continue
                 callee = self.resolve(call.func, item.enclosing)
                 if callee == PARAMETRIZE:
-                    argnames = argument(call, 0, "argnames")
-                    text = None if argnames is None else _string(argnames)
-                    listed = _strings(argnames) if text is None else [name.strip() for name in text.split(",")]
+                    listed = parametrized_names(call)
                     if listed is None:
                         return set()  # any parameter may be a value of the test
                     given.update(listed)

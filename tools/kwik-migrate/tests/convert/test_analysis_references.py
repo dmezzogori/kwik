@@ -1,15 +1,17 @@
 """Tests for the functions that are named and not called: in tables, in tests, and given to other functions."""
 
+import time
 from pathlib import Path
 
 import pytest
-from kwik_migrate.convert.analysis import Analysis
+from kwik_migrate.convert.analysis import Analysis, analyse
+from kwik_migrate.convert.config import Config
 
 from tests.conftest import write
 
-from .conftest import analyse_, check_invariants, project
+from .conftest import analyse_, check_invariants, project, roots_of
 from .rewriting import assert_nothing_left
-from .snippets import HEADER, KWIK, LOAD, awaited, blocked, codes, names, source_analysis
+from .snippets import HEADER, KWIK, LOAD, ROUTE, awaited, blocked, codes, names, source_analysis
 
 MORE = LOAD.replace("load", "more")
 
@@ -24,6 +26,7 @@ MORE = LOAD.replace("load", "more")
         "TABLE = (load, more)",
         "TABLE = {'a': load, 'b': more, 'c': None}",
         "TABLE = {'a': [load], 'b': {'c': (more, plain)}}",
+        "TABLE = dict([('a', load), ('b', more)])",
         "TABLE = [made(handler=load), made(handler=more, name='x')]",
         "TABLE = made({'a': load, 'b': more})",
         "TABLE = {'a': load, **{'b': more}}",
@@ -51,6 +54,10 @@ def test_two_tables_with_one_function(tmp_path: Path) -> None:
 
 CALLERS = {
     "TABLE[name](x)": "TABLE = {'a': load}",
+    "TABLE[name].__call__(x)": "TABLE = {'a': load}",
+    "both = {**TABLE, 'b': x}\n    both[name](x)": "TABLE = {'a': load}",
+    "TABLE[name](x, 1)": "TABLE = {'a': partial(load, 2)}",
+    "TABLE['a'].handler(x)": "TABLE = {'a': made.Spec(handler=load)}",
     "TABLE.get(name)(x)": "TABLE = {'a': load}",
     "fn = TABLE[name]\n    fn(x)": "TABLE = {'a': load}",
     "for fn in TABLE:\n        fn(x)": "TABLE = [load]",
@@ -111,6 +118,377 @@ def test_a_table_whose_functions_are_awaited(tmp_path: Path, source: str, *, is_
     assert (names(a), codes(a)) == ({"load"}, ["CV022"] * is_reported)
 
 
+def messages(analysis: Analysis) -> list[str]:
+    """Return the messages of the entries."""
+    return [entry.message for entry in analysis.entries]
+
+
+AWAITED = "TABLE = {'a': load}\nasync def run(name):\n    await TABLE[name](1)\n"
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "made(TABLE['a'], 1)",
+        "made(TABLE)",
+        "made(*TABLE)",
+        "return TABLE[name]",
+        "return TABLE.get(name)",
+        "return list(map(made, TABLE))",
+        "return list(TABLE.values())",
+        "return [*TABLE.values()]",
+        "both = {**TABLE, 'b': made}\n    made(both)",
+        "call(TABLE[name])",
+        "fn = TABLE[name]\n    made(fn)",
+        "for fn in TABLE.values():\n        made(fn)",
+        "table = TABLE\n    made(table)",
+    ],
+)
+def test_a_table_whose_functions_go_somewhere_else_too(tmp_path: Path, use: str) -> None:
+    """That one place awaits says nothing of the others, so the table is there to review."""
+    call = "def call(fn):\n    return made(fn)\n"
+    a = source_analysis(tmp_path, f"{LOAD}{AWAITED}{call}def other(name):\n    {use}\n")
+    [entry] = a.entries
+    assert (entry.code, "`app.m.load` becomes a coroutine" in entry.message) == ("CV011", True)
+    assert "`app.m.other` gives what is in it to other code" in entry.message
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "TABLE.clear()",
+        "len(TABLE)",
+        "return name in TABLE",
+        "if TABLE and not TABLE.get(name):\n        made()",
+        "return TABLE[name].__name__",
+        "print(TABLE[name], f'{TABLE}')",
+        "for name in TABLE:\n        made(name)",
+        "for name, fn in TABLE.items():\n        made(name, fn.__doc__)",
+        "copy = {name: TABLE[name] for name in TABLE}\n    return len(copy)",
+        "return [name for name in TABLE.keys()]",
+        "TABLE['b'] = made()\n    del TABLE[name]",
+        "both = {**TABLE, 'b': made}\n    all = [*both.values(), None]",
+        "table = TABLE\n    fn = table[name]\n    return fn is None or fn == made",
+        "call(TABLE[name])",
+        "assert callable(TABLE[name]), 'x'",
+        "match TABLE.get(name):\n        case None:\n            made()\n        case fn if fn:\n            return",
+        "made(COUNTS[TABLE[name]])",
+    ],
+)
+def test_a_table_that_is_only_read(tmp_path: Path, use: str) -> None:
+    """What looks at the table, or awaits what it takes out of it, changes nothing."""
+    call = "COUNTS = made()\nasync def call(fn):\n    return await fn()\n"
+    a = source_analysis(tmp_path, f"{LOAD}{AWAITED}{call}def other(name):\n    {use}\n")
+    assert (names(a), codes(a)) == ({"load"}, [])
+
+
+SPEC = (
+    "import inspect\nfrom dataclasses import dataclass\n@dataclass\nclass Spec:\n    handler: object\n"
+    "    prepare: object = None\n    def info(self):\n        return 1\nasync def prepare(ctx): ...\n"
+)
+PREPARED = "async def go(name, ctx):\n    spec = SPECS[name]\n    await spec.prepare(ctx)\n    return run(spec, ctx)\n"
+NOWHERE = "nothing in sight calls what is in it"
+
+
+@pytest.mark.parametrize(
+    ("spec", "run", "text"),
+    [
+        (
+            "Spec",
+            "def run(spec: Spec, ctx):\n    return spec.handler(ctx)\n",
+            "`app.m.run` calls what is in it without",
+        ),
+        ("Spec", "def run(spec, ctx):\n    return made(ctx)\n", NOWHERE),
+        ("made", "def run(spec, ctx):\n    return made(ctx)\n", NOWHERE),
+        ("Spec", "def run(_, ctx):\n    return [spec.info() for spec in SPECS.values()]\n", NOWHERE),
+        ("made", "def run(_, ctx):\n    return [spec.info() for spec in SPECS.values()]\n", NOWHERE),
+    ],
+)
+def test_the_place_of_a_function_in_a_table(tmp_path: Path, spec: str, run: str, text: str) -> None:
+    """A call of another attribute of the object with the function says nothing of the function."""
+    source = f"{LOAD}{SPEC}SPECS = {{'a': {spec}(handler=load, prepare=prepare)}}\n{run}{PREPARED}"
+    a = source_analysis(tmp_path, source)
+    [entry] = a.entries
+    assert (entry.code, text in entry.message) == ("CV022", True)
+
+
+def test_functions_in_one_table_with_different_findings(tmp_path: Path) -> None:
+    """Each entry is true for all functions that it names."""
+    run = "def run(spec: Spec):\n    spec.handler()\n"
+    a = source_analysis(tmp_path, f"{LOAD}{MORE}{SPEC}SPECS = {{'a': Spec(load), 'b': Spec(more)}}\n{run}")
+    assert codes(a) == ["CV022"]
+    assert "`app.m.load` and `app.m.more` become coroutines" in a.entries[0].message
+    a = source_analysis(tmp_path, f"{LOAD}{MORE}{SPEC}SPECS = [Spec(load, more)]\n{run}")
+    assert [("load` becomes" in m, "`app.m.run` calls" in m) for m in messages(a)] == [(True, True), (False, False)]
+    assert [("more` becomes" in m, NOWHERE in m) for m in messages(a)] == [(False, False), (True, True)]
+
+
+def test_the_place_that_does_not_await(tmp_path: Path) -> None:
+    """It is the one that the finding names, also when others come first."""
+    source = f"{LOAD}{AWAITED}def later(name):\n    fn = TABLE[name]\n    fn(1)\n"
+    [entry] = source_analysis(tmp_path, source).entries
+    line = (HEADER + source).splitlines().index("    fn(1)") + 1
+    assert f"`app.m.later` calls what is in it without awaiting, in line {line}" in entry.message
+
+
+@pytest.mark.parametrize(
+    "loop",
+    [
+        "for step in {}:\n        step(ctx)",
+        "[step(ctx) for step in {}]",
+        "for n, step in enumerate({}):\n        step(ctx)",
+        "for step, n in zip({}, 'ab'):\n        step(ctx)",
+        "for step in reversed({}):\n        step(ctx)",
+        "for step in [one for one in {} if one]:\n        step(ctx)",
+    ],
+)
+def test_loops_over_tables(tmp_path: Path, loop: str) -> None:
+    """Each loop goes over its own, also when their variables have one name."""
+    body = f"    {loop.format('(load, more)')}\n    {loop.format('LAST')}\n"
+    source = f"{LOAD}{MORE}LAST = [load]\ndef run(ctx):\n{body}"
+    a = source_analysis(tmp_path, source)
+    lines = [n for n, text in enumerate((HEADER + source).splitlines(), 1) if "step(ctx)" in text]
+    found = {entry.line: entry.message.rpartition("in line ")[2] for entry in a.entries}
+    start = len((HEADER + LOAD + MORE).splitlines())
+    assert found == {start + 1: str(lines[1]), lines[0] - (loop[0] == "f"): str(lines[0])}
+    awaited_ = source.replace("def run", "async def run").replace("step(ctx)", "await step(ctx)")
+    assert codes(source_analysis(tmp_path, awaited_)) == []
+
+
+@pytest.mark.parametrize(
+    "marks",
+    [
+        "'fn', [load, more]",
+        "'fn', (load, pytest.param(more, id='x'))",
+        "'fn, n', [(load, 1), (more, 2)]",
+        "['fn', 'n'], [(load, 1), pytest.param(more, 2)]",
+    ],
+)
+def test_the_functions_that_a_test_is_parametrized_with(tmp_path: Path, marks: str) -> None:
+    """The test calls them."""
+    write(tmp_path / "pyproject.toml", "")
+    test = f"import pytest\nfrom app.m import load, more\n@pytest.mark.slow\n@pytest.mark.parametrize({marks})\n"
+    for keyword, call, expected in (("", "fn()", ["CV022"]), ("async ", "await fn()", [])):
+        files = {"src/app/m.py": f"{HEADER}{LOAD}{MORE}"}
+        files["tests/test_m.py"] = f"{test}{keyword}def test_a(fn, n=0):\n    assert {call} == n\n"
+        a = analyse_(tmp_path, project(tmp_path, files))
+        check_invariants(a)
+        assert codes(a) == expected
+        assert all("`tests.test_m.test_a` calls what is in it" in entry.message for entry in a.entries)
+
+
+@pytest.mark.parametrize("table", ["dict(a=load)", "dict({'a': load})", "MappingProxyType({'a': load})"])
+def test_a_table_that_a_call_makes(tmp_path: Path, table: str) -> None:
+    """Its items are those of what it is made of."""
+    source = f"from types import MappingProxyType\n{LOAD}TABLE = {table}\nasync def run(name):\n    CALL\n"
+    assert codes(source_analysis(tmp_path, source.replace("CALL", "await TABLE[name]()"))) == []
+    [entry] = source_analysis(tmp_path, source.replace("CALL", "TABLE[name]()")).entries
+    assert "`app.m.run` calls" in entry.message
+
+
+def test_a_table_that_something_unknown_gets(tmp_path: Path) -> None:
+    """What it makes of the table has its items, and may do more with them."""
+    source = f"{LOAD}TABLE = made({{'a': load}})\nasync def run(name):\n    await TABLE[name]()\n"
+    a = source_analysis(tmp_path, source)
+    assert (codes(a), "`app.m` gives what is in it to other code" in a.entries[0].message) == (["CV011"], True)
+
+
+def test_a_table_made_of_itself(tmp_path: Path) -> None:
+    """What is in it is found once."""
+    source = f"{LOAD}TABLE = [load]\nTABLE = [TABLE, load]\nasync def run():\n    await TABLE[1]()\n    made(TABLE)\n"
+    assert codes(source_analysis(tmp_path, source)) == ["CV011", "CV011"]
+
+
+def test_the_items_of_a_row(tmp_path: Path) -> None:
+    """Their places are known, unless something unknown is unpacked before them."""
+    for row, is_called in (("(1, load)", False), ("(load, 1)", True), ("(*made(), load)", True)):
+        a = source_analysis(tmp_path, f"{LOAD}def run():\n    for step, n in [{row}]:\n        step(n)\n")
+        assert ("`app.m.run` calls" in a.entries[0].message) == is_called
+    a = source_analysis(tmp_path, f"{LOAD}def run():\n    for pair in zip('ab', [load]):\n        pair[-1](1)\n")
+    assert "`app.m.run` calls" in a.entries[0].message
+
+
+def test_the_named_arguments_of_something_unknown(tmp_path: Path) -> None:
+    """They are attributes of what it gives, and no items."""
+    [entry] = source_analysis(tmp_path, f"{LOAD}TABLE = made(a=load)\ndef run(name):\n    TABLE[name]()\n").entries
+    assert "nothing in sight calls it" in entry.message
+
+
+def test_a_function_with_two_references(tmp_path: Path) -> None:
+    """That one of them is right says nothing of the other."""
+    source = f"{LOAD}{AWAITED}def other(fn=load):\n    made(fn)\n"
+    assert codes(source_analysis(tmp_path, source)) == ["CV022"]
+
+
+def test_a_table_that_is_only_compared_with(tmp_path: Path) -> None:
+    """Nothing can call what is in it."""
+    for test in ("rule in (load, more)", "rule not in [load]", "(rule, 1) == (load, 1)"):
+        a = source_analysis(tmp_path, f"{LOAD}{MORE}def f(rule):\n    return 1 if {test} else 2\n")
+        assert (names(a), codes(a)) == ({"load", "more"}, [])
+
+
+# -- kept in an object -----------------------------------------------------------------------------------------
+
+
+CLASSES = {
+    "a dataclass": (
+        "from dataclasses import dataclass\n@dataclass\nclass Spec:\n    handler: object\n    name: str = ''\n"
+    ),
+    "a frozen dataclass": (
+        "from dataclasses import dataclass\n@dataclass(frozen=True, slots=True)\nclass Spec:\n"
+        "    handler: object\n    name: str = ''\n"
+    ),
+    "a named tuple": (
+        "from typing import NamedTuple\nclass Spec(NamedTuple):\n    handler: object\n    name: str = ''\n"
+    ),
+    "a model": "class Spec(BaseModel):\n    handler: object\n    name: str = ''\n",
+    "a constructor": (
+        "class Spec:\n    def __init__(self, handler, name=''):\n        self.handler = handler\n"
+        "        self.name = name\n"
+    ),
+    "a constructor with other names": "class Spec:\n    def __init__(self, fn, name=''):\n        self.handler = fn\n",
+}
+READS = {
+    "the variable": ("def run(ctx):\n    return LOAD.handler(ctx)\n", "run"),
+    "a dispatcher": ("def run(spec: Spec, ctx):\n    return spec.handler(ctx)\n", "run"),
+    "a variable": ("def run(spec: Spec, ctx):\n    call = spec.handler\n    return call(ctx)\n", "run"),
+    "a subclass": ("class Own(Spec): ...\ndef run(spec: Spec, ctx):\n    return spec.handler(ctx)\n", "run"),
+}
+
+
+@pytest.mark.parametrize("cls", CLASSES)
+@pytest.mark.parametrize("read", READS)
+def test_a_function_in_an_object(tmp_path: Path, cls: str, read: str) -> None:
+    """The reads of the attribute decide, wherever an object of the class is."""
+    given = "fn=load" if "other names" in cls else "handler=load" if "model" in cls else "load"
+    source, name = READS[read]
+    start = f"{LOAD}{CLASSES[cls]}LOAD = Spec({given}, name='x')\n"
+    a = source_analysis(tmp_path, f"{start}{source}")
+    [entry] = a.entries
+    lines = (HEADER + start + source).splitlines()
+    line = next(n for n, text in enumerate(lines, 1) if "return" in text and text.endswith("(ctx)"))
+    assert entry.code == "CV022"
+    assert f"`app.m.{name}` calls it from there without awaiting, in line {line}" in entry.message
+    awaited_ = source.replace("def run", "async def run").replace("return ", "return await ")
+    assert codes(source_analysis(tmp_path, f"{start}{awaited_}")) == []
+    # One that asks whether it has a coroutine function is right for both.
+    asked = awaited_.replace(
+        "    return await", "    if inspect.iscoroutinefunction(spec.handler):\n        return await"
+    )
+    asked = f"import inspect\n{asked}    return spec.handler(ctx)\n".replace(
+        "spec.", "LOAD." if "the" in read else "spec."
+    )
+    assert codes(source_analysis(tmp_path, f"{start}{asked}")) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "    spec = next(one for one in BOOKS if one.name == name)\n    {}spec.handler()\n",
+        "    {}BY_NAME[name].handler()\n",
+        "    for spec in BY_NAME.values():\n        {}spec.handler()\n",
+        "    for _, spec in sorted(BY_NAME.items()):\n        {}spec.handler()\n",
+        "    if spec := BY_NAME.get(name):\n        {}spec.handler()\n",
+    ],
+)
+def test_objects_that_are_looked_up(tmp_path: Path, source: str) -> None:
+    """An object of a library is followed as well, as far as its tables are in sight."""
+    start = f"{LOAD}from vendor import Spec\nBOOKS = (Spec(name='a', handler=load),)\n"
+    start += "BY_NAME = {spec.name: spec for spec in BOOKS}\n"
+    a = source_analysis(tmp_path, f"{start}def run(name):\n{source.format('')}")
+    assert codes(a) == ["CV022"]
+    assert "`app.m.run` calls what is in it without awaiting" in a.entries[0].message
+    # What else a library does with the function is not known.
+    a = source_analysis(tmp_path, f"{start}async def run(name):\n{source.format('await ')}")
+    assert codes(a) == ["CV011"]
+    a = source_analysis(
+        tmp_path, f"{start.replace('from vendor import Spec', SPEC)}async def run(name):\n{source.format('await ')}"
+    )
+    assert codes(a) == []
+
+
+def test_a_registry_of_objects(tmp_path: Path) -> None:
+    """The dispatcher gets each of them as a parameter."""
+    source = (
+        f"{LOAD}{MORE}{SPEC}SAVE = Spec(more)\nBOOKS = (Spec(handler=load), SAVE)\n"
+        "async def run(spec: Spec, args, ctx):\n    if inspect.iscoroutinefunction(spec.handler):\n"
+        "        return await spec.handler(args, ctx)\n    return spec.handler(args, ctx)\n"
+        "async def go(name, ctx):\n    for spec in BOOKS:\n        await run(spec, None, ctx)\n"
+    )
+    a = source_analysis(tmp_path, source)
+    assert (names(a), codes(a)) == ({"load", "more"}, [])
+    a = source_analysis(tmp_path, f"{source}def other(spec: Spec):\n    spec.handler(1)\n")
+    assert codes(a) == ["CV022", "CV022"]
+    assert all("`app.m.other` calls" in entry.message for entry in a.entries)
+
+
+@pytest.mark.parametrize(
+    ("use", "code", "text"),
+    [
+        ("call(LOAD)", "CV011", "`app.m.other` gives it to other code"),
+        ("call(ALL)", "CV011", "`app.m.other` gives it to other code"),
+        ("run(LOAD)", None, ""),
+        ("made().append(LOAD)", None, ""),
+        ("call(len(ALL))", None, ""),
+        ("print(*ALL)", None, ""),
+        ("return LOAD", None, ""),
+        ("return LOAD.handler", "CV011", "`app.m.other` gives it to other code"),
+        ("made(LOAD.handler)", "CV011", "`app.m.other` gives it to other code"),
+        ("return LOAD.info()", None, ""),
+        ("return LOAD.handler.__name__", None, ""),
+        ("made().handler(1)", None, ""),
+    ],
+)
+def test_an_object_with_a_function_that_goes_somewhere_else(
+    tmp_path: Path, use: str, code: str | None, text: str
+) -> None:
+    """The class of an object shows who reads it, but not where a function of the project has it without a type."""
+    source = f"{LOAD}{SPEC}LOAD = Spec(load)\nALL = [LOAD]\nasync def run(spec: Spec):\n    await spec.handler()\n"
+    source += f"def call(spec):\n    return made(spec)\ndef other():\n    {use}\n"
+    a = source_analysis(tmp_path, source)
+    assert codes(a) == ([] if code is None else [code])
+    assert all(text in entry.message for entry in a.entries)
+
+
+def test_an_object_that_nothing_reads(tmp_path: Path) -> None:
+    """The function is named there and not called."""
+    for made in ("Spec(load)", "made(handler=load)"):
+        [entry] = source_analysis(tmp_path, f"{LOAD}{SPEC}LOAD = {made}\ndef f(x):\n    x.handler()\n").entries
+        assert (entry.code, "nothing in sight calls it" in entry.message) == ("CV022", True)
+
+
+def test_another_name_of_a_function(tmp_path: Path) -> None:
+    """Its calls are awaited like those of the function."""
+    label = "def label(fn):\n    return fn.__name__\n"
+    body = "service = load\n    print(label(service))\n    session.flush()\n    return service()"
+    a = source_analysis(tmp_path, f"{LOAD}{label}{ROUTE}{body}\n")
+    assert (names(a), codes(a)) == ({"load", "route"}, [])
+    assert "service()" in awaited(a)
+    a = source_analysis(tmp_path, f"{LOAD}{label}{ROUTE}service = load if made() else made\n    return service()\n")
+    assert codes(a) == ["CV022"]
+
+
+MANY = 150
+SECONDS = 6
+
+
+@pytest.mark.parametrize("tables", [1, MANY])
+def test_many_functions_in_tables(tmp_path: Path, tables: int) -> None:
+    """The calls of the project are read once, however many functions and tables there are."""
+    source = "".join(LOAD.replace("load", f"load{n}") for n in range(MANY))
+    source += "".join(f"def idle{n}(x):\n    return str(x).strip().join(repr(x))\n" for n in range(4 * MANY))
+    rows = [f"load{n}" for n in range(MANY)]
+    size = MANY // tables
+    for n in range(tables):
+        source += f"T{n} = [{', '.join(rows[n * size : (n + 1) * size])}]\ndef run{n}(name):\n    T{n}[name]()\n"
+    symbols = project(tmp_path, {"src/app/m.py": HEADER + source, "pyproject.toml": ""})
+    roots = roots_of(tmp_path, symbols)
+    start = time.process_time()
+    a = analyse(symbols, roots, Config.load(tmp_path), symbols.manifest)
+    assert time.process_time() - start < SECONDS
+    assert codes(a) == ["CV022"] * tables
+
+
 # -- given to a function of the project ------------------------------------------------------------------------
 
 
@@ -127,6 +505,22 @@ def test_a_table_whose_functions_are_awaited(tmp_path: Path, source: str, *, is_
             "CV022",
             "calls it without awaiting it",
         ),
+        ("def use(fn):\n    return fn.__call__(1)\n", "CV022", "calls it without awaiting it"),
+        ("async def use(fn):\n    return await fn.__call__(1)\n", None, ""),
+        ("def use(fn):\n    return made(fn.__call__)\n", "CV011", "what it does with it must await it"),
+        # Through ``partial``, a lambda or another name.
+        ("async def use(fn, *a):\n    await asyncio.to_thread(partial(fn, *a))\n", "CV022", "runs it in a thread"),
+        ("async def use(fn, *a):\n    await asyncio.to_thread(lambda: fn(*a))\n", "CV022", "runs it in a thread"),
+        ("async def use(fn):\n    call = partial(fn)\n    await asyncio.to_thread(call)\n", "CV022", "in a thread"),
+        ("def use(fn, *a):\n    return partial(fn, *a)()\n", "CV022", "calls it without awaiting it"),
+        ("async def use(fn, *a):\n    return await partial(fn, *a)()\n", None, ""),
+        ("def use(fn, *a):\n    call = partial(fn, *a)\n    return call()\n", "CV022", "calls it without awaiting"),
+        ("async def use(fn, *a):\n    call = partial(fn, *a)\n    return await call()\n", None, ""),
+        ("def use(fn, *a):\n    fn = partial(fn, *a)\n    return fn()\n", "CV022", "calls it without awaiting it"),
+        ("def use(fn):\n    return sorted('ab', key=lambda x: fn(x))\n", "CV022", "calls it without awaiting it"),
+        ("def inner(fn):\n    fn()\ndef use(fn):\n    inner(partial(fn, 1))\n", "CV022", "calls it without awaiting"),
+        ("async def inner(fn):\n    await fn()\nasync def use(fn):\n    await inner(lambda: fn(1))\n", None, ""),
+        ("def use(fn):\n    return partial(fn, 1)\n", "CV011", "what it does with it must await it"),
         ("def use(fn):\n    return fn.__name__\n", None, ""),
         ("def use(fn):\n    return fn.__name__ if callable(fn) and fn is not None else str(fn)\n", None, ""),
         ("def use(fn): ...\n", None, ""),
@@ -163,11 +557,86 @@ def test_a_function_that_the_project_gives_to_another(
         assert all("`app.m.use`" in entry.message and text in entry.message for entry in a.entries)
 
 
+def test_a_function_with_several_definitions_that_is_given_another(tmp_path: Path) -> None:
+    """Which of them runs is not known, so none of them is named."""
+    source = f"{LOAD}if made():\n    def use(fn):\n        fn()\nelse:\n    def use(fn): ...\ndef g():\n    use(load)\n"
+    [entry] = source_analysis(tmp_path, source).entries
+    assert (entry.code, "gets it" in entry.message) == ("CV022", False)
+
+
 def test_a_method_that_is_given_a_function(tmp_path: Path) -> None:
     """The object comes before the function."""
     source = f"{LOAD}class K:\n    def use(self, fn, other):\n        other()\n        return fn.__name__\nk = K()\n"
     assert codes(source_analysis(tmp_path, f"{source}k.use(load, 1)\n")) == []
     assert codes(source_analysis(tmp_path, f"{source}k.use(1, load)\n")) == ["CV022"]
+    assert codes(source_analysis(tmp_path, f"{source}k.use(other=1, fn=load)\n")) == []
+    assert codes(source_analysis(tmp_path, f"{source}k.use(other=load, fn=1)\n")) == ["CV022"]
+    # With ``super()`` too, and not where a module comes before the function.
+    own = "class Own(K):\n    def go(self):\n        super().use({})\n"
+    assert codes(source_analysis(tmp_path, f"{source}{own.format('load, 1')}")) == []
+    assert codes(source_analysis(tmp_path, f"{source}{own.format('1, load')}")) == ["CV022"]
+    plain = f"{LOAD}def use(fn, other):\n    other()\n    return fn.__name__\n"
+    for given, expected in (("load, 1", []), ("1, load", ["CV022"])):
+        other = f"from app import m\nfrom app.m import load\ndef go():\n    m.use({given})\n"
+        assert codes(source_analysis(tmp_path, plain, other=other)) == expected
+    # Of a method under another name, it is not known here what it gets first.
+    a = source_analysis(tmp_path, f"{source}def go():\n    use = k.use\n    use(load, 1)\n")
+    assert ["gets it" in message for message in messages(a)] == [False]
+
+
+STUB = "    def run(self, fn, s): ...\n"
+NOW = "class Now(Runner):\n    def run(self, fn, s):\n        return fn(s) + 1\n"
+LATER_ON = "class Now(Runner):\n    async def run(self, given, s):\n        return await given(s)\n"
+
+
+@pytest.mark.parametrize(
+    ("runner", "code", "receiver"),
+    [
+        # What takes the place of the method counts, whether or not it is known to be there.
+        (f"class Runner(Protocol):\n{STUB}", "CV011", "Runner.run"),
+        (f"class Runner(Protocol):\n{STUB}{NOW}", "CV022", "Now.run"),
+        (f"class Runner(ABC):\n    @abstractmethod\n{STUB}", "CV011", "Runner.run"),
+        (f"class Runner(ABC):\n    @abstractmethod\n{STUB}{NOW}", "CV022", "Now.run"),
+        (f"class Runner(ABC):\n    @abstractmethod\n{STUB}{LATER_ON}", "CV011", "Runner.run"),
+        (
+            "class Runner:\n    def run(self, fn, s):\n        'Run it.'\n        raise NotImplementedError\n",
+            "CV011",
+            "Runner.run",
+        ),
+        ("class Runner:\n    def run(self, fn, s):\n        raise NotImplementedError('x')\n", "CV011", "Runner.run"),
+        (f"class Runner:\n    def run(self, fn, s):\n        return s\n{NOW}", "CV022", "Now.run"),
+        (f"class Runner:\n    def run(self, fn, s):\n        return s\n{NOW.replace('def run', 'def go')}", None, ""),
+        (f"class Runner:\n    async def run(self, fn, s):\n        return await fn(s)\n{LATER_ON}", None, ""),
+    ],
+)
+def test_a_method_that_other_classes_override(tmp_path: Path, runner: str, code: str | None, receiver: str) -> None:
+    """A function that is given to it may be called by any of them."""
+    source = f"from abc import ABC, abstractmethod\nfrom typing import Protocol\n{LOAD}{runner}"
+    for given in ("load", "partial(load, 1)"):
+        a = source_analysis(tmp_path, f"{source}def use(r: Runner, s: Session):\n    return r.run({given}, s)\n")
+        assert codes(a) == ([] if code is None else [code])
+        assert all(f"`app.m.{receiver}`" in entry.message for entry in a.entries)
+    # A method that gives it to another one does what that one does.
+    passed = "class Outer:\n    def go(self, fn, r: Runner):\n        return r.run(fn, 1)\n"
+    a = source_analysis(tmp_path, f"{source}{passed}def use(o: Outer, r: Runner):\n    o.go(load, r)\n")
+    assert codes(a) == ([] if code is None else [code])
+
+
+def test_a_method_of_a_class_that_has_no_certain_name(tmp_path: Path) -> None:
+    """All that take its place count then."""
+    source = f"{LOAD}class Runner:\n    def run(self, fn, s):\n        return s\nRunner = made(Runner)\n{NOW}"
+    a = source_analysis(tmp_path, f"{source}def use(r: Runner):\n    r.run(load, 1)\n")
+    assert codes(a) == ["CV022"]
+    assert "`app.m.Now.run`" in a.entries[0].message
+
+
+@pytest.mark.parametrize("call", ["Runner().run(load, 1)", "Runner.run(Runner(), load, 1)", "Now(1).same(load)"])
+def test_a_method_whose_class_is_certain(tmp_path: Path, call: str) -> None:
+    """Of an object that is made there, or for ``super()``, no other class counts."""
+    runner = "class Runner:\n    def run(self, fn, s):\n        return s\n"
+    own = f"{NOW}    def same(self, fn):\n        return super().run(fn, 1)\n"
+    a = source_analysis(tmp_path, f"{LOAD}{runner}{own}def use():\n    {call}\n")
+    assert codes(a) == []
 
 
 # -- spies -----------------------------------------------------------------------------------------------------

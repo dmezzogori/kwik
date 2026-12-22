@@ -2,13 +2,14 @@
 What is done with a function that is named and not called.
 
 Once the function is a coroutine, it matters who calls it from there. That can be read when it takes the place of
-another function in a test, when a function of the project gets it, and when it is kept in a table that code in sight
-calls it from. What a library does with it is not known here; ``contexts`` has a list.
+another function in a test, when a function of the project gets it, and when it is kept in a table or an object that
+code in sight calls it from (``tables``). What a library does with it is not known here; ``contexts`` has a list.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -16,15 +17,14 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
-from kwik_migrate.convert.scopes import Assigned, Derived
-from kwik_migrate.convert.sites import TABLES
-from kwik_migrate.convert.wrappers import calls_of, without_await
+from kwik_migrate.convert.tables import Tables, parameter_of
+from kwik_migrate.convert.wrappers import calls_function, calls_of, without_await
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Sequence
 
     from kwik_migrate.convert.calls import CallGraph, ValueReference
-    from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
+    from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import SymbolIndex
 
@@ -47,6 +47,22 @@ class Given:
     handling: Handling
 
 
+@dataclass(frozen=True)
+class Kept:
+    """
+    What is done with a function that is kept in a table, an object or a variable.
+
+    ``awaited``: each call of it from there is awaited, or its function asks whether it has a coroutine function.
+    ``called``: the call at ``site`` is not. ``given``: they are, and it also goes to code that is not in sight at
+    ``node``, in the code of ``scope``. ``alone``: no call of it is in sight.
+    """
+
+    handling: Literal["awaited", "called", "given", "alone"]
+    site: Site[libcst.Call] | None = None
+    scope: Scope | None = None
+    node: libcst.BaseExpression | None = None
+
+
 class References:
     """Reads what the functions that are named are used for."""
 
@@ -55,7 +71,7 @@ class References:
         self._symbols = symbols
         self._graph = graph
         self._handled: dict[tuple[RawFunction, str], Handling] = {}
-        self._variables: dict[libcst.BaseExpression, list[tuple[Scope, str]]] | None = None
+        self._others: dict[tuple[str, str | None], list[RawFunction]] = {}
 
     def _scope(self, reference: ValueReference) -> Scope:
         return self._symbols.scope_named(reference.holder, reference.module)
@@ -118,16 +134,57 @@ class References:
     # -- given to a function of the project ----------------------------------------------------------------------
 
     def given_to(self, reference: ValueReference) -> Given | None:
-        """Return the function of the project that is given one, also inside ``partial``; None for anything else."""
+        """
+        Return the function of the project that is given one, also inside ``partial``; None for anything else.
+
+        Of a method and those that take its place, it is the one that leaves the most to do.
+        """
         scope, node, call = self._scope(reference), reference.node, reference.call
         while call is not None and self._symbols.resolve(call.func, scope) == names.PARTIAL:
             node, call = call, self._graph.code.receivers.get(call)
-        found = () if call is None else self._symbols.definitions_behind(call.func, scope)
-        if call is None or len(found) != 1:
-            return None
-        [receiver] = found
-        parameter = _parameter_of(receiver, call, node)
-        return Given(receiver.name, "unknown" if parameter is None else self._handling(receiver, parameter))
+        return None if call is None else self._given(call, node, scope)
+
+    def _given(self, call: libcst.Call, node: libcst.BaseExpression, scope: Scope) -> Given | None:
+        """Return what the function of the project that ``call`` runs does with ``node``, one of its arguments."""
+        found = []
+        for receiver in self._receivers(call.func, scope):
+            parameter = parameter_of(receiver, call, node, is_bound=self._is_bound(receiver, call.func, scope))
+            handling = "unknown" if parameter is None else self._handling(receiver, parameter)
+            found.append(Given(receiver.name, handling))
+        return min(found, key=lambda given: FIRST.index(given.handling)) if found else None
+
+    def _receivers(self, func: libcst.BaseExpression, scope: Scope) -> Sequence[RawFunction]:
+        """Return the function that is called, with those that the class of the object may have in its place."""
+        symbols, found = self._symbols, self._symbols.definitions_behind(func, scope)
+        if len(found) != 1:
+            return ()  # which of its definitions runs is not known
+        if not isinstance(func, libcst.Attribute):
+            return found if found[0].scope.owner is None else ()  # a method under another name has its object already
+        holder = func.value
+        if symbols.reads_class(holder, scope) or symbols.origins.value(holder, scope).given is not None:
+            return found  # for a class, ``super()`` and an object that is made in sight, no other class counts
+        return [*found, *self._in_place_of(found[0], symbols.type_of(holder, scope))]
+
+    def _in_place_of(self, method: RawFunction, cls: str | None) -> list[RawFunction]:
+        """Return the methods that an object known to be a ``cls`` may have in the place of ``method``."""
+        if (method.name, cls) not in self._others:
+            symbols, others = self._symbols, self._graph.overrides.get(method.name, ())
+            own = {symbols.find_method(one, method.node.name.value) for one in symbols.family(cls or "")}
+            kept = others if None in own else [name for name in others if name in own]
+            found = [raw for name in kept for raw in symbols.definitions_of(name, rebound=True)]
+            self._others[method.name, cls] = found
+        return self._others[method.name, cls]
+
+    def _is_bound(self, function: RawFunction, func: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether Python passes the object of a method, or its class."""
+        if function.scope.owner is None or not isinstance(func, libcst.Attribute):
+            return False
+        is_read = self._symbols.reads_class(func.value, scope) and self._symbols.super_class(func.value, scope) is None
+        return function.scope.receiver != "instance" or not is_read
+
+    def _only_awaits(self, call: libcst.Call, node: libcst.BaseExpression, scope: Scope) -> bool:
+        given = self._given(call, node, scope)
+        return given is not None and given.handling == "awaited"
 
     def _handling(self, function: RawFunction, parameter: str) -> Handling:
         key = (function, parameter)
@@ -137,133 +194,76 @@ class References:
         return self._handled[key]
 
     def _read_handling(self, function: RawFunction, parameter: str) -> Handling:
-        """Return what a function does with the function that it gets as ``parameter``."""
-        symbols, scope = self._symbols, function.scope
-        decorators = symbols.function_of[scope].decorators
-        if not all(is_transparent(decorator, symbols) for decorator in decorators):
+        """Return what a function does with the function that it gets as ``parameter``, also under other names."""
+        decorators = self._symbols.function_of[function.scope].decorators
+        if not all(is_transparent(decorator, self._symbols) for decorator in decorators) or self._is_stub(function):
             return "unknown"
-        uses = _Uses(parameter)
-        function.node.body.visit(uses)
-        if uses.is_open or uses.is_in_closure:
-            return "unknown"
-        calls = calls_of(function, parameter)
-        lost = without_await(function, parameter, symbols)
-        found: set[Handling] = {"called"} if lost else set()
-        for call, node in uses.given:
-            name = symbols.resolve(call.func, scope) or ""
-            method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
-            if name in names.ASKS_FOR_COROUTINE:
-                if len(lost) < len(calls):
+        found: set[Handling] = {"awaited"}
+        named, seen = [parameter], {parameter}
+        while named:
+            name = named.pop()
+            uses = _Uses(name, function.scope)
+            function.node.body.visit(uses)
+            if uses.is_open or uses.is_in_closure:
+                return "unknown"
+            named += uses.others - seen
+            seen |= uses.others
+            lost = [call for call in without_await(function, name, self._symbols) if call not in uses.in_lambda]
+            found |= {"called"} if lost else set()
+            for call, node in uses.given:
+                if self._symbols.resolve(call.func, function.scope) not in names.ASKS_FOR_COROUTINE:
+                    found.add(self._handling_of(call, node, function.scope))
+                elif len(lost) < len(calls_of(function, name)):
                     return "awaited"  # there is another way for one that is none
-            elif name in names.THREAD_OFFLOADS | names.THREAD_CONSUMERS or method in names.THREAD_CONSUMER_METHODS:
-                found.add("threaded")
-            elif name in names.SYNC_CONSUMERS or method in names.SYNC_CONSUMER_METHODS:
-                found.add("called")
-            elif name not in names.ONLY_READ:
-                definitions = symbols.definitions_behind(call.func, scope)
-                inner = _parameter_of(definitions[0], call, node) if len(definitions) == 1 else None
-                found.add("unknown" if inner is None else self._handling(definitions[0], inner))
-        return next(handling for handling in FIRST if handling in {*found, "awaited"})
+        return next(handling for handling in FIRST if handling in found)
 
-    # -- kept in a table -----------------------------------------------------------------------------------------
+    def _handling_of(self, call: libcst.Call, node: libcst.BaseExpression, scope: Scope) -> Handling:
+        """Return what a call does with a function that is one of its arguments."""
+        name = self._symbols.resolve(call.func, scope) or ""
+        method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
+        if name in names.THREAD_OFFLOADS | names.THREAD_CONSUMERS or method in names.THREAD_CONSUMER_METHODS:
+            return "threaded"
+        if name in names.SYNC_CONSUMERS or method in names.SYNC_CONSUMER_METHODS:
+            return "called"
+        given = None if name in names.ONLY_READ else self._given(call, node, scope)
+        return "awaited" if name in names.ONLY_READ else "unknown" if given is None else given.handling
 
-    def places(self, table: libcst.BaseExpression) -> list[Site[libcst.Call]]:
-        """Return the calls of what is in a table, through the variables or the attribute that has it."""
-        holders = self._holders().get(table, [])
-        return [
-            site
-            for site in (self._graph.code.calls if holders else ())
-            if not site.is_quoted and self._is_item(site.node.func, site.scope, holders, set())
-        ]
-
-    def are_awaited(self, table: libcst.BaseExpression) -> bool:
-        """
-        Tell whether the code that calls what is in a table awaits it.
-
-        That is so for each place, unless the function around it asks whether it has a coroutine function.
-        """
-        holders = self._holders().get(table, [])
-        places = self.places(table)
-        awaited = self._graph.code.awaited
-        asking = {
-            site.caller
-            for site in self._graph.code.calls
-            if self._symbols.resolve(site.node.func, site.scope) in names.ASKS_FOR_COROUTINE
-            if any(self._is_item(arg.value, site.scope, holders, set()) for arg in site.node.args)
-        }
-        in_way = {site.caller for site in places if site.node in awaited} & asking
-        return bool(places) and all(site.node in awaited or site.caller in in_way for site in places)
-
-    def _holders(self) -> Mapping[libcst.BaseExpression, list[tuple[Scope, str]]]:
-        """Return the variables of the project that have a table, by the table, each with the scope that binds it."""
-        if self._variables is None:
-            self._variables = {}
-            symbols = self._symbols
-            scopes = [*symbols.module_scopes.values(), *(info.scope for info in symbols.classes.values())]
-            bound = [
-                (scope, name, binding)
-                for scope in (*scopes, *symbols.function_of)
-                for name, bindings in scope.bindings.items()
-                for binding in bindings
-            ]
-            bound += [
-                (info.scope, name, binding)
-                for cls, info in symbols.classes.items()
-                for name in symbols.written_attributes(cls)
-                for binding, _ in symbols.attribute_bindings(cls, name)
-            ]
-            for scope, name, binding in bound:
-                for table in _tables_in(binding.value) if isinstance(binding, Assigned) and binding.value else ():
-                    self._variables.setdefault(table, []).append((scope, name))
-        return self._variables
-
-    def _is_table(
-        self, node: libcst.BaseExpression, scope: Scope, holders: list[tuple[Scope, str]], seen: set[object]
-    ) -> bool:
-        """Tell whether an expression is one of the variables that have the table, or another name of one."""
-        symbols, key = self._symbols, ("table", node, scope)
-        if key in seen:
+    def _is_stub(self, function: RawFunction) -> bool:
+        """Tell whether a method is only there for others to take its place."""
+        if function.enclosing.kind != "class":
             return False
-        seen.add(key)
-        if symbols.resolve(node, scope) in {f"{at.name}.{name}" for at, name in holders if at.kind != "function"}:
-            return True
-        if isinstance(node, libcst.Name):
-            binder, bindings = symbols.possible_bindings(node.value, scope)
-            named = [
-                b for b in bindings if isinstance(b, Assigned) and isinstance(b.value, libcst.Name | libcst.Attribute)
-            ]
-            return (binder, node.value) in holders or any(
-                self._is_table(b.value, b.scope, holders, seen) for b in named if b.value is not None
-            )
-        if isinstance(node, libcst.Attribute) and (cls := symbols.type_of(node.value, scope)) is not None:
-            return any(at.name in symbols.order_behind(cls) and name == node.attr.value for at, name in holders)
-        return False
+        decorators = self._symbols.function_of[function.scope].decorators
+        is_abstract = names.ABSTRACT in decorators or self._symbols.is_protocol(function.enclosing.name)
+        lines = [line for block in function.node.body.body for line in getattr(block, "body", [block])]
+        return is_abstract or all(map(_does_nothing, lines))
 
-    def _is_item(
-        self, node: libcst.BaseExpression, scope: Scope, holders: list[tuple[Scope, str]], seen: set[object]
-    ) -> bool:
-        """Tell whether an expression gives something out of the table."""
-        if (node, scope) in seen:
-            return False
-        seen.add((node, scope))
+    # -- kept in a table or an object ------------------------------------------------------------------------------
 
-        def is_item(inner: libcst.BaseExpression, at: Scope = scope) -> bool:
-            return self._is_item(inner, at, holders, seen)
+    @cached_property
+    def tables(self) -> Tables:
+        """What the tables and objects of the project are used for."""
+        return Tables(self._symbols, self._graph, self._only_awaits)
 
-        def is_part(inner: libcst.BaseExpression, at: Scope = scope) -> bool:
-            return self._is_table(inner, at, holders, seen) or is_item(inner, at)
+    def kept(self, reference: ValueReference, is_run: Callable[[Site[libcst.Call]], bool]) -> Kept:
+        """
+        Return what is done with a function where the source keeps it.
 
-        match node:
-            case libcst.Subscript(value=inner):
-                return is_part(inner)
-            case libcst.Attribute(value=inner):
-                return is_item(inner)
-            case libcst.Call(func=libcst.Attribute(value=inner)):  # ``table.get(name)``
-                return is_part(inner)
-            case libcst.Name(value=name):
-                _, bindings = self._symbols.possible_bindings(name, scope)
-                return any(_gives(binding, is_item, is_part) for binding in bindings)
-        return False
+        ``is_run`` tells whether a call is awaited, or its coroutine given to something that runs it. One that is not
+        may be the way for a plain function, where its own function asks and awaits another one.
+        """
+        sites = self.tables.calls_of(reference.node)
+        in_way = {site.caller for site in sites if is_run(site)} & self.tables.asked_by(reference.node)
+        lost = [site for site in sites if not is_run(site) and site.caller not in in_way]
+        if lost:
+            return Kept("called", min(lost, key=self._place))
+        if not sites:
+            return Kept("alone")
+        gone = self.tables.given_away(reference.node)
+        return Kept("awaited") if gone is None else Kept("given", scope=gone[0], node=gone[1])
+
+    def _place(self, site: Site[libcst.Call]) -> tuple[str, int, int]:
+        span = self._symbols.span_of(site.module, site.node)
+        return site.module, span.line, span.column
 
 
 def _keyword(call: libcst.Call, node: libcst.BaseExpression) -> str | None:
@@ -271,68 +271,35 @@ def _keyword(call: libcst.Call, node: libcst.BaseExpression) -> str | None:
     return next((arg.keyword.value for arg in call.args if arg.value is node and arg.keyword is not None), None)
 
 
-def _gives(
-    binding: Binding,
-    is_item: Callable[[libcst.BaseExpression, Scope], bool],
-    is_part: Callable[[libcst.BaseExpression, Scope], bool],
-) -> bool:
-    """Tell whether a binding gives a name something out of a table, or out of a part of one."""
-    match binding:
-        case Assigned(value=value, scope=scope) if value is not None:
-            return is_item(value, scope)
-        case Derived(source=source, scope=scope):
-            inner = source
-            if isinstance(source, libcst.Call) and isinstance(source.func, libcst.Attribute) and not source.args:
-                inner = source.func.value  # ``table.items()``
-            return is_part(inner, scope)
+def _does_nothing(line: libcst.CSTNode) -> bool:
+    """Tell whether a statement is ``...``, ``pass``, a docstring or ``raise NotImplementedError``."""
+    match line:
+        case libcst.Pass() | libcst.Expr(value=libcst.Ellipsis() | libcst.SimpleString() | libcst.ConcatenatedString()):
+            return True
+        case libcst.Raise(exc=libcst.Name(value=name) | libcst.Call(func=libcst.Name(value=name))):
+            return name == "NotImplementedError"
     return False
 
 
-def _parameter_of(function: RawFunction, call: libcst.Call, node: libcst.BaseExpression) -> str | None:
-    """Return the parameter of a function that a call gives ``node``, None when that is not certain."""
-    named = [param.name.value for kind, param in function.parameters if not kind.startswith("var_")]
-    for place, arg in enumerate(call.args):
-        if arg.star:
-            return None
-        if arg.value is node:
-            if arg.keyword is not None:
-                return arg.keyword.value if arg.keyword.value in named else None
-            is_method = function.scope.owner is not None and isinstance(call.func, libcst.Attribute)
-            by_place = [param.name.value for kind, param in function.parameters if kind.startswith("positional")]
-            return next(iter(by_place[place + is_method :]), None)
-    return None
-
-
-def _tables_in(node: libcst.CSTNode) -> list[libcst.BaseExpression]:
-    tables = _Tables()
-    node.visit(tables)
-    return tables.found
-
-
-class _Tables(libcst.CSTVisitor):
-    """Collects the outermost containers that are written out in an expression."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.found: list[libcst.BaseExpression] = []
-
-    def on_visit(self, node: libcst.CSTNode) -> bool:
-        if isinstance(node, TABLES):
-            self.found.append(node)  # type: ignore[arg-type]
-            return False
-        return True
-
-
 class _Uses(libcst.CSTVisitor):
-    """Collects what a function does with a parameter besides calling it."""
+    """
+    Collects what a function does with a function that has a name in it, besides calling it.
 
-    def __init__(self, parameter: str) -> None:
+    ``partial(function, ...)`` and a lambda that returns a call of it stand for the function.
+    """
+
+    def __init__(self, name: str, scope: Scope) -> None:
         super().__init__()
         self.given: list[tuple[libcst.Call, libcst.BaseExpression]] = []
+        self.others: set[str] = set()
+        """The other names that it gets."""
+        self.in_lambda: set[libcst.CSTNode] = set()
+        """The calls of it in such a lambda, which are made by what gets the lambda."""
         self.is_open = False
         """It is returned, kept, bound again or used in some other way."""
         self.is_in_closure = False
-        self._parameter = parameter
+        self._name = name
+        self._scope = scope
         self._settled: set[libcst.CSTNode] = set()
         self._depth = 0
 
@@ -342,28 +309,62 @@ class _Uses(libcst.CSTVisitor):
     def leave_FunctionDef(self, original_node: libcst.FunctionDef) -> None:  # noqa: ARG002
         self._depth -= 1
 
-    def visit_Lambda(self, node: libcst.Lambda) -> None:  # noqa: ARG002
-        self._depth += 1
+    def visit_Lambda(self, node: libcst.Lambda) -> None:
+        self._depth += node not in self._settled
 
-    def leave_Lambda(self, original_node: libcst.Lambda) -> None:  # noqa: ARG002
-        self._depth -= 1
+    def leave_Lambda(self, original_node: libcst.Lambda) -> None:
+        self._depth -= original_node not in self._settled
+
+    def _settle(self, node: libcst.BaseExpression) -> None:
+        """Take a callee for read, down to the name in it."""
+        self._settled.add(node)
+        match node:
+            case libcst.Attribute(value=inner) | libcst.Call(args=[libcst.Arg(value=inner), *_]):
+                self._settle(inner)
+
+    def _stands_for_it(self, node: libcst.BaseExpression) -> bool:
+        """Tell whether an expression is the function or stands for it, and take it for read then."""
+        if isinstance(node, libcst.Lambda) and isinstance(node.body, libcst.Call):
+            is_it = calls_function(node.body.func, self._name)
+            if is_it:
+                self._settled.add(node)
+                self.in_lambda.add(node.body)
+            return is_it
+        is_it = calls_function(node, self._name)
+        if is_it:
+            self._settle(node)
+        return is_it
 
     def visit_Call(self, node: libcst.Call) -> None:
-        self._settled.add(node.func)
-        for arg in node.args:
-            if isinstance(arg.value, libcst.Name) and arg.value.value == self._parameter:
+        if calls_function(node.func, self._name):
+            self._settle(node.func)
+        for place, arg in enumerate(node.args):
+            is_taken = node in self._settled and place == 0  # ``partial(function)`` that stands for it
+            if not is_taken and not calls_function(node, self._name) and self._stands_for_it(arg.value):
                 self.given.append((node, arg.value))
-                self._settled.add(arg.value)
             if arg.keyword is not None:
                 self._settled.add(arg.keyword)
 
+    def visit_Assign(self, node: libcst.Assign) -> None:
+        match node.targets:
+            case [libcst.AssignTarget(target=libcst.Name(value=name) as target)]:
+                is_own = name == self._name
+                is_single = len(self._scope.bindings.get(name, ())) == 1
+                if is_own and is_single:
+                    self._settled.add(target)  # where it gets the function
+                elif self._depth == 0 and (is_own or is_single) and self._stands_for_it(node.value):
+                    self._settled.add(target)
+                    self.others |= set() if is_own else {name}
+
     def visit_Attribute(self, node: libcst.Attribute) -> None:
-        self._settled |= {node.value, node.attr}
+        self._settled.add(node.attr)
+        if node.attr.value != "__call__":
+            self._settled.add(node.value)
 
     def visit_Comparison(self, node: libcst.Comparison) -> None:
         self._settled |= {node.left, *(target.comparator for target in node.comparisons)}
 
     def visit_Name(self, node: libcst.Name) -> None:
-        if node.value == self._parameter:
+        if node.value == self._name:
             self.is_in_closure = self.is_in_closure or self._depth > 0
             self.is_open = self.is_open or node not in self._settled

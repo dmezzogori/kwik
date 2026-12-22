@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.fixpoint import Solution
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.origins import Given
+    from kwik_migrate.convert.references import Kept
     from kwik_migrate.convert.roots import Roots
     from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
@@ -301,6 +302,8 @@ class _Outcome:
         self.offloaded: dict[CallSite, str] = {}
         self.blocked: dict[tuple[CallSite, str], tuple[Blocked, Key]] = {}
         """With each, what stands for its finding: all that have the same key are covered by one entry."""
+        self.covered: set[CallSite] = set()
+        """The calls that are awaited or run, or have a finding, before it is asked what is kept in tables."""
         self.causes: dict[CallSite, tuple[Blocked, Key]] = {}
         """The factories that stay sync, with their findings."""
         self.managers = self._find_managers()
@@ -497,12 +500,17 @@ class _Outcome:
 
     # -- uses --------------------------------------------------------------------------------------------------
 
-    def place_calls(self) -> None:
-        """Decide for each call and each reference that may lead to a converted function what becomes of it."""
+    def place_calls(self, *, with_values: bool = True) -> None:
+        """
+        Decide for each call and each reference that may lead to a converted function what becomes of it.
+
+        Without ``with_values``, what is only named there is left out: such a finding is about the function, and not
+        about the code that names it.
+        """
         self.place_uses()
         self.place_edges()
         self.place_wrappers()
-        self.place_references()
+        self.place_references(with_values=with_values)
         self.place_fakes()
 
     def place_uses(self) -> None:
@@ -867,13 +875,16 @@ class _Outcome:
                     reason = findings.READ_BY_WRAPPER if info.is_generator else findings.DECORATED
                     self._place_around(site, function, name, reason, fix)
 
-    def place_references(self) -> None:
+    def place_references(self, *, with_values: bool) -> None:
         """Record the converted functions that are passed on or kept in a table, where nothing says who calls them."""
         facts = self.facts
         in_threads = {(edge.node, edge.callee) for edge in facts.graph.edges if edge.kind in {"thread", "run_sync"}}
         called = self._called_families()
         given = set(facts.more.values())
         seen: set[str] = set()
+        """Those with a finding, which has to be the only one that says that nothing calls the function."""
+        kept: set[str] = set()
+        self.covered = {*self.awaited, *self.run, *(site for site, _ in self.blocked)}
         for reference in facts.graph.references:
             function = reference.function
             if function not in self.converted or (reference.receiver, function) in in_threads:
@@ -881,15 +892,18 @@ class _Outcome:
             # A fixture gives its closure to the calls that are known.
             if (function in given and reference.use == "value") or self._place_passed(reference):
                 continue
-            if not self._is_unrooted(function):
+            if not with_values or not self._is_unrooted(function):
                 continue
-            if reference.table is not None:
-                seen.add(function)
-                self._place_in_table(reference, reference.table)
+            is_reported = self._place_in_table(reference, reference.table) if reference.table else None
+            if reference.table is None:
+                is_reported = self._place_in_object(reference)
+            if is_reported is not None:
+                kept.add(function)
+                seen |= {function} if is_reported else set()
             elif not self._place_received(reference) and function not in seen:
                 seen.add(function)
                 self._place_value(reference, is_called=facts.families.of(function)[0] in called)
-        for name in sorted(self.converted - seen):
+        for name in sorted(self.converted - seen - kept) if with_values else ():
             self._place_decorated(name, called)
 
     def _place_value(self, reference: ValueReference, *, is_called: bool) -> None:
@@ -900,18 +914,53 @@ class _Outcome:
         fix = findings.AWAIT_CLOSURE.format(holder) if is_given else None
         self._record(Blocked(_place_of(reference), function, holder, code, reason, fix=fix), ("value", function))
 
-    def _place_in_table(self, reference: ValueReference, table: libcst.BaseExpression) -> None:
-        """Record a function in a table, unless what calls it from there awaits it: a table has one finding."""
-        facts, references = self.facts, self.facts.references
-        if references.are_awaited(table):
-            return
-        site = CallSite(reference.module, *astuple(facts.symbols.span_of(reference.module, table)))
-        places = references.places(table)
-        reason = findings.IN_TABLE_ALONE
-        if places:
-            reason = findings.CALLED_FROM_TABLE.format(places[0].caller, _at(facts, places[0]).line)
-        blocked = Blocked(_place_of(reference), reference.function, reference.holder, "CV022", reason)
-        self._record(blocked, ("table", site))
+    def _is_run(self, site: Site[libcst.Call]) -> bool:
+        """Tell whether a call is awaited or run by something, now or once converted, or has a finding of its own."""
+        facts = self.facts
+        is_run = site.node in facts.graph.code.awaited or site.node in facts.uses.run_by
+        return is_run or _at(facts, site) in self.covered
+
+    def _place_in_table(self, reference: ValueReference, table: libcst.BaseExpression) -> bool:
+        """
+        Record a function in a table, unless what calls it from there awaits it.
+
+        A table has one finding for all the functions of which the same is to be said. Return whether there is one.
+        """
+        if table in self.facts.graph.code.compared:
+            return False
+        kept = self.facts.references.kept(reference, self._is_run)
+        if kept.handling == "awaited":
+            return False
+        site = CallSite(reference.module, *astuple(self.facts.symbols.span_of(reference.module, table)))
+        code, reason = self._why_kept(kept, findings.CALLED_FROM_TABLE, findings.GIVEN_FROM_TABLE)
+        blocked = Blocked(_place_of(reference), reference.function, reference.holder, code, reason)
+        self._record(blocked, ("table", (site, code, reason)))
+        return True
+
+    def _place_in_object(self, reference: ValueReference) -> bool | None:
+        """
+        Record a function that an object has as an attribute, or that has another name, by the calls from there.
+
+        Return whether there is a finding, and None when no such calls are in sight.
+        """
+        kept = self.facts.references.kept(reference, self._is_run)
+        # What else is done with another name of a function is found where that is.
+        is_right = kept.handling == "awaited" or (kept.handling == "given" and reference.use != "argument")
+        if kept.handling == "alone" or is_right:
+            return False if is_right else None
+        code, reason = self._why_kept(kept, findings.CALLED_FROM_OBJECT, findings.GIVEN_FROM_OBJECT)
+        site, fix = _place_of(reference), findings.AWAIT_ATTRIBUTE
+        self._record(Blocked(site, reference.function, reference.holder, code, reason, fix=fix), ("value", site))
+        return True
+
+    def _why_kept(self, kept: Kept, called: str, given: str) -> tuple[str, str]:
+        """Return the code and the reason of a finding for a function that a table or an object has."""
+        if kept.site is not None:
+            return "CV022", called.format(kept.site.caller, _at(self.facts, kept.site).line)
+        if kept.scope is None or kept.node is None:
+            return "CV022", findings.IN_TABLE_ALONE
+        line = self.facts.symbols.span_of(kept.scope.module, kept.node).line
+        return "CV011", given.format(kept.scope.name, line)
 
     def _place_received(self, reference: ValueReference) -> bool:
         """
@@ -1204,7 +1253,7 @@ class _Outcome:
         before.converted = self.converted | self.facts.asynchronous
         before.awaited, before.entered, before.run, before.loops, before.offloaded = {}, {}, {}, {}, {}
         before.blocked = {}
-        before.place_calls()
+        before.place_calls(with_values=False)
         return before._to_edit()  # noqa: SLF001
 
 

@@ -15,6 +15,8 @@ from kwik_migrate.convert.scopes import bound_names, parameters_of
 from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.symbols import SymbolIndex
 
@@ -80,6 +82,10 @@ class Code:
     """For each call that is an argument of another one, that other call."""
     bound: set[libcst.CSTNode] = field(default_factory=set)
     """The names in a lambda or comprehension that it binds itself, whatever the scope around it binds them to."""
+    loops: dict[libcst.Name, libcst.BaseExpression] = field(default_factory=dict)
+    """For each name in a loop or comprehension that binds it, what that one goes over: the innermost, if several do."""
+    compared: set[libcst.BaseExpression] = field(default_factory=set)
+    """The containers that are written out in a comparison."""
     awaited: set[libcst.CSTNode] = field(default_factory=set)
     """What is awaited, or entered with ``async with``, already."""
     awaited_names: list[tuple[libcst.Name, Scope]] = field(default_factory=list)
@@ -140,6 +146,8 @@ class _Collector(libcst.CSTVisitor):
         self.called: set[libcst.CSTNode] = set()
         self.within: tuple[libcst.BaseExpression, ...] = ()
         self.bound: frozenset[str] = frozenset()
+        self.loops: dict[str, libcst.BaseExpression] = {}
+        """What the loops around the code go over, by the names they bind."""
         self.is_target = False
         self.annotation_depth = 0
         self.table: libcst.BaseExpression | None = None
@@ -245,6 +253,10 @@ class _Collector(libcst.CSTVisitor):
     def visit_Expr(self, node: libcst.Expr) -> None:
         self.code.statements.add(node.value)
 
+    def visit_Comparison(self, node: libcst.Comparison) -> None:
+        sides = [node.left, *(target.comparator for target in node.comparisons)]
+        self.code.compared.update(side for side in sides if isinstance(side, TABLES))
+
     def visit_Await(self, node: libcst.Await) -> None:
         self.code.awaited.add(node.expression)
         if isinstance(node.expression, libcst.Name):
@@ -322,6 +334,19 @@ class _Collector(libcst.CSTVisitor):
     def visit_Name(self, node: libcst.Name) -> None:
         if node.value in self.bound:
             self.code.bound.add(node)
+        if node.value in self.loops:
+            self.code.loops[node] = self.loops[node.value]
+
+    def visit_For(self, node: libcst.For) -> bool:
+        node.target.visit(self)
+        node.iter.visit(self)
+        outer = self.loops
+        self.loops = outer | dict.fromkeys((name.value for name in bound_names(node.target)), node.iter)
+        node.body.visit(self)
+        self.loops = outer
+        if node.orelse is not None:
+            node.orelse.visit(self)
+        return False
 
     def visit_Lambda(self, node: libcst.Lambda) -> bool:
         parameters = [param for _, param in parameters_of(node.params)]
@@ -329,7 +354,8 @@ class _Collector(libcst.CSTVisitor):
             if param.default is not None:
                 self._refer(param.default)
                 param.default.visit(self)
-        self._visit_within(node, {param.name.value for param in parameters}, [node.body])
+        bound = {param.name.value for param in parameters}
+        self._visit_within(node, dict.fromkeys(bound), [node.body])
         return False
 
     def visit_GeneratorExp(self, node: libcst.GeneratorExp) -> bool:
@@ -353,22 +379,24 @@ class _Collector(libcst.CSTVisitor):
             loops.append(inner)
         loops[0].iter.visit(self)
         rest = [part for loop in loops for part in (loop.target, *loop.ifs)]
-        names = {name.value for loop in loops for name in bound_names(loop.target)}
+        names = {name.value: loop.iter for loop in loops for name in bound_names(loop.target)}
         self._visit_within(node, names, values, *others, *rest, *(loop.iter for loop in loops[1:]))
         return False
 
     def _visit_within(
         self,
         node: libcst.BaseExpression,
-        names: set[str],
+        names: Mapping[str, libcst.BaseExpression | None],
         values: list[libcst.BaseExpression],
         *others: libcst.CSTNode,
     ) -> None:
-        """Visit what is inside a lambda or comprehension, which binds ``names`` and gives ``values``."""
-        outer = self.within, self.bound
-        self.within, self.bound = (*self.within, node), self.bound | names
+        """Visit what is inside a lambda or comprehension, which gives ``values`` and binds ``names`` in its loops."""
+        outer = self.within, self.bound, self.loops
+        self.within, self.bound = (*self.within, node), self.bound | names.keys()
+        kept = {name: source for name, source in self.loops.items() if name not in names}
+        self.loops = kept | {name: source for name, source in names.items() if source is not None}
         for value in values:
             self._refer(value)
         for part in (*values, *others):
             part.visit(self)
-        self.within, self.bound = outer
+        self.within, self.bound, self.loops = outer

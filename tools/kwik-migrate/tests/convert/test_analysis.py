@@ -15,7 +15,7 @@ from kwik_migrate.convert.tasks import Task
 from tests.conftest import write
 
 from .conftest import FIXTURES, analyse_, analyse_backwards, check_invariants, last_call, project
-from .rewriting import assert_nothing_left, copy_converted
+from .rewriting import assert_nothing_left, converted_sources, copy_converted
 from .snippets import HEADER, KWIK, LOAD, READ, ROUTE, awaited, blocked, codes, names, source_analysis, text_at
 
 
@@ -188,6 +188,15 @@ def test_asyncio_run_below_async_code(tmp_path: Path) -> None:
     a = source_analysis(tmp_path, f"{fetch}{ROUTE}get()\n    {KWIK}\n")
     assert names(a) == {"get", "route"}
     assert [text_at(a, site) for site in a.loop_sites] == ["asyncio.run(fetch())"]
+
+
+def test_the_imports_of_a_converted_module(tmp_path: Path) -> None:
+    """They come after those of ``__future__``, whatever is before these, or the module could not be compiled."""
+    for start in ("# a comment\n", '"""A docstring."""\n\n# a comment\n', ""):
+        source = f"{start}from __future__ import annotations\n{HEADER}{READ}{ROUTE}read(session)\n"
+        write(tmp_path / "pyproject.toml", "")
+        [code] = converted_sources(analyse_(tmp_path, project(tmp_path, {"src/app/m.py": source}))).values()
+        compile(code, "m.py", "exec")
 
 
 def test_code_that_is_async_already(tmp_path: Path) -> None:

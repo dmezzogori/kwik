@@ -307,6 +307,11 @@ SYNC_MAKERS = (SESSION, SESSIONMAKER)
 MODELS = ("pydantic.BaseModel", "pydantic.main.BaseModel")
 """The classes whose objects check what their attributes are given."""
 DATACLASS = "dataclasses.dataclass"
+HARMLESS_OPTIONS = frozenset({"eq", "frozen", "match_args", "order", "repr", "slots", "unsafe_hash", "weakref_slot"})
+"""The options of a dataclass that change nothing of what its constructor takes."""
+NAMED_TUPLE = "typing.NamedTuple"
+PYTEST_PARAM = "pytest.param"
+"""What stands for the values of a parametrized test, with other things that are said of them."""
 NO_FIELDS = frozenset({"typing.ClassVar", "typing_extensions.ClassVar", "dataclasses.InitVar", "dataclasses.KW_ONLY"})
 """The annotations in the body of a dataclass that change what its constructor takes."""
 
@@ -327,6 +332,7 @@ EVENT_QUERIES = frozenset({"sqlalchemy.event.contains", "sqlalchemy.event.remove
 """The functions that only look a handler up, and never call it."""
 CONTEXT_MANAGER = "contextlib.contextmanager"
 ASYNC_CONTEXT_MANAGER = "contextlib.asynccontextmanager"
+ABSTRACT = "abc.abstractmethod"
 
 CACHES = frozenset({"functools.lru_cache", "functools.cache", "cachetools.cached"})
 """The decorators that keep what a function gives: a coroutine can only be awaited once."""
@@ -354,7 +360,16 @@ SAME_ITEMS = {
     "builtins.filter": 1,
 }
 """The functions that give the items of one of their arguments, with its position."""
-JOINED_ITEMS = frozenset({"builtins.enumerate", "builtins.zip"})
+ENUMERATE = "builtins.enumerate"
+MAKES_TABLE = frozenset(
+    {
+        *(f"builtins.{name}" for name in ("dict", "list", "tuple", "set", "frozenset")),
+        *(f"collections.{name}" for name in ("OrderedDict", "defaultdict", "deque")),
+        "types.MappingProxyType",
+    }
+)
+"""What makes a table with the items of a container, and with its named arguments."""
+JOINED_ITEMS = frozenset({ENUMERATE, "builtins.zip"})
 """Those whose items are tuples of the items of their arguments."""
 CHAINED_ITEMS = "itertools.chain"
 ITEM_METHODS = frozenset({"get", "pop", "popleft", "setdefault"})
@@ -380,6 +395,12 @@ ONLY_READ = frozenset(
     }
 )
 """The functions that read something of a function they are given, and do not call it."""
+
+ONLY_LOOKED_AT = (ONLY_READ | ASKS_FOR_COROUTINE | {f"builtins.{name}" for name in ("bool", "len", "type")}) - {
+    "builtins.getattr",
+    "functools.update_wrapper",
+}
+"""Those that say something of a function or a table, or nothing, and give no part of it to anything."""
 
 CONTAINERS = frozenset(f"builtins.{name}" for name in ("dict", "list", "set", "tuple"))
 CONTAINER_METHODS = frozenset(
