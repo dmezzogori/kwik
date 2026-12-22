@@ -1,0 +1,341 @@
+"""Tests for the conversion of a module: awaits, functions, sessions and imports."""
+
+from pathlib import Path
+
+import pytest
+from kwik_migrate.convert.config import Config
+from kwik_migrate.convert.manifest import Manifest
+from kwik_migrate.convert.pipeline import convert
+
+from .conftest import convert_snippet
+from .snippets import convert_module
+
+HEADER = (
+    "from kwik.crud import crud_users\n"
+    "from app.crud import crud_books\n"
+    "from kwik.database import session_scope\n"
+    "from sqlalchemy.orm import Session\n"
+)
+CASES = [
+    (
+        "def list_books(ctx):\n    return crud_books.get_multi(context=ctx)\n",
+        "async def list_books(ctx):\n    return await crud_books.get_multi(context=ctx)\n",
+    ),
+    (
+        "def f(ctx):\n    return ctx.session.execute(stmt).scalars().all()\n",
+        "async def f(ctx):\n    return (await ctx.session.execute(stmt)).scalars().all()\n",
+    ),
+    (
+        "def f(ctx):\n    return crud_users.get(entity_id=1, context=ctx).name\n",
+        "async def f(ctx):\n    return (await crud_users.get(entity_id=1, context=ctx)).name\n",
+    ),
+    (
+        "def f(ctx):\n    return not crud_users.has_roles(user=u, roles=r, context=ctx)\n",
+        "async def f(ctx):\n    return not await crud_users.has_roles(user=u, roles=r, context=ctx)\n",
+    ),
+    (
+        "def f(ctx):\n    return ctx.session.get(A, 1) or default\n",
+        "async def f(ctx):\n    return (await ctx.session.get(A, 1)) or default\n",
+    ),
+    (
+        'def f(ctx):\n    return f"{crud_users.get(entity_id=1, context=ctx)}"\n',
+        'async def f(ctx):\n    return f"{(await crud_users.get(entity_id=1, context=ctx))}"\n',
+    ),
+    (
+        "def f(ctx):\n    return crud_books.get_multi(context=ctx)[1][0]\n",
+        "async def f(ctx):\n    return (await crud_books.get_multi(context=ctx))[1][0]\n",
+    ),
+    (
+        (
+            "def job(session: Session):\n    with session_scope(session=session, commit=True) as s:\n"
+            "        s.add(x)\n        s.flush()\n"
+        ),
+        (
+            "async def job(session: AsyncSession):\n"
+            "    async with async_session_scope(session=session, commit=True) as s:\n"
+            "        s.add(x)\n        await s.flush()\n"
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize(("body", "expected_body"), CASES)
+def test_rewrite(body: str, expected_body: str) -> None:
+    """Coroutines are awaited, with parentheses where the operators around need them, in an ``async def``."""
+    assert convert_snippet(HEADER, body).body == expected_body
+
+
+@pytest.mark.parametrize(("body", "expected_body"), CASES)
+def test_idempotent(body: str, expected_body: str) -> None:  # noqa: ARG001
+    """Converted code stays as it is."""
+    assert convert_snippet(HEADER, expected_body).body == expected_body
+
+
+def test_imports_updated() -> None:
+    """The names that the new code uses are imported."""
+    result = convert_snippet(HEADER, CASES[-1][0])
+    assert "async_session_scope" in result.header
+    assert "AsyncSession" in result.header
+
+
+def test_missing_added_param_reported() -> None:
+    """A call that lacks a parameter of 2.0 is reported."""
+    result = convert_snippet(
+        HEADER, "def f(ctx, u, p):\n    return crud_users.has_permissions(user=u, permissions=p)\n"
+    )
+    assert "CV023" in result.codes
+
+
+def test_pure_dependency_becomes_async_with_info(convert_basic: Path) -> None:
+    """A dependency that only computes runs in the event loop."""
+    result = convert(convert_basic, Config.load(convert_basic), Manifest.load())
+    path = convert_basic / "src/app/deps.py"
+    assert "async def page(skip: int = 0):" in result.sources[path]
+    assert [entry.code for entry in result.entries if entry.path == path] == ["CV001"]
+
+
+def test_dependency_reaching_sync_redis_stays_sync(convert_basic: Path) -> None:
+    """A dependency that blocks stays in the thread pool, where it does no harm."""
+    result = convert(convert_basic, Config.load(convert_basic), Manifest.load())
+    assert "\ndef quota(request):" in result.sources[convert_basic / "src/app/deps.py"]
+    assert [entry.code for entry in result.entries] == ["CV001"]
+
+
+USERS = "from kwik.crud import crud_users\n"
+GET = "crud_users.get(entity_id=1, context=ctx)"
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("return({get})", "return(await {get})"),
+        ("return not({get})", "return not(await {get})"),
+        ("return 1 if({get})else 2", "return 1 if(await {get})else 2"),
+        ("return(({get}))", "return((await {get}))"),
+        ("return(ctx).session.scalar(1)", "return(await (ctx).session.scalar(1))"),
+        ("return ctx and(ctx).session.scalar(1)", "return ctx and(await (ctx).session.scalar(1))"),
+        ("return 1 if x else(ctx).session.scalar(1)", "return 1 if x else(await (ctx).session.scalar(1))"),
+        ("return {get} + 1", "return (await {get}) + 1"),
+        ("return 2 ** {get}", "return 2 ** (await {get})"),
+        ("return 1 < {get} < 3", "return 1 < (await {get}) < 3"),
+        ("return x and {get}", "return x and (await {get})"),
+        ("return x in {get}", "return x in (await {get})"),
+        ("return -{get}", "return -await {get}"),
+        ("return {get}(1)", "return (await {get})(1)"),
+        ("return {get}[0]", "return (await {get})[0]"),
+        ("return x[{get}]", "return x[await {get}]"),
+        ("return x[{get}:{get}]", "return x[await {get}:await {get}]"),
+        ("return f'{{{get}!r:>{{{get}}}}}'", "return f'{{(await {get})!r:>{{(await {get})}}}}'"),
+        ("return f'{{{get}.name}}'", "return f'{{(await {get}).name}}'"),
+        ("print(*{get}, **{get})", "print(*await {get}, **await {get})"),
+        ("print({get}, sep={get})", "print(await {get}, sep=await {get})"),
+        ("return [*{get}], {{**{get}}}", "return [*await {get}], {{**await {get}}}"),
+        ("return [x for x in {get}]", "return [x for x in await {get}]"),
+        ("return sum(x for x in {get})", "return sum(x for x in await {get})"),
+        ("return [{get} for _ in x if {get}]", "return [await {get} for _ in x if await {get}]"),
+        ("return {get} if {get} else {get}", "return await {get} if await {get} else await {get}"),
+        ("return (y := {get})", "return (y := await {get})"),
+        ("return {get}, 1", "return await {get}, 1"),
+        ("yield {get}", "yield await {get}"),
+        ("x[{get}] = y = {get}", "x[await {get}] = y = await {get}"),
+        ("x += {get}", "x += await {get}"),
+        ("assert {get}, {get}", "assert await {get}, await {get}"),
+        ("raise {get} from {get}", "raise await {get} from await {get}"),
+        ("return (\n        {get}\n        .name\n    )", "return (\n        (await {get})\n        .name\n    )"),
+    ],
+)
+def test_where_an_await_stands(tmp_path: Path, line: str, expected: str) -> None:
+    """The ``await`` takes the call alone, and Python can read the line."""
+    route = "from fastapi import Depends\ndef used(x=Depends(f)): ...\n" if line.startswith("yield") else ""
+    source = f"{USERS}def f(ctx, x=0):\n    {line.format(get=GET)}\n{route}"
+    changed = f"{USERS}async def f(ctx, x=0):\n    {expected.format(get=GET)}\n{route}"
+    assert convert_module(tmp_path, source) == changed
+    compile(changed, "m", "exec")
+
+
+def test_a_call_of_two_coroutines(tmp_path: Path) -> None:
+    """The argument of a coroutine is awaited before it."""
+    source = f"{USERS}def g(ctx, x):\n    return {GET}\ndef f(ctx):\n    return g(ctx, g(ctx, 1))\n"
+    assert convert_module(tmp_path, source).endswith("async def f(ctx):\n    return await g(ctx, await g(ctx, 1))\n")
+
+
+FUNCTIONS = [
+    # one line, a method, a nested function, comments, blank lines and decorators
+    ("def f(ctx): return {get}\n", "async def f(ctx): return await {get}\n"),
+    ("def f(ctx): x = {get}; return x\n", "async def f(ctx): x = await {get}; return x\n"),
+    (
+        (
+            "class A:\n    # first\n\n    @staticmethod  # why\n    # more\n    def f(ctx):  # note\n"
+            '        """Doc."""\n\n        # here\n        return {get}  # end\n'
+        ),
+        (
+            "class A:\n    # first\n\n    @staticmethod  # why\n    # more\n    async def f(ctx):  # note\n"
+            '        """Doc."""\n\n        # here\n        return await {get}  # end\n'
+        ),
+    ),
+    (
+        "def f(ctx):\n    def g():\n        return {get}\n    def h(): ...\n    return g()\n",
+        "async def f(ctx):\n    async def g():\n        return await {get}\n    def h(): ...\n    return await g()\n",
+    ),
+    ("def  f ( ctx ) :\n  return {get}\n", "async def  f ( ctx ) :\n  return await {get}\n"),
+    # every definition of a name, stubs of ``overload`` too
+    (
+        (
+            "from typing import overload\n@overload\n"
+            "def f(ctx: int) -> int: ...\n@overload\ndef f(ctx: str) -> str: ...\n"
+            "def f(ctx):\n    return {get}\ndef g(ctx):\n    return f(ctx)\n"
+        ),
+        (
+            "from typing import overload\n@overload\nasync def f(ctx: int) -> int: ...\n"
+            "@overload\nasync def f(ctx: str) -> str: ...\n"
+            "async def f(ctx):\n    return await {get}\nasync def g(ctx):\n    return await f(ctx)\n"
+        ),
+    ),
+    (
+        "if ctx:\n    def f(ctx):\n        return {get}\nelse:\n    def f(ctx):\n        return 0\n",
+        "if ctx:\n    async def f(ctx):\n        return await {get}\nelse:\n    async def f(ctx):\n        return 0\n",
+    ),
+]
+
+
+@pytest.mark.parametrize(("body", "expected"), FUNCTIONS)
+def test_functions(tmp_path: Path, body: str, expected: str) -> None:
+    """Each definition of a converted function is ``async def``, with everything around it as it was."""
+    changed = convert_module(tmp_path, f"{USERS}{body.format(get=GET)}")
+    assert changed == f"{USERS}{expected.format(get=GET)}"
+
+
+WITHS = [
+    # one async item among sync ones: each run of items of one kind has its own ``with``, in their order
+    (
+        "with lock() as a, session_scope(session=db) as b:\n        b.scalar(a)",
+        "with lock() as a:\n        async with async_session_scope(session=db) as b:\n            await b.scalar(a)",
+    ),
+    (
+        (
+            "with session_scope(session=db) as b, lock(b) as a, lock(a), b.begin():  # note\n"
+            "        # first\n        b.scalar(a)"
+        ),
+        (
+            "async with async_session_scope(session=db) as b:\n        with lock(b) as a, lock(a):\n"
+            "            async with b.begin():  # note\n                # first\n                await b.scalar(a)"
+        ),
+    ),
+    (
+        "with session_scope(session=db) as b, b.begin():\n        b.scalar(1)",
+        "async with async_session_scope(session=db) as b, b.begin():\n        await b.scalar(1)",
+    ),
+    (
+        "with (lock() as a, session_scope(session=db) as b): b.scalar(a)",
+        "with (lock() as a):\n        async with (async_session_scope(session=db) as b): await b.scalar(a)",
+    ),
+    (
+        (
+            "with (\n        lock() as a,  # sync\n"
+            "        session_scope(session=db) as b,  # async\n    ):\n        b.scalar(a)"
+        ),
+        (
+            "with (\n        lock() as a,  # sync\n    ):\n"
+            "        async with (\n            async_session_scope(session=db) as b,  # async\n        ):\n"
+            "            await b.scalar(a)"
+        ),
+    ),
+    (
+        "with (  # both\n        lock() as a, session_scope(session=db) as b\n    ):\n        b.scalar(a)",
+        (
+            "with (  # both\n        lock() as a):\n        async with (\n"
+            "            async_session_scope(session=db) as b\n        ):\n            await b.scalar(a)"
+        ),
+    ),
+    # what is entered is a session that a coroutine gives
+    ("with opened(db) as b:\n        b.scalar(1)", "async with await opened(db) as b:\n        await b.scalar(1)"),
+    ("with lock(db.scalar(1)):\n        pass", "with lock(await db.scalar(1)):\n        pass"),
+    # the context manager of the tests is an async one under the same name
+    (
+        "with rolled_back_session(engine) as b:\n        b.scalar(1)",
+        "async with rolled_back_session(engine) as b:\n        await b.scalar(1)",
+    ),
+    (
+        "with old.connect().execution_options(x=1) as c:\n        db.scalar(c.scalar(1))",
+        "with old.connect().execution_options(x=1) as c:\n        await db.scalar(c.scalar(1))",
+    ),
+    # a connection cannot be entered once it is open, as it is when it gets options: the engine takes them
+    (
+        "with engine.connect().execution_options(isolation_level='AUTOCOMMIT') as c:\n        c.scalar(1)",
+        "async with engine.execution_options(isolation_level='AUTOCOMMIT').connect() as c:\n        await c.scalar(1)",
+    ),
+]
+
+
+@pytest.mark.parametrize(("block", "expected"), WITHS)
+def test_with(tmp_path: Path, block: str, expected: str) -> None:
+    """A ``with`` of async items is ``async with``; one of both kinds is split, so that each item sees the others."""
+    header = (
+        "from kwik.database import create_engine, session_scope\n"
+        "from kwik.testing.fixtures import rolled_back_session\nfrom sqlalchemy.orm import Session\n"
+        "from sqlalchemy import create_engine as plain\nfrom vendor import lock\n"
+        "engine = create_engine(1)\nold = plain('x')\n"
+        "def opened(db: Session) -> Session:\n    db.scalar(1)\n    return db\n"
+    )
+    changed = convert_module(tmp_path, f"{header}def f(db: Session):\n    {block}\n")
+    assert changed.partition("async def f(db: AsyncSession):\n    ")[2] == f"{expected}\n"
+    compile(changed, "m", "exec")
+
+
+OFFLOADS = [
+    ("await anyio.to_thread.run_sync(partial(load, ctx, 1))", "await load(ctx, 1)"),
+    ("await asyncio.to_thread(load, ctx)", "await load(ctx)"),
+    ("await run_in_threadpool(load, ctx, x=1)", "await load(ctx, x=1)"),
+    ("await run_in_threadpool(func=load, ctx=ctx)", "await load(ctx=ctx)"),
+    ("await run_in_threadpool(ctx=ctx, func=load)", "await load(ctx=ctx)"),
+    ("await anyio.to_thread.run_sync(load, ctx, limiter=LIMIT, cancellable=True)", "await load(ctx)"),
+    ("await asyncio.to_thread(partial(load, ctx, x=1), 2)", "await load(ctx, 2, x=1)"),
+    ("await asyncio.to_thread(partial(load, x=1, y=2), ctx, y=3, **more)", "await load(ctx, x=1, y=3, **more)"),
+    ("await asyncio.to_thread(partial(load, *more), ctx)", "await load(*more, ctx)"),
+    ("(await asyncio.to_thread(load, ctx)).name", "(await load(ctx)).name"),
+    ("await asyncio.gather(asyncio.to_thread(load, ctx), load2(ctx))", "await asyncio.gather(load(ctx), load2(ctx))"),
+    ("await asyncio.to_thread(m.load, ctx)", "await m.load(ctx)"),
+    (
+        "await asyncio.to_thread(\n        load,  # slow\n        ctx,\n        x=[1,  # one\n           2],\n    )",
+        "await load(ctx, x=[1,  # one\n           2])",
+    ),
+]
+
+
+@pytest.mark.parametrize(("call", "expected"), OFFLOADS)
+def test_offloads(tmp_path: Path, call: str, expected: str) -> None:
+    """What ran in a thread is called where it stands, with the arguments of ``partial`` and those of the call."""
+    header = (
+        "import asyncio\nimport anyio\nfrom functools import partial\n"
+        "from starlette.concurrency import run_in_threadpool\n"
+        f"from app import m\nfrom vendor import LIMIT, more\n{USERS}"
+        "print(asyncio, anyio, partial, run_in_threadpool, LIMIT)\n"
+        f"def load(ctx, *args, **kwargs):\n    return {GET}\ndef load2(ctx):\n    return 1\n"
+    )
+    changed = convert_module(tmp_path, f"{header}async def f(ctx):\n    y = {call}\n    return y\n")
+    comment = "# slow\n    " if "# slow" in call else ""
+    assert changed.partition("async def f(ctx):\n    ")[2] == f"{comment}y = {expected}\n    return y\n"
+    compile(changed, "m", "exec")
+
+
+LOOPS = [
+    ("asyncio.run(load(ctx))", "await load(ctx)"),
+    ("asyncio.run(main=load(ctx), debug=True)", "await load(ctx)"),
+    ("asyncio.run(load(ctx)).name", "(await load(ctx)).name"),
+    ("asyncio.run((load(ctx)))", "await (load(ctx))"),
+    ("asyncio.run(debug=True, main=load(ctx))", "await load(ctx)"),
+    ("asyncio.run((load(ctx) if ctx else load(1)))", "await (load(ctx) if ctx else load(1))"),
+    ("asyncio.run(load(ctx) if ctx else load(1))", "await (load(ctx) if ctx else load(1))"),
+    ("asyncio.run(asyncio.gather(load(ctx), load(1)))", "await asyncio.gather(load(ctx), load(1))"),
+    ("asyncio.run(\n        load(ctx),  # all\n    )", "await load(ctx)"),
+]
+
+
+@pytest.mark.parametrize(("call", "expected"), LOOPS)
+def test_loops(tmp_path: Path, call: str, expected: str) -> None:
+    """A loop cannot be started in one that runs: the coroutine is awaited."""
+    header = f"import asyncio\n{USERS}print(asyncio)\nasync def load(ctx):\n    return await {GET}\n"
+    footer = "async def main(ctx):\n    return f(ctx)\n"
+    changed = convert_module(tmp_path, f"{header}def f(ctx):\n    y = {call}\n    return y\n{footer}")
+    comment = "# all\n    " if "# all" in call else ""
+    assert changed.partition("async def f(ctx):\n    ")[2].startswith(f"{comment}y = {expected}\n    return y\n")

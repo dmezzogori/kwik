@@ -4,7 +4,7 @@ import ast
 import json
 import shutil
 import tempfile
-from dataclasses import astuple
+from dataclasses import astuple, dataclass
 from pathlib import Path
 from textwrap import dedent
 from typing import override
@@ -16,6 +16,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.analysis import Analysis, CallSite, analyse
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
+from kwik_migrate.convert.pipeline import convert
 from kwik_migrate.convert.resolve import Resolved, Unresolved, resolve_call, run_sync_callback
 from kwik_migrate.convert.roots import ALREADY_ASYNC, BACKGROUND_TASK, Roots, find_roots
 from kwik_migrate.convert.scopes import Scope
@@ -67,13 +68,18 @@ def build(path: Path) -> SymbolIndex:
     return SymbolIndex.build(index, manifest, tests_path=config.tests_path)
 
 
-def project(tmp_path: Path, files: dict[str, str]) -> SymbolIndex:
-    """Write ``files`` (the packages below ``src`` get an empty ``__init__.py``) and return their symbols."""
+def write_files(tmp_path: Path, files: dict[str, str]) -> None:
+    """Write ``files``; the packages below ``src`` get an empty ``__init__.py``."""
     for name, text in files.items():
         path = write(tmp_path / name, text)
         for parent in path.relative_to(tmp_path).parents:
             if parent.parts[:1] == ("src",) and len(parent.parts) > 1 and f"{parent}/__init__.py" not in files:
                 (tmp_path / parent / "__init__.py").touch()
+
+
+def project(tmp_path: Path, files: dict[str, str]) -> SymbolIndex:
+    """Write ``files`` as ``write_files`` does and return their symbols."""
+    write_files(tmp_path, files)
     return build(tmp_path)
 
 
@@ -131,6 +137,37 @@ def convert_index() -> Path:
 def convert_roots() -> Path:
     """Return the fixture project with one function for each way the event loop or sync code reaches an application."""
     return FIXTURES / "convert_roots"
+
+
+@pytest.fixture
+def convert_basic(tmp_path: Path) -> Path:
+    """Return a copy of the fixture project with a CRUD object, and dependencies that are pure and that block."""
+    return Path(shutil.copytree(FIXTURES / "convert_basic", tmp_path / "convert_basic"))
+
+
+@dataclass(frozen=True)
+class Converted:
+    """What the conversion makes of a module: its imports, the rest, and the codes of the entries of the project."""
+
+    header: str
+    body: str
+    codes: list[str]
+
+
+def convert_snippet(header: str, body: str) -> Converted:
+    """Convert ``header`` and ``body`` as the module ``app.probe``, all of it async, of a copy of ``convert_basic``."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(shutil.copytree(FIXTURES / "convert_basic", Path(directory) / "convert_basic"))
+        path = write(root / "src/app/probe.py", header + body)
+        config = Config.load(root)
+        result = convert(root, config, Manifest.load(overlays=config.manifest_overlays))
+        source = result.sources.get(path, header + body)
+        statements = libcst.parse_module(source).body
+        imports = [m.matches(line, m.SimpleStatementLine([m.Import() | m.ImportFrom()])) for line in statements]
+        count = imports.index(False) if False in imports else len(imports)
+        block = libcst.Module(statements[:count]).code
+        assert source.startswith(block)
+        return Converted(block, source.removeprefix(block), [entry.code for entry in result.entries])
 
 
 def roots_of(path: Path, symbols: SymbolIndex | None = None) -> Roots:

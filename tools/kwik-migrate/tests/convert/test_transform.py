@@ -1,0 +1,296 @@
+"""Tests for the pass that rewrites a module, its hooks, and the pipeline around it."""
+
+from pathlib import Path
+from typing import ClassVar
+
+import libcst
+import pytest
+from kwik_migrate.convert import pipeline
+from kwik_migrate.convert.config import Config
+from kwik_migrate.convert.manifest import Manifest
+from kwik_migrate.convert.pipeline import convert
+from kwik_migrate.convert.rewrite_core import CoreRewrites
+from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.transform import FileStats, Hook, ModuleTransformer
+
+from .conftest import analyse_, project, symbol_row
+from .snippets import convert_files, convert_module
+
+USERS = "from kwik.crud import crud_users\n"
+CALL = "crud_users.get(entity_id=1, context=ctx)"
+LOAD = f"def load(ctx):\n    return {CALL}\n"
+LOADED = f"async def load(ctx):\n    return await {CALL}\n"
+ROOTS = '[tool.kwik-migrate]\nasync_roots = ["app.m"]\n'
+
+
+def rewritten(tmp_path: Path, source: str, *hooks: type[Hook]) -> tuple[str, ModuleTransformer]:
+    """Rewrite ``app.m`` with the given hooks."""
+    symbols = project(tmp_path, {"src/app/m.py": source, "pyproject.toml": ROOTS})
+    analysis = analyse_(tmp_path, symbols)
+    module = symbols.index.modules["app.m"]
+    transformer = ModuleTransformer(analysis, symbols.manifest, Config.load(tmp_path), module, hooks)
+    return transformer.rewrite(), transformer
+
+
+# -- hooks -----------------------------------------------------------------------------------------------------
+
+
+class _Sleeps(Hook):
+    """Awaits another function in the place of ``pause()``, and reports it."""
+
+    seen = ""
+    """The function around the last call."""
+
+    def visit_Call(self, _: libcst.Call) -> None:  # noqa: N802
+        """Note where it is."""
+        owner = self.context.owner
+        self.seen = owner.name if isinstance(owner, FunctionInfo) else ""
+
+    def leave_Call(self, original: libcst.Call, updated: libcst.Call) -> libcst.BaseExpression:  # noqa: N802
+        """Import the name and report the call."""
+        if not isinstance(original.func, libcst.Name) or original.func.value != "pause":
+            return updated
+        self.context.report("CV070", original, f"in {self.seen}, below {len(self.context.parents)}", "fix it")
+        name = self.context.imports.name_for("anyio.sleep", self.context.scope)
+        return libcst.Await(updated.with_changes(func=libcst.Name(name)))
+
+
+class _Negates(Hook):
+    """Changes what the hooks before it leave, and takes out ``pass``."""
+
+    def leave_Call(self, _: libcst.Call, updated: libcst.BaseExpression) -> libcst.BaseExpression:  # noqa: N802
+        """Put ``not`` before what the hook before has made of a call."""
+        return libcst.UnaryOperation(libcst.Not(), updated) if isinstance(updated, libcst.Await) else updated
+
+    def leave_SimpleStatementLine(  # noqa: N802
+        self, _: libcst.SimpleStatementLine, updated: libcst.SimpleStatementLine
+    ) -> libcst.SimpleStatementLine | libcst.RemovalSentinel:
+        """Remove a line."""
+        return libcst.RemoveFromParent() if isinstance(updated.body[0], libcst.Pass) else updated
+
+
+class _AfterRemoval(Hook):
+    """Fails when it gets what another hook has removed."""
+
+    def leave_SimpleStatementLine(  # noqa: N802
+        self, original: libcst.SimpleStatementLine, updated: libcst.SimpleStatementLine
+    ) -> libcst.SimpleStatementLine:
+        """Get what is left alone."""
+        assert not isinstance(original.body[0], libcst.Pass)
+        return updated
+
+
+def test_hooks(tmp_path: Path) -> None:
+    """Each gets the original node, and the node as the hook before it has left it; one can import and report."""
+    method = "class A:\n    async def f(self):\n        x = pause(1)\n        pass\n"
+    source = f"{USERS}from vendor import pause\n{method}{LOAD}"
+    changed, transformer = rewritten(tmp_path, source, CoreRewrites, _Sleeps, _Negates, _AfterRemoval)
+    assert changed == (
+        f"{USERS}from anyio import sleep\n\nclass A:\n    async def f(self):\n        x = not await sleep(1)\n"
+        f"async def load(ctx):\n    return not await {CALL}\n"
+    )
+    [entry] = transformer.context.entries
+    assert (entry.path, entry.line, entry.code) == (tmp_path / "src/app/m.py", 5, "CV070")
+    assert (entry.message, entry.fix) == ("in app.m.A.f, below 7", "fix it")
+    assert (entry.severity, entry.family) == ("edit", "blocking")
+
+
+class _Places(Hook):
+    """Notes the function around each call, and removes an import."""
+
+    seen: ClassVar[list[str]] = []
+
+    def visit_Call(self, _: libcst.Call) -> None:  # noqa: N802
+        """Note where it is."""
+        owner = self.context.owner
+        assert owner is None or self.context.scope is owner.scope
+        self.seen.append("" if owner is None else owner.name)
+
+    def leave_ImportFrom(self, _: libcst.ImportFrom, __: libcst.ImportFrom) -> libcst.RemovalSentinel:  # noqa: N802
+        """Remove a statement that nothing else changes any more."""
+        return libcst.RemoveFromParent()
+
+
+def test_where_a_hook_is(tmp_path: Path) -> None:
+    """A decorator and a default belong to what is around the function, and a name without its import gets one."""
+    source = (
+        "from kwik.database import create_session\n@deco(1)\ndef f(x=g(1)):\n    create_session(1).commit()\n"
+        "class A(h(1)):\n    y = i(1)\n"
+    )
+    _Places.seen.clear()
+    changed, _ = rewritten(tmp_path, source, CoreRewrites, _Places)
+    assert sorted(_Places.seen) == ["", "", "", "app.m.A", "app.m.f", "app.m.f"]
+    assert changed.startswith("from kwik.database import create_async_session\n\n@deco(1)\nasync def f(")
+
+
+def test_without_a_change(tmp_path: Path) -> None:
+    """The source is the same text."""
+    source = "import os\n\n\ndef f(x):\n\treturn (x)   # odd\n"
+    changed, transformer = rewritten(tmp_path, source, CoreRewrites)
+    assert (changed, transformer.stats) == (source, FileStats(0, 0))
+
+
+# -- the pipeline ----------------------------------------------------------------------------------------------
+
+
+def test_what_a_conversion_gives(tmp_path: Path) -> None:
+    """The new sources, all entries in the order of a report, and what was done in each file."""
+    done = convert_files(
+        tmp_path,
+        {
+            "src/app/m.py": f"{USERS}{LOAD}def g(ctx):\n    return load(ctx), {CALL}, crud_users.has_roles(user=1)\n",
+            "src/app/broken.py": "def f(:\n",
+            "src/app/plain.py": "x = 1\n",
+            "tests/test_m.py": "from app.m import load\ndef test_load():\n    assert load(1)\n",
+        },
+    )
+    root = tmp_path.resolve()
+    names = [path.relative_to(root).as_posix() for path in done.result.sources]
+    assert names == ["src/app/m.py", "tests/test_m.py"]
+    assert {path.name: stats for path, stats in done.result.stats.items()} == {
+        "m.py": FileStats(functions_converted=2, awaits_inserted=4),
+        "test_m.py": FileStats(functions_converted=1, awaits_inserted=1),
+    }
+    assert [(entry.code, entry.path.name) for entry in done.entries] == [("PARSE", "broken.py"), ("CV023", "m.py")]
+    assert "async def test_load():\n    assert await load(1)\n" in done.files["tests/test_m.py"]
+
+
+def test_the_reports_get_what_is_converted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A module of reports is one function, and its entries go with the others."""
+    page = "from fastapi import Depends\ndef page():\n    return 1\ndef g(x=Depends(page)): ...\n"
+    root = tmp_path
+    project(root, {"src/app/m.py": page})
+    seen = []
+    monkeypatch.setattr(pipeline, "REPORTS", (lambda analysis, config: seen.append((analysis.to_async, config)) or [],))
+    config = Config.load(root)
+    convert(root, config, Manifest.load())
+    assert seen == [(frozenset({"app.m.page"}), config)]
+
+
+@pytest.mark.parametrize("names", [("m.py",), ("src/m.py", "src/tests/test_m.py")])
+def test_where_the_code_is(tmp_path: Path, names: tuple[str, ...]) -> None:
+    """In ``src``, or below the root without it; the tests may be inside either, and count once."""
+    tests = "tests_path = 'src/tests'\n" if len(names) > 1 else ""
+    done = convert_files(
+        tmp_path, dict.fromkeys(names, f"{USERS}{LOAD}") | {"pyproject.toml": f"[tool.kwik-migrate]\n{tests}"}
+    )
+    assert [done.files[name] for name in names] == [f"{USERS}{LOADED}"] * len(names)
+    assert done.codes == []
+
+
+ENCODINGS = [
+    ("latin-1", "# coding: latin-1\n", b""),
+    ("cp1252", "# coding: cp1252\n", b""),
+    ("utf-8", "", b"\xef\xbb\xbf"),
+]
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize(("encoding", "header", "mark"), ENCODINGS)
+def test_bytes(tmp_path: Path, encoding: str, header: str, mark: bytes, newline: str) -> None:
+    """The encoding and the ends of the lines are those of the file, also in what is new."""
+    source = (
+        f"{header}{USERS}from sqlalchemy.orm import Session\n"
+        "def f(ctx, s: Session):\n    # più\n    s.commit()\n    with s, open('é') as g:\n        pass\n"
+    )
+    path = tmp_path / "src/app/m.py"
+    project(tmp_path, {"src/app/m.py": "", "pyproject.toml": ROOTS})
+    path.write_bytes(mark + source.replace("\n", newline).encode(encoding))
+    config = Config.load(tmp_path)
+    result = convert(tmp_path, config, Manifest.load())
+    changed = (
+        f"{header}{USERS}from sqlalchemy.ext.asyncio import AsyncSession\n"
+        "async def f(ctx, s: AsyncSession):\n    # più\n    await s.commit()\n    async with s:\n"
+        "        with open('é') as g:\n            pass\n"
+    )
+    done = result.sources[path].encode(result.encodings[path])
+    assert done == mark + changed.replace("\n", newline).encode(encoding)
+
+
+# -- new names of kwik -----------------------------------------------------------------------------------------
+
+ROWS = (
+    symbol_row("kwik.old.make", kind="function", fate="renamed", replacement="kwik.new.build")
+    + symbol_row("kwik.old.Thing", kind="class", fate="renamed", replacement="kwik.old.Item", aliases=["kwik.Thing"])
+    + symbol_row("kwik.old.Thing.load", kind="method", fate="renamed", replacement="kwik.old.Thing.fetch")
+)
+RENAMED = [
+    ("from kwik.old import make\nx = make(1)\n", "from kwik.new import build\nx = build(1)\n"),
+    (
+        "from kwik.old import make as m, other\nx = m(m)\n",
+        "from kwik.new import build\nfrom kwik.old import other\nx = build(build)\n",
+    ),
+    ("import kwik.old\nx = kwik.old.Thing\n", "import kwik.old\nx = kwik.old.Item\n"),
+    ("from kwik import Thing\ndef f(x: Thing): ...\n", "from kwik.old import Item\ndef f(x: Item): ...\n"),
+    ("from kwik.old import Thing\nThing().load(load=1)\n", "from kwik.old import Item\nItem().fetch(load=1)\n"),
+    ("from kwik.old import make\n", "from kwik.new import build as make\n"),
+    (
+        "from kwik.old import make, Thing\n__all__ = ['make']\nprint(Thing)\n",
+        "from kwik.new import build as make\nfrom kwik.old import Item\n__all__ = ['make']\nprint(Item)\n",
+    ),
+    (
+        "from kwik.old import make\ndef build(): ...\nmake()\n",
+        "from kwik.new import build as kwik_build\ndef build(): ...\nkwik_build()\n",
+    ),
+    ("from kwik.old import make\nm = make\nm(1)\n", "from kwik.new import build\nm = build\nm(1)\n"),
+    ("from kwik.old import make\nmake(make=1).make\n", "from kwik.new import build\nbuild(make=1).make\n"),
+    ("def make(make): ...\nx.make(make=1)\n", "def make(make): ...\nx.make(make=1)\n"),
+]
+
+
+@pytest.mark.parametrize(("source", "expected"), RENAMED)
+def test_a_symbol_with_a_new_name(tmp_path: Path, source: str, expected: str) -> None:
+    """It gets it wherever the code reads it; an import that others need keeps the old name for them."""
+    files = {
+        "pyproject.toml": '[tool.kwik-migrate]\nmanifest_overlays = ["extra.toml"]\n',
+        "extra.toml": ROWS,
+        "src/app/m.py": source,
+    }
+    assert convert_files(tmp_path, files).files["src/app/m.py"] == expected
+
+
+# -- parameters added in 2.0 -----------------------------------------------------------------------------------
+
+IMPORT = "from kwik.dependencies import forbid_privilege_escalation"
+
+
+@pytest.mark.parametrize(
+    ("call", "is_reported"),
+    [
+        ("crud_users.has_permissions(user=1, permissions=2)", True),
+        ("crud_users.has_permissions(user=1, permissions=2, **more)", True),
+        ("crud_users.has_permissions(user=1, permissions=2, context=ctx)", False),
+        ("crud_users.get(entity_id=1)", False),
+        ("other.has_permissions(user=1, permissions=2)", False),
+        ("Kwik(settings=1)", False),
+    ],
+)
+def test_a_call_without_a_new_parameter(tmp_path: Path, call: str, is_reported: bool) -> None:  # noqa: FBT001
+    """It is reported wherever it is, and awaited as well."""
+    source = (
+        f"from kwik import Kwik\n{USERS}from vendor import more, other\ndef f(ctx):\n    # one\n    return {call}\n"
+        "def g():\n    return lambda ctx: crud_users.has_roles(user=1, roles=2)\n"
+    )
+    done = convert_files(tmp_path, {"src/app/m.py": source})
+    found = [entry for entry in done.entries if entry.code == "CV023"]
+    assert [entry.line for entry in found] == [6] * is_reported + [8]
+    assert {(entry.severity, entry.family) for entry in found} == {("edit", "conversion")}
+    assert not is_reported or "`kwik.crud.users._CRUDUsers.has_permissions` takes `context`" in found[0].message
+    assert not is_reported or f"return await {call}" in done.files["src/app/m.py"]
+
+
+def test_a_function_of_the_project_with_a_name_of_kwik(tmp_path: Path) -> None:
+    """In the source of kwik itself, a function takes what its own definition says."""
+    source = "def forbid_privilege_escalation(*, actor): ...\nforbid_privilege_escalation(actor=1)\n"
+    assert "CV023" not in convert_files(tmp_path, {"src/kwik/dependencies/permissions.py": source}).codes
+    source = source.replace("def forbid_privilege_escalation(*, actor): ...", IMPORT)
+    assert convert_files(tmp_path / "other", {"src/app/m.py": source}).codes.count("CV023") == 1
+
+
+def test_a_report_is_sorted(tmp_path: Path) -> None:
+    """A comprehension is read inside out."""
+    calls = "    return [crud_users.has_roles(user=x)\n        for x in crud_users.get_roles(user=1)]\n"
+    source = f"{USERS}def f(ctx):\n{calls}"
+    done = convert_files(tmp_path, {"src/app/m.py": source})
+    assert [entry.line for entry in done.entries] == [3, 4]
+    assert convert_module(tmp_path / "again", source).count("await") == len(done.entries)

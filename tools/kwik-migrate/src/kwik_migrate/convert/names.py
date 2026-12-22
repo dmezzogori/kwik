@@ -83,6 +83,29 @@ FACTORY_RESULTS = {
 }
 """What a call of each factory of kwik gives."""
 
+ASYNC_FACTORIES = {
+    "kwik.database.create_engine": "kwik.database.create_async_engine",
+    SESSION_FACTORY: "kwik.database.create_async_session_factory",
+    "kwik.database.create_session": "kwik.database.create_async_session",
+    "kwik.database.session_scope": "kwik.database.async_session_scope",
+}
+"""The async counterpart of each factory of kwik; ``rolled_back_session`` keeps its name."""
+
+ASYNC_CLASSES = {
+    SESSION: ASYNC_SESSION,
+    SESSIONMAKER: ASYNC_SESSIONMAKER,
+    ENGINE: ASYNC_ENGINE,
+    CONNECTION: ASYNC_CONNECTION,
+}
+"""The class that annotations name in the place of each sync one."""
+
+ASYNC_ITERATORS = {
+    f"{module}.{name}": f"{module}.Async{name}"
+    for module in ("typing", "collections.abc")
+    for name in ("Iterator", "Generator", "Iterable")
+}
+"""What an async generator is annotated to give, for each annotation of a sync one."""
+
 LIBRARY_FACTORIES = {
     "sqlalchemy.create_engine": ENGINE,
     "sqlalchemy.ext.asyncio.create_async_engine": ASYNC_ENGINE,

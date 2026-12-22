@@ -1,0 +1,404 @@
+"""
+The edits that the tables of the analysis ask for, all of them: applied in part, they leave a project that is broken.
+
+Nothing is decided here. What a function, call, ``with`` or annotation becomes is looked up by its place, and what is
+in no table stays as it is.
+"""
+
+from __future__ import annotations
+
+from itertools import groupby
+from operator import itemgetter
+from typing import TYPE_CHECKING, cast
+
+import libcst
+
+from kwik_migrate.convert import names
+from kwik_migrate.convert.annotations import RETURN
+from kwik_migrate.convert.calls import CallGraph
+from kwik_migrate.convert.codes import entry
+from kwik_migrate.convert.import_blocks import without_comments
+from kwik_migrate.convert.inference import argument, without_subscript
+from kwik_migrate.convert.mentions import is_read
+from kwik_migrate.convert.resolve import Resolved, resolve_call
+from kwik_migrate.convert.scopes import Imported
+from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
+from kwik_migrate.convert.transform import Hook
+from kwik_migrate.convert.type_names import type_names
+from kwik_migrate.convert.uses import connection_with_options, joined_arguments
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from kwik_migrate.convert.analysis import Analysis
+    from kwik_migrate.convert.config import Config
+    from kwik_migrate.convert.scopes import Scope
+    from kwik_migrate.convert.transform import ModuleContext
+    from kwik_migrate.report import Entry
+
+    Edit = Callable[[libcst.BaseExpression], libcst.BaseExpression]
+    """Returns what takes the place of an expression, given what the edits inside it have made of it."""
+    Edits = dict[libcst.CSTNode, Edit]
+
+NO_SPACE = libcst.SimpleWhitespace("")
+YIELDED_AND_SENT = 2
+"""How many arguments ``AsyncGenerator`` has: it returns nothing."""
+
+
+class CoreRewrites(Hook):
+    """Functions, awaits, sessions and their factories, annotations, and symbols of kwik with a new name."""
+
+    def __init__(self, context: ModuleContext) -> None:
+        """Start without any expression to edit."""
+        super().__init__(context)
+        self._edits: Edits = {}
+        """What is known of an expression before it is visited: names that are replaced, for the most part."""
+        self._comments: list[libcst.Comment] = []
+        """The comments in the calls that were replaced, for the line above."""
+        self._elsewhere = frozenset(context.analysis.retyped_elsewhere)
+        symbols = context.manifest.symbols
+        self._renamed = {name: symbol for name, symbol in symbols.items() if symbol.fate == "renamed"}
+        context.imports.renamed = {name: symbol.replacement for name, symbol in self._renamed.items()}
+
+    # -- functions ---------------------------------------------------------------------------------------------
+
+    def visit_FunctionDef(self, node: libcst.FunctionDef) -> None:
+        """Note what changes in the annotations of a function."""
+        info, analysis = self._info(node), self.context.analysis
+        changed = analysis.retyped_functions.get(info.name, ())
+        raw = self.context.symbols.raw_functions[info.scope]
+        scope = raw.outer
+        for _, param in raw.parameters:
+            if param.name.value in changed and param.annotation is not None:
+                self._edits |= self._annotated(param.annotation.annotation, scope)
+        if node.returns is not None:
+            self._edits |= self._annotated(
+                node.returns.annotation,
+                scope,
+                retypes=RETURN in changed,
+                of_generator=info.is_generator and info.name in analysis.to_async,
+            )
+
+    def leave_FunctionDef(self, original: libcst.FunctionDef, updated: libcst.FunctionDef) -> libcst.FunctionDef:
+        """Make a function a coroutine, or a generator an async one."""
+        if self._info(original).name not in self.context.analysis.to_async:
+            return updated
+        self.context.functions_converted += 1
+        return updated.with_changes(asynchronous=libcst.Asynchronous())
+
+    def _info(self, node: libcst.FunctionDef) -> FunctionInfo:
+        return cast("FunctionInfo", self.context.symbols.owners[node])
+
+    # -- annotations -------------------------------------------------------------------------------------------
+
+    def visit_AnnAssign(self, node: libcst.AnnAssign) -> None:
+        """Note the annotation of an attribute or variable that holds an async session, or the value of an alias."""
+        owner, target = self.context.owner, node.target
+        attributes = self.context.analysis.retyped_attributes
+        if isinstance(owner, ClassInfo) and isinstance(target, libcst.Name):
+            if target.value in attributes.get(owner.name, ()):
+                self._edits |= self._annotated(node.annotation.annotation, self.context.scope)
+        else:
+            self._note_elsewhere(node.annotation.annotation)
+            self._note_elsewhere(node.value)
+
+    def visit_Assign(self, node: libcst.Assign) -> None:
+        """Note the value of an alias."""
+        self._note_elsewhere(node.value)
+
+    def visit_TypeAlias(self, node: libcst.TypeAlias) -> None:
+        """Note the value of an alias."""
+        self._note_elsewhere(node.value)
+
+    def _note_elsewhere(self, node: libcst.BaseExpression | None) -> None:
+        if node is not None and self._elsewhere and self.context.at(node) in self._elsewhere:
+            self._edits |= self._annotated(node, self.context.scope)
+
+    def _annotated(
+        self, annotation: libcst.BaseExpression, scope: Scope, *, retypes: bool = True, of_generator: bool = False
+    ) -> Edits:
+        """
+        Return the edits of an annotation.
+
+        With ``retypes`` it names the async class of a session or the like, and ``of_generator`` says that it is what
+        an async generator gives.
+        """
+        symbols = self.context.symbols
+        if isinstance(annotation, libcst.SimpleString):
+            parsed = symbols.parse(annotation)
+            edits = {} if parsed is None else self._annotated(parsed, scope, retypes=retypes, of_generator=of_generator)
+            return {annotation: _in_quotes(annotation, parsed, edits)} if parsed is not None and edits else {}
+        edits = {}
+        if of_generator:
+            form = without_subscript(annotation)
+            if new := names.ASYNC_ITERATORS.get(symbols.resolve(form, scope) or ""):
+                edits[annotation] = _without_result
+                edits[form] = self._replacing(form, new, scope)
+        for name in type_names(annotation, scope, symbols) if retypes else ():
+            if isinstance(name, libcst.SimpleString):
+                edits |= self._annotated(name, scope)
+            elif new := names.ASYNC_CLASSES.get(symbols.resolve(name, scope) or ""):
+                edits[name] = self._replacing(name, new, scope)
+        return edits
+
+    # -- names -------------------------------------------------------------------------------------------------
+
+    def _replacing(self, old: libcst.BaseExpression, new: str, scope: Scope) -> Edit:
+        return lambda _: self.context.imports.replace(old, new, scope)
+
+    def _edited(self, original: libcst.BaseExpression, updated: libcst.BaseExpression) -> libcst.BaseExpression:
+        edit = self._edits.get(original)
+        return updated if edit is None else edit(updated)
+
+    def leave_SimpleString(self, original: libcst.SimpleString, updated: libcst.SimpleString) -> libcst.BaseExpression:
+        """Give an annotation in quotes its edit."""
+        return self._edited(original, updated)
+
+    def leave_Subscript(self, original: libcst.Subscript, updated: libcst.Subscript) -> libcst.BaseExpression:
+        """Give an annotation its edit."""
+        return self._edited(original, updated)
+
+    def leave_Name(self, original: libcst.Name, updated: libcst.Name) -> libcst.BaseExpression:
+        """Give a name its edit, or the new name of what it stands for."""
+        return self._renamed_or_edited(original, updated)
+
+    def leave_Attribute(self, original: libcst.Attribute, updated: libcst.Attribute) -> libcst.BaseExpression:
+        """Give a dotted name its edit, or the new name of what it stands for."""
+        return self._renamed_or_edited(original, updated)
+
+    def _renamed_or_edited(
+        self, original: libcst.BaseExpression, updated: libcst.BaseExpression
+    ) -> libcst.BaseExpression:
+        if original in self._edits or not self._renamed or not is_read(original, self.context.parents[-1]):
+            return self._edited(original, updated)
+        scope, symbols = self.context.scope, self.context.symbols
+        symbol = self._renamed.get(symbols.resolve(original, scope) or "")
+        if symbol is None:
+            return updated
+        if isinstance(updated, libcst.Attribute) and symbol.kind in {"method", "attribute"}:
+            return updated.with_changes(attr=libcst.Name(symbol.replacement.rpartition(".")[2]))
+        if isinstance(original, libcst.Name):
+            _, bindings = symbols.possible_bindings(original.value, scope)
+            if not all(isinstance(binding, Imported) for binding in bindings):
+                return updated  # a variable of the project that holds it keeps its name
+        return self.context.imports.replace(original, symbol.replacement, scope)
+
+    # -- calls -------------------------------------------------------------------------------------------------
+
+    def visit_Call(self, node: libcst.Call) -> None:
+        """Note the factory whose async counterpart is called."""
+        factory = self.context.analysis.factory_sites.get(self.context.at(node), "")
+        if new := names.ASYNC_FACTORIES.get(factory):
+            func = without_subscript(node.func)
+            self._edits[func] = self._replacing(func, new, self.context.scope)
+
+    def leave_Call(self, original: libcst.Call, updated: libcst.Call) -> libcst.BaseExpression:
+        """Await a coroutine, in the place of what ran it in another way."""
+        site, analysis = self.context.at(original), self.context.analysis
+        if site in analysis.offload_sites:
+            return self._keeping_comments(original, _direct_call(original, updated, self._extra(original)))
+        if site in analysis.loop_sites:
+            place = _place_of(original, argument(original, 0, "main"))
+            return self._keeping_comments(original, self.context.awaited(original, updated, updated.args[place].value))
+        if site in analysis.await_sites:
+            return self.context.awaited(original, updated)
+        if site in analysis.enter_sites and connection_with_options(original) is not None:
+            return _with_options_first(updated)
+        return updated
+
+    def _extra(self, original: libcst.Call) -> frozenset[str]:
+        """Return the names of the arguments of an offload that are for the thread."""
+        offload = self.context.symbols.resolve(original.func, self.context.scope) or ""
+        return names.THREAD_ONLY_KEYWORDS.get(offload, frozenset())
+
+    def _keeping_comments[Node: libcst.BaseExpression](self, original: libcst.CSTNode, new: Node) -> Node:
+        """Return ``new``, and note the comments that it no longer has."""
+        kept = {comment.value for comment in _comments_in(new)}
+        self._comments += [comment for comment in _comments_in(original) if comment.value not in kept]
+        return new
+
+    def leave_SimpleStatementLine(
+        self,
+        original: libcst.SimpleStatementLine,  # noqa: ARG002
+        updated: libcst.SimpleStatementLine,
+    ) -> libcst.SimpleStatementLine:
+        """Put the comments of the calls that were replaced above the line."""
+        if not self._comments:
+            return updated
+        lines = [libcst.EmptyLine(comment=comment) for comment in self._comments]
+        self._comments = []
+        return updated.with_changes(leading_lines=[*updated.leading_lines, *lines])
+
+    # -- with --------------------------------------------------------------------------------------------------
+
+    def leave_With(self, original: libcst.With, updated: libcst.With) -> libcst.With:
+        """
+        Enter with ``async with``.
+
+        When only some of the items are async, each run of items of one kind gets a ``with`` of its own, inside the one
+        before it, so that an item still sees the names of those before.
+        """
+        sites = self.context.analysis.enter_sites
+        kinds = [self.context.at(item.item) in sites for item in original.items]
+        if not any(kinds):
+            return updated
+        items = zip(kinds, updated.items, strict=True)
+        groups = [(kind, [item for _, item in group]) for kind, group in groupby(items, key=itemgetter(0))]
+        if len(groups) == 1:
+            return updated.with_changes(asynchronous=libcst.Asynchronous())
+        last = len(groups) - 1
+        parts = [
+            _with_parts(updated, own, is_first=place == 0, is_last=place == last)
+            | {"asynchronous": libcst.Asynchronous() if is_async else None}
+            for place, (is_async, own) in enumerate(groups)
+        ]
+        body: libcst.BaseSuite = updated.body
+        for own in reversed(parts[1:]):
+            body = libcst.IndentedBlock([libcst.With(**own, body=body)])
+        return updated.with_changes(**parts[0], body=body)
+
+
+class _Editor(libcst.CSTTransformer):
+    """Applies edits to an expression."""
+
+    def __init__(self, edits: Edits) -> None:
+        super().__init__()
+        self._edits = edits
+
+    def on_leave(self, original_node: libcst.CSTNode, updated_node: libcst.CSTNode) -> libcst.CSTNode:
+        edit = self._edits.get(original_node)
+        return updated_node if edit is None else edit(cast("libcst.BaseExpression", updated_node))
+
+
+def _in_quotes(node: libcst.SimpleString, parsed: libcst.BaseExpression, edits: Edits) -> Edit:
+    """Return the edit of an annotation in quotes, from the edits of the expression in it."""
+
+    def edit(updated: libcst.BaseExpression) -> libcst.BaseExpression:
+        code = libcst.Module([]).code_for_node(cast("libcst.CSTNode", parsed.visit(_Editor(edits))))
+        return updated.with_changes(value=f"{node.prefix}{node.quote}{code}{node.quote}")
+
+    return edit
+
+
+def _without_result(updated: libcst.BaseExpression) -> libcst.BaseExpression:
+    """Return ``Generator[item, sent, result]`` without the result, and any other iterator as it is."""
+    if not isinstance(updated, libcst.Subscript) or len(updated.slice) <= YIELDED_AND_SENT:
+        return updated
+    item, sent, *_ = updated.slice
+    return updated.with_changes(slice=[item, sent.with_changes(comma=libcst.MaybeSentinel.DEFAULT)])
+
+
+def _with_options_first(updated: libcst.Call) -> libcst.Call:
+    """Return ``engine.execution_options(...).connect()`` for ``engine.connect().execution_options(...)``."""
+    options = cast("libcst.Attribute", updated.func)
+    connect = cast("libcst.Call", options.value)
+    engine = cast("libcst.Attribute", connect.func)
+    inner = connect.with_changes(func=engine.with_changes(attr=options.attr), args=updated.args)
+    return updated.with_changes(func=options.with_changes(value=inner, attr=engine.attr), args=connect.args)
+
+
+def _comments_in(node: libcst.CSTNode) -> list[libcst.Comment]:
+    found = _Comments()
+    node.visit(found)
+    return found.found
+
+
+class _Comments(libcst.CSTVisitor):
+    def __init__(self) -> None:
+        super().__init__()
+        self.found: list[libcst.Comment] = []
+
+    def visit_Comment(self, node: libcst.Comment) -> None:
+        self.found.append(node)
+
+
+# -- the arguments of a call in a thread -----------------------------------------------------------------------
+
+
+def _place_of(call: libcst.Call, value: libcst.BaseExpression | None) -> int:
+    return next(place for place, arg in enumerate(call.args) if arg.value is value)
+
+
+def _direct_call(original: libcst.Call, updated: libcst.Call, extra: frozenset[str]) -> libcst.Call:
+    """Return the call that the thread makes of its function, without the arguments ``extra``, which are for it."""
+    given = argument(original, 0, "func")
+    place = _place_of(original, given)
+    function, bound = updated.args[place].value, []
+    late = [arg for other, arg in enumerate(updated.args) if other != place and _keyword(arg) not in extra]
+    if isinstance(given, libcst.Call) and isinstance(function, libcst.Call):  # of ``partial``
+        place = _place_of(given, argument(given, 0))
+        bound = [arg for other, arg in enumerate(function.args) if other != place]
+        function = function.args[place].value
+    args = _on_one_line(joined_arguments(bound, late))
+    return updated.with_changes(func=function, args=args, whitespace_before_args=NO_SPACE)
+
+
+def _keyword(arg: libcst.Arg) -> str | None:
+    return None if arg.keyword is None else arg.keyword.value
+
+
+def _on_one_line(args: Sequence[libcst.Arg]) -> list[libcst.Arg]:
+    """Return arguments that come from several calls on one line."""
+    comma = libcst.Comma(whitespace_after=libcst.SimpleWhitespace(" "))
+    plain = [arg.with_changes(comma=comma, whitespace_after_arg=NO_SPACE) for arg in args]
+    return [*plain[:-1], *(arg.with_changes(comma=libcst.MaybeSentinel.DEFAULT) for arg in plain[-1:])]
+
+
+# -- the items of a with ---------------------------------------------------------------------------------------
+
+
+def _with_parts(
+    node: libcst.With, items: Sequence[libcst.WithItem], *, is_first: bool, is_last: bool
+) -> dict[str, object]:
+    """Return the items and parentheses of one of the statements that a ``with`` is split into; no comment is twice."""
+    lpar, rpar = node.lpar, node.rpar
+    if not isinstance(lpar, libcst.LeftParen) or not isinstance(rpar, libcst.RightParen):
+        *others, last = items
+        return {"items": [*others, last.with_changes(comma=libcst.MaybeSentinel.DEFAULT)]}
+    if not is_first:
+        lpar = lpar.with_changes(whitespace_after=without_comments(lpar.whitespace_after))
+    if not is_last:
+        *others, last = items
+        items = [*others, last.with_changes(comma=_last_comma(last.comma, rpar.whitespace_before))]
+        rpar = libcst.RightParen()
+    return {"items": items, "lpar": lpar, "rpar": rpar}
+
+
+def _last_comma(
+    comma: libcst.Comma | libcst.MaybeSentinel, end: libcst.BaseParenthesizableWhitespace
+) -> libcst.Comma | libcst.MaybeSentinel:
+    """Return the comma after the last item before a parenthesis: none on one line, else with ``end`` as its indent."""
+    space = comma.whitespace_after if isinstance(comma, libcst.Comma) else None
+    if not isinstance(space, libcst.ParenthesizedWhitespace) or not isinstance(comma, libcst.Comma):
+        return libcst.MaybeSentinel.DEFAULT
+    if isinstance(end, libcst.ParenthesizedWhitespace):
+        space = space.with_changes(indent=end.indent, last_line=end.last_line)
+    return comma.with_changes(whitespace_after=space)
+
+
+# -- what is reported ------------------------------------------------------------------------------------------
+
+
+def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
+    """
+    Return an entry for each call of a function of kwik that lacks a parameter added in 2.0, converted or not.
+
+    ``**kwargs`` does not count as giving it: what fills the mapping was written before the parameter was there. What a
+    class of kwik takes more is an option of its constructor, which a call may leave out.
+    """
+    symbols = analysis.facts.symbols
+    manifest, found = symbols.manifest, []
+    for site in CallGraph.build(symbols).code.calls:
+        target = resolve_call(site.node, module=site.module, function=site.owner, symbols=symbols, manifest=manifest)
+        is_kwik = isinstance(target, Resolved) and target.kind == "kwik"
+        symbol = manifest.symbols.get(target.target) if is_kwik else None
+        if symbol is None or symbol.kind == "class" or site.is_quoted:
+            continue
+        given = {_keyword(arg) for arg in site.node.args}
+        if lacking := [name for name in symbol.added_params if name not in given]:
+            listed = " and ".join(f"`{name}`" for name in lacking)
+            line = symbols.span_of(site.module, site.node).line
+            message = f"`{symbol.name}` takes {listed} in 2.0, which this call does not give"
+            fix = f"pass {listed}, as the other calls of kwik in the same code do"
+            found.append(entry("CV023", symbols.index.modules[site.module].path, line, message, fix))
+    return found

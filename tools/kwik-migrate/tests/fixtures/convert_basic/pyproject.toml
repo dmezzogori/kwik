@@ -1,0 +1,2 @@
+[tool.kwik-migrate]
+async_roots = ["app.probe"]

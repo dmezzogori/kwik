@@ -118,6 +118,8 @@ class SymbolIndex(Inference):
         self.origins = Origins(self)
         self.call_graph: CallGraph | None = None
         """The calls of the project, once ``CallGraph.build`` has found them."""
+        self.names_taken: Mapping[str, set[str]] | None = None
+        """What other modules take from each one, once ``import_edits.names_taken`` has found it."""
 
         self._fill(collected)
 

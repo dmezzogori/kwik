@@ -1,12 +1,17 @@
-"""A module written in a test, with the usual imports, and what its analysis says of its code."""
+"""A module written in a test, with the usual imports, what its analysis says of its code, and its conversion."""
 
+from dataclasses import dataclass
 from pathlib import Path
 
 from kwik_migrate.convert.analysis import Analysis, CallSite
+from kwik_migrate.convert.config import Config
+from kwik_migrate.convert.manifest import Manifest
+from kwik_migrate.convert.pipeline import ConvertResult, convert
+from kwik_migrate.report import Entry
 
 from tests.conftest import write
 
-from .conftest import analyse_, check_invariants, project
+from .conftest import analyse_, check_invariants, project, write_files
 from .rewriting import assert_nothing_left
 
 HEADER = (
@@ -59,3 +64,44 @@ def codes(analysis: Analysis) -> list[str]:
 def names(analysis: Analysis) -> set[str]:
     """Return the converted functions, without the module they are in."""
     return {name.split(".", 2)[2] for name in analysis.to_async}
+
+
+@dataclass(frozen=True)
+class Project:
+    """A converted project: the text of its files, changed or not, and the entries of the first run."""
+
+    files: dict[str, str]
+    entries: list[Entry]
+    result: ConvertResult
+
+    @property
+    def codes(self) -> list[str]:
+        """Return the codes of the entries."""
+        return [entry.code for entry in self.entries]
+
+
+def convert_files(tmp_path: Path, files: dict[str, str]) -> Project:
+    """
+    Write ``files``, whose module ``app.m`` is async, and convert them, as the command would.
+
+    The result is written back and converted again, which must change nothing.
+    """
+    write_files(tmp_path, {"pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.m"]\n'} | files)
+    config = Config.load(tmp_path)
+    manifest = Manifest.load(overlays=config.manifest_overlays)
+    result = convert(tmp_path, config, manifest)
+    for path, source in result.sources.items():
+        path.write_bytes(source.encode(result.encodings[path]))
+    again = convert(tmp_path, config, manifest)
+    assert again.sources == {}
+    assert {entry.code for entry in again.entries} <= {entry.code for entry in result.entries}
+    texts = {tmp_path / name: text for name, text in files.items() if name.endswith(".py")} | result.sources
+    return Project(
+        {path.relative_to(tmp_path).as_posix(): text for path, text in texts.items()}, result.entries, result
+    )
+
+
+def convert_module(tmp_path: Path, source: str, **files: str) -> str:
+    """Return the new source of ``app.m``, which has no imports but its own, in a project with other modules."""
+    others = {f"src/app/{name}.py": text for name, text in files.items()}
+    return convert_files(tmp_path, {"src/app/m.py": source} | others).files["src/app/m.py"]
