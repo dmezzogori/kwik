@@ -8,18 +8,20 @@ client is given to something that is not followed, nothing shows that its reques
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import libcst
 import libcst.matchers as m
+from libcst.metadata import ParentNodeProvider
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
 from kwik_migrate.convert.patches import code_of, is_covered
 from kwik_migrate.convert.sites import Code
+from kwik_migrate.convert.symbols import FunctionInfo
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.patches import Patches
@@ -195,15 +197,15 @@ class ClientUses:
 
     def _given(self, code: Code) -> Iterator[Finding]:
         """Yield the places that give the client to something that is not followed."""
-        for node, scope, where in (*self._leaving(code), *self._kept(code)):
-            if self._clients.is_any_client(node, scope):
+        for node, scope, where in (*self._leaving(code), *self._unpacked(code), *self._kept(code)):
+            if self._clients.is_any_client(node, scope) or self._clients.is_in(node, scope):
                 yield Finding("CV011", node, GIVEN.format(code_of(node), where), CHECK_REQUESTS)
 
     def _leaving(self, code: Code) -> Iterator[_Leaving]:
         """Yield the names that a container gets, or that something gets which is not followed."""
         for site, use, call in code.named:
             where = None
-            if use == "item":
+            if use == "item" and not self._is_taken_apart(site):
                 where = IN_CONTAINER
             elif use == "value" and site.within:
                 where = IN_LAMBDA
@@ -212,15 +214,58 @@ class ClientUses:
             if where is not None:
                 yield site.node, site.scope, where
 
+    @staticmethod
+    def _unpacked(code: Code) -> Iterator[_Leaving]:
+        """Yield what a call gets with a star, which is not followed into any function."""
+        for site in code.calls:
+            starred = (arg.value for arg in site.node.args if arg.star == "*")
+            yield from ((node, site.scope, TO_CALL.format(code_of(site.node.func))) for node in starred)
+
     def _kept(self, code: Code) -> Iterator[_Leaving]:
         """Yield what is kept in an item, or in an attribute of an object that is not known."""
         for target, site in code.stored:
             holder = target.value if isinstance(target, libcst.Attribute | libcst.Subscript) else None
-            if holder is None:
-                continue
+            if holder is None or isinstance(site.node, libcst.Tuple):
+                continue  # the items of a tuple are looked at themselves
             if isinstance(target, libcst.Subscript) or self._symbols.type_of(holder, site.scope) is None:
                 where = IN_ATTRIBUTE if isinstance(target, libcst.Attribute) else IN_CONTAINER
                 yield site.node, site.scope, where
+
+    def _is_taken_apart(self, site: Site[libcst.BaseExpression]) -> bool:
+        """
+        Tell whether an item is one of a tuple that the graph of the fixtures follows to where it is unpacked.
+
+        So it is in what a variable gets or a function gives, and in an argument of a function of the project. What is
+        done there with the tuple as a whole has a finding itself.
+        """
+        parents = self._symbols.index.modules[site.module].wrapper.resolve(ParentNodeProvider)
+        node, path = cast("libcst.CSTNode", site.node), list[int]()
+        while isinstance(element := parents[node], libcst.Element) and isinstance(parents[element], libcst.Tuple):
+            node = parents[element]
+            path.insert(0, node.elements.index(element))
+        is_taken = False
+        match parents[node]:
+            case libcst.Assign(targets=targets):
+                is_taken = all(self._takes(target.target, path, site.scope) for target in targets)
+            case libcst.AnnAssign(target=target):
+                is_taken = self._takes(target, path, site.scope)
+            case libcst.Return():
+                is_taken = True
+            case libcst.Yield():
+                is_taken = isinstance(site.owner, FunctionInfo) and site.owner.pytest_role == "fixture"
+            case libcst.Arg(star="") as arg:
+                func = cast("libcst.Call", parents[arg]).func
+                is_taken = bool(self._symbols.functions_behind(func, site.scope))
+        return is_taken and bool(path) and not m.findall(node, m.StarredElement())
+
+    def _takes(self, target: libcst.BaseExpression, path: Sequence[int], scope: Scope) -> bool:
+        """Tell whether the item of a tuple goes to a variable, or an attribute of a known object, or stays in it."""
+        if isinstance(target, libcst.Tuple | libcst.List):
+            is_plain = path and not m.findall(target, m.StarredElement())
+            return bool(is_plain) and self._takes(target.elements[path[0]].value, path[1:], scope)
+        if isinstance(target, libcst.Attribute):
+            return self._symbols.type_of(target.value, scope) is not None
+        return isinstance(target, libcst.Name)
 
     def _is_followed(self, call: libcst.Call, scope: Scope) -> bool:
         """Tell whether what a call is given is followed into it, or cannot be used there for a request."""

@@ -421,6 +421,19 @@ class _Reader(CallableReader):
         finally:
             self._stops = False
 
+    def parts_behind(
+        self, expression: libcst.BaseExpression, scope: Scope
+    ) -> Iterator[tuple[libcst.BaseExpression, Scope]]:
+        """Yield the items of the tuples that an expression may stand for, each with its scope."""
+        things = self.values_behind(expression, scope)
+        for thing in things:  # it grows
+            fixture = self.found[thing.name] if thing.kind == "fixture" else None
+            if fixture is not None and fixture.function is not None:
+                things += [one for one in self._passed_on_by(fixture.function) if one not in things]
+            if thing.kind == "tuple":
+                tuple_, inside, _ = self._tuples[thing.name]
+                yield from ((element.value, inside) for element in tuple_.elements)
+
     def made_behind(self, expression: libcst.BaseExpression, scope: Scope) -> set[libcst.Call]:
         """Return the calls of libraries that make the object an expression may be, whatever its annotation says."""
         self.made = set()

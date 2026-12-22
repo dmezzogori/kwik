@@ -1277,15 +1277,21 @@ def test_a_fixture_that_gives_the_client_in_a_tuple(tmp_path: Path) -> None:
                     c, _ = both
                     assert c.get("/").json() == "index"
                 def test_item(both): assert both[0].get("/").json() == "index"
+                def test_given(both):
+                    def fetch(c, number): return c.get("/").json() * number
+                    assert fetch(*both) == "index"
                 class TestIn:
                     @pytest.fixture(autouse=True)
                     def setup(self, client, session): self.client, self.session = client, session
                     def test_attribute(self): assert self.client.get("/").json() == "index"
             """
         },
-        {},
-        {},
-        *["CV011"] * 2,  # the tuple is a container, whoever takes the client out of it
+        {"test_given": "CV011"},
+        {
+            "def test_given(both)": "async def test_given(both)",
+            "    def fetch(c, number): return c.get": "    async def fetch(c, number): return (await c.get",
+            '("/").json() * number\n    assert fetch(*both)': '("/")).json() * number\n    assert (await fetch(*both))',
+        },
     )
 
 

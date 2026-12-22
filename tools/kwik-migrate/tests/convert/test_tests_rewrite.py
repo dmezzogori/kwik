@@ -1050,8 +1050,11 @@ STATE = {}
 other = TestClient(FastAPI())
 
 def read(c): return c.get("/")
+def give(c): return c, 1
 @pytest.fixture
 def mine(): return TestClient(FastAPI())
+@pytest.fixture
+def both(client): return client, 1
 """
 
 
@@ -1074,6 +1077,11 @@ def mine(): return TestClient(FastAPI())
             assert getattr(identity, "get_as")(None, "/") and getattr(identity, unknown)(None, "/")
             own = client.sibling(client_address=("a", 1)); own.get("/")
             anonymous.get("/")
+            c, number = client, 1; c.get("/")
+            first, (number, nested) = both, (1, client); first[0].get("/"); nested.get("/")
+            pair = client, 1; pair[0].get("/")
+            both[0].get("/"); print(both)
+            given = give(client); given[0].get("/")
             kept = Kept(client); kept.client.get("/"); Kept(kept.client).client.get("/")
             assert other.get("/") and mine.get("/")
             mocked = MagicMock(spec=TestClient)
@@ -1111,9 +1119,15 @@ def mine(): return TestClient(FastAPI())
             get = getattr(identity, "get_as")
             get = getattr(identity, unknown)
             calls = [identity.get_as]
-            c, number = client, 1
-            both = client, 1
             unknown.client, unknown.number = client, 1
+            first, *rest = client, 1
+            for one in (client, other): one.get("/")
+            wrap((client, 1))
+            wrap(both)
+            wrap(*both)
+            pairs = [both]
+            STATE["both"] = both
+            Holder.both = client, 1
             wrap(client)
             Box(client)
             clients = [client]
@@ -1136,7 +1150,7 @@ def test_uses_of_the_client(tmp_path: Path, uses: str, code: str | None) -> None
         f"{CLIENT_USES.lstrip()}@pytest.fixture\ndef identity(client): return IdentityAwareTestClient(client)\n"
         '@pytest.fixture\ndef anonymous(client): return client.sibling(client_address=("a", 1))\n'
         "@pytest.fixture\ndef nothing(): ...\n"
-        f"def test_a(client, unknown, mine, identity, anonymous, nothing):\n{body}"
+        f"def test_a(client, unknown, mine, identity, anonymous, nothing, both):\n{body}"
     )
     found = converted(tmp_path, test_a=source)
     at = entries_at(found, "test_a", source)
