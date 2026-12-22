@@ -8,7 +8,7 @@ through variables, the results of functions, and the parameters of a function wh
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, override
 
 import libcst
 
@@ -27,6 +27,11 @@ ThingKind = Literal["function", "class", "instance", "outside", "made", "lambda"
 
 MAX_FRAMES = 4
 """How many calls inside each other are followed to what they return."""
+
+MAX_READS = 1000
+"""How many expressions a ``LimitedReader`` reads for one question; past the limit, the rest is unknown."""
+MAX_DEPTH = 40
+"""How many of them one leads to after the other, as through the callers of callers; past it, too."""
 
 UNTYPED = frozenset(
     {
@@ -273,3 +278,36 @@ class CallableReader:
             or self._defined(self._symbols.resolve(arg.value, passing.scope) or "") is not None
             for arg in args
         )
+
+
+class LimitedReader(CallableReader):
+    """Follows an expression only so far: what takes longer to find is unknown."""
+
+    _left = _depth = 0
+
+    @override
+    def read(self, expression: libcst.BaseExpression, scope: Scope) -> list[Thing]:
+        self._begin()
+        return super().read(expression, scope)
+
+    def _begin(self) -> None:
+        """Start with a new question."""
+        self._left = MAX_READS
+
+    @override
+    def _read(
+        self, expression: libcst.BaseExpression, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]
+    ) -> list[Thing]:
+        self._left -= 1
+        if self._left < 0 or self._depth == MAX_DEPTH:
+            return [UNKNOWN]
+        self._depth += 1
+        found = self._read_one(expression, scope, frames, seen)
+        self._depth -= 1
+        return found
+
+    def _read_one(
+        self, expression: libcst.BaseExpression, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]
+    ) -> list[Thing]:
+        """Return what one expression may stand for, within the limits."""
+        return super()._read(expression, scope, frames, seen)

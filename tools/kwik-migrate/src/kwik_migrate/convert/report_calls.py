@@ -1,0 +1,291 @@
+"""
+The calls that may need an ``await`` and get none: those that are not resolved, and those in places that cannot await.
+
+**CV010** is for a call that neither the resolver nor the analysis explains, one entry for each. It is there when a
+coroutine that the conversion makes, or an earlier one has made, may be dropped. There is none when the object is known
+to be another one that has the method, or when everything that gets the coroutine awaits it. It has three rules:
+
+- the call has the name of a function that becomes a coroutine in the project or in kwik, and its arguments fit the
+  parameters. The object of a method is not counted among them, and a text does not fit a parameter that is a number,
+  bytes, a UUID, or a date or time. Methods and the functions of modules count, but a function in another one only when
+  it is given away or has a decorator, and functions of tests only for calls in tests. The methods of a store of auth
+  sessions take one argument, as those of a dictionary do, so without a keyword the object has to be named like a store;
+- in a function that is a coroutine, now or after the conversion, or a ``def`` that the event loop runs, or in one
+  inside it, the call is one of a method of a sync session that becomes a coroutine of ``AsyncSession``, on a name or an
+  attribute or item of one, with arguments that SQLAlchemy takes: ``x.get(key, 0)`` is no call of a session, and
+  ``x.get(Book, 0)`` is one. What a method of a session gives is not taken for another session;
+- the function is ``async def`` already because of an earlier conversion, or because somebody corrected it by hand as an
+  entry says, and its coroutine is lost: no conversion adds the ``await`` any more. Such a function names or awaits what
+  only 2.0 has, or it awaits a call that may be one of these coroutines, also through a variable or ``partial``, or
+  reads or enters what such a generator gives. ``coroutines`` tells what is lost.
+
+A function that is given to a thread, an executor, ``partial``, ``map`` or ``sorted`` is called too, and so is
+``getattr(x, "load")(1)``. The analysis follows neither, except for the functions of the project that are known, and for
+the methods of a session or of kwik that a thread or an executor gets. Of any other method of these two, the entry says
+what the object is.
+
+The first two do not report an object that is known: a module, an object of a library, or one of a class of Python or
+of the project that has the method, also through variables, attributes, items, loops, ``with``, the values that the
+callers in sight pass (those in tests only to code of the tests) when there can be no others, dependencies and fixtures.
+An object whose class lacks the method is another one than it seems, unless a base of a library may have it, and so is
+the attribute that SQLAlchemy, SQLModel, Pydantic, ``dataclasses`` or ``attrs`` describes in the body of a class, as
+``relationship`` and ``field`` do. Nothing proves which one an object is that may be of two classes. It is reported when
+one of them has the coroutine, and also when the method stays sync in both, and a third class has a converted one of the
+name. ``receivers`` finds these. A function that a parameter holds is not reported where it is called when the analysis
+reports the place where it is given.
+
+**CV030** and **CV034** are the places that ``Analysis.blocked`` has for them: this module only says what to do.
+
+**CV035** is for ``object_session(x)``, and for ``.session`` of ``inspect(x)``, which give the sync session inside an
+async one. Such code stands in properties of models, which any code may read, so it is reported wherever it is not
+certain that the code stays sync. A state that a variable holds has one entry, however often its session is read.
+
+**What is not seen**, and so not reported:
+
+- a call of a coroutine under another name: ``run(load)`` with ``def run(fn): return fn()``, ``go = x.load`` and
+  ``go(1)``, ``x.load.__call__(1)``, ``methodcaller("load", 1)(x)`` and ``attrgetter("load")(x)(1)``. For a function of
+  the project that is known, the analysis reports the place where it is given away, unless it is a route, a dependency
+  or another root. For a method of an object that is not known nothing does, unless it is given to one of the functions
+  in ``called``, which has not all that call one (``filter``, ``max``, ``Timer``): nearly all attributes that are read
+  are data;
+- a function that is ``async def`` already and is given to ``partial``, whose result may be awaited;
+- a coroutine that a variable holds and that is awaited in only one branch, or before the variable gets another one;
+- a function that was a coroutine before any conversion: code that works awaits it wherever that is needed;
+- a function that is ``async def`` because of a conversion and does not show it: a dependency that became one without
+  any ``await``, and one that was corrected by hand and only awaits a task, what a ``def`` gives back, or the
+  transaction of an object that is not known;
+- a caller that drops what a function gives back, when another one awaits it and this one is ``getattr(a, "f")(x)``,
+  reads a property of an object that is not known, or calls an object whose ``__call__`` is converted;
+- an attribute that a class below the one that is known gives another object, or code outside the class, as with
+  ``self.repo = Memory()`` in the class and ``service.repo = Repo()`` elsewhere;
+- an unresolved ``x.execute(...)`` in a function that stays ``def`` and that nothing in sight runs in the event loop;
+- a session that a call or another expression gives, as in ``get_db().execute(...)`` and ``(a or b).execute(...)``, when
+  nothing says that it is one;
+- the methods of ``AsyncSession`` that a sync session does not have, such as ``stream``;
+- an object that is called itself, as in ``check(x)``, when only its class would show that ``__call__`` is converted;
+- a store of auth sessions under a name that does not say so;
+- an object that a library keeps for the application, as in ``request.scope["repo"]`` and ``app.extra["repo"]``, in an
+  attribute of its own, as after ``app.repo = Repo()``, or in a registry or container, and a session of a library of its
+  own. The attributes ``state``, ``context`` and ``obj``, containers, the functions of Python that give back what they
+  get, and an object that is given to a function of a library whose result has the method are the exceptions;
+- a method that a class of the project puts in the place of one of ``dict`` or another class of Python, on an object
+  that is annotated with that class;
+- a method that is called on its class with the object as an argument, and one whose decorator changes its parameters;
+- ``object_session`` that is given to another function, as in ``map(object_session, books)``, and the state of an
+  object in ``obj._sa_instance_state``;
+- the methods of a transaction that is held in a variable, as ``commit`` of ``session.begin()``.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import libcst
+
+from kwik_migrate.convert import contexts, findings, names
+from kwik_migrate.convert.advice import Advice, shown
+from kwik_migrate.convert.callers import find_callers
+from kwik_migrate.convert.codes import entry
+from kwik_migrate.convert.findings import MANY
+from kwik_migrate.convert.receivers import (
+    INSPECT,
+    OBJECT_SESSION,
+    SESSIONS_OF_STATE,
+    ReceiverReader,
+)
+from kwik_migrate.convert.resolve import run_sync_callback
+from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE
+from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.unresolved import UnresolvedCalls
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
+    from kwik_migrate.convert.analysis import Analysis, Blocked
+    from kwik_migrate.convert.callables import Thing
+    from kwik_migrate.convert.config import Config
+    from kwik_migrate.convert.sites import Site
+    from kwik_migrate.convert.unresolved import Found
+    from kwik_migrate.convert.uses import CallSite
+    from kwik_migrate.report import Entry
+
+GIVEN_TO = {
+    contexts.CALLBACK: "what calls it without awaiting it",
+    contexts.RUN_SYNC: "`run_sync`, which does not await it",
+}
+"""What a coroutine is given to, by the reason that this does not await it."""
+
+SYNC_INSIDE = "gives the sync session inside the async one, which can only be used in `run_sync`"
+ASYNC_FOUND = "gives an async session, whose methods have to be awaited"
+USE_ASYNC = (
+    "use `sqlalchemy.ext.asyncio.async_object_session` and await its methods, or take the session as a parameter"
+)
+LOAD_BEFORE = "load what it needs before, or make it a coroutine that takes the session as a parameter"
+
+
+def report(analysis: Analysis, config: Config) -> list[Entry]:
+    """Return the entries for calls that are not resolved and places that cannot await, in the order of the source."""
+    found = _Report(analysis, config)
+    return sorted([*found.unresolved(), *found.contexts(), *found.sessions_of_objects()])
+
+
+def _either(targets: Sequence[str]) -> str:
+    """Return names as the alternatives in a sentence, and how many more there are."""
+    parts = [f"`{name}`" for name in targets[:MANY]]
+    if len(targets) > MANY:
+        parts.append(f"{len(targets) - MANY} more")
+    *others, last = parts
+    return f"{', '.join(others)} or {last}" if others else last
+
+
+class _Report:
+    """Makes the entries of an analysis."""
+
+    def __init__(self, analysis: Analysis, config: Config) -> None:
+        self._analysis = analysis
+        self._config = config
+        self._facts = analysis.facts
+        self._symbols = analysis.facts.symbols
+        self._graph = analysis.facts.graph
+        self._code = analysis.facts.graph.code
+        self._reader = ReceiverReader(self._symbols, self._code, find_callers(analysis))
+        self._unresolved = UnresolvedCalls(analysis, self._reader)
+        self._advice = Advice(analysis, self._reader)
+
+    def _entry(self, code: str, site: CallSite, message: str, fix: str) -> Entry:
+        return entry(code, self._symbols.index.modules[site.module].path, site.line, message, fix)
+
+    def _shown(self, module: str, node: libcst.BaseExpression) -> str:
+        return shown(self._symbols, module, node)
+
+    # -- calls that are not resolved ---------------------------------------------------------------------------
+
+    def unresolved(self) -> Iterator[Entry]:
+        """Yield an entry for each call that may give a coroutine, and that nothing explains."""
+        for found in self._unresolved.find():
+            yield self._of_call(found)
+
+    def _of_call(self, found: Found) -> Entry:
+        called, site = found.called, found.called.site
+        is_call = called.runs is None and isinstance(site.node, libcst.Call)
+        text = f"`{self._shown(site.module, site.node.func if is_call else site.node)}`"
+        if called.runs is None:
+            text += f" in `{site.caller}`"
+        else:
+            text += f", which `{self._shown(site.module, called.outer.node.func)}` gets in `{site.caller}`,"
+        kind = "coroutines" if len(found.targets) > 1 else "a coroutine"
+        when = "already" if found.is_already else "after the conversion"
+        text += f" {'is' if found.is_known else 'may be'} {_either(found.targets)}, {kind} {when}"
+        if found.is_known:
+            text += ", and nothing in sight awaits it"
+        elif (protocol := self._advice.protocol_of(called)) is not None:
+            text += f": it is not known which class takes the place of the protocol `{protocol}`"
+        else:
+            text += f": it is not known what `{self._shown(site.module, self._advice.unknown_in(called))}` is"
+        return self._entry("CV010", self._unresolved.place_of(site), text, self._advice.of_call(found))
+
+    # -- places that cannot await ------------------------------------------------------------------------------
+
+    def contexts(self) -> Iterator[Entry]:
+        """Yield the entries for what the analysis has left where nothing can await."""
+        readers = {use.within: use.consumer for use in self._facts.uses.uses if use.consumer is not None}
+        expressions: dict[CallSite, list[Blocked]] = {}
+        for item in self._analysis.blocked:
+            if item.cause is not None:
+                continue  # its cause is reported
+            if item.code == "CV030":
+                yield self._context(item)
+            elif item.code == "CV034" and item.within is not None:
+                expressions.setdefault(item.within, []).append(item)
+        for place, items in expressions.items():
+            yield self._generator(place, items, readers[place])
+
+    def _context(self, item: Blocked) -> Entry:
+        """Return the entry for a use that cannot be awaited where it is."""
+        holder, target, reason = item.holder, item.target, item.reason
+        own = self._facts.sync_only.get(holder)
+        if reason in findings.PLACES.values():
+            message = f"`{holder}` uses `{target}` {reason}"
+        elif reason == own:
+            article = "an" if reason[0] in "aeiou" else "a"
+            message = f"`{holder}` uses `{target}` and cannot await it: it is {article} {reason}"
+        elif reason in GIVEN_TO:
+            message = f"`{holder}` gives `{target}`, which is a coroutine, to {GIVEN_TO[reason]}"
+        elif holder == target:
+            message = f"`{holder}` stays sync: {reason}"
+        else:
+            message = f"`{holder}` uses `{target}`: {reason}"
+        return self._entry("CV030", item.site, message, self._advice.of_blocked(item))
+
+    def _generator(self, place: CallSite, items: Sequence[Blocked], reader: str) -> Entry:
+        """Return the entry for a generator expression that something reads to its end."""
+        targets = findings.listed([f"`{name}`" for name in dict.fromkeys(item.target for item in items)])
+        message = f"`{items[0].holder}` uses {targets} in a generator expression that `{reader}` reads"
+        fix = f"give `{reader}` a list comprehension, which can await in an `async def` function"
+        return self._entry("CV034", place, f"{message}, which cannot read an async one", fix)
+
+    # -- the session of an object ------------------------------------------------------------------------------
+
+    def sessions_of_objects(self) -> Iterator[Entry]:
+        """Yield an entry for each place that takes the session from an object."""
+        callbacks = {node for site in self._code.calls if (node := self._given_sync_session(site)) is not None}
+        calls = [(site, SYNC_INSIDE) for site in self._code.calls if self._is_object_session(site)]
+        reads = [
+            (site, ASYNC_FOUND if site.node.attr.value == "async_session" else SYNC_INSIDE)
+            for site in self._code.reads
+            if site.node.attr.value in SESSIONS_OF_STATE
+            if any(thing.name in INSPECT for thing in self._reader.read(site.node.value, site.scope))
+        ]
+        found: dict[object, tuple[CallSite, Entry]] = {}
+        for site, what in (*calls, *reads):
+            if site.is_quoted or not callbacks.isdisjoint(site.within) or self._stays_sync(site):
+                continue
+            message = f"`{self._shown(site.module, site.node)}` in `{site.caller}` {what}"
+            fix = LOAD_BEFORE if site.caller in self._facts.sync_only else USE_ASYNC
+            place = self._unresolved.place_of(site)
+            key = self._state_of(site) or place
+            if key not in found or place < found[key][0]:
+                found[key] = place, self._entry("CV035", place, message, fix)
+        yield from (entry for _, entry in found.values())
+
+    def _state_of(self, site: Site[libcst.BaseExpression]) -> tuple[object, ...] | None:
+        """Return what stands for the state that a session is read of, when a variable or an attribute holds it."""
+        match site.node:
+            case libcst.Attribute(value=libcst.Name(value=name), attr=attr):
+                scope, _ = self._symbols.possible_bindings(name, site.scope)
+                return scope, name, attr.value
+            case libcst.Attribute(value=libcst.Attribute(value=holder, attr=name), attr=attr):
+                return self._symbols.type_of(holder, site.scope), name.value, attr.value
+        return None
+
+    def _given_sync_session(self, site: Site[libcst.Call]) -> libcst.Lambda | None:
+        found = run_sync_callback(site.node, module=site.module, function=site.owner, symbols=self._symbols)
+        return found.callback if found is not None and isinstance(found.callback, libcst.Lambda) else None
+
+    def _is_object_session(self, site: Site[libcst.Call]) -> bool:
+        """Tell whether a call is one of ``object_session``, or of the method of that name of a session."""
+        func = site.node.func
+        name = self._symbols.resolve(func, site.scope)
+        if name in OBJECT_SESSION:
+            return True
+        if not isinstance(func, libcst.Attribute) or func.attr.value != "object_session":
+            return False
+        holders = self._reader.read(func.value, site.scope)
+        return any(self._has_object_session(thing) for thing in holders)
+
+    def _has_object_session(self, thing: Thing) -> bool:
+        is_session = any(self._symbols.is_subclass(thing.name, cls) for cls in (names.SESSION, names.ASYNC_SESSION))
+        return is_session or thing.kind == "unknown"
+
+    def _stays_sync(self, site: Site[libcst.CSTNode]) -> bool:
+        """Tell whether it is certain that code runs with a sync session, whatever is converted."""
+        analysis, facts, name = self._analysis, self._facts, site.caller
+        if not isinstance(site.owner, FunctionInfo):
+            return site.module in facts.test_modules or self._config.matches_keep_sync(name)
+        if name in analysis.in_event_loop:
+            return False
+        if facts.is_test_code(name) or name in analysis.excluded or name in facts.in_task:
+            return True
+        root = facts.pinned.get(name)
+        # A library may call its method in the event loop.
+        return root is not None and facts.kept.get(root) != EXTERNAL_OVERRIDE

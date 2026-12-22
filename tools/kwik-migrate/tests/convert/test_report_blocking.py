@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from kwik_migrate.convert.callables import MAX_DEPTH
 from kwik_migrate.convert.report_blocking import report
 from kwik_migrate.report import Entry
 
@@ -234,6 +235,17 @@ def test_client_wherever_it_was_made(tmp_path: Path, source: str) -> None:
 def test_method_that_only_has_the_same_name(tmp_path: Path, source: str) -> None:
     """An object that is not known to be a client is not reported because of the name of its method."""
     assert entries_of(tmp_path, source) == []
+
+
+@pytest.mark.parametrize("count", [30, 200])
+def test_long_chains_of_callers(tmp_path: Path, count: int) -> None:
+    """What a function gets is followed through the callers of its callers as far as that is safe."""
+    steps = "".join(f"def f{number}(x):\n    f{number - 1}(x)\n" for number in range(1, count))
+    start = f"{A}f{count - 1}(requests.Session())\n"
+    chain = entries_of(tmp_path / "a", f"def f0(x):\n    x.get(1)\n{steps}{start}")
+    assert targets(chain) == ["requests.Session.get"] * (count <= MAX_DEPTH)
+    circle = entries_of(tmp_path / "b", f"def f0(x):\n    x.get(1)\n    f{count - 1}(x)\n{steps}{start}")
+    assert targets(circle) == targets(chain)
 
 
 @pytest.mark.parametrize(
@@ -951,6 +963,9 @@ def test_connection_that_the_function_makes(tmp_path: Path, use: str) -> None:
     [
         ("return c", True),
         ("return c.cursor()", True),
+        ("return c.executemany(1, [])", True),
+        ("return c.cursor().execute(1)", True),
+        ("return c.cursor().executemany(1, [])", True),
         ("yield c", True),
         ("return c.execute(1).fetchall()", False),
         ("return c.execute(1).lastrowid", False),

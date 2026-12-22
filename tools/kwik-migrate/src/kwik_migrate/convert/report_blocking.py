@@ -45,8 +45,9 @@ calls have no ``CV070``, and the entry says when other async code gets to them.
 - a function of the project that the setting names, when ``run_sync`` runs it;
 - what runs once, at the import of a module or in a plain ``def`` handler of the startup;
 - functions with a parameter typed as a sync connection, which are those of migrations, unless they handle an event;
-- that a class keeps its ``sqlite3`` connection (``self.c = connect(...)`` in ``__init__`` or ``open``): the call is
-  reported, but its advice gives a thread only that function, and the connection then fails in any other.
+- that a class keeps its ``sqlite3`` connection (``self.c = connect(...)`` in ``__init__`` or ``open``), or that a plain
+  generator yields a cursor to a loop that uses it: the call is reported, but its advice gives a thread only that
+  function, and the connection then fails in any other.
 
 **What may be harmless**: a call at the startup, in an ``async def`` lifespan; one on a socket that is set not to block;
 and one in a method of a class with the base of a library that nothing calls in the event loop.

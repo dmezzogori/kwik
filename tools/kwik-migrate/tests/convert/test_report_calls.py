@@ -1,0 +1,2432 @@
+"""Tests for the report of calls that are not resolved, and of places that cannot await what they use."""
+
+import re
+from dataclasses import astuple, replace
+from pathlib import Path
+
+import pytest
+from kwik_migrate.convert import callables
+from kwik_migrate.convert.analysis import CallSite, extend_with_fixtures
+from kwik_migrate.convert.report_calls import report
+from kwik_migrate.report import Entry
+
+from tests.conftest import write
+
+from .conftest import analyse_, analyse_backwards, last_call, project, symbol_row
+from .snippets import KWIK, LOAD, ROUTE, source_analysis
+
+SHELF = f"class Shelf:\n    def fetch(self, key):\n        return {KWIK}\n"
+"""A class with a method that is converted."""
+F = "def f(x, *args, **kwargs):\n    "
+CONVERTED = f"def f(x, *args, **kwargs):\n    {KWIK}\n    "
+"""The start of a function that is converted, with an object of which nothing is known."""
+
+
+def entries_of(tmp_path: Path, source: str, **files: str) -> list[Entry]:
+    """Return the entries for a module ``app.m``."""
+    analysis = source_analysis(tmp_path, source, **files)
+    return report(analysis, analysis.facts.config)
+
+
+def line_of(entry: Entry) -> str:
+    """Return the line of the source an entry points at."""
+    return entry.path.read_text(encoding="utf-8").splitlines()[entry.line - 1].strip()
+
+
+def subjects(entries: list[Entry], code: str = "CV010") -> list[str]:
+    """Return what the entries, which all have ``code``, name first."""
+    assert {entry.code for entry in entries} <= {code}
+    return [entry.message.split("`")[1] for entry in entries]
+
+
+# -- calls that are not resolved ------------------------------------------------------------------------------
+
+
+def test_method_of_an_unknown_object(tmp_path: Path) -> None:
+    """A call that may be one of a converted method is reported once, with what it may call and what to do."""
+    [entry] = entries_of(tmp_path, f"{SHELF}{F}return x.fetch(1)\n")
+    assert (entry.code, entry.severity, entry.family) == ("CV010", "review", "conversion")
+    assert line_of(entry) == "return x.fetch(1)"
+    assert entry.message == (
+        "`x.fetch` in `app.m.f` may be `app.m.Shelf.fetch`, a coroutine after the conversion: "
+        "it is not known what `x` is"
+    )
+    assert entry.fix == (
+        "if it is, make `f` an `async def` function, await the call there, and await what calls `f`; or annotate `x` "
+        "with its class, as in `x: Shelf`, in the source before it is converted, and convert that"
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # Whatever holds the object, when nothing says what it is.
+        ("x.fetch(1)", ["x.fetch"]),
+        ("x.fetch(key=1)", ["x.fetch"]),
+        ("x.fetch(*args)", ["x.fetch"]),
+        ("x.shelf.fetch(1)", ["x.shelf.fetch"]),
+        ("x[0].fetch(1)", ["x[0].fetch"]),
+        ("x().fetch(1)", ["x().fetch"]),
+        ("kwargs['x'].fetch(1)", ["kwargs['x'].fetch"]),
+        ("kwargs.get('x').fetch(1)", ["kwargs.get('x').fetch"]),
+        ("args[0].fetch(1)", ["args[0].fetch"]),
+        ("[y.fetch(1) for y in args]", ["y.fetch"]),
+        ("return lambda y: y.fetch(1)", ["y.fetch"]),
+        ("for y in x:\n        y.fetch(1)", ["y.fetch"]),
+        ("with x as y:\n        y.fetch(1)", ["y.fetch"]),
+        ("y = getattr(x, 'y')\n    y.fetch(1)", ["y.fetch"]),
+        ("y = {'a': x}\n    y.pop('a').fetch(1)", ["y.pop('a').fetch"]),
+        ("y = contextvars.ContextVar('y')\n    y.get().fetch(1)", ["y.get().fetch"]),
+        ("y = x[0] if x else {}\n    y.fetch(1)", ["y.fetch"]),
+        ("y = x + x\n    y.fetch(1)", ["y.fetch"]),
+        ("y = x + x if x else {}\n    y.fetch(1)", ["y.fetch"]),
+        ("y = x\n    [y for y in made()]\n    y.fetch(1)", ["y.fetch"]),
+        ("y = x\n    [y for y in 'ab']\n    y.fetch(1)", ["y.fetch"]),
+        ("[y.fetch(1) for y in 'ab']", []),
+        (f"y = {KWIK}\n    y.fetch(1)", ["y.fetch"]),
+        ("x.fetch(1).upper()", ["x.fetch"]),
+        ("x.fetch(\n        1,\n    )", ["x.fetch"]),
+        # The name of another method, or arguments that the method does not take.
+        ("x.find(1)", []),
+        ("x.fetch()", []),
+        ("x.fetch(1, 2)", []),
+        ("x.fetch(name=1)", []),
+        ("x.get('key')", []),
+        ("x.update({'a': 1})", []),
+        ("x.delete(1)", []),
+        ("x.create()", []),
+        # It is awaited, or given to what runs it.
+        ("asyncio.run(x.fetch(1))", []),
+        ("asyncio.gather(x.fetch(1), *[y.fetch(1) for y in x])", []),
+        # A method of kwik takes its arguments by name.
+        ("x.get(entity_id=1, context=x)", ["x.get"]),
+        ("x[0].get_multi(context=x, name='a')", ["x[0].get_multi"]),
+        ("x.get_multi(1)", []),
+        ("x.build(session=x)", ["x.build"]),
+        # A call of a name.
+        ("fetch = x.fetch\n    fetch(1)", ["fetch"]),
+        ("fetch = made()\n    fetch(1)", []),
+        ("fetch = getattr(x, 'a')\n    fetch(1)", ["fetch"]),
+        ("fetch = next(args)\n    fetch(1)", ["fetch"]),
+        ("fetch = lambda y: y\n    fetch(1)", []),
+        ("fetch(1)", ["fetch"]),
+        ("fetch = None\n    fetch(1)", ["fetch"]),
+        ("x[0](1)", []),
+        # What does not fit in a message.
+        ("x[\n        0].fetch(1)", ["(...).fetch"]),
+        (f"x.{'y' * 60}.fetch(1)", ["(...).fetch"]),
+    ],
+)
+def test_calls_by_name_and_arguments(tmp_path: Path, body: str, expected: list[str]) -> None:
+    """The name of the method and the arguments say whether a call may be one of a coroutine."""
+    assert subjects(entries_of(tmp_path, f"import contextvars\n{SHELF}{F}{body}\n")) == expected
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Of a library, which knows nothing of the classes of the project.
+        "asyncio.fetch(1)",
+        "copy.fetch(1)",
+        "sqlalchemy.fetch(1)",
+        "wrap.fetch(1)",
+        "y = made()\n    y.fetch(1)",
+        "y = made().inner\n    y.other.fetch(1)",
+        "made()['a'].fetch(1)",
+        "y = made()\n    z = y.a if x else y.b\n    z.fetch(1)",
+        "y = made().execute(1)\n    y.fetch(1)",
+        "with made() as y:\n        y.fetch(1)",
+        "for y in made().rows():\n        y.fetch(1)",
+        "[y.fetch(1) for y in made()]",
+        "y = made(1) or made(2)\n    y.fetch(1)",
+        "y = MagicMock()\n    y.a.fetch(1)",
+        "y = MagicMock()\n    y.return_value.fetch(1)",
+        "with patch('a') as y:\n        y.b.fetch(1)",
+        "x.model_dump().fetch(1)",
+        "x.model_dump(mode='json')['a']['b'].fetch(1)",
+        "Other().model_dump().fetch(1)",
+        "for y in x.model_dump().values():\n        y.fetch(1)",
+        "vendor.traced(Other()).fetch(1)",
+        "vendor.traced(Shelf()).other.fetch(1)",
+        "for y in vendor.traced(Shelf()):\n        y.fetch(1)",
+        "y = contextvars.ContextVar('y')\n    y.fetch(1)",
+        # Of a class of the project below one of a library, which may have the method.
+        "y = Below()\n    y.fetch(1)",
+        "Below.fetch(1)",
+    ],
+)
+def test_objects_that_are_known(tmp_path: Path, body: str) -> None:
+    """An object that is known to be of another class is not reported, whatever the name of its method."""
+    imports = "import contextvars, copy, vendor\nfrom unittest.mock import MagicMock, patch\n"
+    source = f"{imports}class Other: ...\nclass Below(Hook): ...\n{SHELF}{F}{body}\n"
+    assert entries_of(tmp_path, source) == []
+
+
+@pytest.mark.parametrize(
+    ("body", "own"),
+    [
+        # Written in place, or made by Python.
+        ("{}.{call}", "pop(1)"),
+        ("y = {'a': 1}\n    y.{call}", "pop(1)"),
+        ("y = [z for z in x]\n    y.{call}", "pop(1)"),
+        ("y = dict(a=1)\n    y.{call}", "pop(1)"),
+        ("y = x | {}\n    y.{call}", "pop(1)"),
+        ("y = None if x else {}\n    y.{call}", "pop(1)"),
+        ("y = collections.defaultdict(list)\n    y.{call}", "pop(1)"),
+        ("'a'.{call}", "count(1)"),
+        ("y = f'{x}'\n    y.{call}", "count(1)"),
+        ("y = 'a' + x\n    y.{call}", "count(1)"),
+        ("str(Shelf()).{call}", "count(1)"),
+        ("args.{call}", "count(1)"),
+        ("y = (z for z in x)\n    y.{call}", "send(1)"),
+        ("kwargs.{call}", "pop(1)"),
+        ("y = 1\n    y.{call}", None),
+        ("y = not x\n    y.{call}", None),
+        ("y = lambda: 1\n    y.{call}", None),
+        ("f.{call}", None),
+        # Of a class of the project, with nothing above it that may have the method.
+        ("y = Other()\n    y.{call}", None),
+        ("Other.{call}", None),
+        ("y = Items()\n    y.{call}", "pop(1)"),
+        ("y = Kind.A\n    y.{call}", None),
+        # The annotation of a parameter, a module among them.
+        ("def g(y: dict[str, int]):\n        y.{call}", "pop(1)"),
+        ("def g(y: str):\n        y.{call}", "count(1)"),
+        ("def g(y: types.ModuleType):\n        y.{call}", None),
+        ("def g(y: types.SimpleNamespace):\n        y.{call}", None),
+    ],
+)
+def test_objects_whose_class_lacks_the_method(tmp_path: Path, body: str, own: str | None) -> None:
+    """The call would fail on them, so the object is another one; it is known when its class has the method."""
+    methods = "".join(
+        f"    def {name}(self, key):\n        return {KWIK}\n" for name in ("fetch", "pop", "count", "send")
+    )
+    source = (
+        "import abc, collections, enum, types\nfrom typing import Generic, TypeVar\nT = TypeVar('T')\n"
+        "class Other(abc.ABC, Generic[T]): ...\nclass Items(dict): ...\nclass Kind(enum.Enum):\n    A = 1\n"
+        f"class Shelf:\n{methods}{F}{body}\n"
+    )
+    [entry] = entries_of(tmp_path / "a", source.replace("{call}", "fetch(1)"))
+    assert "may be `app.m.Shelf.fetch`" in entry.message
+    assert "every class" not in (entry.fix or "")
+    if own is not None:
+        assert entries_of(tmp_path / "b", source.replace("{call}", own)) == []
+
+
+LIBRARY = (
+    "import attr, attrs, httpx, logging, redis, structlog, vendor\n"
+    "from dataclasses import dataclass, field\nfrom typing import Any\nfrom pydantic import PrivateAttr\n"
+    "from sqlalchemy.ext.associationproxy import AssociationProxy, association_proxy\n"
+    "from sqlalchemy.orm import relationship\nfrom sqlmodel import Relationship\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("attribute", "is_reported"),
+    [
+        ("x = relationship('Shelf')", True),
+        ("x = association_proxy('y', 'z')", True),
+        ("x: AssociationProxy[Any] = association_proxy('y', 'z')", True),
+        ("x: Any = field(default=None)", True),
+        ("x: Any = field(repr=False)", True),
+        ("x: Any = PrivateAttr(None)", True),
+        ("x = Relationship(back_populates='y')", True),
+        ("x = attrs.field()", True),
+        ("x = attr.ib(default=None)", True),
+        # Another library, or Python, makes the object itself, and an annotation says what it is.
+        ("x = vendor.Column(int)", False),
+        ("x = httpx.Client()", False),
+        ("x = redis.from_url('a')", False),
+        ("x = structlog.get_logger()", False),
+        ("x = logging.getLogger('a')", False),
+        ("x = vendor.CLIENT", False),
+        ("x = sqlalchemy.func", False),
+        ("x: vendor.Client = field(repr=False)", False),
+        ("def __init__(self):\n        self.x = vendor.Client()", False),
+    ],
+)
+def test_attributes_that_a_library_fills(tmp_path: Path, attribute: str, *, is_reported: bool) -> None:
+    """What describes an attribute in the body of a class stands for another object, which the instances have."""
+    source = f"{LIBRARY}{SHELF}class Book:\n    {attribute}\ndef f(b: Book):\n    b.x.fetch(1)\n"
+    assert subjects(entries_of(tmp_path / "a", source)) == ["b.x.fetch"] * is_reported
+    session = f"{LIBRARY}class Book:\n    {attribute}\nasync def f(b: Book):\n    b.x.commit()\n"
+    assert subjects(entries_of(tmp_path / "b", session)) == ["b.x.commit"] * is_reported
+
+
+@pytest.mark.parametrize("value", ["1", "{}", "'a'", "made()"])
+def test_member_of_an_enumeration(tmp_path: Path, value: str) -> None:
+    """It has the methods of its class, whatever its value is."""
+    source = (
+        f"import enum\nclass Kind(enum.Enum):\n    A = {value}\n"
+        f"    def get(self, key):\n        return {KWIK}\ndef f():\n    Kind.A.get(1)\n"
+    )
+    assert subjects([one for one in entries_of(tmp_path, source) if one.code == "CV010"]) == ["Kind.A.get"]
+
+
+@pytest.mark.parametrize(
+    ("annotation", "is_reported"),
+    [
+        ("", True),
+        (": Any", True),
+        (": object", True),
+        (": T", True),
+        (": Named", True),
+        (": dict", False),
+        (": dict[str, int]", False),
+        (": Mapping[str, int] | None", False),
+        (": 'httpx.Client'", False),
+        (": Other", False),
+        (": Derived", False),
+        (": Open", True),
+        (": types.ModuleType", True),
+        ("={}", True),
+        ("=made(items)", True),
+        ("=Depends(items)", False),
+        ("=Depends(Other)", False),
+        ("=Depends(unknown)", True),
+        ("=Depends(vendor.items)", False),
+        (": Annotated[Any, Depends(items)]", False),
+        (": Annotated[Any, Depends(unknown)]", True),
+        (": Annotated[Any, Depends(Other)] | None", False),
+        (": 'Items'", False),
+        (": Annotated[Any, 1, vendor.Doc(items)]", True),
+        (": Annotated[Any, Depends(items)] = None", False),
+    ],
+)
+def test_parameters(tmp_path: Path, annotation: str, *, is_reported: bool) -> None:
+    """The annotation of a parameter, or its dependency, says what it is; a base that is not known leaves it open."""
+    source = (
+        "import httpx, types, vendor\nfrom typing import Annotated, Any, Mapping, Protocol, TypeVar\nT = TypeVar('T')\n"
+        "class Named(Protocol):\n    def get(self, key): ...\nclass Other(dict): ...\nclass Derived(Hook): ...\n"
+        "class Open(bases()): ...\ndef items():\n    yield {}\ndef unknown(y):\n    return y\n"
+        f"Items = Annotated[Any, Depends(items)]\n{SHELF.replace('fetch', 'get')}"
+        f"def f(x{annotation}):\n    return x.get(1)\n"
+    )
+    assert subjects(entries_of(tmp_path, source)) == ["x.get"] * is_reported
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # An attribute holds what the class gives it.
+        ("def __init__(self, x):\n        self.x = x\n    def g(self):\n        self.x.fetch(1)", ["self.x.fetch"]),
+        ("def __init__(self):\n        self.x = vendor.Client()\n    def g(self):\n        self.x.fetch(1)", []),
+        ("x = None\n    def g(self):\n        self.x.fetch(1)", ["self.x.fetch"]),
+        ("x: vendor.Client\n    def g(self):\n        self.x.fetch(1)", []),
+        ("def g(self):\n        self.x.fetch(1)", ["self.x.fetch"]),
+        # The attribute may be the function itself.
+        ("def __init__(self, x):\n        self.fetch = x\n    def g(self):\n        self.fetch(1)", ["self.fetch"]),
+        ("def __init__(self):\n        self.fetch = made()\n    def g(self):\n        self.fetch(1)", []),
+        ("def __init__(self):\n        self.fetch = Shelf()\n    def g(self):\n        self.fetch(1)", []),
+        # A class below this one, or beside it, has the method.
+        ("def g(self):\n        self.fetch(1)", ["self.fetch"]),
+        ("def g(self):\n        super().fetch(1)", ["super().fetch"]),
+    ],
+)
+def test_attributes(tmp_path: Path, source: str, expected: list[str]) -> None:
+    """The attribute of an object of the project is what its class assigns to it."""
+    assert subjects(entries_of(tmp_path, f"import vendor\n{SHELF}class C:\n    {source}\n")) == expected
+
+
+HOLDER = "class A:\n    def __init__(self, y):\n        self.y = y\n    def go(self):\n        self.y.fetch(1)\n"
+PROXY = "class Proxy:\n    def __init__(self, inner): ...\n    def __getattr__(self, name): ...\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # A class that gives whatever it is asked for, or that a class deriving from it stands for.
+        (f"{PROXY}def f(y):\n    Proxy(y).fetch(1)\n", ["Proxy(y).fetch"]),
+        (f"{PROXY}class Q(Proxy): ...\ndef f(y: Q):\n    y.fetch(1)\n", ["y.fetch"]),
+        (f"{PROXY.replace('attr__', 'attribute__')}def f(y: Proxy):\n    y.fetch(1)\n", ["y.fetch"]),
+        (f"{PROXY}def f(y: Proxy):\n    y.a.fetch(1)\n", ["y.a.fetch"]),
+        ("class Lazy:\n    __getattr__ = made()\ndef f(y: Lazy):\n    y.fetch(1)\n", ["y.fetch"]),
+        # An object annotated with the base of a library may be one of the project.
+        (
+            (
+                f"class Item(BaseModel):\n    def fetch(self, key):\n        {KWIK}\n"
+                "def f(b: BaseModel):\n    b.fetch(1)\n"
+            ),
+            ["b.fetch"],
+        ),
+        ("class Item(BaseModel):\n    inner = {}\ndef f(b: BaseModel):\n    b.inner.fetch(1)\n", ["b.inner.fetch"]),
+        ("class Item(BaseModel):\n    other = 1\ndef f(b: BaseModel):\n    b.fetch(1)\n", []),
+        ("class Items(dict):\n    fetch = made()\ndef f(b: dict):\n    b.fetch(1)\n", ["b.fetch"]),
+        # Nearly all of these are plain dictionaries.
+        (f"class Items(dict):\n    def get(self, key):\n        {KWIK}\ndef f(b: dict):\n    b.get(1)\n", []),
+        # The callers in sight are not all of them.
+        ("def go(y):\n    y.fetch(1)\ndef f():\n    go(made())\n", []),
+        ("def go(y):\n    y.fetch(1)\ndef f(x):\n    go(made())\n    x.add(go)\n", ["y.fetch"]),
+        ("def go(y):\n    return y\ndef f(x):\n    go(made()).fetch(1)\n    x.add(go)\n", []),
+        (
+            (
+                "class A:\n    def go(self, y): ...\nclass B(A):\n    def go(self, y):\n        y.fetch(1)\n"
+                "def f():\n    B().go(made())\n"
+            ),
+            ["y.fetch"],
+        ),
+        ("class A:\n    def go(self, y):\n        y.fetch(1)\ndef f(x):\n    A().go(made())\n", []),
+        (
+            "class A:\n    def go(self, y):\n        y.fetch(1)\ndef f(x):\n    A().go(made())\n    x.go(x)\n",
+            ["y.fetch"],
+        ),
+        ("@vendor.on('a')\ndef go(y):\n    y.fetch(1)\ndef f():\n    go(made())\n", ["y.fetch"]),
+        ("@functools.wraps(made)\ndef go(y):\n    y.fetch(1)\ndef f():\n    go(made())\n", []),
+        (f"{HOLDER}def f():\n    A(made())\n", []),
+        (f"{HOLDER}def f():\n    A(made())\nTABLE = [A]\n", ["self.y.fetch"]),
+        ("def go(y):\n    y.fetch(1)\ndef f(x):\n    go(made())\n    x.go(x)\n", ["y.fetch"]),
+        (
+            (
+                "class A:\n    def go(self, y):\n        y.fetch(1)\nclass B(A):\n    def go(self, y): ...\n"
+                "def f():\n    A().go(made())\n"
+            ),
+            ["y.fetch"],
+        ),
+        # These calls are known to run it, or something else.
+        (
+            (
+                "class A:\n    @functools.wraps(made)\n    def go(self, y):\n        y.fetch(1)\n"
+                "class B(A):\n    def run(self):\n        super().go(made())\n"
+            ),
+            [],
+        ),
+        (
+            (
+                "class A:\n    def merge(self, y):\n        y.fetch(1)\n"
+                "def f(ctx):\n    A().merge(made())\n    ctx.session.merge(ctx)\n"
+            ),
+            [],
+        ),
+        (
+            (
+                "class A:\n    def go(self, y):\n        y.fetch(1)\n"
+                "def f(x: 'vendor.Client'):\n    A().go(made())\n    x.go(x)\n"
+            ),
+            [],
+        ),
+        # What another class has under the same name says nothing of an attribute that is known.
+        (
+            (
+                "class A:\n    def __init__(self):\n        self.y = made()\nclass B(A):\n    y = {}\n"
+                "def f(b: A):\n    b.y.fetch(1)\n"
+            ),
+            [],
+        ),
+        # A property that gives the function.
+        (
+            (
+                "class C:\n    def __init__(self, y):\n        self.y = y\n    @property\n    def fetch(self):\n"
+                "        return self.y.fetch\ndef f(c: C):\n    c.fetch(1)\n"
+            ),
+            ["c.fetch"],
+        ),
+        ("class C:\n    @property\n    def fetch(self):\n        return made()\ndef f(c: C):\n    c.fetch(1)\n", []),
+        # A library gives back the object that it got, or one of its own.
+        ("def f():\n    vendor.traced(Shelf()).fetch(1)\n", ["vendor.traced(Shelf()).fetch"]),
+        ("def f():\n    y = vendor.Traced(name='a', inner=Shelf())\n    y.fetch(1)\n", ["y.fetch"]),
+        ("def f():\n    vendor.traced(crud_users).get(entity_id=1, context=None)\n", ["vendor.traced(crud_users).get"]),
+        ("def f():\n    vendor.traced(crud_users).fetch(1)\n", []),
+        (
+            (
+                "class Bag:\n    def __iter__(self): ...\n"
+                "def f():\n    for y in vendor.traced(Bag()):\n        y.fetch(1)\n"
+            ),
+            ["y.fetch"],
+        ),
+        # What is known of a class of the project, with one below it, stays known.
+        (
+            (
+                "class A:\n    def go(self, key): ...\nclass B(A):\n    def go(self, key): ...\n"
+                "def f(b: A):\n    fetch = b.go\n    fetch(1)\n"
+            ),
+            [],
+        ),
+    ],
+)
+def test_objects_that_only_seem_to_be_known(tmp_path: Path, source: str, expected: list[str]) -> None:
+    """What is in sight of an object, or of the callers of a function, need not be all."""
+    entries = entries_of(tmp_path, f"import vendor\n{SHELF}{source}")
+    assert subjects([entry for entry in entries if entry.code == "CV010"]) == expected
+
+
+DECO = "def deco(fetch):\n    def inner(*a):\n        return fetch(*a)\n    return inner\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # The analysis follows a variable of the module, and awaits the call.
+        ("fetch = Shelf().fetch\ndef f():\n    fetch(1)\n", []),
+        # A decorator gets a function and not a coroutine, and the call that makes it is none.
+        ("def f(x):\n    @x.fetch('/a')\n    def g(): ...\n", []),
+        ("def f(x):\n    @x.fetch('/a').other\n    def g(): ...\n", ["x.fetch"]),
+        # The wrapper of a decorator gives back what the function gives.
+        (f"{DECO}@deco\ndef g(): ...\n", []),
+        (f"{DECO}@deco\ndef fetch(key):\n    Shelf().fetch(1)\n", []),
+        ("class C(bases()):\n    def g(self):\n        super().fetch(1)\n", ["super().fetch"]),
+        # Items of an object whose class is known.
+        ("def f(x: 'httpx.Client'):\n    for y in x:\n        y.fetch(1)\n", []),
+        ("def f(x: dict):\n    for y in x:\n        y.fetch(1)\n", ["y.fetch"]),
+        # What a session gives: a result has no methods of the project, and a row may.
+        ("def f(session: Session):\n    y = session.scalars(1)\n    y.fetch(1)\n", []),
+        ("def f(session: Session):\n    y = session.scalars(1).first()\n    y.fetch(1)\n", ["y.fetch"]),
+        # What the callers in sight pass.
+        ("def go(x=Depends(made)):\n    x.fetch(1)\ndef f(y):\n    go(y)\n", ["x.fetch"]),
+        ("def go(x=Depends(made)):\n    x.fetch(1)\ndef f():\n    go(made())\n", []),
+        (
+            "def one(y):\n    return y\ndef go(x=Depends(one)):\n    x.fetch(1)\ndef f():\n    go(made())\n",
+            ["x.fetch"],
+        ),
+        # A function that is given away has its entry there, and none where it is called.
+        ("def go(fetch):\n    fetch(1)\ndef f():\n    go(Shelf().fetch)\n", []),
+        ("def go(fetch):\n    fetch(1)\ndef f():\n    go(fetch=Shelf().fetch)\n    go(Shelf().fetch)\n", []),
+        ("def go(fetch):\n    fetch(1)\ndef to(fetch):\n    go(fetch)\ndef f():\n    to(Shelf().fetch)\n", []),
+        ("def go(fetch):\n    fetch(1)\ndef f(x):\n    go(Shelf().fetch)\n    go(x.fetch)\n", ["fetch"]),
+        ("def go(fetch):\n    fetch(1)\ndef f(x):\n    go(x.fetch)\n", ["fetch"]),
+        # A route has none there, and another place has it here.
+        (
+            (
+                f"@router.get('/')\ndef fetch(key):\n    return {KWIK}\n"
+                "def go(fetch):\n    fetch(1)\ndef f():\n    go(fetch)\n"
+            ),
+            ["fetch"],
+        ),
+        (
+            (
+                "from celery import shared_task\ndef go(fetch):\n    fetch(1)\n"
+                "@shared_task\ndef f():\n    go(Shelf().fetch)\n"
+            ),
+            ["fetch"],
+        ),
+        ("TABLE = [Shelf().fetch]\ndef go(fetch):\n    fetch(1)\ndef f():\n    go(Shelf().fetch)\n", []),
+        ("def go(fetch):\n    fetch(1)\ndef other(key): ...\ndef f():\n    go(other)\n", []),
+        # A call that is awaited already.
+        ("async def f(x):\n    await x.fetch(1)\n", []),
+        # Python does not run what is quoted.
+        ("def f(x: 'x.fetch(1)'): ...\n", []),
+        # Code outside functions, and code that stays sync.
+        ("x = unknown()\nx.fetch(1)\n", ["x.fetch"]),
+        ("class C:\n    x.fetch(1)\n", ["x.fetch"]),
+        # Functions on a sync connection are those of migrations.
+        ("def f(c: sqlalchemy.Connection, x):\n    x.fetch(1)\n", []),
+        # What a call of another function has put in the place of a class.
+        ("class A:\n    def fetch(self, key): ...\nA = made(A)\ndef f():\n    A().fetch(1)\n", ["A().fetch"]),
+    ],
+)
+def test_calls_that_are_none_of_a_coroutine(tmp_path: Path, source: str, expected: list[str]) -> None:
+    """What the code around a call says of it."""
+    assert subjects(entries_of(tmp_path, f"import httpx\n{SHELF}{source}")) == expected
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        *("int", "float", "bytes", "decimal.Decimal", "uuid.UUID"),
+        *("datetime.date", "datetime.datetime", "datetime.time", "datetime.timedelta"),
+    ],
+)
+def test_types_that_no_text_fits(tmp_path: Path, annotation: str) -> None:
+    """A text that is written in place is none of these."""
+    method = f"class Shelf:\n    def fetch(self, key: {annotation} | None):\n        return {KWIK}\n"
+    source = f"import datetime, decimal, uuid\n{method}{F}x.fetch('a'), x.fetch(x)\n"
+    assert len(entries_of(tmp_path, source)) == 1
+
+
+@pytest.mark.parametrize(
+    ("header", "call", "is_reported"),
+    [
+        ("def fetch(self, key: int):", "x.fetch('a')", False),
+        ("def fetch(self, key: int):", "x.fetch(key=f'{x}')", False),
+        ("def fetch(self, key: int):", "x.fetch(1)", True),
+        ("def fetch(self, key: str):", "x.fetch('a')", True),
+        ("def fetch(self, other, key: int):", "x.fetch('a', 1)", True),
+        ("def fetch(self, other, key: int):", "x.fetch(1, 'a')", False),
+        ("def fetch(self, *key: int):", "x.fetch('a')", True),
+        ("def fetch(self, other, key: int = 1):", "x.fetch(*x, 'a')", True),
+        ("@staticmethod\n    def fetch(key):", "x.fetch(1)", True),
+        ("@classmethod\n    def fetch(cls, key):", "x.fetch(1)", True),
+        ("@classmethod\n    def fetch(cls, key):", "x.fetch(1, 2)", False),
+    ],
+)
+def test_the_method_that_is_called(tmp_path: Path, header: str, call: str, *, is_reported: bool) -> None:
+    """The object is not an argument, and a text is no number."""
+    source = f"class Shelf:\n    {header}\n        return {KWIK}\ndef f(x):\n    {call}\n"
+    assert subjects(entries_of(tmp_path, source)) == ["x.fetch"] * is_reported
+
+
+def test_method_that_is_given_and_not_called(tmp_path: Path) -> None:
+    """The entry is where the function is given, and says what calls it without awaiting it."""
+    [entry] = entries_of(tmp_path, f"{SHELF}{F}return asyncio.to_thread(\n        x.fetch,\n        1)\n")
+    assert (entry.code, line_of(entry)) == ("CV010", "x.fetch,")
+    assert entry.message == (
+        "`x.fetch`, which `asyncio.to_thread` gets in `app.m.f`, may be `app.m.Shelf.fetch`, "
+        "a coroutine after the conversion: it is not known what `x` is"
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # To another thread.
+        ("asyncio.to_thread(x.fetch, 1)", ["x.fetch"]),
+        ("asyncio.to_thread(x.a.fetch, key=1)", ["x.a.fetch"]),
+        ("anyio.to_thread.run_sync(x.fetch, 1, limiter=x)", ["x.fetch"]),
+        ("anyio.to_thread.run_sync(x.find if x else x.fetch, 1)", ["x.fetch"]),
+        ("anyio.to_thread.run_sync(x.find or x.fetch, 1)", ["x.fetch"]),
+        ("anyio.to_thread.run_sync(partial(x.fetch, 1))", ["x.fetch"]),
+        ("anyio.to_thread.run_sync(partial(x.fetch), 1, limiter=x)", ["x.fetch"]),
+        ("asyncio.to_thread(partial(x.pair, 1), 2)", ["x.pair"]),
+        ("asyncio.to_thread(partial(x.pair, 1))", []),
+        ("asyncio.to_thread(partial(x.fetch, 1) if x else x.pair, 1, 2)", ["x.fetch", "x.pair"]),
+        ("x.submit(x.fetch, 1)", ["x.fetch"]),
+        ("x.submit(x.fetch, *args)", ["x.fetch"]),
+        ("x.run_in_executor(None, x.fetch, 1)", ["x.fetch"]),
+        ("threading.Thread(target=x.fetch, args=(1,))", ["x.fetch"]),
+        ("threading.Timer(1, x.fetch, [1])", []),
+        ("asyncio.to_thread(getattr(x, 'fetch'), 1)", ["getattr(x, 'fetch')"]),
+        ("asyncio.to_thread(fetch, 1)", ["fetch"]),
+        # To what calls it at once.
+        ("map(x.fetch, args)", ["x.fetch"]),
+        ("x.map(x.fetch, args)", ["x.fetch"]),
+        ("map(x.fetch, *args)", ["x.fetch"]),
+        ("x.map(x.fetch, args, timeout=1)", ["x.fetch"]),
+        ("map(x.pair, args)", []),
+        ("map(x.pair, args, args)", ["x.pair"]),
+        ("map(x.pair, *args)", ["x.pair"]),
+        ("sorted(args, key=x.pair)", []),
+        ("vendor.go(map(x.fetch, args))", ["x.fetch"]),
+        ("sorted(args, key=x.fetch)", ["x.fetch"]),
+        *((f"{call}", []) for call in ("filter(x.fetch, args)", "max(args, key=x.fetch)", "args.sort(key=x.fetch)")),
+        # Something else calls it, with more arguments.
+        ("partial(x.fetch, 1)", ["x.fetch"]),
+        ("partial(x.fetch)", ["x.fetch"]),
+        ("partial(x.get, context=x)", ["x.get"]),
+        ("partial(x.get, entity_id=1, **kwargs)", ["x.get"]),
+        ("partial(x.get, limit=1, **kwargs)", []),
+        # It does not take these arguments, or is an object that is known.
+        ("asyncio.to_thread(x.fetch)", []),
+        ("asyncio.to_thread(x.fetch, 1, 2)", []),
+        ("x.submit(x.fetch)", []),
+        ("x.run_in_executor(None, x.fetch)", []),
+        ("map(x.fetch, args, args)", []),
+        ("partial(x.fetch, 1, 2)", []),
+        ("asyncio.to_thread(made().fetch, 1)", []),
+        ("asyncio.to_thread({}.fetch, 1)", ["{}.fetch"]),
+        # An attribute that nothing is known to call is data.
+        ("x.run_in_executor(x.fetch, print, x.fetch)", []),
+        ("asyncio.to_thread(print, x.fetch)", []),
+        ("max(x.fetch, x.find)", []),
+        ("map(print, x.fetch)", []),
+        ("x.add(x.fetch)", []),
+        ("y = x.fetch", []),
+        ("return [x.fetch, x.fetch.name]", []),
+        ("asyncio.to_thread()", []),
+        # A literal name.
+        ("getattr(x, 'fetch')(1)", ["getattr(x, 'fetch')"]),
+        ("getattr(x, 'fetch', None)(1)", ["getattr(x, 'fetch', None)"]),
+        ("getattr(x, 'fetch')()", []),
+        ("getattr(x, 'find')(1)", []),
+        ("getattr(x, name)(1)", []),
+        ("getattr(made(), 'fetch')(1)", []),
+        ("getattr(x, 'fetch').other(1)", []),
+        ("vendor.getattr(x, 'fetch')(1)", []),
+        ("asyncio.run(getattr(x, 'fetch')(1))", []),
+        # The object is known, and nobody else says what becomes of the coroutine.
+        ("getattr(Shelf(), 'fetch')(1)", ["getattr(Shelf(), 'fetch')"]),
+        ("getattr(crud_users, 'get')(entity_id=1, context=None)", ["getattr(crud_users, 'get')"]),
+        ("getattr(crud_users, 'exists')(1)", []),
+        # The analysis reports what an executor gets.
+        ("x.submit(crud_users.get, entity_id=1, context=None)", []),
+        ("map(crud_users.get, args)", ["crud_users.get"]),
+        ("asyncio.gather(*map(crud_users.get, args))", []),
+        ("map(create_engine, args)", []),
+        ("def g(y: Named):\n        map(y.fetch, args)", ["y.fetch"]),
+    ],
+)
+def test_methods_that_are_given_and_not_called(tmp_path: Path, body: str, expected: list[str]) -> None:
+    """What a thread, an executor or a function of Python calls gives a coroutine that nothing awaits."""
+    named = "from typing import Protocol\nclass Named(Protocol):\n    def fetch(self, key): ...\n"
+    pair = f"    def pair(self, a, b):\n        return {KWIK}\n"
+    source = f"import threading, vendor\n{named}{SHELF}{pair}{F}{body}\n"
+    assert subjects(entries_of(tmp_path, source)) == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("asyncio.to_thread(x.commit)", ["x.commit"]),
+        ("asyncio.to_thread(x['db'].execute, 1)", ["x['db'].execute"]),
+        ("asyncio.to_thread(x.execute, 'SELECT 1')", []),
+        ("getattr(x, 'commit')()", ["getattr(x, 'commit')"]),
+        # The analysis reports what an executor gets.
+        ("x.submit(session.commit)", []),
+        ("asyncio.to_thread(session.add, x)", []),
+        ("map(session.merge, x)", ["session.merge"]),
+        ("getattr(session, 'commit')()", ["getattr(session, 'commit')"]),
+        ("with create_session(engine) as s:\n        map(s.merge, x)\n        s.flush()", ["s.merge"]),
+        ("with factory() as s:\n        map(s.merge, x)\n        s.flush()", ["s.merge"]),
+        ("s = Session(eng)\n    map(s.merge, x)", []),
+        ("session.run_sync(lambda s: map(s.merge, x))", []),
+        ("session.run_sync(lambda s: map(session.merge, x))", []),
+    ],
+)
+def test_methods_of_sessions_that_are_given_and_not_called(tmp_path: Path, body: str, expected: list[str]) -> None:
+    """So does a method of a session, also of one that is known, where the analysis only sees calls."""
+    start = "engine = create_engine('x')\nfactory = create_session_factory(engine)\n"
+    route = f"{start}@router.get('/')\nasync def route(session: Session, x):\n    {body}\n"
+    assert subjects(entries_of(tmp_path / "a", route)) == expected
+    # In code that nothing runs in the event loop the session stays as it is.
+    assert (
+        entries_of(tmp_path / "b", f"{start}def f(session: Session, x):\n    {body}\n".replace("s.flush()", "")) == []
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("asyncio.to_thread(load, 1)", ["load"]),
+        ("await asyncio.to_thread(load, 1)", ["load"]),
+        ("map(load, xs)", ["load"]),
+        ("list(map(load, xs))", ["load"]),
+        ("await asyncio.gather(*map(load, xs))", []),
+        ("y = map(load, xs)\n    await asyncio.gather(*y)", []),
+        # What calls it may await it.
+        ("partial(load, 1)", []),
+    ],
+)
+def test_functions_that_are_async_already_and_given(tmp_path: Path, body: str, expected: list[str]) -> None:
+    """A thread gives the coroutine back, and ``map`` gives coroutines that something may still run."""
+    assert subjects(entries_of(tmp_path, f"{BEFORE}async def f(xs):\n    {body}\n")) == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("await asyncio.to_thread(Shelf().fetch, 1)", []),
+        ("asyncio.to_thread(partial(Shelf().fetch, 1))", []),
+        ("partial(Shelf().fetch, 1)", []),
+        # It stays sync because of this, and cannot await what it calls.
+        ("map(Shelf().fetch, x)", ["CV030"]),
+        ("x.submit(Shelf().fetch, 1)", ["CV030"]),
+    ],
+)
+def test_functions_that_the_analysis_follows_where_they_are_given(
+    tmp_path: Path, body: str, expected: list[str]
+) -> None:
+    """A function of the project that is known is replaced, reported or kept sync there, and has no entry of its own."""
+    entries = entries_of(tmp_path, f"{SHELF}async def f(x):\n    {body}\n")
+    assert [entry.code for entry in entries] == expected
+
+
+@pytest.mark.parametrize(
+    ("call", "given"),
+    [
+        ("asyncio.to_thread(session.commit)", "session.commit"),
+        ("asyncio.to_thread(partial(session.get, Shelf), 1)", "session.get"),
+        ("anyio.to_thread.run_sync(partial(crud_users.get, entity_id=1, context=None))", "crud_users.get"),
+        ("asyncio.to_thread(partial(x.fetch, 1))", "x.fetch"),
+        # Nothing replaces this one.
+        ("asyncio.to_thread(getattr(session, 'commit'))", None),
+    ],
+)
+def test_threads_that_the_analysis_replaces(tmp_path: Path, call: str, given: str | None) -> None:
+    """A call in ``offload_sites`` has no entry, whether the function is in it directly or in ``partial``."""
+    analysis = source_analysis(tmp_path, f"{SHELF}async def f(session: Session, x):\n    await {call}\n")
+    analysis = replace(analysis, offload_sites={})
+    assert len(report(analysis, analysis.facts.config)) == 1
+    [at] = [site for site in analysis.facts.graph.code.calls if site.node in analysis.facts.graph.code.awaited]
+    place = CallSite("app.m", *astuple(analysis.facts.symbols.span_of("app.m", at.node)))
+    replaced = {place: given} if given is not None else {}
+    analysis = replace(analysis, offload_sites=replaced)
+    assert len(report(analysis, analysis.facts.config)) == (given is None)
+
+
+def test_objects_that_take_too_long_to_follow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Past a limit an object is unknown, and the call is reported; names that lead to each other end there."""
+    known = f"{SHELF}{F}y = made()\n    y.fetch(1)\n"
+    steps = "".join(f"    y = y.a{number} if x else y.b{number}\n" for number in range(30))
+    circle = f"{SHELF}def f(x):\n    y = made()\n{steps}    y.fetch(1)\n"
+    assert subjects(entries_of(tmp_path / "a", known)) == []
+    assert subjects(entries_of(tmp_path / "b", circle)) == ["y.fetch"]
+    monkeypatch.setattr(callables, "MAX_READS", 1)
+    assert subjects(entries_of(tmp_path / "c", known)) == ["y.fetch"]
+    # Each question has a limit of its own.
+    monkeypatch.setattr(callables, "MAX_READS", 5)
+    calls = "".join(f"    y{number} = made()\n    y{number}.fetch(1)\n" for number in range(5))
+    assert subjects(entries_of(tmp_path / "d", f"{SHELF}def f():\n{calls}")) == []
+    monkeypatch.setattr(callables, "MAX_READS", 2)
+    lookups = "async def f(x):\n    y = x\n    y.get(vendor.Book, 'a')\n    y.get(vendor.Book, 'a')\n"
+    assert subjects(entries_of(tmp_path / "e", f"import vendor\n{lookups}")) == ["y.get"] * 2
+
+
+@pytest.mark.parametrize("count", [30, 200])
+def test_long_chains_of_callers(tmp_path: Path, count: int) -> None:
+    """The callers of callers are followed as far as that is safe, and beyond it the object is unknown."""
+    first = f"{SHELF}def f0(x):\n    x.fetch(1)\n"
+    steps = "".join(f"def f{number}(x):\n    f{number - 1}(x)\n" for number in range(1, count))
+    is_far = count > callables.MAX_DEPTH
+    chain = entries_of(tmp_path / "a", f"{first}{steps}f{count - 1}(made())\n")
+    assert subjects(chain) == ["x.fetch"] * is_far
+    # What one expression reads after the other is not deep.
+    wide = "".join(f"    x = made({number})\n" for number in range(count))
+    assert entries_of(tmp_path / "e", f"{SHELF}def f():\n{wide}    x.fetch(1)\n") == []
+    circle = steps.replace("f0(x)", f"f0(x)\n    f{count - 1}(x)")
+    assert subjects(entries_of(tmp_path / "b", f"{first}{circle}f1(made())\n")) == ["x.fetch"] * is_far
+    returned = "".join(f"def g{number}():\n    return g{number - 1}()\n" for number in range(1, count))
+    given = f"{BEFORE}def g0():\n    return load(1)\n{returned}"
+    assert entries_of(tmp_path / "c", f"{given}async def h():\n    await g{count - 1}()\n") == []
+    assert subjects(entries_of(tmp_path / "d", f"{given}def h():\n    bool(g{count - 1}())\n")) == ["load"]
+
+
+@pytest.mark.parametrize(
+    ("parameters", "named"),
+    [
+        (
+            ["a", "b", "c, d", "e", "f", "g=1"],
+            "`app.m.ShelfA.fetch`, `app.m.ShelfB.fetch`, `app.m.ShelfD.fetch` or 2 more",
+        ),
+        (["a", "b, c", "d", "e"], "`app.m.ShelfA.fetch`, `app.m.ShelfC.fetch` or `app.m.ShelfD.fetch`"),
+    ],
+)
+def test_several_functions_of_a_name(tmp_path: Path, parameters: list[str], named: str) -> None:
+    """The entry names those that fit, in order, and not more than three."""
+    methods = "".join(
+        f"class Shelf{letter}:\n    def fetch(self, {own}):\n        return {KWIK}\n"
+        for letter, own in zip("ABCDEF", parameters, strict=False)
+    )
+    [entry] = entries_of(tmp_path, f"{methods}{F}x.fetch(1)\n")
+    assert f"may be {named}, coroutines after the conversion" in entry.message
+
+
+@pytest.mark.parametrize(
+    "method", ["def fetch(self, key):\n        return", "async def fetch(self, key):\n        await"]
+)
+@pytest.mark.parametrize(
+    "call",
+    [
+        "{}.fetch(1)",
+        "bool({}.fetch(1))",
+        "asyncio.to_thread({}.fetch, 1)",
+        "map({}.fetch, 'ab')",
+        "getattr({}, 'fetch')(1)",
+    ],
+)
+@pytest.mark.parametrize(
+    ("holder", "source"),
+    [
+        (
+            "self.x",
+            (
+                "class C:\n    def __init__(self, y):\n        self.x = Other()\n"
+                "        if y:\n            self.x = Shelf()\n    def f(self):\n        "
+            ),
+        ),
+        ("x", "x = Other()\ndef use():\n    global x\n    x = Shelf()\ndef f():\n    "),
+        (
+            "self.x",
+            "class C:\n    x = Other()\n    def use(self):\n        self.x = Shelf()\n    def f(self):\n        ",
+        ),
+    ],
+)
+def test_object_that_is_one_of_two(tmp_path: Path, holder: str, source: str, call: str, method: str) -> None:
+    """The method of the first one is known, and is no proof that it is the one that runs."""
+    classes = f"class Other:\n    def fetch(self, key): ...\nclass Shelf:\n    {method} {KWIK}\n"
+    [entry] = entries_of(tmp_path, f"{classes}{source}{call.format(holder)}\n")
+    assert "may be `app.m.Shelf.fetch`" in entry.message
+    assert entry.message.endswith(f"it is not known what `{holder}` is")
+    # An annotation with one of the classes would be wrong for the other one.
+    assert (entry.fix or "").endswith("; make the method a coroutine in every class that may be there")
+    assert "annotat" not in (entry.fix or "")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f(y):\n    x = One()\n    if y:\n        x = Other()\n    x.fetch(1)\n",
+        "def f(y):\n    x = One() if y else Other()\n    x.fetch(1)\n",
+        "def f(y):\n    x = One if y else Other\n    x.fetch(1)\n",
+        "def go(x):\n    x.fetch(1)\ndef f():\n    go(One())\n    go(Other())\n",
+    ],
+)
+def test_object_of_two_classes_that_stay_sync(tmp_path: Path, source: str) -> None:
+    """Nothing proves which one it is, so a converted method of the name in a third class counts."""
+    classes = "".join(f"class {name}:\n    def fetch(self, key): ...\n" for name in ("One", "Other"))
+    [entry] = entries_of(tmp_path / "a", f"{SHELF}{classes}{source}")
+    assert "may be `app.m.Shelf.fetch`" in entry.message
+    assert (entry.fix or "").endswith("; make the method a coroutine in every class that may be there")
+    assert entries_of(tmp_path / "b", f"{classes}{source}") == []
+
+
+def test_function_that_is_passed(tmp_path: Path) -> None:
+    """When it is known what a call runs, no other function of the name counts."""
+    route = f"@router.get('/')\ndef fetch(key):\n    return {KWIK}\n"
+    [entry] = entries_of(tmp_path, f"{SHELF}{route}def go(fetch):\n    fetch(1)\ndef f():\n    go(fetch)\n")
+    assert "may be `app.m.fetch`, a coroutine" in entry.message
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # A function in another one is reached from outside only when it is given away.
+        (f"def other():\n    def fetch(key):\n        {KWIK}\n    fetch(1)\n", []),
+        (f"def other():\n    def fetch(key):\n        {KWIK}\n    return fetch\n", ["x.fetch"]),
+        (f"def other(y):\n    def fetch(key):\n        {KWIK}\n    y.fetch = fetch\n", ["x.fetch"]),
+        (f"def other(y):\n    def fetch(key):\n        {KWIK}\n    y.add(fetch)\n", ["x.fetch"]),
+        # So does a decorator that may register it.
+        (f"def other(on):\n    @on('a')\n    def fetch(key):\n        {KWIK}\n", ["x.fetch"]),
+        (f"def other():\n    @functools.wraps(made)\n    def fetch(key):\n        {KWIK}\n", []),
+        # So is an object of a class in it.
+        (
+            f"def other():\n    class Shelf:\n        def fetch(self, key):\n            {KWIK}\n    return Shelf()\n",
+            ["x.fetch"],
+        ),
+        (f"def fetch(key):\n    {KWIK}\n", ["x.fetch"]),
+        # An earlier conversion made it ``async def``; what an async generator gives is never awaited.
+        (f"class Shelf:\n    async def fetch(self, key):\n        await {KWIK}\n", ["x.fetch"]),
+        ("class Shelf:\n    async def fetch(self, key): ...\n", []),
+        (f"class Shelf:\n    async def fetch(self, key):\n        yield await {KWIK}\n", []),
+        ("if made():\n    def fetch(key): ...\nelse:\n    async def fetch(key): ...\n", []),
+    ],
+)
+def test_functions_that_count(tmp_path: Path, source: str, expected: list[str]) -> None:
+    """A method and a function of a module may be what any object has; a function in another one mostly not."""
+    entries = entries_of(tmp_path, f"{source}{F}x.fetch(1)\n")
+    assert subjects([entry for entry in entries if entry.code == "CV010"]) == expected
+
+
+def test_functions_of_tests(tmp_path: Path) -> None:
+    """A helper of a test is nothing that the application calls; that of another test may be."""
+    helper = f"from kwik.crud import crud_users\ndef count():\n    return {KWIK}\n"
+    files = {
+        "src/app/m.py": "def f(q):\n    q.count()\n",
+        "tests/test_a.py": helper,
+        "tests/test_b.py": "def test_b(q):\n    q.count()\n",
+    }
+    analysis = analyse_(tmp_path, project(tmp_path, files))
+    [entry] = report(analysis, analysis.facts.config)
+    assert "in `tests.test_b.test_b` may be `tests.test_a.count`" in entry.message
+
+
+def test_helper_that_another_test_calls(tmp_path: Path) -> None:
+    """A call on an unknown object in a test may be one of a method of the tests."""
+    helper = "class Helper:\n    def go(self, y):\n        y.fetch(1)\ndef test_a():\n    Helper().go(vendor.made())\n"
+    files = {
+        "src/app/m.py": f"from kwik.crud import crud_users\n{SHELF}",
+        "tests/test_a.py": f"import vendor\n{helper}",
+        "tests/test_b.py": "def test_b(x):\n    x.go(x)\n",
+    }
+    analysis = analyse_(tmp_path, project(tmp_path, files))
+    assert subjects(report(analysis, analysis.facts.config)) == ["y.fetch"]
+
+
+def test_methods_are_named_first(tmp_path: Path) -> None:
+    """An object has methods, so they come before the functions of a module."""
+    function = f"def fetch(key):\n    {KWIK}\n"
+    [entry] = entries_of(tmp_path, f"{SHELF}{F}x.fetch(1)\n", a=function)
+    assert "may be `app.m.Shelf.fetch` or `app.a.fetch`, coroutines after the conversion" in entry.message
+
+
+def test_each_call_has_an_entry(tmp_path: Path) -> None:
+    """Equal calls on one line are as many entries."""
+    entries = entries_of(tmp_path, f"{SHELF}{F}return x.fetch(1), x.fetch(1), [x.fetch(1) for _ in args]\n")
+    assert subjects(entries) == ["x.fetch"] * 3
+
+
+ALREADY = "class Shelf:\n    async def fetch(self, key): ...\nasync def load(key): ...\n"
+BEFORE = f"async def load(key):\n    return await {KWIK}\nasync def outer(key):\n    await load(key)\n"
+"""Functions that a conversion has made coroutines: they await one of kwik, or one another."""
+AWAITS = f"await {KWIK}"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # Nothing awaits it, whether or not it is known what is called.
+        ("def f(x: Shelf):\n    return x.fetch(1)\n", ["x.fetch"]),
+        ("def f(x):\n    return x.fetch(1)\n", ["x.fetch"]),
+        ("async def f():\n    load(1)\n", ["load"]),
+        ("def f():\n    x = load(1)\n    return x.name\n", ["load"]),
+        ("def f():\n    x: int = load(1)\n", ["load"]),
+        ("def f():\n    if (x := load(1)):\n        return 1\n", ["load"]),
+        ("def f():\n    print(load(1))\n", ["load"]),
+        ("def f():\n    return 1 if load(1) else 2\n", ["load"]),
+        ("def f():\n    return load(1)[0], load(1) + 1\n", ["load", "load"]),
+        ("def f(xs):\n    return [load(x) for x in xs]\n", ["load"]),
+        ("def f(xs):\n    return [x for x in load(1)]\n", ["load"]),
+        ("x = load(1)\n", ["load"]),
+        ("class C:\n    load(1)\n", ["load"]),
+        ("def f():\n    return load(1)\nf()\n", ["load"]),
+        ("def f():\n    getattr(Shelf(), 'fetch')(1)\n", ["getattr(Shelf(), 'fetch')"]),
+        ("async def f(x):\n    await (x if load(1) else x)\n", ["load"]),
+        ("async def f():\n    await (x := load(1))\n", []),
+        # A class below the one that is known has it, and an unknown decorator may give it back.
+        (f"class A: ...\nclass B(A):\n    async def go(self):\n        {AWAITS}\ndef f(x: A):\n    x.go()\n", ["x.go"]),
+        (f"@wrap\nasync def go():\n    {AWAITS}\ndef f():\n    go()\n", ["go"]),
+        ("def f(x):\n    go = load if x else print\n    go(1)\n", ["go"]),
+        # The coroutine is awaited, or run, somewhere else.
+        ("async def f():\n    await load(1)\n", []),
+        ("def f():\n    asyncio.run(load(1))\n", []),
+        ("async def f():\n    x = load(1)\n    await x\n", []),
+        ("async def f():\n    x = None or load(1)\n    await asyncio.wait_for(x, 1)\n", []),
+        ("async def f():\n    if x := load(1):\n        await x\n", []),
+        ("async def f(xs):\n    x = [load(y) for y in xs]\n    await asyncio.gather(*x)\n", []),
+        ("async def f(xs):\n    x = tuple(load(y) for y in xs)\n    await asyncio.gather(*x)\n", []),
+        ("async def f(xs):\n    x = []\n    x.append(load(1))\n    await asyncio.gather(*x)\n", []),
+        ("async def f(xs):\n    await asyncio.gather(*(load(y) if y else load(1) for y in xs))\n", []),
+        ("async def f():\n    x = {'a': load(1)}\n    await asyncio.gather(*x.values())\n", []),
+        ("async def f(x):\n    x['a'] = load(1)\n    await x['a']\n", []),
+        ("def f():\n    return load(1)\nasync def g():\n    await f()\n", []),
+        ("def f():\n    return [load(1)]\nasync def g():\n    await asyncio.gather(*f())\n", []),
+        ("def f():\n    return load(1)\nasyncio.run(f())\n", []),
+        # Everything that calls the function awaits what it gives, or some of it does not.
+        ("def f():\n    return load(1)\nasync def g():\n    await f()\n    bool(f())\n", ["load"]),
+        ("def f():\n    return load(1)\ndef g():\n    return f()\nasync def h():\n    await g()\n", []),
+        ("def f():\n    return load(1)\ndef g():\n    return f()\nasync def h():\n    await f()\n", ["load"]),
+        ("def f():\n    return load(1)\nasync def g(x):\n    await f()\n    x.add(f)\n", ["load"]),
+        ("@wrap\ndef f():\n    return load(1)\nasync def g():\n    await f()\n", ["load"]),
+        ("class C:\n    def f(self):\n        return load(1)\nasync def g(x):\n    await C().f()\n    x.go()\n", []),
+        (
+            "class C:\n    def f(self):\n        return load(1)\nasync def g(x):\n    await C().f()\n    x.f()\n",
+            ["load"],
+        ),
+        (
+            "class C:\n    def f(self):\n        return load(1)\nasync def g(x):\n    await C().f()\n    await x.f()\n",
+            [],
+        ),
+        ("def f(n):\n    return f(n - 1) if n else load(1)\nasync def g():\n    await f(1)\n", []),
+        ("async def f():\n    return load(1)\nasync def g():\n    await f()\n", ["load"]),
+        # The conversion awaits it where it makes the function around it a coroutine.
+        (f"def f():\n    {KWIK}\n    return load(1)\nasync def g():\n    await f()\n", []),
+        (
+            "class C:\n    @property\n    def f(self):\n        return load(1)\nasync def g(c: C):\n    await c.f\n",
+            [],
+        ),
+        (
+            (
+                "class A:\n    def f(self): ...\nclass B(A):\n    def f(self):\n        return load(1)\n"
+                "async def g(a: A):\n    await a.f()\n"
+            ),
+            [],
+        ),
+        ("class C:\n    def __await__(self):\n        return load(1).__await__()\n", []),
+        (
+            "class C:\n    def f(self):\n        self.x = load(1)\n    async def g(self):\n        await self.x\n",
+            [],
+        ),
+        ("from kwik import bridge\ndef f():\n    bridge.wait(load(1))\n", []),
+        ("def f(task_runner):\n    task_runner.run(load(1))\n", ["load"]),
+        ("from kwik.runner import AsyncRunner\ndef f(r: AsyncRunner):\n    r.run(lambda: load(1))\n", []),
+        # Another variable, or another function, is awaited.
+        ("async def f(y):\n    x = load(1)\n    await y\n", ["load"]),
+        ("async def f(y):\n    x, z = load(1), y\n    await (y or z)\n", ["load"]),
+        ("def f():\n    x = load(1)\nasync def g(x):\n    await x\n", ["load"]),
+        ("def f():\n    load(1)\nasync def g():\n    await f()\n", ["load"]),
+        ("async def f():\n    async for _ in load(1):\n        pass\n", ["load"]),
+        # What an async generator gives is not awaited.
+        (f"async def rows():\n    yield {AWAITS}\ndef f():\n    return rows()\n", []),
+    ],
+)
+def test_functions_that_are_async_already(tmp_path: Path, source: str, expected: list[str]) -> None:
+    """Nothing adds an ``await`` for them any more, so a coroutine that nothing uses is reported."""
+    before = f"class Shelf:\n    async def fetch(self, key):\n        await load(key)\n{BEFORE}"
+    assert subjects(entries_of(tmp_path / "a", f"{before}{source}")) == expected
+    # Code that was written with coroutines awaits them wherever it has to.
+    if AWAITS not in source:
+        assert entries_of(tmp_path / "b", f"{ALREADY}{source}") == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f():\n    vendor.go({})\n",
+        "def f(x):\n    x.go({})\n",
+        "def f(xs):\n    return sorted(xs, key=lambda x: {})\n",
+        "def f():\n    x = {}\n    vendor.go(x)\n",
+        "def f():\n    x = {}\n    return x\n",
+        "def f(x):\n    x.y = {}\n",
+        "def f(x):\n    x = y = {}\n",
+        "def f():\n    yield {}\n",
+        "def f():\n    return {}\nx = Depends(f)\n",
+        "def f(x):\n    x.runs.run({})\n",
+        "def f(x):\n    return lambda: {}\n",
+    ],
+)
+def test_coroutines_that_other_code_gets(tmp_path: Path, source: str) -> None:
+    """Whether they are lost is not in sight: they are right in the source as it was, and not after a conversion."""
+    assert entries_of(tmp_path / "a", f"import vendor\n{ALREADY}{source.format('load(1)')}") == []
+    for name in ("load", "outer"):
+        entries = entries_of(tmp_path / name, f"import vendor\n{BEFORE}{source.format(f'{name}(1)')}")
+        assert subjects(entries) == [name]
+
+
+@pytest.mark.parametrize("inner", ["load(1)", KWIK])
+def test_functions_that_no_conversion_has_made_async(tmp_path: Path, inner: str) -> None:
+    """One that starts a coroutine without awaiting it was ``async def`` before: ``def`` would have done."""
+    source = f"async def go():\n    asyncio.create_task({inner})\ndef f(x):\n    x.run_later(go())\n"
+    assert entries_of(tmp_path, f"{BEFORE}{source}") == []
+
+
+@pytest.mark.parametrize(
+    ("inner", "expected"),
+    [
+        # As an entry asks for: ``get`` gives the coroutine of an object that is not known.
+        ("self.inner.load(key)", ["s.get", "s.get", "y.get"]),
+        ("asyncio.gather(self.inner.load(key))", ["s.get", "s.get", "y.get"]),
+        ("crud_users.get(entity_id=key, context=self.inner)", ["s.get", "s.get", "y.get"]),
+        ("self.inner.get(entity_id=key, context=None)", ["s.get", "s.get", "y.get"]),
+        ("self.inner.db.scalar(key)", ["s.get", "s.get", "y.get"]),
+        # Its own name is one of those that count then.
+        ("self.other(key)", ["s.get", "s.get", "y.get"]),
+        # Two of them are awaited together.
+        ("asyncio.gather(self.other(key), self.other(1))", ["s.get", "s.get", "y.get"]),
+        ("asyncio.gather(crud_users.get(entity_id=key, context=None))", ["s.get", "s.get", "y.get"]),
+        # No coroutine that a conversion makes has the name, or takes the arguments.
+        ("self.inner.find(key)", []),
+        ("self.inner.load(key, 1)", []),
+        ("asyncio.sleep(key)", []),
+        ("asyncio.create_task(self.inner.load(key))", []),
+    ],
+)
+def test_functions_that_were_corrected_by_hand(tmp_path: Path, inner: str, expected: list[str]) -> None:
+    """One that awaits what may be a coroutine of the conversion is ``async def`` because of an entry."""
+    source = (
+        f"class Repo:\n    async def load(self, key):\n        return {AWAITS}\nclass Svc:\n"
+        "    def __init__(self, inner):\n        self.inner = inner\n"
+        f"    async def get(self, key):\n        return await {inner}\n"
+        "    async def other(self, key):\n        return await self.inner.load(key)\n"
+        "def f(s: Svc, y):\n    y.add(s.get(1))\n    return bool(s.get(1)), y.get(1)\n"
+    )
+    assert subjects(entries_of(tmp_path, source)) == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "counts"),
+    [
+        # What it awaits is in a variable, a container or a ``partial``, whether or not it is known what gives it.
+        ("y = x.load(1)\n    return await y", True),
+        ("y = load(1)\n    return await y", True),
+        ("y = crud_users.get(entity_id=1, context=None)\n    await y", True),
+        ("y = x.commit()\n    await y", True),
+        ("if y := x.load(1):\n        await y", True),
+        ("y = [x.load(1)]\n    await asyncio.gather(*y)", True),
+        ("await partial(x.load, 1)()", True),
+        ("await partial(load, 1)()", True),
+        ("await partial(crud_users.get, entity_id=1, context=None)()", True),
+        ("y = partial(x.load, 1)\n    await y()", True),
+        ("x.y = partial(x.load, 1)\n    await x.y()", True),
+        ("y = partial(x.load, 1)()\n    await y", True),
+        ("y = partial(x.load, 1)\n    await asyncio.gather(y(), y())", True),
+        ("await asyncio.gather(*map(x.load, x))", True),
+        ("await asyncio.gather(*map(load, x))", True),
+        # It reads a generator, or enters one.
+        ("async for _ in rows(1):\n        pass", True),
+        ("async for _ in x.rows(1):\n        pass", True),
+        ("return [y async for y in x.rows(1)]", True),
+        ("y = rows(1)\n    async for _ in y:\n        pass", True),
+        ("async with rows(1):\n        pass", True),
+        ("async with x.rows(1):\n        pass", True),
+        # It names what only 2.0 has.
+        ("async with async_session_scope(session=x) as s:\n        s.add(1)", True),
+        ("y: AsyncSession = x\n    y.add(1)", True),
+        ("y: aio.AsyncEngine = x", True),
+        ("return isinstance(x, AsyncSession)", True),
+        ("return create_async_session(x)", True),
+        ("await run_blocking(x)", True),
+        # Nothing awaits it, or it is another one.
+        ("y = x.load(1)\n    return y", False),
+        ("y = x.load(1)\n    asyncio.create_task(y)", False),
+        ("y = x.load(1)\n    await x", False),
+        ("y = x.find(1)\n    await y", False),
+        ("y = partial(x.load, 1)\n    y()", False),
+        ("y = partial(x.load, 1)\n    await y", False),
+        ("await partial(x.find, 1)()", False),
+        ("await vendor.go(partial(x.load, 1))", False),
+        ("await asyncio.to_thread(x.load, 1)", False),
+        ("for _ in x.rows(1):\n        pass", False),
+        ("async for _ in x.find(1):\n        pass", False),
+        ("async for _ in x:\n        x.rows(1)", False),
+        ("return create_session(x)", False),
+        ("ctx.session.add(1)", False),
+        ("y = ctx.session\n    y.add(1)", False),
+    ],
+)
+def test_ways_to_be_corrected(tmp_path: Path, body: str, *, counts: bool) -> None:
+    """A function is ``async def`` because of a conversion when it awaits, reads or names what one has made."""
+    source = (
+        "import vendor\nimport sqlalchemy.ext.asyncio as aio\nfrom sqlalchemy.ext.asyncio import AsyncSession\n"
+        "from kwik.concurrency import run_blocking\n"
+        "from kwik.database import async_session_scope, create_async_session\n"
+        f"async def load(key):\n    return {AWAITS}\nasync def rows(key):\n    yield {AWAITS}\n"
+        f"async def go(x, ctx: Context):\n    {body}\ndef f(y):\n    go(y, y)\n"
+    )
+    assert ("go" in subjects(entries_of(tmp_path, source))) == counts
+
+
+def test_function_that_awaits_another_one_of_the_name(tmp_path: Path) -> None:
+    """When it is known what it awaits, a function of the same name that was converted is no sign."""
+    source = "async def load(key): ...\nasync def go():\n    await load(1)\ndef f():\n    go()\n"
+    assert entries_of(tmp_path, source, a=f"async def load(key):\n    return {AWAITS}\n") == []
+
+
+@pytest.mark.parametrize(
+    ("annotation", "counts"),
+    [
+        ("AsyncSession", True),
+        ("'AsyncSession | None' = None", True),
+        ("Annotated[AsyncSession, Depends(made)]", True),
+        ("Own", True),
+        # Those that 1.x has too.
+        ("Session", False),
+        ("kwik.dependencies.Session", False),
+        ("kwik.dependencies.UserContext", False),
+    ],
+)
+def test_annotations_that_only_new_code_has(tmp_path: Path, annotation: str, *, counts: bool) -> None:
+    """A function that a conversion has made ``async def`` may await nothing, as a dependency."""
+    source = (
+        "import kwik.dependencies\nfrom typing import Annotated\nfrom sqlalchemy.ext.asyncio import AsyncSession\n"
+        f"Own = Annotated[AsyncSession, Depends(made)]\nasync def go(s: {annotation}):\n    s.add(1)\n"
+    )
+    assert subjects(entries_of(tmp_path, f"{source}def f(y):\n    go(y)\n")) == ["go"] * counts
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f(x):\n    asyncio.run(x.fetch(1))\n",
+        "if made():\n    async def f(x):\n        await x.fetch(1)\nelse:\n    def f(x): ...\n",
+        "x = made\nasyncio.run(x.fetch(1))\n",
+    ],
+)
+def test_code_that_no_conversion_has_made_async(tmp_path: Path, source: str) -> None:
+    """What awaits or runs a coroutine there does not make it one of the functions that count."""
+    assert entries_of(tmp_path, f"{SHELF}{source}") == []
+
+
+def test_functions_that_are_corrected_one_after_the_other(tmp_path: Path) -> None:
+    """The name of each of them counts for the next one."""
+    source = "".join(
+        f"class {name.title()}:\n    async def {name}(self, x):\n        return await x.{inner}(x)\n"
+        for name, inner in (("first", "second"), ("second", "third"), ("third", "last"))
+    )
+    last = f"class Last:\n    async def last(self, x):\n        return {AWAITS}\n"
+    calls = "def f(x):\n    x.first(x)\n    x.second(x)\n    x.third(x)\n"
+    assert subjects(entries_of(tmp_path / "a", f"{source}{last}{calls}")) == ["x.first", "x.second", "x.third"]
+    assert entries_of(tmp_path / "b", f"{source}{calls}") == []
+
+
+def test_method_of_a_class_below_the_one_that_is_known(tmp_path: Path) -> None:
+    """It is one of the methods that may run, and not the one that does."""
+    source = f"class A: ...\nclass B(A):\n    async def go(self):\n        {AWAITS}\ndef f(x: A):\n    x.go()\n"
+    [entry] = entries_of(tmp_path, source)
+    assert entry.message == (
+        "`x.go` in `app.m.f` may be `app.m.B.go`, a coroutine already: it is not known what `x.go` is"
+    )
+
+
+def test_method_that_kwik_awaits(tmp_path: Path) -> None:
+    """It is a coroutine because of a conversion, also when it awaits nothing itself."""
+    source = "class Books(AutoCRUD):\n    async def get(self, *, entity_id, context, options=()):\n        return 1\n"
+    use = "def f(x, y):\n    x.later(y.get(entity_id=1, context=None, options=()))\n"
+    [entry] = entries_of(tmp_path, f"from kwik.crud import AutoCRUD\n{source}{use}")
+    assert "may be `app.m.Books.get`, a coroutine already" in entry.message
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("asyncio.gather(x.start(1))", ["x.start"]),
+        ("y = x.start(1)\n    asyncio.gather(y)", ["x.start"]),
+        ("asyncio.gather(await x.start(1))", []),
+        # The task was there before, and the conversion does not touch what gives it.
+        ("asyncio.gather(x.begin(1))", []),
+        ("asyncio.gather(x.fetch(1))", []),
+        ("asyncio.gather(x.start(1), x.fetch(1))", ["x.start"]),
+    ],
+)
+def test_method_that_gave_something_to_run(tmp_path: Path, body: str, expected: list[str]) -> None:
+    """A coroutine that gives a task has to be awaited before the task is, also where something runs what it gets."""
+    task = "        return asyncio.create_task(job(key))\n"
+    source = (
+        f"async def job(key): ...\nclass Service:\n    def start(self, key):\n        {KWIK}\n{task}"
+        f"    def begin(self, key):\n{task}{SHELF}async def f(x):\n    {body}\n"
+    )
+    assert subjects(entries_of(tmp_path, source)) == expected
+
+
+@pytest.mark.parametrize("before", [KWIK, "asyncio.sleep(0)"])
+def test_coroutine_that_goes_out_of_sight(tmp_path: Path, before: str) -> None:
+    """The analysis has an entry for the call, whether or not a conversion made a coroutine of what it calls."""
+    source = (
+        f"async def notify(key):\n    await {before}\ndef f():\n    {KWIK}\n    y = made(notify(1))\n    return y\n"
+    )
+    analysis = source_analysis(tmp_path, source)
+    assert ([entry.code for entry in analysis.entries], report(analysis, analysis.facts.config)) == (["CV011"], [])
+
+
+def test_coroutine_that_is_awaited_after_the_commit(tmp_path: Path) -> None:
+    """Kwik awaits what the function that it is given returns."""
+    source = "from kwik.database import after_commit\ndef f(s):\n    after_commit(s, lambda: load(1))\n"
+    assert entries_of(tmp_path, f"{BEFORE}{source}") == []
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [("...", []), (f"await {KWIK}", ["x.get"]), ("await session.execute(1)", ["x.get"])],
+)
+def test_names_of_the_methods_of_containers(tmp_path: Path, body: str, expected: list[str]) -> None:
+    """A client whose ``get`` was a coroutine before is awaited wherever it is used: ``x.get(1)`` is something else."""
+    source = f"class Client:\n    async def get(self, url, *, session: Session = None):\n        {body}\n"
+    assert subjects(entries_of(tmp_path, f"{source}{F}return x.get(1)\n")) == expected
+
+
+def test_what_overrides_a_function_that_was_converted(tmp_path: Path) -> None:
+    """Methods of one name are converted together, also those that await nothing."""
+    source = (
+        f"class A:\n    async def get(self, key):\n        await {KWIK}\n"
+        "class B(A):\n    async def get(self, key, other): ...\n"
+    )
+    assert subjects(entries_of(tmp_path / "a", f"{source}{F}return x.get(1, x)\n")) == ["x.get"]
+    # One that was left a ``def`` gives no coroutine.
+    source = source.replace("async def get(self, key, other)", "def get(self, key, other)")
+    assert entries_of(tmp_path / "b", f"{source}{F}return x.get(1, x)\n") == []
+
+
+def test_function_with_several_definitions(tmp_path: Path) -> None:
+    """The arguments may fit any of them."""
+    source = f"if made():\n    def fetch(a):\n        {KWIK}\nelse:\n    def fetch(a, b):\n        {KWIK}\n"
+    assert subjects(entries_of(tmp_path, f"{source}{F}x.fetch(1)\n    x.fetch(1, 2)\n")) == ["x.fetch"] * 2
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("store.get('a')", ["store.get"]),
+        ("x.app.state.auth_store.get('a')", ["x.app.state.auth_store.get"]),
+        ("x.auth_sessions.update(x)", ["x.auth_sessions.update"]),
+        ("get_store(x).create(x)", ["get_store(x).create"]),
+        ("x.STORE.get('a')", ["x.STORE.get"]),
+        ("x.get(session_id='a')", ["x.get"]),
+        ("x.revoke('a', at=1)", ["x.revoke"]),
+        ("x.revoke('a')", []),
+        ("x.get('a')", []),
+        ("x.update(x)", []),
+        ("x['store'].get('a')", []),
+    ],
+)
+@pytest.mark.parametrize(
+    "stores",
+    [
+        "",
+        "from kwik.auth import AuthSessionStore\nclass Mine(AuthSessionStore):\n    def get(self, session_id): ...\n",
+        (
+            "from kwik import Kwik\nclass Mine:\n    def get(self, session_id): ...\n"
+            "app = Kwik(auth_session_store=Mine())\n"
+        ),
+        # A class with all the methods of a store.
+        "class Mine:\n"
+        + "".join(
+            f"    async def {name}(self, one):\n        await {KWIK}\n"
+            for name in ("get", "create", "update", "rotate", "revoke")
+        ),
+    ],
+)
+def test_stores_of_auth_sessions(tmp_path: Path, body: str, expected: list[str], stores: str) -> None:
+    """The methods of a store take one argument, as those of a dictionary: the object has to be named like one."""
+    source = f"{stores}def f(x, store, get_store):\n    {body}\n"
+    assert subjects(entries_of(tmp_path, source)) == expected
+
+
+REPO = f"class Repo:\n    def load(self, key):\n        return {KWIK}\n"
+LATE = "in the source before it is converted, and convert that"
+PROTOCOL = "from typing import Protocol\nclass Loads(Protocol):\n    def load(self, key): ...\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "unknown", "fix"),
+    [
+        # The function around the call.
+        ("async def f(x: Any):\n    x.load(1)\n", "`x`", "await the call"),
+        (f"def f(x):\n    {KWIK}\n    x.load(1)\n", "`x`", "await the call"),
+        (
+            "@router.get('/')\ndef f(x):\n    x.load(1)\n",
+            "`x`",
+            "make `f` an `async def` function, and await the call there",
+        ),
+        ("x = made\nx.y.load(1)\n", None, None),
+        ("x = unknown\nx.load(1)\n", "`x`", "await it in an `async def` function, and give this code the result"),
+        (
+            "class C:\n    @property\n    def f(self):\n        return self.x.load(1)\n",
+            "`self.x`",
+            "make it a method that is a coroutine, or load what it needs before it is read",
+        ),
+        (
+            "class C:\n    def __init__(self, x):\n        x.load(1)\n",
+            "`x`",
+            "await it before, and give the object what it needs",
+        ),
+        (
+            "@contextmanager\ndef f(x):\n    yield x.load(1)\n",
+            "`x`",
+            "make it an `@asynccontextmanager`, which `async with` enters",
+        ),
+        (
+            "class C(Hook):\n    def run(self, x):\n        x.load(1)\n",
+            "`x`",
+            "run the coroutine through `kwik.bridge`, or keep a sync version of what it needs",
+        ),
+        (
+            "from celery import shared_task\n@shared_task\ndef f(x):\n    x.load(1)\n",
+            "`x`",
+            "await it in an `async def` function, and give this code the result",
+        ),
+        # The innermost code around it.
+        (
+            "async def f(x):\n    return lambda: x.load(1)\n",
+            "`x`",
+            "make the lambda an `async def` function, and await what calls it",
+        ),
+        (
+            "async def f(x):\n    return sorted(x, key=lambda y: x.load(y))\n",
+            "`x`",
+            "await what it needs before, and give the callback the results",
+        ),
+        (
+            "async def f(x):\n    return any(x.load(y) for y in x)\n",
+            "`x`",
+            "use a list comprehension, which can await in an `async def` function",
+        ),
+        # What is given and not called.
+        (
+            "async def f(x):\n    await asyncio.to_thread(x.load, 1)\n",
+            "`x`",
+            "call it in the event loop and not in a thread, and await the call",
+        ),
+        (
+            "def f(x, pool):\n    pool.submit(x.load, 1)\n",
+            "`x`",
+            "call it in the event loop and not in a thread, and await the call, in an `async def` function",
+        ),
+        ("async def f(x):\n    map(x.load, x)\n", "`x`", "call it in a loop of your own, and await each call"),
+        ("async def f(x):\n    partial(x.load, 1)\n", "`x`", "await what a call of the `partial` gives"),
+        ("def f(x):\n    partial(x.load, 1)\n", "`x`", "await what a call of the `partial` gives"),
+        (
+            "async def f(session: Session, x):\n    await session.run_sync(lambda s: x.load(1))\n",
+            "`x`",
+            "await it before or after `run_sync`",
+        ),
+        (
+            "from typing import Annotated\ndef f(y: Annotated[int, unknown.load(1)]): ...\n",
+            "`unknown`",
+            "take the call out of the annotation",
+        ),
+    ],
+)
+def test_what_to_do_about_a_call(tmp_path: Path, source: str, unknown: str | None, fix: str | None) -> None:
+    """The entry says how to await the coroutine there, and not only that it has to be."""
+    entries = entries_of(tmp_path, f"from typing import Any\n{REPO}{source}")
+    assert len(entries) == (fix is not None)
+    for entry in entries:
+        assert entry.message.endswith(f": it is not known what {unknown} is")
+        assert (entry.fix or "").partition("; or ")[0] == f"if it is, {fix}"
+
+
+def test_what_to_do_in_code_that_stays_sync(tmp_path: Path) -> None:
+    """The code of ``keep_sync`` needs a sync version, and a test of ``unittest`` cannot await either."""
+    kept = "def f(x):\n    x.load(1)\n"
+    [entry] = entries_of(tmp_path / "a", REPO, kept=kept)
+    assert entry.fix == "if it is, keep a sync version of it for this code, which stays sync for `app.kept.f`"
+    # The conversion leaves a coroutine there as it is, so an annotation gives no ``await``.
+    kept = "async def f(x):\n    x.load(1)\n    await asyncio.to_thread(x.load, 1)\n"
+    entries = entries_of(tmp_path / "c", REPO, kept=kept)
+    assert [entry.fix for entry in entries] == [
+        "if it is, await the call",
+        "if it is, call it in the event loop and not in a thread, and await the call",
+    ]
+    files = {
+        "src/app/m.py": f"from kwik.crud import crud_users\n{REPO}",
+        "tests/test_m.py": (
+            "import unittest\nclass TestA(unittest.TestCase):\n    def test_a(self):\n        unknown.load(1)\n"
+        ),
+    }
+    analysis = analyse_(tmp_path / "b", project(tmp_path / "b", files))
+    [entry] = report(analysis, analysis.facts.config)
+    assert (entry.fix or "").startswith("if it is, make the test async, with the fixtures of kwik, or test a function")
+
+
+@pytest.mark.parametrize(
+    ("source", "unknown", "advice"),
+    [
+        ("def f(x):\n    x.load(1)\n", "`x` is", "annotate `x` with its class, as in `x: Repo`"),
+        ("def f():\n    x = unknown\n    x.load(1)\n", "`x` is", "annotate `x` with its class, as in `x: Repo`"),
+        ("def f(y):\n    x: object = y\n    x.load(1)\n", "`x` is", "annotate `x` with its class, as in `x: Repo`"),
+        # Anything else gets a name for it, also what is bound twice: the class of a model has its own annotations.
+        *(
+            (
+                f"class C:\n    a = None\ndef f(x{annotation}):\n    {code}.load(1)\n",
+                f"`{code}` is",
+                f"give `{code}` to a variable that is annotated with its class, as in `{name}: Repo = {code}`, and use",
+            )
+            for code, name, annotation in (
+                *(("x.a", "a", ""), ("x[0]", "repo", ""), ("x()", "repo", ""), ("x.a['b']", "repo", "")),
+                ("x.a", "a", ": C"),
+            )
+        ),
+        (
+            "class C:\n    def __init__(self, x):\n        self.x = x\n    def f(self):\n        self.x.load(1)\n",
+            "`self.x` is",
+            "as in `x: Repo = self.x`",
+        ),
+        ("def f(x):\n    for y in x:\n        y.load(1)\n", "`y` is", "as in `repo: Repo = y`"),
+        ("def f(x):\n    with x as y:\n        y.load(1)\n", "`y` is", "as in `repo: Repo = y`"),
+        ("def f(x):\n    y = None\n    y = x\n    y.load(1)\n", "`y` is", "as in `repo: Repo = y`"),
+        # Python takes no annotation there.
+        ("def f(x):\n    if (y := x[0]):\n        y.load(1)\n", "`y` is", "as in `repo: Repo = y`"),
+        ("def f(x):\n    y = z = x[0]\n    y.load(z)\n", "`y` is", "as in `repo: Repo = y`"),
+        # The name is not one that the code has already.
+        ("def f(x):\n    for repo in x:\n        repo.load(1)\n", "`repo` is", "as in `a_repo: Repo = repo`"),
+        ("def f(x, repo):\n    x[0].load(1)\n", "`x[0]` is", "as in `a_repo: Repo = x[0]`"),
+        ("repo = 1\ndef f(x):\n    x[repo].load(1)\n", "`x[repo]` is", "as in `a_repo: Repo = x[repo]`"),
+        ("def f(x, a, a_a):\n    x.a.load(1)\n", "`x.a` is", "as in `a_a_a: Repo = x.a`"),
+        ("def f(x):\n    x.type.load(1)\n", "`x.type` is", "as in `a_type: Repo = x.type`"),
+        # Nothing can be annotated.
+        ("class C:\n    def f(self, x):\n        self.load = x\n        self.load(1)\n", "`self.load` is", None),
+        ("class C(bases()):\n    def f(self):\n        super().load(1)\n", "`super().load` is", None),
+        ("class C(bases()):\n    def f(self):\n        self.load(1)\n", "`self.load` is", None),
+        ("class C(bases()):\n    @classmethod\n    def f(cls):\n        cls.load(1)\n", "`cls.load` is", None),
+        ("class C(bases()): ...\ndef f():\n    C.load(1)\n", "`C.load` is", None),
+        ("async def f(x):\n    return [y.load(1) for y in x]\n", "`y` is", None),
+        ("def f(x):\n    return [y.a.load(1) for y in x]\n", "`y.a` is", None),
+        ("def f(x):\n    return lambda y: y.load(1)\n", "`y` is", None),
+        ("def f(load):\n    load(1)\n", "`load` is", None),
+        ("def f():\n    load(1)\n", "`load` is", None),
+        ("def f():\n    y.load(1)\n", "`y` is", None),
+    ],
+)
+def test_what_can_be_annotated(tmp_path: Path, source: str, unknown: str, advice: str | None) -> None:
+    """An annotation shows what an object is where Python has a place for one, and has to be there from the start."""
+    [entry] = [entry for entry in entries_of(tmp_path, f"{REPO}{source}") if entry.code == "CV010"]
+    assert entry.message.endswith(f"it is not known what {unknown}")
+    fix, _, annotation = (entry.fix or "").partition("; or ")
+    assert "annotat" not in fix
+    if advice is None:
+        assert annotation == ""
+    else:
+        assert advice in annotation
+        assert annotation.endswith(LATE)
+
+
+@pytest.mark.parametrize(
+    ("source", "is_offered"),
+    [
+        ("async def f(x):\n    x.load(1)\n", True),
+        ("def f(x):\n    x.load(1)\n", True),
+        ("@router.get('/')\ndef f(x):\n    x.load(1)\n", True),
+        ("def f(x):\n    yield x.load(1)\ny = Depends(f)\n", True),
+        ("async def f(x):\n    return [x.load(1) for _ in x]\n", True),
+        ("async def f(x):\n    await asyncio.to_thread(x.load, 1)\n", True),
+        ("async def f(x):\n    await asyncio.to_thread(partial(x.load, 1))\n", True),
+        # Something else calls the function, and would keep it sync.
+        ("async def f(x):\n    return asyncio.to_thread(x.load, 1)\n", False),
+        ("async def f(x):\n    await asyncio.to_thread(x.load if x else x.a, 1)\n", False),
+        ("async def f(x):\n    x.submit(x.load, 1)\n", False),
+        ("async def f(x):\n    await x.run_in_executor(None, x.load, 1)\n", False),
+        ("async def f(x):\n    map(x.load, x)\n", False),
+        ("async def f(x):\n    sorted(x, key=x.load)\n", False),
+        ("async def f(x):\n    threading.Thread(target=x.load)\n", False),
+        ("async def f(x):\n    partial(x.load, 1)\n", False),
+        ("async def f(x):\n    getattr(x, 'load')(1)\n", False),
+        # Nothing can await there.
+        ("class C:\n    @property\n    def f(self):\n        self.x.load(1)\n", False),
+        ("class C:\n    def __init__(self, x):\n        x.load(1)\n", False),
+        ("def f(x):\n    yield x.load(1)\n", False),
+        ("@contextmanager\ndef f(x):\n    yield x.load(1)\n", False),
+        ("async def f(x):\n    return lambda: x.load(1)\n", False),
+        ("async def f(x):\n    return any(x.load(1) for _ in x)\n", False),
+        ("x = unknown\nx.load(1)\n", False),
+        ("class C(Hook):\n    def run(self, x):\n        x.load(1)\n", False),
+        # It stays sync with a method that does.
+        ("class A:\n    def f(self, x):\n        x.load(1)\nclass C(A, Hook):\n    def f(self, x): ...\n", False),
+    ],
+)
+def test_where_an_annotation_helps(tmp_path: Path, source: str, *, is_offered: bool) -> None:
+    """Only where the analysis then writes the ``await``, or replaces the thread."""
+    [entry] = [one for one in entries_of(tmp_path / "a", f"import threading\n{REPO}{source}") if one.code == "CV010"]
+    assert ("annotate" in (entry.fix or "")) == is_offered
+    if is_offered:
+        annotated = re.sub(r"(def \w+\((?:self, )?x)\)", r"\1: Repo)", source)
+        assert [one for one in entries_of(tmp_path / "c", f"{REPO}{annotated}") if one.code == "CV010"] == []
+    # The same for the source that a conversion has left so.
+    already = REPO.replace("def", "async def").replace("return", "return await")
+    source = re.sub(r"(def \w+\((?:self, )?x)\)", r"\1: Repo)", source)
+    for entry in entries_of(tmp_path / "b", f"import threading\n{already}{source}"):
+        assert ("annotations" in (entry.fix or "")) == is_offered
+
+
+@pytest.mark.parametrize("function", ["load", "Repo.load"])
+def test_functions_of_modules_have_no_class(tmp_path: Path, function: str) -> None:
+    """Annotated with the type of a module, the object is as unknown as before, so the entry does not ask for that."""
+    source = REPO if function == "Repo.load" else f"def load(key):\n    return {KWIK}\n"
+    [entry] = entries_of(tmp_path / "a", f"{source}def f(x):\n    x.load(1)\n")
+    assert ("annotate" in (entry.fix or "")) == (function == "Repo.load")
+    [entry] = entries_of(tmp_path / "b", f"import types\n{source}def f(x: types.ModuleType):\n    x.load(1)\n")
+    assert f"may be `app.m.{function}`" in entry.message
+
+
+def test_class_whose_name_is_a_keyword(tmp_path: Path) -> None:
+    """The variable gets another name."""
+    source = f"{REPO.replace('Repo', 'Import')}def f(x):\n    x[0].load(1)\n"
+    [entry] = entries_of(tmp_path, source)
+    assert "as in `a_import: Import = x[0]`" in (entry.fix or "")
+
+
+def test_several_functions_have_no_common_class(tmp_path: Path) -> None:
+    """The entry gives no example of an annotation when it names more than one function."""
+    other = REPO.replace("Repo", "Other")
+    [entry] = entries_of(tmp_path / "a", f"{REPO}{other}def f(x):\n    x.load(1)\n")
+    assert (entry.fix or "").endswith(f"or annotate `x` with its class, {LATE}")
+    [entry] = entries_of(tmp_path / "c", f"{REPO}{other}def f(x):\n    x[0].load(1)\n")
+    variable = "give `x[0]` to a variable that is annotated with its class, and use that in the call"
+    assert (entry.fix or "").endswith(f"or {variable}, {LATE}")
+    function = "def load(key):\n    return Repo().load(key)\n"
+    [entry] = entries_of(tmp_path / "b", f"{REPO}{function}def f(x):\n    x.load(1)\n")
+    assert (entry.fix or "").endswith(f"or annotate `x` with its class, {LATE}")
+
+
+def test_object_of_a_protocol(tmp_path: Path) -> None:
+    """It has an annotation, and any class may take the place of the protocol."""
+    [entry] = entries_of(tmp_path, f"{PROTOCOL}{REPO}async def f(x: Loads):\n    x.load(1)\n")
+    assert entry.message.endswith("it is not known which class takes the place of the protocol `app.m.Loads`")
+    assert entry.fix == (
+        "if it is, await the call; make the method a coroutine in every class that takes the place of the protocol"
+    )
+
+
+def test_what_to_do_about_a_function_that_is_async_already(tmp_path: Path) -> None:
+    """An annotation that came after the conversion changes nothing: it belongs in the source as it was before."""
+    how = "make `f` an `async def` function, await the call there, and await what calls `f`"
+    source = f"{REPO.replace('def', 'async def').replace('return', 'return await')}def f(x: Repo):\n    x.load(1)\n"
+    [entry] = entries_of(tmp_path / "a", source)
+    assert entry.message == (
+        "`x.load` in `app.m.f` is `app.m.Repo.load`, a coroutine already, and nothing in sight awaits it"
+    )
+    assert entry.fix == (
+        f"{how}; or put the annotations that show what is called in the source before it is converted, and convert that"
+    )
+    # Where no annotation is needed, there is only one thing to do.
+    for name in ("self", "super()"):
+        [entry] = entries_of(
+            tmp_path / name,
+            f"{REPO.replace('def', 'async def').replace('return', 'return await')}"
+            f"class Own(Repo):\n    def f(self):\n        {name}.load(1)\n",
+        )
+        assert entry.fix == how
+    [entry] = entries_of(tmp_path / "c", f"{BEFORE}def f():\n    load(1)\n")
+    assert entry.fix == how
+
+
+# -- sessions that are not proven to be one -------------------------------------------------------------------
+
+
+def test_method_of_what_may_be_a_session(tmp_path: Path) -> None:
+    """In a function that is converted, a method of a session is reported on an object that is not known."""
+    [entry] = entries_of(tmp_path, f"{CONVERTED}return x.execute(1)\n")
+    assert (entry.code, line_of(entry)) == ("CV010", "return x.execute(1)")
+    assert entry.message == (
+        "`x.execute` in `app.m.f` may be `AsyncSession.execute`, a coroutine after the conversion: "
+        "it is not known what `x` is"
+    )
+    assert entry.fix == (
+        "if it is, await the call; or annotate `x` with its class, as in `x: Session`, "
+        "in the source before it is converted, and convert that"
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("x.scalar(1)", ["x.scalar"]),
+        ("x.commit()", ["x.commit"]),
+        ("x.flush([x])", ["x.flush"]),
+        ("lambda: x.commit()", ["x.commit"]),
+        ("def g():\n        x.commit()", ["x.commit"]),
+        ("y = getattr(x, 'db')\n    y.commit()", ["y.commit"]),
+        ("y = kwargs.pop('db')\n    y.commit()", ["y.commit"]),
+        # It is no call of a sync session today, whatever the object is.
+        ("x.get('key')", []),
+        ("x.get(x)", []),
+        # A class is the first argument of a session, and a constant after anything else is a default.
+        *((f"x.get(x, {key})", []) for key in ("None", "True", "0", "-1", "'IT'", "f'{x}'", "()", "(0, 'a')")),
+        *((f"x.get(x, {key})", []) for key in ("[]", "[0]", "{}", "dict()", "set()", "...")),
+        *((f"x.get(x, {key})", ["x.get"]) for key in ("x", "{'id': 1}", "(1, x)", "[x]", "dict(id=1)", "x()", "~x")),
+        *((f"x.get(Other, {key})", ["x.get"]) for key in ("'IT'", "0", "None", "()", "ident='IT'", "ident=0")),
+        ("x.get_one(Other, 'IT')", ["x.get_one"]),
+        ("x.get_one(x, 0)", []),
+        ("x.get(ident='IT', entity=Other)", ["x.get"]),
+        # Nor does a dictionary take these arguments.
+        ("x.get(x, 1, with_for_update=True)", ["x.get"]),
+        ("x.get(x, 1, populate_existing=True)", ["x.get"]),
+        ("x.get('a', 1, options=x)", []),
+        ("x.get(x, float('inf'))", []),
+        ("x.get(x, float(x))", ["x.get"]),
+        ("x.get(x, ident='IT')", ["x.get"]),
+        ("x.get(vendor.Book, 'IT')", ["x.get"]),
+        ("x.get(vendor.BOOK, 'IT')", []),
+        ("x.get(vendor.book, 'IT')", []),
+        ("x.get(type(x), 'IT')", ["x.get"]),
+        ("x.get(model, 'IT')", ["x.get"]),
+        ("y = Other if x else dict\n    x.get(y, 'IT')", ["x.get"]),
+        ("y = Other()\n    x.get(y.__class__, 'IT')", ["x.get"]),
+        ("x.get('IT', x)", []),
+        ("x.get(*args)", ["x.get"]),
+        ("x.flush(None)", ["x.flush"]),
+        ("x.execute(1, None)", ["x.execute"]),
+        ("x.commit(1)", []),
+        ("x.delete('key')", []),
+        ("x.execute('SELECT 1')", []),
+        ("x.stream(1)", []),
+        ("x.add(1)", []),
+        ("y = made() if x else Session(eng)\n    y.commit()", ["y.commit"]),
+        # An item is an object that something holds; what is made in place, by a call, may be anything.
+        ("x[0].commit()", ["x[0].commit"]),
+        ("x['db'].commit()", ["x['db'].commit"]),
+        ("x.a['db'].b.commit()", ["x.a['db'].b.commit"]),
+        ("y = x['db']\n    y.commit()", ["y.commit"]),
+        ("y = x.first()\n    y[0].commit()", ["y[0].commit"]),
+        ("y = x.execute(1)\n    y[0].close()", ["x.execute"]),
+        ("x().commit()", []),
+        ("x()[0].commit()", []),
+        ("(x or None).commit()", []),
+        # What a session gives is no session.
+        ("y = x.execute(1)\n    y.scalars(1)", ["x.execute"]),
+        ("y = x.scalars(1)\n    for z in y:\n        z.close()", ["x.scalars"]),
+        ("y = x.execute(1).unique()\n    y.close()", ["x.execute"]),
+        ("y = x.get('db')\n    y.commit()", ["y.commit"]),
+        ("y = x.connection()\n    y.commit()", ["x.connection", "y.commit"]),
+        ("y = x.get('db', None)\n    y.commit()", ["y.commit"]),
+        ("y = x.get(x, None)\n    y.commit()", ["y.commit"]),
+        ("y = x.get(Other, 1)\n    y.close()", ["x.get"]),
+        # An object that a library may have around the session.
+        ("y = vendor.traced(session)\n    y.commit()", ["y.commit"]),
+        ("y = vendor.traced(session)\n    y.a.commit()", []),
+        ("y = vendor.traced(session)\n    y.go()", []),
+        # Objects that are known.
+        ("y = MagicMock()\n    y.a.commit()", []),
+        ("y = MagicMock()\n    y.return_value.get(Other, 1)", []),
+        ("y = Below()\n    y.commit()", []),
+        # Those whose class has no such method are not what is called.
+        ("y = lambda: 1\n    y.commit()", ["y.commit"]),
+        ("y = {}\n    y.close()", ["y.close"]),
+        ("kwargs.close()", ["kwargs.close"]),
+        ("y = Other()\n    y.close()", ["y.close"]),
+        ("y = (z for z in x)\n    y.close()", []),
+        ("y = Owner()\n    y.commit()", []),
+        ("asyncio.commit()", []),
+        ("functools.commit()", []),
+        ("sqlalchemy.commit()", []),
+        ("wrap.commit()", []),
+        ("y = made()\n    y.commit()", []),
+        ("y = made()\n    y.db.commit()", []),
+        ("y = made() if x else sqlalchemy.create_engine('x')\n    y.commit()", []),
+        ("y = open('f')\n    y.close()", []),
+        ("with open('f') as y:\n        y.close()", []),
+        ("commit()", []),
+        ("other.commit()", []),
+        ("y = None\n    y.commit()", ["y.commit"]),
+        ("asyncio.run(x.commit())", []),
+    ],
+)
+def test_methods_of_sessions(tmp_path: Path, body: str, expected: list[str]) -> None:
+    """The object is a name or an attribute of one, and nothing shows that it is no session."""
+    imports = "import vendor\nfrom unittest.mock import MagicMock\nfrom app import other\nclass Other: ...\n"
+    imports += "class Below(Hook): ...\nclass Owner:\n    commit = made()\n"
+    parameters = "x, model: type[Other], session: Session, *args, **kwargs"
+    function = f"def f({parameters}):\n    {KWIK}\n    "
+    assert subjects(entries_of(tmp_path / "a", f"{imports}{function}{body}\n", other="")) == expected
+    # The same in a function that is ``async def`` already.
+    already = f"async def f({parameters}):\n    {body}\n"
+    assert subjects(entries_of(tmp_path / "b", f"{imports}{already}", other="")) == expected
+
+
+def test_methods_of_what_the_project_defines(tmp_path: Path) -> None:
+    """A class is no session, also in a module that has the name of what holds one."""
+    source = f"from app.context import Helper\n{CONVERTED}Helper.commit()\n"
+    assert entries_of(tmp_path, source, context="class Helper(Hook): ...\n") == []
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # It stays ``def``, and nothing says that it runs with an async session.
+        (f"{F}x.commit()\n", []),
+        ("async def f(x):\n    x.commit()\n", ["x.commit"]),
+        ("async def f(x):\n    def g():\n        x.commit()\n", ["x.commit"]),
+        ("async def f(x):\n    await x.commit()\n", []),
+        # The event loop runs it, although nothing converts it, unless a caller gives it a sync session.
+        (f"{F}x.commit()\n{ROUTE}f(unknown)\n", ["x.commit"]),
+        (f"{F}x.commit()\n{ROUTE}f(unknown)\n    f(Session(eng))\n", []),
+        (f"def f():\n    def g(x):\n        x.commit()\n    return g\n{ROUTE}f()\n", ["x.commit"]),
+        # SQLAlchemy gives the sync session to what it runs.
+        ("async def f(session: Session):\n    await session.run_sync(lambda s: s.commit())\n", []),
+        (
+            "async def f(session: Session):\n    def g(s):\n        s.commit()\n    await session.run_sync(g)\n",
+            [],
+        ),
+        (f"def f():\n    {KWIK}\n    @event.listens_for(Session, 'x')\n    def g(s):\n        s.execute(1)\n", []),
+        # A task that is not converted, and code that the configuration keeps, have sync sessions.
+        ("from celery import shared_task\n@shared_task\ndef f():\n    async def g(x):\n        x.commit()\n", []),
+    ],
+)
+def test_methods_of_sessions_elsewhere(tmp_path: Path, source: str, expected: list[str]) -> None:
+    """What may be a session counts in code that the event loop runs."""
+    kept = "async def f(x):\n    x.commit()\n"
+    entries = entries_of(tmp_path, f"import sqlalchemy.event\n{source}", kept=kept)
+    assert subjects([entry for entry in entries if entry.code == "CV010"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("parameter", "receiver", "is_reported"),
+    [
+        ("x: 'fastapi.Request'", "x.state.db", True),
+        ("x: 'fastapi.Request'", "x.app.state.db", True),
+        ("x: 'fastapi.Request'", "x.state", False),
+        ("x: 'fastapi.Request'", "x.headers", False),
+        ("x: 'fastapi.Request'", "x", False),
+        ("x: 'strawberry.Info'", "x.context.db", True),
+        ("x: 'orm.scoped_session'", "x", True),
+        ("x: 'sqlmodel.Session'", "x", True),
+        ("x: 'requests.Session'", "x", False),
+        ("x: 'Executor'", "x", True),
+        ("x: 'Open'", "x", True),
+        ("x: 'Hook'", "x", False),
+        ("x: 'strawberry.context.Info'", "x", False),
+    ],
+)
+def test_annotations_of_what_may_be_a_session(
+    tmp_path: Path, parameter: str, receiver: str, *, is_reported: bool
+) -> None:
+    """What the application puts in an object of a library may be a session, and so may an object of a protocol."""
+    source = (
+        "import fastapi, requests, sqlmodel, strawberry\nfrom sqlalchemy import orm\nfrom typing import Protocol\n"
+        "class Executor(Protocol):\n    def commit(self): ...\nclass Open(bases()): ...\n"
+        f"def f({parameter}):\n    {KWIK}\n    {receiver}.commit()\n"
+    )
+    assert subjects(entries_of(tmp_path, source)) == [f"{receiver}.commit"] * is_reported
+
+
+def test_a_call_that_may_be_either(tmp_path: Path) -> None:
+    """One entry names a method of the project and one of a session."""
+    source = f"class Shelf:\n    def merge(self, key):\n        return {KWIK}\n{CONVERTED}x.merge(x)\n"
+    [entry] = entries_of(tmp_path, source)
+    assert "may be `app.m.Shelf.merge` or `AsyncSession.merge`, coroutines after the conversion:" in entry.message
+
+
+STORE = (
+    "from kwik.auth import AuthSessionStore\nclass Mine(AuthSessionStore):\n    def __init__(self, session):\n"
+    "        self.db = session\n    def get(self, session_id):\n        return self.db.get(Session, session_id)\n"
+    "def make_store(session):\n    return Mine(session)\n"
+)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Awaited, run by something else, or on a session that stays sync.
+        "def f(session: Session):\n    session.commit()\nx = Depends(f)\n",
+        f"def f(x):\n    {KWIK}\n    s = Session(sqlalchemy.create_engine('x'))\n    s.commit()\n",
+        # The parameter of the constructor of a store is a session, and only the analysis knows.
+        f"{STORE}from kwik import Kwik\napp = Kwik(auth_session_store_factory=make_store)\n",
+        # The callers alone show that the object is a session: the analysis reports it.
+        f"def low(db):\n    {KWIK}\n    db.commit()\ndef f(session: Session):\n    low(session)\nx = Depends(f)\n",
+    ],
+)
+def test_a_session_that_is_known(tmp_path: Path, source: str) -> None:
+    """A call that the resolver or the analysis explains has no entry here."""
+    assert entries_of(tmp_path, source) == []
+
+
+def test_functions_that_a_file_of_the_project_adds(tmp_path: Path) -> None:
+    """The parameters of a coroutine that the configuration adds to the table are not known: any call may be one."""
+    write(tmp_path / "extra.toml", symbol_row("acme.crud.Rows.fetch", kind="method"))
+    config = '[tool.kwik-migrate]\nmanifest_overlays = ["extra.toml"]\n'
+    files = {"pyproject.toml": config, "src/app/m.py": "def f(x):\n    x.fetch(1, 2)\n    x.find(1)\n"}
+    analysis = analyse_(tmp_path, project(tmp_path, files))
+    [entry] = report(analysis, analysis.facts.config)
+    assert "may be `acme.crud.Rows.fetch`, a coroutine" in entry.message
+
+
+def test_tests_and_fixtures(tmp_path: Path) -> None:
+    """A test gets what the fixture of the name gives; a fixture is never called by its own name."""
+    conftest = (
+        "import pytest\nfrom fastapi.testclient import TestClient\nfrom kwik.crud import crud_users\n"
+        "@pytest.fixture\ndef web():\n    with TestClient(None) as c:\n        yield c\n"
+        "@pytest.fixture\ndef data():\n    return TestClient.data()\n"
+        "@pytest.fixture\ndef open_one(session, key):\n    return key\n"
+        f"@pytest.fixture\ndef fetch(session):\n    {KWIK}\n    return lambda key: key\n"
+        f"@pytest.fixture\ndef load(session):\n    {KWIK}\n    return session.info\n"
+        "thing = pytest.fixture(TestClient)\n"
+    )
+    tests = (
+        "from kwik.crud import crud_users\ndef test_a(web, data, open_one, fetch, load, thing, other):\n"
+        f"    {KWIK}\n    web.fetch(1)\n    data.fetch(1)\n    web.close()\n    data.close()\n"
+        "    open_one.fetch(1)\n    open_one.close()\n    fetch(1)\n    load(1)\n    thing.close()\n"
+        "    both = thing or {}\n    both.close()\n    other.close()\n"
+    )
+    files = {
+        "src/app/m.py": f"from kwik.crud import crud_users\n{SHELF}",
+        "tests/conftest.py": conftest,
+        "tests/test_m.py": tests,
+    }
+    analysis = analyse_(tmp_path, project(tmp_path, files))
+    entries = report(analysis, analysis.facts.config)
+    assert subjects(entries) == [
+        *("open_one.fetch", "open_one.close"),
+        *("thing.close", "both.close", "other.close"),
+    ]
+
+
+def test_function_that_the_graph_of_the_fixtures_finds(tmp_path: Path) -> None:
+    """A call that it explains is known, also when what it leads to stays sync."""
+    files = {
+        "src/app/m.py": f"from kwik.crud import crud_users\n{SHELF}",
+        "tests/conftest.py": (
+            "import pytest\ndef plain(key): ...\n@pytest.fixture\ndef fetch(web):\n    return web.plain\n"
+        ),
+        "tests/test_m.py": "def test_a(fetch):\n    fetch(1)\n",
+    }
+    symbols = project(tmp_path, files)
+    analysis = analyse_(tmp_path, symbols)
+    assert subjects(report(analysis, analysis.facts.config)) == ["fetch"]
+
+    class Graph:
+        calls = dict.fromkeys([last_call(symbols.functions["tests.test_m.test_a"].node.body)], "tests.conftest.plain")
+
+    analysis = extend_with_fixtures(analysis, Graph())
+    assert report(analysis, analysis.facts.config) == []
+
+
+def test_what_tests_pass_to_the_application(tmp_path: Path) -> None:
+    """A test that passes an object of its own does not say what the application passes."""
+    source = f"def service(x):\n    {KWIK}\n    x.fetch(1)\n    x.commit()\n"
+    tests = "from app.m import service\nfrom unittest.mock import Mock\ndef test_a():\n    service(Mock())\n"
+    files = {"src/app/m.py": f"from kwik.crud import crud_users\n{SHELF}{source}", "tests/test_m.py": tests}
+    analysis = analyse_(tmp_path / "a", project(tmp_path / "a", files))
+    assert subjects(report(analysis, analysis.facts.config)) == ["x.fetch", "x.commit"]
+    files["src/app/other.py"] = "import vendor\nfrom app.m import service\ndef f():\n    service(vendor.made())\n"
+    analysis = analyse_(tmp_path / "b", project(tmp_path / "b", files))
+    assert report(analysis, analysis.facts.config) == []
+
+
+@pytest.mark.parametrize("use", ["TABLE = [go, A]", "def test_a(x):\n    x.go(x)"])
+def test_tests_are_no_other_callers_of_the_application(tmp_path: Path, use: str) -> None:
+    """What a test does with a function says nothing of who else calls it."""
+    source = f"{SHELF}{HOLDER}def go(y):\n    y.fetch(1)\ndef f():\n    go(vendor.made()), A(vendor.made())\n"
+    source = f"import vendor\nfrom kwik.crud import crud_users\n{source}"
+    files = {"src/app/m.py": source, "tests/test_m.py": f"from app.m import A, go\n{use}\n"}
+    analysis = analyse_(tmp_path, project(tmp_path, files))
+    assert [entry for entry in report(analysis, analysis.facts.config) if entry.code == "CV010"] == []
+
+
+def test_kwik_itself(tmp_path: Path) -> None:
+    """The definitions of the project count and not those of the API table."""
+    crud = "class AutoCRUD:\n    def get(self, key):\n        return self.make(key)\n    def make(self, key): ...\n"
+    files = {"src/kwik/crud/autocrud.py": crud, "src/kwik/m.py": "def f(x):\n    x.get(entity_id=1, context=x)\n"}
+    analysis = analyse_(tmp_path / "a", project(tmp_path / "a", files))
+    assert report(analysis, analysis.facts.config) == []
+    # What is new in 2.0 is its own code, and no sign of a conversion.
+    use = (
+        "from kwik.concurrency import run_blocking\nasync def go(x):\n    await run_blocking(x)\ndef f(x):\n    go(x)\n"
+    )
+    files = {"src/kwik/concurrency.py": "async def run_blocking(x): ...\n", "src/kwik/m.py": use}
+    analysis = analyse_(tmp_path / "b", project(tmp_path / "b", files))
+    assert report(analysis, analysis.facts.config) == []
+
+
+# -- places that cannot await ---------------------------------------------------------------------------------
+
+
+BOOKS = "from kwik.crud import AutoCRUD\nclass Books(AutoCRUD):\n    def get(self, **_): ...\n"
+IN_CLASS = "class K{}:\n    {}def x(self, *args):\n        return load()\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "holder", "what", "fix"),
+    [
+        (
+            IN_CLASS.format("", "").replace("x(", "__init__("),
+            "K.__init__",
+            "a special method that Python calls without awaiting it",
+            "await it before, and give the object what it needs",
+        ),
+        (
+            IN_CLASS.format("", "@property\n    "),
+            "K.x",
+            "a property",
+            "make it a method that is a coroutine, or load what it needs before it is read",
+        ),
+        (
+            IN_CLASS.format("(BaseModel)", "@field_validator('x')\n    "),
+            "K.x",
+            "a function that Pydantic calls",
+            "check it in the route or in a dependency, where it can be awaited",
+        ),
+        (
+            "@event.listens_for(Session, 'x')\ndef on(s):\n    load()\n",
+            "on",
+            "an event handler of SQLAlchemy",
+            "use the session or connection it is given, or await it around the statement it listens to",
+        ),
+        (
+            "from sqlalchemy.ext.compiler import compiles\n@compiles(Hook)\ndef f(*args):\n    return load()\n",
+            "f",
+            "a function that SQLAlchemy calls",
+            "await it before, or read it with SQL on what SQLAlchemy gives the function",
+        ),
+        (
+            "@functools.lru_cache\ndef f():\n    return load()\n",
+            "f",
+            "a function whose result a cache keeps",
+            "keep the result and not the coroutine, which can only be awaited once",
+        ),
+        (
+            "@contextmanager\ndef f():\n    yield load()\n",
+            "f",
+            "a generator that is neither a dependency nor a fixture",
+            "make it an `@asynccontextmanager`, which `async with` enters",
+        ),
+        (
+            "def f():\n    yield load()\n",
+            "f",
+            "a generator that is neither a dependency nor a fixture",
+            "make it an async generator, which `async for` reads, or return a list",
+        ),
+        (
+            "def dep():\n    yield from load()\nx = Depends(dep)\n",
+            "dep",
+            "a generator with `yield from` or a returned value, which an async one cannot have",
+            "write it with `async for` in the place of `yield from`, and without a returned value",
+        ),
+        (
+            "def key(x):\n    return load()\ndef f(xs):\n    return sorted(xs, key=key)\n",
+            "key",
+            "a callback that is called without being awaited",
+            "await what it needs before, and give the callback the results",
+        ),
+        (
+            "def work(s):\n    load()\nasync def f(session: Session):\n    await session.run_sync(work)\n",
+            "work",
+            "a function run by `run_sync`",
+            "use the sync session that `run_sync` gives it, or await it before or after `run_sync`",
+        ),
+        (
+            (
+                "def deco(f):\n    async def outer():\n        load()\n    def inner():\n        load()\n"
+                "    return outer if made() else inner\n"
+            ),
+            "deco.<locals>.inner",
+            "a sync variant of a function that is also defined as async",
+            "keep a sync version of what it needs, or take the variant out when nothing uses it any more",
+        ),
+    ],
+)
+def test_function_that_cannot_await(tmp_path: Path, source: str, holder: str, what: str, fix: str) -> None:
+    """The entry is at the use, and says what the function around it is."""
+    [entry] = entries_of(tmp_path, LOAD + source)
+    assert (entry.code, entry.severity, entry.family, entry.fix) == ("CV030", "edit", "conversion", fix)
+    assert "load()" in line_of(entry)
+    assert entry.message == f"`app.m.{holder}` uses `app.m.load` and cannot await it: it is {what}"
+
+
+@pytest.mark.parametrize(
+    ("source", "message", "fix"),
+    [
+        (
+            "def f():\n    return lambda: load()\n",
+            "`app.m.f` uses `app.m.load` in a lambda, which cannot await",
+            "make the lambda an `async def` function, and await what calls it",
+        ),
+        *(
+            (
+                f"def f(xs):\n    return {call}\n",
+                "`app.m.f` uses `app.m.load` in a lambda, which cannot await",
+                "await what it needs before, and give the callback the results",
+            )
+            for call in ("sorted(xs, key=lambda x: load())", "made(lambda: load())", "xs.sort(key=lambda x: load())")
+        ),
+        *(
+            (
+                f"from kwik.database import after_commit\ndef f(go):\n    return {call}\n",
+                "`app.m.f` uses `app.m.load` in a lambda, which cannot await",
+                "make the lambda an `async def` function, and await what calls it",
+            )
+            for call in (
+                "f(lambda: load())",
+                "go(lambda: load())",
+                "Depends(lambda: load())",
+                "[lambda: load()]",
+                "after_commit(go, lambda: load())",
+            )
+        ),
+        (
+            "def f():\n    return made(load() for _ in made())\n",
+            "`app.m.f` uses `app.m.load` in a generator expression, which would become an async one",
+            "use a list comprehension, which can await in an `async def` function",
+        ),
+        (
+            "from typing import Annotated\ndef f(x: Annotated[int, load()]): ...\n",
+            "`app.m` uses `app.m.load` in an annotation or type alias, which cannot await",
+            "take the call out of the annotation",
+        ),
+        (
+            "async def f(session: Session):\n    await session.run_sync(lambda s: load())\n",
+            "`app.m.f` uses `app.m.load` in a function run by `run_sync`, which cannot await",
+            "await it before or after `run_sync`",
+        ),
+        (
+            f"{BOOKS}x = map(Books().get, 'ab')\n",
+            "`app.m` gives `app.m.Books.get`, which is a coroutine, to what calls it without awaiting it",
+            "call it in a loop of your own, and await each call",
+        ),
+        (
+            f"{BOOKS}async def f(session: Session):\n    await session.run_sync(Books().get)\n",
+            "`app.m.f` gives `app.m.Books.get`, which is a coroutine, to `run_sync`, which does not await it",
+            "await it before or after `run_sync`",
+        ),
+        (
+            f"engine = create_engine('x')\n{ROUTE}create_session(engine).flush()\n    META.create_all(engine)\n",
+            "`app.m.route` uses `create_all`: it needs a sync engine, connection or session, and gets an async one",
+            "call it through `run_sync`: `await connection.run_sync(...)`, or `await session.run_sync(...)`",
+        ),
+        (
+            (
+                "engine = create_engine('x')\n@contextmanager\ndef work():\n"
+                f"    with create_session(engine) as s:\n        yield s\n{ROUTE}with work() as s:\n        s.flush()\n"
+            ),
+            (
+                "`app.m.work` stays sync: it is a context manager that makes a sync session, "
+                "which async code would have to be able to await"
+            ),
+            "make it an `@asynccontextmanager`, or use `kwik.database.async_session_scope`",
+        ),
+        (
+            (
+                "class K:\n    def __init__(self, engine):\n        self.s = create_session(engine)\n"
+                f"engine = create_engine('x')\n{ROUTE}K(engine).s.flush()\n    create_session(engine).flush()\n"
+            ),
+            (
+                "`app.m.K.__init__` uses `kwik.database.create_session`: "
+                "it makes a session that `app.m.route` uses, in a function that stays sync"
+            ),
+            "make it in the code that uses it, and give it to this code",
+        ),
+        (
+            (
+                "def rows():\n    yield load()\nx = Depends(rows)\n"
+                "class K:\n    def __len__(self):\n        return len(rows())\n"
+            ),
+            (
+                "`app.m.K.__len__` uses `app.m.rows`: "
+                "it becomes an async generator, which only `async for` or FastAPI can read"
+            ),
+            "await it before, and give the object what it needs",
+        ),
+    ],
+)
+def test_place_that_cannot_await(tmp_path: Path, source: str, message: str, fix: str) -> None:
+    """The entry says what is used, why it cannot be awaited there, and what to do."""
+    [entry] = entries_of(tmp_path, LOAD + source)
+    assert (entry.message, entry.fix) == (message, fix)
+    assert (entry.code, entry.severity, entry.family) == ("CV030", "edit", "conversion")
+
+
+def test_session_in_a_context_manager_that_only_callers_show(tmp_path: Path) -> None:
+    """An annotation would not help: the function could still not await."""
+    source = (
+        f"@contextmanager\ndef work(db):\n    db.commit()\n    yield 1\n{ROUTE}with work(session):\n        load()\n"
+    )
+    entries = entries_of(tmp_path, LOAD + source)
+    assert {entry.fix for entry in entries} == {"make it an `@asynccontextmanager`, which `async with` enters"}
+
+
+def test_what_the_analysis_reports(tmp_path: Path) -> None:
+    """What has an entry already, or is covered by that of another place, gets none here."""
+    source = f"{LOAD}def make():\n    return made(load)\nclass H(Hook):\n    def run(self):\n        load()\nload()\n"
+    assert entries_of(tmp_path, source) == []
+
+
+@pytest.mark.parametrize(
+    ("expression", "reader", "targets"),
+    [
+        ("any(load() for _ in xs)", "any", "`app.m.load`"),
+        ("','.join(load() for _ in xs)", "str.join", "`app.m.load`"),
+        ("dict((load(), other()) for _ in xs)", "dict", "`app.m.load` and `app.m.other`"),
+        ("sum(load() + load() for x in xs if load())", "sum", "`app.m.load`"),
+        ("any(any(load() for _ in x) for x in xs)", "any", "`app.m.load`"),
+    ],
+)
+def test_generator_expression(tmp_path: Path, expression: str, reader: str, targets: str) -> None:
+    """There is one entry for the expression, whatever it uses, and it says what reads it."""
+    source = f"{LOAD}def other():\n    return load()\ndef f(xs):\n    return (\n        {expression}\n    )\n"
+    [entry] = entries_of(tmp_path, source)
+    assert (entry.code, entry.severity, entry.family) == ("CV034", "edit", "conversion")
+    assert line_of(entry) == expression
+    assert entry.message == (
+        f"`app.m.f` uses {targets} in a generator expression that `{reader}` reads, which cannot read an async one"
+    )
+    assert entry.fix == f"give `{reader}` a list comprehension, which can await in an `async def` function"
+
+
+def test_two_generator_expressions(tmp_path: Path) -> None:
+    """Each of them has an entry; one that something else reads is a place that cannot await."""
+    first = "def f(xs):\n    return any(load() for _ in xs) or all(\n        "
+    source = f"{first}load() for _ in xs), made(load() for _ in xs)\n"
+    entries = entries_of(tmp_path, LOAD + source)
+    assert [(entry.code, line_of(entry).split("(")[0]) for entry in entries] == [
+        ("CV034", "return any"),
+        ("CV030", "load"),
+        ("CV034", "load"),
+    ]
+
+
+# -- the session of an object ---------------------------------------------------------------------------------
+
+
+OBJECTS = (
+    "import sqlalchemy.orm, vendor\nfrom sqlalchemy import inspect\nfrom sqlalchemy.orm import object_session\n"
+    "from sqlalchemy.ext.asyncio import AsyncSession, async_object_session\nclass Own(Session): ...\n"
+)
+SYNC_INSIDE = "gives the sync session inside the async one, which can only be used in `run_sync`"
+
+
+def test_session_of_an_object(tmp_path: Path) -> None:
+    """The entry is at the call, and says what to use instead."""
+    [entry] = entries_of(tmp_path, f"{OBJECTS}{ROUTE}return object_session(ctx).info\n")
+    assert (entry.code, entry.severity, entry.family) == ("CV035", "edit", "conversion")
+    assert line_of(entry) == "return object_session(ctx).info"
+    assert entry.message == f"`object_session(ctx)` in `app.m.route` {SYNC_INSIDE}"
+    assert entry.fix == (
+        "use `sqlalchemy.ext.asyncio.async_object_session` and await its methods, or take the session as a parameter"
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("sqlalchemy.orm.object_session(x)", ["sqlalchemy.orm.object_session(x)"]),
+        ("Session.object_session(x)", ["Session.object_session(x)"]),
+        ("Own.object_session(x)", ["Own.object_session(x)"]),
+        ("AsyncSession.object_session(x)", ["AsyncSession.object_session(x)"]),
+        ("session.object_session(x)", ["session.object_session(x)"]),
+        ("x.object_session(x)", ["x.object_session(x)"]),
+        ("inspect(x).session", ["inspect(x).session"]),
+        ("inspect(x).async_session", ["inspect(x).async_session"]),
+        ("sqlalchemy.inspect(x).session.flush()", ["sqlalchemy.inspect(x).session"]),
+        ("s = inspect(x)\n    s.session", ["s.session"]),
+        ("s = None\n    if x:\n        s = inspect(x)\n    s.session", ["s.session"]),
+        ("s = inspect(x) if x else x\n    s.session", ["s.session"]),
+        ("(s := inspect(x)).session", ["(s := inspect(x)).session"]),
+        ("[inspect(y).session for y in x]", ["inspect(y).session"]),
+        ("lambda: object_session(x)", ["object_session(x)"]),
+        ("s = object_session(x)\n    s.scalar(1)", ["object_session(x)"]),
+        ("s = inspect(x).session\n    s.scalar(1)", ["inspect(x).session"]),
+        # One state has one session, however often it is read.
+        ("s = inspect(x)\n    s.session and s.session.flush()", ["s.session"]),
+        ("s = inspect(x)\n    s.session\n    s.session.flush()\n    return s.session", ["s.session"]),
+        ("s = inspect(x)\n    def g():\n        s.session\n    s.session", ["s.session"]),
+        ("s = inspect(x)\n    s.session\n    s.async_session", ["s.session", "s.async_session"]),
+        (
+            "s, t = inspect(x), 1\n    u = inspect(x)\n    u.session\n    inspect(x).session",
+            ["u.session", "inspect(x).session"],
+        ),
+        ("inspect(x).session, inspect(x).session", ["inspect(x).session"] * 2),
+        ("object_session(x), object_session(x)", ["object_session(x)"] * 2),
+        # What is right in 2.0, and other things with these names.
+        ("async_object_session(x)", []),
+        ("vendor.object_session(x)", []),
+        ("wrap.object_session(x)", []),
+        ("Other().object_session(x)", []),
+        ("vendor.inspect(x).session", []),
+        ("inspect(x).attrs", []),
+        ("inspect(x)", []),
+        ("x.session", []),
+        ("made(x).session", []),
+        ("await session.run_sync(lambda s: object_session(x).flush())", []),
+        ("await session.run_sync(lambda s: inspect(x).session.flush())", []),
+    ],
+)
+def test_ways_to_the_session_of_an_object(tmp_path: Path, body: str, expected: list[str]) -> None:
+    """The function, the method of a session, and the attributes of the state of an object, also in a variable."""
+    other = "class Other:\n    def object_session(self, x): ...\n"
+    source = f"{OBJECTS}{other}@router.get('/')\nasync def route(session: Session, x):\n    {body}\n"
+    entries = entries_of(tmp_path, source)
+    assert subjects(entries, "CV035") == expected
+    assert all(
+        ("whose methods have to be awaited" in entry.message) == (".async_session" in entry.message)
+        for entry in entries
+    )
+
+
+HOOK = "class H(Hook):\n    def run(self, x):\n        return self.go(x)\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "is_reported"),
+    [
+        ("class Row:\n    @property\n    def x(self):\n        return object_session(self)\n", True),
+        ("class Row:\n    x = property(lambda self: object_session(self))\n", True),
+        ("def f(x):\n    return object_session(x)\n", True),
+        (
+            f"{HOOK}    def go(self, x):\n        object_session(x)\n",
+            True,
+        ),
+        # SQLAlchemy gives these the sync session.
+        ("@event.listens_for(Session, 'x')\ndef on(x):\n    object_session(x)\n", False),
+        ("def f(x):\n    object_session(x)\nasync def g(session: Session):\n    await session.run_sync(f)\n", False),
+        ("def f(s, x):\n    object_session(x)\ndef g():\n    f(Session(eng), 1)\n", False),
+        ("def f(c: sqlalchemy.Connection, x):\n    object_session(x)\n", False),
+        ("from celery import shared_task\n@shared_task\ndef f(x):\n    object_session(x)\n", False),
+        ("def f(x: 'object_session(x)'): ...\n", False),
+    ],
+)
+def test_where_the_session_of_an_object_is_async(tmp_path: Path, source: str, *, is_reported: bool) -> None:
+    """Code that may run in the event loop is reported, and code that has a sync session for certain is not."""
+    entries = entries_of(tmp_path, OBJECTS + source)
+    assert subjects(entries, "CV035") == ["object_session(self)" if "self)" in source[:99] else "object_session(x)"] * (
+        is_reported
+    )
+
+
+@pytest.mark.parametrize("taken", ["object_session(x)", "inspect(x).session", "inspect(x).async_session"])
+def test_session_of_an_object_is_one_finding(tmp_path: Path, taken: str) -> None:
+    """What is done with it in a function that is converted is not reported a second time."""
+    source = f"{OBJECTS}def f(x):\n    {KWIK}\n    s = {taken}\n    s.scalar(1)\n"
+    assert subjects(entries_of(tmp_path, source), "CV035") == [taken]
+
+
+def test_state_that_an_object_keeps(tmp_path: Path) -> None:
+    """The first read in the class stands for the others; those of another class are of another state."""
+    methods = "    def {}(self):\n        return self.s.session\n"
+    cls = (
+        "class {}:\n    def __init__(self, x):\n        self.s = inspect(x)\n"
+        + methods.format("a")
+        + methods.format("b")
+    )
+    entries = entries_of(tmp_path, f"{OBJECTS}{cls.format('A')}{cls.format('B')}")
+    assert [entry.message.split("`")[3] for entry in entries] == ["app.m.A.a", "app.m.B.a"]
+    both = cls.format("A").replace("return self.s.session", "return self.s.session, self.s.async_session")
+    entries = entries_of(tmp_path / "b", f"{OBJECTS}{both}")
+    assert [entry.message.split("`")[1] for entry in entries] == ["self.s.async_session", "self.s.session"]
+    # The first one is that of the source, and not the one that is visited first.
+    pairs = "{\n        s.session: (\n            s.session)\n        for _ in x}"
+    [entry] = entries_of(tmp_path / "c", f"{OBJECTS}def f(x):\n    s = inspect(x)\n    return {pairs}\n")
+    assert line_of(entry) == "s.session: ("
+
+
+def test_session_of_an_object_in_a_property(tmp_path: Path) -> None:
+    """A property cannot await what the session gives."""
+    source = f"{OBJECTS}class Row:\n    @property\n    def x(self):\n        return object_session(self)\n"
+    [entry] = entries_of(tmp_path, source)
+    assert entry.fix == "load what it needs before, or make it a coroutine that takes the session as a parameter"
+
+
+def test_session_of_an_object_in_code_that_stays_sync(tmp_path: Path) -> None:
+    """Neither the modules of ``keep_sync`` nor the tests that stay sync are reported."""
+    use = "from sqlalchemy.orm import object_session\ndef f(x):\n    object_session(x)\nobject_session(1)\n"
+    assert entries_of(tmp_path / "a", "", kept=use) == []
+    assert [entry.line for entry in entries_of(tmp_path / "b", "", other=use)] != []
+    route = "@router.get('/')\nasync def test_b(x):\n    object_session(x)\n"
+    files = {
+        "src/app/m.py": "",
+        "tests/test_m.py": f"from fastapi import APIRouter\nrouter = APIRouter()\n{use}{route}",
+    }
+    analysis = analyse_(tmp_path / "c", project(tmp_path / "c", files))
+    [entry] = report(analysis, analysis.facts.config)
+    assert "in `tests.test_m.test_b`" in entry.message
+
+
+# -- together ------------------------------------------------------------------------------------------------
+
+
+PROJECT = {
+    "src/app/models.py": (
+        "from sqlalchemy import inspect\nfrom sqlalchemy.orm import object_session\n\n\n"
+        "class Book:\n    @property\n    def others(self):\n        return object_session(self).scalars(1).all()\n\n"
+        "    def is_new(self):\n        state = inspect(self)\n        return state.session is None\n"
+    ),
+    "src/app/crud.py": (
+        "from kwik.crud import AutoCRUD\n\nfrom app.models import Book\n\n\n"
+        "class Books(AutoCRUD[Book, Book, Book]):\n    def by_title(self, title: str, *, context):\n"
+        "        return context.session.scalar(title)\n\n"
+        "    def exists(self, title: str, *, context):\n"
+        "        return bool(self.by_title(title, context=context))\n\n\n"
+        "class Cache:\n    def __init__(self, books):\n        self.books = books\n        self.items = {}\n\n"
+        "    def get(self, title):\n        if title not in self.items:\n"
+        "            self.items[title] = self.books.by_title(title, context=None)\n"
+        "        return self.items.get(title)\n\n\n"
+        "books = Books()\n"
+    ),
+    "src/app/routes.py": (
+        "from fastapi import APIRouter, Request\nfrom kwik.dependencies import UserContext\n\n"
+        "from app.crud import Cache, books\n\nrouter = APIRouter()\n\n\n"
+        "@router.get('/known')\ndef known(titles: list[str], context: UserContext):\n"
+        "    return all(books.exists(title, context=context) for title in titles)\n\n\n"
+        "@router.get('/raw')\ndef raw(request: Request, context: UserContext):\n"
+        "    limit = request.query_params.get('limit')\n    db = request.state.db\n    row = db.execute(limit)\n"
+        "    first = sorted([1], key=lambda x: books.exists(x, context=context))\n"
+        "    return books.exists(row.scalar(), context=context), first\n\n\n"
+        "@router.get('/any')\ndef any_of(request: Request, context: UserContext):\n"
+        "    crud = request.app.state.cruds['books']\n    options = {'a': 1}\n"
+        "    return crud.get(entity_id=options.get('a'), context=context), crud.get('a')\n"
+    ),
+}
+
+
+def test_all_entries_of_a_project(tmp_path: Path) -> None:
+    """Several shapes together give these entries and no other, in the order of the source, whatever the index has."""
+    analysis = analyse_(tmp_path, project(tmp_path, PROJECT))
+    entries = report(analysis, analysis.facts.config)
+    assert [(e.code, e.path.name, line_of(e).partition(" ")[2], e.message.partition(", ")[0]) for e in entries] == [
+        (
+            "CV010",
+            "crud.py",
+            "= self.books.by_title(title, context=None)",
+            "`self.books.by_title` in `app.crud.Cache.get` may be `app.crud.Books.by_title`",
+        ),
+        (
+            "CV035",
+            "models.py",
+            "object_session(self).scalars(1).all()",
+            "`object_session(self)` in `app.models.Book.others` gives the sync session inside the async one",
+        ),
+        (
+            "CV035",
+            "models.py",
+            "state.session is None",
+            "`state.session` in `app.models.Book.is_new` gives the sync session inside the async one",
+        ),
+        (
+            "CV034",
+            "routes.py",
+            "all(books.exists(title, context=context) for title in titles)",
+            "`app.routes.known` uses `app.crud.Books.exists` in a generator expression that `all` reads",
+        ),
+        (
+            "CV010",
+            "routes.py",
+            "= db.execute(limit)",
+            "`db.execute` in `app.routes.raw` may be `AsyncSession.execute`",
+        ),
+        (
+            "CV030",
+            "routes.py",
+            "= sorted([1], key=lambda x: books.exists(x, context=context))",
+            "`app.routes.raw` uses `app.crud.Books.exists` in a lambda",
+        ),
+        (
+            "CV010",
+            "routes.py",
+            "crud.get(entity_id=options.get('a'), context=context), crud.get('a')",
+            "`crud.get` in `app.routes.any_of` may be `kwik.crud.autocrud.AutoCRUD.get`",
+        ),
+    ]
+    assert report(analyse_backwards(tmp_path), analysis.facts.config) == entries

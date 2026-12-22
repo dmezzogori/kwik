@@ -48,6 +48,17 @@ EXTERNAL_CLASSES = frozenset(
 )
 """Classes outside the project and the manifest whose call is known to give an instance."""
 
+ASYNC_ONLY = frozenset(
+    {
+        *(ASYNC_SESSION, ASYNC_SESSIONMAKER, ASYNC_ENGINE, ASYNC_CONNECTION),
+        *(f"sqlalchemy.ext.asyncio.{name}" for name in ("async_object_session", "create_async_engine")),
+    }
+)
+"""What SQLAlchemy has for async code alone; for kwik, these are the names that the table calls new."""
+
+DECLARING = frozenset({"attr", "attrs", "dataclasses", "pydantic", "sqlalchemy", "sqlmodel"})
+"""The packages whose functions describe an attribute in the body of a class: the objects have another value there."""
+
 SPELLINGS = {
     "sqlalchemy.orm.session.Session": SESSION,
     "sqlalchemy.orm.session.sessionmaker": SESSIONMAKER,

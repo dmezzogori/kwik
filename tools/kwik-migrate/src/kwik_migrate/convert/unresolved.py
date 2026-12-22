@@ -1,0 +1,336 @@
+"""
+The calls that may give a coroutine and that neither the resolver nor the analysis explains.
+
+What counts as one, and what is not seen, is in the docstring of ``report_calls``, which makes the entries.
+"""
+
+from __future__ import annotations
+
+from dataclasses import astuple, dataclass
+from typing import TYPE_CHECKING
+
+import libcst
+
+from kwik_migrate.convert import names, signatures
+from kwik_migrate.convert.called import find_called
+from kwik_migrate.convert.callers import given_away
+from kwik_migrate.convert.coroutines import Conversions, Coroutines
+from kwik_migrate.convert.inference import PROPERTIES
+from kwik_migrate.convert.resolve import Resolved, resolve_call
+from kwik_migrate.convert.scopes import LOCALS
+from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.uses import CallSite
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator, Sequence
+
+    from kwik_migrate.convert.analysis import Analysis
+    from kwik_migrate.convert.callables import Thing
+    from kwik_migrate.convert.called import Called
+    from kwik_migrate.convert.inference import Parameter
+    from kwik_migrate.convert.receivers import ReceiverReader
+    from kwik_migrate.convert.sites import Site
+
+    Kind = tuple[tuple[Parameter, ...] | None, bool, bool]
+    """The parameters of a function, None when they are not known, and whether it is of a store and of the tests."""
+
+STORES = (names.STORE_PROTOCOL, "kwik.auth.memory.InMemoryAuthSessionStore")
+"""The stores of auth sessions of kwik."""
+STORE_METHODS = frozenset({"create", "get", "update", "rotate", "revoke"})
+"""The methods that every store has."""
+STORE_NAMES = ("store", "sessions")
+"""How the names of what holds a store of auth sessions end."""
+
+
+@dataclass(frozen=True, eq=False)
+class Found:
+    """A call with the coroutines it may give: they are ``known``, or only have its name and fit its arguments."""
+
+    called: Called
+    targets: tuple[str, ...]
+    is_known: bool
+    is_already: bool
+    """Each of the functions is ``async def`` already, because of another conversion before."""
+
+
+class UnresolvedCalls:
+    """Finds the calls of an analysis that nothing explains."""
+
+    def __init__(self, analysis: Analysis, reader: ReceiverReader) -> None:
+        """Answer for the project of an analysis; ``reader`` finds what the objects of its calls may be."""
+        self._analysis = analysis
+        self._facts = analysis.facts
+        self._symbols = analysis.facts.symbols
+        self._graph = analysis.facts.graph
+        self._code = analysis.facts.graph.code
+        self._reader = reader
+        self._offloads = {*analysis.offload_sites, *(item.site for item in analysis.blocked)}
+        """The calls that the analysis rewrites because of what they run in a thread, or reports."""
+        self._explained = {
+            *analysis.await_sites,
+            *analysis.enter_sites,
+            *analysis.run_sites,
+            *analysis.maker_calls,
+            *self._offloads,
+        }
+        """The places that the analysis awaits, leaves for a reason, or reports."""
+        self._in_loop = analysis.to_async | self._facts.asynchronous | analysis.in_event_loop
+        self._fates = Coroutines(analysis)
+        self._given_away = given_away(self._facts)
+        self._callees, self._named = self._find_known()
+        self._find_converted()
+
+    def _find_converted(self) -> None:
+        """
+        Find the functions that are coroutines because of a conversion, and all that count by their names.
+
+        One that awaits what may be such a coroutine is one too: somebody corrected it by hand, as an entry says. So is
+        one that reads or enters what a generator among them gives.
+        """
+        conversions = Conversions(self._facts)
+        left = [*find_called((s for s in self._code.calls if s.caller in self._facts.asynchronous), self._symbols)]
+        corrected: set[str] = set()
+        while True:
+            self._before = conversions.with_corrected(corrected)
+            self._coroutines = self._find_coroutines(self._before)
+            left = [called for called in left if called.site.caller not in self._before]
+            found = {one.site.caller for one in left if self._possible(one) and conversions.is_awaited(one)}
+            if not found:
+                break
+            corrected |= found
+        self._coroutines = self._find_coroutines(filter(self._is_already, self._before))
+
+    def find(self) -> Iterator[Found]:
+        """Yield each call that may give a coroutine, and that nothing explains."""
+        settled: set[libcst.CSTNode] = {*self._code.awaited, *self._facts.more}
+        # ``@x.get("/")`` gives a decorator, and no coroutine.
+        settled |= {site.node for site, _ in self._code.decorators}
+        for called in find_called(self._code.calls, self._symbols):
+            if called.runs is None and called.outer.node in settled:
+                continue
+            targets, is_known = self._targets(called)
+            if not targets or self._is_explained(called) or self._is_run(called, targets):
+                continue
+            is_already = all(map(self._is_already, targets))
+            if not self._may_be_right(called, is_already=is_already):
+                yield Found(called, tuple(targets), is_known=is_known, is_already=is_already)
+
+    def _targets(self, called: Called) -> tuple[list[str], bool]:
+        """Return the coroutines that a call may give, and whether it is known that it gives one of them."""
+        known = (self._callees if called.runs is None else self._named).get(called.site.node, ())
+        already = [name for name in known if self._is_already(name) and self._gives_coroutine(name)]
+        if already:
+            return already, self._resolved(called) is not None
+        if not called.is_written and (found := self._resolved(called)) is not None:
+            return self._certain(called, found), True
+        targets = self._possible(called)
+        is_other = bool(targets) and called.is_written and self._resolved(called) is not None
+        return [] if is_other else targets, False
+
+    def place_of(self, site: Site[libcst.CSTNode]) -> CallSite:
+        """Return the place of some code."""
+        return CallSite(site.module, *astuple(self._symbols.span_of(site.module, site.anchor)))
+
+    def _is_explained(self, called: Called) -> bool:
+        """Tell whether the analysis says what becomes of a call, or leaves the whole function around it alone."""
+        if called.site.caller in self._analysis.excluded:
+            return True
+        return self.place_of(called.outer) in self._offloads or self.place_of(called.site) in self._explained
+
+    def _is_run(self, called: Called, targets: Sequence[str]) -> bool:
+        """Tell whether something runs what a call gives, and gets from it what it got before the conversion."""
+        converted = self._analysis.to_async
+        is_run = called.runs is None and called.outer.node in self._facts.uses.run_by
+        return is_run and all(name not in converted or self._facts.gives_the_same(name, converted) for name in targets)
+
+    def _is_already(self, name: str) -> bool:
+        """Tell whether an earlier conversion has made a function of the project one that gives a coroutine."""
+        return name in self._before and not self._symbols.functions[name].is_generator
+
+    def _gives_coroutine(self, name: str) -> bool:
+        """Tell whether a call of a function gives its coroutine, whatever its decorators are."""
+        return self._facts.uses.decorators.give_coroutine(self._symbols.functions[name])
+
+    def _may_be_right(self, called: Called, *, is_already: bool) -> bool:
+        """Tell whether other code awaits the coroutine of a call, or may, when it is given to ``partial``."""
+        if called.runs == "later":
+            return is_already
+        gives_it = is_already if called.runs is None else called.runs == "items"
+        return gives_it and self._fates.is_used(called.outer)
+
+    # -- what is in sight --------------------------------------------------------------------------------------
+
+    def _find_coroutines(self, already: Iterable[str]) -> dict[str, dict[Kind, list[tuple[int, str]]]]:
+        """
+        Return the functions that become coroutines or are ``already``, by their own name and what is asked of them.
+
+        Each has its place in the order in which they are named: methods come first. Nothing calls tests and fixtures,
+        and a function that is defined in another one is out of reach until it is given away.
+        """
+        symbols, manifest = self._symbols, self._symbols.manifest
+        functions = [*self._analysis.to_async, *already]
+        definitions = [
+            (info.node.name.value, name, signatures.of_function(info))
+            for name in sorted(functions, key=lambda name: (symbols.functions[name].class_name is None, name))
+            if symbols.functions[name].class_name or LOCALS not in name or name in self._given_away
+            for info in symbols.redefinitions.get(name, (symbols.functions[name],))
+            if isinstance(info, FunctionInfo) and info.pytest_role is None
+        ]
+        # The methods of the protocol of a store have the names and parameters of those of the store in memory.
+        of_kwik = sorted(symbol.name for symbol in manifest.symbols.values() if symbol.fate == "coroutine")
+        in_sight = tuple(f"{module}." for module in symbols.module_scopes)  # as those of kwik itself are
+        definitions += [
+            (name.rpartition(".")[2], name, signatures.of_kwik(name))
+            for name in of_kwik
+            if not name.startswith(in_sight)
+        ]
+        found: dict[str, dict[Kind, list[tuple[int, str]]]] = {}
+        for position, (own_name, name, parameters) in enumerate(definitions):
+            kind = (parameters, self._is_of_store(name), name in symbols.functions and self._facts.is_test_code(name))
+            found.setdefault(own_name, {}).setdefault(kind, []).append((position, name))
+        return found
+
+    def _find_known(self) -> tuple[dict[libcst.CSTNode, list[str]], dict[libcst.CSTNode, list[str]]]:
+        """
+        Return the functions of the project that calls are known to run, and those that names are known to be.
+
+        A method of a protocol stands for that of any class, and a call of a property for one of what it gives.
+        """
+        callees: dict[libcst.CSTNode, list[str]] = {}
+        for edge in self._graph.edges:
+            is_property = not PROPERTIES.isdisjoint(self._symbols.functions[edge.callee].decorators)
+            if not is_property and not self._is_stub(edge.callee):
+                own = callees.setdefault(edge.node, [])
+                if edge.kind in {"call", "unproven"}:
+                    own.append(edge.callee)
+        named: dict[libcst.CSTNode, list[str]] = {}
+        for reference in self._graph.references:
+            if not self._is_stub(reference.function):
+                named.setdefault(reference.node, []).append(reference.function)
+        return callees, named
+
+    def _is_stub(self, function: str) -> bool:
+        cls = self._symbols.functions[function].class_name
+        return cls is not None and self._symbols.is_protocol(cls)
+
+    def _resolved(self, called: Called) -> Resolved | None:
+        site, symbols = called.site, self._symbols
+        found = resolve_call(
+            called.call, module=site.module, function=site.owner, symbols=symbols, manifest=symbols.manifest
+        )
+        return found if isinstance(found, Resolved) else None
+
+    def _certain(self, called: Called, found: Resolved) -> list[str]:
+        """Return the coroutine that a call is proven to give, when it is not written as one that the analysis sees."""
+        if found.kind == "project":
+            is_coroutine = found.target in self._analysis.to_async or self._is_already(found.target)
+        elif found.kind == "kwik":
+            is_coroutine = self._symbols.manifest.is_coroutine(found.target)
+        else:
+            is_coroutine = found.kind == "session_awaitable" and self._is_async_session(called, found)
+        target = found.target if found.owner is None else f"{found.owner}.{found.target}"
+        return [target] if is_coroutine else []
+
+    def _is_async_session(self, called: Called, found: Resolved) -> bool:
+        """Tell whether a session that is known is an async one after the conversion."""
+        if called.outer.node in self._facts.uses.in_run_sync:
+            return False
+        needs = {CallSite(need.module, *astuple(need.span)) for need in found.conditions}
+        if needs:
+            return needs <= self._analysis.factory_sites.keys() | self._analysis.maker_calls.keys()
+        return called.site.caller in self._analysis.in_event_loop
+
+    # -- what a name may be ------------------------------------------------------------------------------------
+
+    def _possible(self, called: Called) -> list[str]:
+        """Return the coroutines that a call may give by its name and arguments."""
+        return [*self._functions(called), *self._session_methods(called)]
+
+    def _functions(self, called: Called) -> list[str]:
+        """Return those of the functions with the name of a call that it may be."""
+        site, func, method = called.site, called.func, called.method
+        found = [
+            one
+            for (parameters, is_of_store, is_of_tests), functions in self._coroutines.get(method, {}).items()
+            if parameters is None or signatures.fits(called.call, parameters)
+            if not is_of_store or _is_like_store(called.call, func)
+            if not is_of_tests or site.module in self._facts.test_modules
+            for one in functions
+        ]
+        if not found:
+            return []
+        fitting = list(dict.fromkeys(name for _, name in sorted(found)))
+        if isinstance(func, libcst.Name):
+            if any(site.caller in others for others in self._graph.wrappers.values()):
+                return []  # what the wrapper of a decorator does with the function is known
+        else:
+            holders = self._reader.read(func.value, site.scope)
+            if holders and not any(self._reader.may_be_of_project(thing, method) for thing in holders):
+                return []
+        callees = self._reader.read(func, site.scope)
+        named = {thing.name for thing in callees if thing.kind == "function"}
+        if not callees or any(self._may_be_function(thing, method) for thing in callees):
+            return fitting
+        return [name for name in fitting if name in named]
+
+    def _may_be_function(self, thing: Thing, method: str) -> bool:
+        """Tell whether what is called may be a function that is not in sight."""
+        if thing.kind == "function":
+            return self._is_stub(thing.name)
+        return thing.kind in {"unknown", "made", "outside"} and self._reader.may_be_of_project(thing, method)
+
+    def _is_of_store(self, name: str) -> bool:
+        """Tell whether a method is one of a class that is a store of auth sessions, or has all its methods."""
+        owner = name.rpartition(".")[0]
+        if owner in self._analysis.stores or any(self._symbols.is_subclass(owner, store) for store in STORES):
+            return True
+        return owner in self._symbols.classes and {*self._symbols.defined_names(owner)} >= STORE_METHODS
+
+    def _session_methods(self, called: Called) -> list[str]:
+        """Return the method of a session that a call may be, in code that the event loop runs."""
+        site, func, method = called.site, called.func, called.method
+        if not isinstance(func, libcst.Attribute) or not _is_chain(func.value):
+            return []
+        if not self._reader.is_call_of_session(called.call, method, site.scope) or not self._may_be_async(called):
+            return []
+        if self._symbols.resolve(func.value, site.scope) in self._symbols.module_scopes:
+            return []
+        holders = self._reader.read(func.value, site.scope)
+        is_open = not holders or any(self._reader.may_be_session(thing, method) for thing in holders)
+        return [f"AsyncSession.{method}"] if is_open else []
+
+    def _may_be_async(self, called: Called) -> bool:
+        """
+        Tell whether a session in some code is an async one, when nothing is known of it.
+
+        It is in a function that is a coroutine, now or after the conversion, in a ``def`` that the event loop runs, and
+        in one that is defined in either, unless SQLAlchemy runs that with the sync session.
+        """
+        facts, caller = self._facts, called.site.caller
+        if called.outer.node in facts.uses.in_run_sync:
+            return False
+        while caller not in facts.outside:
+            if caller in self._in_loop:
+                return True
+            caller, separator, _ = caller.rpartition(f".{LOCALS}.")
+            if not separator:
+                return False
+        return False
+
+
+def _is_chain(node: libcst.BaseExpression) -> bool:
+    """Tell whether an expression is a name, or an attribute or item of one."""
+    while isinstance(node, libcst.Attribute | libcst.Subscript):
+        node = node.value
+    return isinstance(node, libcst.Name)
+
+
+def _is_like_store(call: libcst.Call, func: libcst.Name | libcst.Attribute) -> bool:
+    """Tell whether a call names an argument of a store, or is made on what has the name of one."""
+    if any(arg.keyword is not None for arg in call.args):
+        return True
+    holder = func.value if isinstance(func, libcst.Attribute) else func
+    while isinstance(holder, libcst.Call):
+        holder = holder.func
+    last = holder.attr if isinstance(holder, libcst.Attribute) else holder
+    return isinstance(last, libcst.Name) and last.value.lower().endswith(STORE_NAMES)

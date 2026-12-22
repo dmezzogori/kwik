@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.callables import GIVEN_BACK, UNTYPED, CallableReader
+from kwik_migrate.convert.callables import GIVEN_BACK, UNTYPED, LimitedReader
 from kwik_migrate.convert.config import DEFAULT_BLOCKING_MODULES
 from kwik_migrate.convert.inference import PROPERTIES, argument, without_subscript
 from kwik_migrate.convert.roots import PLAIN_MODULES
@@ -135,7 +135,10 @@ GIVEN = (
         "socket.socket": "socket.socket",
         "sqlite3.connect": "sqlite3.Connection",
         "sqlite3.connect.cursor": "sqlite3.Cursor",
+        "sqlite3.connect.cursor.execute": "sqlite3.Cursor",
+        "sqlite3.connect.cursor.executemany": "sqlite3.Cursor",
         "sqlite3.connect.execute": "sqlite3.Cursor",
+        "sqlite3.connect.executemany": "sqlite3.Cursor",
         "urllib.request.build_opener": "urllib.request.OpenerDirector",
         "urllib3.connection_from_url": "urllib3.HTTPConnectionPool",
     }
@@ -219,7 +222,7 @@ class BlockingCalls:
             if name not in DEFAULT_BLOCKING_MODULES and not self._manifest.is_blocking(name)
         )
         """The modules of the setting that are neither of its default nor of the API table."""
-        self._reader = CallableReader(symbols, graph.code, graph.callers)
+        self._reader = LimitedReader(symbols, graph.code, graph.callers)
         self.functions = frozenset(
             name
             for name, info in symbols.functions.items()
