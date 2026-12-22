@@ -12,7 +12,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.decorators import inner_functions
-from kwik_migrate.convert.inference import PROPERTIES, is_accessor
+from kwik_migrate.convert.inference import PROPERTIES, argument, is_accessor
 from kwik_migrate.convert.roots import DEPENDENCY, FIXTURE
 
 if TYPE_CHECKING:
@@ -35,6 +35,7 @@ VARIANT = "sync variant of a function that is also defined as async"
 WRAPPER = "wrapper of a decorator, which may be around functions that stay sync too"
 CALLBACK = "callback that is called without being awaited"
 RUN_SYNC = "function run by `run_sync`"
+BRIDGED = "function run by the bridge of kwik"
 
 AWAITABLE_METHODS = frozenset({"__call__", "__aenter__", "__aexit__", "__anext__"})
 """The special methods that may be coroutines."""
@@ -81,6 +82,8 @@ def consumer_of(reference: ValueReference, symbols: SymbolIndex) -> str | None:
     name = symbols.resolve(call.func, symbols.scope_named(reference.holder, reference.module)) or ""
     if name == names.EVENT_LISTEN:
         return EVENT_HANDLER
+    if name == names.BRIDGE_CALL:
+        return BRIDGED if argument(call, 1) in {reference.node, reference.call} - {None} else None
     if name in names.EVENT_QUERIES:
         return None
     method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""

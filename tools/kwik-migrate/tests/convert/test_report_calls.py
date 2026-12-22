@@ -2152,6 +2152,15 @@ IN_CLASS = "class K{}:\n    {}def x(self, *args):\n        return load()\n"
             "a function run by `run_sync`",
             "use the sync session that `run_sync` gives it, or await it before or after `run_sync`",
         ),
+        *(
+            (
+                f"from kwik.bridge import call_sync\ndef work(x):\n    load()\n{ROUTE}call_sync(session, {given})\n",
+                "work",
+                "a function run by the bridge of kwik",
+                "give it to `kwik.bridge.wait`, which runs it and returns its result",
+            )
+            for given in ("work, 1", "partial(work, 1)")
+        ),
         (
             (
                 "def deco(f):\n    async def outer():\n        load()\n    def inner():\n        load()\n"

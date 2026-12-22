@@ -292,6 +292,16 @@ def test_a_coroutine_that_the_bridge_runs(tmp_path: Path, source: str, converted
     assert again.entries == ()
 
 
+def test_a_function_in_the_bridge_that_does_not_wait(tmp_path: Path) -> None:
+    """It stays sync, since nothing awaits what ``call_sync`` returns; what is given to it is another matter."""
+    source = (
+        f"{BRIDGED.replace('hook, ctx', 'hook, other')}{FIND}def hook(done):\n    find(1)\ndef other():\n    find(1)\n"
+    )
+    a = source_analysis(tmp_path, source)
+    assert (names(a), codes(a)) == ({"find", "other"}, ["CV022"])
+    assert blocked(a) == [("other", "CV022"), ("find(1)", "CV030")]
+
+
 def test_a_method_that_waits_for_one_of_two_coroutines(tmp_path: Path) -> None:
     """The other one still reaches it from code that a library calls."""
     a = source_analysis(tmp_path, f"{BRIDGED}{FIND}{EMIT}wait(find(ctx))\n        find(ctx)\n")
