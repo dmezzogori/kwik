@@ -95,6 +95,78 @@ def test_hooks(tmp_path: Path) -> None:
     assert (entry.severity, entry.family) == ("edit", "blocking")
 
 
+class _AwaitsAgain(Hook):
+    """Asks for an ``await`` wherever there is a call, whatever the hooks before have made of it."""
+
+    def leave_Call(self, original: libcst.Call, updated: libcst.BaseExpression) -> libcst.BaseExpression:  # noqa: N802
+        """Await a call."""
+        return self.context.awaited(original, updated)
+
+
+def test_an_await_that_is_there(tmp_path: Path) -> None:
+    """A call that an earlier hook awaits gets no second one, and counts once."""
+    source = f"{USERS}def load(ctx):\n    return {CALL}.name\n"
+    changed, transformer = rewritten(tmp_path, source, CoreRewrites, _AwaitsAgain)
+    assert changed == f"{USERS}async def load(ctx):\n    return (await {CALL}).name\n"
+    assert transformer.stats == FileStats(functions_converted=1, awaits_inserted=1)
+
+
+class _Enters(Hook):
+    """Enters what ``pool()`` gives with ``async with``, which no table of the analysis asks for."""
+
+    def visit_With(self, node: libcst.With) -> None:  # noqa: N802
+        """Name the items before the core sorts them out."""
+        for item in node.items:
+            if isinstance(item.item, libcst.Call) and getattr(item.item.func, "value", "") == "pool":
+                self.context.enter(item)
+
+
+ENTERED = [
+    ("with pool() as p:\n        p", "async with pool() as p:\n        p"),
+    (
+        "with lock(), pool() as p, lock(p):\n        p",
+        "with lock():\n        async with pool() as p:\n            with lock(p):\n                p",
+    ),
+    (
+        "with session_scope(session=1) as s, pool(s) as p, lock(p):\n        p",
+        "async with async_session_scope(session=1) as s, pool(s) as p:\n        with lock(p):\n            p",
+    ),
+]
+
+
+@pytest.mark.parametrize("hooks", [(CoreRewrites, _Enters), (_Enters, CoreRewrites)])
+@pytest.mark.parametrize(("block", "expected"), ENTERED)
+def test_an_item_that_a_hook_enters(tmp_path: Path, block: str, expected: str, hooks: tuple[type[Hook], ...]) -> None:
+    """The statement is split and ordered as for the items that the analysis knows."""
+    header = "from kwik.database import session_scope\nfrom vendor import lock, pool\n"
+    changed, _ = rewritten(tmp_path, f"{header}async def f():\n    {block}\n", *hooks)
+    assert changed.partition("async def f():\n    ")[2] == f"{expected}\n"
+    compile(changed, "m", "exec")
+
+
+class _Removes(Hook):
+    """Takes the argument ``gone`` and the item ``gone`` away in the way that the other hooks cannot follow."""
+
+    def leave_Arg(self, original: libcst.Arg, updated: libcst.Arg) -> libcst.Arg | libcst.RemovalSentinel:  # noqa: N802
+        """Remove an argument."""
+        is_gone = isinstance(original.value, libcst.Name) and original.value.value == "gone"
+        return libcst.RemoveFromParent() if is_gone else updated
+
+    def leave_WithItem(  # noqa: N802
+        self, original: libcst.WithItem, updated: libcst.WithItem
+    ) -> libcst.WithItem | libcst.FlattenSentinel[libcst.WithItem]:
+        """Put two items in the place of one."""
+        is_gone = isinstance(original.item, libcst.Name) and original.item.value == "gone"
+        return libcst.FlattenSentinel([updated, updated]) if is_gone else updated
+
+
+@pytest.mark.parametrize(("line", "name"), [("f(1, gone)", "leave_Arg"), ("with a, gone: pass", "leave_WithItem")])
+def test_what_a_hook_cannot_take_away(tmp_path: Path, line: str, name: str) -> None:
+    """The core finds arguments and items by their positions: the error names the hook and the place."""
+    with pytest.raises(TypeError, match=rf"_Removes\.{name}.*app\.m, line 2"):
+        rewritten(tmp_path, f"x = 1\n{line}\n", CoreRewrites, _Removes)
+
+
 class _Places(Hook):
     """Notes the function around each call, and removes an import."""
 

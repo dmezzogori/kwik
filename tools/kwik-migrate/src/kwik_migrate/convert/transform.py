@@ -47,6 +47,8 @@ OPERATORS = (
 """What needs parentheses around an ``await`` that is a part of it: what is between brackets has a node of its own."""
 PRIMARIES = (libcst.Name, libcst.Attribute, libcst.Call, libcst.Subscript)
 """What ``await`` can stand before without parentheses."""
+ONE_FOR_ONE = (libcst.Arg, libcst.WithItem)
+"""What the core pairs with the original by its position: no hook removes one, or puts several in its place."""
 OPEN, CLOSE = libcst.LeftParen(), libcst.RightParen()
 
 
@@ -66,8 +68,8 @@ class ModuleContext:
 
     A hook looks a node up with ``at(original)`` in the tables of ``analysis``. It asks for the name of something to
     import with ``imports.replace(old, new, scope)``, which takes the place of a name in the source, or with
-    ``imports.name_for(new, scope)``, and puts ``await`` before a call with ``awaited``. It adds an entry with
-    ``report``.
+    ``imports.name_for(new, scope)``, puts ``await`` before a call with ``awaited``, and has an item of a ``with``
+    entered by ``async with`` with ``enter``. It adds an entry with ``report``.
     """
 
     def __init__(self, analysis: Analysis, manifest: Manifest, config: Config, module: ModuleInfo) -> None:
@@ -84,34 +86,53 @@ class ModuleContext:
         self.entries: list[Entry] = []
         self.functions_converted = 0
         self.awaits_inserted = 0
+        self._entered: set[libcst.WithItem] = set()
         self._lines: list[str] | None = None
 
     def at(self, original: libcst.CSTNode) -> CallSite:
         """Return the place of an original node, without the parentheses around it: the key of the tables."""
         return CallSite(self.module.name, *astuple(self.symbols.span_of(self.module.name, original)))
 
-    def _before(self, original: libcst.CSTNode) -> str:
-        """Return the character before an original node, empty at the start of a line."""
+    def enter(self, item: libcst.WithItem) -> None:
+        """
+        Have an original item entered with ``async with``, as those that the analysis lists.
+
+        A hook asks for it in ``visit_With``: the core sorts the items out when it leaves the statement.
+        """
+        self._entered.add(item)
+
+    def is_entered(self, item: libcst.WithItem) -> bool:
+        """Tell whether an original item is entered with ``async with``."""
+        return item in self._entered or self.at(item.item) in self.analysis.enter_sites
+
+    def _is_beside_a_word(self, original: libcst.CSTNode) -> bool:
+        """Tell whether a word touches an original node, as in ``return(a or b).load()if c else d``."""
         if self._lines is None:
             self._lines = LINE_END.split(self.module.code)
         site = self.at(original)
-        return self._lines[site.line - 1][: site.column][-1:]
+        before = self._lines[site.line - 1][: site.column][-1:]
+        after = self._lines[site.end_line - 1][site.end_column :][:1]
+        return before.isalnum() or after.isalnum()
 
     def awaited(
-        self, original: libcst.Call, updated: libcst.Call, value: libcst.BaseExpression | None = None
+        self,
+        original: libcst.Call,
+        updated: libcst.Call | libcst.Await,
+        value: libcst.BaseExpression | None = None,
     ) -> libcst.Await:
         """
         Return ``await`` before a call, or before the ``value`` that takes its place.
 
-        It has the parentheses of the call, or new ones where the code around it needs them.
+        It has the parentheses of the call, or new ones where the code around it needs them. A call that an earlier
+        hook awaits stays as it is.
         """
+        if isinstance(updated, libcst.Await):
+            return updated
         value = updated.with_changes(lpar=[], rpar=[]) if value is None else value
         if not isinstance(value, PRIMARIES) and not value.lpar:
             value = value.with_changes(lpar=[OPEN], rpar=[CLOSE])
         lpar, rpar = updated.lpar, updated.rpar
-        # In ``return(a or b).load()`` nothing but the parenthesis comes between the words.
-        is_glued = self._before(original).isalnum()
-        if not lpar and (is_glued or isinstance(self.parents[-1], OPERATORS)):
+        if not lpar and (isinstance(self.parents[-1], OPERATORS) or self._is_beside_a_word(original)):
             lpar, rpar = [OPEN], [CLOSE]
         self.awaits_inserted += 1
         return libcst.Await(value, lpar=lpar, rpar=rpar)
@@ -128,10 +149,21 @@ class Hook:
     A hook defines ``leave_<Node>(original, updated)`` for the kinds of nodes it changes, by their names in LibCST. The
     first argument is the node of the index, the only one with a place in the tables; the second is what the edits
     inside the node and the hooks before this one have made of it, which may be of another kind: a call that is awaited
-    now is an ``Await``. The hook returns the new node, ``updated`` itself for no change, or
-    ``libcst.RemoveFromParent()`` or ``libcst.FlattenSentinel([...])`` where LibCST allows them; the hooks after it do
-    not get the node then. ``visit_<Node>(node)`` is called before the children of an original node are visited, and
-    returns nothing: every node is visited.
+    now is an ``Await``, which ``context.awaited`` gives back as it is. The hook returns the new node, ``updated``
+    itself for no change, or ``libcst.RemoveFromParent()`` or ``libcst.FlattenSentinel([...])`` where LibCST allows
+    them; the hooks after it do not get the node then. ``visit_<Node>(node)`` is called before the children of an
+    original node are visited, and returns nothing: every node is visited.
+
+    The core finds the arguments of a call and the items of a ``with`` by their positions in the original, which sets
+    three limits:
+
+    - ``leave_Arg`` and ``leave_WithItem`` give one node back; anything else is a ``TypeError``. An argument is taken
+      away in ``leave_Call``, from the ``updated`` call, and an item in ``leave_With``, from the ``updated`` statement.
+    - An item that the analysis does not list is entered with ``async with`` by ``context.enter(item)``, called with the
+      original ``WithItem`` in ``visit_With``. The core leaves the statement after every ``visit_With``, and splits it
+      and orders its parts as for its own items.
+    - A ``with`` of both kinds is split. The hooks after the core get the outermost statement, which has the first items
+      only; the others are in its body. So ``leave_With`` changes what does not depend on the other items.
 
     There is one object for each module, so what it keeps is of that module.
     """
@@ -192,9 +224,15 @@ class ModuleTransformer(libcst.CSTTransformer):
             if not isinstance(result, libcst.CSTNode):
                 break
             result = leave(original_node, result)
+            if isinstance(original_node, ONE_FOR_ONE) and not isinstance(result, type(original_node)):
+                raise TypeError(self._refused(leave, original_node))
         if isinstance(original_node, libcst.Import | libcst.ImportFrom):
             self.context.imports.left(original_node, result)
         return result
+
+    def _refused(self, leave: Callable[..., Left], original: libcst.CSTNode) -> str:
+        place = f"{self.context.module.name}, line {self.context.at(original).line}"
+        return f"{leave.__qualname__} has to give one {type(original).__name__} back ({place}): see `Hook`"
 
     def on_visit_attribute(self, node: libcst.CSTNode, attribute: str) -> None:
         """Enter the body of a function or class."""

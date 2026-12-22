@@ -3,6 +3,8 @@ The edits that the tables of the analysis ask for, all of them: applied in part,
 
 Nothing is decided here. What a function, call, ``with`` or annotation becomes is looked up by its place, and what is
 in no table stays as it is.
+
+One edit shows in what the code does: ``f"{load()=}"`` prints the text of its expression, which has an ``await`` now.
 """
 
 from __future__ import annotations
@@ -238,8 +240,7 @@ class CoreRewrites(Hook):
         When only some of the items are async, each run of items of one kind gets a ``with`` of its own, inside the one
         before it, so that an item still sees the names of those before.
         """
-        sites = self.context.analysis.enter_sites
-        kinds = [self.context.at(item.item) in sites for item in original.items]
+        kinds = [self.context.is_entered(item) for item in original.items]
         if not any(kinds):
             return updated
         items = zip(kinds, updated.items, strict=True)

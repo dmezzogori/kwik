@@ -142,6 +142,16 @@ GET = "crud_users.get(entity_id=1, context=ctx)"
         ("assert {get}, {get}", "assert await {get}, await {get}"),
         ("raise {get} from {get}", "raise await {get} from await {get}"),
         ("return (\n        {get}\n        .name\n    )", "return (\n        (await {get})\n        .name\n    )"),
+        # a word right after the call
+        ("return {get}if x else 1", "return (await {get})if x else 1"),
+        ("return 1 if {get}else 2", "return 1 if (await {get})else 2"),
+        ("return [{get}for _ in x]", "return [(await {get})for _ in x]"),
+        ("return [y for y in {get}if y]", "return [y for y in (await {get})if y]"),
+        ("return [z for y in {get}for z in y]", "return [z for y in (await {get})for z in y]"),
+        ("return -{get}if x else 1", "return -(await {get})if x else 1"),
+        ("with {get}as y:\n        pass", "with (await {get})as y:\n        pass"),
+        ("raise {get}from x", "raise (await {get})from x"),
+        ("return({get})if x else 1", "return(await {get})if x else 1"),
     ],
 )
 def test_where_an_await_stands(tmp_path: Path, line: str, expected: str) -> None:
@@ -249,6 +259,7 @@ WITHS = [
     ),
     # what is entered is a session that a coroutine gives
     ("with opened(db) as b:\n        b.scalar(1)", "async with await opened(db) as b:\n        await b.scalar(1)"),
+    ("with opened(db)as b:\n        b.scalar(1)", "async with (await opened(db))as b:\n        await b.scalar(1)"),
     ("with lock(db.scalar(1)):\n        pass", "with lock(await db.scalar(1)):\n        pass"),
     # the context manager of the tests is an async one under the same name
     (
@@ -328,6 +339,7 @@ LOOPS = [
     ("asyncio.run(load(ctx) if ctx else load(1))", "await (load(ctx) if ctx else load(1))"),
     ("asyncio.run(asyncio.gather(load(ctx), load(1)))", "await asyncio.gather(load(ctx), load(1))"),
     ("asyncio.run(\n        load(ctx),  # all\n    )", "await load(ctx)"),
+    ("asyncio.run(load(ctx))if ctx else 1", "(await load(ctx))if ctx else 1"),
 ]
 
 
