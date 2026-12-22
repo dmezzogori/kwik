@@ -93,14 +93,6 @@ CONTAINER_TYPES = MAPPING_TYPES | {
     *("mutableset", "iterable", "iterator", "valuesview"),
 }
 """The last part, in lower case, of the names of the generic types whose arguments are those of their items."""
-NOT_OF_THE_VALUE = frozenset(
-    {
-        "builtins.type",
-        "collections.abc.Callable",
-        *(f"{module}.{name}" for module in TYPING for name in ("Callable", "Type", "Literal")),
-    }
-)
-"""The generic types whose arguments say nothing of the value or of its items."""
 FIRST_ITEM = frozenset({"builtins.next", "builtins.anext"})
 
 PLUGIN = (3, 0, 0)
@@ -398,10 +390,9 @@ class Inference:
 
     def classes_in(self, annotation: libcst.BaseExpression, scope: Scope) -> frozenset[str]:
         """
-        Return the names written in an annotation that say what the value is, or what is in it.
+        Return the names of the classes that are written in an annotation, such as those in ``list[Session] | None``.
 
-        They are those of ``Session`` and ``list`` in ``list[Session] | None``. Aliases are not followed, and what a
-        callable takes and gives, or a class given as a value, does not count.
+        Aliases are not followed, and the metadata of ``Annotated`` does not count.
         """
         found: set[str] = set()
         pending: list[libcst.BaseExpression | None] = [annotation]
@@ -413,8 +404,7 @@ class Inference:
                     pending += [left, right]
                 case libcst.Subscript(value=form):
                     name = self.resolve(form, scope) or ""
-                    if name not in NOT_OF_THE_VALUE:
-                        pending += [form, *_elements(current)[: 1 if name.endswith(".Annotated") else None]]
+                    pending += [form, *_elements(current)[: 1 if name.endswith(".Annotated") else None]]
                 case libcst.Name() | libcst.Attribute():
                     found.add(self.canonical(self.resolve(current, scope) or ""))
         return frozenset(found)

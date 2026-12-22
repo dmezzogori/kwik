@@ -310,7 +310,8 @@ def _async_owner(cls: str, method: str, symbols: SymbolIndex, *, after: str | No
 def method_of(owner: str, method: str, manifest: Manifest) -> SessionMethod | None:
     """Return what is known of a method of an async class of SQLAlchemy, None for one that is not known."""
     if owner in names.TRANSACTION_METHODS:
-        return SessionMethod(method in names.TRANSACTION_METHODS[owner], context_manager=False)
+        is_known = method in names.TRANSACTION_METHODS[owner]
+        return SessionMethod(awaitable=True, context_manager=False) if is_known else None
     return manifest.session_methods.get((owner, method))
 
 

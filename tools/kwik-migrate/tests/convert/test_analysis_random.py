@@ -104,13 +104,14 @@ STATEMENTS = (
     "s13, n = pair()\n    t += s13.execute(n)",
     "with {s}.connection() as c1:\n        t += c1.execute(1)",
     "c2 = {s}.connection()\n    t += c2.execute(1)",
-    "with engine.connect().execution_options(x=1) as c3:\n        t += c3.execute(1)",
+    "with engine.execution_options(x=1).connect() as c3:\n        t += c3.execute(1)",
     "with {s}.begin_nested() as n1:\n        t += n1.rollback()",
     "n2 = {s}.begin_nested()\n    t += n2.rollback()",
     "t += sum(map(loose, [{s}]))",
     "g1 = partial(loose, {s})\n    t += g1()",
     "with Session(engine) as s14:\n        t += s14.execute(1)",
     "t += held({s})()",
+    "t += named({f}) * 0",
 )
 DEFINITIONS = (("\ndef ", "("), ("\nasync def ", "("), ("\nclass ", ""), ("\n", " = ["), ("\n", " = _"))
 IN_ASYNC = (
@@ -183,6 +184,9 @@ def several(*sessions: Session):
 def pair() -> tuple[Session, int]:
     return create_session(engine), 1
 
+def named(function):
+    return len(function.__name__)
+
 def held(session: Session):
     def read():
         return session.execute(1)
@@ -209,6 +213,16 @@ async def alone():
 TABLE = [{f}]
 """
 WRAP = """
+def handled(function):
+    def wrapper(*args):
+        clock()
+        try:
+            return function(*args)
+        except KeyError:
+            return None
+    return wrapper
+
+@handled
 def get_db():
     s = create_session(engine)
     yield s
@@ -221,6 +235,15 @@ def get_archive():
 
 def audit(function):
     def wrapper(*args):
+        return function(*args)
+    return wrapper
+
+def counted(function):
+    def wrapper(*args):
+        for _ in range(2):
+            clock()
+        if clock() > 1:
+            raise KeyError
         return function(*args)
     return wrapper
 
@@ -311,7 +334,7 @@ guarded = _guard("any", "x")
 def delegated(function):
     return audit(function)
 """
-DECORATORS = ("audit", "measure('x')", "register", "both", "guard(1)", "guarded", "delegated", "retry")
+DECORATORS = ("audit", "counted", "measure('x')", "register", "both", "guard(1)", "guarded", "delegated", "retry")
 CHANGED = ("hidden", "timed", "repeat", "committing", "checking")
 """Those whose wrapper has to await what it is around."""
 NAMES = ("leaf", "Base", "Left", "Right", "new_session", "work", "Holder", "pick", "aleaf", "alone", "TABLE")
@@ -328,7 +351,7 @@ NAMES += (
     "delegated",
 )
 NAMES += ("audit", "measure", "register", "both", "hidden", "raw_session", "get_db", "loose", "chain", "Loose")
-NAMES += ("copied", "Dual", "Record", "several", "pair", "held", "given", "saving")
+NAMES += ("copied", "Dual", "Record", "several", "pair", "held", "given", "saving", "counted", "named")
 
 
 def _indented(text: str) -> str:
@@ -583,12 +606,17 @@ class Neutral(int):
 
     session = property(lambda self: self)
     size = 0
+    __name__ = "neutral"
 
     def execute(self, _: object) -> "Neutral":
         """Return zero."""
         return self
 
     close = run = begin = begin_nested = rollback = connect = connection = lambda self: self
+
+    def execution_options(self, **_: object) -> "Neutral":
+        """Return what stands for an engine."""
+        return self
 
     def _same(self, _: object) -> "Neutral":
         return self
@@ -644,10 +672,6 @@ class SyncSession:
         return 0
 
     begin_nested = connection = begin
-
-    def execution_options(self, **_: object) -> Self:
-        """Return the connection itself."""
-        return self
 
     def __enter__(self) -> Self:
         """Give the session."""
@@ -753,6 +777,10 @@ class Engine:
     def __init__(self, *, is_async: bool) -> None:
         """Tell which kind it is."""
         self.is_async = is_async
+
+    def execution_options(self, **_: object) -> Self:
+        """Return the engine itself."""
+        return self
 
     def connect(self) -> object:
         """Return a connection, which has what a session has here."""
@@ -903,10 +931,11 @@ async def _last(items: AsyncIterator[object]) -> int:
 def _has_records_of_both_kinds(analysis: Analysis) -> bool:
     """Tell whether some code makes a record with a sync session, so that no annotation is right for all."""
     calls = [site for site in analysis.facts.graph.code.calls if getattr(site.node.func, "value", "") == "Record"]
-    is_sync = [
-        site.caller not in analysis.in_event_loop or isinstance(site.node.args[0].value, libcst.Call) for site in calls
-    ]
-    return any(is_sync)
+    origins = analysis.facts.symbols.origins
+    return any(
+        site.caller not in analysis.in_event_loop or origins.holds_sync(site.node.args[0].value, site.scope)
+        for site in calls
+    )
 
 
 def run(analysis: Analysis) -> None:
@@ -960,7 +989,7 @@ def check_wrappers(analysis: Analysis, files: dict[str, str]) -> None:
     converted = {name.rpartition(".")[2] for name in analysis.to_async}
     expected = {name for function in converted & decorators.keys() for name in decorators[function] if name in CHANGED}
     entries = [entry.message for entry in analysis.entries if entry.code == "CV022"]
-    for name in (*CHANGED, "audit", "measure"):
+    for name in (*CHANGED, "audit", "counted", "handled", "measure"):
         found = [message for message in entries if message.startswith(f"`app.wrap.{name}.<locals>.")]
         assert len(found) == (name in expected), (name, found)
 

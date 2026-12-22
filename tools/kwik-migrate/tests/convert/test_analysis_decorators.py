@@ -156,6 +156,7 @@ def test_a_wrapper_that_only_passes_the_coroutine_on(tmp_path: Path, body: str) 
         ("def call():\n            return fn(*args)\n        return call()", "in a function of its own"),
         ("x = fn(*args)\n        made(x)\n        return x", "what it gives"),
         ("return [fn(*args)]", "what it gives"),
+        ("return fn(fn(*args))", "what it gives"),
         ("return fn(*args) or 1", "what it gives"),
         ("if args:\n            return 1\n        return fn(*args)", "something else"),
         ("if args:\n            return fn(*args)", "something else"),
@@ -189,6 +190,54 @@ def test_what_a_wrapper_does_is_said_once(tmp_path: Path) -> None:
     assert ": it handles what it raises and runs `finally` after it, and gets" in a.entries[0].message
     a = source_analysis(tmp_path, WRAPS.format("x = made(fn(*args))\n        return x") + CALLED)
     assert ": it works on what it gives, and gets" in a.entries[0].message
+
+
+@pytest.mark.parametrize(
+    ("source", "decorator"),
+    [
+        # A call of the wrapper may not run it, or not at once.
+        (PASSED.replace("    def inner", "    @functools.lru_cache\n    def inner"), "@deco"),
+        (PASSED.replace("    def inner", "    @made()\n    def inner"), "@deco"),
+        (WRAPS.format("yield fn(*args)"), "@deco"),
+        # What it calls is something else.
+        (WRAPS.format("fn = made(fn)\n        return fn(*args)"), "@deco"),
+        (PASSED.replace("    def inner", "    fn = made(fn)\n    def inner"), "@deco"),
+        ("def deco(fn):\n    def inner(*args):\n        return made(*args)\n    return inner\n", "@deco"),
+        # What makes the decorator gives a coroutine or a generator, and no decorator.
+        (f"async def make():\n{indent(PASSED, '    ')}    return deco\n", "@make()"),
+        (f"def make():\n{indent(PASSED, '    ')}    yield deco\n", "@make()"),
+        (f"def make():\n{indent(PASSED, '    ')}    yield 1\n    return deco\n", "@make()"),
+        ("async def deco(fn):\n    return fn\n", "@deco"),
+        ("def deco(fn):\n    yield fn\n", "@deco"),
+        ("def deco(other=None, *, fn=None):\n    return fn\n", "@deco"),
+        (f"{PASSED}def other(fn):\n    return deco(fn, 1)\ndef deco(fn, *, name):\n    return name\n", "@other"),
+    ],
+)
+def test_a_decorator_that_is_not_understood(tmp_path: Path, source: str, decorator: str) -> None:
+    """The calls of the function are not proven to give its coroutine."""
+    a = source_analysis(tmp_path, f"{source}{decorator}\n{LOAD}def f():\n    load()\n")
+    assert "f" not in names(a)
+    assert ("load()", "CV022") in blocked(a)
+
+
+def test_a_function_that_is_passed_on_by_name(tmp_path: Path) -> None:
+    """The decorator that gets it has it in another place."""
+    source = "def wrap_it(name, fn):\n    def inner(*args):\n        return fn(*args)\n    return inner\n"
+    for call in ("wrap_it(fn=fn, name='x')", "wrap_it('x', fn)"):
+        a = source_analysis(tmp_path, f"{source}def deco(fn):\n    return {call}\n@deco\n{LOAD}def f():\n    load()\n")
+        assert (awaited(a), a.blocked) == ([KWIK, "load()"], ())
+    a = source_analysis(
+        tmp_path, f"{source}def deco(fn):\n    return wrap_it(fn, made())\n@deco\n{LOAD}def f():\n    load()\n"
+    )
+    assert ("load()", "CV022") in blocked(a)
+
+
+def test_a_wrapper_that_starts_a_task(tmp_path: Path) -> None:
+    """The task awaits the coroutine."""
+    body = "async def inner(*args):\n        return await made().{}(fn(*args))\n"
+    for method, left in (("create_task", []), ("other", [("fn(*args)", "CV022")])):
+        source = f"def deco(fn):\n    {body.format(method)}    return inner\n@deco\n{LOAD}def f():\n    load()\n"
+        assert blocked(source_analysis(tmp_path, source)) == left
 
 
 def test_a_decorator_written_in_the_class_that_uses_it(tmp_path: Path) -> None:
@@ -287,6 +336,9 @@ def test_a_wrapper_that_uses_an_object_without_a_session(tmp_path: Path) -> None
     source = f"{wrapper}    return inner\n{plain}    @deco\n    def load(self):\n        return 1\n{ROUTE}"
     assert source_analysis(tmp_path, f"{source}Service(made()).load()\n").blocked == ()
     assert source_analysis(tmp_path, f"{source}Service(Session(eng)).load()\n").blocked == ()
+    # What it is given shows the session, when nothing in the class does.
+    a = source_analysis(tmp_path, f"{source}Service(session).load()\n")
+    assert blocked(a) == [("self.session.commit()", "CV030")]
 
 
 def test_a_pair_that_is_there_twice(tmp_path: Path) -> None:
@@ -454,6 +506,21 @@ def test_the_async_variant_of_a_pair_around_a_plain_wrapper(tmp_path: Path) -> N
     # As it does not run, it is no reason to convert the function.
     a = source_analysis(tmp_path, source.replace("    session.flush()", "    return 1"))
     assert (a.to_async, codes(a)) == (frozenset(), [])
+
+
+def test_a_pair_around_a_generator(tmp_path: Path) -> None:
+    """An async generator is no coroutine function either, so the sync variant runs."""
+    source = PAIR.replace("pair", "deco")
+    assert source_analysis(tmp_path, f"{source}{GET_DB}").blocked == ()
+    a = source_analysis(tmp_path, f"{source.replace('return fn(*args)', 'return list(fn(*args))')}{GET_DB}")
+    assert (blocked(a), codes(a)) == ([("fn(*args)", "CV022")], ["CV022"])
+
+
+def test_an_async_variant_that_would_use_the_session(tmp_path: Path) -> None:
+    """It does not run around a function that awaits nothing, so it is no reason to convert that one."""
+    source = PAIR.replace("*args", "session").replace("return await", "session.scalar(1)\n        return await")
+    a = source_analysis(tmp_path, f"{source}@pair\ndef load(session: Session):\n    return 1\n{ROUTE}load(session)\n")
+    assert a.to_async == frozenset()
 
 
 def test_the_sync_variant_of_a_pair_around_a_function_of_both_sides(tmp_path: Path) -> None:

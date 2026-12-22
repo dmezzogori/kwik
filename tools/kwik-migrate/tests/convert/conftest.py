@@ -221,6 +221,8 @@ def check_invariants(a: Analysis) -> None:
     # No function that has to be split, or that a library calls, has a second finding for the same reason.
     callers = {item.holder for item in a.blocked if item.code == "CV022" and item.target not in a.split_needed}
     assert not callers & a.split_needed.keys()
+    # So has a test: what is found in it is one entry.
+    assert [entry.code for entry in a.entries].count("CV054") == len(a.sync_tests)
     assert a.forced <= a.to_async
     assert not a.to_async & (a.pinned.keys() | a.sync_only.keys() | a.tasks.keys() | a.excluded)
 
@@ -296,6 +298,7 @@ def _check_origins(a: Analysis, known: set[CallSite], rewritten: set[CallSite]) 
     """Assert that nothing is silent about a method that is awaited, of an object that comes from an async one."""
     symbols, graph = a.facts.symbols, a.facts.graph
     owners = {names.SESSION: "AsyncSession", names.ENGINE: "AsyncEngine", names.CONNECTION: "AsyncConnection"}
+    transactions = {names.SESSION_TRANSACTION, names.TRANSACTION}
     in_run_sync = {
         node
         for site in graph.code.calls
@@ -314,6 +317,8 @@ def _check_origins(a: Analysis, known: set[CallSite], rewritten: set[CallSite]) 
         kinds = [owners[value.kind]] if value.kind in owners else [*owners.values()]
         methods = [symbols.manifest.session_methods.get((kind, func.attr.value)) for kind in kinds]
         is_awaited = any(method is not None and method.awaitable for method in methods)
+        if value.kind in transactions:
+            is_awaited = func.attr.value in {"commit", "rollback"}
         if value.state != State.ASYNC or not is_awaited or not in_run_sync.isdisjoint(site.within):
             continue
         needs = _factories_of(symbols, value)

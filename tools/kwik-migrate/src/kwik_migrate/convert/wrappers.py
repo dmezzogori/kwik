@@ -128,13 +128,13 @@ class _Around:
         self._results: set[str] = set()
         """The variables with what the function gave."""
 
-    def read(self, statements: Sequence[libcst.CSTNode], *, is_called: bool, is_covered: bool = False) -> bool | None:
-        """Read the statements of a block; what a handler does is ``is_covered`` by what it handles."""
+    def read(self, statements: Sequence[libcst.CSTNode], *, is_called: bool) -> bool | None:
+        """Read the statements of a block."""
         state: bool | None = is_called
         for statement in statements:
             if state is None:
                 break
-            state = self._read(statement, is_called=state, is_covered=is_covered)
+            state = self._read(statement, is_called=state)
         return state
 
     def _inside(self, block: libcst.BaseSuite, doings: Sequence[str], *, is_called: bool) -> bool | None:
@@ -144,66 +144,65 @@ class _Around:
         self._around = outer
         return state
 
-    def _read(self, statement: libcst.CSTNode, *, is_called: bool, is_covered: bool) -> bool | None:
+    def _read(self, statement: libcst.CSTNode, *, is_called: bool) -> bool | None:
         state: bool | None
         match statement:
             case libcst.If(test=test, body=body, orelse=orelse):
-                is_called = self._evaluate(test, is_called=is_called, is_covered=is_covered)
-                ways = [self.read(_flat(body), is_called=is_called, is_covered=is_covered)]
+                is_called = self._evaluate(test, is_called=is_called)
+                ways = [self.read(_flat(body), is_called=is_called)]
                 other = [orelse] if isinstance(orelse, libcst.If) else [] if orelse is None else _flat(orelse.body)
-                ways.append(self.read(other, is_called=is_called, is_covered=is_covered))
+                ways.append(self.read(other, is_called=is_called))
                 state = _joined(ways)
             case libcst.For(iter=head, body=body, orelse=orelse) | libcst.While(test=head, body=body, orelse=orelse):
-                is_called = self._evaluate(head, is_called=is_called, is_covered=is_covered)
+                is_called = self._evaluate(head, is_called=is_called)
                 inner = self._inside(body, [REPEATS], is_called=is_called)
                 state = is_called or bool(inner) or (inner is None and bool(self._calls_in(body)))
                 state = state if orelse is None else self.read(_flat(orelse.body), is_called=state)
             case libcst.With(items=items, body=body):
                 for item in items:
-                    is_called = self._evaluate(item.item, is_called=is_called, is_covered=is_covered)
+                    is_called = self._evaluate(item.item, is_called=is_called)
                 state = self._inside(body, [HOLDS.format(_code(item.item)) for item in items], is_called=is_called)
             case libcst.Try() | libcst.TryStar():
                 state = self._read_try(statement, is_called=is_called)
             case libcst.Match(subject=subject, cases=cases):
-                is_called = self._evaluate(subject, is_called=is_called, is_covered=is_covered)
+                is_called = self._evaluate(subject, is_called=is_called)
                 state = _joined([is_called, *(self.read(_flat(one.body), is_called=is_called) for one in cases)])
             case libcst.FunctionDef() | libcst.ClassDef():
                 self.found += [CALLS_INSIDE] if self._calls_in(statement) else []
                 state = is_called
             case _:
-                state = self._read_simple(statement, is_called=is_called, is_covered=is_covered)
+                state = self._read_simple(statement, is_called=is_called)
         return state
 
     def _read_try(self, statement: libcst.Try | libcst.TryStar, *, is_called: bool) -> bool | None:
         doings = [*([HANDLES] if statement.handlers else []), *([FINISHES] if statement.finalbody is not None else [])]
         state = self._inside(statement.body, doings, is_called=is_called)
-        is_covered = bool(self._calls_in(statement.body))
         if statement.orelse is not None and state is not None:
             state = self.read(_flat(statement.orelse.body), is_called=state)
-        started = is_called or is_covered
-        ways = [self.read(_flat(h.body), is_called=started, is_covered=is_covered) for h in statement.handlers]
+        # What a handler, or ``finally``, does after a call is what ``doings`` says of it.
+        ways = [self.read(_flat(h.body), is_called=is_called) for h in statement.handlers]
         if statement.finalbody is not None:
-            self.read(_flat(statement.finalbody.body), is_called=started, is_covered=is_covered)
+            self.read(_flat(statement.finalbody.body), is_called=is_called)
         return _joined([state, *ways])
 
-    def _evaluate(self, node: libcst.CSTNode, *, is_called: bool, is_covered: bool) -> bool:
+    def _evaluate(self, node: libcst.CSTNode, *, is_called: bool) -> bool:
         """Read an expression that a statement starts with."""
         if self._calls_in(node):
             self.found += [*self._around, READS]
             return True
         if _reads(node, self._results):
             self.found.append(READS)
-        elif is_called and not is_covered:
+        elif is_called:
             self.found.append(RUNS_AFTER)
         return is_called
 
-    def _read_simple(self, statement: libcst.CSTNode, *, is_called: bool, is_covered: bool) -> bool | None:
+    def _read_simple(self, statement: libcst.CSTNode, *, is_called: bool) -> bool | None:
         value, name = getattr(statement, "value", None), _assigned_name(statement)
         is_end = isinstance(statement, libcst.Return | libcst.Raise)
         calls = self._calls_in(statement)
         if calls:
             is_kept = name is not None or isinstance(statement, libcst.Return)
-            is_whole = is_kept and value is calls[0]
+            is_whole = is_kept and len(calls) == 1 and value is calls[0]
             self.found += [*self._around, *([] if is_whole else [READS])]
             self._results |= {name} if name is not None else set()
             return None if is_end else True
@@ -212,7 +211,7 @@ class _Around:
             self.found += [] if is_result else [READS if _reads(statement, self._results) else RETURNS]
         elif _reads(statement, self._results):
             self.found.append(READS)
-        elif is_called and not is_covered and not isinstance(statement, libcst.Pass | libcst.Continue | libcst.Break):
+        elif is_called and not isinstance(statement, libcst.Pass | libcst.Continue | libcst.Break):
             self.found.append(RUNS_AFTER)
         return None if is_end else is_called
 

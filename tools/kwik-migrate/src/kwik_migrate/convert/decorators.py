@@ -5,6 +5,9 @@ A decorator puts something else in the place of the function: the function itsel
 coroutine function, a wrapper that awaits it. That is read from the source, from the decorator nearest to the function
 to the outermost, because each one gets what the one below it gives: a plain wrapper that returns a coroutine is no
 coroutine function, so what is on top of it takes it for a sync one. For libraries, ``names`` has a list.
+
+A generator becomes an async one, which is no coroutine function either. A call of it runs nothing yet, so only what
+reads the generator in a wrapper has to change.
 """
 
 from __future__ import annotations

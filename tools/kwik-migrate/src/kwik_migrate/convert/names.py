@@ -106,13 +106,16 @@ TRANSACTION_METHODS = {
 }
 """The coroutines of the async transactions, which have no row in the table."""
 
+OPTIONS = "execution_options"
+"""The method that gives an engine or connection with other options: for an async connection, once it is open."""
+
 METHOD_RESULTS = {
     (ENGINE, "connect"): CONNECTION,
-    (ENGINE, "execution_options"): ENGINE,
+    (ENGINE, OPTIONS): ENGINE,
     (SESSION, "connection"): CONNECTION,
-    (CONNECTION, "execution_options"): CONNECTION,
+    (CONNECTION, OPTIONS): CONNECTION,
     (ASYNC_ENGINE, "connect"): ASYNC_CONNECTION,
-    (ASYNC_ENGINE, "execution_options"): ASYNC_ENGINE,
+    (ASYNC_ENGINE, OPTIONS): ASYNC_ENGINE,
     **TRANSACTIONS,
 }
 """What a call of a method gives, by the class that defines it."""
@@ -120,7 +123,7 @@ METHOD_RESULTS = {
 AWAITED_RESULTS = {
     (ASYNC_ENGINE, "connect"): ASYNC_CONNECTION,
     (ASYNC_SESSION, "connection"): ASYNC_CONNECTION,
-    (ASYNC_CONNECTION, "execution_options"): ASYNC_CONNECTION,
+    (ASYNC_CONNECTION, OPTIONS): ASYNC_CONNECTION,
     **TRANSACTIONS,
 }
 """What awaiting the call of a method gives."""
@@ -128,6 +131,7 @@ AWAITED_RESULTS = {
 ENTERED_RESULTS = {
     (ENGINE, "connect"): CONNECTION,
     (ENGINE, "begin"): CONNECTION,
+    (CONNECTION, OPTIONS): CONNECTION,
     (ASYNC_ENGINE, "connect"): ASYNC_CONNECTION,
     (ASYNC_ENGINE, "begin"): ASYNC_CONNECTION,
     (ASYNC_RUNNER, "transaction"): ASYNC_SESSION,
@@ -135,15 +139,12 @@ ENTERED_RESULTS = {
 }
 """What ``with <instance>.<method>(...) as target`` binds."""
 
-STARTED_CONNECTIONS = frozenset({("AsyncSession", "connection"), ("AsyncConnection", "execution_options")})
+STARTED_CONNECTIONS = frozenset({("AsyncSession", "connection"), ("AsyncConnection", OPTIONS)})
 """
 The coroutines that give a connection which is started already.
 
 Only one that is not can be entered with ``async with``, and none can be with ``with``.
 """
-
-EXECUTION_OPTIONS = "execution_options"
-"""The method of a connection that gives it back: an async one is awaited, and has to be started before."""
 
 CLASS_ALIASES = {
     "kwik.crud.context.UserCtx": CONTEXT,
@@ -301,6 +302,8 @@ SYNC_OBJECT_KEYWORD = "autoload_with"
 SYNC_MAKERS = (SESSION, SESSIONMAKER)
 """The classes of SQLAlchemy, with those that derive from them, that make a sync session of whatever engine."""
 
+MODELS = ("pydantic.BaseModel", "pydantic.main.BaseModel")
+"""The classes whose objects check what their attributes are given."""
 DATACLASS = "dataclasses.dataclass"
 NO_FIELDS = frozenset({"typing.ClassVar", "typing_extensions.ClassVar", "dataclasses.InitVar", "dataclasses.KW_ONLY"})
 """The annotations in the body of a dataclass that change what its constructor takes."""

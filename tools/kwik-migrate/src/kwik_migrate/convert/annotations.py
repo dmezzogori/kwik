@@ -2,34 +2,51 @@
 The annotations that name a sync session, engine, connection or session factory where the object becomes async.
 
 Each is decided by where its object comes from, also in a function that is not converted: one with two sessions may have
-one of either kind. What is sync for certain, or not proven to be async, keeps its annotation. So does a function that
-is reported and not converted: its author has to choose, and a new annotation would make the next run convert it.
+one of either kind. What is sync for certain, or not proven to be async, keeps its annotation, and so does a container
+with such an item. An attribute is decided by all objects of the class that are made in sight.
+
+A function that a finding asks to change keeps its annotations: its author has to choose, and a new annotation would
+make the next run convert it. A finding about something else, such as a function that is only named there, does not.
 """
 
 from __future__ import annotations
 
+from dataclasses import astuple, dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import libcst
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.origins import OTHERS
 from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.symbols import FunctionInfo
-from kwik_migrate.convert.uses import handed_to
-from kwik_migrate.convert.values import State
+from kwik_migrate.convert.uses import CallSite, handed_to
+from kwik_migrate.convert.values import PLAIN, State
 
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.fixpoint import Facts
     from kwik_migrate.convert.scopes import Scope
-    from kwik_migrate.convert.uses import CallSite
     from kwik_migrate.convert.values import Value
 
 RETYPED = frozenset({names.SESSION, names.SESSIONMAKER, names.ENGINE, names.CONNECTION})
 """The classes whose annotations change when the object becomes async."""
 RETURN = "return"
 """Stands for the annotation of what a function returns, or of the items it yields."""
+
+
+@dataclass(frozen=True)
+class _Object:
+    """An object of ``cls`` that the code of ``holder`` makes, with the attributes that get a sync session."""
+
+    site: CallSite
+    cls: str
+    holder: str
+    sync: frozenset[str]
+    is_of_test: bool
+    """A test makes it of a class of the application."""
 
 
 class Annotations:
@@ -120,51 +137,76 @@ class Annotations:
         """
         symbols = self._facts.symbols
         in_loop = [symbols.functions[name] for name in self._running]
-        made, sync = self._read_objects()
-        used = {cls for info in in_loop for cls in (info.class_name, *info.local_types.values()) if cls} | made
+        used = {cls for info in in_loop for cls in (info.class_name, *info.local_types.values()) if cls}
+        used |= {one.cls for one in self._objects if one.holder in self._running and self._counts(one)}
         used |= {base for cls in used if cls in symbols.classes for base in symbols.order_behind(cls)}
+        sync = {
+            (cls, name)
+            for one in self._objects
+            if self._counts(one)
+            for name in one.sync
+            for cls in symbols.order_behind(one.cls)
+        }
         found = {}
         for cls in sorted(used & symbols.classes.keys()):
             attributes = [name for name in symbols.classes[cls].annotations if self._names_class(cls, name)]
-            kept = [name for name in sorted(attributes) if (cls, name) not in sync]
+            kept = [name for name in sorted(attributes) if not {(cls, name), (cls, OTHERS)} & sync]
             changed = tuple(name for name in kept if self._is_async(symbols.origins.attribute(cls, name), cls))
             if changed:
                 found[cls] = changed
         return found
 
-    def _read_objects(self) -> tuple[set[str], set[tuple[str, str]]]:
+    def refused(self) -> list[tuple[CallSite, str, str]]:
         """
-        Return the classes of which code in the event loop makes objects, and the attributes that get a sync session.
+        Return where tests make an object of a model of the application with a sync session, which it checks.
 
-        An object that a function on the sync side makes has a sync session too, unless a factory is known to make it.
-        What the tests make says something only of a class that the application makes no object of.
+        Each comes with the class and the test: the annotation of the attribute names the async class by then. Where the
+        application does so, the attribute keeps its annotation.
+        """
+        symbols, changed = self._facts.symbols, self.attributes()
+        return [
+            (one.site, one.cls, one.holder)
+            for one in self._objects
+            if any(symbols.is_subclass(one.cls, model) for model in names.MODELS)
+            and any(name in changed.get(cls, ()) for cls in symbols.order_behind(one.cls) for name in one.sync)
+        ]
+
+    def _counts(self, one: _Object) -> bool:
+        """Tell whether an object says something of its class: that of a test does not when the application has some."""
+        return not one.is_of_test or one.cls not in self._made_by_application
+
+    @cached_property
+    def _made_by_application(self) -> set[str]:
+        classes = {one.cls for one in self._objects if not one.is_of_test}
+        return {base for cls in classes for base in self._facts.symbols.order_behind(cls)}
+
+    @cached_property
+    def _objects(self) -> list[_Object]:
+        """
+        The objects of classes of the project that are made in sight.
+
+        One that a function on the sync side makes has a sync session too, unless a factory is known to make it.
         """
         facts, symbols = self._facts, self._facts.symbols
-        made: dict[str, set[str]] = {}
-        sync: dict[tuple[str, str], set[str]] = {}
-        by_application: set[str] = set()
+        found = []
         for site in facts.graph.code.calls:
             value = symbols.origins.value(site.node, site.scope)
-            if value.cls not in symbols.classes or value.given is None:
+            if site.is_quoted or value.cls not in symbols.classes or value.given is None:
                 continue
-            classes = symbols.order_behind(value.cls)
-            if site.module not in facts.test_modules:
-                by_application.update(classes)
-            if site.caller in self._running:
-                made.setdefault(value.cls, set()).add(site.module)
-            for path, part in symbols.origins.sessions_in(value):
-                is_known = bool(facts.uses.sites_of(part)) or site.caller not in facts.pinned
-                if part.state != State.ASYNC or not is_known:
-                    for cls in classes:
-                        sync.setdefault((cls, path[0]), set()).add(site.module)
-
-        def counts(cls: str, modules: set[str]) -> bool:
-            return cls not in by_application or not modules <= facts.test_modules
-
-        return (
-            {cls for cls, modules in made.items() if counts(cls, modules)},
-            {(cls, name) for (cls, name), modules in sync.items() if counts(cls, modules)},
-        )
+            is_pinned = site.caller in facts.pinned
+            sync = frozenset(
+                path[0]
+                for path, part in symbols.origins.sessions_in(value)
+                if part.state != State.ASYNC or (is_pinned and not facts.uses.sites_of(part))
+            )
+            if dict(value.given).get(OTHERS, PLAIN).state == State.DOUBT:
+                sync |= {OTHERS}  # it is not known which attribute gets the sync session
+            is_of_test = (
+                site.module in facts.test_modules and symbols.classes[value.cls].module not in facts.test_modules
+            )
+            place = CallSite(site.module, *astuple(symbols.span_of(site.module, site.node)))
+            found.append(_Object(place, value.cls, site.caller, sync, is_of_test=is_of_test))
+        return found
 
     def _names_class(self, cls: str, attribute: str) -> bool:
         """Tell whether the annotation of an attribute has the name of one of the classes, and not of an alias."""

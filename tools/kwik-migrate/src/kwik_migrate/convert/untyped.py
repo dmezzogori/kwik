@@ -3,7 +3,8 @@ What functions do with an async session, engine or connection that only a call s
 
 ``def load(db): return db.scalar(1)`` says nothing of ``db``. When a call in async code passes a session, the method is
 a coroutine there; other callers may pass something else, so the call is reported and not awaited. A function is read
-once for each kind of values that calls pass to it, also through other functions, variables and attributes of objects.
+once for each kind of values that calls pass to it, also through other functions, variables, attributes of objects and
+items of containers. What a function is given where it is passed on to something that calls it counts as well.
 """
 
 from __future__ import annotations

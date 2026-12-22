@@ -381,15 +381,8 @@ class Origins:
 
     def _taken(self, binding: Derived, given: Given) -> Value:
         """Return what an unpacking, a loop or a pattern takes out of a value."""
-        source, path = binding.source, binding.path
-        # In a tuple that is written out, each item has its place.
-        while path and isinstance(path[0], int) and isinstance(source, libcst.Tuple | libcst.List):
-            elements = source.elements
-            if path[0] >= len(elements) or any(isinstance(e, libcst.StarredElement) for e in elements):
-                break
-            source, path = elements[path[0]].value, path[1:]
-        value = self._value(source, binding.scope, given)
-        for place in path:
+        value = self._value(binding.source, binding.scope, given)
+        for place in binding.path:
             value = item_of(value, place)
         return value
 
@@ -455,9 +448,8 @@ class Origins:
                 return self._with_items(found, annotation, scope)
             case Entered(context=context, scope=scope, is_async=is_async):
                 return self._entered(context, scope, given, is_async=is_async)
-            case Derived(path=path):
-                found = self._taken(binding, given)
-                return found if path or found.item is not None else derive([found])
+            case Derived():
+                return self._taken(binding, given)
             case Defined(name=name):
                 return derive([self._results(name)])
             case _:

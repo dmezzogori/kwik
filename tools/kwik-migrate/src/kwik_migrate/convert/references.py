@@ -144,7 +144,7 @@ class References:
             return "unknown"
         uses = _Uses(parameter)
         function.node.body.visit(uses)
-        if len(scope.bindings[parameter]) != 1 or uses.is_open or uses.is_in_closure:
+        if uses.is_open or uses.is_in_closure:
             return "unknown"
         calls = calls_of(function, parameter)
         lost = without_await(function, parameter, symbols)
@@ -217,14 +217,24 @@ class References:
                     self._variables.setdefault(table, []).append((scope, name))
         return self._variables
 
-    def _is_table(self, node: libcst.BaseExpression, scope: Scope, holders: list[tuple[Scope, str]]) -> bool:
-        """Tell whether an expression is one of the variables that have the table."""
-        symbols = self._symbols
+    def _is_table(
+        self, node: libcst.BaseExpression, scope: Scope, holders: list[tuple[Scope, str]], seen: set[object]
+    ) -> bool:
+        """Tell whether an expression is one of the variables that have the table, or another name of one."""
+        symbols, key = self._symbols, ("table", node, scope)
+        if key in seen:
+            return False
+        seen.add(key)
         if symbols.resolve(node, scope) in {f"{at.name}.{name}" for at, name in holders if at.kind != "function"}:
             return True
         if isinstance(node, libcst.Name):
-            binder, _ = symbols.possible_bindings(node.value, scope)
-            return (binder, node.value) in holders
+            binder, bindings = symbols.possible_bindings(node.value, scope)
+            named = [
+                b for b in bindings if isinstance(b, Assigned) and isinstance(b.value, libcst.Name | libcst.Attribute)
+            ]
+            return (binder, node.value) in holders or any(
+                self._is_table(b.value, b.scope, holders, seen) for b in named if b.value is not None
+            )
         if isinstance(node, libcst.Attribute) and (cls := symbols.type_of(node.value, scope)) is not None:
             return any(at.name in symbols.order_behind(cls) and name == node.attr.value for at, name in holders)
         return False
@@ -241,15 +251,15 @@ class References:
             return self._is_item(inner, at, holders, seen)
 
         def is_part(inner: libcst.BaseExpression, at: Scope = scope) -> bool:
-            return self._is_table(inner, at, holders) or is_item(inner, at)
+            return self._is_table(inner, at, holders, seen) or is_item(inner, at)
 
         match node:
             case libcst.Subscript(value=inner):
                 return is_part(inner)
             case libcst.Attribute(value=inner):
                 return is_item(inner)
-            case libcst.Call(func=libcst.Attribute(value=inner, attr=libcst.Name(value=method))):
-                return method in names.ITEM_METHODS and is_part(inner)
+            case libcst.Call(func=libcst.Attribute(value=inner)):  # ``table.get(name)``
+                return is_part(inner)
             case libcst.Name(value=name):
                 _, bindings = self._symbols.possible_bindings(name, scope)
                 return any(_gives(binding, is_item, is_part) for binding in bindings)
@@ -320,7 +330,7 @@ class _Uses(libcst.CSTVisitor):
         super().__init__()
         self.given: list[tuple[libcst.Call, libcst.BaseExpression]] = []
         self.is_open = False
-        """It is returned, kept or used in some other way."""
+        """It is returned, kept, bound again or used in some other way."""
         self.is_in_closure = False
         self._parameter = parameter
         self._settled: set[libcst.CSTNode] = set()

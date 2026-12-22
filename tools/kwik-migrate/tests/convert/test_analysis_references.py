@@ -54,6 +54,7 @@ CALLERS = {
     "TABLE.get(name)(x)": "TABLE = {'a': load}",
     "fn = TABLE[name]\n    fn(x)": "TABLE = {'a': load}",
     "for fn in TABLE:\n        fn(x)": "TABLE = [load]",
+    "table = TABLE\n    table[name](x)": "TABLE = {'a': load}",
     "for name, fn in TABLE.items():\n        fn(x)": "TABLE = {'a': load}",
     "[fn(x) for fn in TABLE.values()]": "TABLE = {'a': load}",
     "TABLE[name].handler(x)": "TABLE = {'a': made(handler=load)}",
@@ -99,6 +100,7 @@ ASKING = (
         ("TABLE = {'a': load}\nasync def run(name):\n    return await TABLE[name]()\n", False),
         # A method of the table calls nothing that is in it.
         ("TABLE = {'a': load}\nasync def run(name):\n    TABLE.clear()\n    await TABLE[name]()\n", False),
+        ("TABLE = {'a': load}\nasync def run(name):\n    t = TABLE\n    t.clear()\n    await t[name]()\n", False),
         ("TABLE = {'a': load}\nasync def run(name):\n    TABLE = made()\n    await TABLE[name]()\n", True),
     ],
 )
@@ -119,6 +121,11 @@ def test_a_table_whose_functions_are_awaited(tmp_path: Path, source: str, *, is_
         ("def use(fn):\n    pool = made()\n    pool.submit(fn, 1)\n", "CV022", "runs it in a thread"),
         ("async def use(fn):\n    return await asyncio.to_thread(fn)\n", "CV022", "runs it in a thread"),
         ("def inner(fn):\n    fn()\ndef use(fn):\n    inner(fn=fn)\n", "CV022", "calls it without awaiting it"),
+        (
+            "import inspect\ndef use(fn):\n    if inspect.iscoroutinefunction(fn):\n        made()\n    fn()\n",
+            "CV022",
+            "calls it without awaiting it",
+        ),
         ("def use(fn):\n    return fn.__name__\n", None, ""),
         ("def use(fn):\n    return fn.__name__ if callable(fn) and fn is not None else str(fn)\n", None, ""),
         ("def use(fn): ...\n", None, ""),
@@ -136,6 +143,7 @@ def test_a_table_whose_functions_are_awaited(tmp_path: Path, source: str, *, is_
         ("def use(fn):\n    made(fn)\n", "CV011", "what it does with it must await it"),
         ("def use(fn):\n    return lambda: fn()\n", "CV011", "what it does with it must await it"),
         ("def use(fn):\n    fn = made() or fn\n    fn()\n", "CV011", "what it does with it must await it"),
+        ("def use(fn):\n    fn = made()\n    fn()\n", "CV011", "what it does with it must await it"),
         ("def use(*fns):\n    made()\n", "CV011", "what it does with it must await it"),
         ("@made()\ndef use(fn):\n    made()\n", "CV011", "what it does with it must await it"),
         ("def use(fn):\n    use(fn)\n", None, ""),

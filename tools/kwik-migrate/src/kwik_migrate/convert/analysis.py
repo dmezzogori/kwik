@@ -11,7 +11,8 @@ depend on what is converted:
 - ``forced``: the functions that kwik awaits, with their families. They are always converted.
 - the sync side: what is reached from a function that has to stay sync. It starts at the sync roots, at the code of a
   ``keep_sync`` module, at the functions that SQLAlchemy calls with a sync session, and at each function that is given
-  a session that is sync for certain. It does not go through forced functions nor through those that are ``async def``
+  a session that is sync for certain: by a call, by what calls it when it is passed on, or by a closure that takes it
+  from a pinned function around it. It does not go through forced functions nor through those that are ``async def``
   already, whose body runs in an event loop. Its functions are pinned. It is found before anything is converted, so a
   pinned function never becomes a coroutine, and a forced one is never pinned. Tests pin only code of tests.
 - the functions that stay sync because of what they are (``contexts``), the tasks of Celery (``tasks``) and those that
@@ -29,10 +30,12 @@ it only gives the coroutine back.
 
 1. A forced function is converted.
 2. A function runs in the event loop when an async root, a converted function or an ``async def`` leads to it, not
-   counting the calls that pass a sync session or go through ``run_sync``.
+   counting the calls that go through ``run_sync`` or pass a sync session. One that passes an async session as well
+   counts: it leads to the function from both sides.
 3. A function that may be converted is, when code directly in its body calls a coroutine of kwik or a converted
    function; or awaits or enters a session, provided it runs in the event loop and the factories of the session are
    rewritten; or calls ``asyncio.run``, provided ``async def`` code runs it with no thread between, where that fails.
+   A session that a closure takes from a pinned function is a sync one, wherever the closure runs.
 4. When a method is converted, so is its family.
 
 They only add functions, so they have a least result, the same in whatever order they are applied.
@@ -47,7 +50,12 @@ and all that depends on them, also when a caller gives them the engine. Code on 
 makes with one is then reported.
 
 **Twice.** Everything is done once as if the sync side pinned nothing. What is converted then and not with the pins was
-kept sync by them: such a function that an async root leads to, other than a test, has to be split by hand.
+kept sync by them: such a function that an async root leads to, other than a test, has to be split by hand. So has one
+whose closures use what both sides give it.
+
+**The next run.** It takes the converted project as it is, so it changes nothing: what is ``async def`` is not
+converted, and what is awaited is done. The annotations need the reports of the run before, which are found again as if
+what is ``async def`` were converted now.
 
 Each use of a coroutine that is not awaited is a ``Blocked`` with the code of the finding that covers it. The entries of
 ``CV011``, ``CV020``, ``CV022``, ``CV026``, ``CV031`` and ``CV054`` are made here; those of the other codes are made
@@ -125,11 +133,20 @@ class Analysis:
     to_async: frozenset[str]
     """The functions that become ``async def``, every definition of each name; none of them is one already."""
     forced: frozenset[str]
-    """Those of them that kwik awaits, with their families."""
+    """
+    Those of them that kwik awaits, with their families: methods in the place of a coroutine of kwik, and of a store.
+
+    They are converted whatever calls them, also in a module that stays sync.
+    """
     await_sites: dict[CallSite, str]
     """The calls that get an ``await``, with what they call. None of them is awaited already."""
     enter_sites: dict[CallSite, str]
-    """What a plain ``with`` enters and ``async with`` has to enter, with the method, context manager or class."""
+    """
+    What a plain ``with`` enters and ``async with`` has to enter, with the method, context manager or class.
+
+    A connection that a coroutine gives, as ``session.connection()``, is in none of the tables: it is started already,
+    and the ``with`` is reported.
+    """
     run_sites: dict[CallSite, str]
     """The calls whose coroutine is given to what runs it, as in ``asyncio.run(load())``: they get no ``await``."""
     loop_sites: dict[CallSite, str]
@@ -150,13 +167,15 @@ class Analysis:
     """
     The tests, or modules of tests, that stay sync in some place, with what they use there that becomes async.
 
-    A method of a fake in the tests that stays sync is one too, with the method whose place it takes.
+    A method of a fake in the tests that stays sync is one too, with the method whose place it takes. Each has one
+    ``CV054`` among the ``entries``.
     """
     retyped_functions: dict[str, tuple[str, ...]]
     """
     The parameters whose annotation changes, by function, with ``return`` for what it returns or yields.
 
-    These are all of them, in converted functions and in the others: what is not here keeps its annotation.
+    These are all of them, in converted functions and in the others: what is not here keeps its annotation. The class
+    is written in it, also as a part, as in ``list[Session]``; ``*args`` and ``**kwargs`` are named without stars.
     """
     retyped_attributes: dict[str, tuple[str, ...]]
     """The attributes in the body of a class that are annotated as a session or the like and hold an async one."""
@@ -226,6 +245,7 @@ def _analyse(facts: Facts) -> Analysis:
     outcome.place_tests_of_sync_code()
     outcome.place_entry_points()
     annotations = outcome.annotations()
+    outcome.place_models(annotations)
     blocked, entries = outcome.findings()
     return Analysis(
         to_async=outcome.converted,
@@ -495,7 +515,7 @@ class _Outcome:
     def _block_special(self, use: Use) -> bool:
         """Record what an ``await`` would not make right wherever it is, and tell whether ``use`` is of that kind."""
         facts = self.facts
-        if use.kind == "started" or use.part_of is not None:
+        if use.kind == "started":
             self._place_started(use)
         elif use.kind in {"consumer", "maker"}:
             # An ``await`` would not help, so it does not matter whether one can stand there.
@@ -519,13 +539,11 @@ class _Outcome:
         return True
 
     def _place_started(self, use: Use) -> None:
-        """Record a connection that is started already where ``with`` enters it, with the calls that make it."""
+        """Record a connection that is started already where ``with`` enters it."""
         code, reason, key = self._finding(use.code.owner, use.holder, use, module=use.code.module)
         if code == "CV022" and self._awaits(use.code.owner):
-            reason, key = findings.STARTED, ("started", use.part_of or use.site)
-        self._record(
-            Blocked(use.site, use.target, use.holder, code, reason, use.within, cause=use.part_of, fix=use.fix), key
-        )
+            reason, key = findings.STARTED, ("started", use.site)
+        self._record(Blocked(use.site, use.target, use.holder, code, reason, use.within, fix=use.fix), key)
 
     def _place_coroutine(self, use: Use) -> None:
         if use.runner is not None:
@@ -555,7 +573,8 @@ class _Outcome:
         """
         Tell whether code outside the event loop gives an async session to a function that is not converted.
 
-        In the event loop the function would run there too, and be converted or reported itself.
+        Code in the event loop leads to the function with it, also when the same call passes a sync one: the function
+        runs there too then, and is converted or reported itself.
         """
         passed = self.facts.uses.passes.get(code.node, frozenset())
         is_inside = self._runs_async(code.owner)
@@ -1142,6 +1161,11 @@ class _Outcome:
             rewritten=self.rewritten,
             reported=self._to_edit() | self._to_edit_before(),
         )
+
+    def place_models(self, annotations: Annotations) -> None:
+        """Record the tests that give a sync session to a model of the application that takes an async one."""
+        for site, cls, holder in annotations.refused():
+            self._record(Blocked(site, cls, holder, "CV054", findings.MODEL_GIVEN_SYNC), ("test", holder))
 
     def _to_edit(self) -> set[str]:
         """

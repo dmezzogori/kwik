@@ -64,6 +64,8 @@ class Code:
     """The attributes that are read, without those that are called."""
     entered: list[Site[libcst.BaseExpression]] = field(default_factory=list)
     """The context managers of ``with`` and ``async with``."""
+    statements: set[libcst.CSTNode] = field(default_factory=set)
+    """The calls that are a statement, whose result is dropped."""
     aliases: list[tuple[libcst.BaseExpression, str]] = field(default_factory=list)
     """What ``with`` enters, with the name that it gives it."""
     decorators: list[tuple[Site[libcst.BaseExpression], FunctionInfo]] = field(default_factory=list)
@@ -237,6 +239,9 @@ class _Collector(libcst.CSTVisitor):
     def visit_Attribute(self, node: libcst.Attribute) -> None:
         if node not in self.called and self.anchor is None:
             self.code.reads.append(self._site(node))
+
+    def visit_Expr(self, node: libcst.Expr) -> None:
+        self.code.statements.add(node.value)
 
     def visit_Await(self, node: libcst.Await) -> None:
         self.code.awaited.add(node.expression)

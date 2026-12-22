@@ -1146,6 +1146,13 @@ def test_the_objects_that_tests_make_of_a_class(
     body = f"from app.m import Box\nasync def test_a(session: Session):\n    await session.flush()\n    {test}\n"
     a = in_tests(tmp_path, source, body)
     assert a.retyped_attributes.get("app.m.Box") == expected
+    # The model checks what it is given, so a test with a sync session fails; a dataclass does not.
+    is_refused = expected is not None and "eng" in test
+    assert codes(a) == ["CV054"] * is_refused
+    assert blocked(a) == [(test, "CV054")] * is_refused
+    plain = source.replace("class Box(BaseModel)", "@dataclass\nclass Box")
+    a = in_tests(tmp_path, f"from dataclasses import dataclass\n{plain}", body)
+    assert (a.retyped_attributes.get("app.m.Box"), a.blocked) == (expected, ())
 
 
 def test_a_module_of_tests_that_stays_sync_by_the_setting(tmp_path: Path) -> None:
@@ -1302,12 +1309,23 @@ def test_a_private_method_of_two_external_overrides(tmp_path: Path) -> None:
         ),
         ("    def go(self):\n        return super()._one()\n    def _one(self): ...\n", ["_one", "go"]),
         ("    def go(self):\n        return 1\n    def other(self):\n        return self.go()\n", ["go", "other"]),
+        # Python, or the library, calls a special method whatever else does.
+        ("    def go(self):\n        return self.__enter__()\n    def __enter__(self): ...\n", ["__enter__", "go"]),
+        # What takes the place of a helper is one, and a method of another class is none.
+        (
+            (
+                "    def go(self):\n        return self._one()\n    def _one(self): ...\nclass More(Own):\n"
+                "    def _one(self): ...\n"
+            ),
+            ["go"],
+        ),
+        ("    def go(self):\n        return Two()._two()\nclass Two(Hook):\n    def _two(self): ...\n", ["_two", "go"]),
     ],
 )
 def test_the_methods_that_a_library_may_call(tmp_path: Path, methods: str, roots: list[str]) -> None:
     """A private one that no other method leads to is one of its hooks."""
     a = source_analysis(tmp_path, f"{LOAD}class Own(Hook):\n{methods}def f():\n    Own()._one()\n")
-    assert sorted(a.facts.kept) == [f"app.m.Own.{name}" for name in roots]
+    assert sorted(name.rpartition(".")[2] for name in a.facts.kept) == roots
 
 
 def test_an_external_override_that_reaches_no_coroutine(tmp_path: Path) -> None:
@@ -1661,6 +1679,7 @@ def test_what_is_reported_keeps_its_annotations(tmp_path: Path, source: str, kep
 def test_the_annotations_of_a_function_whose_session_stays_sync(tmp_path: Path) -> None:
     """The finding is at the factory of that session, and is not one of the function that uses it."""
     source = f"def new() -> Session:\n    return create_session(1)\n{ROUTE}return new().scalar(1)\n"
+    source += "@router.get('/x')\ndef other(db: Session = Depends(new)):\n    db.flush()\n"
     a = source_analysis(tmp_path, source, kept="from app.m import new\ndef report():\n    new().flush()\n")
     assert codes(a) == ["CV020"]
     assert a.retyped_functions == {"app.m.route": ("session",)}
@@ -1738,6 +1757,10 @@ def test_a_handler_that_is_looked_up_as_well(tmp_path: Path, query: str, place: 
     assert a.sync_only == {"app.m.on": EVENT_HANDLER}
     assert set(a.pinned) == {"app.m.on", "app.m.read"}
     assert (a.retyped_functions, a.blocked) == ({}, ())
+    # So it does when something else calls it too.
+    uses = place.format("list(map(on, 'ab'))", "event.listen(Session, 'x', on)")
+    a = source_analysis(tmp_path, f"def on(session: Session):\n    session.execute(1)\n{uses}")
+    assert (a.sync_only, set(a.pinned), a.blocked) == ({"app.m.on": EVENT_HANDLER}, {"app.m.on"}, ())
     # One that is only looked up is a function as any other.
     a = source_analysis(tmp_path, f"{LOAD}{query}(Session, 'x', load)\n")
     assert (names(a), a.sync_only) == ({"load"}, {})

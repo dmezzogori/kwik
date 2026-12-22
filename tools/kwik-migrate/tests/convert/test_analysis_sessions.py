@@ -4,8 +4,10 @@ from pathlib import Path
 
 import pytest
 from kwik_migrate.convert.analysis import Analysis
+from kwik_migrate.convert.resolve import Resolved
 
-from .snippets import KWIK, READ, ROUTE, awaited, blocked, codes, names, source_analysis, text_at
+from .conftest import resolve_in
+from .snippets import KWIK, READ, ROUTE, awaited, blocked, codes, names, source_analysis
 
 ENGINES = (
     "from sqlalchemy import Engine\nfrom sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine\n"
@@ -100,6 +102,16 @@ def test_a_closure_with_the_session_of_a_sync_function(tmp_path: Path, keyword: 
     assert "client.<locals>.override" not in retyped(a)
 
 
+def test_a_closure_that_gives_its_session_to_an_untyped_function(tmp_path: Path) -> None:
+    """That one has a sync session then, and an async one when both sides call the function around the closure."""
+    source = (
+        "def loose(db):\n    db.flush()\ndef client(session: Session):\n    def override():\n        loose(session)\n"
+    )
+    source += "    return Depends(override)\ndef go():\n    client(Session(eng))\n"
+    assert source_analysis(tmp_path, source).blocked == ()
+    assert blocked(source_analysis(tmp_path, f"{source}{ROUTE}client(session)\n")) == [("db.flush()", "CV022")]
+
+
 def test_a_closure_with_a_session_that_is_sync_in_the_outer_function(tmp_path: Path) -> None:
     """The closure is a coroutine for another reason, and its own sessions are async all the same."""
     source = (
@@ -133,6 +145,7 @@ def test_a_closure_with_a_session_that_is_sync_in_the_outer_function(tmp_path: P
         "t, *rest = [other, session]\n    s = rest[0]\n    s.flush()",
         "s = next(iter([session]))\n    s.flush()",
         "(s, n), t = (session, 1), Session(eng)\n    s.flush()\n    t.flush()",
+        "match session:\n        case s:\n            s.flush()",
     ],
 )
 def test_a_session_in_a_container(tmp_path: Path, body: str) -> None:
@@ -146,6 +159,8 @@ def test_a_session_in_a_container(tmp_path: Path, body: str) -> None:
     [
         ("for s in (session, Session(eng)):\n        s.flush()", "a sync one from one of its sources"),
         ("for s in (session, made()):\n        s.flush()", "which its sources do not settle"),
+        ("for s in [session] if made() else made():\n        s.flush()", "which its sources do not settle"),
+        ("*rest, s = (1, 2, session)\n    s.flush()", "which its sources do not settle"),
         ("both = [Session(eng)]\n    both.append(session)\n    both[0].flush()", "a sync one from one of its sources"),
     ],
 )
@@ -194,7 +209,7 @@ def test_the_annotations_of_containers(tmp_path: Path) -> None:
 # -- functions that are passed on ------------------------------------------------------------------------------
 
 
-LOOSE = "import threading\nfrom fastapi import BackgroundTasks\ndef loose(db):\n    return db.scalar(1)\n"
+LOOSE = "import threading\nfrom fastapi import BackgroundTasks\ndef loose(db, n=0):\n    return db.scalar(1)\n"
 WITH_TASKS = "@router.get('/')\ndef route(session: Session, tasks: BackgroundTasks, pool, loop):\n    "
 
 
@@ -218,6 +233,7 @@ WITH_TASKS = "@router.get('/')\ndef route(session: Session, tasks: BackgroundTas
         ("run = partial(partial({}, db={}))", "CV022"),
         ("tasks.add_task({}, {})", "CV022"),
         ("tasks.add_task(partial({}, {}))", "CV022"),
+        ("pool.submit(partial({}, n=1), {})", "CV030"),
         ("pool.map({}, [{}])", "CV022"),
     ],
 )
@@ -244,11 +260,35 @@ def test_a_function_that_is_passed_on_with_a_sync_session(tmp_path: Path) -> Non
     source = f"{READ}{LOOSE}{WITH_TASKS}"
     a = source_analysis(tmp_path, f"{source}session.flush()\n    tasks.add_task(read, Session(eng))\n")
     assert (names(a), a.pinned, a.blocked) == ({"route"}, {"app.m.read": "app.m.route"}, ())
+    a = source_analysis(tmp_path, f"{source}session.flush()\n    pool.submit(read, Session(eng))\n")
+    assert (names(a), a.pinned, a.blocked) == ({"route"}, {"app.m.read": "app.m.route"}, ())
     a = source_analysis(tmp_path, f"{source}tasks.add_task(read, Session(eng))\n    tasks.add_task(read, session)\n")
     assert "app.m.read" in a.split_needed
     assert blocked(a) == [("session.scalar(1)", "CV020")]
     a = source_analysis(tmp_path, f"{COPY}{LOOSE}{WITH_TASKS}tasks.add_task(copy, Session(eng), session)\n")
     assert "from one call in `app.m.route`: `Session(eng)` is sync, and `session` is async" in a.entries[0].message
+
+
+@pytest.mark.parametrize(
+    ("annotation", "sites", "left"),
+    [
+        ("tuple[int, Session]", ["both[1].flush()"], []),
+        ("tuple[Session, ...]", ["both[0].flush()", "both[1].flush()"], []),
+        ("tuple[int, Session] | list[Session]", [], [("both[0].flush()", "CV022"), ("both[1].flush()", "CV022")]),
+        ("Callable[[Session], Session]", [], []),
+        ("made[Session]", [], []),
+    ],
+)
+def test_the_items_that_an_annotation_gives(
+    tmp_path: Path, annotation: str, sites: list[str], left: list[tuple[str, str]]
+) -> None:
+    """Each item of a tuple has its own type, unless the annotation leaves that open."""
+    body = "both[0].flush()\n    both[1].flush()"
+    source = f"from typing import Callable\ndef use(both: {annotation}):\n    {body}\n{ROUTE}session.flush()\n"
+    a = source_analysis(tmp_path, f"{source}    use(made())\n")
+    assert awaited(a) == [*sites, "session.flush()", *(["use(made())"] if sites else [])]
+    assert blocked(a) == left
+    assert ("use" in retyped(a)) == bool(sites)
 
 
 # -- transactions and connections ------------------------------------------------------------------------------
@@ -261,6 +301,8 @@ def test_a_function_that_is_passed_on_with_a_sync_session(tmp_path: Path) -> Non
         ("with session.begin() as tx:\n        tx.commit()", ["tx.commit()"]),
         ("tx = session.begin_nested()\n    tx.rollback()", ["session.begin_nested()", "tx.rollback()"]),
         ("with session.begin_nested() as nested:\n        nested.is_active", []),
+        ("session.begin_nested()\n    session.rollback()", ["session.begin_nested()", "session.rollback()"]),
+        ("session.flush()\n    return session.begin()", ["session.flush()"]),
         # One that is entered later is started there.
         ("tx = session.begin()\n    with tx:\n        tx.commit()", ["tx.commit()"]),
         (
@@ -270,9 +312,18 @@ def test_a_function_that_is_passed_on_with_a_sync_session(tmp_path: Path) -> Non
     ],
 )
 def test_the_transactions_of_an_async_session(tmp_path: Path, body: str, sites: list[str]) -> None:
-    """Their methods are coroutines, and one that is not entered begins when it is awaited."""
+    """Their methods are coroutines, and one that is not entered begins when it is awaited; who gets one decides."""
     a = source_analysis(tmp_path, f"{ROUTE}{body}\n")
     assert (awaited(a), a.blocked) == (sites, ())
+
+
+def test_a_method_that_an_async_transaction_lacks(tmp_path: Path) -> None:
+    """The one of a session cannot be closed: a later rule reports the methods that are not known."""
+    a = source_analysis(tmp_path, f"{ROUTE}tx = session.begin()\n    tx.close()\n")
+    assert awaited(a) == ["session.begin()"]
+    found = resolve_in(a.facts.symbols, "app.m.route", "tx.close()")
+    assert isinstance(found, Resolved)
+    assert (found.kind, found.owner) == ("session_unknown", "AsyncSessionTransaction")
 
 
 @pytest.mark.parametrize(
@@ -286,9 +337,14 @@ def test_the_transactions_of_an_async_session(tmp_path: Path, body: str, sites: 
         ("with session.connection():", "session.connection()", "`await session.connection()`, without a `with`"),
         ("conn = session.connection()\n    with conn as c:", "conn", "`c = conn`, without a `with`"),
         (
-            "with engine.connect().execution_options(isolation_level='X') as c:",
-            "engine.connect().execution_options(isolation_level='X')",
-            "`async with engine.connect() as c:`, and then `c = await c.execution_options(isolation_level='X')`",
+            "conn = session.connection()\n    with conn.execution_options(a=1) as c:",
+            "conn.execution_options(a=1)",
+            "`c = await conn.execution_options(a=1)`, without a `with`",
+        ),
+        (
+            "with session.connection().execution_options(a=1) as c:",
+            "session.connection().execution_options(a=1)",
+            "`c = await (await session.connection()).execution_options(a=1)`, without a `with`",
         ),
     ],
 )
@@ -296,17 +352,33 @@ def test_a_connection_that_is_started_already(tmp_path: Path, body: str, place: 
     """``async with`` cannot start it again, so the ``with`` is one finding, and its connection an async one."""
     use = "c.execute(1)" if " as c:" in body else "session.flush()"
     a = source_analysis(tmp_path, f"{ENGINES}{ROUTE}{body}\n        {use}\n")
-    assert awaited(a) == [*(["session.connection()"] if place == "conn" else []), use]
+    before = [] if place == "session.connection()" else ["session.connection()"]
+    assert awaited(a) == [*before, use]
     assert a.enter_sites == {}
-    [item] = [item for item in a.blocked if item.cause is None]
-    assert (text_at(a, item.site), item.code) == (place, "CV022")
+    assert blocked(a) == [(place, "CV022")]
     [entry] = a.entries
     assert "started already" in entry.message
     assert fix in (entry.fix or "")
 
 
+def test_a_started_connection_that_is_awaited_already(tmp_path: Path) -> None:
+    """``async with`` is no better around the ``await``."""
+    source = "async def f(session: Session):\n    with (await session.connection()) as c:\n        await c.execute(1)\n"
+    a = source_analysis(tmp_path, source)
+    assert (a.await_sites, a.enter_sites) == ({}, {})
+    assert "`c = await session.connection()`, without a `with`" in (a.entries[0].fix or "")
+    for name in ("conn", "other"):
+        used = f"conn = await session.connection()\n    other = made()\n    with {name} as c:"
+        a = source_analysis(tmp_path, source.replace("with (await session.connection()) as c:", used))
+        assert codes(a) == ["CV022"] * (name == "conn")
+
+
 def test_a_connection_with_options_that_is_not_started(tmp_path: Path) -> None:
-    """Those of the engine are set before there is a connection, and a sync engine stays as it is."""
+    """
+    Those of the engine are set before there is a connection, and a sync engine stays as it is.
+
+    A connection that gets them where it is opened is no finding: the engine can have them instead.
+    """
     a = source_analysis(
         tmp_path,
         (
@@ -315,6 +387,11 @@ def test_a_connection_with_options_that_is_not_started(tmp_path: Path) -> None:
         ),
     )
     assert (awaited(a), a.blocked) == (["c.execute(1)"], ())
+    # A connection that gets them where it is opened is no finding: the engine can have them instead.
+    a = source_analysis(
+        tmp_path, f"{ENGINES}{ROUTE}with engine.connect().execution_options(a=1) as c:\n        c.execute(1)\n"
+    )
+    assert ("c.execute(1)" in awaited(a), a.blocked) == (True, ())
 
 
 # -- what needs a sync engine ----------------------------------------------------------------------------------
@@ -339,6 +416,7 @@ def test_a_connection_with_options_that_is_not_started(tmp_path: Path) -> None:
         ("mk = create_session_factory()\nmk.configure(bind=engine)\n", []),
         ("async def f():\n    return lambda: Session(bind=engine)\n", ["Session(bind=engine)"]),
         ("def f():\n    return list(Session(engine) for _ in 'ab')\n", ["Session(engine)"]),
+        ("class K:\n    def __init__(self):\n        self.session = Session(engine)\n", ["Session(engine)"]),
     ],
 )
 def test_a_sync_object_made_in_code_that_is_async_already(tmp_path: Path, source: str, left: list[str]) -> None:
@@ -381,6 +459,13 @@ def test_an_engine_that_a_rewritten_factory_gets(
     assert {name: found for name, found in retyped(a).items() if name != "route"} == expected
     assert ("e.dispose()" in awaited(a)) == ("dispose" in source)
     assert not any("dispose" in text for text, _ in blocked(a))
+
+
+def test_an_engine_that_an_async_factory_gets_already(tmp_path: Path) -> None:
+    """That says nothing of what becomes async, so what the function does with the engine is reported."""
+    source = "from kwik.database import create_async_session\ndef opened(e: Engine):\n    e.dispose()\n"
+    a = source_analysis(tmp_path, f"{ENGINES}{source}    return create_async_session(e)\n{USED}    opened(engine)\n")
+    assert blocked(a) == [("e.dispose()", "CV022")]
 
 
 # -- the attributes of classes ---------------------------------------------------------------------------------
@@ -426,6 +511,18 @@ def test_an_engine_that_a_rewritten_factory_gets(
                 "    n: int\n    session: Session\n    old: Session\n"
                 f"{ROUTE}Box(1, session, Session(eng)).session.flush()\n"
             ),
+            {"app.m.Box": ("session",)},
+        ),
+        # The constructor of such a class is not known, so either of them may get the sync one.
+        (
+            (
+                "@made()\nclass Box:\n    old: Session\n    session: Session\n"
+                f"{ROUTE}Box(session, Session(eng))\n    session.flush()\n"
+            ),
+            {},
+        ),
+        (
+            f"@made()\nclass Box:\n    n: int\n    session: Session\n{ROUTE}Box(1, session)\n    session.flush()\n",
             {"app.m.Box": ("session",)},
         ),
         (
