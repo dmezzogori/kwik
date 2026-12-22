@@ -95,6 +95,7 @@ HANDLED = {
     "unknown": "`{}` gets it: what it does with it must await it",
 }
 LOST = "it goes to `{}` in line {}: that may run it, or need its result"
+GIVEN_LAMBDA = "`{}`, which gets the lambda, calls it without awaiting it"
 PASSED_ON = "it is named here and not called: what calls it from there must await it"
 UNDER_DECORATOR = "a decorator that is not known calls it, and nothing in sight does"
 SESSION_FOR = "it makes a session that `{}` uses, in a function that stays sync"
@@ -306,6 +307,10 @@ class Findings:
                 return self._entry("CV011", *place, message, first.fix or "")
             case "table":
                 return self._table(subject[0], items)  # type: ignore[index]
+            case "lambda":
+                site, receiver = subject  # type: ignore[misc]
+                message = f"`{receiver}` calls a lambda that it is given without awaiting it, which gives {targets}"
+                return self._entry("CV022", site.module, site.line, message, AWAIT_GIVEN.format(receiver))
             case "parameter":
                 return self._entry("CV011", *place, f"`{first.holder}` {first.reason}", first.fix or "")
             case "registry":

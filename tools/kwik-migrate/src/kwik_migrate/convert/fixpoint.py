@@ -26,7 +26,7 @@ from kwik_migrate.convert.contexts import (
 )
 from kwik_migrate.convert.families import Families, find_forced, find_stores, given_to_kwik, store_sessions
 from kwik_migrate.convert.references import References
-from kwik_migrate.convert.roots import BACKGROUND_TASK, EXTERNAL_OVERRIDE, is_in_tests
+from kwik_migrate.convert.roots import BACKGROUND_TASK, EXTERNAL_OVERRIDE, ROUTE, is_in_tests
 from kwik_migrate.convert.runners import find_runner
 from kwik_migrate.convert.scopes import LOCALS, parameters_of
 from kwik_migrate.convert.shared_engines import SharedEngines, names_in
@@ -420,7 +420,7 @@ class Facts:
             return "await"
         if is_new and not self.gives_the_same(use.target, converted, was_coroutine=True):
             return "await"
-        kinds = {fate.kind for fate in self.uses.held.fates(use.code) if not self._is_result_of_task(fate)}
+        kinds = {fate.kind for fate in self.fates(use) if not self._is_result_of_task(fate)}
         return "await" if kinds <= {"needed"} else "run" if kinds == {"run"} else "unknown"
 
     def _is_result_of_task(self, fate: Fate) -> bool:
@@ -430,6 +430,15 @@ class Facts:
         A worker stores what the task gives, and an earlier run has left all of the task as it was.
         """
         return isinstance(fate.node, libcst.Return) and self.is_in_split_task(fate.scope.name)
+
+    def fates(self, use: Use) -> frozenset[Fate]:
+        """Return what is done with a coroutine; of what a route returns, FastAPI makes a response, which is no use."""
+        found = self.uses.held.fates(use.code)
+        if ROUTE not in self.roots.async_reasons.get(use.holder, ()):
+            return found
+        return frozenset(
+            fate for fate in found if fate.scope is not use.code.scope or not isinstance(fate.node, libcst.Return)
+        )
 
     def gives_the_same(
         self, function: str, converted: Collection[str] | None = None, *, was_coroutine: bool = False

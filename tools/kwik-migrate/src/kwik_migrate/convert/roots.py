@@ -6,6 +6,10 @@ An async root is a function that the framework, a test or the configuration says
 
 A registration counts when both ends are proven: what it is made on is a router, an application, or another object of a
 known class, and what it is given leads to a function. The others are listed in ``Roots.unfollowed``.
+
+The scripts and entry points of ``pyproject.toml`` are no roots of either side. As a sync root, one would keep sync all
+that it leads to, which async code may use as well. The analysis reports those that are converted, with
+``runner.script`` as the way to start them.
 """
 
 from __future__ import annotations
@@ -480,7 +484,8 @@ class _Registrations:
                     self.add(called or "", kind)
                 else:
                     self._report(kind, UNKNOWN_TARGET, site)
-            elif thing.kind in {"lambda", "unknown"}:
+            elif thing.kind == "unknown" or (thing.kind == "lambda" and kind != DEPENDENCY):
+                # A lambda for a dependency has nothing to follow: a coroutine in it is a finding of its own.
                 self._report(kind, LAMBDA if thing.kind == "lambda" else UNKNOWN_TARGET, site)
 
     def _register_class(self, kind: str, cls: str) -> None:

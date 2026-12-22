@@ -23,6 +23,7 @@ from .snippets import (
     codes,
     names,
     source_analysis,
+    text_at,
 )
 
 MORE = LOAD.replace("load", "more")
@@ -651,10 +652,7 @@ KNOWN = "async def go(spec: Spec):\n    await spec.handler(1)\n"
 @pytest.mark.parametrize(
     ("source", "call"),
     [
-        (
-            "class Reg:\n    specs: dict[str, Spec]\n    {}def run(self, n, s):\n        {}\n",
-            "self.specs[n].handler(s)",
-        ),
+        ("class Reg:\n    specs: dict\n    {}def run(self, n, s):\n        {}\n", "self.specs[n].handler(s)"),
         (REG, "self.specs[n].handler(s)"),
         (REG, "self.specs[n].handler.__call__(s)"),
         (REG.replace("{}\n", "for spec in self.specs:\n            {}\n"), "spec.handler(s)"),
@@ -799,6 +797,21 @@ def test_a_function_that_asks_and_has_a_thread_for_the_others(tmp_path: Path, as
     assert codes(source_analysis(tmp_path, f"import inspect\n{LOAD}{use}def g():\n    use(load, 1)\n")) == []
 
 
+@pytest.mark.parametrize("asked", ["fn", "self.fn", "inspect.unwrap(fn)"])
+def test_an_object_that_asks_when_it_is_made(tmp_path: Path, asked: str) -> None:
+    """It keeps the answer, and its methods choose by it."""
+    job = "import inspect\nclass Job:\n    def __init__(self, fn):\n        self.fn = fn\n"
+    job += f"        self.is_async = inspect.iscoroutinefunction({asked})\n    async def __call__(self, x):\n"
+    job += "        if self.is_async:\n            return await self.fn(x)\n        return await {}\n"
+    source = f"{LOAD}{job}JOB = Job(load)\nasync def run():\n    await JOB(1)\n"
+    assert codes(source_analysis(tmp_path, source.format("asyncio.to_thread(self.fn, x)"))) == []
+    # A method that does not await is no better for it.
+    other = "class Other(Job):\n    def now(self): return self.fn(1)\nOTHER = Other(load)\n"
+    a = source_analysis(tmp_path, source.format("asyncio.to_thread(self.fn, x)") + other)
+    assert set(codes(a)) == {"CV022"}
+    assert all("`app.m.Other.now` calls it from there without awaiting" in entry.message for entry in a.entries)
+
+
 def test_a_dispatcher_that_only_has_a_thread(tmp_path: Path) -> None:
     """The finding names the line that gives it the function."""
     run = f"async def run(spec: Spec, args, ctx):\n    return await {THREAD}\n"
@@ -847,6 +860,32 @@ def test_a_table_that_a_function_gets(tmp_path: Path, given: str) -> None:
     assert codes(a) == ["CV022"] * (given == "[load, more]")  # the variable then has no use
     a = source_analysis(tmp_path, code.format("", "made(rule)\n        rule(s) if made() else made(rules)"))
     assert "`app.m.run` calls what is in it without awaiting" in a.entries[-1].message
+
+
+CALL = "async def call(fn, *args):\n    return await fn(*args)\n"
+
+
+@pytest.mark.parametrize(
+    ("helper", "use", "code", "text"),
+    [
+        (CALL, "await call(TABLE[name], 1)", None, ""),
+        (CALL, "fn = TABLE.get(name)\n    await call(fn, 1)", None, ""),
+        (f"{CALL}async def twice(fn):\n    return await call(fn)\n", "await twice(TABLE[name])", None, ""),
+        (CALL, "await call(TABLE[name], 1)\n    made(TABLE)", "CV011", "gives what is in it to other code"),
+        (
+            "def show(fn):\n    print(fn.__name__)\n",
+            "show(TABLE[name])",
+            "CV022",
+            "nothing in sight calls what is in it",
+        ),
+        (CALL.replace("await fn", "fn"), "await call(TABLE[name], 1)", "CV022", "calls what is in it without awaiting"),
+    ],
+)
+def test_an_item_that_a_function_awaits(tmp_path: Path, helper: str, use: str, code: str | None, text: str) -> None:
+    """It is called there, and rightly so; one that only reads it does not call it."""
+    a = source_analysis(tmp_path, f"{LOAD}{helper}TABLE = {{'a': load}}\nasync def run(name):\n    {use}\n")
+    assert codes(a) == ([] if code is None else [code])
+    assert all(text in entry.message for entry in a.entries)
 
 
 def test_a_method_that_gets_a_table(tmp_path: Path) -> None:
@@ -1180,3 +1219,72 @@ def test_a_spy_that_stays_sync(tmp_path: Path) -> None:
     """The analysis has no coroutine to report there: a later rule compares the two."""
     a = with_test(tmp_path, f"{IDLE}    monkeypatch.setattr(m, 'load', spy)")
     assert ("tests.test_m.test_a.<locals>.spy" in a.to_async, a.entries) == (False, ())
+
+
+# -- lambdas ---------------------------------------------------------------------------------------------------
+
+
+GUARDED = "def guarded(read):\n    try:\n        return read()\n    except ValueError:\n        return None\n"
+GET = LOAD.replace("load()", "load(ctx, x)", 1)
+
+
+def test_the_lambdas_that_a_function_of_the_project_calls(tmp_path: Path) -> None:
+    """The one place to change is the call in that function, whatever number of lambdas it gets."""
+    source = f"{GET}{GUARDED}{ROUTE}return guarded(lambda: load(ctx, 1))\n"
+    source += "@router.get('/b')\ndef other(ctx: Context):\n    return guarded(read=lambda: load(ctx, 2))\n"
+    a = source_analysis(tmp_path, source)
+    assert blocked(a) == [("load(ctx, 1)", "CV022"), ("load(ctx, 2)", "CV022")]
+    [entry] = a.entries
+    line = next(n for n, text in enumerate((HEADER + source).splitlines(), 1) if "return read()" in text)
+    assert (entry.code, entry.line) == ("CV022", line)
+    assert "`app.m.guarded` calls a lambda that it is given without awaiting it" in entry.message
+    assert "`app.m.load`" in entry.message
+    assert "await it in `app.m.guarded`" in (entry.fix or "")
+
+
+def test_a_lambda_whose_coroutine_is_awaited(tmp_path: Path) -> None:
+    """The function awaits what the lambda gives, so nothing is wrong."""
+    awaiting = GUARDED.replace("def", "async def").replace("return read()", "return await read()")
+    a = source_analysis(tmp_path, f"{GET}{awaiting}{ROUTE}load(ctx, 2)\n    return guarded(lambda: load(ctx, 1))\n")
+    assert codes(a) == []
+    assert "load(ctx, 1)" in {text_at(a, site) for site in a.run_sites}
+
+
+@pytest.mark.parametrize(
+    "use", ["made(lambda: load(ctx, 1))", "guarded(lambda: load(ctx, 1) or 2)", "x = lambda: load(ctx, 1)"]
+)
+def test_a_lambda_that_gives_something_else_or_goes_elsewhere(tmp_path: Path, use: str) -> None:
+    """It is at fault itself: it cannot await."""
+    a = source_analysis(tmp_path, f"{GET}{GUARDED}{ROUTE}{use}\n")
+    assert (blocked(a), codes(a)) == ([("load(ctx, 1)", "CV030")], [])
+
+
+@pytest.mark.parametrize("override", ["lambda: 5", "lambda: made(1)", f"lambda: {KWIK}"])
+def test_a_lambda_for_a_dependency(tmp_path: Path, override: str) -> None:
+    """There is nothing to follow in it; a coroutine in it is a finding of its own."""
+    source = "from fastapi import FastAPI\napp = FastAPI()\ndef name(): return 1\n"
+    a = source_analysis(tmp_path, f"{source}app.dependency_overrides[name] = {override}\n")
+    assert codes(a) == []
+    assert blocked(a) == ([(KWIK, "CV030")] if KWIK in override else [])
+
+
+# -- what an annotation says of the items ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        "spec = self.specs[name]\n        {}spec.handler(1)",
+        "{}self.specs[name].handler(1)",
+        "spec = self.specs.get(name)\n        {}spec.handler(1)",
+        "for spec in self.specs.values():\n            {}spec.handler(1)",
+    ],
+)
+def test_the_items_of_a_registry_that_is_annotated(tmp_path: Path, run: str) -> None:
+    """They are objects of that class, and no unknown ones."""
+    source = f"{LOAD}{SPEC}class Reg:\n    def __init__(self): self.specs: dict[str, Spec] = dict()\n"
+    source += "    def add(self, spec: Spec): self.specs[1] = spec\n    {}def run(self, name):\n        {}\n"
+    source += "REG = Reg()\nREG.add(Spec(load))\n"
+    [entry] = source_analysis(tmp_path, source.format("", run.format(""))).entries
+    assert (entry.code, "`app.m.Reg.run` calls it from there without awaiting" in entry.message) == ("CV022", True)
+    assert codes(source_analysis(tmp_path, source.format("async ", run.format("await ")))) == []

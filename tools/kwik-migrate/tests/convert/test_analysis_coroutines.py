@@ -309,6 +309,31 @@ def test_a_method_that_waits_for_one_of_two_coroutines(tmp_path: Path) -> None:
     assert codes(a) == ["CV031"]
 
 
+@pytest.mark.parametrize(
+    ("helpers", "body"),
+    [
+        ("class Out(BaseModel):\n    n: int\n", "made(Out(n=notify(1)))"),
+        ("class Own(ValueError): ...\n", "raise Own(notify(1))"),
+        ("", "raise RuntimeError('a', notify(1))"),
+        ("", "setattr(notify(1), 'n', 1)"),
+        ("from kwik.models import Base\nclass Row(Base): ...\n", "session.add(Row(n=notify(1)))"),
+    ],
+)
+def test_a_coroutine_where_only_a_result_can_be(tmp_path: Path, helpers: str, body: str) -> None:
+    """What makes data, or an exception, of it needs the result: the call is awaited."""
+    a = prepared(tmp_path, helpers, body)
+    assert ("notify(1)" in awaited(a), codes(a)) == (True, [])
+
+
+@pytest.mark.parametrize("returned", ["{'n': notify(1)}", "[notify(1), 2]", "{'a': [notify(1)]}"])
+def test_what_a_route_returns(tmp_path: Path, returned: str) -> None:
+    """FastAPI makes a response of it, and awaits nothing in it."""
+    a = source_analysis(tmp_path, f"{START}{ROUTE}session.flush()\n    return {returned}\n")
+    assert ("notify(1)" in awaited(a), codes(a)) == (True, [])
+    a = source_analysis(tmp_path, f"{START}{ROUTE}session.flush()\n    return made({returned})\n")
+    assert codes(a) == ["CV011"]
+
+
 def test_the_annotations_around_a_coroutine_that_goes_out_of_sight(tmp_path: Path) -> None:
     """They change like others in code that is not converted, unless it cannot await: then it was reported before."""
     keep = "    job = Job()\n    job.coro = notify(1)\n    return job.coro\n"
@@ -616,7 +641,7 @@ def test_new_code_whose_call_goes_out_of_sight(tmp_path: Path) -> None:
     first = source_analysis(tmp_path / "one", f"{READ}{ROUTE}count(session)\n")
     root = copy_converted(first, tmp_path / "two")
     path = root / "src/app/m.py"
-    later = "@router.get('/')\ndef go(session: Session):\n    session.flush()\n    return {'n': count(session)}\n"
+    later = "@router.get('/')\ndef go(session: Session):\n    session.flush()\n    made({'n': count(session)})\n"
     path.write_text(f"{path.read_text()}{OWN_IMPORT}{later}")
     a = analyse_(root)
     check_invariants(a)

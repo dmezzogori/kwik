@@ -87,6 +87,7 @@ from kwik_migrate.convert.held_managers import HeldManagers
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.listeners import Listeners
 from kwik_migrate.convert.out_of_sight import OutOfSight
+from kwik_migrate.convert.references import RIGHT
 from kwik_migrate.convert.registries import Registries
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, TEST
@@ -843,13 +844,31 @@ class _Outcome:
                 return
             sites = self.loops if use.kind == "loop" else self.awaited if use.form == "await" else self.entered
             sites[use.site] = use.target
-        else:
+        elif use.place != "lambda" or not self._place_in_lambda(use):
             self._block(use.code, use.target, use.site, use=use)
+
+    def _place_in_lambda(self, use: Use) -> bool:
+        """Decide for the coroutine that a lambda gives by the function of the project that gets it, if one does."""
+        node, facts = use.code.within[-1], self.facts
+        is_whole = isinstance(node, libcst.Lambda) and node.body is use.code.node
+        given = facts.references.given_lambda(node) if is_whole else None
+        is_left = use.holder in {*facts.in_task, *facts.excluded, *facts.split_tasks}
+        if given is None or is_left or use.code.module in facts.test_modules:
+            return False
+        what, receiver, call = given
+        if what.handling == "awaited":
+            self.run[use.site] = use.target
+        elif what.handling == "called" and call is not None:
+            place = CallSite(receiver.scope.module, *astuple(self._span(receiver, call)))
+            reason = findings.GIVEN_LAMBDA.format(what.receiver)
+            blocked = Blocked(use.site, use.target, use.holder, "CV022", reason, use.within)
+            self._record(blocked, ("lambda", (place, what.receiver)))
+        return what.handling == "awaited" or (what.handling == "called" and call is not None)
 
     def _place_lost(self, use: Use) -> None:
         """Record a coroutine that was one before, where it is not known whether its result is needed."""
         symbols = self.facts.symbols
-        fates = [fate for fate in self.facts.uses.held.fates(use.code) if fate.kind != "needed"]
+        fates = [fate for fate in self.facts.fates(use) if fate.kind != "needed"]
         places = [(fate.scope.module, astuple(symbols.span_of(fate.scope.module, fate.node)), fate) for fate in fates]
         module, (line, *_), fate = min(places, key=lambda place: (place[2].kind != "lost", *place[:2]))
         reason = findings.LOST.format(
@@ -1518,7 +1537,7 @@ class _Outcome:
         given = facts.references.given_to(reference)
         if given is None:
             return False
-        if given.handling != "awaited":
+        if given.handling not in RIGHT:
             is_known = given.handling != "unknown"
             reason = findings.HANDLED[given.handling].format(given.receiver)
             fix = findings.AWAIT_GIVEN.format(given.receiver) if is_known else None
@@ -1834,7 +1853,7 @@ class _Outcome:
         return {
             blocked.holder
             for blocked, key in self.blocked.values()
-            if blocked.cause is None and key[0] not in {"lost", "parameter", "registry", "table", "value"}
+            if blocked.cause is None and key[0] not in {"lambda", "lost", "parameter", "registry", "table", "value"}
         }
 
     def _to_edit_before(self) -> set[str]:

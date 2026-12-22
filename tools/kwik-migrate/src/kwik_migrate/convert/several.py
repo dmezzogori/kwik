@@ -47,7 +47,7 @@ class SeveralClasses:
             return ()
         symbols, name = self._symbols, func.attr.value
         found: dict[str, set[str]] = {}
-        for cls in sorted(self._classes(func.value, scope)):
+        for cls in sorted(self.classes(func.value, scope)):
             method = symbols.find_method(cls, name)
             if method not in symbols.functions:
                 continue
@@ -56,9 +56,14 @@ class SeveralClasses:
                 found[method or ""] = family
         return tuple(found) if len(found) > 1 else ()
 
-    def _classes(self, node: libcst.BaseExpression, scope: Scope) -> set[str]:
+    def classes(self, node: libcst.BaseExpression, scope: Scope) -> set[str]:
         """Return the classes of the project that an object is known to be of in some place."""
         match node:
+            case (
+                libcst.Subscript(value=table)
+                | libcst.Call(func=libcst.Attribute(value=table, attr=libcst.Name(value="get" | "pop")))
+            ):
+                return self._items(table, scope)
             case libcst.Name() if not self._code.is_bound(node) or node in self._code.loops:
                 loop = self._code.loops.get(node)
                 _, bindings = self._symbols.possible_bindings(node.value, scope)
@@ -99,20 +104,25 @@ class SeveralClasses:
                     found |= self._members(annotation, scope)
                 case Assigned(value=libcst.Name() as value, scope=scope) if value.value in scope.bindings:
                     found |= self._given_by(one for one in scope.bindings[value.value] if isinstance(one, Received))
+                case Assigned(value=libcst.Subscript() | libcst.Call() as value, scope=scope):
+                    found |= {self._symbols.type_of(value, scope), *self.classes(value, scope)}
                 case Assigned(value=value, scope=scope) if value is not None:
                     found.add(self._symbols.type_of(value, scope))
                 case Derived(source=source, scope=scope):
                     found |= self._items(source, scope)
         return {cls for cls in found if cls is not None and cls in self._symbols.classes}
 
-    def _items(self, source: libcst.BaseExpression, scope: Scope) -> set[str | None]:
-        """Return the classes of the items of what a loop goes over: a variable, or its ``values()``."""
+    def _items(self, source: libcst.BaseExpression, scope: Scope) -> set[str]:
+        """Return the classes of the items of a container, or of its ``values()``, by the annotation of its variable."""
         if isinstance(source, libcst.Call) and isinstance(source.func, libcst.Attribute):
             source = source.func.value if source.func.attr.value == "values" else source
-        if not isinstance(source, libcst.Name):
-            return set()
+        bindings: Iterable[Binding] = ()
+        if isinstance(source, libcst.Name):
+            _, bindings = self._symbols.possible_bindings(source.value, scope)
+        elif isinstance(source, libcst.Attribute):
+            bindings = self._of_attribute(source, scope)
         found: set[str | None] = set()
-        for binding in self._symbols.possible_bindings(source.value, scope)[1]:
+        for binding in bindings:
             match binding:
                 case Received(function=function, position=position):
                     annotated = function.parameters[position][1].annotation
@@ -123,7 +133,7 @@ class SeveralClasses:
                     continue
             items = [] if annotation is None else self._symbols.annotated_items(annotation, at)[0]
             found = found.union(*(self._members(*item) for item in items))
-        return found
+        return {cls for cls in found if cls is not None and cls in self._symbols.classes}
 
     def _members(self, annotation: libcst.BaseExpression, scope: Scope) -> set[str | None]:
         """Return the classes in a union, also in quotes, or the one that an annotation names."""

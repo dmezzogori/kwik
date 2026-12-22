@@ -111,8 +111,7 @@ MEETINGS = [
     Meeting(
         "CV021", f"import pytest\n@pytest.fixture\ndef db(flag):  # CV011\n    if flag:\n        {OWN}    yield flag\n"
     ),
-    # The session factory of the application: registered in a lambda, called in one, and with a query.
-    Meeting("CV036", "def use(app):\n    app.dependency_overrides[made] = lambda: app.state.SessionLocal()  # CV011\n"),
+    # The session factory of the application: called in a lambda, and with a query.
     Meeting("CV036", f"{OF_APP}return lambda: app.state.SessionLocal().scalar(1)  # CV022\n"),
     Meeting("CV036", f"{OF_APP}return app.state.SessionLocal().query(Book)  # CV039\n"),
     # What the special rewrites say of a call: of its function, or of what makes the session, there is no more to say.
@@ -436,6 +435,7 @@ ALONE = (
     f"{REPO}{LOAD}{ROUTE}made(session.get(Book, 1).shelf)  # CV045\n"
     "def use(app, session: Session):  # CV021\n    made(app.state.SessionLocal)  # CV036\n    session.scalar(1)\n"
     f"{OF_APP}made(app.state.SessionLocal.begin())  # CV036\n"
+    "def override(app):\n    app.dependency_overrides[made] = lambda: app.state.SessionLocal()  # CV036\n"
     "def f(x):\n    x.load(1)  # CV010\n    made(Depends(lambda: 1))  # CV011\n    made(lambda: load())  # CV030\n"
     "import requests\nasync def g():\n    requests.get(1)  # CV070\n"
     f"{ROUTE}print(session.begin())  # CV032\n    Session(eng)  # CV024\n"

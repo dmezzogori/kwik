@@ -7,6 +7,8 @@ factories and session context managers of kwik are rows of the table, but what t
 
 from __future__ import annotations
 
+import builtins
+
 SESSION = "sqlalchemy.orm.Session"
 SESSIONMAKER = "sqlalchemy.orm.sessionmaker"
 ENGINE = "sqlalchemy.Engine"
@@ -455,6 +457,20 @@ SYNC_OBJECT_KEYWORD = "autoload_with"
 SYNC_MAKERS = (SESSION, SESSIONMAKER)
 """The classes of SQLAlchemy, with those that derive from them, that make a sync session of whatever engine."""
 
+TAKE_RESULTS = frozenset(
+    {
+        *("pydantic.BaseModel", "pydantic.main.BaseModel", KWIK_BASE),
+        *("sqlalchemy.orm.DeclarativeBase", "sqlalchemy.orm.decl_api.DeclarativeBase"),
+        *("fastapi.HTTPException", "fastapi.exceptions.HTTPException", "starlette.exceptions.HTTPException"),
+        *(
+            f"builtins.{name}"
+            for name, cls in vars(builtins).items()
+            if isinstance(cls, type)
+            if issubclass(cls, BaseException)
+        ),
+    }
+)
+"""The classes that make data or an exception of what they are given: a coroutine is never right there."""
 MODELS = ("pydantic.BaseModel", "pydantic.main.BaseModel")
 """The classes whose objects check what their attributes are given."""
 DATACLASS = "dataclasses.dataclass"

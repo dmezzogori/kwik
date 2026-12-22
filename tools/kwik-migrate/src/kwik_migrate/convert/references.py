@@ -29,14 +29,16 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import SymbolIndex
 
-Handling = Literal["awaited", "called", "threaded", "unknown"]
+Handling = Literal["awaited", "called", "threaded", "unknown", "read"]
 """
 What a function of the project does with one that it is given.
 
-``awaited``: it awaits it, or reads an attribute of it and no more. ``called``: it calls it without awaiting.
-``threaded``: it runs it in a thread, where nothing awaits it.
+``awaited``: it awaits it. ``called``: it calls it without awaiting. ``threaded``: it runs it in a thread, where nothing
+awaits it. ``read``: it does not call it, and reads an attribute of it or the like.
 """
-FIRST: tuple[Handling, ...] = ("threaded", "called", "unknown", "awaited")
+RIGHT = frozenset({"awaited", "read"})
+"""The ways that are right for a coroutine function."""
+FIRST: tuple[Handling, ...] = ("threaded", "called", "unknown", "awaited", "read")
 """Of several ways, the one that counts comes first."""
 
 
@@ -165,6 +167,28 @@ class References:
             if parameter is not None:
                 yield receiver, parameter
 
+    def given_lambda(self, node: libcst.BaseExpression) -> tuple[Given, RawFunction, libcst.Call | None] | None:
+        """
+        Return the function of the project that is given a lambda, with the first call of it there that nothing awaits.
+
+        None stands for a lambda that is no argument of one.
+        """
+        site = self._lambdas.get(node)
+        given = None if site is None else self._given(site.node, node, site.scope)
+        if site is None or given is None:
+            return None
+        receiver = next(one for one in self._receivers(site.node.func, site.scope) if one.name == given.receiver)
+        is_bound = self._is_bound(receiver, site.node.func, site.scope)
+        parameter = parameter_of(receiver, site.node, node, is_bound=is_bound)
+        lost = () if parameter is None else without_await(receiver, parameter, self._symbols)
+        return given, receiver, next(iter(lost), None)
+
+    @cached_property
+    def _lambdas(self) -> dict[libcst.BaseExpression, Site[libcst.Call]]:
+        """The calls that lambdas are arguments of."""
+        calls = [site for site in self._graph.code.calls if not site.is_quoted]
+        return {arg.value: site for site in calls for arg in site.node.args if isinstance(arg.value, libcst.Lambda)}
+
     def _given(self, call: libcst.Call, node: libcst.BaseExpression, scope: Scope) -> Given | None:
         """Return what the function of the project that ``call`` runs does with ``node``, one of its arguments."""
         found = []
@@ -203,9 +227,9 @@ class References:
         is_read = self._symbols.reads_class(func.value, scope) and self._symbols.super_class(func.value, scope) is None
         return function.scope.receiver != "instance" or not is_read
 
-    def _only_awaits(self, call: libcst.Call, node: libcst.BaseExpression, scope: Scope) -> bool:
+    def _handled_by(self, call: libcst.Call, node: libcst.BaseExpression, scope: Scope) -> Handling | None:
         given = self._given(call, node, scope)
-        return given is not None and given.handling == "awaited"
+        return None if given is None else given.handling
 
     def runs(self, function: RawFunction, parameter: str) -> bool:
         """Tell whether a function certainly calls the one that it gets as ``parameter`` without awaiting it."""
@@ -214,7 +238,7 @@ class References:
     def _handling(self, function: RawFunction, parameter: str) -> Handling:
         key = (function, parameter)
         if key not in self._handled:
-            self._handled[key] = "awaited"  # a function that only gives it to itself does nothing else with it
+            self._handled[key] = "read"  # a function that only gives it to itself does nothing else with it
             self._handled[key] = self._read_handling(function, parameter)
         return self._handled[key]
 
@@ -225,7 +249,7 @@ class References:
             function, self._symbols
         ):
             return "unknown"
-        found: set[Handling] = {"awaited"}
+        found: set[Handling] = {"read"}
         named, seen = [parameter], {parameter}
         while named:
             name = named.pop()
@@ -236,7 +260,7 @@ class References:
             named += uses.others - seen
             seen |= uses.others
             lost = [call for call in without_await(function, name, self._symbols) if call not in uses.in_lambda]
-            found |= {"called"} if lost else set()
+            found |= {"called"} if lost else {"awaited"} if calls_of(function, name) else set()
             for call, node in uses.given:
                 if not self._asks(call, function.scope):
                     found.add(self._handling_of(call, node, function.scope))
@@ -260,7 +284,7 @@ class References:
         if name in names.SYNC_CONSUMERS or method in names.SYNC_CONSUMER_METHODS:
             return "called"
         if name in names.ONLY_READ:
-            return "awaited"
+            return "read"
         given = self._given(call, node, scope)
         return "unknown" if given is None else given.handling
 
@@ -269,7 +293,7 @@ class References:
     @cached_property
     def tables(self) -> Tables:
         """What the tables and objects of the project are used for."""
-        return Tables(self._symbols, self._graph, self._only_awaits)
+        return Tables(self._symbols, self._graph, self._handled_by)
 
     def kept(self, reference: ValueReference, is_run: Callable[[Site[libcst.Call]], bool]) -> Kept:
         """
@@ -308,9 +332,12 @@ class References:
             key=lambda gone: self._place(gone.scope.module, gone.node),
             default=None,
         )
+        given = next((place for node in nodes if (place := self.tables.awaited_at(node)) is not None), None)
+        if gone is None and first is None and given is not None:
+            return Kept("awaited", given.scope.name, given.scope.module, given.node)
         if gone is None:
             return Kept("alone") if first is None else Kept("awaited", first.caller, first.module, first.node)
-        handling: KeptHandling = "alone" if first is None else "given"
+        handling: KeptHandling = "alone" if first is None and given is None else "given"
         if (
             gone.call is not None
             and gone.call not in own

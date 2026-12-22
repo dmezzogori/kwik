@@ -157,11 +157,11 @@ class _Rules:
         """
         Yield ``CV036`` for each read of ``app.state.SessionLocal``, also where it is called.
 
-        One whose session ``async with`` enters, also through ``begin()``, is as 2.0 has it already. One that is in a
-        registered lambda, or whose call has a finding, or gives the session of a ``query``, has the entry of that. One
-        that has a listener, whose ``begin()`` nothing enters, or that a listener of a commit reads, has that of the
-        special rewrites, and one that gives the session of a function that stays sync has that of the function. The
-        application is an object known to be a FastAPI one, or a name or attribute ``app``.
+        One whose session ``async with`` enters, also through ``begin()``, is as 2.0 has it already. One whose call has
+        a finding, or gives the session of a ``query``, has the entry of that. One that has a listener, whose
+        ``begin()`` nothing enters, or that a listener of a commit reads, has that of the special rewrites, and one that
+        gives the session of a function that stays sync has that of the function. The application is an object known to
+        be a FastAPI one, or a name or attribute ``app``.
 
         Not seen: the state under a name of its own (``state = app.state``), ``getattr``, and an application of another
         name whose class nothing says.
@@ -170,7 +170,6 @@ class _Rules:
         entered |= {func.value for func in entered if isinstance(func, libcst.Attribute) and func.attr.value == BEGIN}
         calls = {site.node.func: site.node for site in self._code.calls}
         reported = {item.site for item in self._analysis.blocked if item.code is not None}
-        reported |= {CallSite(item.module, *astuple(item.span)) for item in self._facts.roots.unfollowed}
         reported |= {self._place(site.module, site.node.value) for site in self._reported_queries}
         told = {(info, place) for info, uses in self._kept.items() for use in uses for place in use.shared}
         replaced = self._analysis.listeners.replaced

@@ -23,6 +23,7 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import FIRST_ITEM, PARAMETRIZE, argument, parametrized_names, without_subscript
 from kwik_migrate.convert.scopes import Assigned, Derived, Entered, Received
+from kwik_migrate.convert.several import SeveralClasses
 from kwik_migrate.convert.sites import TABLES
 from kwik_migrate.convert.solver import Solver
 
@@ -101,17 +102,20 @@ class Tables:
         self,
         symbols: SymbolIndex,
         graph: CallGraph,
-        only_awaits: Callable[[libcst.Call, libcst.BaseExpression, Scope], bool],
+        handled_by: Callable[[libcst.Call, libcst.BaseExpression, Scope], str | None],
     ) -> None:
         """
         Read the code of ``graph``.
 
-        ``only_awaits`` tells whether a function of the project that a call gives a function awaits it, or only looks at
-        it.
+        ``handled_by`` tells what a function of the project does with one that a call gives it: whether it awaits it, or
+        only looks at it.
         """
         self._symbols = symbols
         self._code = graph.code
-        self._only_awaits = only_awaits
+        self._handled_by = handled_by
+        self._classes = SeveralClasses(symbols, graph.code)
+        self._awaited: dict[libcst.BaseExpression, Gone] = {}
+        """Where a function of the project gets one from a table and awaits it, by the name that puts it there."""
         self._solver: Solver[Things] = Solver(NOTHING, _all)
         self._named = {reference.node: reference.module for reference in graph.references}
         self._callers = graph.callers
@@ -144,11 +148,31 @@ class Tables:
                 if isinstance(thing.node, libcst.Name | libcst.Attribute):
                     self._calls.setdefault(thing.node, []).append(site)
             if self._symbols.resolve(site.node.func, site.scope) in names.ASKS_FOR_COROUTINE:
-                for thing in _all(self._read(arg.value, site.scope) for arg in site.node.args):
-                    self._asking.setdefault(thing.node, set()).add(site.caller)
+                asked, askers = self._asked(site)
+                for thing in asked:
+                    self._asking.setdefault(thing.node, set()).update(askers)
         for read in self._code.reads:
             if read.node.attr.value in self._read_as:
                 self._read(read.node, read.scope)
+
+    def _asked(self, site: Site[libcst.Call]) -> tuple[Things, set[str]]:
+        """
+        Return what a call asks about, and the functions that know the answer.
+
+        For a constructor, these are all methods of the class: it keeps the answer, or it asks for nothing. It may ask
+        about the parameter that it keeps as an attribute.
+        """
+        asked = _all(self._read(arg.value, site.scope) for arg in site.node.args)
+        cls, _, method = site.caller.rpartition(".")
+        if method != "__init__" or cls not in self._symbols.classes:
+            return asked, {site.caller}
+        named = {node.value for arg in site.node.args if isinstance(node := _innermost(arg.value), libcst.Name)}
+        for name in self._symbols.written_attributes(cls):
+            for binding, _ in self._symbols.attribute_bindings(cls, name):
+                if isinstance(binding, Assigned) and isinstance(binding.value, libcst.Name):
+                    asked |= self._of_objects(cls, name) if binding.value.value in named else NOTHING
+        family = self._symbols.family(cls)
+        return asked, {f"{one}.{name}" for one in family for name in self._symbols.defined_names(one)}
 
     # -- the questions -----------------------------------------------------------------------------------------
 
@@ -168,6 +192,10 @@ class Tables:
             _Uses(self, self._gone).read(modules)
         found = [gone for holder, gone in self._gone.get(name, {}).items() if holder not in without]
         return min(found, key=self._place, default=None)
+
+    def awaited_at(self, name: libcst.BaseExpression) -> Gone | None:
+        """Return a place that gives it to a function which awaits it, once ``given_away`` has been asked for it."""
+        return self._awaited.get(name)
 
     def _place(self, gone: Gone) -> tuple[str, int, int]:
         span = self._symbols.span_of(gone.scope.module, gone.node)
@@ -195,6 +223,12 @@ class Tables:
             if isinstance(thing.node, libcst.Call) and not thing.view
             for arg in thing.node.args
         )
+
+    def _classes_of_unknown(self, node: libcst.Attribute, holders: Things, scope: Scope) -> set[str]:
+        """Return the classes of an object without a type, by an annotation of its container or of its function."""
+        if node.attr.value not in self._read_as:
+            return set()
+        return self._classes_made(holders) | self._classes.classes(node.value, scope)
 
     def _classes_made(self, things: Things) -> set[str]:
         """Return the classes of the project that functions are annotated to give an object of, for calls of them."""
@@ -317,7 +351,7 @@ class Tables:
         if (cls := self._symbols.type_of(node.value, scope)) in self._symbols.classes and cls is not None:
             bindings += [binding for binding, _ in self._symbols.attribute_bindings(cls, name)]
             found |= self._solver.solve((cls, name), lambda: self._of_objects(cls, name))
-        elif classes := self._classes_made(holders):
+        elif classes := self._classes_of_unknown(node, holders, scope):
             for one in sorted(classes):
                 found |= self._solver.solve((one, name), partial(self._of_objects, one, name))
         elif name in self._read_as and node not in self._named and self.is_unknown(node.value, scope):
@@ -641,7 +675,10 @@ class Tables:
         if callee in {PARAMETRIZE, names.PYTEST_PARAM} or self._class_of(call, scope) is not None:
             return callee in {PARAMETRIZE, names.PYTEST_PARAM} or bool(self._attributes_of(call, arg, scope))
         found = self._read(arg.value, scope)
-        if not found or self._only_awaits(call, arg.value, scope):
+        handling = self._handled_by(call, arg.value, scope) if found else "read"
+        for thing in found if handling == "awaited" else ():
+            self._awaited.setdefault(thing.node, Gone(scope, arg.value, call))
+        if handling in {"awaited", "read"}:
             return True
         definitions = symbols.definitions_behind(call.func, scope)
         if len(definitions) != 1:
@@ -675,6 +712,13 @@ def _parts(node: libcst.CSTNode) -> Iterator[libcst.CSTNode]:
         for part in value if isinstance(value, list | tuple) else (value,):
             if isinstance(part, libcst.CSTNode):
                 yield part
+
+
+def _innermost(node: libcst.BaseExpression) -> libcst.BaseExpression:
+    """Return the first argument of a call, as that of ``inspect.unwrap(function)``, or an expression itself."""
+    while isinstance(node, libcst.Call) and node.args:
+        node = node.args[0].value
+    return node
 
 
 def _gives(value: libcst.BaseExpression, node: libcst.BaseExpression) -> bool:

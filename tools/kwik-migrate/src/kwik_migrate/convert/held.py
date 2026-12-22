@@ -431,6 +431,9 @@ class Held:
         if name in {*names.SAME_ITEMS, *names.JOINED_ITEMS, names.CHAINED_ITEMS, *FIRST_ITEM}:
             inside = depth + (name in names.JOINED_ITEMS) - (name in FIRST_ITEM) - bool(arg.star)
             return self._around(call, at, inside) if depth else frozenset({Fate("needed", call, at.scope)})
+        is_target = name == "builtins.setattr" and arg is call.args[0]
+        if is_target or not names.TAKE_RESULTS.isdisjoint((name, *self._symbols.order_behind(name))):
+            return frozenset({Fate("needed", call, at.scope)})
         is_text = isinstance(func, libcst.Attribute) and isinstance(func.value, libcst.SimpleString)
         if name in names.ONLY_NEED_VALUES or is_text or self._is_known(call, at.scope):
             return frozenset()
