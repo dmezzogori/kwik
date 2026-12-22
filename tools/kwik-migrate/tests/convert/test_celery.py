@@ -2139,6 +2139,20 @@ def test_an_object_with_a_session_of_its_own(tmp_path: Path) -> None:
     assert _convert(tmp_path / "both", route).codes == ["CV030"]
 
 
+@pytest.mark.parametrize("is_split", [True, False])
+def test_a_function_in_a_task_with_a_sync_session(tmp_path: Path, *, is_split: bool) -> None:
+    """In a task that is split it counts as one in any converted function, in the first run as in the next one."""
+    source = (
+        "from sqlalchemy import create_engine as plain\nfrom sqlalchemy.orm import Session\nold = plain('x')\n"
+        f"{TASK}        def go():\n            with Session(old) as own:\n                own.scalar(1)\n        go()\n"
+    )
+    files = SUPPORT | {"src/app/tasks.py": HEADER + source} | ({} if is_split else {"pyproject.toml": ""})
+    codes = ["CV021" if is_split else "CV043"]
+    first = convert_files(tmp_path / "first", files)
+    assert first.codes == codes
+    assert convert_files(tmp_path / "again", files | first.files).codes == codes
+
+
 def test_an_unresolved_call_in_a_task(tmp_path: Path) -> None:
     """In one that is split it is awaited in its place; one that reaches nothing else has no entry of its own."""
     files = {"repo": HEADER + UNRESOLVED}

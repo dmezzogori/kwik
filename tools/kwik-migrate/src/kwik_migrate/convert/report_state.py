@@ -443,7 +443,8 @@ class _Rules:
         coroutine something runs, as in ``bridge.wait(session.flush())``, is one of an async session, and right. A sync
         session that blocks the event loop has a finding of the special rewrites, and so has a method that is missing.
         A function that SQLAlchemy, or the bridge of kwik, gives the sync session inside an async one is as it has to
-        be, and so is one of the tests that has a sync session. The tasks of Celery have rules of their own.
+        be, and so is one of the tests that has a sync session. A task of Celery that is not split has rules of its own,
+        with the functions in it; one that is split is a coroutine function here.
 
         Not seen: a function that only makes a session, or passes one on, to code that is reported itself or that is
         not in the project; code of a module or class; engines and connections; a session that nothing in the function
@@ -540,8 +541,8 @@ class _Rules:
 
     def _stays_sync(self, info: FunctionInfo) -> bool:
         analysis = self._analysis
-        is_plain = not info.is_async and info.name not in analysis.to_async
-        return is_plain and not is_inside(info.name, analysis.tasks.keys() | analysis.excluded)
+        is_left = info.name in self._facts.in_task or is_inside(info.name, analysis.excluded)
+        return not analysis.can_await(info) and not is_left
 
     def _is_right(self, info: FunctionInfo, *, is_own: bool) -> bool:
         """Tell whether a function that stays sync has the sync session that a test, or SQLAlchemy, has to give it."""
