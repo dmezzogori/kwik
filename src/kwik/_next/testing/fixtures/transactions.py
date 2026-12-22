@@ -48,24 +48,26 @@ async def rolled_back_session(engine: AsyncEngine) -> AsyncGenerator[KwikAsyncSe
     connection = await engine.connect()
     try:
         transaction = await connection.begin()
+        session = KwikAsyncSession(
+            bind=connection,
+            expire_on_commit=False,
+            join_transaction_mode=_JOIN_MODE,
+        )
+        session.info[_CONNECTION_KEY] = connection
+        guard_connection(session)
         try:
-            # Before any SAVEPOINT, so that it holds until the outer transaction ends.
-            await connection.execute(_LOCK_TIMEOUT)
-            session = KwikAsyncSession(
-                bind=connection,
-                expire_on_commit=False,
-                join_transaction_mode=_JOIN_MODE,
-            )
-            session.info[_CONNECTION_KEY] = connection
-            guard_connection(session)
             try:
+                # Before any SAVEPOINT, so that it holds until the outer transaction ends.
+                await connection.execute(_LOCK_TIMEOUT)
                 yield session
             finally:
+                # Before the session is closed: then the session has no SAVEPOINT to roll back to, which would fail
+                # after sessions on the connection ended in the wrong order.
                 with anyio.CancelScope(shield=True):
-                    await session.close()
+                    await transaction.rollback()
         finally:
             with anyio.CancelScope(shield=True):
-                await transaction.rollback()
+                await session.close()
     finally:
         with anyio.CancelScope(shield=True):
             await connection.close()

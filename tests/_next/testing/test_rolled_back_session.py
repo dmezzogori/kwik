@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from kwik._next.testing.fixtures.transactions import rolled_back_session
 from kwik.models import Permission
@@ -120,3 +120,27 @@ class TestRolledBackSession:
             assert await _exists(session, kept)
             assert await _exists(session, pending)
             assert not await _exists(session, discarded)
+
+    @pytest.mark.filterwarnings("ignore:nested transaction already deassociated")
+    async def test_the_block_ends_when_other_sessions_broke_the_savepoints(
+        self, engine: AsyncEngine, admin_user: User
+    ) -> None:
+        """
+        Two sessions of the application that end in the wrong order leave the connection with a savepoint it lost.
+
+        Their error is the only one: the end of the block rolls back everything and needs no savepoint.
+        """
+        name = _unique_name()
+        async with rolled_back_session(engine) as session:
+            session.add(_permission(admin_user, name))
+            await session.flush()
+            arguments = {"bind": session.bind, "join_transaction_mode": "create_savepoint"}
+            async with type(session)(**arguments) as older, type(session)(**arguments) as younger:
+                assert await _exists(older, name)
+                assert await _exists(younger, name)
+                await older.commit()
+                with pytest.raises(OperationalError, match=r"savepoint .* does not exist"):
+                    await younger.commit()
+
+        assert not session.in_transaction()
+        assert not await _exists_outside(engine, name)
