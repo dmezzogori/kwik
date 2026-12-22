@@ -166,6 +166,16 @@ def text_of(found: Project, name: str) -> str:
             ASYNC_MADE,
             "    async def test_a(self):\n        await self.make()\n",
         ),
+        # The class may say that it has the attribute, without a value.
+        (
+            MADE,
+            (
+                "class TestA:\n    make: object\n    @pytest.fixture(autouse=True)\n    def setup(self, make_book):\n"
+                "        self.make = make_book\n    def test_a(self):\n        self.make()\n"
+            ),
+            ASYNC_MADE,
+            "    async def test_a(self):\n        await self.make()\n",
+        ),
         (
             MADE,
             "def test_a(request):\n    request.getfixturevalue('make_book')()\n",

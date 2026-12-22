@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal, override
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.inference import PROPERTIES, TYPING, is_none, without_subscript
+from kwik_migrate.convert.inference import PROPERTIES, TYPING, is_declaration, is_none, without_subscript
 from kwik_migrate.convert.scopes import Assigned, Defined, Imported, Received
 
 if TYPE_CHECKING:
@@ -45,6 +45,11 @@ UNTYPED = frozenset(
 
 GIVEN_BACK = frozenset({names.PARTIAL, "contextlib.asynccontextmanager", "contextlib.contextmanager"})
 """The functions whose result calls their first argument."""
+
+DATACLASS = ".dataclass"
+"""How the names of the decorators end whose classes get what they declare from their constructor."""
+FIELD_BASES = (*(f"{module}.NamedTuple" for module in TYPING), "pydantic.", "pydantic_settings.")
+"""How the names of the base classes start whose classes do."""
 
 
 @dataclass(frozen=True)
@@ -167,7 +172,7 @@ class CallableReader:
         if type_ := self._type(expression, scope):
             return [Thing("instance", type_)]
         name = self._symbols.resolve(expression, scope) or ""
-        bindings = self._symbols.variable_bindings(name)
+        bindings = self._valued(self._symbols.variable_bindings(name), name.rpartition(".")[0])
         if not bindings and (thing := self._defined(name)) is not None:
             if thing.kind == "function" and not PROPERTIES.isdisjoint(self._symbols.functions[name].decorators):
                 return [found for raw in self._symbols.definitions_of(name) for found in self._given(raw, frames, seen)]
@@ -175,10 +180,24 @@ class CallableReader:
         if not bindings and isinstance(expression, libcst.Name):
             _, bindings = self._symbols.possible_bindings(expression.value, scope)
         elif not bindings and (holder := self._type(expression.value, scope)):
-            bindings = [binding for binding, _ in self._symbols.attribute_bindings(holder, expression.attr.value)]
+            given = self._symbols.attribute_bindings(holder, expression.attr.value)
+            bindings = self._valued([binding for binding, _ in given], holder)
         if bindings and not all(isinstance(binding, Imported) for binding in bindings):
             return [thing for binding in bindings for thing in self._bound(binding, frames, seen)]
         return [Thing("outside", name) if name and self.is_outside(name) else UNKNOWN]
+
+    def _valued(self, bindings: Sequence[Binding], cls: str) -> list[Binding]:
+        """Return the bindings that may give an attribute of a class its value; one that only declares it is none."""
+        if not any(map(is_declaration, bindings)) or self._takes_fields(cls):
+            return [*bindings]
+        return [one for one in bindings if not is_declaration(one)]
+
+    def _takes_fields(self, cls: str) -> bool:
+        """Tell whether the constructor of a class gets what it declares: a dataclass, ``NamedTuple`` or model."""
+        classes = self._symbols.classes
+        order = self._symbols.order_behind(cls) if cls in classes else []
+        decorators = [name for one in order if one in classes for name in classes[one].decorators]
+        return any(one.startswith(FIELD_BASES) for one in order) or any(one.endswith(DATACLASS) for one in decorators)
 
     def _defined(self, name: str) -> Thing | None:
         if name in self._symbols.functions:
