@@ -31,6 +31,11 @@ SHARED = (
     "class Holder:\n    def __init__(self):\n        self.own = "
 )
 """An engine that async code uses, and an object that uses it as well."""
+SHARED_BY = (
+    "from sqlalchemy.orm import sessionmaker\nshared = create_engine('x')\n"
+    "async def uses():\n    with create_session(shared) as s:\n        s.scalar(1)\n"
+)
+"""An engine that becomes async."""
 HOLDS = "def main():\n    Holder()\n"
 """Code of the sync side that makes such an object."""
 
@@ -195,6 +200,63 @@ MEETINGS = [
             "        session.begin_nested()  # CV030\n"
         ),
     ),
+    # -- beside a sync session that async code makes
+    Meeting("CV030", f"{SHARED_BY}async def f():\n    with Session(shared) as s:  # CV024\n        s.scalar(1)\n"),
+    Meeting(
+        "CV030",
+        (
+            f"{SHARED_BY}own = sessionmaker(shared)  # CV024\nasync def f():\n    with own() as s:\n"
+            "        s.scalar(1)\n"
+            "    with own.begin() as s:\n        s.scalar(1)\n"
+        ),
+    ),
+    Meeting(
+        "CV024",
+        f"{SHARED_BY}def both():\n    with Session(shared) as s:  # CV020\n        s.scalar(1)\n{ROUTE}both()\n",
+        kept="def main():\n    both()\n",
+    ),
+    Meeting(
+        "CV021",
+        (
+            "import requests\ndef load():\n    with Session(eng) as own:  # CV024\n"
+            "        requests.get(own.scalar(1))  # CV070\nasync def f():\n    load()\n"
+        ),
+    ),
+    # -- beside a listener that a function of kwik takes the place of, which awaits a coroutine and has a thread
+    Meeting("CV030", f"{ROUTE}event.listen(session, 'after_commit', lambda s: {KWIK})  # CV072\n"),
+    Meeting(
+        "CV030",
+        (f"{ROUTE}event.listen(session, 'after_commit', on)  # CV072\n    {KWIK}\ndef on(s):\n    {KWIK}\n"),
+    ),
+    Meeting(
+        "CV030",
+        (
+            f"{ROUTE}event.listen(session, 'after_commit', on)  # CV072\n"
+            "    event.listen(session, 'before_flush', on)\n"
+            f"def on(s, *_):\n    {KWIK}  # CV030\n"
+        ),
+    ),
+    Meeting(
+        "CV010",
+        f"{ROUTE}x = made()\n    event.listen(session, 'after_commit', lambda s: x.commit())  # CV072\n",
+    ),
+    Meeting(
+        "CV036",
+        (
+            f"{ROUTE}event.listen(session, 'after_commit', lambda s: made.app.state.SessionLocal())  # CV072\n"
+            "    event.listen(session, 'after_commit', on)  # CV072\n"
+            "def on(s):\n    made.app.state.SessionLocal()\n"
+        ),
+    ),
+    Meeting(
+        "CV070",
+        (
+            f"import requests\n{ROUTE}event.listen(session, 'after_commit', on)  # CV072\n"
+            "    event.listen(session, 'after_commit', lambda s: requests.get(1))  # CV072\n"
+            "    event.listen(session, 'after_commit', requests.get)  # CV072\n"
+            "def on(s):\n    requests.get(1)\n"
+        ),
+    ),
     # -- blocking calls
     Meeting(
         "CV010",
@@ -218,7 +280,7 @@ ALONE = (
     f"{OF_APP}made(app.state.SessionLocal.begin())  # CV036\n"
     "def f(x):\n    x.load(1)  # CV010\n    made(Depends(lambda: 1))  # CV011\n    made(lambda: load())  # CV030\n"
     "import requests\nasync def g():\n    requests.get(1)  # CV070\n"
-    f"{ROUTE}print(session.begin())  # CV032\n"
+    f"{ROUTE}print(session.begin())  # CV032\n    Session(eng)  # CV024\n"
 )
 """Code with each entry that is left elsewhere."""
 

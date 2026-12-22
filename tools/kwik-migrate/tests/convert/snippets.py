@@ -9,7 +9,7 @@ import importlib
 import shutil
 import sys
 import tempfile
-from collections.abc import Collection, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -138,13 +138,12 @@ class Project:
         return [entry.code for entry in self.entries]
 
 
-def convert_files(tmp_path: Path, files: dict[str, str], *, only_later: Collection[str] = ()) -> Project:
+def convert_files(tmp_path: Path, files: dict[str, str]) -> Project:
     """
     Write ``files``, whose module ``app.m`` is async, and convert them, as the command would.
 
-    The result is written back and converted again, which must change nothing. An entry of the second run has a code of
-    the first one, or one in ``only_later``. A coroutine that goes out of sight has another code then, since it is one
-    before the conversion.
+    The result is written back and converted again, which must change nothing, and which gives no code that the first
+    run did not. A coroutine that goes out of sight has another one then, since it is one before the conversion.
     """
     write_files(tmp_path, {"pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.m"]\n'} | files)
     config = Config.load(tmp_path)
@@ -156,8 +155,7 @@ def convert_files(tmp_path: Path, files: dict[str, str], *, only_later: Collecti
     again = convert(tmp_path, config, manifest)
     assert again.sources == {}
     codes = {entry.code for entry in result.entries}
-    codes |= {*only_later, *({"CV010"} if "CV011" in codes else ())}
-    assert {entry.code for entry in again.entries} <= codes
+    assert {entry.code for entry in again.entries} <= codes | ({"CV010"} if "CV011" in codes else set())
     texts = {tmp_path / name: text for name, text in files.items() if name.endswith(".py")} | result.sources
     return Project(
         {path.relative_to(tmp_path).as_posix(): text for path, text in texts.items()}, result.entries, result

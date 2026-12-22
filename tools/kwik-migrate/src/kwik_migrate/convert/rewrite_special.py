@@ -10,9 +10,10 @@ they are right as they are. The async classes and session factories have no even
 
 **Findings** besides these, where the object is async once the project is converted, or certainly sync for ``CV024``:
 
-- ``CV024``: async code makes a sync session by hand, and blocks the event loop with it, or raises on an async engine.
-  Each ``with``, or call without one, has an entry, unless the analysis has one where the engine is given, or for a call
-  that may get this session or an async one. Threads and tests may block;
+- ``CV024``: async code makes a sync session by hand, and blocks the event loop with it, or raises on an async engine
+  (``sync_sessions``). Each ``with``, or call without one, has an entry; a factory on an async engine has the one for
+  all sessions that it gives. Where both sides run the code, it is the ``CV020`` that the analysis has before the engine
+  is an async one. A call that may get this session or an async one has an entry of the analysis. Tests may block;
 - ``CV025``: a call of a method that the async class lacks. ``query`` has a finding of its own;
 - ``CV032``: an async context manager that is neither entered where it is made nor, as far as ``flow`` shows, started
   later: a transaction is not begun then, and its methods raise. One that is started, or may be, has an entry too when
@@ -33,7 +34,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import CallableReader
-from kwik_migrate.convert.findings import _names
+from kwik_migrate.convert.findings import OWN_SYNC, SHARED, _names
 from kwik_migrate.convert.flow import END_OF_CONNECTIONS, PLAIN_ENTER, STARTS
 from kwik_migrate.convert.inference import argument, without_subscript
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, OWNERS, method_of
@@ -132,6 +133,10 @@ MAKE_ASYNC = (
 )
 MAKE_ON_ASYNC = "make an async session, with `kwik.database.create_async_session`, and enter it with `async with`"
 """For a sync session on an async engine, which works in no thread."""
+MAKE_FACTORY = (
+    "make it with `kwik.database.create_async_session_factory`, and convert again, which enters its sessions with "
+    "`async with` and awaits their methods"
+)
 CHECK_BRANCH = "check that the code for coroutine functions awaits it, and does all that the code for the others does"
 UNTOLD = (
     "nothing tells which functions arrive there: for one that becomes a coroutine function, other code runs than before"
@@ -219,32 +224,26 @@ class SpecialRewrites(Hook):
 
     def _listened(self, original: libcst.Call, updated: libcst.Call, function: str) -> libcst.Call:
         """Return the call of a function for listeners with the sync object as its target."""
-        target, named = argument(original, 0, "target"), argument(original, 1, "identifier")
+        target, listeners = argument(original, 0, "target"), self._analysis.listeners
         if target is None:
             return updated
-        behind = [] if named is None else self._flow.behind((named, self.context.scope))
-        events = {str(node.evaluated_value) for node, _ in behind if isinstance(node, libcst.SimpleString)}
-        cls, is_factory = self._listened_class(target), self._is_async_factory(target)
+        owner, scope = self.context.owner, self.context.scope
+        cls = listeners.class_of(target, owner, scope)
         args = [*updated.args]
         if cls is not None:
             place = next(place for place, arg in enumerate(original.args) if arg.value is target)
             member = _member(args[place].value, names.SYNC_MEMBERS[cls])
             args[place] = args[place].with_changes(value=member)
-        ends = events & names.AFTER_COMMIT_EVENTS
-        if ends and (is_factory or cls == "AsyncSession"):
+        if ends := listeners.ends(original, owner, scope):
             is_added = DOES[function] == DOES[names.EVENT_LISTEN]
             fix = KEEP if AFTER_END in ends else CALL_AFTER_COMMIT if is_added else GOES
-            fix = fix.format("the `sync_session` of each session" if is_factory else f"`{self._shown(member)}`")
+            fix = fix.format("the `sync_session` of each session" if cls is None else f"`{self._shown(member)}`")
             self._report_target("CV072", original, target, f"{DOES[function]} {_names(sorted(ends))}", fix)
             return updated
         if cls is None and (fix := self._without_events(target)) is not None:
-            listed = _names(sorted(events)) or "an event"
+            listed = _names(sorted(listeners.events_of(original, scope))) or "an event"
             self._report_target("CV030", original, target, f"{DOES[function]} {listed}", fix)
         return updated.with_changes(args=args)
-
-    def _listened_class(self, target: libcst.BaseExpression) -> str | None:
-        """Return which async class the target of a listener is of: only here it is decided what gets a sync member."""
-        return self._async_class(target)
 
     def _report_target(self, code: str, call: libcst.Call, target: libcst.BaseExpression, does: str, fix: str) -> None:
         shown = self._shown(target)
@@ -390,14 +389,24 @@ class SpecialRewrites(Hook):
 
     def _note_sync_session(self, call: libcst.Call) -> None:
         """Report a sync session that code in the event loop makes, once for each block."""
-        on_async, parents = self._analysis.sync_sessions.get(call), self.context.parents
+        made, parents = self._analysis.sync_sessions.get(call), self.context.parents
         block = parents[-2] if isinstance(parents[-1], libcst.WithItem) else call
-        if on_async is None or block in self._reported:
+        if made is None or block in self._reported:
             return
         self._reported.add(block)
-        does = " on an async engine, and raises" if on_async else ", and blocks the event loop"
-        message = f"`{self._caller}` makes a sync session with `{self._shown(call)}`{does} when it uses it"
-        self.context.report("CV024", block, message, MAKE_ON_ASYNC if on_async else MAKE_ASYNC)
+        caller, shown = self._caller, self._shown(call)
+        if made.has_async_engine and not self._facts.pinned.keys().isdisjoint(made.users):
+            # Before a conversion, the analysis says so of the engine.
+            self.context.report("CV020", block, f"`{caller}` uses `{shown}`: {SHARED}", OWN_SYNC)
+        elif made.is_factory:
+            message = (
+                f"`{caller}` makes a factory of sync sessions with `{shown}` on an async engine, and what it gives "
+            )
+            self.context.report("CV024", block, f"{message}{_names(made.users)} raises when it is used", MAKE_FACTORY)
+        else:
+            does = " on an async engine, and raises" if made.has_async_engine else ", and blocks the event loop"
+            message = f"`{caller}` makes a sync session with `{shown}`{does} when it uses it"
+            self.context.report("CV024", block, message, MAKE_ON_ASYNC if made.has_async_engine else MAKE_ASYNC)
 
     # -- questions for coroutine functions ---------------------------------------------------------------------
 

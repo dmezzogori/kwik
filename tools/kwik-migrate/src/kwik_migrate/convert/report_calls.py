@@ -40,6 +40,10 @@ the analysis reports the place where it is given or named.
 **CV030** and **CV034** are the places that ``Analysis.blocked`` has for them: this module only says what to do. All
 that one lambda or generator expression uses is one entry.
 
+None of these three codes is for what an entry of the special rewrites covers: a call that ends a transaction which
+nothing starts, or which was started and is ended without ``await`` (``CV032``); one that makes a sync session in async
+code (``CV024``); and all in a listener that ``kwik.database.after_commit`` takes the place of (``CV072``).
+
 **CV011** is here for a lambda that is registered, as in ``Depends(lambda: settings)``, when no call in it has an entry.
 
 **CV035** is for ``object_session(x)``, and for ``.session`` of ``inspect(x)``, which give the sync session inside an
@@ -211,18 +215,28 @@ class _Report:
         """Yield the entries for what the analysis has left where nothing can await."""
         readers = {use.within: use.consumer for use in self._facts.uses.uses if use.consumer is not None}
         found: dict[tuple[str, object], list[Blocked]] = {}
-        ended = self._ends_of_reported()
+        told, replaced = self._told(), self._analysis.listeners.replaced.functions
         for item in self._analysis.blocked:
-            if item.code in {"CV030", "CV034"} and item.cause is None and item.site not in ended:
+            is_told = item.cause is not None or item.site in told or item.holder in replaced
+            if item.code in {"CV030", "CV034"} and not is_told:
                 # A lambda or generator expression has to become another one, whatever it uses.
                 found.setdefault((item.code, item.within or (item.site, item.target)), []).append(item)
         for (code, _), items in found.items():
             yield self._context(items) if code == "CV030" else self._generator(items, readers)
 
-    def _ends_of_reported(self) -> set[CallSite]:
-        """Return the places that end a transaction whose entry says what to do with them."""
-        held = self._analysis.held_managers
-        return {self._unresolved.place_of(site) for site in self._code.calls if held.is_end_of_reported(site)}
+    def _told(self) -> set[CallSite]:
+        """
+        Return the calls of which an entry of the special rewrites says what to do.
+
+        They end a transaction, make a sync session, or are in the listener of a commit.
+        """
+        held, made = self._analysis.held_managers, self._analysis.sync_sessions
+        replaced = self._analysis.listeners.replaced
+        return {
+            self._unresolved.place_of(site)
+            for site in self._code.calls
+            if site.node in made or replaced.has(site) or held.is_end_of_reported(site)
+        }
 
     def _context(self, items: Sequence[Blocked]) -> Entry:
         """Return the entry for a use that cannot be awaited where it is, or for all in one expression."""

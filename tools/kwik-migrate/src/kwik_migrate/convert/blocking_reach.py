@@ -16,6 +16,7 @@ Every step has its ``Place``, which says what can be given to a thread instead.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import libcst
@@ -160,7 +161,7 @@ class Reach:
         self._symbols = symbols = facts.symbols
         self._graph = facts.graph
         self._code = code = facts.graph.code
-        self._blocking = blocking
+        self.blocking = blocking
         self.coroutines = analysis.to_async | {info.name for info in symbols.function_of.values() if info.is_async}
         """The functions that are ``async def`` after the conversion, in one of their definitions at least."""
         self._mixed = self.coroutines - analysis.to_async - facts.asynchronous
@@ -197,6 +198,17 @@ class Reach:
         self._found: dict[str, dict[libcst.CSTNode, Blocker]] = {}
         self.starts = self._find_starts()
         """The ``async def`` functions that the event loop runs, whoever calls them."""
+
+    @cached_property
+    def running(self) -> dict[str, Chain]:
+        """What async code runs in its own thread, function by function, each with its shortest chain."""
+        return chains_from(self.starts, self.steps, self._facts.excluded | self.blocking.functions)
+
+    def runs(self, site: Site[libcst.BaseExpression]) -> bool:
+        """Tell whether async code runs a place in its own thread, as far as that is known."""
+        if self._is_other_definition(site) or (located := self._locate(site, site.caller, "call")) is None:
+            return False
+        return located[0] in self.running and located[0] not in self._elsewhere
 
     # -- where code runs ---------------------------------------------------------------------------------------
 
@@ -269,7 +281,7 @@ class Reach:
         """Return the name of the function of a library that blocks and that a call is given to run."""
         _, position, *keywords = self._consumer(site.node, site.scope)
         given = [argument(site.node, position, keyword) for keyword in keywords]
-        found = (self._blocking.named(function, site.scope) for function in given if function is not None)
+        found = (self.blocking.named(function, site.scope) for function in given if function is not None)
         return next(filter(None, found), None)
 
     def _reads_all(self, call: libcst.Call, scope: Scope) -> bool:
@@ -354,9 +366,9 @@ class Reach:
         self, site: Site[libcst.BaseExpression], node: libcst.BaseExpression, wanted: Sequence[str]
     ) -> list[str]:
         """Return the methods of the project that an object without a type may have by some names."""
-        if site.is_quoted or site.module in self._facts.test_modules or self._blocking.is_typed(node, site.scope):
+        if site.is_quoted or site.module in self._facts.test_modules or self.blocking.is_typed(node, site.scope):
             return []
-        classes = self._blocking.classes(node, site.scope)
+        classes = self.blocking.classes(node, site.scope)
         found = (self._symbols.find_method(cls, name) for cls in classes for name in wanted)
         return [method for method in found if method is not None and method in self._symbols.functions]
 
@@ -373,7 +385,7 @@ class Reach:
         }
         self._elsewhere = {name for name, place in where.items() if place == THREAD}
         """The functions that a decorator runs in a thread."""
-        awaited = {site.node for site in self._code.calls if self._blocking.gives_coroutine(site)}
+        awaited = {site.node for site in self._code.calls if self.blocking.gives_coroutine(site)}
         self.steps = {
             name: [step for step in steps if where.get(step.callee, "") is not None or step.place.node not in awaited]
             for name, steps in self.steps.items()
@@ -470,7 +482,7 @@ class Reach:
     def _find_blockers(self, function: str) -> dict[libcst.CSTNode, Blocker]:
         found: dict[libcst.CSTNode, Blocker] = {}
         for site, place in self._calls.get(function, ()):
-            target = self._blocking.target(site)
+            target = self.blocking.target(site)
             if target is None and (how := self.how_given(site.node, site.scope)) not in {None, THREAD, EXIT, LISTEN}:
                 target = self.given(site)
                 if place.how == "call":  # and not in what another call gets
@@ -478,7 +490,7 @@ class Reach:
             if target is not None:
                 found[site.node] = Blocker(function, site, target, place)
         for site, place in self._entered.get(function, ()):
-            if (target := self._blocking.entered(site)) is not None:
+            if (target := self.blocking.entered(site)) is not None:
                 found[site.node] = Blocker(function, site, target, place)
         return found
 

@@ -137,7 +137,7 @@ class UnresolvedCalls:
             targets, is_known = self._targets(called)
             if not targets or self._is_explained(called) or self._is_run(called, targets):
                 continue
-            if called.is_written and self._analysis.held_managers.is_end_of_reported(called.outer):
+            if self._is_told(called):
                 continue
             is_already = all(map(self._is_already, targets))
             if not self._may_be_right(called, is_already=is_already):
@@ -169,6 +169,12 @@ class UnresolvedCalls:
         if any((called.site.caller, name) in self._reported for name in known):
             return True  # where the ``partial`` is called or given
         return self.place_of(called.outer) in self._offloads or self.place_of(called.site) in self._explained
+
+    def _is_told(self, called: Called) -> bool:
+        """Tell whether the special rewrites say what to do: with a transaction it ends, or a listener it is in."""
+        analysis, site = self._analysis, called.outer
+        is_end = called.is_written and analysis.held_managers.is_end_of_reported(site)
+        return is_end or analysis.listeners.replaced.has(site)
 
     def _is_run(self, called: Called, targets: Sequence[str]) -> bool:
         """Tell whether something runs what a call gives, and gets from it what it got before the conversion."""

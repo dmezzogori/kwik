@@ -156,9 +156,9 @@ class _Rules:
 
         One whose session ``async with`` enters, also through ``begin()``, is as 2.0 has it already. One that is in a
         registered lambda, or whose call has a finding, or gives the session of a ``query``, has the entry of that. One
-        that has a listener, or whose ``begin()`` nothing enters, has that of the special rewrites, and one that gives
-        the session of a function that stays sync has that of the function. The application is an object known to be a
-        FastAPI one, or a name or attribute ``app``.
+        that has a listener, whose ``begin()`` nothing enters, or that a listener of a commit reads, has that of the
+        special rewrites, and one that gives the session of a function that stays sync has that of the function. The
+        application is an object known to be a FastAPI one, or a name or attribute ``app``.
 
         Not seen: the state under a name of its own (``state = app.state``), ``getattr``, and an application of another
         name whose class nothing says.
@@ -170,8 +170,10 @@ class _Rules:
         reported |= {CallSite(item.module, *astuple(item.span)) for item in self._facts.roots.unfollowed}
         reported |= {self._place(site.module, site.node.value) for site in self._reported_queries}
         told = {(info, place) for info, uses in self._kept.items() for use in uses for place in use.shared}
+        replaced = self._analysis.listeners.replaced
         for site in self._attributes():
-            if site.node in entered or site.node in self._told or is_inside(site.caller, self._analysis.excluded):
+            is_told = site.node in entered or site.node in self._told or replaced.has(site)
+            if is_told or is_inside(site.caller, self._analysis.excluded):
                 continue
             if self._symbols.is_app_session_factory(site.node, site.scope) and self._is_read(site):
                 own, *around = (
@@ -468,7 +470,7 @@ class _Rules:
         covered = {item.holder for item in self._analysis.blocked if item.code in OWN_FINDINGS}
         covered |= self._analysis.split_needed.keys() | {site.caller for site in self._reported_queries}
         covered |= {item.function for item in self._facts.roots.unfollowed if item.problem == OUTSIDE_TESTS}
-        covered |= {site.caller for site in self._code.calls if site.node in self._analysis.sync_sessions}
+        covered |= {user for made in self._analysis.sync_sessions.values() for user in made.users}
         # Of a method, the analysis may have an entry for what kwik or a library does with it.
         at = {(item.path, item.line) for item in self._analysis.entries if item.code in OWN_FINDINGS}
         found: dict[FunctionInfo, list[_Use]] = {}

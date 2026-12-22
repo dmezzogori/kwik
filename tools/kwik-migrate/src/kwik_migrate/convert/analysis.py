@@ -75,11 +75,14 @@ import libcst
 from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.aliases import retyped_elsewhere
 from kwik_migrate.convert.annotations import RETYPED, Annotations
+from kwik_migrate.convert.blocking import BlockingCalls
+from kwik_migrate.convert.blocking_reach import Reach
 from kwik_migrate.convert.contexts import CALLBACK, GENERATOR, RUN_SYNC, WRAPPER, consumer_of
 from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
 from kwik_migrate.convert.flow import Flow, Transactions
 from kwik_migrate.convert.held_managers import HeldManagers
 from kwik_migrate.convert.inference import argument
+from kwik_migrate.convert.listeners import Listeners
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, TEST
 from kwik_migrate.convert.scopes import LOCALS
@@ -105,6 +108,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import ClassInfo, Span, SymbolIndex
+    from kwik_migrate.convert.sync_sessions import SyncSession
     from kwik_migrate.convert.tasks import Task
     from kwik_migrate.convert.uses import Factory, Use
     from kwik_migrate.report import Entry
@@ -224,8 +228,18 @@ class Analysis:
         return Transactions(Flow(self.facts.symbols, self.facts.graph, self.to_async), self.stays, self.settles)
 
     @cached_property
-    def sync_sessions(self) -> Mapping[libcst.Call, bool]:
-        """The calls that make a sync session in the event loop, each with whether its engine is an async one."""
+    def listeners(self) -> Listeners:
+        """The listeners for the end of a transaction, and which of them something of kwik takes the place of."""
+        return Listeners(self)
+
+    @cached_property
+    def reach(self) -> Reach:
+        """What the event loop runs: the same for whatever blocks it, a call of a library or a sync session."""
+        return Reach(self, BlockingCalls(self.facts.symbols, self.facts.graph, self.facts.config))
+
+    @cached_property
+    def sync_sessions(self) -> Mapping[libcst.Call, SyncSession]:
+        """The calls of async code that make a sync session, or a factory of them that has an async engine."""
         return SyncSessions(self).find()
 
     @cached_property

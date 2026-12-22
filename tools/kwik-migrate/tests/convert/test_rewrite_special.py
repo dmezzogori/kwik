@@ -260,7 +260,7 @@ LEFT = [
     ("with Own(old) as s, s.begin():\n        s.scalar(1)", ["CV024"]),
     ("with create_session(old) as s:\n        s.scalar(1)", ["CV024"]),
     ("s = maker()", ["CV024"]),
-    ("made(lambda: made(Session(old)))", ["CV024"]),
+    ("sorted(name, key=lambda one: made(Session(old), one))", ["CV024"]),
     ("s = maker\n    t = sessionmaker(old)", []),
     ("one: 'list[Session(old)]' = []\n    print(one)", []),
     ("[(maker(), factory.begin()) for maker, factory in name]", []),
@@ -854,49 +854,71 @@ def test_where_a_sync_session_blocks(tmp_path: Path) -> None:
 
 
 ON_ASYNC_ENGINE = [
-    ("with Session(engine) as s:", "Session(engine)", "Session(engine)"),
-    ("with sessionmaker(engine)() as s:", "sessionmaker(engine)", "sessionmaker(engine)()"),
-    ("with sessionmaker(bind=engine).begin() as s:", "sessionmaker(bind=engine)", "sessionmaker(bind=engine).begin()"),
-    ("own = sessionmaker(engine)\n    with own() as s:", "sessionmaker(engine)", "own()"),
-    ("with shared() as s:", "sessionmaker(engine)", "shared()"),
-    ("with Keeper().mk() as s:", "sessionmaker(engine)", "Keeper().mk()"),
+    ("with Session(engine) as s:", "Session(engine)", "app.m.h"),
+    ("s = Session(engine)\n    with s:", "Session(engine)", "app.m.h"),
+    ("with sessionmaker(engine)() as s:", "sessionmaker(engine)", "app.m.h"),
+    ("with sessionmaker(bind=engine).begin() as s:", "sessionmaker(bind=engine)", "app.m.h"),
+    # a factory is what has to be changed, wherever it is and however many get a session of it
+    (
+        "own = sessionmaker(engine)\n    with own() as t:\n        t.commit()\n    with own() as s:",
+        *("sessionmaker(engine)", "app.m.h"),
+    ),
+    ("with shared() as s:", "sessionmaker(engine)", "app.helpers"),
+    ("with Keeper().mk() as s:", "sessionmaker(engine)", "app.helpers.Keeper.__init__"),
 ]
 
 
-@pytest.mark.parametrize(("body", "maker", "makes"), ON_ASYNC_ENGINE)
-def test_a_sync_session_on_an_async_engine(tmp_path: Path, body: str, maker: str, makes: str) -> None:
-    """What the analysis says of the engine is the one entry for it; when it says nothing, the session has its own."""
-    source = f"{MODULE}from app.helpers import Keeper, shared\n{BEFORE}{body}\n        s.scalar(1)\n"
+@pytest.mark.parametrize(("body", "maker", "holder"), ON_ASYNC_ENGINE)
+def test_a_sync_session_on_an_async_engine(tmp_path: Path, body: str, maker: str, holder: str) -> None:
+    """It has one entry, the same in the next run, and the advice ends in a project that has none."""
+    source = f"{MODULE}from kwik.database import create_async_session, create_async_session_factory\n"
+    source += f"from app.helpers import Keeper, shared\n{BEFORE}{body}\n        s.scalar(1)\n"
     helpers = (
-        "from sqlalchemy.orm import sessionmaker\nfrom app.m import engine\nshared = sessionmaker(engine)\n"
-        "class Keeper:\n    def __init__(self):\n        self.mk = sessionmaker(engine)\n"
+        "from kwik.database import create_async_session_factory\nfrom sqlalchemy.orm import sessionmaker\n"
+        "from app.m import engine\n{}\nclass Keeper:\n    def __init__(self):\n        {}\n"
     )
-    settings = '[tool.kwik-migrate]\nasync_roots = ["app.m"]\n'
-    files = {"pyproject.toml": settings, "src/app/m.py": source, "src/app/helpers.py": helpers}
-    write_files(tmp_path / "analysed", files)
-    assert (maker, "CV030") in blocked(analyse_(tmp_path / "analysed"))
-    first = convert_files(tmp_path / "converted", files, only_later={"CV024"})
-    assert "CV024" not in first.codes
+    own = [f"{name} = sessionmaker(engine)" if name in body else "pass" for name in ("shared", "self.mk")]
+    own[1] = "self.mk = sessionmaker(engine)" if "mk" in body else "pass"
+    files = {"src/app/m.py": source, "src/app/helpers.py": helpers.format(*own)}
+    first = convert_files(tmp_path / "first", files)
+    message = f"`{holder}` makes a sync session with `{maker}` on an async engine, and raises when it uses it"
+    made = "create_async_session"
+    if maker != "Session(engine)":
+        message = f"`{holder}` makes a factory of sync sessions with `{maker}` on an async engine, and what it gives "
+        message, made = f"{message}`app.m.h` raises when it is used", "create_async_session_factory"
+    assert [(entry.code, entry.message) for entry in first.entries] == [("CV024", message)]
+    assert f"`kwik.database.{made}`" in (first.entries[0].fix or "")
     again = convert_files(tmp_path / "again", files | first.files)
-    write_files(tmp_path / "analysed", first.files)
-    is_blocked = (maker, "CV030") in blocked(analyse_(tmp_path / "analysed"))
-    assert is_blocked == (makes == "Keeper().mk()")
-    message = f"`app.m.h` makes a sync session with `{makes}` on an async engine, and raises when it uses it"
-    entries = [entry.message for entry in again.entries if entry.code == "CV024"]
-    assert entries == ([] if is_blocked else [message])
+    assert [(entry.code, entry.message) for entry in again.entries] == [("CV024", message)]
+    corrected = {name: text.replace(maker, f"{made}(engine)") for name, text in first.files.items()}
+    last = convert_files(tmp_path / "corrected", files | corrected)
+    assert last.entries == []
+    assert last.files["src/app/m.py"].endswith("        await s.scalar(1)\n")
+
+
+def test_a_sync_session_on_an_async_engine_in_a_thread(tmp_path: Path) -> None:
+    """It works in no thread either, also when nothing says what runs the code."""
+    for number, call in enumerate(("await run_blocking(lambda: {})", "made(lambda: {})")):
+        for engine, codes in (("engine", ["CV024"]), ("old", [])):
+            body = call.format(f"Session({engine}).scalar(1)")
+            source = f"{MODULE}from kwik.concurrency import run_blocking\n{AFTER}{body}\n"
+            assert convert_files(tmp_path / f"{number}{engine}", {"src/app/m.py": source}).codes == codes
 
 
 def test_a_sync_factory_with_another_engine(tmp_path: Path) -> None:
     """A sync factory that is given the engine later has nothing else, and one of a script is for its engine."""
     _, entries = converted(tmp_path / "two", "with maker(bind=engine) as s:\n        s.scalar(1)")
     assert entries == [("CV024", "with maker(bind=engine) as s:")]
-    # a script and a route: the one entry is for the engine that they share
+    # a script and a route: the one entry is for the engine that they share, also when it is an async one already
     script = "from app.m import both\ndef main():\n    both()\n"
     both = "def both():\n    with Session(engine) as s:\n        s.scalar(1)\n"
     source = f"{MODULE}{both}async def route():\n    used()\n    both()\n"
     settings = '[tool.kwik-migrate]\nasync_roots = ["app.m.route"]\nkeep_sync = ["app.script"]\n'
     files = {"pyproject.toml": settings, "src/app/m.py": source, "src/app/script.py": script}
-    assert convert_files(tmp_path / "three", files, only_later={"CV024"}).codes == ["CV020"]
+    first = convert_files(tmp_path / "three", files)
+    assert first.codes == ["CV020"]
+    [entry] = convert_files(tmp_path / "again", files | first.files).entries
+    assert (entry.code, entry.line, entry.fix) == ("CV020", first.entries[0].line, first.entries[0].fix)
 
 
 def test_a_sync_session_in_the_place_of_an_async_one(tmp_path: Path) -> None:
@@ -910,6 +932,9 @@ def test_a_sync_session_in_the_place_of_an_async_one(tmp_path: Path) -> None:
     ]
 
 
+IN_THREAD = (
+    "import asyncio\ndef on(f):\n    async def go():\n        return await asyncio.to_thread(f)\n    return go\n"
+)
 IN_THREADS = [
     ("await to_thread.run_sync(lambda: read(1))", False),
     ("made.submit(lambda: read(1))", False),
@@ -921,10 +946,12 @@ IN_THREADS = [
     ("after_commit(session, lambda: read(1))", False),
     ("await run_blocking(partial(lambda n: read(n), 1))", False),
     ("job = partial(lambda n: read(n), 1)\n    made.submit(job)", False),
-    ("made(partial(lambda n: read(n), 1))", True),
+    ("sorted(name, key=partial(lambda n, m: read(n), 1))", True),
     ("await run_blocking(lambda: read(1))\n    await to_thread.run_sync(read, 2)", False),
     ("await run_blocking(lambda: read(1))\n    read(2)", True),
-    ("made(lambda: read(1))", True),
+    ("sorted(name, key=lambda n: read(n))", True),
+    # it is not known what runs this one, nor where
+    ("made(lambda: read(1))", False),
 ]
 
 
@@ -938,6 +965,52 @@ def test_sync_sessions_in_threads(tmp_path: Path, before: str, body: str, *, blo
     project = convert_files(tmp_path, {"src/app/m.py": source})
     entry = ("CV024", "with Session(old) as s:") if blocks else ("CV021", "def inner(n):")
     assert found(project, source, {}) == [entry]
+
+
+PLACES = [
+    ("async def h():\n    {}\n", True),
+    ("def read():\n    {}\nasync def h():\n    read()\n", True),
+    ("async def h():\n    def read():\n        {}\n    read()\n", True),
+    ("async def h(xs):\n    sorted(xs, key=lambda x: {})\n", True),
+    ("async def h(xs):\n    go = lambda: {}\n    go()\n", True),
+    ("async def h(xs):\n    any({} for x in xs)\n", True),
+    ("class C:\n    @property\n    def p(self):\n        return {}\nasync def h(c: C):\n    c.p\n", True),
+    (
+        (
+            "def on(f):\n    def go():\n        return f()\n    return go\n"
+            "@on\ndef read():\n    {}\nasync def h():\n    read()\n"
+        ),
+        True,
+    ),
+    # an object without a type, by where it is made
+    ("class C:\n    def read(self):\n        {}\nasync def h(x):\n    c = C() if x else None\n    c.read()\n", True),
+    # in a thread, and where it is not known what runs it, or whether it does
+    ("def read():\n    {}\nasync def h():\n    await run_blocking(read)\n", False),
+    ("async def h():\n    await run_blocking(lambda: {})\n", False),
+    ("def read():\n    yield {}\nasync def h():\n    await run_blocking(list, read())\n", False),
+    (f"{IN_THREAD}@on\ndef read():\n    {{}}\nasync def h():\n    await read()\n", False),
+    ("async def h():\n    made(lambda: {})\n", False),
+    ("def read():\n    {}\nasync def h():\n    atexit.register(read)\n", False),
+    ("@router.get('/')\ndef h():\n    {}\n", False),
+]
+
+
+@pytest.mark.parametrize(("source", "blocks"), PLACES)
+def test_a_sync_session_blocks_where_other_calls_do(tmp_path: Path, source: str, *, blocks: bool) -> None:
+    """Both reports have one answer to what the event loop runs."""
+    header = (
+        "import atexit\nimport requests\nfrom fastapi import APIRouter\nfrom kwik.concurrency import run_blocking\n"
+        "from sqlalchemy import create_engine\nfrom sqlalchemy.orm import Session\nfrom vendor import made\n"
+        "old = create_engine('x')\nrouter = APIRouter()\n"
+    )
+    settings = '[tool.kwik-migrate]\nasync_roots = ["app.m.h"]\n'
+    found = {}
+    for code, call in (("CV070", "requests.get(1)"), ("CV024", "Session(old).get(1, 1)")):
+        files = {"pyproject.toml": settings, "src/app/m.py": f"{header}{source.format(call)}"}
+        entries = convert_files(tmp_path / code, files).entries
+        found[code] = [entry.line for entry in entries if entry.code == code]
+    assert found["CV024"] == found["CV070"]
+    assert len(found["CV070"]) == blocks
 
 
 ASKS = "async def h(ctx{}):\n    if inspect.iscoroutinefunction({}):\n        await made(ctx)\n"

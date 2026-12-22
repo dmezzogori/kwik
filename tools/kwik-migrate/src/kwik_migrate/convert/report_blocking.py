@@ -131,8 +131,11 @@ class _Report:
         self._facts = analysis.facts
         self._symbols = analysis.facts.symbols
         self._code = analysis.facts.graph.code
-        self._blocking = BlockingCalls(self._symbols, analysis.facts.graph, config)
-        self._reach = Reach(analysis, self._blocking)
+        self._reach = analysis.reach
+        if config != analysis.facts.config:
+            self._reach = Reach(analysis, BlockingCalls(self._symbols, analysis.facts.graph, config))
+        self._blocking = self._reach.blocking
+        self._replaced = analysis.listeners.replaced
         self._fixes = Fixes(analysis, self._reach, self._blocking)
         self._hooks = frozenset(
             name
@@ -157,16 +160,23 @@ class _Report:
         return not is_apart and not is_test and method.rpartition(".")[2] not in CONSTRUCTORS
 
     def _handlers(self) -> Iterator[_Handler]:
-        """Yield the handlers of events, without those that the configuration keeps sync."""
+        """
+        Yield the handlers of events, without those that the configuration keeps sync.
+
+        One that ``after_commit`` of kwik takes the place of has the entry that says so.
+        """
         for name, reason in self._facts.sync_only.items():
-            if reason == EVENT_HANDLER and name not in self._facts.kept:
+            if reason == EVENT_HANDLER and name not in self._facts.kept and name not in self._replaced.functions:
                 info = self._symbols.functions[name]
                 yield _Handler(f"`{name}`", info.module, info.span.line, name)
         for name, site in self._reach.lambdas.items():
+            if site.node in self._replaced.calls:
+                continue
             line = int(name.rpartition("<lambda:")[2].partition(":")[0])
             yield _Handler(f"the lambda given to `listen` in `{site.caller}`", site.module, line, name)
         for site in self._code.calls:
-            if self._reach.how_given(site.node, site.scope) == LISTEN and (found := self._reach.given(site)):
+            is_replaced = site.node in self._replaced.calls or self._reach.how_given(site.node, site.scope) != LISTEN
+            if not is_replaced and (found := self._reach.given(site)):
                 label = f"{_shown(found)}, given to `listen` in `{site.caller}`,"
                 yield _Handler(label, site.module, self._place(site)[0], given=(site, found))
 
@@ -175,8 +185,7 @@ class _Report:
     def entries(self) -> list[Entry]:
         """Return the entries, in the order of the source."""
         without = self._facts.excluded | self._blocking.functions
-        steps = self._reach.steps
-        running = chains_from(self._reach.starts, steps, without)
+        steps, running = self._reach.steps, self._reach.running
         hooks = chains_from(self._hooks, steps, without | self._reach.coroutines | running.keys())
         found: list[tuple[str, int, int, Entry]] = []
         covered: set[Blocker] = set()
