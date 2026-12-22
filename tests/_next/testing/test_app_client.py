@@ -566,6 +566,97 @@ def test_checks_and_clean_up_run_after_a_failed_and_a_cancelled_test(inner_proje
     result.stdout.fnmatch_lines(["*left-by-cancelled*"])
 
 
+# The first two tests end while a request is running that has not opened its session yet.
+REQUESTS_LEFT_BEHIND = """
+import asyncio
+
+import pytest
+from fastapi import APIRouter, Request
+from sqlalchemy import delete, select
+
+from kwik._next.applications import Kwik
+from kwik.models import Role
+
+NAME = "kwik-test-commit:left-behind"
+router = APIRouter()
+requests = []
+
+
+@router.post("/late")
+async def add_role_late(request: Request, creator_id: int) -> None:
+    request.app.state.started.set()
+    await asyncio.sleep(0.01)
+    async with request.app.state.SessionLocal() as session:
+        session.add(Role(name=NAME, is_active=True, creator_user_id=creator_id))
+        await session.commit()
+
+
+@pytest.fixture(scope="session")
+def kwik_app(settings):
+    return Kwik(settings=settings, api_router=router)
+
+
+async def leave_a_request(client, admin_user):
+    client.app.state.started = asyncio.Event()
+    requests.append(asyncio.create_task(client.post("/api/v1/late", params={"creator_id": admin_user.id})))
+    await client.app.state.started.wait()
+
+
+async def test_failed(client, admin_user):
+    await leave_a_request(client, admin_user)
+    raise AssertionError("failed on purpose")
+
+
+async def test_passed(client, admin_user):
+    await leave_a_request(client, admin_user)
+
+
+async def test_the_next_one(client, session, engine):
+    try:
+        assert [request.result().status_code for request in requests] == [200, 200]
+        assert (await session.scalars(select(Role).where(Role.name == NAME))).all() == []
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(delete(Role).where(Role.name == NAME))
+"""
+
+
+def test_a_request_left_behind_commits_nothing_for_real(inner_project: pytest.Pytester) -> None:
+    """It may end right after the test, failed or not, and has the sessions of that test until then."""
+    inner_project.makepyfile(REQUESTS_LEFT_BEHIND)
+
+    result = inner_project.runpytest_subprocess("-p", "no:cacheprovider")
+
+    result.assert_outcomes(failed=1, passed=2)
+    result.stdout.fnmatch_lines(["*failed on purpose*"])
+
+
+async def test_a_task_left_behind_is_cancelled_while_the_sessions_are_bound(bind: Bind, role_app: Kwik) -> None:
+    """What it does then still goes to the test, also when the block ends with an exception."""
+    app = role_app.app
+    factories: list[object] = []
+
+    async def use_a_session_at_the_end() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            factories.append(app.state.SessionLocal)
+
+    async def leave_it_behind() -> None:
+        async with bind(app):
+            factories.append(app.state.SessionLocal)
+            task = asyncio.create_task(use_a_session_at_the_end())
+            await asyncio.sleep(0)
+            assert not task.done()
+            raise ZeroDivisionError
+
+    with pytest.raises(ZeroDivisionError):
+        await leave_it_behind()
+
+    bound, at_the_end = factories
+    assert at_the_end is bound
+
+
 async def test_sync_session_is_a_transaction_of_its_own(
     sync_session: Session, session: KwikAsyncSession, admin_user: User, engine: AsyncEngine
 ) -> None:

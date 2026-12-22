@@ -270,10 +270,15 @@ async def bound_client(
     problems: list[str] = []
     leaks = _LeakCheck(lifespans, allowed_thread_prefixes)
     with _restored(app, problems):
-        async with bind_app_sessions(app, session), aclosing(KwikClient(app)) as client:
-            client._bind(session)  # noqa: SLF001 - the fixture's side of the client
-            yield client
-    problems += await leaks.problems()
+        async with bind_app_sessions(app, session):
+            try:
+                async with aclosing(KwikClient(app)) as client:
+                    client._bind(session)  # noqa: SLF001 - the fixture's side of the client
+                    yield client
+            finally:
+                # While the sessions are bound: a request that the test left running may open one only now, and with
+                # the application's own factory its commit would be real.
+                problems += await leaks.problems()
     if problems:
         pytest.fail("\n".join(problems), pytrace=False)
 
