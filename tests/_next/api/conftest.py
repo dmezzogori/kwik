@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from fastapi import APIRouter
 
+from kwik._next.api.api import api_router
 from kwik._next.applications import Kwik
 from kwik._next.testing import IdentityAwareTestClient
 from kwik._next.testing.fixtures.app_client import bound_client
@@ -23,8 +23,7 @@ if TYPE_CHECKING:
 @pytest.fixture(scope="session")
 def legacy_kwik_app(settings: BaseKwikSettings) -> Kwik:
     """Create a Kwik application instance without an auth session store (kwik 1.13 behaviour)."""
-    # Without endpoints until kwik's own are complete in 2.0, like the plugin's `kwik_app`.
-    return Kwik(settings=settings, api_router=APIRouter())
+    return Kwik(settings=settings, api_router=api_router)
 
 
 @pytest.fixture

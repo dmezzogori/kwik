@@ -23,8 +23,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import pytest
-from fastapi import APIRouter
 
+from kwik._next.api.api import api_router
 from kwik._next.applications import Kwik
 from kwik._next.auth import InMemoryAuthSessionStore
 from kwik._next.testing.client import KwikClient
@@ -308,9 +308,12 @@ def auth_store() -> InMemoryAuthSessionStore:
 
 @pytest.fixture(scope="session")
 def kwik_app(settings: BaseKwikSettings, auth_store: InMemoryAuthSessionStore) -> Kwik:
-    """Return the application `client` sends requests to: a `Kwik` with auth sessions; override it with your own."""
-    # Without endpoints until kwik's own API router is complete in 2.0.
-    return Kwik(settings=settings, api_router=APIRouter(), auth_session_store=auth_store)
+    """
+    Return the application `client` sends requests to; override it with your own.
+
+    It is a `Kwik` with kwik's built-in routes and auth sessions.
+    """
+    return Kwik(settings=settings, api_router=api_router, auth_session_store=auth_store)
 
 
 @pytest.fixture(scope="session")
