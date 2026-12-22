@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
     from kwik_migrate.convert.calls import CallGraph
+    from kwik_migrate.convert.references import References
     from kwik_migrate.convert.runners import Runner
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
@@ -90,6 +91,7 @@ class Surroundings:
 
     symbols: SymbolIndex
     graph: CallGraph
+    references: References
     reaching: Collection[str]
     """The functions that reach a coroutine."""
     kept: Collection[str]
@@ -106,7 +108,7 @@ def classify_tasks(tasks: dict[str, FunctionInfo], around: Surroundings) -> dict
     """Classify the tasks of a project."""
     symbols, found, plain = around.symbols, {}, {}
     edges: dict[str, list[CallEdge]] = {}
-    for edge in runs_in_place(symbols, around.graph, tasks) if tasks else ():
+    for edge in runs_in_place(symbols, around.graph, around.references, tasks) if tasks else ():
         edges.setdefault(edge.caller, []).append(edge)
     loops, runners, called = set(), set(), set()
     for site in around.graph.code.calls if tasks else ():
@@ -131,19 +133,29 @@ def classify_tasks(tasks: dict[str, FunctionInfo], around: Surroundings) -> dict
     return found | {task.function: task for task in _beside_runner(plain, around, called)}
 
 
-def runs_in_place(symbols: SymbolIndex, graph: CallGraph, tasks: Collection[str]) -> Iterator[CallEdge]:
+def runs_in_place(
+    symbols: SymbolIndex, graph: CallGraph, references: References, tasks: Collection[str]
+) -> Iterator[CallEdge]:
     """
     Yield the places where a function runs another one in its own thread, one that starts another not included.
 
-    Besides the calls, these are the functions that are given to what calls them, as in ``map(load, books)``, those that
-    make the defaults of a new object, and the tasks that are run without a worker: with ``task.apply()``, or by a
-    signature that is called or applied.
+    Besides the calls, these are the functions that are given to what calls them, as in ``map(load, books)``, or to a
+    function of the project that may call them; the calls of those that a table or an object has; those that make the
+    defaults of a new object; and the tasks that are run without a worker: with ``task.apply()``, or by a signature that
+    is called or applied. What gets a task may well send it, so there it has to be certain that it is called.
     """
     yield from (edge for edge in graph.edges if edge.kind != "thread")
     for reference in graph.references:
-        if consumer_of(reference, symbols) == CALLBACK and not is_run_in_thread(reference, symbols):
-            holder, module, span = reference.holder, reference.module, reference.span
-            yield CallEdge(holder, reference.function, module, span, "unproven", reference.node, reference.within)
+        name, holder, module = reference.function, reference.holder, reference.module
+        given = references.given_to(reference)
+        is_run = given is not None and (
+            given.handling == "called" or (given.handling != "awaited" and name not in tasks)
+        )
+        if (is_run or consumer_of(reference, symbols) == CALLBACK) and not is_run_in_thread(reference, symbols):
+            yield CallEdge(holder, name, module, reference.span, "unproven", reference.node, reference.within)
+        for site in references.tables.calls_of(reference.node):
+            span = symbols.span_of(site.module, site.node)
+            yield CallEdge(site.caller, name, site.module, span, "unproven", site.node, site.within)
     in_lambdas: dict[libcst.BaseExpression, list[str]] = {}
     for edge in graph.edges:
         for node in edge.within:

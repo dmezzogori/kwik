@@ -563,6 +563,21 @@ def test_the_table_of_split_tasks(convert_celery: Path) -> None:
 
 MADE = f"    {ENGINE}\n    s = create_session(engine)\n"
 DATACLASSES = "from dataclasses import dataclass, field\nfrom sqlalchemy.orm import Session\n"
+KEEPS = (
+    "ACTIONS = {'a': go}\nSTEPS = [log, go]\ndef act(kind):\n    return ACTIONS[kind](1)\n"
+    "def each(items, function):\n    for item in items:\n        function(item)\n"
+    "def hold(function):\n    return log(lambda: function(1))\n"
+    "class Step:\n    def __init__(self, function):\n        self.run = function\n"
+    "    def work(self):\n        return self.run(1)\n"
+)
+"""Tables and an object that have the function ``go``, and code that calls it from there."""
+SHARED = "create_engine(make_settings())"
+HUB = (
+    "from sqlalchemy.orm import Session\nclass Hub:\n    kept: Session | None\n    def __init__(self):\n"
+    "        self.kept = None\n    def load(self):\n"
+    f"        self.kept = self.kept or create_session({SHARED})\n        return self.kept\n"
+)
+"""A class whose objects make a session when it is first asked for."""
 LEFT = {
     "bound": (f"@queue.task(bind=True)\ndef t(self):\n{PLAIN_BODY}", "CV040", "is a bound task"),
     "bound in a way that is not known": (f"@shared_task(bind=log)\ndef t(x):\n{PLAIN_BODY}", "CV040", "bound"),
@@ -1068,6 +1083,48 @@ LEFT = {
             ("a method that starts a loop", "pick(x).run()", "Right", "Left.run`, which starts an event loop"),
             ("a method with the engine", "pick(x).run()", "Left", "Right.run`, which uses `app.tasks.shared`"),
             ("a wrapper", "go()", "Left", "around.<locals>.wrapper`, which uses `app.tasks.shared`"),
+        )
+    },
+    **{
+        f"calls a function that is kept or passed on, {what}: {use}": (
+            (
+                f"import asyncio\nshared = create_engine(make_settings())\ndef go(n):\n    {body}\n{KEEPS}"
+                f"{TASK}        {use}\n"
+            ),
+            "CV042",
+            f"it calls `app.tasks.go`, which {why}",
+        )
+        for what, body, why in (
+            ("which starts a loop", "asyncio.run(log(n))", "starts an event loop"),
+            ("with the engine", "create_session(shared).flush()", "uses `app.tasks.shared`"),
+        )
+        for use in (
+            "ACTIONS[x](1)",
+            "ACTIONS.get(x, log)(1)",
+            "act(x)",
+            "for step in (log, go):\n            step(1)",
+            "for step in STEPS:\n            step(1)",
+            "each(x, go)",
+            "hold(go)",
+            "Step(go).run(1)",
+            "Step(function=go).work()",
+        )
+    },
+    **{
+        f"uses an engine of the module through {way}": (
+            f"{made}\ndef go(n{given}):\n    with {used} as other:\n        other.scalar(1)\n{TASK}        go(1)\n",
+            "CV042",
+            f"it calls `app.tasks.go`, which uses `app.tasks.{name}`",
+        )
+        for way, name, made, given, used in (
+            ("a default", "shared", f"shared = {SHARED}", ", engine=shared", "create_session(engine)"),
+            ("a default by name", "shared", f"shared = {SHARED}", ", *, engine=shared", "engine.connect()"),
+            ("a dictionary", "KEPT", f"KEPT = {{'a': {SHARED}}}", "", "create_session(KEPT['a'])"),
+            ("a dictionary in another", "KEPT", f"KEPT = {{'a': {{'b': {SHARED}}}}}", "", "KEPT['a']['b'].connect()"),
+            ("a comprehension", "KEPT", f"KEPT = {{n: {SHARED} for n in 'ab'}}", "", "create_session(KEPT[n])"),
+            ("a call of dict", "KEPT", f"KEPT = dict(a={SHARED})", "", "create_session(KEPT['a'])"),
+            ("a list", "KEPT", f"shared = {SHARED}\nKEPT = [shared]", "", "create_session(KEPT[0])"),
+            ("a table of objects", "KEPT", f"{HUB}KEPT = {{'a': Hub()}}", "", "KEPT['a'].load()"),
         )
     },
     "calls a function that makes an object with such a default": (
@@ -1595,6 +1652,21 @@ def test_async_code_that_calls_a_task(tmp_path: Path) -> None:
     assert _converted(tmp_path).entries == [entry]
 
 
+def test_async_code_that_gives_a_task_away(tmp_path: Path) -> None:
+    """It has an entry when it calls the task from a table, or gives it to what calls it; what sends it needs none."""
+    api = (
+        "from fastapi import APIRouter\nfrom app.tasks import TASKS, t\nrouter = APIRouter()\n"
+        "def enqueue(task, *args):\n    return task.delay(*args)\n"
+        "def later(task, *args):\n    return lambda: task.apply_async(args)\n"
+        "def call(task, *args):\n    return task(*args)\n"
+        "@router.get('/1')\ndef sent():\n    enqueue(t, 1)\n    later(t, 1)\n    TASKS['t'].delay(1)\n"
+        "@router.get('/2')\ndef kept():\n    TASKS['t'](1)\n@router.get('/3')\ndef given():\n    call(t, 1)\n"
+    )
+    [entry] = _convert(tmp_path, f"{TASK}TASKS = {{'t': t}}\n", api=api).entries
+    assert (entry.code, entry.line) == ("CV042", api[: api.index("    TASKS['t'](1)")].count("\n") + 1)
+    assert entry.message.endswith("in `app.api.kept` and `app.api.given`")
+
+
 EAGER = (
     "queue.conf.task_always_eager = True",
     "queue.conf.update(task_always_eager=x)",
@@ -1645,6 +1717,23 @@ CALLS = {
         f"from celery import chain\n{TASK}        u.delay(1)\n        t.apply_async((1,))\n        t.s(1).delay()\n"
         "        later = chain(t.s(1), u.s())\n        later()\n        later.apply_async()\n        t.s(1)\n"
         "@queue.task\ndef u(x): ...\n"
+    ),
+    **{
+        f"a task that a function of the project sends: {body}": (
+            f"def send(task, *args):\n    {body}\ndef send_all(*tasks):\n    for one in tasks:\n        one.delay(1)\n"
+            f"{TASK}        send(u, x)\n        send_all(u, t)\n        TASKS['u'].delay(1)\n"
+            "@queue.task\ndef u(x): ...\n@queue.task\ndef v(x):\n"
+            f"{PLAIN_BODY}        send(t, x)\n        TASKS['t'].delay(1)\nTASKS = {{'t': t, 'u': u}}\n"
+        )
+        for body in ("return task.delay(*args)", "log(lambda: task.apply_async(args))", "return log(task.name)")
+    },
+    "a function that is given to one that only reads its name": (
+        f"import asyncio\ndef go():\n    asyncio.run(log())\ndef name(function):\n    return function.__name__\n"
+        f"{TASK}        log(name(go))\n"
+    ),
+    "a parameter that has the name of an engine of the module": (
+        f"engine = create_engine(make_settings())\nSIZES = {{'a': 1, 'b': [log(engine)]}}\n"
+        f"def go(engine, size=SIZES):\n    log(engine)\n{TASK}        go(1)\n"
     ),
     "what looks like running a signature": (
         f"{TASK}        frame = log(t.delay(1))\n        frame.apply(log)\n        log.run(t)\n"

@@ -9,6 +9,7 @@ docstring, so what sends it does not change.
 from __future__ import annotations
 
 import re
+from dataclasses import astuple
 from typing import TYPE_CHECKING, cast
 
 import libcst
@@ -328,10 +329,11 @@ def _called_from_loops(analysis: Analysis, starting: Collection[str]) -> Iterato
     facts = analysis.facts
     running = analysis.in_event_loop | analysis.in_async_code
     calls: dict[str, list[CallEdge]] = {}
-    for edge in runs_in_place(facts.symbols, facts.graph, starting):
+    for edge in runs_in_place(facts.symbols, facts.graph, facts.references, starting):
         if edge.callee in starting and edge.caller in running and edge.module not in facts.test_modules:
             calls.setdefault(edge.callee, []).append(edge)
-    for name, edges in calls.items():
+    for name, found in calls.items():
+        edges = sorted(found, key=lambda edge: (edge.module, astuple(edge.span)))
         callers = findings.listed(list(dict.fromkeys(f"`{edge.caller}`" for edge in edges)))
         path, line = facts.symbols.index.modules[edges[0].module].path, edges[0].span.line
         yield entry("CV042", path, line, CALLED.format(name, callers), SEND)
