@@ -716,6 +716,10 @@ OTHERS = "SPECS = [Spec(load)]\nasync def run(ctx):\n    for spec in SPECS:\n   
         "vendor.Client().handler(1)",
         "with vendor.Client() as client, open(text) as file:\n        client.handler(1), file.handler(1)",
         "Holder().client.handler(1)",
+        "given = given or {'a': 1}\n    given.handler(1)",
+        "others = others or ('a',)\n    others.handler(1)",
+        "data = []\n    data = data if text else [1]\n    data.handler(1)",
+        "data = {}\n    more = data or {}\n    data = more or {}\n    data.handler(1)",
     ],
 )
 def test_an_object_that_is_known_to_be_another_one(tmp_path: Path, use: str) -> None:
@@ -730,7 +734,14 @@ def test_an_object_that_is_known_to_be_another_one(tmp_path: Path, use: str) -> 
 
 
 @pytest.mark.parametrize(
-    "use", ["text.handler(1)", "data = {}\n    data = made(data)\n    data.handler(1)", "made().handler(1)"]
+    "use",
+    [
+        "text.handler(1)",
+        "data = {}\n    data = made(data)\n    data.handler(1)",
+        "made().handler(1)",
+        "data = {}\n    data = data or text\n    data.handler(1)",
+        "data = {}\n    more = data or text\n    data = more or {}\n    data.handler(1)",
+    ],
 )
 def test_an_object_that_may_be_one_with_a_function(tmp_path: Path, use: str) -> None:
     """A parameter without a type may be any, and so may what a function of a library gives."""

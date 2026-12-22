@@ -363,22 +363,29 @@ class Tables:
         """Tell whether nothing says what an object is: it is no module or class either."""
         name = self._symbols.resolve(node, scope)
         is_object = name is None or bool(self._symbols.variable_bindings(name))
-        return is_object and self._symbols.type_of(node, scope) is None and not self._is_foreign(node, scope)
+        return is_object and self._symbols.type_of(node, scope) is None and not self._is_foreign(node, scope, set())
 
-    def _is_foreign(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+    def _is_foreign(self, node: libcst.BaseExpression, scope: Scope, seen: set[object]) -> bool:
         """
         Tell whether an expression certainly gives no object of the project.
 
         That is so for a container, text or number that is written out, for what a class of a library makes, and for a
         variable that has nothing else. A class is known by its name, which begins with a capital letter.
+
+        A variable may be made of itself, as in ``rows = rows or []``: what is in ``seen`` is being asked already, and
+        its other values decide.
         """
+        if (node, scope) in seen:
+            return True
+        seen.add((node, scope))
         if isinstance(node, libcst.IfExp | libcst.BooleanOperation):
             sides = (node.body, node.orelse) if isinstance(node, libcst.IfExp) else (node.left, node.right)
-            return all(self._is_foreign(side, scope) for side in sides)
+            return all(self._is_foreign(side, scope, seen) for side in sides)
         if isinstance(node, libcst.Name):
             bindings = self._symbols.variable_bindings(self._symbols.resolve(node, scope))
             bindings = bindings or self._symbols.possible_bindings(node.value, scope)[1]
-            return bool(bindings) and not self._code.is_bound(node) and all(map(self._binds_foreign, bindings))
+            is_variable = bool(bindings) and not self._code.is_bound(node)
+            return is_variable and all(self._binds_foreign(binding, seen) for binding in bindings)
         if not isinstance(node, libcst.Call):
             return isinstance(node, WRITTEN_OUT)
         name = self._symbols.resolve(without_subscript(node.func), scope) or ""
@@ -386,12 +393,12 @@ class Tables:
         is_outside = module.partition(".")[0] not in self._packages
         return name in names.MAKES_NO_OBJECT or (bool(module) and is_outside and last[:1].isupper())
 
-    def _binds_foreign(self, binding: Binding) -> bool:
+    def _binds_foreign(self, binding: Binding, seen: set[object]) -> bool:
         match binding:
             case Assigned(value=value, scope=scope):
-                return value is not None and self._is_foreign(value, scope)
+                return value is not None and self._is_foreign(value, scope, seen)
             case Entered(context=context, scope=scope):
-                return self._is_foreign(context, scope)
+                return self._is_foreign(context, scope, seen)
             case Received(function=function, position=position):
                 return function.parameters[position][0].startswith("var_")
         return False

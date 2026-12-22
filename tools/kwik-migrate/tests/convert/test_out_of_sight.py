@@ -93,6 +93,7 @@ def test_a_function_that_may_be_given_an_async_session(tmp_path: Path, source: s
         f"{PUT}T = {{'a': put}}\n",
         f"{SERVICE}def main(svc):\n    svc.put(Session(eng), 1)\n",
         f"{SERVICE}{GO.format('made().get(session)')}",
+        f"{SERVICE}def go(**options):\n    options = options or {{'a': 1}}\n    return options.put('a')\n",
         (
             f"import vendor\n{SERVICE}def go(client: vendor.Client, session: Session):\n    client.put(session, 1)\n"
             f"{GO.format('go(made(), session)')}"
