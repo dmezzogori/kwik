@@ -27,6 +27,7 @@ from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, is_in_tests
 from kwik_migrate.convert.scopes import LOCALS, parameters_of
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.tasks import classify_tasks, find_tasks
+from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, find_uses, given_to
 from kwik_migrate.convert.values import State
 
@@ -126,25 +127,31 @@ class Facts:
         """The functions that never get an async session, whoever calls them."""
         self.outside = self.apart | self.kept.keys()
         """Those, and the sync roots: none of them counts as run in the event loop."""
+        self.loop_starts = sorted((roots.async_roots.keys() | self.split_tasks) - self.outside)
+        self.called = self.calls_that(lambda edge: edge.caller not in with_sync_session or self.passes_parameter(edge))
+        """What each function calls, in whatever way; what SQLAlchemy calls only counts with the session it is given."""
+        self.pinned, self.failing, self.shares = self._sync_side(with_sync_session)
         self.idle = {
             name: found
             for name in self.wrapped
-            if name not in self.outside and name not in self.sync_only and name not in self.asynchronous
+            if name not in self.asynchronous
+            if all(own_stay(self, member, self.pinned) is None for member in self.families.of(name))
             if (found := frozenset(self.uses.decorators.of(symbols.functions[name]).idle))
         }
         """For each function that may be converted, the variants of its wrappers that do not run once it is."""
-        self.loop_starts = sorted((roots.async_roots.keys() | self.split_tasks) - self.outside)
         self.leads_to = self.calls_that(self.in_loop, with_idle=False)
         """What each function calls that runs in the event loop, or in a thread it waits for, when it does."""
         self.leads_directly_to = self.calls_that(lambda _: True, with_threads=False, with_idle=False)
         """What each function calls in its own thread, whatever it passes."""
-        self.called = self.calls_that(lambda edge: edge.caller not in with_sync_session or self.passes_parameter(edge))
-        """What each function calls, in whatever way; what SQLAlchemy calls only counts with the session it is given."""
-        self.pinned, self.failing, self.shares = self._sync_side(with_sync_session)
 
         self._sort_uses()
-        self.needed_by_idle = frozenset(name for name in self.idle if self._idle_awaits(name))
-        """The functions with a sync variant that would await: they are converted, for the async one to run."""
+        self.needed_by_wrappers = frozenset(
+            name for name in self.wrapped if (name in self.idle and self._idle_awaits(name)) or self._given_awaits(name)
+        )
+        """
+        The functions to convert because of a wrapper: of a sync variant that would await, for the async one to run, or
+        of one that awaits what it gives to the function.
+        """
         self.dependents: dict[CallSite, list[CallSite]] = {}
         for site, factory in self.uses.factories.items():
             for need in factory.needs:
@@ -247,6 +254,17 @@ class Facts:
         uses = {use.holder for use in self.uses.uses if use.kind != "project" and use.place != "run_sync"}
         reached = nearest({name: name for name in self.idle[function]}, self.called, without={function})
         return not (uses | self.forced).isdisjoint(reached)
+
+    def _given_awaits(self, function: str) -> bool:
+        """Tell whether a wrapper uses, as a session, a parameter that only the function says to be one."""
+        info = self.symbols.functions[function]
+        reader = UntypedReader(self.symbols, self.graph, self.uses, frozenset())
+        return any(
+            use.code.caller == around.wrapper.name
+            for around in self.uses.decorators.of(info).around
+            if around.wrapper is not None and (given := given_to_wrapper(around.wrapper, around.calls, info))
+            for use in reader.read((), [(around.wrapper, given)])
+        )
 
     def awaiting(self, holder: str) -> Sequence[str]:
         """Return what is converted when code in ``holder`` awaits: for a wrapper, what it is around."""
@@ -585,7 +603,7 @@ def _convert(
             if name in facts.asynchronous:
                 pending.append((name, inside))
             needs = [one for holder in own(name) for one in facts.session_needs.get(holder, ())]
-            if name in facts.needed_by_idle or any(one.isdisjoint(failed) for one in needs):
+            if name in facts.needed_by_wrappers or any(one.isdisjoint(failed) for one in needs):
                 pending.append((name, converted))
         else:
             pending += [(callee, inside) for callee in facts.leads_directly_to.get(name, ())]

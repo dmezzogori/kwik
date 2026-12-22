@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.decorators import Around
     from kwik_migrate.convert.fixpoint import Solution
     from kwik_migrate.convert.manifest import Manifest
+    from kwik_migrate.convert.origins import Given
     from kwik_migrate.convert.roots import Roots
     from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
@@ -276,6 +277,9 @@ class _Outcome:
         self.split = self._find_split()
         self.demanded, needed = self._find_demanded()
         self.rewritten = self._find_rewritten(needed)
+        self.stale: set[CallSite] = set()
+        """The factories that stay sync, and that a caller gives an engine or session which becomes async."""
+        self._rewrite_stale()
         self.sharing = {
             name: min(places, key=lambda place: place.site)
             for name, found in facts.shares.items()
@@ -382,6 +386,17 @@ class _Outcome:
                 pending += [other for other in self.facts.dependents.get(site, ()) if other not in self.final.failed]
         return frozenset(found)
 
+    def _rewrite_stale(self) -> None:
+        """Add the factories that are given what becomes async by a caller, where that is all their function makes."""
+        while True:
+            reader = self._reader()
+            reader.read(*self._untyped_starts())
+            more = {site for site in reader.stale if site in self.facts.makers and site not in self.final.failed}
+            if not more:
+                self.stale = reader.stale
+                return
+            self.rewritten = self._find_rewritten({*self.rewritten, *more})
+
     def factories(self, *, of_maker: bool) -> dict[CallSite, str]:
         """Return the rewritten factories, or the calls of a session factory, which only its own rewrite changes."""
         found = {site: self.facts.uses.factories[site].name for site in sorted(self.rewritten)}
@@ -406,7 +421,9 @@ class _Outcome:
                 self._block_shared(factory, facts.failing[site])
             elif is_cause:
                 self._block(factory.code, factory.name, site, detail=findings.SESSION_FOR.format(self.demanded[site]))
-            elif not factory.needs.isdisjoint(self.rewritten):
+            elif not factory.needs.isdisjoint(self.rewritten) or (
+                site in self.stale and factory.code.caller not in facts.pinned
+            ):  # in a pinned function, what gives it the engine is at fault
                 self._block(factory.code, factory.name, site, detail=findings.GIVEN_ASYNC)
         self.causes = {site: item for (site, _), item in self.blocked.items()}
 
@@ -493,7 +510,10 @@ class _Outcome:
         """
         passed = self.facts.uses.passes.get(code.node, frozenset())
         is_inside = self._runs_async(code.owner)
-        return not is_inside and callee in self.facts.reaching and not passed.isdisjoint(self.rewritten)
+        is_used = callee in self.facts.reaching or any(
+            self.facts.uses.factories[site].code.caller == callee for site in self.stale
+        )
+        return not is_inside and is_used and not passed.isdisjoint(self.rewritten)
 
     def _leave(self, use: Use) -> None:
         """Record a use of a session that stays sync, when async code would have had an async one."""
@@ -528,7 +548,7 @@ class _Outcome:
             fix = findings.AWAIT_IN_TEST
         self._record(Blocked(site, target, code.caller, found, detail or reason, within=within, fix=fix), key)
 
-    def _finding(  # noqa: C901, PLR0911
+    def _finding(  # noqa: C901, PLR0911, PLR0912
         self, owner: FunctionInfo | ClassInfo | None, holder: str, use: Use | None, *, module: str
     ) -> tuple[str | None, str, Key]:
         """Return the code, the reason and the key of the finding for a coroutine in the code of ``holder``."""
@@ -544,6 +564,9 @@ class _Outcome:
         if use is not None and use.place != "body":
             code = "CV034" if use.consumer is not None else "CV030"
             return code, findings.PLACES[use.place], ("", holder)
+        around = next((name for name in facts.around.get(holder, ()) if name in self.split), None)
+        if around is not None:
+            return "CV020", findings.PINNED.format(self.split[around][1]), self._family_key("CV020", around)
         own = own_stay(facts, holder, facts.pinned) if is_function else None
         if own is not None and own.kind == "context":
             return "CV030", own.detail, ("", holder)
@@ -654,16 +677,20 @@ class _Outcome:
         unknown = [f"`{name}`" for name in info.decorators if not is_transparent(name, symbols)]
         return findings.HIDDEN.format(", ".join(unknown)) if unknown else findings.UNPROVEN, findings.AWAIT_HIDDEN
 
-    def place_untyped(self) -> None:
-        """Record what functions await on an async object that only the calls of async code show them to have."""
+    def _reader(self) -> UntypedReader:
+        return UntypedReader(self.facts.symbols, self.facts.graph, self.facts.uses, self.rewritten)
+
+    def _untyped_starts(self) -> tuple[list[Scope], list[tuple[RawFunction, Given]]]:
+        """Return the functions that have async objects, and the wrappers that get those of what they are around."""
         facts = self.facts
-        reader = UntypedReader(facts.symbols, facts.graph, facts.uses, self.rewritten)
         # Code outside the event loop may make a session that becomes async.
         makers = {
             edge.caller
             for edge in facts.graph.edges
             if not facts.uses.passes.get(edge.node, frozenset()).isdisjoint(self.rewritten)
         }
+        # What shares one with async code is reported, and needs one of its own.
+        makers -= facts.shares.keys()
         infos = [i for i in facts.symbols.function_of.values() if i.name in makers or self._runs_async(i)]
         given = [
             (around.wrapper, given_to_wrapper(around.wrapper, around.calls, info))
@@ -672,7 +699,11 @@ class _Outcome:
             for around in facts.uses.decorators.of(info).around
             if around.wrapper is not None
         ]
-        for use in reader.read((info.scope for info in infos), given):
+        return [info.scope for info in infos], given
+
+    def place_untyped(self) -> None:
+        """Record what functions await on an async object that only the calls of async code show them to have."""
+        for use in self._reader().read(*self._untyped_starts()):
             self._block(use.code, use.target, use.site, detail=findings.UNTYPED, fix=findings.ANNOTATE)
 
     def place_wrappers(self) -> None:
@@ -991,7 +1022,8 @@ class _Outcome:
             running=self.final.running,
             converted=self.converted,
             rewritten=self.rewritten,
-            reported={blocked.holder for blocked, _ in self.blocked.values()},
+            # What another place is the cause of is reported there.
+            reported={blocked.holder for blocked, _ in self.blocked.values() if blocked.cause is None},
         )
 
 

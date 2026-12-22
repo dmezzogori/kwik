@@ -46,12 +46,24 @@ class Annotations:
         Take what the conversion does.
 
         ``running`` has the functions that run in the event loop, ``rewritten`` the factories that become async, and
-        ``reported`` the functions, classes and modules with something that is not awaited.
+        ``reported`` the functions, classes and modules with a finding for something that is not awaited.
         """
         self._facts = facts
         self._running = running - facts.pinned.keys()
         self._rewritten = rewritten
         may_await = converted | facts.asynchronous
+        # What is ``async def`` already is not reported where it is used in vain, but was, if it is so since the last
+        # run, which left the function then.
+        named = {ref.holder for ref in facts.graph.references if ref.function in facts.asynchronous}
+        reported = (
+            reported
+            | named
+            | {
+                use.holder
+                for use in facts.uses.uses
+                if use.kind == "project" and use.target in facts.asynchronous and not use.is_done and use.runner is None
+            }
+        )
         left = {name for holder in reported for name in _enclosing(holder) if name not in may_await}
         self._left = left | facts.excluded | facts.in_task.keys()
 

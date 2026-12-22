@@ -288,7 +288,8 @@ class Decorators:
             if does:
                 stack.around.append(Around(raw, calls, doings=does, below=below))
             plain = plain if is_async[one] else raw
-        stack.idle |= {one.wrapper.name for one in wrappers if one.wrapper is not None and one not in running}
+        idle = [one.wrapper for one in wrappers if not is_async[one] and one not in running]
+        stack.idle |= {raw.name for raw in idle if raw is not None}
         stack.kinds, stack.plain = frozenset(kinds), plain
         return True
 

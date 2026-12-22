@@ -209,13 +209,12 @@ def test_a_wrapper_that_uses_the_session(tmp_path: Path, wrapper: str, use: str,
     for body in ("session.flush()", "return session.info"):
         # Also the function around which it does so is converted: an ``async def`` wrapper needs one.
         a = source_analysis(tmp_path, f"{source}@deco\ndef load(session: Session):\n    {body}\n{ROUTE}load(session)\n")
-        if parameters.startswith("session:") or "flush" in body:
-            assert names(a) == {"load", "route"}
-            assert ("load(session)" in awaited(a), codes(a)) == (True, ["CV022"])
-            [cause] = [item for item in a.blocked if item.cause is None]
-            assert text_at(a, cause.site) == "fn(session, *args)"
-            others = [item for item in a.blocked if item.cause is not None]
-            assert [(text_at(a, item.site), item.code, item.cause) for item in others] == [(use, "CV022", cause.site)]
+        assert names(a) == {"load", "route"}
+        assert ("load(session)" in awaited(a), codes(a)) == (True, ["CV022"])
+        [cause] = [item for item in a.blocked if item.cause is None]
+        assert text_at(a, cause.site) == "fn(session, *args)"
+        others = [item for item in a.blocked if item.cause is not None]
+        assert [(text_at(a, item.site), item.code, item.cause) for item in others] == [(use, "CV022", cause.site)]
 
 
 def test_a_wrapper_of_code_that_stays_sync(tmp_path: Path) -> None:
@@ -287,6 +286,37 @@ def test_the_sync_variant_of_a_pair_does_not_run_around_a_coroutine(tmp_path: Pa
     a = source_analysis(tmp_path, f"{pair}@guard\ndef load(session: Session):\n    return 1\n{ROUTE}load(session)\n")
     assert (names(a), awaited(a)) == ({"load", "route"}, ["session.scalar(2)", "load(session)"])
     assert (blocked(a), a.entries) == ([], ())
+
+
+def test_the_async_variant_of_a_pair_around_a_plain_wrapper(tmp_path: Path) -> None:
+    """It does not run yet, but will once the plain wrapper is corrected, so what it does is awaited."""
+    pair = (
+        "import inspect\ndef guard(fn):\n    if inspect.iscoroutinefunction(fn):\n"
+        "        async def outer(session: Session):\n            session.scalar(2)\n"
+        "            return await fn(session)\n        return outer\n"
+        "    def inner(session: Session):\n        return [fn(session)]\n    return inner\n"
+    )
+    source = f"{pair}{PASSED}@guard\n@deco\ndef load(session: Session):\n    session.flush()\n{ROUTE}load(session)\n"
+    a = source_analysis(tmp_path, source)
+    assert awaited(a) == ["session.scalar(2)", "session.flush()", "load(session)"]
+    assert codes(a) == ["CV022"]
+    # As it does not run, it is no reason to convert the function.
+    a = source_analysis(tmp_path, source.replace("    session.flush()", "    return 1"))
+    assert (a.to_async, codes(a)) == (frozenset(), [])
+
+
+def test_the_sync_variant_of_a_pair_around_a_function_of_both_sides(tmp_path: Path) -> None:
+    """The function has to be split, and so the variant, which runs around it as it is."""
+    pair = (
+        "import inspect\ndef guard(fn):\n    if inspect.iscoroutinefunction(fn):\n"
+        "        async def outer(session: Session):\n            return await fn(session)\n        return outer\n"
+        "    def inner(session: Session):\n        session.scalar(1)\n        return fn(session)\n    return inner\n"
+        "@guard\ndef load(session: Session):\n    return 1\n"
+    )
+    kept = "from app.m import load\ndef report():\n    load(Session(eng))\n"
+    a = source_analysis(tmp_path, f"{pair}{ROUTE}load(session)\n", kept=kept)
+    assert (a.to_async, list(a.split_needed)) == (frozenset(), ["app.m.load"])
+    assert (blocked(a), codes(a)) == ([("session.scalar(1)", "CV020")], ["CV020"])
 
 
 def test_a_decorator_of_the_project_calls_what_is_converted(tmp_path: Path) -> None:

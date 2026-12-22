@@ -352,6 +352,33 @@ def test_sync_code_with_what_becomes_async(tmp_path: Path, use: str) -> None:
     assert "app.m.script" in a.entries[0].message
 
 
+OPENED = "engine = create_engine(1)\ndef opened(e) -> Session:\n    return create_session(e)\n"
+
+
+@pytest.mark.parametrize(
+    ("helpers", "script"),
+    [
+        ("", "opened(engine).flush()"),
+        ("def again(e: sqlalchemy.Engine) -> Session:\n    return opened(e)\n", "again(engine).flush()"),
+    ],
+)
+def test_a_factory_that_gets_its_engine_from_a_caller(tmp_path: Path, helpers: str, script: str) -> None:
+    """It is rewritten with the engine, also when no async code uses the session: it can take no other."""
+    source = f"{OPENED}{helpers}def script():\n    {script}\n{ROUTE}create_session(engine).flush()\n"
+    a = source_analysis(tmp_path, source)
+    assert factories(a) == ["create_engine(1)", "create_session(e)", "create_session(engine)"]
+    assert blocked(a) == [(script, "CV022")]
+    # Where it cannot be, it is reported.
+    a = source_analysis(
+        tmp_path, source.replace("return create_session(e)", "s = create_session(e)\n    s.flush()\n    return s")
+    )
+    assert ("create_session(e)", "CV022") in blocked(a)
+    # The code that stays sync needs an engine of its own, which is one finding.
+    kept = "from app.m import engine, opened\ndef report():\n    opened(engine)\n"
+    a = source_analysis(tmp_path, f"{OPENED}{ROUTE}create_session(engine).flush()\n", kept=kept)
+    assert (codes(a), a.entries[0].path.name) == (["CV020"], "kept.py")
+
+
 # -- the sync side ---------------------------------------------------------------------------------------------
 
 
@@ -1411,6 +1438,15 @@ def test_the_annotations_that_change(tmp_path: Path) -> None:
             ),
             {"route": ("session",)},
         ),
+        # The coroutine that nothing awaits there was one before.
+        (
+            "async def done(s: Session): ...\ndef f(s: Session):\n    return (done(s) for _ in '')\nROUTE f(session)\n",
+            {"done": ("s",), "route": ("session",)},
+        ),
+        (
+            "async def done(s: Session): ...\ndef f(s: Session):\n    return map(done, [s])\nROUTE f(session)\n",
+            {"done": ("s",), "route": ("session",)},
+        ),
         ("def up(c: sqlalchemy.Connection, s: Session): ...\nROUTE up(made(), session)\n", {"route": ("session",)}),
     ],
 )
@@ -1427,6 +1463,14 @@ def test_the_origin_of_each_parameter_decides(
     a = source_analysis(tmp_path, f"{imports}{used}{source}")
     assert {name.removeprefix("app.m."): found for name, found in a.retyped_functions.items()} == expected
     assert a.retyped_attributes == {}
+
+
+def test_the_annotations_of_a_function_whose_session_stays_sync(tmp_path: Path) -> None:
+    """The finding is at the factory of that session, and is not one of the function that uses it."""
+    source = f"def new() -> Session:\n    return create_session(1)\n{ROUTE}return new().scalar(1)\n"
+    a = source_analysis(tmp_path, source, kept="from app.m import new\ndef report():\n    new().flush()\n")
+    assert codes(a) == ["CV020"]
+    assert a.retyped_functions == {"app.m.route": ("session",)}
 
 
 # -- conditions that only some tests would notice ----------------------------------------------------------------

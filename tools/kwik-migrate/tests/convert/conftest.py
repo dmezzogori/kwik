@@ -1,22 +1,25 @@
 """Shared helpers for the convert tests."""
 
+import ast
 import json
 import shutil
 import tempfile
 from dataclasses import astuple
 from pathlib import Path
+from textwrap import dedent
 from typing import override
 
 import libcst
 import pytest
+from kwik_migrate.convert import names
 from kwik_migrate.convert.analysis import Analysis, CallSite, analyse
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
-from kwik_migrate.convert.resolve import Resolved, Unresolved, resolve_call
+from kwik_migrate.convert.resolve import Resolved, Unresolved, resolve_call, run_sync_callback
 from kwik_migrate.convert.roots import Roots, find_roots
+from kwik_migrate.convert.sites import Site
 from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
-from kwik_migrate.convert.untyped import awaitable_name
-from kwik_migrate.convert.values import State
+from kwik_migrate.convert.values import State, Value
 from kwik_migrate.index import ProjectIndex
 
 from tests.conftest import write
@@ -147,14 +150,27 @@ def analyse_backwards(path: Path) -> Analysis:
     return analyse_(path, SymbolIndex.build(index, symbols.manifest, tests_path=tests_path))
 
 
+def _place(symbols: SymbolIndex, site: Site[libcst.CSTNode]) -> CallSite:
+    return CallSite(site.module, *astuple(symbols.span_of(site.module, site.node)))
+
+
+def _factories_of(symbols: SymbolIndex, value: Value) -> set[CallSite]:
+    """Return the places of the factories of kwik that a value comes from."""
+    return {CallSite(item.module, *astuple(item.span)) for item in symbols.origins.conditions_of(value)}
+
+
 def check_invariants(a: Analysis) -> None:
-    """Assert what the rewrite relies on, from the source and the resolver, and not from the facts of the analysis."""
+    """
+    Assert what the rewrite relies on, from the source and not from the facts of the analysis.
+
+    It trusts what the analysis is built on, which has tests of its own: the places of the calls (``graph.code``), the
+    names (``symbols``), ``resolve_call``, and the origins of a value with the factories it needs. It takes nothing
+    from ``uses``, ``decorators``, ``untyped`` or ``fixpoint``: the factories, the lambdas of ``run_sync``, the methods
+    that are awaited and what a wrapper does are found again here. Which variant of a decorator runs in a stack of them
+    is not: the random projects, which are run, show that.
+    """
     symbols, graph = a.facts.symbols, a.facts.graph
-    places = {
-        CallSite(site.module, *astuple(symbols.span_of(site.module, site.node))): site
-        for site in (*graph.code.calls, *graph.code.entered)
-        if site.anchor is site.node
-    }
+    places = {_place(symbols, s): s for s in (*graph.code.calls, *graph.code.entered) if s.anchor is s.node}
     # What awaits is in the body of a function that is or becomes async, and not awaited already.
     for table in (a.await_sites, a.enter_sites, a.loop_sites):
         for place in table:
@@ -179,7 +195,7 @@ def check_invariants(a: Analysis) -> None:
         )
         if site.is_quoted or not isinstance(found, Resolved):
             continue
-        place = CallSite(site.module, *astuple(symbols.span_of(site.module, site.node)))
+        place = _place(symbols, site)
         is_kwik = found.kind == "kwik" and symbols.manifest.is_coroutine(found.target)
         if is_kwik or (found.kind == "project" and found.target in a.to_async):
             tables = (graph.code.awaited & {site.node}, {place} & a.await_sites.keys(), {place} & a.run_sites.keys())
@@ -189,13 +205,15 @@ def check_invariants(a: Analysis) -> None:
             needs = {CallSite(item.module, *astuple(item.span)) for item in found.conditions}
             assert needs <= rewritten, place
     for place in rewritten:
-        assert a.facts.uses.factories[place].needs <= rewritten, place
+        site = places[place]
+        assert _factories_of(symbols, symbols.origins.value(site.node, site.scope)) <= rewritten, place
     _check_origins(a, {*a.await_sites, *a.enter_sites, *a.run_sites, *by_place}, rewritten)
+    _check_decorated(a, {*a.await_sites, *a.run_sites, *by_place})
     # Methods that override each other are converted together.
     for method, others in graph.overrides.items():
         family = [name for name in (method, *others) if not symbols.functions[name].is_async]
         # One in the tests may stay sync, and is reported.
-        left = {name for name in family if a.facts.symbols.functions[name].module.partition(".")[0] == "tests"}
+        left = {name for name in family if symbols.functions[name].module.partition(".")[0] == "tests"}
         assert len({name in a.to_async for name in family if name not in left - a.to_async}) <= 1, family
     # No function that has to be split, or that a library calls, has a second finding for the same reason.
     callers = {item.holder for item in a.blocked if item.code == "CV022" and item.target not in a.split_needed}
@@ -207,18 +225,69 @@ def check_invariants(a: Analysis) -> None:
 def _check_origins(a: Analysis, known: set[CallSite], rewritten: set[CallSite]) -> None:
     """Assert that nothing is silent about a method that is awaited, of an object that comes from an async one."""
     symbols, graph = a.facts.symbols, a.facts.graph
+    owners = {names.SESSION: "AsyncSession", names.ENGINE: "AsyncEngine", names.CONNECTION: "AsyncConnection"}
+    in_run_sync = {
+        node
+        for site in graph.code.calls
+        if (found := run_sync_callback(site.node, module=site.module, function=site.owner, symbols=symbols))
+        if isinstance(node := found.callback, libcst.Lambda)
+    }
     for site in graph.code.calls:
         func = site.node.func
         if site.is_quoted or site.node in graph.code.awaited or not isinstance(func, libcst.Attribute):
             continue
         value = symbols.origins.value(func.value, site.scope)
-        name = awaitable_name(func.attr.value, value.kind, symbols, is_entered=False)
-        if value.state != State.ASYNC or name is None or site.node in a.facts.uses.in_run_sync:
+        # Without a known kind, the object may be any of them.
+        kinds = [owners[value.kind]] if value.kind in owners else [*owners.values()]
+        methods = [symbols.manifest.session_methods.get((kind, func.attr.value)) for kind in kinds]
+        is_awaited = any(method is not None and method.awaitable for method in methods)
+        if value.state != State.ASYNC or not is_awaited or not in_run_sync.isdisjoint(site.within):
             continue
-        needs = a.facts.uses.sites_of(value)
+        needs = _factories_of(symbols, value)
         awaits = isinstance(site.owner, FunctionInfo) and (site.owner.is_async or site.owner.name in a.to_async)
         is_async = (
             needs <= rewritten if needs else site.caller in a.in_event_loop or (awaits and site.caller not in a.pinned)
         )
         if is_async and site.caller not in a.excluded:
-            assert CallSite(site.module, *astuple(symbols.span_of(site.module, site.node))) in known, site.node
+            assert _place(symbols, site) in known, site.node
+
+
+def _check_decorated(a: Analysis, known: set[CallSite]) -> None:
+    """
+    Assert that nothing is silent about a converted function under decorators of the project.
+
+    Each call that can only lead to it is awaited or reported. When one is awaited, each plain wrapper around it gives
+    its result back at once, or is reported, unless the decorator has another one for coroutine functions.
+    """
+    symbols, graph = a.facts.symbols, a.facts.graph
+    reported = {item.holder for item in a.blocked}
+    awaited = set()
+    for site in graph.code.calls:
+        behind = symbols.functions_behind(site.node.func, site.scope)
+        if len(behind) != 1 or behind[0].name not in a.to_async or not behind[0].decorators:
+            continue
+        if site.is_quoted or graph.code.is_bound(site.node.func) or symbols.variable_bindings(behind[0].name):
+            continue
+        assert _place(symbols, site) in known or site.node in graph.code.awaited, site.node
+        if _place(symbols, site) in a.await_sites:
+            awaited.add(behind[0].name)
+    for wrapper in {name for function in awaited for name in graph.wrappers.get(function, ())} - reported:
+        outer = symbols.functions.get(wrapper.rpartition(".<locals>.")[0])
+        code = symbols.index.modules[symbols.functions[wrapper].module].wrapper.module.code_for_node
+        has_other = outer is not None and "iscoroutinefunction" in code(outer.node)
+        is_async = symbols.functions[wrapper].is_async
+        assert is_async or has_other or _gives_back(dedent(code(symbols.functions[wrapper].node))), wrapper
+
+
+def _gives_back(source: str) -> bool:
+    """Tell whether a function ends in ``return f(...)``, or ``x = f(...)`` and ``return x``, after plain statements."""
+    [function] = ast.parse(source).body
+    assert isinstance(function, ast.FunctionDef)
+    *before, last = function.body
+    if isinstance(last, ast.Return) and isinstance(last.value, ast.Name) and before:
+        *before, last = before
+    is_call = isinstance(getattr(last, "value", None), ast.Call)
+    blocks = (ast.With, ast.Try, ast.For, ast.While, ast.Raise, ast.Return)
+    calls = {ast.unparse(node.func) for one in before for node in ast.walk(one) if isinstance(node, ast.Call)}
+    is_plain = not any(isinstance(node, blocks) for one in before for node in ast.walk(one))
+    return is_call and is_plain and calls <= {"kwargs.setdefault", "new.update", "len", "dict"}

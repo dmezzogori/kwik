@@ -99,6 +99,9 @@ class UntypedReader:
             self._entered.setdefault(item.scope, []).append(item)
         self._known = {(use.code.node, use.form) for use in uses.uses}
         self._settled = graph.code.awaited
+        self._factories = {factory.code.node: site for site, factory in uses.factories.items() if site not in rewritten}
+        self.stale: set[CallSite] = set()
+        """The factories that are not rewritten and make something of an async object, among those in what is read."""
 
     def read(self, starts: Iterable[Scope], given: Iterable[tuple[RawFunction, Given]] = ()) -> list[UntypedUse]:
         """
@@ -151,8 +154,13 @@ class UntypedReader:
             return PLAIN
         return replace(value, conditions=frozenset(), given=inner)
 
-    def _uses_in(self, scope: Scope, given: Given) -> Iterator[UntypedUse]:
+    def _uses_in(self, scope: Scope, given: Given) -> Iterator[UntypedUse]:  # noqa: C901
         for site in self._calls.get(scope, ()):
+            # A call of a factory is replaced, so what kwik does in its own is of no matter.
+            if site.node in self._factories and scope.name not in names.FACTORY_RESULTS:
+                values = (self._symbols.origins.value_for(arg.value, scope, given) for arg in site.node.args)
+                if any(self._bare(value).state == State.ASYNC for value in values):
+                    self.stale.add(self._factories[site.node])
             func = site.node.func
             if not isinstance(func, libcst.Attribute) or (site.node, "await") in self._known:
                 continue
