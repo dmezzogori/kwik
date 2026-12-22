@@ -54,8 +54,9 @@ kept sync by them: such a function that an async root leads to, other than a tes
 whose closures use what both sides give it.
 
 **The next run.** It takes the converted project as it is, so it changes nothing: what is ``async def`` is not
-converted, and what is awaited is done. The annotations need the reports of the run before, which are found again as if
-what is ``async def`` were converted now.
+converted, and what is awaited is done. When the project has changed in between, more code may be converted, and that
+code awaits what an earlier run made ``async def``; such a call alone converts nothing. The annotations need the reports
+of the run before, which are found again as if what is ``async def`` were converted now.
 
 Each use of a coroutine that is not awaited is a ``Blocked`` with the code of the finding that covers it. The entries of
 ``CV011``, ``CV020``, ``CV022``, ``CV026``, ``CV031`` and ``CV054`` are made here; those of the other codes are made
@@ -422,7 +423,9 @@ class _Outcome:
             owner = use.code.owner
             if use.is_untold or use.is_mixed or use.place == "run_sync" or not self._runs_async(owner):
                 continue
-            is_coroutine = use.kind == "kwik" or (use.kind == "project" and use.target in self.converted)
+            is_coroutine = use.kind == "kwik" or (
+                use.kind == "project" and self.facts.gives_coroutine(use, self.converted)
+            )
             sites = use.needs if use.is_of_session else use.passes if is_coroutine else frozenset()
             for site in sites:
                 found[site] = min(use.holder, found.get(site, use.holder))
@@ -566,12 +569,13 @@ class _Outcome:
         if use.kind == "kwik":
             return True
         if use.kind == "project":
-            return use.target in self.converted
+            return self.facts.gives_coroutine(use, self.converted)
         if use.kind == "loop":
             # In a function that is ``async def`` already, it fails today.
             return use.holder in self.final.inside and use.holder not in self.facts.asynchronous
         if use.is_mixed:
-            is_awaited = use.target not in self.facts.symbols.functions or use.target in self.converted
+            is_method = use.target not in self.facts.symbols.functions
+            is_awaited = is_method or self.facts.gives_coroutine(use, self.converted)
             is_async = not use.needs.isdisjoint(self.rewritten) if use.needs else self._is_given_async(use)
             return is_awaited and is_async
         return use.needs <= self.rewritten if use.needs else self._is_given_async(use)

@@ -46,6 +46,9 @@ from tenacity import retry
 from vendor import Hook, clock, stop
 """
 SEEDS = 40
+SEEDS_AGAIN = 15
+LATER = "later"
+"""The module that is written after a project has been converted."""
 CLASSES = ("Base", "Left", "Right")
 BUDGET = 60
 ROUTES = (
@@ -54,7 +57,7 @@ ROUTES = (
     "session: Session = Depends(get_db), old: Session = Depends(get_archive)",
 )
 """The last one has a session of either kind."""
-MODULES = ("engines", "wrap", "two", "one", "three", "api", "script", "kept", "others", "jobs", "checks")
+MODULES = ("engines", "wrap", "two", "one", "three", "api", "script", "kept", "others", "jobs", "checks", LATER)
 """In an order in which they can be run."""
 # Statements of a body: each adds a number to ``t``. {f} is a function, {c} a class, {s} a session in sight.
 STATEMENTS = (
@@ -113,6 +116,20 @@ STATEMENTS = (
     "t += held({s})()",
     "t += named({f}) * 0",
 )
+CALLS = (
+    "t += {s}.execute(1)",
+    "t += {f}({s})",
+    "t += {f}({s})",
+    "t += sum([{f}({s}) for _ in range(2)])",
+    "t += sum({f}({s}) for _ in range(2))",
+    "t += (lambda: {f}({s}))()",
+    "t += {c}({s}).run()",
+    "n1 = {f}({s})\n    t += n1",
+    "n2 = aleaf({s})\n    t += asyncio.run(n2)",
+    "t += asyncio.run(aleaf({s}))",
+    "t += aleaf({s})",
+)
+"""Those of a function that is written after a conversion, which may call what is ``async def`` by then."""
 DEFINITIONS = (("\ndef ", "("), ("\nasync def ", "("), ("\nclass ", ""), ("\n", " = ["), ("\n", " = _"))
 IN_ASYNC = (
     "t += await asyncio.to_thread({f}, {s})",
@@ -924,7 +941,7 @@ def _path(name: str) -> str:
 def rewritten(analysis: Analysis) -> dict[str, str]:
     """Return the sources of a converted project, by module."""
     modules = analysis.facts.symbols.index.modules
-    rewrites = {name: Runnable(analysis, _path(name)) for name in MODULES}
+    rewrites = {name: Runnable(analysis, _path(name)) for name in MODULES if _path(name) in modules}
     return {name: modules[_path(name)].wrapper.module.visit(rewrite).code for name, rewrite in rewrites.items()}
 
 
@@ -942,8 +959,8 @@ def _has_records_of_both_kinds(analysis: Analysis) -> bool:
     )
 
 
-def run(analysis: Analysis) -> None:
-    """Convert a project and run every function of a module that is not only there for the others."""
+def run(analysis: Analysis, module: str | None = None) -> None:
+    """Convert a project and run every function, of one module, or of each that is not only there for the others."""
     symbols = analysis.facts.symbols
     sources = [
         "\n".join(line for line in code.splitlines() if not line.startswith(("from ", "import ")))
@@ -960,6 +977,7 @@ def run(analysis: Analysis) -> None:
             is_helper
             or is_reported
             or is_reached
+            or module not in {None, info.module}
             or (info.class_name is not None and not is_case)
             or "<locals>" in name
         ):
@@ -1011,3 +1029,30 @@ def test_a_random_project(tmp_path: Path, seed: int) -> None:
         run(analysis)
     assert [str(warning.message) for warning in unawaited] == []
     assert_nothing_left(analysis)
+
+
+@pytest.mark.parametrize("seed", range(SEEDS_AGAIN))
+def test_a_random_project_that_goes_on_after_its_conversion(tmp_path: Path, seed: int) -> None:
+    """A function that is written then, as those before it were, awaits what has become a coroutine."""
+    first = analyse_(tmp_path / "one", project(tmp_path / "one", random_project(seed)))
+    # What a function expected of its session then is no matter now.
+    sources = {name: re.sub(r"(?m)^ *expect\(.*\n", "", source) for name, source in rewritten(first).items()}
+    functions = first.facts.symbols.functions
+    plain = [name for name in functions if re.fullmatch(r"app\.(one|two|three)\.(f\d|leaf)", name)]
+    called = {name.rpartition(".")[2]: name for name in plain if not functions[name].decorators}
+    rng = random.Random(seed)
+    lines = [rng.choice(CALLS).format(f=rng.choice(sorted(called)), c=rng.choice(CLASSES), s="session") for _ in CALLS]
+    body = "\n    ".join(["t = 0", "t += session.execute(1)", *lines, "return t"])
+    imports = "from app.others import aleaf\nfrom app.two import Base, Left, Right\n"
+    imports += "".join(f"from {name.rpartition('.')[0]} import {short}\n" for short, name in called.items())
+    route = f"router = APIRouter()\n@router.get('/')\ndef later(session: Session):\n    {body}\n"
+    files = {"pyproject.toml": "", f"src/{_path(LATER).replace('.', '/')}.py": f"{HEADER}{imports}{route}"}
+    for name, source in sources.items():
+        files[f"{'' if name == 'checks' else 'src/'}{_path(name).replace('.', '/')}.py"] = source
+    again = analyse_(tmp_path / "two", project(tmp_path / "two", files))
+    check_invariants(again)
+    assert f"app.{LATER}.later" in again.to_async
+    with warnings.catch_warnings(record=True) as unawaited:
+        warnings.simplefilter("always")
+        run(again, f"app.{LATER}")
+    assert [str(warning.message) for warning in unawaited] == []

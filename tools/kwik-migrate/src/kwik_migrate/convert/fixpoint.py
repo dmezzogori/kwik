@@ -232,6 +232,17 @@ class Facts:
         """Tell whether a test gives a sync session to a function of the application."""
         return self.passes_sync(use.code.node) and self.is_for_tests(use.code.module, use.target)
 
+    def gives_coroutine(self, use: Use, converted: Collection[str]) -> bool:
+        """
+        Tell whether a call of a function of the project gives a coroutine once the functions in ``converted`` do.
+
+        One that is ``async def`` already gives one as well, which matters in the code that this run converts: a
+        ``converted`` function, or a task of Celery that is split. An earlier run may have converted what they call.
+        Code that is ``async def`` already is taken as it is, and so are the other tasks, ``in_task``.
+        """
+        is_code_converted = use.holder in converted or use.holder in self.split_tasks
+        return use.target in converted or (is_code_converted and use.target in self.asynchronous)
+
     # -- calls -------------------------------------------------------------------------------------------------
 
     def in_loop(self, edge: CallEdge) -> bool:

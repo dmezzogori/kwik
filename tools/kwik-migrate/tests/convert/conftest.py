@@ -200,7 +200,10 @@ def check_invariants(a: Analysis) -> None:
             continue
         place = _place(symbols, site)
         is_kwik = found.kind == "kwik" and symbols.manifest.is_coroutine(found.target)
-        if is_kwik or (found.kind == "project" and found.target in a.to_async):
+        # What was ``async def`` before gives a coroutine too: code that is converted now did not await it.
+        is_new = site.caller in a.to_async
+        coroutines = a.to_async | (a.facts.asynchronous if is_new else frozenset())
+        if is_kwik or (found.kind == "project" and found.target in coroutines):
             tables = (graph.code.awaited & {site.node}, {place} & a.await_sites.keys(), {place} & a.run_sites.keys())
             assert sum(map(len, tables)) + len(by_place.get(place, [])) == 1, place
         elif place in a.await_sites or place in a.enter_sites:

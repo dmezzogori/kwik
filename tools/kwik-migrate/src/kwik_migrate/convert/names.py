@@ -230,6 +230,8 @@ COROUTINE_CONSUMERS = frozenset(
     )
 )
 """The functions that take a coroutine and run it: what is given to them is not awaited in its place."""
+CONSUMERS_OF_MANY = frozenset({"asyncio.wait", "asyncio.as_completed"})
+"""Those of them that take a list of coroutines, or another container of them, as one argument."""
 COROUTINE_CONSUMER_METHODS = frozenset({"create_task", "run_until_complete"})
 """The methods of event loops and task groups that do the same."""
 

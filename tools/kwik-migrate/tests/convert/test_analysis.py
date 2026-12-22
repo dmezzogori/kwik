@@ -15,7 +15,7 @@ from kwik_migrate.convert.tasks import Task
 from tests.conftest import write
 
 from .conftest import FIXTURES, analyse_, analyse_backwards, check_invariants, last_call, project
-from .rewriting import assert_nothing_left
+from .rewriting import assert_nothing_left, copy_converted
 from .snippets import HEADER, KWIK, LOAD, READ, ROUTE, awaited, blocked, codes, names, source_analysis, text_at
 
 
@@ -199,6 +199,83 @@ def test_code_that_is_async_already(tmp_path: Path) -> None:
     )
     a = source_analysis(tmp_path, source)
     assert (a.to_async, a.await_sites, a.enter_sites, a.blocked, a.entries) == (frozenset(), {}, {}, (), ())
+
+
+ADD = "async def add(session: Session, x=0):\n    session.add(x)\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "sites", "left"),
+    [
+        ("add(session)", ["add(session)"], []),
+        ("return add(session)", ["add(session)"], []),
+        ("K().go()", ["K().go()"], []),
+        ("[add(session, x) for x in 'ab']", ["add(session, x)"], []),
+        # An ``await`` stands where one is allowed, and not on what something else runs or awaits.
+        ("return lambda: add(session)", [], [("add(session)", "CV030")]),
+        ("list(add(session, x) for x in 'ab')", [], [("add(session, x)", "CV034")]),
+        ("asyncio.create_task(add(session))", [], []),
+        ("job = add(session)\n    asyncio.ensure_future(job)", [], []),
+        ("jobs = [add(session)]\n    jobs.append(add(session, 1))\n    asyncio.gather(*jobs)", [], []),
+        ("job = add(session)\n    async def later():\n        await job\n    return later", [], []),
+        ("job = add(session)\n    asyncio.run(job)\n    job = add(session, 1)\n    asyncio.run(job)", [], []),
+        ("jobs = [add(session)]\n    for job in asyncio.as_completed(jobs):\n        asyncio.run(job)", [], []),
+        ("jobs = [add(session)]\n    for job in jobs:\n        asyncio.create_task(job)", [], []),
+        # A name with several values may have a result where it is used for something else.
+        (
+            "job = add(session)\n    made(job)\n    job = add(session, 1)\n    asyncio.gather(job)",
+            ["add(session)", "add(session, 1)"],
+            [],
+        ),
+        ("asyncio.gather(*many())", ["many()"], []),
+        ("jobs = many()\n    asyncio.gather(*jobs)", ["many()"], []),
+        ("rows(session)", [], [("rows(session)", "CV022")]),
+    ],
+)
+def test_a_call_of_what_is_async_already(
+    tmp_path: Path, body: str, sites: list[str], left: list[tuple[str, str]]
+) -> None:
+    """An earlier run may have converted it: a function that is converted now awaits it like one of this run."""
+    source = f"{ADD}async def rows(s: Session):\n    yield 1\nclass K:\n    async def go(self): ...\n"
+    source += "async def many(): ...\n"
+    a = source_analysis(tmp_path, f"{source}{ROUTE}session.flush()\n    {body}\n")
+    assert (names(a), awaited(a), blocked(a)) == ({"route"}, ["session.flush()", *sites], left)
+    # Such a call alone converts nothing, and code that is a coroutine already is as its author wants it.
+    a = source_analysis(tmp_path, f"{source}{ROUTE}{body}\n")
+    assert (names(a), awaited(a), blocked(a)) == (set(), [], [])
+    a = source_analysis(tmp_path, f"{source}async def f(session: Session):\n    await session.flush()\n    {body}\n")
+    assert (names(a), awaited(a), blocked(a)) == (set(), [], [])
+
+
+def test_the_session_of_a_call_of_what_is_async_already(tmp_path: Path) -> None:
+    """The factory of a session that only such a call uses is rewritten, as for a function that is converted."""
+    source = f"engine = create_engine(1)\n{ADD}{ROUTE}session.flush()\n    s = create_session(engine)\n    add(s)\n"
+    a = source_analysis(tmp_path, source)
+    assert [text_at(a, site) for site in a.factory_sites] == ["create_engine(1)", "create_session(engine)"]
+    a = source_analysis(tmp_path, f"{ADD}{ROUTE}session.flush()\n    add(session if made() else Session(eng))\n")
+    assert blocked(a) == [("session if made() else Session(eng)", "CV022")]
+
+
+def test_a_coroutine_that_a_variable_holds(tmp_path: Path) -> None:
+    """Async code that awaits it later is right as it is, once the function is a coroutine or the session async."""
+    for held in ("load()", "session.scalar(1)"):
+        source = f"{LOAD}async def f(session: Session):\n    job = {held}\n    other = load()\n    return await job\n"
+        a = source_analysis(tmp_path, source)
+        assert (awaited(a), a.blocked) == ([KWIK, "load()"], ())
+
+
+def test_a_function_that_is_added_after_a_conversion(tmp_path: Path) -> None:
+    """Its calls of what the first run converted are awaited in the second one."""
+    first = source_analysis(tmp_path / "one", f"{READ}{ROUTE}read(session)\n")
+    root = copy_converted(first, tmp_path / "two")
+    path = root / "src/app/m.py"
+    later = "@router.get('/later')\ndef later(session: Session):\n    session.flush()\n    return read(session)\n"
+    path.write_text(f"{path.read_text()}{later}")
+    a = analyse_(root)
+    check_invariants(a)
+    assert_nothing_left(a)
+    assert (names(first), names(a)) == ({"read", "route"}, {"later"})
+    assert (awaited(a), a.blocked) == (["session.flush()", "read(session)"], ())
 
 
 # -- sessions --------------------------------------------------------------------------------------------------
@@ -745,6 +822,13 @@ def test_a_task_of_a_supported_shape(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert "app.m.store" not in a.to_async
     assert awaited(a) == [KWIK, "s.flush()"]
     assert len(a.factory_sites) == len(("create_session", "create_engine"))
+    # Also what an earlier run converted, as it does before there is a runner for the tasks.
+    source = ADD.replace("def add", "def note") + TASKS.replace("s.flush()\n", "s.flush()\n        note(s)\n")
+    a = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": HEADER + source}))
+    assert awaited(a) == [KWIK, "s.flush()", "note(s)"]
+    monkeypatch.setattr(tasks, "SHAPES", ())
+    a = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": HEADER + source}))
+    assert (awaited(a), codes(a)) == ([KWIK], [])
 
 
 # -- fixtures --------------------------------------------------------------------------------------------------

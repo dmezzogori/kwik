@@ -30,7 +30,7 @@ from kwik_migrate.convert.resolve import (
     resolve_on_session,
     run_sync_callback,
 )
-from kwik_migrate.convert.scopes import LOCALS, Assigned, Entered, Received
+from kwik_migrate.convert.scopes import LOCALS, Assigned, Derived, Entered, Received, bound_names
 from kwik_migrate.convert.sites import Site
 from kwik_migrate.convert.values import Handed as GivenByCallers
 from kwik_migrate.convert.values import Site as FactorySite
@@ -61,6 +61,8 @@ KINDS_OF_PARTS: dict[State, Literal["sync", "async", "either"]] = {
     State.ASYNC: "async",
     State.DOUBT: "either",
 }
+AWAITED_LATER = "await"
+"""Stands for what runs a coroutine that a variable holds, when that is an ``await`` of the variable."""
 SYNC_SESSION_CONTEXTS = frozenset(name for name, cls in names.SESSION_CONTEXTS.items() if cls == names.SESSION)
 
 
@@ -110,7 +112,7 @@ class Use:
     is_mixed: bool = False
     """One source of the object is certainly sync, and others become async. It may also be passed to ``target``."""
     runner: str | None = None
-    """The function that is given the coroutine and runs it."""
+    """The function that is given the coroutine and runs it, or ``AWAITED_LATER``."""
     fix: str | None = None
     """What to write instead, when it is made of the code itself."""
 
@@ -184,7 +186,7 @@ class Uses:
     """The calls that are made elsewhere of the functions that are passed on, when their arguments are known."""
     decorators: Decorators
     run_by: Mapping[libcst.CSTNode, str]
-    """What runs the coroutine of a call it is given, by the call."""
+    """What runs the coroutine of a call it is given, by the call; a variable may hold it in between."""
     symbols: SymbolIndex = field(repr=False)
 
     def sites_of(self, value: Value) -> frozenset[CallSite]:
@@ -252,6 +254,8 @@ class _Finder:
         self._calls = {site.node: site for site in graph.code.calls if not site.is_quoted}
         self._entered = {site.node for site in graph.code.entered}
         self._readers: dict[libcst.CSTNode, str] = {}
+        self._given: dict[libcst.Name, tuple[Scope, str, bool]] = {}
+        """The variables that are awaited, or given to what runs a coroutine or many, with where and with what does."""
         self._callbacks: set[libcst.CSTNode] = set()
         self._known: frozenset[CallSite] = frozenset()
         self._factory_calls: dict[CallSite, FactorySite] = {}
@@ -260,6 +264,8 @@ class _Finder:
         """Fill the tables."""
         for site in self._calls.values():
             self._read_consumer(site)
+        self._given |= {node: (scope, AWAITED_LATER, False) for node, scope in self._code.awaited_names}
+        self._read_held()
         self.in_run_sync = {node for node, site in self._calls.items() if not self._callbacks.isdisjoint(site.within)}
         for site in self._calls.values():
             self._read_call(site)
@@ -290,8 +296,11 @@ class _Finder:
         method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
         if name in names.COROUTINE_CONSUMERS or method in names.COROUTINE_CONSUMER_METHODS:
             for arg in call.args:
-                for node in _coroutines(arg.value):
+                is_many = arg.star == "*" or name in names.CONSUMERS_OF_MANY
+                for node in _coroutines(arg.value, is_many=arg.star == "*"):
                     self.runners[node] = name or method
+                    if isinstance(node, libcst.Name):
+                        self._given[node] = (site.scope, name or method, is_many)
         is_join = method == "join" and isinstance(call.func, libcst.Attribute)
         if name in names.GENERATOR_CONSUMERS or is_join:
             for arg in call.args:
@@ -300,6 +309,31 @@ class _Finder:
         callback = run_sync_callback(call, module=site.module, function=site.owner, symbols=self._symbols)
         if callback is not None and isinstance(callback.callback, libcst.Lambda):
             self._callbacks.add(callback.callback)
+
+    def _read_held(self) -> None:
+        """
+        Note the coroutines that a variable holds until something awaits or runs it.
+
+        A name with several values holds them when it is used for nothing else: another value may be a result.
+        """
+        pending = list(self._given.items())
+        while pending:
+            node, (scope, runner, is_many) = pending.pop()
+            binder, bindings = self._symbols.possible_bindings(node.value, scope)
+            raw = None if binder is None else self._symbols.raw_functions.get(binder)
+            if binder is None or raw is None:
+                continue
+            if len(bindings) > 1 and not _loads(raw.node.body, node.value) <= self._given.keys():
+                continue
+            values = [(b.value, is_many) for b in bindings if isinstance(b, Assigned) and b.value is not None]
+            values += [(b.source, True) for b in bindings if isinstance(b, Derived)]
+            values += [(b.source, False) for b in binder.added.get(node.value, ()) if is_many]
+            for value, holds_many in values:
+                for one in _coroutines(value, is_many=holds_many):
+                    if isinstance(one, libcst.Name) and one not in self._given:
+                        self._given[one] = (scope, runner, holds_many)
+                        pending.append((one, self._given[one]))
+                    self.runners.setdefault(one, runner)
 
     def _add(  # noqa: PLR0913
         self,
@@ -773,19 +807,55 @@ def given_to(call: libcst.Call) -> list[libcst.BaseExpression]:
     return [*(arg.value for arg in call.args), *receiver]
 
 
-def _coroutines(node: libcst.BaseExpression) -> Iterable[libcst.BaseExpression]:
-    """Yield the expressions that give the coroutines in an argument, one or many."""
+def _coroutines(node: libcst.BaseExpression, *, is_many: bool = False) -> Iterable[libcst.BaseExpression]:
+    """
+    Yield the expressions that give the coroutines in an argument.
+
+    When it is one with many of them, a call in its place gives a list of them and is none itself.
+    """
     match node:
         case libcst.ListComp(elt=elt) | libcst.SetComp(elt=elt) | libcst.GeneratorExp(elt=elt):
             yield from _coroutines(elt)
         case libcst.List(elements=elements) | libcst.Tuple(elements=elements) | libcst.Set(elements=elements):
             for element in elements:
-                yield from _coroutines(element.value)
+                yield from _coroutines(element.value, is_many=isinstance(element, libcst.StarredElement))
         case libcst.IfExp(body=left, orelse=right):
-            yield from _coroutines(left)
-            yield from _coroutines(right)
-        case _:
+            yield from _coroutines(left, is_many=is_many)
+            yield from _coroutines(right, is_many=is_many)
+        case _ if not is_many or isinstance(node, libcst.Name):
             yield node
+
+
+def _loads(code: libcst.CSTNode, name: str) -> set[libcst.Name]:
+    """Return the places where some code reads a variable."""
+    loads = _Loads(name)
+    code.visit(loads)
+    return loads.found
+
+
+class _Loads(libcst.CSTVisitor):
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self.found: set[libcst.Name] = set()
+        self._name = name
+        self._bound: set[libcst.CSTNode] = set()
+
+    def visit_AssignTarget(self, node: libcst.AssignTarget) -> None:
+        self._bound |= {node.target, *bound_names(node.target)}
+
+    def visit_For(self, node: libcst.For) -> None:
+        self._bound |= {node.target, *bound_names(node.target)}
+
+    def visit_Attribute(self, node: libcst.Attribute) -> None:
+        self._bound.add(node.attr)
+
+    def visit_Arg(self, node: libcst.Arg) -> None:
+        if node.keyword is not None:
+            self._bound.add(node.keyword)
+
+    def visit_Name(self, node: libcst.Name) -> None:
+        if node.value == self._name and node not in self._bound:
+            self.found.add(node)
 
 
 def call_in_thread(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> libcst.Call | None:
