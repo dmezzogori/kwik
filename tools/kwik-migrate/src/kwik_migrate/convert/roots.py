@@ -193,7 +193,7 @@ def find_roots(symbols: SymbolIndex, config: Config, manifest: Manifest) -> Root
         if config.matches_async_root(info.name):
             found.add(info.name, CONFIGURED)
         if info.pytest_role is not None and not _is_run_by_unittest(info, bases):
-            _add_test(info, found, is_inside=_is_in_tests(info, symbols, config))
+            _add_test(info, found, is_inside=is_in_tests(info.module, symbols, config))
         if info.is_async:
             found.add(info.name, ALREADY_ASYNC)
     found.unfollowed.update(_tests_with_an_unknown_base(symbols, found, bases))
@@ -215,9 +215,10 @@ def find_roots(symbols: SymbolIndex, config: Config, manifest: Manifest) -> Root
     )
 
 
-def _is_in_tests(info: FunctionInfo, symbols: SymbolIndex, config: Config) -> bool:
+def is_in_tests(module: str, symbols: SymbolIndex, config: Config) -> bool:
+    """Tell whether a module is in the path of the tests."""
     tests = (config.root / config.tests_path).resolve()
-    return symbols.index.modules[info.module].path.is_relative_to(tests)
+    return symbols.index.modules[module].path.is_relative_to(tests)
 
 
 def _is_run_by_unittest(info: FunctionInfo, bases: _Bases) -> bool:
@@ -235,7 +236,7 @@ def _is_run_from_outside(info: FunctionInfo, symbols: SymbolIndex, config: Confi
     cls = info.class_name
     if cls is None or not bases.has_foreign_base(cls):
         return _is_run_by_unittest(info, bases)
-    return bases.is_unittest(cls) or not (_is_of_tests(cls, symbols) and _is_in_tests(info, symbols, config))
+    return bases.is_unittest(cls) or not (_is_of_tests(cls, symbols) and is_in_tests(info.module, symbols, config))
 
 
 def _add_test(info: FunctionInfo, found: _Registrations, *, is_inside: bool) -> None:

@@ -1,0 +1,175 @@
+"""The findings of the analysis: what each entry says, and where it points."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import libcst
+from libcst.metadata import PositionProvider
+
+from kwik_migrate.convert.codes import entry
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping, Sequence
+
+    from kwik_migrate.convert.analysis import Blocked
+    from kwik_migrate.convert.fixpoint import Facts, Stay
+    from kwik_migrate.convert.uses import CallSite
+    from kwik_migrate.report import Entry
+
+MADE_HERE = frozenset({"CV011", "CV020", "CV022", "CV031"})
+"""The codes whose entries are made with the analysis, for what is not awaited."""
+
+EXCLUDED = "in a function that works on a sync connection"
+TASK = "in a task of Celery"
+PLACES = {
+    "lambda": "in a lambda, which cannot await",
+    "generator": "in a generator expression, which would become an async one",
+    "annotation": "in an annotation or type alias, which cannot await",
+    "run_sync": "in a function run by `run_sync`, which cannot await",
+}
+OUTSIDE = "outside any function, where nothing can await"
+NOT_CONVERTED = "in a function that stays sync"
+KEPT = "in a function that the `keep_sync` setting keeps sync"
+PINNED = "in a function kept sync for `{}`"
+FAMILY = "in a method that stays sync with `{}`, {}"
+EXTERNAL = "in a method that a library calls without awaiting it, or in one that such a method overrides"
+ITERATED = "it becomes an async generator, which only `async for` or FastAPI can read"
+MANAGED = "it becomes an async generator, which `contextmanager` cannot use"
+IN_THREAD = "it runs in a thread, where nothing awaits it"
+UNPROVEN = "a call that may lead to a function that becomes a coroutine"
+DECORATED = "its decorator calls it without awaiting it"
+IN_TABLE = "it is named here and not called, and nothing in sight calls it"
+PASSED_ON = "it is named here and not called: what calls it from there must await it"
+UNDER_DECORATOR = "a decorator that is not known calls it, and nothing in sight does"
+SESSION_FOR = "it makes a session that `{}` uses, in a function that stays sync"
+GIVEN_ASYNC = "it is given an engine or a session that becomes async"
+PASSES_ASYNC = "it is given a session that becomes async, and stays sync"
+SHARED_FACTORY = "what it makes is used from `{}`, which runs in the event loop, and from `{}`, which stays sync"
+
+KINDS = {
+    "external": "which a library calls",
+    "sync": "which stays sync for `{}`",
+    "context": "which cannot await: {}",
+    "task": "which is a task of Celery",
+    "excluded": "which works on a sync connection",
+}
+
+RUN_MAIN = "start it with `runner.script(main)`"
+AWAIT_IT = "await it in the event loop, or add the function that calls it to `async_roots`"
+ADD_ROOT = "add it to `async_roots` when what calls it awaits it"
+SPLIT = "split it by hand: an async version for the first and a sync one for the second"
+SPLIT_FACTORY = "make a sync one of its own for the code that stays sync"
+BRIDGE = "run the coroutine through `kwik.bridge`, or keep a sync version of what it needs"
+FOLLOW = "check by hand what it runs, or add that function to `async_roots`"
+MANY = 3
+"""How many targets a message names."""
+
+
+def describe(stay: Stay) -> str:
+    """Return why a function stays sync, as the end of a sentence."""
+    return KINDS[stay.kind].format(stay.detail)
+
+
+def _names(names: Sequence[str]) -> str:
+    unique = list(dict.fromkeys(names))
+    rest = len(unique) - MANY
+    return ", ".join(f"`{name}`" for name in unique[:MANY]) + (f" and {rest} more" if rest > 0 else "")
+
+
+class Findings:
+    """Makes the entries of an analysis."""
+
+    def __init__(self, facts: Facts) -> None:
+        """Make the entries for the project of ``facts``."""
+        self._facts = facts
+
+    def _entry(self, code: str, module: str, line: int, message: str, fix: str) -> Entry:
+        return entry(code, self._facts.symbols.index.modules[module].path, line, message, fix)
+
+    def _at_function(self, code: str, function: str, message: str, fix: str) -> Entry:
+        info = self._facts.symbols.functions[function]
+        return self._entry(code, info.module, info.span.line, message, fix)
+
+    def entry_for(
+        self, key: tuple[str, object], items: Sequence[Blocked], split: Mapping[str, tuple[str, str]]
+    ) -> Entry:
+        """Return the entry that covers ``items``, which all have ``key``; ``split`` has the functions to split."""
+        kind, subject = key
+        if kind == "CV020":
+            return self._split(subject if isinstance(subject, tuple) else (), split)
+        if kind == "external":
+            return self._external(str(subject), items)
+        first = next((item for item in items if item.cause is None), items[0])
+        if kind == "factory":
+            message = f"`{first.target}` stays sync: {first.reason}"
+            return self._entry("CV020", first.site.module, first.site.line, message, SPLIT_FACTORY)
+        if kind == "value":
+            message = f"`{first.target}` becomes a coroutine, and in `{first.holder}` {first.reason}"
+            return self._entry(first.code or "", first.site.module, first.site.line, message, ADD_ROOT)
+        return self._caller(first, items)
+
+    def _split(self, functions: Sequence[str], split: Mapping[str, tuple[str, str]]) -> Entry:
+        names = [name for name in functions if name in split]
+        first, *others = names
+        async_root, sync_root = split[first]
+        is_root = sync_root in self._facts.sync_roots
+        why = "which stays sync" if is_root else "which gives it, or what calls it, a sync session"
+        message = f"`{first}` is reached from `{async_root}`, which is async, and from `{sync_root}`, {why}"
+        if others:
+            message += f"; the same goes for {_names(others)}, which it overrides or is overridden by"
+        return self._at_function("CV020", first, message, SPLIT)
+
+    def _external(self, method: str, items: Sequence[Blocked]) -> Entry:
+        message = f"`{method}` is called by a library, which does not await it, and reaches a coroutine"
+        if items:
+            message += f": {_names([item.target for item in items])}"
+        if others := sorted({item.holder for item in items} - {method}):
+            message += f", in {_names(others)}"
+        return self._at_function("CV031", method, message, BRIDGE)
+
+    def _caller(self, first: Blocked, items: Sequence[Blocked]) -> Entry:
+        targets = _names([item.target for item in items])
+        message = f"`{first.holder}` uses {targets} without awaiting: {first.reason}"
+        others = sorted({item.holder for item in items} - {first.holder})
+        if others:
+            message += f"; also {_names(others)}"
+        is_main = self._is_in_main(first.site)
+        return self._entry("CV022", first.site.module, first.site.line, message, RUN_MAIN if is_main else AWAIT_IT)
+
+    def _is_in_main(self, site: CallSite) -> bool:
+        """Tell whether a place is in the ``if __name__ == "__main__":`` block of its module."""
+        info = self._facts.symbols.index.modules[site.module]
+        for statement in info.wrapper.module.body:
+            if isinstance(statement, libcst.If) and _is_main_test(statement.test):
+                span = info.wrapper.resolve(PositionProvider)[statement]
+                if span.start.line <= site.line <= span.end.line:
+                    return True
+        return False
+
+    def missing_parameters(self) -> Iterator[Entry]:
+        """Yield an entry for each method in the place of one of kwik that lacks a parameter added in 2.0."""
+        for item in self._facts.missing:
+            lacking = _names(item.parameters)
+            message = f"`{item.function}` overrides `{item.overridden}` without {lacking}, which 2.0 passes to it"
+            yield self._at_function("CV026", item.function, message, f"add {lacking} to its parameters")
+
+    def unfollowed(self) -> Iterator[Entry]:
+        """Yield an entry for each registration that did not lead to a function."""
+        for item in self._facts.roots.unfollowed:
+            where = f" in `{item.function}`" if item.function is not None else ""
+            message = f"{item.kind}{where}: {item.problem}"
+            yield self._entry("CV011", item.module, item.span.line, message, FOLLOW)
+
+
+def _is_main_test(test: libcst.BaseExpression) -> bool:
+    match test:
+        case libcst.Comparison(
+            left=left, comparisons=[libcst.ComparisonTarget(operator=libcst.Equal(), comparator=right)]
+        ):
+            sides = (left, right)
+            is_name = any(isinstance(side, libcst.Name) and side.value == "__name__" for side in sides)
+            return is_name and any(
+                isinstance(side, libcst.SimpleString) and side.evaluated_value == "__main__" for side in sides
+            )
+    return False

@@ -31,6 +31,12 @@ CODES: dict[str, CodeSpec] = {
     "CV010": CodeSpec(
         "review", "conversion", "per call", "unresolved receiver; method name of a converted function, signature binds"
     ),
+    "CV011": CodeSpec(
+        "review",
+        "conversion",
+        "per registration",
+        "route, dependency, callback, test or fixture the tool could not follow to its registration",
+    ),
     "CV020": CodeSpec(
         "edit", "conversion", "per function", "reached from an async root and a keep-sync root; split by hand"
     ),

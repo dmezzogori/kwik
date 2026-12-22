@@ -175,3 +175,65 @@ PARTIAL = "functools.partial"
 
 APP_SESSION_FACTORY = ("state", "SessionLocal")
 """The attributes that lead from the FastAPI application to the session factory ``Kwik`` creates."""
+
+ASYNCIO_RUN = "asyncio.run"
+"""Starts an event loop for a coroutine, which fails where one runs already."""
+COROUTINE_CONSUMERS = frozenset(
+    f"asyncio.{name}"
+    for name in (
+        *("run", "gather", "wait", "wait_for", "shield", "create_task", "ensure_future", "as_completed"),
+        "run_coroutine_threadsafe",
+    )
+)
+"""The functions that take a coroutine and run it: what is given to them is not awaited in its place."""
+COROUTINE_CONSUMER_METHODS = frozenset({"create_task", "run_until_complete"})
+"""The methods of event loops and task groups that do the same."""
+
+SYNC_CONSUMERS = frozenset(
+    {
+        *(f"builtins.{name}" for name in ("map", "filter", "sorted", "min", "max", "iter")),
+        *(f"functools.{name}" for name in ("reduce", "cmp_to_key")),
+        *(
+            f"itertools.{name}"
+            for name in ("accumulate", "dropwhile", "filterfalse", "groupby", "starmap", "takewhile")
+        ),
+        *("atexit.register", "signal.signal", "threading.Thread", "threading.Timer", "weakref.finalize"),
+        *("re.sub", "re.subn", "json.dump", "json.dumps", "json.load", "json.loads"),
+        *("collections.defaultdict", "dataclasses.field"),
+    }
+)
+"""The functions that call, without awaiting, a function they are given."""
+SYNC_CONSUMER_PACKAGES = ("sqlalchemy.", "pydantic.")
+"""The libraries that do so in every place that takes a function."""
+SYNC_CONSUMER_METHODS = frozenset(
+    {
+        *("sort", "submit", "run_in_executor", "add_done_callback"),
+        *("call_soon", "call_soon_threadsafe", "call_later", "call_at"),
+    }
+)
+"""The methods of lists, executors, event loops and futures that do so."""
+THREAD_CONSUMERS = frozenset({"threading.Thread", "threading.Timer"})
+"""Those of these functions that call it in another thread."""
+THREAD_CONSUMER_METHODS = frozenset({"submit", "run_in_executor"})
+"""The methods that do."""
+
+EVENT_DECORATOR = "sqlalchemy.event.listens_for"
+EVENT_LISTEN = "sqlalchemy.event.listen"
+CONTEXT_MANAGER = "contextlib.contextmanager"
+
+GENERATOR_CONSUMERS = frozenset(
+    f"builtins.{name}" for name in ("any", "all", "sum", "sorted", "list", "set", "tuple", "min", "max", "dict")
+)
+"""The functions that read an iterable to its end, and cannot read an async one; ``str.join`` is another."""
+
+STORE_PROTOCOL = "kwik.auth.store.AuthSessionStore"
+GET_STORE = "kwik.dependencies.token._get_auth_session_store"
+STORE_OPTION = "auth_session_store"
+STORE_FACTORY_OPTION = "auth_session_store_factory"
+STORE_ARGUMENT = "store"
+STORE_SESSION = "session"
+"""The parameter of the constructor of a store that is a session, whatever its annotation says."""
+
+CELERY = "celery."
+TASK = "task"
+SHARED_TASK = "shared_task"

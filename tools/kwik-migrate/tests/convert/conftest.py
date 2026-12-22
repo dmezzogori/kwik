@@ -3,16 +3,18 @@
 import json
 import shutil
 import tempfile
+from dataclasses import astuple
 from pathlib import Path
 from typing import override
 
 import libcst
 import pytest
+from kwik_migrate.convert.analysis import Analysis, CallSite, analyse
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.resolve import Resolved, Unresolved, resolve_call
 from kwik_migrate.convert.roots import Roots, find_roots
-from kwik_migrate.convert.symbols import SymbolIndex
+from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
 from kwik_migrate.index import ProjectIndex
 
 from tests.conftest import write
@@ -127,3 +129,67 @@ def roots_of(path: Path, symbols: SymbolIndex | None = None) -> Roots:
     """Return the roots of the project at ``path``."""
     symbols = build(path) if symbols is None else symbols
     return find_roots(symbols, Config.load(path), symbols.manifest)
+
+
+def analyse_(path: Path, symbols: SymbolIndex | None = None) -> Analysis:
+    """Return the analysis of the project at ``path``."""
+    symbols = build(path) if symbols is None else symbols
+    return analyse(symbols, roots_of(path, symbols), Config.load(path), symbols.manifest)
+
+
+def analyse_backwards(path: Path) -> Analysis:
+    """Return the analysis of the project at ``path`` when its files are indexed in the reverse order."""
+    symbols = build(path)
+    index = ProjectIndex(dict(reversed(symbols.index.modules.items())), root=symbols.index.root)
+    tests_path = Config.load(path).tests_path
+    return analyse_(path, SymbolIndex.build(index, symbols.manifest, tests_path=tests_path))
+
+
+def check_invariants(a: Analysis) -> None:
+    """Assert what the rewrite relies on, from the source and the resolver, and not from the facts of the analysis."""
+    symbols, graph = a.facts.symbols, a.facts.graph
+    places = {
+        CallSite(site.module, *astuple(symbols.span_of(site.module, site.node))): site
+        for site in (*graph.code.calls, *graph.code.entered)
+        if site.anchor is site.node
+    }
+    # What awaits is in the body of a function that is or becomes async, and not awaited already.
+    for table in (a.await_sites, a.enter_sites, a.loop_sites):
+        for place in table:
+            site = places[place]
+            assert isinstance(site.owner, FunctionInfo), place
+            assert site.owner.is_async or site.owner.name in a.to_async, place
+            assert not any(isinstance(node, libcst.Lambda | libcst.GeneratorExp) for node in site.within), place
+            assert site.node not in graph.code.awaited, place
+    # Each call of a coroutine is awaited, run by something else, or covered by one entry.
+    by_place: dict[CallSite, list[str | None]] = {}
+    for item in a.blocked:
+        by_place.setdefault(item.site, []).append(item.code)
+        assert (item.entry in a.entries) == (item.code in {"CV011", "CV020", "CV022", "CV031"}), item
+        assert item.code is not None or item.holder in {*a.excluded, *a.tasks}, item
+    for site in graph.code.calls:
+        found = resolve_call(
+            site.node, module=site.module, function=site.owner, symbols=symbols, manifest=symbols.manifest
+        )
+        if site.is_quoted or not isinstance(found, Resolved):
+            continue
+        place = CallSite(site.module, *astuple(symbols.span_of(site.module, site.node)))
+        is_kwik = found.kind == "kwik" and symbols.manifest.is_coroutine(found.target)
+        if is_kwik or (found.kind == "project" and found.target in a.to_async):
+            tables = (graph.code.awaited & {site.node}, {place} & a.await_sites.keys(), {place} & a.run_sites.keys())
+            assert sum(map(len, tables)) + len(by_place.get(place, [])) == 1, place
+        elif place in a.await_sites or place in a.enter_sites:
+            # The session of an ``await`` is async: the factories it comes from are rewritten.
+            needs = {CallSite(item.module, *astuple(item.span)) for item in found.conditions}
+            assert needs <= a.factory_sites.keys(), place
+    for place in a.factory_sites:
+        assert a.facts.uses.factories[place].needs <= a.factory_sites.keys(), place
+    # Methods that override each other are converted together.
+    for method, others in graph.overrides.items():
+        family = [name for name in (method, *others) if not symbols.functions[name].is_async]
+        assert len({name in a.to_async for name in family}) <= 1, family
+    # No function that has to be split, or that a library calls, has a second finding for the same reason.
+    callers = {item.holder for item in a.blocked if item.code == "CV022" and item.target not in a.split_needed}
+    assert not callers & a.split_needed.keys()
+    assert a.forced <= a.to_async
+    assert not a.to_async & (a.pinned.keys() | a.sync_only.keys() | a.tasks.keys() | a.excluded)

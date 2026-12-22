@@ -74,6 +74,10 @@ class Code:
     """For each call that is an argument of another one, that other call."""
     bound: set[libcst.CSTNode] = field(default_factory=set)
     """The names in a lambda or comprehension that it binds itself, whatever the scope around it binds them to."""
+    awaited: set[libcst.CSTNode] = field(default_factory=set)
+    """What is awaited, or entered with ``async with``, already."""
+    in_annotations: set[libcst.Call] = field(default_factory=set)
+    """The calls in annotations and type aliases, where Python allows no ``await``."""
     annotations: dict[tuple[libcst.Call, Scope], tuple[libcst.BaseExpression, Scope]] = field(default_factory=dict)
     """
     For a call in ``Annotated`` or in the value of a parameter or field, the type that it annotates.
@@ -125,6 +129,7 @@ class _Collector(libcst.CSTVisitor):
         self.within: tuple[libcst.BaseExpression, ...] = ()
         self.bound: frozenset[str] = frozenset()
         self.is_target = False
+        self.annotation_depth = 0
 
     def _site[Node: libcst.CSTNode](self, node: Node) -> Site[Node]:
         return Site(node, self.module, self.scope, self.owner, self.anchor or node, self.within)
@@ -171,7 +176,17 @@ class _Collector(libcst.CSTVisitor):
     # -- annotations -------------------------------------------------------------------------------------------
 
     def visit_Annotation(self, node: libcst.Annotation) -> None:
+        self.annotation_depth += 1
         self._visit_quoted(node.annotation)
+
+    def leave_Annotation(self, original_node: libcst.Annotation) -> None:  # noqa: ARG002
+        self.annotation_depth -= 1
+
+    def visit_TypeAlias(self, node: libcst.TypeAlias) -> None:  # noqa: ARG002
+        self.annotation_depth += 1
+
+    def leave_TypeAlias(self, original_node: libcst.TypeAlias) -> None:  # noqa: ARG002
+        self.annotation_depth -= 1
 
     def _visit_quoted(self, node: libcst.BaseExpression) -> None:
         """Visit the code in a string that is, or is a part of, an annotation."""
@@ -203,6 +218,8 @@ class _Collector(libcst.CSTVisitor):
     def visit_Call(self, node: libcst.Call) -> None:
         self.called.add(node.func)
         self.code.calls.append(self._site(node))
+        if self.annotation_depth:
+            self.code.in_annotations.add(node)
         for arg in node.args:
             if not arg.star:
                 self._refer(arg.value, "argument", node)
@@ -210,6 +227,13 @@ class _Collector(libcst.CSTVisitor):
     def visit_Attribute(self, node: libcst.Attribute) -> None:
         if node not in self.called and self.anchor is None:
             self.code.reads.append(self._site(node))
+
+    def visit_Await(self, node: libcst.Await) -> None:
+        self.code.awaited.add(node.expression)
+
+    def visit_With(self, node: libcst.With) -> None:
+        if node.asynchronous is not None:
+            self.code.awaited.update(item.item for item in node.items)
 
     def visit_WithItem(self, node: libcst.WithItem) -> None:
         self.code.entered.append(self._site(node.item))

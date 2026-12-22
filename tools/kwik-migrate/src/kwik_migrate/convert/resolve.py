@@ -100,6 +100,15 @@ def resolve_call(
     return Unresolved(None)
 
 
+def resolve_on_session(call: libcst.Call, *, scope: Scope, symbols: SymbolIndex) -> Resolved | None:
+    """
+    Return the target of a call whose receiver is known to be a session, although nothing in its code says so.
+
+    That is so for the object a store of auth sessions gets as ``session``. None when the receiver may be a sync one.
+    """
+    return _on_session(call.func, "AsyncSession", scope, symbols, by_name=True)  # type: ignore[arg-type]
+
+
 @dataclass(frozen=True)
 class RunSync:
     """
@@ -215,7 +224,7 @@ def _is_certain(name: str, symbols: SymbolIndex) -> bool:
         for info in symbols.redefinitions.get(name, (symbols.functions[name],))
         if OVERLOADS.isdisjoint(info.decorators)
     ]
-    if not all(_is_transparent(decorator, symbols) for info in definitions for decorator in info.decorators):
+    if not all(is_transparent(decorator, symbols) for info in definitions for decorator in info.decorators):
         return False
     if len(definitions) == 1:
         return True
@@ -230,7 +239,8 @@ def _is_stub(name: str, symbols: SymbolIndex) -> bool:
     return cls is not None and symbols.is_protocol(cls)
 
 
-def _is_transparent(decorator: str, symbols: SymbolIndex) -> bool:
+def is_transparent(decorator: str, symbols: SymbolIndex) -> bool:
+    """Tell whether a call of a function under ``decorator`` still runs the function itself and gives its result."""
     if decorator in TRANSPARENT_DECORATORS or decorator.startswith(MARKS):
         return True
     # ``@router.get(...)`` registers the function and gives it back.

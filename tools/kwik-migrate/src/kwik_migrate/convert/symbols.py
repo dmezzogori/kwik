@@ -133,6 +133,11 @@ class SymbolIndex(Inference):
         """
         return tuple(self.function_of[raw.scope] for raw in self.definitions_behind(expression, scope))
 
+    def scope_named(self, name: str, module: str) -> Scope:
+        """Return the scope of the function or class ``name``, or that of ``module`` when it is neither."""
+        info = self.functions.get(name) or self.classes.get(name)
+        return self.module_scopes[module] if info is None else info.scope
+
     def span_of(self, module: str, node: libcst.CSTNode) -> Span:
         """Return where a node of an indexed module is."""
         return self._span(node, self.index.modules[module].wrapper.resolve(PositionProvider))

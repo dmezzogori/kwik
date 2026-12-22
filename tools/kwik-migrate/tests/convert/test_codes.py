@@ -9,6 +9,7 @@ LINE = 7
 EXPECTED = {
     "CV001": ("info", "conversion"),
     "CV010": ("review", "conversion"),
+    "CV011": ("review", "conversion"),
     "CV020": ("edit", "conversion"),
     "CV021": ("review", "conversion"),
     "CV022": ("edit", "conversion"),

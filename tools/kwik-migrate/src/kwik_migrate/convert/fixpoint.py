@@ -1,0 +1,448 @@
+"""
+What decides which functions are converted, and the two nested fixpoints that do.
+
+``analysis`` states the rules, why they end and why their result does not depend on an order.
+"""
+
+from __future__ import annotations
+
+from dataclasses import astuple, dataclass
+from typing import TYPE_CHECKING, Literal
+
+import libcst
+
+from kwik_migrate.convert.contexts import (
+    CALLBACK,
+    WITH_SYNC_SESSION,
+    consumer_of,
+    find_excluded,
+    find_sync_only,
+    is_run_in_thread,
+)
+from kwik_migrate.convert.families import Families, find_forced, find_stores, store_sessions
+from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, is_in_tests
+from kwik_migrate.convert.scopes import parameters_of
+from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.tasks import classify_tasks, find_tasks
+from kwik_migrate.convert.uses import CallSite, find_uses, given_to
+from kwik_migrate.convert.values import State
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+
+    from kwik_migrate.convert.calls import CallEdge
+    from kwik_migrate.convert.config import Config
+    from kwik_migrate.convert.manifest import Manifest
+    from kwik_migrate.convert.roots import Roots
+    from kwik_migrate.convert.scopes import Scope
+    from kwik_migrate.convert.symbols import SymbolIndex
+    from kwik_migrate.convert.uses import Factory, Use
+
+StayKind = Literal["external", "context", "sync", "task", "excluded"]
+STAY_KINDS: tuple[StayKind, ...] = ("external", "sync", "context", "task", "excluded")
+"""Why a function stays sync; for a family, the first of them counts."""
+
+
+@dataclass(frozen=True)
+class Stay:
+    """
+    What keeps a function sync.
+
+    ``external``: a library calls it. ``context``: it is a function that cannot await, and ``detail`` says which.
+    ``sync``: it is a sync root or on the side of ``detail``, a sync root or a function that has a sync session.
+    ``task``: a worker of Celery calls it. ``excluded``: it works on a sync connection.
+    """
+
+    kind: StayKind
+    function: str
+    detail: str = ""
+
+
+class Facts:
+    """What is known of a project before it is decided what is converted."""
+
+    def __init__(
+        self, symbols: SymbolIndex, roots: Roots, config: Config, manifest: Manifest, more: Mapping[libcst.Call, str]
+    ) -> None:
+        """Read the project; ``more`` has the targets of calls that their own code does not prove."""
+        graph = roots.graph
+        self.symbols, self.roots, self.config, self.manifest, self.graph = symbols, roots, config, manifest, graph
+        self.more = more
+        self.asynchronous = frozenset(
+            name
+            for name, info in symbols.functions.items()
+            if all(getattr(one, "is_async", False) for one in symbols.redefinitions.get(name, (info,)))
+        )
+        self.test_modules = frozenset(name for name in symbols.module_scopes if is_in_tests(name, symbols, config))
+        self.families = Families.build(graph)
+        self.stores = find_stores(symbols, config, graph)
+        self.forced, self.missing = find_forced(symbols, manifest, self.families, self.stores)
+        self.sync_only = {
+            name: reason for name, reason in find_sync_only(symbols, roots).items() if name not in self.forced
+        }
+        self.excluded = find_excluded(symbols) - self.forced
+        self.uses = find_uses(symbols, graph, store_sessions(symbols, self.stores), more)
+        self.kept = {name: reason for name, reason in roots.sync_roots.items() if name not in self.forced}
+        """The sync roots."""
+        tasks = {name: info for name, info in find_tasks(symbols, graph).items() if name not in self.forced}
+        self.reaching = self._reaching()
+        self.tasks = classify_tasks(tasks, symbols, self.reaching)
+        self.split_tasks = frozenset(name for name, task in self.tasks.items() if task.state == "split")
+
+        with_sync_session = {name for name, reason in self.sync_only.items() if reason in WITH_SYNC_SESSION}
+        self.apart = (self.tasks.keys() - self.split_tasks) | self.excluded | with_sync_session
+        """The functions that never get an async session, whoever calls them."""
+        self.outside = self.apart | self.kept.keys()
+        """Those, and the sync roots: none of them counts as run in the event loop."""
+        self.loop_starts = sorted((roots.async_roots.keys() | self.split_tasks) - self.outside)
+        self.leads_to = self._called(self.in_loop)
+        """What each function calls that runs in the event loop, or in a thread it waits for, when it does."""
+        self.leads_directly_to = self._called(lambda _: True, with_threads=False)
+        """What each function calls in its own thread, whatever it passes."""
+        self.called = self._called(lambda edge: edge.caller not in with_sync_session or self.passes_parameter(edge))
+        """What each function calls, in whatever way; what SQLAlchemy calls only counts with the session it is given."""
+        self.pinned, self.failing = self._sync_side(with_sync_session)
+
+        self._sort_uses()
+        self.dependents: dict[CallSite, list[CallSite]] = {}
+        for site, factory in self.uses.factories.items():
+            for need in factory.needs:
+                self.dependents.setdefault(need, []).append(site)
+        self.makers = {site for site, factory in self.uses.factories.items() if self._only_makes(factory)}
+
+    def _sort_uses(self) -> None:
+        """Fill the tables that say what each function awaits."""
+        self.by_holder: dict[str, list[Use]] = {}
+        self.callers: dict[str, list[str]] = {}
+        self.await_kwik: list[str] = []
+        """The functions, and other code, that call a coroutine of kwik directly in their body."""
+        self.starts_loop: set[str] = set()
+        """The functions that call ``asyncio.run`` directly in their body."""
+        self.session_needs: dict[str, list[frozenset[CallSite]]] = {}
+        for use in self.uses.uses:
+            self.by_holder.setdefault(use.holder, []).append(use)
+            if use.place != "body" or use.is_done or use.runner is not None:
+                continue
+            if use.kind == "session":
+                self.session_needs.setdefault(use.holder, []).append(use.needs)
+            elif use.kind == "project" and not self.symbols.functions[use.target].is_generator:
+                self.callers.setdefault(use.target, []).append(use.holder)
+            elif use.kind == "kwik":
+                self.await_kwik.append(use.holder)
+            elif use.kind == "loop":
+                self.starts_loop.add(use.holder)
+
+    # -- calls -------------------------------------------------------------------------------------------------
+
+    def in_loop(self, edge: CallEdge) -> bool:
+        """Tell whether what is called runs in the event loop, with an async session, when the caller does."""
+        is_sync = edge.node in self.uses.sync_calls or edge.node in self.uses.in_run_sync
+        return edge.kind != "run_sync" and not is_sync
+
+    def passes_parameter(self, edge: CallEdge) -> bool:
+        """
+        Tell whether a call passes a parameter of the lambda or function around it, or is made on one.
+
+        For a function that SQLAlchemy calls, that may be its sync session.
+        """
+        lambdas = [node for node in edge.within if isinstance(node, libcst.Lambda)]
+        if lambdas:
+            own = {param.name.value for _, param in parameters_of(lambdas[-1].params)}
+        elif edge.caller in self.symbols.functions:
+            own = {parameter.name for parameter in self.symbols.functions[edge.caller].parameters}
+        else:
+            return False
+        return isinstance(edge.node, libcst.Call) and any(_starts_from(node, own) for node in given_to(edge.node))
+
+    def _called(self, follow: Callable[[CallEdge], bool], *, with_threads: bool = True) -> dict[str, tuple[str, ...]]:
+        """
+        Return what each function may run: what it calls, what it gives to a function that calls it, and overrides.
+
+        ``reachable_from`` follows calls alone, and functions that are passed on are no calls; ``sorted(key=f)`` is.
+        """
+        found: dict[str, dict[str, None]] = {}
+        for edge in self.graph.edges:
+            if follow(edge) and (with_threads or edge.kind != "thread"):
+                found.setdefault(edge.caller, {})[edge.callee] = None
+        for reference in self.graph.references:
+            if consumer_of(reference, self.symbols) == CALLBACK and (
+                with_threads or not is_run_in_thread(reference, self.symbols)
+            ):
+                found.setdefault(reference.holder, {})[reference.function] = None
+        for table in (self.graph.overrides, self.graph.wrappers):
+            for name, others in table.items():
+                found.setdefault(name, {}).update(dict.fromkeys(others))
+        return {name: tuple(callees) for name, callees in found.items()}
+
+    def _reaching(self) -> frozenset[str]:
+        """Return the functions that lead to the use of a coroutine if everything that can be converted is."""
+        callers: dict[str, list[str]] = {}
+        for caller, callees in self._called(lambda edge: edge.kind != "run_sync").items():
+            for callee in callees:
+                callers.setdefault(callee, []).append(caller)
+        found: set[str] = set()
+        pending = [use.holder for use in self.uses.uses if use.kind != "project" and use.place != "run_sync"]
+        pending += self.forced
+        while pending:
+            name = pending.pop()
+            if name not in found:
+                found.add(name)
+                pending += callers.get(name, ())
+        return frozenset(found)
+
+    # -- the sync side -----------------------------------------------------------------------------------------
+
+    def _sync_side(self, with_sync_session: Iterable[str]) -> tuple[dict[str, str], dict[CallSite, str]]:
+        """
+        Return the pinned functions, each with the root that is nearest, and the factories a sync root keeps sync.
+
+        A function that only gets a sync session keeps its callees sync too, but no factory: what it uses of an async
+        one is reported.
+        """
+        roots = {name: name for name in self.kept}
+        for edge in self.graph.edges:
+            if edge.caller not in self.symbols.functions and self.config.matches_keep_sync(edge.caller):
+                roots.setdefault(edge.callee, edge.caller)
+        starts = roots | {name: name for name in with_sync_session if name not in roots}
+        for edge in self.graph.edges:
+            in_lambda = edge.node in self.uses.in_run_sync and self.passes_parameter(edge)
+            if edge.node in self.uses.sync_calls or in_lambda:
+                starts.setdefault(edge.callee, edge.caller)
+        self.sync_roots = frozenset(roots.values())
+        """The labels of the sync side that stand for code that stays sync; the others give a sync session."""
+        failing: dict[CallSite, str] = {}
+        for name, label in self._pinned_by(roots).items():
+            for info in self._definitions(name):
+                self._fail_read(info.node.body, info.scope, label, failing)
+        for module, scope in self.symbols.module_scopes.items():
+            if self.config.matches_keep_sync(module):
+                self._fail_read(self.symbols.index.modules[module].wrapper.module, scope, module, failing)
+        return self._pinned_by(starts), failing
+
+    def _pinned_by(self, starts: Mapping[str, str]) -> dict[str, str]:
+        starts = {name: label for name, label in starts.items() if name not in self.forced}
+        # What is forced, or ``async def`` already, runs in an event loop.
+        return nearest(starts, self.called, without=self.forced | (self.asynchronous - starts.keys()))
+
+    def _definitions(self, name: str) -> Iterator[FunctionInfo]:
+        for info in self.symbols.redefinitions.get(name, (self.symbols.functions[name],)):
+            if isinstance(info, FunctionInfo):
+                yield info
+
+    def _fail_read(self, node: libcst.CSTNode, scope: Scope, label: str, failing: dict[CallSite, str]) -> None:
+        """
+        Add the factories that the code of a function or module calls, and those of the sessions it reads.
+
+        A function that is named and not called, as in ``Depends(get_db)``, reads nothing.
+        """
+        code = _OwnCode()
+        node.visit(code)
+        for expression in code.found:
+            if isinstance(expression, libcst.Call):
+                span = self.symbols.span_of(scope.module, expression)
+                found = {CallSite(scope.module, *astuple(span))} & self.uses.factories.keys()
+            else:
+                found = self._makes(expression, scope)
+            for site in found:
+                failing[site] = min(label, failing.get(site, label))
+
+    # -- factories ---------------------------------------------------------------------------------------------
+
+    def _only_makes(self, factory: Factory) -> bool:
+        """Tell whether a plain function returns or yields what a factory in it makes, and does nothing else with it."""
+        owner = factory.code.owner
+        if not isinstance(owner, FunctionInfo) or owner.name in self.outside:
+            return False
+        if any(factory.site in use.needs for use in self.by_holder.get(owner.name, ()) if not use.is_done):
+            return False
+        raw = self.symbols.raw_functions[owner.scope]
+        return any(factory.site in self._makes(node, owner.scope) for node in (*raw.returned, *raw.yielded))
+
+    def _makes(self, expression: libcst.BaseExpression, scope: Scope) -> frozenset[CallSite]:
+        """Return the factories of a session, or of those in an object: not of the data that was read from one."""
+        value = self.symbols.origins.value(expression, scope)
+        is_kept = value.state == State.ASYNC or value.cls is not None
+        return self.uses.sites_of(value) if is_kept else frozenset()
+
+
+def _starts_from(node: libcst.BaseExpression, names: Collection[str]) -> bool:
+    while isinstance(node, libcst.Attribute):
+        node = node.value
+    return isinstance(node, libcst.Name) and node.value in names
+
+
+class _OwnCode(libcst.CSTVisitor):
+    """Collects the names, attributes and calls in some code, without those of the functions and classes in it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.found: list[libcst.BaseExpression] = []
+
+    def visit_FunctionDef(self, node: libcst.FunctionDef) -> bool:  # noqa: ARG002
+        return False
+
+    def visit_ClassDef(self, node: libcst.ClassDef) -> bool:  # noqa: ARG002
+        return False
+
+    def visit_ImportFrom(self, node: libcst.ImportFrom) -> bool:  # noqa: ARG002
+        return False
+
+    def visit_Import(self, node: libcst.Import) -> bool:  # noqa: ARG002
+        return False
+
+    def visit_Annotation(self, node: libcst.Annotation) -> bool:  # noqa: ARG002
+        return False
+
+    def visit_Name(self, node: libcst.Name) -> None:
+        self.found.append(node)
+
+    def visit_Attribute(self, node: libcst.Attribute) -> bool:
+        self.found.append(node)
+        node.value.visit(self)
+        return False
+
+    def visit_Call(self, node: libcst.Call) -> None:
+        self.found.append(node)
+
+    def visit_Arg(self, node: libcst.Arg) -> bool:
+        node.value.visit(self)
+        return False
+
+
+def nearest(
+    starts: Mapping[str, str], called: Mapping[str, Sequence[str]], *, without: Collection[str] = ()
+) -> dict[str, str]:
+    """
+    Return the functions that ``starts`` lead to, each with the label of the start that is the fewest calls away.
+
+    The first label by name counts when there are several, so the order of the calls does not. Functions in ``without``
+    are not entered.
+    """
+    found = {name: label for name, label in starts.items() if name not in without}
+    level = dict(found)
+    while level:
+        following: dict[str, str] = {}
+        for name, label in level.items():
+            for callee in called.get(name, ()):
+                if callee not in found and callee not in without:
+                    following[callee] = min(label, following.get(callee, label))
+        found |= following
+        level = following
+    return found
+
+
+@dataclass(frozen=True)
+class Solution:
+    """The largest conversion that is consistent, for one choice of what is pinned."""
+
+    converted: frozenset[str]
+    running: frozenset[str]
+    inside: frozenset[str]
+    """What ``async def`` code runs in its own thread, pinned or not: a route that stays ``def`` has one to itself."""
+    failed: frozenset[CallSite]
+    stays: Mapping[str, Stay]
+    """What keeps a function sync, itself or its family; nothing for one that may be converted."""
+
+
+def solve(facts: Facts, *, with_pins: bool) -> Solution:
+    """
+    Apply the rules; without the pins, the sync side keeps only its roots sync, and no factory.
+
+    What async code reaches through a sync root counts then as well.
+    """
+    stays = _stays(facts, facts.pinned if with_pins else {})
+    outside = facts.outside if with_pins else facts.apart
+    failed = set(facts.failing) if with_pins else set()
+    while True:
+        converted, running, inside = _convert(facts, stays, outside, failed)
+        pending = [
+            site
+            for site, factory in facts.uses.factories.items()
+            if site not in failed and (not is_made_for_async(facts, factory, converted) or factory.needs & failed)
+        ]
+        if not pending:
+            sets = (frozenset(found) for found in (converted, running, inside, failed))
+            return Solution(*sets, stays)
+        while pending:
+            site = pending.pop()
+            if site not in failed:
+                failed.add(site)
+                pending += facts.dependents.get(site, ())
+
+
+def own_stay(facts: Facts, name: str, pinned: Mapping[str, str]) -> Stay | None:
+    """Return what keeps a function sync by itself, whatever its family."""
+    if facts.kept.get(name) == EXTERNAL_OVERRIDE:
+        return Stay("external", name)
+    if name in facts.excluded:
+        return Stay("excluded", name)
+    if name in facts.tasks:
+        return Stay("task", name)
+    if name in facts.sync_only:
+        return Stay("context", name, facts.sync_only[name])
+    label = pinned.get(name) or (name if name in facts.kept else None)
+    return None if label is None else Stay("sync", name, label)
+
+
+def _stays(facts: Facts, pinned: Mapping[str, str]) -> dict[str, Stay]:
+    found: dict[str, Stay] = {}
+    own = {
+        name: stay
+        for name in facts.symbols.functions
+        if name not in facts.forced and name not in facts.asynchronous
+        if (stay := own_stay(facts, name, pinned)) is not None
+    }
+    for name, stay in own.items():
+        family = facts.families.of(name)
+        if name in found or len(family) == 1:
+            found.setdefault(name, stay)
+            continue
+        first = min(
+            (own[member] for member in family if member in own),
+            key=lambda item: (STAY_KINDS.index(item.kind), item.function),
+        )
+        found |= {member: first for member in family if member not in facts.asynchronous}
+    return found
+
+
+def _convert(
+    facts: Facts, stays: Mapping[str, Stay], outside: Collection[str], failed: set[CallSite]
+) -> tuple[set[str], set[str], set[str]]:
+    """Return the converted functions, those that run in the event loop, and those that ``async def`` code runs."""
+    converted: set[str] = set()
+    running: set[str] = set()
+    inside: set[str] = set()
+
+    def may_convert(name: str) -> bool:
+        return name in facts.symbols.functions and name not in facts.asynchronous and name not in stays
+
+    pending: list[tuple[str, set[str]]] = [(name, running) for name in facts.loop_starts]
+    pending += [(name, converted) for name in (*facts.forced, *facts.await_kwik)]
+    while pending:
+        name, found = pending.pop()
+        if name in found or (not may_convert(name) if found is converted else name in outside):
+            continue
+        found.add(name)
+        if found is converted:
+            pending += [(member, converted) for member in facts.families.of(name)]
+            pending += [(caller, converted) for caller in facts.callers.get(name, ())]
+            pending += [(name, running), (name, inside)]
+        elif found is running:
+            pending += [(callee, running) for callee in facts.leads_to.get(name, ())]
+            if name in facts.asynchronous:
+                pending.append((name, inside))
+            if any(needs.isdisjoint(failed) for needs in facts.session_needs.get(name, ())):
+                pending.append((name, converted))
+        else:
+            pending += [(callee, inside) for callee in facts.leads_directly_to.get(name, ())]
+            if name in facts.starts_loop:
+                pending.append((name, converted))
+    return converted, running, inside
+
+
+def is_made_for_async(facts: Facts, factory: Factory, converted: set[str]) -> bool:
+    """Tell whether the place of a factory lets it make an async object."""
+    owner = factory.code.owner
+    if not isinstance(owner, FunctionInfo):
+        return True
+    return owner.is_async or owner.name in converted or owner.name in facts.split_tasks or factory.site in facts.makers

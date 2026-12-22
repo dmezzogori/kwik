@@ -162,6 +162,10 @@ class Origins:
         """Return what is known of the value of ``expression`` in ``scope``, whoever calls the function."""
         return self._value(expression, scope, ())
 
+    def entered(self, context: libcst.BaseExpression, scope: Scope) -> Value:
+        """Return what is known of what ``with context`` gives, which needs the rewrite of a context manager of kwik."""
+        return self._entered(context, scope, (), is_async=False)
+
     # -- expressions -------------------------------------------------------------------------------------------
 
     def _solve(self, question: tuple[object, ...], compute: Callable[[], Value]) -> Value:
