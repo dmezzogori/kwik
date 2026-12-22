@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 
 from kwik_migrate.convert import (
     celery,
+    doubles,
+    held_reads,
     purity,
     report_blocking,
     report_calls,
@@ -15,6 +17,7 @@ from kwik_migrate.convert import (
     rewrite_core,
     rewrite_special,
     tests_graph,
+    tests_rewrite,
 )
 from kwik_migrate.convert.analysis import analyse
 from kwik_migrate.convert.roots import find_roots
@@ -38,8 +41,9 @@ HOOKS: tuple[Callable[[ModuleContext], Hook], ...] = (
     rewrite_special.SpecialRewrites,
     celery.CeleryTasks,
     tests_graph.FixtureRewrites,
+    tests_rewrite.CallsInTests,
 )
-"""What edits each module, in this order: core, special rewrites, tasks of Celery, tests. See ``transform.Hook``."""
+"""What edits each module, in this order: core, special rewrites, tasks, fixtures, calls in tests. See ``Hook``."""
 
 REPORTS: tuple[Callable[[Analysis, Config], list[Entry]], ...] = (
     rewrite_core.report,
@@ -48,6 +52,8 @@ REPORTS: tuple[Callable[[Analysis, Config], list[Entry]], ...] = (
     tests_graph.report,
     report_state.report,
     celery.report,
+    doubles.report,
+    held_reads.report,
 )
 """What adds entries without an edit: each reads the original source, and returns its entries in the order of it."""
 
@@ -93,6 +99,7 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
     symbols = SymbolIndex.build(index, manifest, tests_path=config.tests_path)
     fixtures = tests_graph.FixtureGraph.build(symbols, config, manifest)
     analysis = analyse(symbols, find_roots(symbols, config, manifest), config, manifest, fixtures)
+    analysis = tests_rewrite.with_task_calls(analysis)
     analysis, entries = purity.with_pure_dependencies(analysis, config)
     entries += [
         *(replace(error, fix=CORRECT_IT, severity="edit") for error in index.parse_errors),

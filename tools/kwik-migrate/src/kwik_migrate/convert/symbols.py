@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.calls import CallGraph
     from kwik_migrate.convert.manifest import Manifest
+    from kwik_migrate.convert.models import Models
     from kwik_migrate.convert.scopes import Binding, ModuleScopes, RawClass, RawFunction, Scope
     from kwik_migrate.index import ProjectIndex
 
@@ -134,6 +135,8 @@ class SymbolIndex(Inference):
         """The calls of the project, once ``CallGraph.build`` has found them."""
         self.names_taken: Mapping[str, set[str]] | None = None
         """What other modules take from each one, once ``mentions.names_taken`` has found it."""
+        self.models: Models | None = None
+        """The mapped classes, once ``models.models_of`` has read them."""
 
         self._fill(collected)
 

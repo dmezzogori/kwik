@@ -1,0 +1,233 @@
+"""
+What tests do with a client that does not work with kwik's async one, or that cannot be followed.
+
+A client that a test makes by hand stays a sync one and is reported where it is made. So is what kwik's client cannot
+do: requests from several threads, ``with client``, and the members of ``TestClient`` that it does not have. When the
+client is given to something that is not followed, nothing shows that its requests are awaited there.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import libcst
+import libcst.matchers as m
+
+from kwik_migrate.convert import names
+from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
+from kwik_migrate.convert.patches import code_of, is_covered
+from kwik_migrate.convert.sites import Code
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from kwik_migrate.convert.analysis import Analysis
+    from kwik_migrate.convert.patches import Patches
+    from kwik_migrate.convert.scopes import Scope
+    from kwik_migrate.convert.sites import Site
+    from kwik_migrate.convert.tests_graph import FixtureGraph
+
+FOLLOWED = ("builtins.", "kwik.")
+"""What takes a client and does nothing with it that has to be awaited, or awaits it."""
+
+BY_HAND = "a client is made by hand here, and it stays a sync one"
+OF_TESTED = (
+    "request `client` in its place; for a second client next to that one, take "
+    '`client.sibling(client_address=("testclient", 50001))`, which has headers and cookies of its own. Then convert '
+    "again: the requests of both are awaited"
+)
+OF_OTHER = (
+    "for the application of `kwik_app`, request the fixture `client`; for another one, make a "
+    "`kwik.testing.KwikClient(app)` in each test, inside `async with bind_app_sessions(app, session):`, of "
+    "`kwik.testing.fixtures`{}. `await` the requests of either"
+)
+WITH_LIFESPAN = (
+    ". The `with` also ran the lifespan of the application: `kwik.testing.lifespan.LifespanTask(app)` does, with "
+    "`await` of its `start()` before that block and of its `stop()` after it"
+)
+IN_PLACE = "`{}` takes the place of kwik's fixture `client`, and makes a client by hand, which stays a sync one"
+TAKE_KWIKS = (
+    "remove it, and convert again: kwik's `client` sends its requests to `kwik_app.app`, whose sessions are on the "
+    "connection of the test. Another application goes to an override of `kwik_app`, and what else it sets to a fixture "
+    "that requests `client`"
+)
+FOR_SEVERAL = "`{}` takes the place of kwik's fixture `client`, and makes one sync client by hand for several tests"
+TAKE_ONE_EACH = (
+    "remove it, and convert again: kwik's `client` is made for each test, so the cookies and headers that one test "
+    "sets, and what its requests commit, are gone in the next one. What several tests need goes to a fixture that "
+    "requests `client`"
+)
+IN_THREADS = "requests of `client` are sent from other threads here, and in 2.0 they are coroutines"
+CONCURRENTLY = (
+    "`await` one after the other; when they have to overlap, take the fixture `concurrent_client` in a test without "
+    "`session`, and send them with `await asyncio.gather(...)`"
+)
+MIXED = "`{}` is kwik's `client`, whose requests are coroutines, for some callers, and nothing shows that it is for all"
+SEPARATE = "give it kwik's `client` everywhere, or have a function for each kind of client"
+ENTERED = "`client` is entered with `with` here, which kwik's client does not support"
+LEAVE_OUT = "leave the `with` out: the fixture starts and stops the application"
+WITHOUT = "in 2.0 `client` is an `httpx2.AsyncClient`, which has no `{}` that can be used like this"
+INSTEAD = {
+    "close": "leave it out: the fixture closes the client",
+    "stream": "enter it with `async with`, and read the response with `await response.aread()` or `aiter_lines()`",
+    "websocket_connect": (
+        "kwik's client opens no websockets to an application: make a `fastapi.testclient.TestClient(kwik_app.app)` by "
+        "hand for this one, in a test without `client`"
+    ),
+}
+NAMED = "`{}` is named here and not called: in 2.0 a call of it gives a coroutine, and nothing shows what awaits that"
+AWAIT_THERE = "`await` what it gives where it is called"
+BY_NAME = "a method of `client` is looked up by its name here: in 2.0 those that send a request give a coroutine"
+AWAIT_CALL = "`await` the call of what this gives, or use `await client.request(method, url)`"
+GIVEN = "`{}` is {} here, and nothing shows what is done with it: in 2.0 its requests are coroutines"
+IN_CONTAINER = "put in a container"
+IN_LAMBDA = "what a lambda or comprehension gives"
+IN_ATTRIBUTE = "kept in an attribute of an object that is not known"
+TO_CALL = "given to `{}`"
+CHECK_REQUESTS = "check that the requests that are made with it from there are awaited"
+
+
+_Leaving = tuple[libcst.BaseExpression, "Scope", str]
+"""An expression, its scope, and where its value goes."""
+
+
+class ClientUses:
+    """Reads what the tests of a converted project do with clients."""
+
+    def __init__(self, analysis: Analysis, graph: FixtureGraph, patches: Patches) -> None:
+        """Read the tests of ``analysis``; what ``patches`` knows as a patch is left to it."""
+        self._analysis, self._symbols = analysis, analysis.facts.symbols
+        self._graph, self._patches = graph, patches
+        self._clients = graph.clients
+        self._awaited = analysis.facts.graph.code.awaited
+        self.made_by_hand = {
+            one.function.name: one
+            for one in graph.replacing_kwik
+            if one.name == names.CLIENT and one.function is not None
+        }
+        """The fixtures in the place of ``client``, by their function."""
+
+    def read(self, code: Code) -> Iterator[Finding]:
+        """Yield the findings of a module of the tests, whose code is ``code``."""
+        yield from self._made(code)
+        code = self._without_covered(code)
+        threads = [site for site in code.calls if site.node in self._clients.threads]
+        inside = m.Name() | m.Attribute() | m.Call()
+        in_threads = {node for site in threads for node in m.findall(site.node, inside)}
+        yield from (Finding("CV061", site.node, IN_THREADS, CONCURRENTLY) for site in threads)
+        yield from self._entered(code)
+        for finding in (*self._called(code), *self._read(code), *self._given(code)):
+            if finding.node not in in_threads:
+                yield finding
+
+    def _without_covered(self, code: Code) -> Code:
+        """Return the code without that of the tests whose finding is about all that they do with kwik's client."""
+
+        def is_open(site: Site[libcst.CSTNode]) -> bool:
+            return not is_covered(site.caller, self._analysis)
+
+        return Code(
+            calls=[site for site in code.calls if is_open(site)],
+            reads=[site for site in code.reads if is_open(site)],
+            entered=[site for site in code.entered if is_open(site)],
+            named=[one for one in code.named if is_open(one[0])],
+            stored=[one for one in code.stored if is_open(one[1])],
+        )
+
+    def _is_client(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        return self._clients.is_client(node, scope)
+
+    def _made(self, code: Code) -> Iterator[Finding]:
+        """Yield the clients that are made by hand and stay."""
+        entered = {site.node for site in code.entered}
+        for site in code.calls:
+            name = self._symbols.resolve(site.node.func, site.scope) or ""
+            is_client = any(self._symbols.is_subclass(name, cls) for cls in names.TEST_CLIENTS)
+            if not is_client or site.caller in self._clients.removed:
+                continue
+            if (fixture := self.made_by_hand.get(site.caller)) is not None:
+                if name not in names.TEST_CLIENTS:
+                    continue  # the fixture is reported as an override
+                is_for_one = scope_of(fixture) == FUNCTION
+                message, fix = (IN_PLACE, TAKE_KWIKS) if is_for_one else (FOR_SEVERAL, TAKE_ONE_EACH)
+                yield Finding("CV061", site.node, message.format(site.caller), fix)
+            elif self._clients.is_for_tested_app(site.node, site.scope):
+                yield Finding("CV061", site.node, BY_HAND, OF_TESTED)
+            else:
+                yield Finding("CV061", site.node, BY_HAND, OF_OTHER.format(WITH_LIFESPAN * (site.node in entered)))
+
+    def _entered(self, code: Code) -> Iterator[Finding]:
+        for site in code.entered:
+            if site.node not in self._awaited and self._is_client(site.node, site.scope):
+                yield Finding("CV061", site.node, ENTERED, LEAVE_OUT)
+
+    def _called(self, code: Code) -> Iterator[Finding]:
+        """Yield the calls of members that kwik's client does not have, or that are looked up by name."""
+        outer = {site.node.func: site.node for site in code.calls if isinstance(site.node.func, libcst.Call)}
+        mixed: set[tuple[str, str]] = set()
+        for site in code.calls:
+            call, func = site.node, site.node.func
+            if call in self._awaited or outer.get(call) in self._awaited:
+                continue
+            if call in self._clients.mixed and isinstance(func, libcst.Attribute):
+                key = (site.caller, code_of(func.value))
+                if key not in mixed:
+                    mixed.add(key)
+                    yield Finding("CV061", call, MIXED.format(key[1]), SEPARATE)
+            elif isinstance(func, libcst.Attribute) and func.attr.value in names.CLIENT_WITHOUT:
+                if self._is_client(func.value, site.scope):
+                    yield self._without(func)
+            elif outer.get(call) not in self._clients.requests and self._clients.method_named(call, site.scope):
+                yield Finding("CV011", call, BY_NAME, AWAIT_CALL)
+
+    @staticmethod
+    def _without(node: libcst.Attribute) -> Finding:
+        name = node.attr.value
+        return Finding("CV061", node, WITHOUT.format(name), INSTEAD[name])
+
+    def _read(self, code: Code) -> Iterator[Finding]:
+        """Yield the methods of a client that are named and not called."""
+        for site in code.reads:
+            if site.node.attr.value in names.CLIENT_WITHOUT and self._is_client(site.node.value, site.scope):
+                yield self._without(site.node)
+            elif self._clients.method_named(site.node, site.scope):
+                yield Finding("CV011", site.node, NAMED.format(code_of(site.node)), AWAIT_THERE)
+
+    def _given(self, code: Code) -> Iterator[Finding]:
+        """Yield the places that give the client to something that is not followed."""
+        for node, scope, where in (*self._leaving(code), *self._kept(code)):
+            if self._clients.is_any_client(node, scope):
+                yield Finding("CV011", node, GIVEN.format(code_of(node), where), CHECK_REQUESTS)
+
+    def _leaving(self, code: Code) -> Iterator[_Leaving]:
+        """Yield the names that a container gets, or that something gets which is not followed."""
+        for site, use, call in code.named:
+            where = None
+            if use == "item":
+                where = IN_CONTAINER
+            elif use == "value" and site.within:
+                where = IN_LAMBDA
+            elif call is not None and not self._is_followed(call, site.scope):
+                where = TO_CALL.format(code_of(call.func))
+            if where is not None:
+                yield site.node, site.scope, where
+
+    def _kept(self, code: Code) -> Iterator[_Leaving]:
+        """Yield what is kept in an item, or in an attribute of an object that is not known."""
+        for target, site in code.stored:
+            holder = target.value if isinstance(target, libcst.Attribute | libcst.Subscript) else None
+            if holder is None:
+                continue
+            if isinstance(target, libcst.Subscript) or self._symbols.type_of(holder, site.scope) is None:
+                where = IN_ATTRIBUTE if isinstance(target, libcst.Attribute) else IN_CONTAINER
+                yield site.node, site.scope, where
+
+    def _is_followed(self, call: libcst.Call, scope: Scope) -> bool:
+        """Tell whether what a call is given is followed into it, or cannot be used there for a request."""
+        symbols = self._symbols
+        if self._patches.is_patch(call, scope) or symbols.functions_behind(call.func, scope):
+            return True
+        classes = symbols.classes_named(call.func, scope)
+        if classes:
+            return any(symbols.find_method(cls, "__init__") in symbols.functions for cls in classes)
+        return (symbols.resolve(call.func, scope) or "").startswith(FOLLOWED)

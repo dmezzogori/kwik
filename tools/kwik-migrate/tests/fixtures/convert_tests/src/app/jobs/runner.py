@@ -1,3 +1,9 @@
 from kwik.runner import AsyncRunner
+from kwik.settings import BaseKwikSettings
 
-runner = AsyncRunner()
+
+def make_settings() -> BaseKwikSettings:
+    return BaseKwikSettings()
+
+
+runner = AsyncRunner(make_settings)

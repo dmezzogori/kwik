@@ -1,0 +1,1550 @@
+"""Tests for the pass over tests: calls of clients and tasks, mocks, and what is left to do by hand."""
+
+import inspect
+from pathlib import Path
+from textwrap import dedent
+
+import httpx2
+import pytest
+from fastapi.testclient import TestClient
+from kwik_migrate.convert import names
+from kwik_migrate.convert.clients import AS_A_USER
+from kwik_migrate.convert.manifest import Manifest
+
+from .conftest import analyse_, check_invariants, convert, convert_with_entries, write_files
+from .snippets import Project, convert_files
+from .test_tests_graph import of_tests
+
+API_CONFTEST = "tests/api/conftest.py"
+BOOKS = "tests/api/test_books.py"
+CLIENTS = "tests/test_clients.py"
+MOCKS = "tests/test_mocks.py"
+
+
+# -- the fixture project ---------------------------------------------------------------------------------------
+
+
+def found_in(convert_tests: Path, name: str, code: str) -> list[tuple[str, str]]:
+    """Return the lines of a module of the fixture project that have an entry of a code, each with its severity."""
+    _, entries = convert_with_entries(convert_tests)
+    lines = (convert_tests / name).read_text(encoding="utf-8").splitlines()
+    found = [entry for entry in entries if entry.code == code and str(entry.path).endswith(name)]
+    assert all(entry.family == "test" for entry in found)
+    return [(lines[entry.line - 1].strip(), entry.severity) for entry in found]
+
+
+def test_asyncio_run_becomes_an_await(convert_tests: Path) -> None:
+    """A fixture that becomes async awaits what it ran in an event loop of its own."""
+    assert "    book = await seed()\n" in convert(convert_tests)[MOCKS]
+
+
+def test_a_request_of_the_client_is_awaited(convert_tests: Path) -> None:
+    """The client of kwik is an async one."""
+    assert 'assert (await client.get("/books")).json()' in convert(convert_tests)[BOOKS]
+
+
+def test_a_plain_client_fixture_gives_way_to_that_of_kwik(convert_tests: Path) -> None:
+    """What makes a client of the application of the tests does what the fixture of kwik does."""
+    out, entries = convert_with_entries(convert_tests)
+    assert out[API_CONFTEST].strip() == ""
+    assert not [entry for entry in entries if str(entry.path).endswith(API_CONFTEST)]
+
+
+def test_a_mock_of_a_coroutine_is_an_async_one_by_itself(convert_tests: Path) -> None:
+    """``patch`` looks at what it replaces."""
+    assert 'with patch.object(crud_books, "create", return_value=BOOK):' in convert(convert_tests)[MOCKS]
+
+
+@pytest.mark.parametrize(
+    ("name", "code", "line", "severity"),
+    [
+        (MOCKS, "CV050", 'with patch("kwik.crud.users.get_password_hash") as hashed:', "review"),
+        (MOCKS, "CV051", 'monkeypatch.setattr(crud_books, "create", lambda **_: BOOK)', "edit"),
+        (MOCKS, "CV052", 'book = request.getfixturevalue("db_book")', "edit"),
+        (CLIENTS, "CV055", "app.dependency_overrides[_get_session] = override", "edit"),
+        (CLIENTS, "CV056", 'r: httpx.Response = c.get("/")', "review"),
+    ],
+)
+def test_what_is_reported(convert_tests: Path, name: str, code: str, line: str, severity: str) -> None:
+    """Each is one entry, at the line that has to change."""
+    assert found_in(convert_tests, name, code) == [(line, severity)]
+
+
+def test_other_clients_are_reported(convert_tests: Path) -> None:
+    """A client of a module, and one of another application, stay as they are."""
+    assert found_in(convert_tests, CLIENTS, "CV061") == [
+        ("client = TestClient(app)", "edit"),
+        ('assert TestClient(other_app).get("/").is_error', "edit"),
+    ]
+    out = convert(convert_tests)[CLIENTS]
+    assert "client = TestClient(app)\n" in out
+    assert "def test_other_app():\n" in out
+    assert "async def test_other_app" not in out
+
+
+def test_the_annotation_of_a_client(convert_tests: Path) -> None:
+    """It names the client of kwik where the value is that one."""
+    out = convert(convert_tests)[CLIENTS]
+    assert 'async def helper(c: KwikClient) -> None:\n    r: httpx.Response = await c.get("/")\n' in out
+    assert "async def test_helper(client: KwikClient):\n    await helper(client)\n" in out
+    assert "from kwik.testing import KwikClient\n" in out
+
+
+# -- other shapes ----------------------------------------------------------------------------------------------
+
+APP = {
+    "pyproject.toml": '[tool.kwik-migrate]\nrunner = "app.runner:runner"\n',
+    "src/app/models.py": """
+        from kwik.models import Base
+        from sqlalchemy.orm import Mapped, deferred, mapped_column, relationship
+        class Book(Base):
+            __tablename__ = "books"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            title: Mapped[str]
+            blurb: Mapped[str] = mapped_column(deferred=True)
+            pages: Mapped[list["Page"]] = relationship()
+            covers: Mapped[list["Page"]] = relationship(lazy="selectin")
+            summary: Mapped[str] = deferred(mapped_column())
+        class Novel(Book): ...
+        class Page(Base):
+            __tablename__ = "pages"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            pages: Mapped[int]
+    """,
+    "src/app/crud.py": """
+        from kwik.crud import AutoCRUD, UserCtx
+        from pydantic import BaseModel
+        from app.models import Book, Novel, Page
+        class BookIn(BaseModel): ...
+        class BooksCRUD(AutoCRUD[UserCtx, Book, BookIn, BookIn, int]): ...
+        class NovelsCRUD(AutoCRUD[UserCtx, Novel, BookIn, BookIn, int]): ...
+        class PagesCRUD(AutoCRUD[UserCtx, Page, BookIn, BookIn, int]): ...
+        crud_books = BooksCRUD()
+        crud_novels = NovelsCRUD()
+        crud_pages = PagesCRUD()
+    """,
+    "src/app/services.py": """
+        import functools
+        import logging
+        from typing import Annotated
+        import httpx
+        from fastapi import APIRouter, Depends
+        from app.crud import crud_books
+        from kwik.dependencies import Session
+        from kwik.database import create_session, create_engine
+        from kwik.logging import logger as kwik_logger
+        from kwik.security import get_password_hash
+        logger = logging.getLogger(__name__)
+        http = httpx.Client()
+        def retry(function):
+            @functools.wraps(function)
+            def wrapper(*args): return function(*args)
+            return wrapper
+        @retry
+        def load(context): return crud_books.get(entity_id=1, context=context)
+        LIMIT = 3
+        class Gateway:
+            def __init__(self): self.sent = 0
+            async def ping(self): return 1
+            def send(self, context): return crud_books.create(obj_in=1, context=context)
+            def name(self): return "gateway"
+        def make_gateway(): return Gateway()
+        gateway = make_gateway()
+        unnamed = [make_gateway][0]()
+        class Plain:
+            def name(self): return "plain"
+        plain = Plain()
+        HANDLERS = {}
+        def add_book(context): return crud_books.create(obj_in=1, context=context)
+        def one(): return 1
+        async def already(): return 1
+        async def current(): return create_session(create_engine(None)).scalar(1)
+        def hashed(): return get_password_hash("x")
+        def get_book(session: Session): yield session.scalar(1)
+        router = APIRouter()
+        @router.get("/")
+        def read(book: Annotated[int, Depends(get_book)]): return book
+    """,
+    "src/app/sending.py": """
+        from celery import Celery
+        from app.services import http, kwik_logger, logger
+        queue = Celery("app")
+        @queue.task
+        def send(): return 1
+    """,
+    "tests/conftest.py": """
+        import pytest
+        pytest_plugins = ("kwik.testing.fixtures",)
+    """,
+}
+
+
+def converted(tmp_path: Path, **tests: str) -> Project:
+    """Convert the application with modules of tests."""
+    files = APP | {f"tests/{name}.py": text for name, text in tests.items()}
+    return of_tests(convert_files(tmp_path, {name: dedent(text).lstrip() for name, text in files.items()}))
+
+
+def entries_at(found: Project, name: str, source: str) -> dict[str, str]:
+    """Return the entries of a module of the tests: each line of its source that has one, with the codes."""
+    lines, at = dedent(source).lstrip().splitlines(), {}
+    for entry in found.entries:
+        if entry.path.name == f"{name}.py":
+            line = lines[entry.line - 1].strip()
+            at[line] = f"{at[line]} {entry.code}" if line in at else entry.code
+    return at
+
+
+def entries_apart(tmp_path: Path, files: dict[str, str], header: str, tests: list[str]) -> dict[str, str]:
+    """Return the entries of some tests as ``entries_at`` does, where each is in a module of its own."""
+    sources = {f"test_{number}": f"{header.lstrip()}{test}" for number, test in enumerate(tests)}
+    files = files | {f"tests/{name}.py": source for name, source in sources.items()}
+    found = of_tests(convert_files(tmp_path, {name: dedent(text).lstrip() for name, text in files.items()}))
+    assert not [entry for entry in found.entries if "nothing shows" in entry.message]
+    return {line: code for name, source in sources.items() for line, code in entries_at(found, name, source).items()}
+
+
+PATCHES = """
+import json
+from unittest import mock
+from unittest.mock import AsyncMock, MagicMock, Mock, create_autospec, patch
+import pytest
+from pytest_mock import MockerFixture
+from app import services
+from app.services import Gateway, gateway
+from kwik.crud import crud_users
+PATH = "app.services"
+NAME = "add_book"
+class Fake(Gateway):
+    def send(self, context): return 1
+class Other:
+    async def send(self, context): return 1
+class Worse:
+    def send(self, context): return 1
+class Worst(Worse): ...
+class Maker:
+    def make(self, value): return MagicMock(return_value=value)
+def give(): return 1
+def make_mock(value): return MagicMock(return_value=value)
+@pytest.fixture
+def factory(): return make_mock
+async def give_book(): yield 1
+async def give_async(): return 1
+"""
+
+
+@pytest.mark.parametrize(
+    ("patches", "code"),
+    [
+        # What patch makes itself, for a coroutine, a function that stays sync, and what is no function.
+        (
+            """
+            patch("app.services.add_book")
+            patch(f"{PATH}.{NAME}", side_effect=give)
+            patch.object(services, "add_book", autospec=True)
+            patch.object(Gateway, "send", spec=True)
+            patch("kwik.crud.crud_users.get")
+            patch("kwik.security.get_password_hash")
+            patch("app.services.get_password_hash")
+            patch("app.services.logger")
+            patch("app.services.logger.info")
+            patch("app.services.http.get", return_value=1)
+            patch("app.services.kwik_logger")
+            patch("app.services.kwik_logger.info")
+            patch("kwik.logging.logger.info")
+            patch("app.sending.logger.info")
+            patch("app.sending.kwik_logger.info")
+            patch("app.sending.http.get", return_value=1)
+            patch("app.sending.send.delay")
+            patch("app.sending.send.apply_async")
+            patch("app.models.Book.title", "a")
+            patch("app.services.open", mock.mock_open())
+            patch("app.services.print")
+            patch("app.services.new", create=True)
+            monkeypatch.setattr(services, "new", give, raising=False)
+            patch("app.services.LIMIT", 4)
+            patch("app.services.one")
+            patch("app.services.plain")
+            patch("app.services.already", MagicMock(return_value=give_async()))
+            patch("app.services.already", give)
+            patch("json.dumps")
+            patch.object(json, "dumps", lambda _: "x")
+            patch.object(json, NAME, lambda _: "x")
+            patch.object(json, unknown, lambda _: "x")
+            patch.object(services.plain, unknown, lambda _: "x")
+            patch.object(unknown, "other", lambda _: "x")
+            patch.object(services.plain, "name", lambda: "x")
+            patch.object(services.gateway, "nothing")
+            patch.multiple(json, dumps=mock.DEFAULT)
+            patch.dict("app.services.HANDLERS", {"a": give})
+            monkeypatch.setitem(services.HANDLERS, "a", lambda: 1)
+            """,
+            None,
+        ),
+        # What gives a coroutine by itself.
+        (
+            """
+            patch("app.services.add_book", AsyncMock(return_value=1))
+            patch("app.services.add_book", new_callable=AsyncMock)
+            patch("app.services.load", new_callable=AsyncMock, return_value=1)
+            patch.object(services, "add_book", create_autospec(crud_users.get))
+            monkeypatch.setattr(services, "add_book", give_async)
+            monkeypatch.setattr(services, "gateway", Other())
+            monkeypatch.setattr(services, "gateway", create_autospec(gateway))
+            monkeypatch.setattr(services, "gateway", MagicMock(spec=Gateway))
+            patch("app.services.gateway", spec=True)
+            patch("app.services.Gateway", autospec=True)
+            patch("app.services.gateway", None)
+            patch("app.services.Gateway", return_value=Other())
+            patch("app.services.Gateway", return_value=gateway)
+            patch("app.services.Gateway", return_value=MagicMock(spec=Gateway))
+            patch("app.services.Gateway", return_value=None)
+            """,
+            None,
+        ),
+        # What does not.
+        (
+            """
+            monkeypatch.setattr(services, "add_book", lambda _: 1)
+            monkeypatch.setattr(services, "add_book", lambda context: crud_users.get(entity_id=1, context=context))
+            monkeypatch.setattr("app.services.add_book", give)
+            monkeypatch.setattr(target=services, name="add_book", value=give, raising=False)
+            patch.object(services, "add_book", new=give)
+            mocker.patch("app.services.add_book", give)
+            other.patch.object(gateway, "send", give)
+            unknown.setattr(services, "add_book", give)
+            services.add_book = give
+            monkeypatch.setattr(services, "add_book", make_mock("h"))
+            patch("app.services.add_book", make_mock("h"))
+            patch.object(services, "add_book", new=Maker().make("h"))
+            services.add_book = factory("h")
+            """,
+            "CV051",
+        ),
+        # Objects with coroutines, whose mock has none.
+        (
+            """
+            patch("app.services.gateway")
+            patch("app.services.Gateway")
+            patch("app.services.gateway", MagicMock())
+            patch("app.services.gateway", unknown)
+            monkeypatch.setattr(services, "gateway", Worse())
+            monkeypatch.setattr(services, "gateway", json.JSONDecoder())
+            monkeypatch.setattr(services, "Gateway", Worst)
+            patch("app.services.gateway", return_value=MagicMock())
+            patch("app.services.Gateway", return_value=MagicMock())
+            patch("app.services.Gateway", spec=True, return_value=MagicMock())
+            patch("app.services.Gateway", return_value=unknown)
+            """,
+            "CV050",
+        ),
+        # What cannot be read, or is not what it was.
+        (
+            """
+            patch("app.services.nothing")
+            patch("app.nowhere.add_book")
+            patch(unknown)
+            patch("app.services.class")
+            patch("app.services.a b")
+            patch("kwik.crud.users.get_password_hash")
+            patch("app.services.create_session")
+            patch("kwik.database.create_session")
+            patch("app.services.unnamed")
+            patch("app.services.get_book")
+            patch("app.services.get_book", give_book)
+            patch(PATH + ".add_book")
+            patch(f"{services.__name__}.add_book")
+            patch.multiple("app.services", add_book=mock.DEFAULT, one=give)
+            patch.multiple(Gateway, send=give)
+            patch.object(services, unknown)
+            patch.object(unknown, "add_book")
+            patch.object(services, "add_book", unknown)
+            patch.object(services, "add_book", new_callable=unknown)
+            patch.object(services, "add_book", spec=give_async)
+            patch.object(services, "load", autospec=True)
+            patch.object(services, "load", wraps=give)
+            """,
+            "CV050",
+        ),
+    ],
+)
+def test_patches(tmp_path: Path, patches: str, code: str | None) -> None:
+    """Each is reported once when what takes the place of something does not do what it has to, or may not."""
+    lines = dedent(patches).strip().splitlines()
+    body = "".join(f"    {line}\n" for line in lines)
+    source = f"{PATCHES.lstrip()}def test_a(monkeypatch, mocker, unknown, factory, other: MockerFixture):\n{body}"
+    found = converted(tmp_path, test_a=source)
+    assert entries_at(found, "test_a", source) == ({} if code is None else dict.fromkeys(lines, code))
+    assert found.files["tests/test_a.py"].endswith(body)
+
+
+def test_a_function_of_a_fixture_in_the_place_of_something(tmp_path: Path) -> None:
+    """The finding for the function where it is not followed says what to do: a patch has none beside it."""
+    lines = """
+        monkeypatch.setattr(services, "one", make)
+        monkeypatch.setattr(services, unknown, make)
+        monkeypatch.setattr("app.services.nothing", make)
+        patch("app.services.gateway", side_effect=make)
+        patch("app.services.gateway", SimpleNamespace(send=make))
+        patch("app.services.gateway", Mock(other=make))
+        services.gateway = Mock(other=make)
+    """
+    calls = dedent(lines).strip().splitlines()
+    tests = "".join(f"def test_{number}(monkeypatch, make, unknown): {line}\n" for number, line in enumerate(calls))
+    source = f"""{PATCHES.lstrip()}from types import SimpleNamespace
+@pytest.fixture
+def make(admin_context):
+    def _make(*_): return crud_users.get(entity_id=1, context=admin_context)
+    return _make
+{tests}"""
+    assert [*entries_at(converted(tmp_path, test_a=source), "test_a", source).values()] == ["CV011"] * len(calls)
+
+
+def test_a_fake_for_a_method_of_a_class(tmp_path: Path) -> None:
+    """A mock on a class does not get the object, so the fake itself has to be a coroutine function."""
+    source = """
+        from app import services
+        from app.services import Gateway
+        def test_a(monkeypatch):
+            monkeypatch.setattr(Gateway, "send", lambda self, context: 1)
+            monkeypatch.setattr("app.services.Gateway.send", lambda self, context: 1)
+            monkeypatch.setattr(services.gateway, "send", lambda context: 1)
+    """
+    fixes = [entry.fix or "" for entry in converted(tmp_path, test_a=source).entries]
+    assert ["`AsyncMock" in fix for fix in fixes] == [False, False, True]
+    assert ["`async def` in its place" in fix for fix in fixes] == [True, True, False]
+
+
+OF_A_RESULT = "set `shelf.first.return_value = MagicMock()` first"
+"""What the advice to give a ``spec`` says of the results of coroutines."""
+
+
+def test_what_a_patched_class_gives(tmp_path: Path) -> None:
+    """Its ``return_value`` takes the place of the objects, so the advice is about that."""
+    source = """
+        from unittest.mock import MagicMock, patch
+        class Fake:
+            def send(self, context): return 1
+        class FakeScenario:
+            def build(self): return 1
+        def test_a():
+            patch("app.services.Gateway")
+            patch("app.services.gateway", return_value=MagicMock())
+            patch("app.services.Gateway", return_value=MagicMock())
+            patch("app.services.Gateway", return_value=Fake())
+            patch("kwik.testing.Scenario", return_value=FakeScenario())
+    """
+    found = converted(tmp_path, test_a=source).entries
+    assert [entry.message.replace(" has coroutines in 2.0", "") for entry in found] == [
+        "`app.services.Gateway` (`send`), and the mock in its place has none",
+        "`app.services.gateway` (`send`), and the mock in its place has none",
+        "`app.services.Gateway()`, and the mock in its place has none for `send`",
+        "`app.services.Gateway()`, and the `Fake` in its place has a plain function for `send`",
+        "`kwik.testing.Scenario()`, and the `FakeScenario` in its place has a plain function for `build`",
+    ]
+    fixes = [entry.fix or "" for entry in found]
+    assert [fix.partition("`")[0] for fix in fixes] == [
+        *("pass ", "pass ", "give the mock the class whose place it takes as "),
+        *("make it an ", "make it an "),
+    ]
+    assert [OF_A_RESULT in fix for fix in fixes] == [True, True, True, False, False]
+
+
+MOCKS_BEFORE = """
+import mock as other
+from unittest import mock
+from unittest.mock import MagicMock, Mock, patch
+from app import services
+def test_a(monkeypatch, mocker):
+    monkeypatch.setattr(services, "add_book", MagicMock(return_value=1))
+    monkeypatch.setattr(services, "one", MagicMock(return_value=1))
+    patch.object(services, "add_book", mock.Mock())
+    patch.object(services, "add_book", new_callable=other.MagicMock)
+    mocker.patch("app.services.add_book", mocker.MagicMock())
+    with monkeypatch.context() as inner:
+        inner.setattr(services, "add_book", Mock(name="add"))
+def test_b(monkeypatch):
+    add = MagicMock()
+    add.return_value = 1
+    monkeypatch.setattr(services, "add_book", add)
+    monkeypatch.setattr("app.crud.crud_books.create", add)
+    assert add.call_count == 0
+def test_c(monkeypatch):
+    add = MagicMock()
+    monkeypatch.setattr(services, "add_book", add)
+    add(1)
+@patch("app.services.load")
+def test_d(load, mocker):
+    with patch.object(services, "load", return_value=1), mocker.patch(
+        "app.services.load",
+        spec=True,
+    ): ...
+"""
+MOCKS_AFTER = """
+from unittest.mock import AsyncMock
+from unittest import mock
+from unittest.mock import MagicMock, patch
+from app import services
+def test_a(monkeypatch, mocker):
+    monkeypatch.setattr(services, "add_book", AsyncMock(return_value=1))
+    monkeypatch.setattr(services, "one", MagicMock(return_value=1))
+    patch.object(services, "add_book", mock.AsyncMock())
+    patch.object(services, "add_book", new_callable=AsyncMock)
+    mocker.patch("app.services.add_book", mocker.AsyncMock())
+    with monkeypatch.context() as inner:
+        inner.setattr(services, "add_book", AsyncMock(name="add"))
+def test_b(monkeypatch):
+    add = MagicMock()
+    add.return_value = 1
+    monkeypatch.setattr(services, "add_book", add)
+    monkeypatch.setattr("app.crud.crud_books.create", add)
+    assert add.call_count == 0
+def test_c(monkeypatch):
+    add = MagicMock()
+    monkeypatch.setattr(services, "add_book", add)
+    add(1)
+@patch("app.services.load", new_callable=AsyncMock)
+def test_d(load, mocker):
+    with patch.object(services, "load", return_value=1, new_callable=AsyncMock), mocker.patch(
+        "app.services.load",
+        spec=True,
+        new_callable=AsyncMock,
+    ): ...
+"""
+
+
+def test_plain_mocks_become_async_ones(tmp_path: Path) -> None:
+    """
+    One in a variable stays and is reported, whatever else the test does with it.
+
+    Under a decorator that stays a plain function, ``patch`` has to be told that it replaces a coroutine function.
+    """
+    found = converted(tmp_path, test_a=MOCKS_BEFORE)
+    assert sorted(found.files["tests/test_a.py"].splitlines()) == sorted(MOCKS_AFTER.lstrip().splitlines())
+    lines = MOCKS_BEFORE.lstrip().splitlines()
+    assert [(entry.code, lines[entry.line - 1].strip()) for entry in found.entries] == [
+        ("CV051", 'monkeypatch.setattr(services, "add_book", add)'),
+        ("CV051", 'monkeypatch.setattr("app.crud.crud_books.create", add)'),
+        ("CV051", 'monkeypatch.setattr(services, "add_book", add)'),
+    ]
+
+
+SHELVES = """
+from dataclasses import dataclass
+from kwik.crud import Context
+from sqlalchemy.orm import Session
+from app.crud import crud_books
+class Repo:
+    def count(self, session: Session): return session.scalar(1)
+    def name(self): return "repo"
+class Service:
+    def __init__(self, session: Session, name="a"):
+        self.session = session or None
+        self.name = name
+        self.context = Context(session=session, user=None)
+    def save(self, one):
+        self.session.add(one)
+        self.session.flush()
+    def load(self): return crud_books.get(entity_id=1, context=self.context)
+class Special(Service):
+    def __init__(self, number, session: Session):
+        super().__init__(session)
+        self.number: int = number
+class Annotated:
+    def __init__(self, repo: Repo): self.repo: Repo = repo
+    def count(self): return self.repo.count(None)
+@dataclass
+class Box:
+    number: int
+    repo: Repo
+    def count(self): return self.repo.count(None)
+class Named:
+    def __init__(self, repo: Repo): self.repo = repo
+    def name(self): return self.repo.name()
+class Holder:
+    def __init__(self, repo: Repo): self.box = Box(1, repo)
+@dataclass
+class Pair:
+    one: Repo
+    other: Repo
+def both(pair: Pair): return pair.one.count(None) + pair.other.count(None)
+def report(repo: Repo, session: Session): return repo.count(session)
+def through(session: Session): return report(Repo(), session)
+def total(ctx: Context): return ctx.session.scalar(1)
+def add(ctx): return crud_books.create(obj_in=1, context=ctx)
+def named(repo: Repo): return repo.name()
+def circle(repo: Repo, number=1): return circle(repo, 0) if number else repo.count(None)
+shared = Repo()
+"""
+DOUBLES = """
+from unittest.mock import AsyncMock, MagicMock, Mock, create_autospec, patch
+import pytest
+from kwik.crud import Context
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
+from app import shelves
+from app.crud import crud_books
+from app.shelves import Annotated, Box, Named, Repo, Service, Special, add, circle, named, report, through, total
+class Fake:
+    def count(self, session): return 1
+class Right:
+    async def count(self, session): return 1
+    def name(self): return "right"
+class Own(Repo):
+    def count(self, session): return 1
+class FakeSession:
+    def add(self, one): ...
+    def flush(self): ...
+    def scalar(self, statement): return 1
+class FakeContext:
+    session = MagicMock()
+class Mine:
+    def __init__(self): self.repo = Repo()
+def make_repo(): return MagicMock()
+async def give(*_): return 1
+@pytest.fixture
+def repo(): return Mock()
+@pytest.fixture
+def with_flush():
+    mock = MagicMock()
+    mock.flush = AsyncMock()
+    return mock
+@pytest.fixture
+def right():
+    mock = MagicMock(spec=Repo)
+    yield mock
+"""
+
+
+@pytest.mark.parametrize(
+    ("given", "code"),
+    [
+        (
+            """
+            report(MagicMock(), session)
+            report(session=session, repo=Mock())
+            report(mocker.MagicMock(), session)
+            report(made, session)
+            report(make_repo(), session)
+            report(repo, session)
+            report(Fake(), session)
+            report(Repo(), MagicMock())
+            report(MagicMock(spec=Session), session)
+            shelves.report(MagicMock(), session)
+            through(Mock())
+            with patch("app.shelves.Repo.count"): report(MagicMock(), session)
+            through(made.session)
+            through(context.session)
+            circle(Mock())
+            Service(Mock()).save(1)
+            Service(MagicMock(spec=Session), name="b")
+            Service(create_autospec(Session, instance=True))
+            Service(MagicMock(spec=["add", "flush"]))
+            Service(FakeSession())
+            made.count = AsyncMock(); Service(made)
+            made.flush = Mock(); Service(made)
+            made.flush = lambda: None; Service(made)
+            made.flush.return_value = AsyncMock(); Service(made)
+            other.flush = AsyncMock(); Service(made)
+            Service(MagicMock(flush=Mock(), scalar=AsyncMock()))
+            Special(1, Mock())
+            Annotated(Mock())
+            Box(1, Mock())
+            Box(number=1, repo=Fake())
+            total(MagicMock())
+            total(FakeContext())
+            total(Context(session=MagicMock(), user=None))
+            total(Context(FakeSession(), None))
+            add(MagicMock())
+            shelf.repo = MagicMock()
+            shelf.repo = Fake()
+            shelves.shared = Mock()
+            shelf.repo = Repo(); report(Repo(), Mock())
+            """,
+            "CV050",
+        ),
+        (
+            """
+            report(MagicMock(spec=Repo), session)
+            report(create_autospec(Repo, instance=True), session)
+            report(AsyncMock(), session)
+            report(Right(), session)
+            report(Own(), session)
+            report(right, session)
+            report(MagicMock(spec=Repo), MagicMock())
+            report(Repo(), session)
+            report(unknown, session)
+            Service(MagicMock(spec=AsyncSession))
+            Service(session, name=MagicMock())
+            Special(MagicMock(), session)
+            Service(None)
+            Box(MagicMock(), Repo())
+            Named(MagicMock())
+            made.count = AsyncMock(); report(made, session)
+            made.count = give; report(made, session)
+            made.session.scalar = AsyncMock(); total(made)
+            made.session = AsyncMock(); total(made)
+            made.session.create = made.flush = AsyncMock(); Service(made)
+            report(MagicMock(count=AsyncMock()), session)
+            Service(Mock(add=Mock(), flush=AsyncMock()))
+            Service(with_flush)
+            Box(1, MagicMock(count=give))
+            total(MagicMock(session=AsyncMock()))
+            total(Context(session=MagicMock(scalar=AsyncMock()), user=None))
+            add(MagicMock(session=MagicMock(flush=AsyncMock())))
+            named(MagicMock())
+            named(Fake())
+            total(Context(session=MagicMock(spec=AsyncSession), user=None))
+            print(MagicMock())
+            with patch.object(crud_books, "create"): add(MagicMock())
+            with patch.object(crud_books, "create"): crud_books.create(obj_in=1, context=MagicMock())
+            with patch("app.shelves.report"): through(MagicMock())
+            with patch("app.shelves.Repo", autospec=True): through(MagicMock())
+            shelf.repo = MagicMock(spec=Repo)
+            shelf.repo = Right()
+            shelf.repo = Repo()
+            shelf.number = MagicMock()
+            Mine().repo = Fake()
+            """,
+            None,
+        ),
+    ],
+)
+def test_objects_that_are_given(tmp_path: Path, given: str, code: str | None) -> None:
+    """A mock or a fake is reported where code gets it that awaits a method which gives no coroutine there."""
+    lines = dedent(given).strip().splitlines()
+    tests = [
+        "def test_a(session, mocker, repo, right, unknown, with_flush):\n"
+        "    made = Mock()\n    other = Mock()\n    context = Context(MagicMock(), None)\n"
+        f"    shelf = Annotated(Repo())\n    {line}\n"
+        for line in lines
+    ]
+    found = entries_apart(tmp_path, APP | {"src/app/shelves.py": SHELVES}, DOUBLES, tests)
+    assert found == ({} if code is None else dict.fromkeys(lines, code))
+
+
+def with_shelves(tmp_path: Path, **tests: str) -> Project:
+    """Convert the application with its shelves and modules of tests."""
+    files = APP | {"src/app/shelves.py": SHELVES} | {f"tests/{name}.py": text for name, text in tests.items()}
+    return convert_files(tmp_path, {name: dedent(text).lstrip() for name, text in files.items()})
+
+
+def test_an_object_that_is_given_twice(tmp_path: Path) -> None:
+    """
+    There is one entry for a mock, where a test gives it first, also when tests of several modules do.
+
+    There is one for a class, too, whatever makes its objects.
+    """
+    conftest = """
+        import pytest
+        from unittest.mock import AsyncMock, Mock, patch
+        pytest_plugins = ("kwik.testing.fixtures",)
+        @pytest.fixture
+        def repo(): return Mock()
+        @pytest.fixture
+        def ready():
+            mock = Mock()
+            mock.count = AsyncMock()
+            return mock
+        @pytest.fixture
+        def count():
+            with patch("app.shelves.report") as mock: yield mock
+    """
+    first = """
+        from unittest.mock import AsyncMock, Mock
+        from app.shelves import Box, circle, report, through
+        class Fake:
+            def count(self, session): return 1
+        def test_own(repo):
+            repo.count = AsyncMock()
+            report(repo, 0)
+        def test_a(repo):
+            report(repo, None)
+            report(repo, 1)
+            circle(repo)
+        def test_b(repo): report(repo, 2)
+        def test_c(count): through(Mock())
+        def test_d(): report(Fake(), 3)
+        def test_e(): report(Fake(), 4)
+        def test_f(): Box(1, Fake()).count()
+    """
+    second = """
+        from unittest.mock import Mock
+        from app.shelves import report, through
+        def test_c(repo): report(repo, 4)
+        def test_d(repo): report(Mock(), 5)
+        def test_e(ready): report(ready, 6)
+        def test_f(count): through(Mock())
+    """
+    found = with_shelves(tmp_path, conftest=conftest, test_a=first, test_b=second)
+    assert entries_at(found, "test_a", first) == {
+        "report(repo, None)": "CV050",
+        "def test_d(): report(Fake(), 3)": "CV050",
+    }
+    assert entries_at(found, "test_b", second) == {"def test_d(repo): report(Mock(), 5)": "CV050"}
+
+
+def test_what_awaits_an_object(tmp_path: Path) -> None:
+    """The message names the method that awaits it, since a test may use only the others."""
+    source = """
+        from unittest.mock import Mock
+        from app.shelves import Holder, Pair, Special, add, both, through
+        class Fake:
+            def count(self, session): return 1
+        def test_a():
+            Special(1, Mock()).save(1)
+            through(Mock())
+            add(Mock())
+            Holder(Mock())
+            both(Pair(Fake(), Mock()))
+    """
+    found = with_shelves(tmp_path, test_a=source)
+    load, save = "`app.shelves.Service.load`", "`app.shelves.Service.save`"
+    of_service = [f"{load} awaits methods of `session`", f"{save} awaits `session.flush`"]
+    entries = [entry for entry in found.entries if entry.code == "CV050"]
+    assert [entry.message.partition(", and ")[0] for entry in entries] == [
+        f"in 2.0 {', '.join(of_service)}",
+        "in 2.0 `app.shelves.through` awaits `session.scalar`",
+        "in 2.0 `app.shelves.add` awaits methods of `ctx.session`",
+        "in 2.0 `app.shelves.Box.count` awaits `repo.count`",
+        "in 2.0 `app.shelves.both` awaits `pair.one.count`",
+        "in 2.0 `app.shelves.both` awaits `pair.other.count`",
+    ]
+    fixes = [entry.fix or "" for entry in entries]
+    assert [OF_A_RESULT in fix for fix in fixes] == [True, True, False, True, False, True]
+    of_crud = "`admin_context` when the class records who created a row, and `no_user_context` otherwise"
+    assert [of_crud in fix for fix in fixes] == [True, False, True, False, False, False]
+
+
+OVERRIDDEN = """
+from typing import Annotated
+from fastapi import APIRouter, Depends
+from kwik.dependencies import Session
+from app.shelves import Repo
+router = APIRouter()
+class Notifier(Repo):
+    def send(self, session: Session): return session.scalar(1)
+    def name(self): return "notifier"
+def get_notifier(): return Notifier()
+def get_repo(): yield make()
+def make() -> Repo: return Repo()
+def get_number(): return 1
+@router.get("/")
+def index(session: Session, by: Annotated[Notifier, Depends(get_notifier)], repo: Annotated[Repo, Depends(get_repo)]):
+    return by.send(session), repo.count(session)
+"""
+OVERRIDING = """
+from unittest.mock import AsyncMock, MagicMock, patch
+import pytest
+from app.api import Notifier, get_notifier, get_number, get_repo
+from fastapi import FastAPI
+class Fake:
+    def send(self, session): return 1
+    def count(self, session): return 1
+class Right:
+    async def send(self, session): return 1
+    async def count(self, session): return 1
+class Named:
+    def name(self): return "named"
+app = FastAPI()
+def fake(): return Fake()
+def right(): return Right()
+def mock(): return MagicMock()
+def yields():
+    one = Fake()
+    yield one
+"""
+
+
+@pytest.mark.parametrize(
+    ("overrides", "code"),
+    [
+        (
+            """
+            app.dependency_overrides[get_notifier] = Fake
+            app.dependency_overrides[get_notifier] = fake
+            app.dependency_overrides[get_notifier] = mock
+            app.dependency_overrides[get_notifier] = yields
+            app.dependency_overrides[get_notifier] = inner
+            app.dependency_overrides[get_repo] = Fake
+            app.dependency_overrides[Notifier] = Fake
+            app.dependency_overrides = {get_notifier: Fake}
+            app.dependency_overrides.update({get_notifier: Fake})
+            app.dependency_overrides.setdefault(get_notifier, Fake)
+            monkeypatch.setitem(app.dependency_overrides, get_notifier, Fake)
+            patch.dict(app.dependency_overrides, {get_notifier: Fake})
+            """,
+            "CV050",
+        ),
+        (
+            """
+            app.dependency_overrides[get_notifier] = Right
+            app.dependency_overrides[get_notifier] = right
+            app.dependency_overrides[get_notifier] = Notifier
+            app.dependency_overrides[get_notifier] = Named
+            app.dependency_overrides[get_number] = fake
+            app.dependency_overrides[unknown] = fake
+            app.dependency_overrides.pop(get_notifier)
+            unknown.setitem(unknown.others, get_notifier, Fake)
+            """,
+            None,
+        ),
+        # The entry of the analysis for what it does not follow.
+        (
+            """
+            app.dependency_overrides[get_notifier] = unknown
+            app.dependency_overrides[get_notifier] = lambda: Fake()
+            app.dependency_overrides.setdefault(get_notifier)
+            """,
+            "CV011",
+        ),
+    ],
+)
+def test_what_overrides_a_dependency(tmp_path: Path, overrides: str, code: str | None) -> None:
+    """A fake in the place of what a dependency gives needs the coroutines of that."""
+    lines = dedent(overrides).strip().splitlines()
+    tests = [f"def test_a(monkeypatch, unknown):\n    def inner(): return Fake()\n    {line}\n" for line in lines]
+    files = APP | {"src/app/shelves.py": SHELVES, "src/app/api.py": OVERRIDDEN}
+    found = entries_apart(tmp_path, files, OVERRIDING, tests)
+    assert found == ({} if code is None else dict.fromkeys(lines, code))
+
+
+RESULTS = """
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
+import pytest
+from app import services
+from app.crud import crud_books
+PATH = "app.services.add_book"
+@pytest.fixture
+def patched():
+    with patch("app.services.add_book") as mock:
+        yield mock
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "at"),
+    [
+        ('with patch("app.services.add_book") as add:\n    add.return_value.label.return_value = 1', 1),
+        ('with patch.object(services, "add_book") as add:\n    add.return_value.label.side_effect = [1]', 1),
+        ('add = mocker.patch("app.services.add_book")\nadd.return_value.a.b.return_value = 1', 1),
+        ('add = patch("app.services.add_book").start()\nadd.return_value.label.return_value = 1', 1),
+        ('made = patch("app.services.load")\nadd = made.start()\nadd.return_value.label.return_value = 1', 2),
+        ('with patch("app.services.add_book") as add:\n    add.return_value.label.assert_called_once()', 1),
+        ('with patch("app.services.add_book") as add:\n    add.return_value.return_value = 1', 1),
+        ('with patch("app.services.add_book"):\n    services.add_book.return_value.label.return_value = 1', 1),
+        ("services.add_book = MagicMock()\nservices.add_book.return_value.label.return_value = 1", 1),
+        ('monkeypatch.setattr(crud_books, "get", MagicMock())\ncrud_books.get.return_value.a.return_value = 1', 1),
+        ('patch("app.services.add_book", **{"return_value.label.return_value": 1})', 0),
+        ('monkeypatch.setattr(services, "add_book", MagicMock(**{"return_value.label.return_value": 1}))', 0),
+        ("patched.return_value.label.return_value = 1\npatched.return_value.other.return_value = 1", 0),
+        ('with patch.object(session, "execute") as execute:\n    execute.return_value.all.return_value = []', 1),
+        ('patch.object(session, "scalars").start()\nsession.scalars.return_value.all.return_value = []', 1),
+        ("with patch(PATH) as add:\n    book = add.return_value\n    book.label.return_value = 1", 2),
+        ("label = patched.return_value.label\nlabel.assert_called_once()", 1),
+        ("book = patched.return_value\nlabel = book.label\nlabel.return_value = 1", 2),
+        ("add = patched\nadd = add.return_value\nadd.label.return_value = 1", 2),
+        ("a = patched.return_value\nb = a.next\na = b.last\na.label.return_value = 1", 3),
+        ('patch(PATH, **{"return_value.all.return_value.__iter__.return_value": 1})', 0),
+        ('with patch("app.services.add_book", MagicMock()) as add:\n    add.return_value.label.return_value = 1', 1),
+        ('with patch.object(services, "load", new=MagicMock()) as add:\n    add.return_value.a.side_effect = [1]', 1),
+        ('add = mocker.patch("app.services.add_book", MagicMock())\nadd.return_value.label.return_value = 1', 1),
+        ("patched(1)\nassert patched.return_value.label.called", 1),
+        # What gives something else, or something that a coroutine gives as it is.
+        ("book = patched.return_value\nbook.label = 1", None),
+        ("book = MagicMock()\npatched.return_value = book\nbook.label.return_value = 1", None),
+        ('one = patch("app.services.one", MagicMock()).start()\none.return_value.label.return_value = 1', None),
+        ("patched.return_value.__iter__.return_value = iter([1])", None),
+        ("patched.return_value.__enter__.return_value.label.return_value = 1", None),
+        ("patched.return_value.callback_url = 1", None),
+        ('with patch("app.services.add_book") as add:\n    add.return_value.label = 1', None),
+        ('with patch("app.services.add_book") as add:\n    add.return_value = MagicMock()', None),
+        ('with patch("app.services.add_book") as add:\n    add.assert_called_once()', None),
+        ('with patch("app.services.one") as one:\n    one.return_value.label.return_value = 1', None),
+        ('with patch("app.services.http.get") as get:\n    get.return_value.json.return_value = 1', None),
+        ("mock = MagicMock()\nmock.return_value.label.return_value = 1", None),
+        ("unknown.return_value.label.return_value = 1", None),
+        ("add = mocker.patch(PATH, return_value=MagicMock())\nadd.return_value.label.return_value = 1", None),
+        ("run = patch.object(session, 'get').start()\nrun.return_value = 1\nrun.return_value.a.return_value = 1", None),
+    ],
+)
+def test_methods_of_what_a_mock_returns(tmp_path: Path, body: str, at: int | None) -> None:
+    """What an ``AsyncMock`` returns is one too, so a method that is set on it gives a coroutine."""
+    lines = body.splitlines()
+    source = f"{RESULTS.lstrip()}def test_a(session, monkeypatch, mocker, patched, unknown):\n"
+    source += "".join(f"    {line}\n" for line in lines)
+    found = converted(tmp_path, test_a=source)
+    assert entries_at(found, "test_a", source) == ({} if at is None else {lines[at].strip(): "CV050"})
+
+
+def test_what_the_mocks_of_decorators_return(tmp_path: Path) -> None:
+    """A test gets them in the order of the decorators, from the last one, and those of its class after them."""
+    source = """
+        from unittest.mock import patch
+        from app import services
+        @patch("app.services.gateway", None)
+        @patch("app.services.add_book")
+        @patch("app.services.one")
+        def test_a(one, add, session):
+            one.return_value.label.return_value = 1
+            add.return_value.label.return_value = 2
+        @patch("app.services.load")
+        class TestIn:
+            @patch("app.services.one")
+            def test_b(self, one, load):
+                one.return_value.label.return_value = 3
+                load.return_value.label.return_value = 4
+        class TestPlain:
+            def test_c(self): services.add_book(self)
+    """
+    found = converted(tmp_path, test_a=source)
+    assert entries_at(found, "test_a", source) == {
+        "add.return_value.label.return_value = 2": "CV050",
+        "load.return_value.label.return_value = 4": "CV050",
+    }
+
+
+def test_mocks_on_a_session(tmp_path: Path) -> None:
+    """The methods of a session are coroutines like those of the project."""
+    source = """
+        from unittest.mock import MagicMock
+        from kwik.database import create_engine, create_session
+        def test_a(session, sync_session, admin_context, monkeypatch):
+            own = create_session(create_engine(None))
+            monkeypatch.setattr(own, "scalar", lambda _: 1)
+            monkeypatch.setattr(session, "scalar", lambda _: 1)
+            monkeypatch.setattr(session, "add", lambda _: 1)
+            monkeypatch.setattr(sync_session, "scalar", lambda _: 1)
+            monkeypatch.setattr(admin_context.session, "flush", MagicMock())
+    """
+    found = converted(tmp_path, test_a=source)
+    assert entries_at(found, "test_a", source) == {'monkeypatch.setattr(session, "scalar", lambda _: 1)': "CV051"}
+    assert '(admin_context.session, "flush", AsyncMock())' in found.files["tests/test_a.py"]
+
+
+# -- clients ---------------------------------------------------------------------------------------------------
+
+
+CLIENT_USES = """
+import asyncio
+import functools
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import partial
+from threading import Thread
+from unittest.mock import MagicMock
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from kwik.testing import IdentityAwareTestClient
+from vendor import wrap
+
+@dataclass
+class Box:
+    client: object
+class Holder: ...
+class Kept:
+    def __init__(self, client): self.client = client
+class Own(TestClient): ...
+STATE = {}
+other = TestClient(FastAPI())
+
+def read(c): return c.get("/")
+@pytest.fixture
+def mine(): return TestClient(FastAPI())
+"""
+
+
+@pytest.mark.parametrize(
+    ("uses", "code"),
+    [
+        # What a client of 2.0 does as well.
+        (
+            """
+            client.headers["X-Name"] = "a"
+            client.cookies.set("a", "b")
+            assert client.base_url and client.app and isinstance(client, TestClient)
+            print(client)
+            wrap(nothing)
+            own = client
+            IdentityAwareTestClient(client).clear_token_cache()
+            Thread(target=wrap()).start()
+            assert client.build_request("GET", "/") and getattr(client, "headers")
+            assert getattr(client, "get")("/") and getattr(client, unknown)("/")
+            assert getattr(identity, "get_as")(None, "/") and getattr(identity, unknown)(None, "/")
+            own = client.sibling(client_address=("a", 1)); own.get("/")
+            anonymous.get("/")
+            kept = Kept(client); kept.client.get("/"); Kept(kept.client).client.get("/")
+            assert other.get("/") and mine.get("/")
+            mocked = MagicMock(spec=TestClient)
+            """,
+            None,
+        ),
+        # What it does not have, or does in another way.
+        (
+            """
+            with client: pass
+            with client.stream("GET", "/") as streamed: pass
+            with client.websocket_connect("/") as socket: pass
+            client.close()
+            TestClient(FastAPI(), raise_server_exceptions=False)
+            Own(FastAPI())
+            Thread(target=client.get, args=("/",)).start()
+            Thread(target=read, args=(client,)).start()
+            Thread(target=identity.get_as, args=(None, "/")).start()
+            asyncio.to_thread(partial(client.get, "/"))
+            ThreadPoolExecutor().map(client.get, ["/"])
+            with ThreadPoolExecutor() as pool: pool.map(lambda path: client.get(path), ["/"])
+            unknown.map(client.get, ["/"])
+            """,
+            "CV061",
+        ),
+        # What takes it away from what is followed.
+        (
+            """
+            get = client.get
+            functools.partial(client.post, "/")
+            get = getattr(client, "get")
+            get = getattr(client, unknown)
+            get = identity.get_as
+            functools.partial(identity.token_for, None)
+            get = getattr(identity, "get_as")
+            get = getattr(identity, unknown)
+            calls = [identity.get_as]
+            c, number = client, 1
+            both = client, 1
+            unknown.client, unknown.number = client, 1
+            wrap(client)
+            Box(client)
+            clients = [client]
+            clients = {"a": client}
+            STATE["client"] = client
+            Holder.missing = client
+            unknown.client = client
+            identities = [IdentityAwareTestClient(client), identity]
+            give = lambda: client
+            """,
+            "CV011",
+        ),
+    ],
+)
+def test_uses_of_the_client(tmp_path: Path, uses: str, code: str | None) -> None:
+    """What stays as it is and does not work with an async client is reported once."""
+    lines = dedent(uses).strip().splitlines()
+    body = "".join(f"    {line}\n" for line in lines)
+    source = (
+        f"{CLIENT_USES.lstrip()}@pytest.fixture\ndef identity(client): return IdentityAwareTestClient(client)\n"
+        '@pytest.fixture\ndef anonymous(client): return client.sibling(client_address=("a", 1))\n'
+        "@pytest.fixture\ndef nothing(): ...\n"
+        f"def test_a(client, unknown, mine, identity, anonymous, nothing):\n{body}"
+    )
+    found = converted(tmp_path, test_a=source)
+    at = entries_at(found, "test_a", source)
+    assert at.pop("other = TestClient(FastAPI())") == "CV061"
+    assert at.pop("def mine(): return TestClient(FastAPI())") == "CV061"
+    assert at == ({} if code is None else dict.fromkeys(lines, code))
+    if code is None:
+        # Each request is awaited, but for those of the two sync clients, and what only builds one.
+        others = ("other.get", "mine.get", "build_request")
+        assert found.files["tests/test_a.py"].count("await ") == uses.count('"/")') - len(others)
+
+
+CLIENTS_BEFORE = """
+from __future__ import annotations
+from collections.abc import Generator
+import pytest
+from fastapi import FastAPI
+from fastapi import testclient
+from fastapi.testclient import TestClient
+from kwik.testing import IdentityAwareTestClient
+import httpx
+
+def kept(c: TestClient) -> httpx.Response: return c.get("/")
+def both(c: TestClient | None): return c
+def given(c: TestClient | None = None) -> TestClient: return c
+def check(response: httpx.Response,
+          other: httpx.Response) -> httpx.Response: return response
+class TestIn:
+    client: TestClient
+    mine: TestClient
+    @pytest.fixture(autouse=True)
+    def setup(self, client: testclient.TestClient):
+        self.client = client
+        self.mine = TestClient(FastAPI())
+        self.typed: TestClient = client
+    def fetch(self) -> httpx.Response: return self.client.get("/")
+    def test_a(self): check(self.fetch(), httpx.get("/"))
+    def test_b(self):
+        one: httpx.Response = IdentityAwareTestClient(self.client).get_as(None, "/")
+def test_a(client: "TestClient"):
+    c: TestClient = client
+    given(c)
+    both(client)
+    kept(TestClient(FastAPI()))
+def test_b(): both(TestClient(FastAPI()))
+"""
+CLIENTS_AFTER = """
+from __future__ import annotations
+from collections.abc import Generator
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from kwik.testing import KwikClient
+from kwik.testing import IdentityAwareTestClient
+import httpx
+
+def kept(c: TestClient) -> httpx.Response: return c.get("/")
+def both(c: TestClient | None): return c
+def given(c: KwikClient | None = None) -> KwikClient: return c
+def check(response: httpx.Response,
+          other: httpx.Response) -> httpx.Response: return response
+class TestIn:
+    client: KwikClient
+    mine: TestClient
+    @pytest.fixture(autouse=True)
+    def setup(self, client: KwikClient):
+        self.client = client
+        self.mine = TestClient(FastAPI())
+        self.typed: KwikClient = client
+    async def fetch(self) -> httpx.Response: return await self.client.get("/")
+    async def test_a(self): check(await self.fetch(), httpx.get("/"))
+    async def test_b(self):
+        one: httpx.Response = await IdentityAwareTestClient(self.client).get_as(None, "/")
+def test_a(client: "KwikClient"):
+    c: KwikClient = client
+    given(c)
+    both(client)
+    kept(TestClient(FastAPI()))
+def test_b(): both(TestClient(FastAPI()))
+"""
+
+
+def test_annotations_of_clients_and_responses(tmp_path: Path) -> None:
+    """One changes when each value that it is about is kwik's client; those of a response are reported."""
+    found = converted(tmp_path, test_a=CLIENTS_BEFORE)
+    assert sorted(found.files["tests/test_a.py"].splitlines()) == sorted(CLIENTS_AFTER.lstrip().splitlines())
+    lines = CLIENTS_BEFORE.lstrip().splitlines()
+    assert [(entry.code, lines[entry.line - 1].strip()[:9]) for entry in found.entries if entry.code != "CV061"] == [
+        ("CV056", "def check"),
+        ("CV056", "other: ht"),
+        ("CV056", "def fetch"),
+        ("CV056", "one: http"),
+    ]
+
+
+OVERRIDES = """
+import pytest
+from fastapi import FastAPI
+from kwik.dependencies import session as dependencies
+from kwik.dependencies.session import _get_session
+app = FastAPI()
+def own(): ...
+def current(): ...
+"""
+
+
+@pytest.mark.parametrize(
+    ("override", "is_reported"),
+    [
+        ("app.dependency_overrides[_get_session] = own", True),
+        ("app.dependency_overrides[dependencies._get_session] = own", True),
+        ("app.dependency_overrides = {_get_session: own}", True),
+        ("app.dependency_overrides.update({_get_session: own})", True),
+        ("app.dependency_overrides.setdefault(_get_session, own)", True),
+        ("monkeypatch.setitem(app.dependency_overrides, _get_session, own)", True),
+        ("app.dependency_overrides[current] = own", False),
+        ("app.dependency_overrides.pop(_get_session)", False),
+        ("app.dependency_overrides.clear()", False),
+        ("monkeypatch.setitem(app.dependency_overrides, current, own)", False),
+    ],
+)
+def test_overrides_of_the_session(tmp_path: Path, override: str, is_reported: bool) -> None:  # noqa: FBT001
+    """An application has its own sessions in 2.0, on the connection of the test."""
+    source = f"{OVERRIDES.lstrip()}def test_a(session, monkeypatch):\n    {override}\n"
+    found = converted(tmp_path, test_a=source)
+    assert entries_at(found, "test_a", source) == ({override: "CV055"} if is_reported else {})
+
+
+@pytest.mark.parametrize("override", ["overrides[_get_session] = override", "overrides = {_get_session: override}"])
+def test_a_client_with_a_session_of_its_own_has_one_entry(tmp_path: Path, override: str) -> None:
+    """What takes the place of ``client`` goes as a whole, with the override in it."""
+    conftest = f"""
+        import pytest
+        from fastapi.testclient import TestClient
+        from kwik.dependencies.session import _get_session
+        pytest_plugins = ("kwik.testing.fixtures",)
+        @pytest.fixture
+        def client(kwik_app, session):
+            def override(): yield session
+            kwik_app.app.dependency_{override}
+            with TestClient(kwik_app.app) as c:
+                yield c
+            kwik_app.app.dependency_overrides.clear()
+    """
+    test = "def test_a(client):\n    assert client.get('/').json()\n"
+    found = converted(tmp_path, conftest=conftest, test_a=test)
+    assert entries_at(found, "conftest", conftest) == {"with TestClient(kwik_app.app) as c:": "CV061"}
+    assert found.codes == ["CV061"]
+    assert found.files["tests/test_a.py"] == test
+
+
+PLAIN = """
+import pytest
+from fastapi.testclient import TestClient
+{0}
+def client({1}):
+    {2}
+"""
+RETURNS = "return TestClient(kwik_app.app)"
+
+
+@pytest.mark.parametrize(
+    ("conftest", "others"),
+    [
+        (PLAIN.format("@pytest.fixture(autouse=True)", "kwik_app", RETURNS), {}),
+        (PLAIN.format("@pytest.fixture(params=[1])", "kwik_app", RETURNS), {}),
+        (PLAIN.format("@pytest.fixture", "kwik_app, admin_user", RETURNS), {}),
+        (PLAIN.format("@pytest.fixture", "kwik_app", "return TestClient(kwik_app.app, base_url='http://a')"), {}),
+        (PLAIN.format("@pytest.fixture", "kwik_app", "return TestClient(kwik_app)"), {}),
+        (PLAIN.format("@pytest.fixture", "kwik_app", "print(1)\n    return TestClient(kwik_app.app)"), {}),
+        (PLAIN.format("@pytest.fixture", "own", "return TestClient(own.app)"), {}),
+        (
+            PLAIN.format("@pytest.fixture", "kwik_app", "with TestClient(kwik_app.app) as c:\n        yield kwik_app"),
+            {},
+        ),
+        # It keeps what one test sets on it for the next, or code names it.
+        (PLAIN.format("@pytest.fixture(scope='module')", "kwik_app", RETURNS), {}),
+        (PLAIN.format("@pytest.fixture(scope='session')", "kwik_app", RETURNS), {}),
+        (PLAIN.format("@pytest.fixture", "kwik_app", RETURNS), {"test_b": "from tests.conftest import client\n"}),
+        # What would take its place is not kwik's.
+        (
+            PLAIN.format("@pytest.fixture", "kwik_app, admin_user", RETURNS),
+            {
+                "api/conftest": PLAIN.format("@pytest.fixture", "kwik_app", RETURNS),
+                "api/test_c": "def test_c(client): ...\n",
+            },
+        ),
+    ],
+)
+def test_client_fixtures_that_stay(tmp_path: Path, conftest: str, others: dict[str, str]) -> None:
+    """One that does more than kwik's, or in another way, is reported and not touched."""
+    conftest = f"{conftest.lstrip()}pytest_plugins = ('kwik.testing.fixtures',)\n"
+    test = "def test_a(client):\n    assert client.get('/').json()\n"
+    found = converted(tmp_path, conftest=conftest, test_a=test, **others)
+    clients = [conftest, *(text for text in others.values() if "TestClient(" in text)]
+    assert found.codes == ["CV061"] * len(clients)
+    assert found.files["tests/conftest.py"] == conftest
+    assert found.files["tests/test_a.py"] == test
+
+
+def test_the_requests_are_uses_like_all_others(tmp_path: Path) -> None:
+    """What the analysis promises of its tables holds with them."""
+    files = {name: dedent(text).lstrip() for name, text in APP.items()}
+    write_files(tmp_path, files | {"tests/test_a.py": "def test_a(client):\n    assert client.get('/').json()\n"})
+    analysis = analyse_(tmp_path)
+    check_invariants(analysis)
+    assert "kwik.testing.KwikClient.get" in analysis.await_sites.values()
+
+
+LEFT = "def test_a(session, client, book, monkeypatch):"
+OWN_SESSION = "s = create_session(create_engine(None))\n    s.flush()\n    total(s)\n    "
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # What the entry of the test says is all: to await its requests is a part of that.
+        ("total(session)\n    client.get('/')", {LEFT: "CV054"}),
+        ("total(session)\n    client.close()", {LEFT: "CV054"}),
+        ("total(session)\n    with client: ...", {LEFT: "CV054"}),
+        ("total(session)\n    STATE['client'] = client", {LEFT: "CV054"}),
+        ("total(session)\n    found = client.get", {LEFT: "CV054"}),
+        ("total(session)\n    client.get('/')\n    book.pages", {LEFT: "CV054"}),
+        (f"{OWN_SESSION}client.get('/')", {LEFT: "CV054"}),
+        # A session of its own needs nothing, so what else is in the test has its entry.
+        (f"{OWN_SESSION}client.close()", {"client.close()": "CV061"}),
+        (f"{OWN_SESSION}STATE['client'] = client", {"STATE['client'] = client": "CV011"}),
+        (f"{OWN_SESSION}monkeypatch.setattr(services, 'add_book', MagicMock())", {}),
+    ],
+)
+def test_a_test_of_sync_code_has_one_entry(tmp_path: Path, body: str, expected: dict[str, str]) -> None:
+    """It is left as it is."""
+    source = (
+        "from unittest.mock import MagicMock\nimport pytest\nfrom app import services\n"
+        "from app.crud import crud_books\nfrom app.kept import total\nSTATE = {}\n"
+        "from kwik.database import create_engine, create_session\n"
+        "@pytest.fixture\ndef book(admin_context): return crud_books.create(obj_in=1, context=admin_context)\n"
+        f"def test_a(session, client, book, monkeypatch):\n    {body}\n"
+    )
+    kept = "from sqlalchemy.orm import Session\ndef total(session: Session): return session.scalar(1)\n"
+    files = {name: dedent(text).lstrip() for name, text in APP.items()}
+    files["pyproject.toml"] = '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n'
+    found = of_tests(convert_files(tmp_path, files | {"src/app/kept.py": kept, "tests/test_a.py": source}))
+    assert entries_at(found, "test_a", source) == expected
+    assert found.files["tests/test_a.py"].endswith(source.partition("def test_a")[2])
+
+
+TASK_WITH_A_RUNNER = """
+from celery import Celery
+from app.crud import crud_books
+from app.runner import runner
+from kwik.crud import Context
+queue = Celery("app")
+async def _make_body(number):
+    async with runner.transaction(commit=True) as session:
+        return await crud_books.get(entity_id=number, context=Context(session=session))
+@queue.task
+def make(number): return runner.run(_make_body, number)
+"""
+
+
+def test_patched_names_that_a_module_of_tasks_had(tmp_path: Path) -> None:
+    """The factories went when its tasks were split: one entry for a test says so, and none for what is there."""
+    test = """
+        from unittest.mock import patch
+        def test_a():
+            with patch("app.tasks.create_engine"), patch("app.tasks.create_session"): ...
+        def test_b(): patch("app.tasks.crud_books", autospec=True)
+        def test_c(): patch("app.tasks.create_session", create=True)
+    """
+    files = {
+        "src/app/tasks.py": TASK_WITH_A_RUNNER,
+        "src/app/runner.py": """
+            from kwik.runner import AsyncRunner
+            def make_settings(): return None
+            runner = AsyncRunner(make_settings)
+        """,
+        "tests/test_a.py": test,
+    }
+    found = of_tests(convert_files(tmp_path, {name: dedent(text).lstrip() for name, text in (APP | files).items()}))
+    assert entries_at(found, "test_a", test) == {
+        'with patch("app.tasks.create_engine"), patch("app.tasks.create_session"): ...': "CV044"
+    }
+
+
+def test_a_client_beside_that_of_kwik(tmp_path: Path) -> None:
+    """One with another name has headers and cookies of its own: the entry says how to get such a client in 2.0."""
+    source = """
+        import pytest
+        from fastapi.testclient import TestClient
+        @pytest.fixture
+        def plain(kwik_app):
+            with TestClient(kwik_app.app) as c: yield c
+        def test_a(plain): assert plain.get("/")
+    """
+    found = converted(tmp_path, test_a=source)
+    [entry] = found.entries
+    assert entry.code == "CV061"
+    assert "client.sibling(client_address=" in (entry.fix or "")
+    assert found.files["tests/test_a.py"] == dedent(source).lstrip()
+
+
+@pytest.mark.parametrize(
+    ("made", "read", "is_reported"),
+    [
+        ("crud_books.create(obj_in=1, context=admin_context)", "one.pages", True),
+        ("crud_books.create(obj_in=1, context=admin_context)", "one.blurb", True),
+        ("crud_books.create(obj_in=1, context=admin_context)", "one.summary", True),
+        ("crud_books.create(obj_in=1, context=admin_context)", "[one.pages for _ in one.pages]", True),
+        ("crud_novels.get(entity_id=1, context=admin_context)", "one.pages", True),
+        ("session.get(Book, 1)", "one.pages.append(1)", True),
+        ("user_factory()", "one.roles", True),
+        ("session.get(Book, 1); session.refresh(one, ['pages'])", "one.pages", True),
+        ("session.get(Book, 1)", "session.refresh(one); one.pages", True),
+        ("session.get(Book, 1)", "session.refresh(one, ['pages']); one.pages", False),
+        # A column, what is loaded with the object, and an attribute of that name of another model.
+        ("crud_books.create(obj_in=1, context=admin_context)", "one.title", False),
+        ("crud_books.create(obj_in=1, context=admin_context)", "one.covers", False),
+        ("crud_pages.create(obj_in=1, context=admin_context)", "one.pages", False),
+        # No session holds these.
+        ("regular_user", "one.roles", False),
+        ("Book(title='a')", "one.pages", False),
+        ("client.get('/')", "one.pages", False),
+        ("make()", "one.pages", False),
+    ],
+)
+def test_reads_after_a_request(tmp_path: Path, made: str, read: str, is_reported: bool) -> None:  # noqa: FBT001
+    """A request unloads the relationships and deferred columns of what the session holds."""
+    source = (
+        "from app.crud import crud_books, crud_novels, crud_pages\nfrom app.models import Book\n"
+        "def make(): return Book(title='a')\n"
+        "def test_a(client, session, admin_context, user_factory, regular_user):\n"
+        f"    one = {made}\n    client.get('/')\n    {read}\n"
+    )
+    found = converted(tmp_path, test_a=source)
+    assert entries_at(found, "test_a", source) == ({read: "CV053"} if is_reported else {})
+
+
+def test_the_tables_of_the_client() -> None:
+    """They are what the clients of both versions have, and for the one of users what the API table says."""
+    methods = {name for name in dir(TestClient) if not name.startswith("_") and callable(getattr(TestClient, name))}
+    coroutines = {name for name in methods if inspect.iscoroutinefunction(getattr(httpx2.AsyncClient, name, None))}
+    assert coroutines == names.CLIENT_COROUTINES
+    assert methods - coroutines >= names.CLIENT_WITHOUT
+    as_a_user = {
+        name.removeprefix(f"{names.IDENTITY_CLIENT}.")
+        for name, symbol in Manifest.load().symbols.items()
+        if name.startswith(f"{names.IDENTITY_CLIENT}.") and symbol.fate == "coroutine"
+    }
+    assert {name for name in as_a_user if not name.endswith(AS_A_USER)} == {"token_for"}
+
+
+@pytest.mark.parametrize(
+    ("before", "code"),
+    [
+        ("send(client)", "CV053"),
+        ("send_twice(client)", "CV053"),
+        ("fetch('/')", "CV053"),
+        ("api.send()", "CV053"),
+        ("[client.get(path) for path in ('/', '/a')]", "CV053"),
+        ("only_reads(client)", "CV045"),
+        ("make = lambda: client.get('/')", "CV045"),
+    ],
+)
+def test_reads_after_a_request_of_a_helper(tmp_path: Path, before: str, code: str) -> None:
+    """A call that leads to a request is one; without a request, the object was never loaded with the attribute."""
+    source = (
+        "import pytest\nfrom app.crud import crud_books\ndef send(c): return c.get('/')\n"
+        "def send_twice(c): return send(c), send(c)\ndef only_reads(c): return c.headers\n"
+        "class Api:\n    def __init__(self, c): self.c = c\n    def send(self): return send_twice(self.c)\n"
+        "@pytest.fixture\ndef api(client): return Api(client)\n@pytest.fixture\ndef fetch(client):\n"
+        "    def _fetch(path): return client.get(path)\n    return _fetch\n"
+        "def test_a(client, admin_context, api, fetch):\n"
+        "    one = crud_books.create(obj_in=1, context=admin_context)\n"
+        f"    {before}\n    assert one.pages\n"
+    )
+    found = converted(tmp_path, test_a=source)
+    assert entries_at(found, "test_a", source) == {"assert one.pages": code}
+
+
+def test_client_fixtures_at_several_levels(tmp_path: Path) -> None:
+    """All of them go when each does no more than kwik's."""
+    plain = PLAIN.format("@pytest.fixture", "kwik_app", RETURNS)
+    plugins = "pytest_plugins = ('kwik.testing.fixtures',)\n"
+    test = "def test_a(client): client.get('/')\n"
+    late = "def test_c(request, session):\n    session.flush()\n    request.getfixturevalue('client')\n"
+    files = {"api/conftest": plain, "api/test_a": test, "test_b": f"{plain}{test}", "test_c": late}
+    found = converted(tmp_path, conftest=f"{plain.lstrip()}{plugins}", **files)
+    assert found.codes == ["CV052"]
+    assert found.files["tests/conftest.py"].strip() == plugins.strip()
+    assert "async def test_a(client): await client.get('/')\n" in found.files["tests/api/test_a.py"]
+    assert found.files["tests/test_b.py"].strip() == "async def test_a(client): await client.get('/')"
+
+
+def test_a_client_fixture_without_those_of_kwik(tmp_path: Path) -> None:
+    """There is no client of kwik to take its place."""
+    source = """
+        import pytest
+        from fastapi.testclient import TestClient
+        from kwik.applications import Kwik
+        @pytest.fixture
+        def kwik_app(): return Kwik()
+        @pytest.fixture
+        def client(kwik_app): return TestClient(kwik_app.app)
+        @pytest.fixture
+        def http(kwik_app): return TestClient(kwik_app.app)
+        def test_a(client, http): assert http.get("/") and client.get("/")
+    """
+    found = converted(tmp_path, conftest="", test_a=source)
+    assert found.codes == ["CV061", "CV061"]
+    assert found.files["tests/test_a.py"] == dedent(source).lstrip()

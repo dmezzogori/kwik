@@ -326,6 +326,25 @@ MOCKS = "unittest.mock."
 """What makes objects in the place of others, whatever they are given."""
 TEST_CLIENTS = frozenset({"fastapi.testclient.TestClient", "starlette.testclient.TestClient"})
 """The clients that a test may make by hand, where kwik gives one."""
+CLIENT = "client"
+"""The fixture of kwik that gives its client."""
+KWIK_APP = "kwik_app"
+"""The fixture of kwik with the application that this client sends its requests to."""
+IDENTITY_CLIENT = "kwik.testing.client.IdentityAwareTestClient"
+CLIENT_COROUTINES = frozenset(
+    {"delete", "get", "head", "options", "patch", "post", "put", "query", "request", "send"},
+)
+"""The methods of ``TestClient`` that are coroutines of kwik's client."""
+CLIENT_WITHOUT = frozenset({"close", "stream", "websocket_connect"})
+"""The methods of ``TestClient`` that kwik's client does not have, or that ``with`` cannot enter there."""
+CLIENT_RESPONSES = frozenset({"httpx.Response", "requests.Response"})
+"""What the responses of the client are annotated with in 1.x."""
+RESPONSE = "httpx2.Response"
+"""What they are in 2.0."""
+KWIK_LOGGING = "kwik.logging"
+"""The module of kwik's logger, which is the same in 2.0 and has no row in the table."""
+GET_SESSION = "kwik.dependencies.session._get_session"
+"""The dependency that gives a request its session."""
 
 SYNC_FIXTURES = frozenset({"sync_session", "sync_engine"})
 """The fixtures of kwik that stay sync in 2.0."""

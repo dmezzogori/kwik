@@ -20,6 +20,7 @@ from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.contexts import EVENT_HANDLER, RUN_SYNC, STORE_FACTORY, WITH_SYNC_SESSION
 from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.given_to_sync import context_session
+from kwik_migrate.convert.held_reads import unloaded_reads
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.loading import dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE
@@ -321,12 +322,14 @@ class _Rules:
         classes of functions and classes inside the function, or what these read. What ``.query(...)`` gives has a code
         of its own.
         """
-        reader = ObjectReader(self._sessions)
+        reader, unloaded = ObjectReader(self._sessions), unloaded_reads(self._analysis)
         for info in self._symbols.function_of.values():
             if is_inside(info.name, self._analysis.excluded):
                 continue
             is_test, is_async = info.module in self._facts.test_modules, self._sessions.runs_in_loop(info.name)
             for read in reader.read(info):
+                if read.node in unloaded:
+                    continue
                 if isinstance(read, StaleRead):
                     yield self._stale_entry(info, read)
                 elif not is_test or read.missing[0].stage != "given":

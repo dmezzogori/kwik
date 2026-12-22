@@ -47,7 +47,7 @@ from kwik_migrate.convert.loaded import (
     united,
 )
 from kwik_migrate.convert.loading import MAX_DEPTH, WITHOUT_LOADING, CallReader, dotted
-from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE, UNMAPPED, Models
+from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE, UNMAPPED, models_of
 from kwik_migrate.convert.names import CONTEXT
 from kwik_migrate.convert.scopes import Assigned, Derived, bound_names, parameters_of
 
@@ -109,7 +109,7 @@ class ObjectReader:
         """Read the functions of the project of ``sessions``."""
         self.sessions = sessions
         self.symbols = sessions.symbols
-        self.models = Models(self.symbols)
+        self.models = models_of(self.symbols)
         self._gives: dict[tuple[str, int, str | None], Values] = {}
         self._constants: dict[tuple[str, int], Values] = {}
 

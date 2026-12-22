@@ -75,8 +75,8 @@ def test_retyped_fixture_override_converted_and_reported(convert_tests: Path) ->
 APP = {
     "src/app/models.py": "from kwik.models import Base\n\n\nclass Book(Base):\n    __tablename__ = 'books'\n",
     "src/app/crud.py": (
-        "from kwik.crud import AutoCRUD\nfrom app.models import Book\n\n\n"
-        "class BooksCRUD(AutoCRUD[Book, Book, Book, int]): ...\n\n\ncrud_books = BooksCRUD()\n"
+        "from kwik.crud import AutoCRUD, UserCtx\nfrom app.models import Book\n\n\n"
+        "class BooksCRUD(AutoCRUD[UserCtx, Book, Book, Book, int]): ...\n\n\ncrud_books = BooksCRUD()\n"
     ),
     "src/app/services.py": (
         "from app.crud import crud_books\n\n\ndef add_book(context):\n"
@@ -178,7 +178,7 @@ def text_of(found: Project, name: str) -> str:
         ),
         (
             MADE,
-            "def test_a(request):\n    request.getfixturevalue('make_book')()\n",
+            "def test_a(request, admin_context):\n    request.getfixturevalue('make_book')()\n",
             ASYNC_MADE,
             "    await request.getfixturevalue('make_book')()\n",
         ),

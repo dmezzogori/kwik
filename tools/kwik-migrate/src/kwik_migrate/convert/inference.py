@@ -183,6 +183,8 @@ class FixtureAt:
     is_certain: bool = True
     is_autouse: bool = False
     node: libcst.CSTNode | None = field(default=None, compare=False)
+    keywords: Mapping[str, libcst.BaseExpression] = field(default_factory=dict, compare=False)
+    """What ``pytest.fixture`` is given, but for the function."""
 
 
 @dataclass(frozen=True)
@@ -2140,7 +2142,8 @@ class Inference:
         autouse = made.given.get("autouse")
         is_autouse = isinstance(autouse, libcst.Name) and autouse.value == "True"
         node = made.node if made.function is None else made.function.node
-        return FixtureAt(name, attribute, made.function, place, kwik=made.kwik, is_autouse=is_autouse, node=node)
+        found = FixtureAt(name, attribute, made.function, place, kwik=made.kwik, is_autouse=is_autouse, node=node)
+        return replace(found, keywords=made.given)
 
     def _renamed_fixtures(self, known: set[str]) -> list[FixtureAt]:
         """

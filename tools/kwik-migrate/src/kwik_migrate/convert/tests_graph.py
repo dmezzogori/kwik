@@ -47,6 +47,7 @@ from libcst.helpers import get_full_name_for_node
 from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import UNKNOWN, CallableReader, Passing, Thing
 from kwik_migrate.convert.calls import CallGraph, ValueReference
+from kwik_migrate.convert.clients import Clients
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.fixpoint import FixtureCalls, callers_in, nearest
 from kwik_migrate.convert.inference import argument
@@ -76,7 +77,6 @@ KEEPING = frozenset(f"builtins.{name}" for name in ("classmethod", "dict", "seta
 """The functions of Python that keep what they are given, or give it back in another object; the others look at it."""
 KEEPERS = frozenset({"setattr", "setitem", "append", "add", "insert", "extend", "update", "setdefault"})
 """The functions and methods that put what they are given into an object or a container."""
-CLIENT = "client"
 SESSION = "session"
 """The fixture of kwik that its client takes the connection from."""
 ENGINE = "engine"
@@ -114,6 +114,12 @@ class FixtureGraph(FixtureCalls):
     """Each fixture by its names: those of the project, wherever pytest may find them, and those of kwik."""
     replacing_kwik: tuple[FixtureAt, ...] = ()
     """The fixtures of the project with the name of one of kwik, each function once."""
+    clients: Clients = field(kw_only=True, repr=False, compare=False)
+    """What the tests do with kwik's client."""
+    task_calls: Mapping[libcst.Call, str] = field(default_factory=dict)
+    """The calls in tests that run a task of Celery in its place, each with the coroutine that has its body."""
+    with_runner: frozenset[str] = frozenset()
+    """The tests and fixtures that have to request ``task_runner`` for these calls."""
     _reader: _Reader = field(kw_only=True, repr=False, compare=False)
 
     @classmethod
@@ -139,6 +145,28 @@ class FixtureGraph(FixtureCalls):
         raw = symbols.raw_functions[symbols.functions[function].scope]
         return tuple(dict.fromkeys(None if one is None else self._node(one) for one in self._reader.filling(raw, name)))
 
+    def set_up_by(self, function: str) -> set[Fixture]:
+        """Return the fixtures that pytest sets up for a test or fixture, with those that these request in turn."""
+        return self._closure([(name, function) for name in self.requests(function)])
+
+    def set_up_for(self, name: str, function: str) -> set[Fixture]:
+        """Return the fixtures that a request of ``name`` by a test or fixture sets up, but for the unknown ones."""
+        return self._closure([(name, function)])
+
+    def _closure(self, pending: list[tuple[str, str]]) -> set[Fixture]:
+        """Return the fixtures that these names stand for, each for a function, and all that they request."""
+        found: set[Fixture] = set()
+        while pending:
+            name, function = pending.pop()
+            for one in self.filling(function, name):
+                if one is None or one in found:
+                    continue
+                found.add(one)
+                if one.function is not None:
+                    pending += [(other, one.function) for other in self.requests(one.function)]
+                pending += [(other, function) for other in names.KWIK_REQUESTS.get(one.kwik or "", ())]
+        return found
+
     def behind(self, expression: libcst.BaseExpression, scope: Scope) -> tuple[Fixture | None, ...]:
         """Return the fixtures whose value ``expression`` is in ``scope``, none when it may be anything else."""
         found = self._reader.fixtures_behind(expression, scope)
@@ -148,6 +176,10 @@ class FixtureGraph(FixtureCalls):
         """Tell whether an expression is the session or engine that an async fixture of kwik gives, for certain."""
         found = self.behind(expression, scope)
         return bool(found) and all(one is not None and one.kwik is not None and one.is_async for one in found)
+
+    def things(self, expression: libcst.BaseExpression, scope: Scope) -> list[Thing]:
+        """Return everything an expression may stand for, also what a fixture gives; see ``callables.Thing``."""
+        return self._reader.things(expression, scope)
 
     def awaits(self, fixture: Fixture) -> bool:
         """Tell whether a fixture, or one that it leads to, is async."""
@@ -311,6 +343,8 @@ class _Reader(CallableReader):
         """Whether what was read last goes through a fixture."""
         self.made: set[libcst.Call] = set()
         """The calls of libraries that make what was read last."""
+        self.known: dict[libcst.Call, str] = {}
+        """The calls that give a response of kwik's client, or another client, each with the class of that."""
         self._stops = False
         self._untyped: libcst.BaseExpression | None = None
         self._tuples: dict[str, tuple[libcst.Tuple, Scope, tuple[_Frame, ...]]] = {}
@@ -376,12 +410,16 @@ class _Reader(CallableReader):
 
     def fixtures_behind(self, expression: libcst.BaseExpression, scope: Scope) -> list[FixtureAt | None]:
         """Return the fixtures whose value an expression is, none when it may be anything else."""
+        found = self.values_behind(expression, scope)
+        return [self.found[thing.name] for thing in found] if all(one.kind == "fixture" for one in found) else []
+
+    def values_behind(self, expression: libcst.BaseExpression, scope: Scope) -> list[Thing]:
+        """Return everything an expression may stand for; the value of a fixture is one, whatever makes it."""
         self._stops = True
         try:
-            found = self.read(expression, scope)
+            return self.read(expression, scope)
         finally:
             self._stops = False
-        return [self.found[thing.name] for thing in found] if all(one.kind == "fixture" for one in found) else []
 
     def made_behind(self, expression: libcst.BaseExpression, scope: Scope) -> set[libcst.Call]:
         """Return the calls of libraries that make the object an expression may be, whatever its annotation says."""
@@ -502,9 +540,8 @@ class _Reader(CallableReader):
         return super()._reference(expression, scope, frames, seen)
 
     def _type(self, expression: libcst.BaseExpression, scope: Scope) -> str | None:
-        # The fixture is wanted there, and not the class of its value, which the result of a function may be too.
-        is_wanted = expression is self._untyped or (self._stops and isinstance(expression, libcst.Call))
-        return None if is_wanted else super()._type(expression, scope)
+        # The fixture is wanted there, and not the class of its value.
+        return None if expression is self._untyped else super()._type(expression, scope)
 
     def _parameter(
         self, function: RawFunction, position: int, frames: tuple[_Frame, ...], seen: set[object]
@@ -518,6 +555,9 @@ class _Reader(CallableReader):
         return [thing for fixture in self.filling(function, name) for thing in self._value_of(fixture, seen)]
 
     def _result(self, call: libcst.Call, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]) -> list[Thing]:
+        if call in self.known:
+            return [Thing("made", self.known[call])]
+        self._untyped = call if self._stops else None  # a function may give back what a fixture gave it
         match call:
             case libcst.Call(
                 func=libcst.Attribute(attr=libcst.Name(value=method)),
@@ -588,12 +628,17 @@ class _Builder:
         self._coroutines.update(
             function for holder, function in self._given if holder in callables and self._may_be_coroutine(function)
         )
+        unresolved: dict[str, list[Site[libcst.Call]]] = {module: [] for module in sorted(self._modules)}
         for site in self._graph.code.calls:
             if site.module in self._modules and not site.is_quoted and not self._is_resolved(site):
+                unresolved[site.module].append(site)
                 self._read_call(site)
         passed_on = tuple(self._passed_on())
+        replacing = self._replacing if self._has_kwik else None
+        clients = Clients(self._symbols, self._reader, self._graph.code, replacing, unresolved)
         return FixtureGraph(
-            calls=self._calls,
+            calls=self._calls | clients.requests,
+            clients=clients,
             unproven=self._unproven,
             alike={name: tuple(sorted(others)) for name, others in sorted(self._alike.items())},
             given=frozenset(self._given),
@@ -1229,7 +1274,7 @@ class _Overrides:
         """Tell whether a fixture makes the client of the tests by hand."""
         function, symbols = fixture.function, self._symbols
         return (
-            fixture.name == CLIENT
+            fixture.name == names.CLIENT
             and function is not None
             and any(
                 symbols.resolve(site.node.func, site.scope) in names.TEST_CLIENTS

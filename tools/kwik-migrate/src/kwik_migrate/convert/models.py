@@ -12,6 +12,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
 import libcst
+import libcst.matchers as m
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import WITHOUT_MEMBERS, _elements, _string, argument, is_none, without_subscript
@@ -72,6 +73,13 @@ class Target:
 
     cls: str | None
     is_many: bool | None
+
+
+def models_of(symbols: SymbolIndex) -> Models:
+    """Return the mapped classes of a project, which are read once."""
+    if symbols.models is None:
+        symbols.models = Models(symbols)
+    return symbols.models
 
 
 class Models:
@@ -162,6 +170,23 @@ class Models:
             lazy = self._lazy.get((info.name, attribute))
             return None if lazy == WRITE_ONLY else lazy
         return RAISE if self.raises(cls, attribute) else self._of_kwik(names.KWIK_DEFERRED, cls, attribute)
+
+    @cached_property
+    def deferred(self) -> frozenset[tuple[str, str]]:
+        """The columns that only a read of them loads: made with ``deferred(...)``, or with the option of that name."""
+        return frozenset(
+            (name, attribute)
+            for name, info in self._symbols.classes.items()
+            for attribute, bindings in info.scope.bindings.items()
+            for call, scope in self._calls_of(bindings)
+            if (made := self._last_name(call.func, scope)) == DEFERRED
+            or (made in MAPPED_BY and m.matches(argument(call, None, DEFERRED) or call, m.Name("True")))
+        )
+
+    def is_deferred(self, cls: str, attribute: str) -> bool:
+        """Tell whether an attribute of a class is one of these."""
+        info = self._definition(cls, attribute)
+        return info is not None and (info.name, attribute) in self.deferred
 
     def raises(self, cls: str, attribute: str) -> bool:
         """Tell whether an attribute is a relationship of a model of kwik that raises where it is not loaded."""

@@ -51,8 +51,8 @@ APP = {
     "pytest.ini": CONFIG,
     "src/app/models.py": "from kwik.models import Base\nclass Book(Base): ...\n",
     "src/app/crud.py": (
-        "from kwik.crud import AutoCRUD\nfrom app.models import Book\n"
-        "class BooksCRUD(AutoCRUD[Book, Book, Book, int]): ...\ncrud_books = BooksCRUD()\n"
+        "from kwik.crud import AutoCRUD, UserCtx\nfrom app.models import Book\n"
+        "class BooksCRUD(AutoCRUD[UserCtx, Book, Book, Book, int]): ...\ncrud_books = BooksCRUD()\n"
     ),
     "src/app/kept.py": (
         "from sqlalchemy import Engine\nfrom sqlalchemy.orm import Session\n"
@@ -113,6 +113,7 @@ LIBRARIES = {
         "class Context:\n    def __init__(self, session, user=None):\n"
         "        if isinstance(session, {refused}): raise TypeError('Context needs an AsyncSession')\n"
         "        self.session, self.user = session, user\n"
+        "UserCtx = Context\n"
         "class AutoCRUD:\n    def __class_getitem__(cls, _): return cls\n"
         "    {A}def create(self, *, obj_in, context):\n"
         "        context.session.add(obj_in)\n        {W}context.session.flush()\n        return obj_in\n"
@@ -498,18 +499,25 @@ def node_id(test: str) -> str:
     return f"{'/'.join(parts[: place + 1])}.py::{'::'.join(parts[place + 1 :])}"
 
 
-def reported_tests(analysis: Analysis, config: Config, *, is_certain: bool, without: Collection[str] = ()) -> set[str]:
+def reported_tests(
+    analysis: Analysis,
+    config: Config,
+    *,
+    is_certain: bool,
+    without: Collection[str] = (),
+    others: Collection[str] = (),
+) -> set[str]:
     """
     Return the tests that are reported, or that run a fixture or function that is.
 
     With ``is_certain`` they are those that a call in sight leads there, and nowhere else. The ``CV054`` of the tests in
-    ``without`` does not count.
+    ``without`` does not count; ``others`` are functions that are reported as well.
     """
     symbols, functions = analysis.facts.symbols, analysis.facts.symbols.functions
     reported = {item.holder for item in analysis.blocked if item.code != "CV054" or item.holder not in without}
     # A fake that something async gets has to give an async object first.
     fakes = {entry.message.split("`")[1] for entry in report(analysis, config) if AGAIN in str(entry.fix)}
-    reported |= set() if is_certain else fakes
+    reported |= {*others} if is_certain else {*others, *fakes}
 
     def is_run_for(function: str, test: str) -> bool:
         """Tell whether a function, or the fixture that it is in, may run for a test: others may have another one."""

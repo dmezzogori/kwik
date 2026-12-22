@@ -1,9 +1,9 @@
-from kwik.crud import AutoCRUD
+from kwik.crud import AutoCRUD, UserCtx
 
 from app.models import Book
 
 
-class BooksCRUD(AutoCRUD[Book, Book, Book, int]): ...
+class BooksCRUD(AutoCRUD[UserCtx, Book, Book, Book, int]): ...
 
 
 crud_books = BooksCRUD()
