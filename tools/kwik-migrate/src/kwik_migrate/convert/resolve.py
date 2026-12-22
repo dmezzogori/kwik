@@ -166,7 +166,14 @@ def _attribute_target(
     type_ = symbols.type_of(func.value, scope)
     owner = None if type_ is None else CONVERTED_OWNERS.get(type_) or _async_owner(type_, method, symbols)
     if owner is None:
-        return _definition(name, symbols, manifest)
+        found = _definition(name, symbols, manifest)
+        if found is not None or type_ is not None:
+            return found
+        # Nothing says what the object is, but where it comes from may.
+        value = symbols.origins.value(func.value, scope)
+        owner = CONVERTED_OWNERS.get(value.kind or "") if value.state == State.ASYNC else None
+        if owner is None:
+            return None
     return _on_session(func, owner, scope, symbols)
 
 

@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import indent
 
 import pytest
 from kwik_migrate.convert import tasks
@@ -474,14 +475,14 @@ def test_a_family_with_a_member_that_stays_sync(tmp_path: Path) -> None:
 
 
 def test_the_stub_of_a_protocol_follows_a_class_that_names_it(tmp_path: Path) -> None:
-    """A call through the protocol is not proven, so it is left for the review of such calls."""
+    """A call through the protocol is not proven, so it has to be edited."""
     source = (
         "from typing import Protocol\nclass P(Protocol):\n    def go(self): ...\n"
         f"class K(P):\n    def go(self):\n        {KWIK}\n"
         "def f(p: P):\n    p.go()\n"
     )
     a = source_analysis(tmp_path, source)
-    assert (names(a), awaited(a), blocked(a)) == ({"P.go", "K.go"}, [KWIK], [("p.go()", "CV010")])
+    assert (names(a), awaited(a), blocked(a)) == ({"P.go", "K.go"}, [KWIK], [("p.go()", "CV022")])
     a = source_analysis(tmp_path, source.replace("K(P)", "K"))
     assert names(a) == {"K.go"}
 
@@ -583,9 +584,9 @@ def test_a_converted_function_that_is_passed_on(tmp_path: Path, source: str, exp
 
 def test_a_decorator_of_the_project_calls_what_is_converted(tmp_path: Path) -> None:
     """Its wrapper has to await, unless it has another one for coroutines."""
-    deco = "def deco(fn):\n    def inner(*args):\n        return fn(*args)\n    return inner\n"
+    deco = "def deco(fn):\n    def inner(*args):\n        return [fn(*args)]\n    return inner\n"
     a = source_analysis(tmp_path, f"{deco}@deco\n{LOAD}def f():\n    load()\n")
-    assert (names(a), blocked(a)) == ({"load"}, [("fn(*args)", "CV022"), ("load()", "CV010")])
+    assert (names(a), blocked(a)) == ({"load"}, [("fn(*args)", "CV022"), ("load()", "CV022")])
     both = deco.replace(
         "    return inner", "    async def outer(*args):\n        return await fn(*args)\n    return outer or inner"
     )
@@ -720,3 +721,208 @@ def test_the_analysis_does_not_depend_on_hashes() -> None:
         for seed in ("1", "2", "3")
     }
     assert len(found) == 1
+
+
+# -- sessions without a type -----------------------------------------------------------------------------------
+
+
+UNTYPED = (
+    "engine = create_engine(1)\nLocal = create_session_factory(engine)\ndef get_session():\n    return Local()\n"
+    "def get_engine():\n    return engine\ndef get_maker():\n    return Local\n"
+    "async def make():\n    return Local()\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "sites"),
+    [
+        ("s = get_session()\n    return s.scalar(1)", ["s.scalar(1)"]),
+        ("return get_session().scalar(1)", ["get_session().scalar(1)"]),
+        ("return get_maker()().scalar(1)", ["get_maker()().scalar(1)"]),
+        ("return (made() or get_session()).info", []),
+        ("return get_engine().dispose()", ["get_engine().dispose()"]),
+        ("with get_engine().connect() as c:\n        c.execute(1)", ["c.execute(1)"]),
+        ("with get_session() as s:\n        s.flush()", ["s.flush()"]),
+        ("with get_session().begin():\n        pass", []),
+        ("get_session().add(1)", []),
+    ],
+)
+def test_the_origin_of_an_object_is_its_type(tmp_path: Path, body: str, sites: list[str]) -> None:
+    """A function without annotations that gives what a factory of kwik makes gives a session, engine or connection."""
+    a = source_analysis(tmp_path, f"{UNTYPED}@router.get('/')\ndef route():\n    {body}\n")
+    assert awaited(a) == sites
+    assert ("route" in names(a)) == bool(sites or "with" in body)
+    assert (len(a.enter_sites), blocked(a)) == (body.count("with "), [])
+
+
+def test_the_result_of_a_coroutine_without_a_type(tmp_path: Path) -> None:
+    """``await`` gives what the function returns."""
+    a = source_analysis(tmp_path, f"{UNTYPED}async def f():\n    return (await make()).scalar(1)\n")
+    assert awaited(a) == ["(await make()).scalar(1)"]
+
+
+def test_an_object_that_may_be_a_session(tmp_path: Path) -> None:
+    """When its methods may be those of something else, what they are is for a person to say."""
+    source = (
+        f"{UNTYPED}@router.get('/')\ndef route(q):\n    s = get_session() if q else get_engine()\n    s.execute(1)\n"
+    )
+    a = source_analysis(tmp_path, f"{source}    get_session().flush()\n")
+    assert awaited(a) == ["get_session().flush()"]
+    assert blocked(a) == [("s.execute(1)", "CV022")]
+    # The transaction of a session has the names of its methods.
+    a = source_analysis(tmp_path, f"{ROUTE}with session.begin_nested() as nested:\n        nested.rollback()\n")
+    assert (awaited(a), blocked(a)) == ([], [("nested.rollback()", "CV022")])
+
+
+@pytest.mark.parametrize(
+    ("helpers", "call", "uses"),
+    [
+        ("def helper(db):\n    return db.scalar(1)\n", "helper(session)", {"helper": ["db.scalar(1)"]}),
+        ("def helper(db):\n    d = db\n    return d.scalar(1)\n", "helper(session)", {"helper": ["d.scalar(1)"]}),
+        ("def helper(db):\n    with db.begin():\n        db.add(1)\n", "helper(session)", {"helper": ["db.begin()"]}),
+        (
+            "def first(x):\n    return second(x)\ndef second(db):\n    db.flush()\n    db.flush()\n",
+            "first(session)",
+            {"second": ["db.flush()", "db.flush()"]},
+        ),
+        (
+            "class K:\n    def __init__(self, x):\n        self.db = x\n    def go(self):\n        self.db.get(1, 2)\n",
+            "K(session).go()",
+            {"K.go": ["self.db.get(1, 2)"]},
+        ),
+        # A converted function has the same problem.
+        (f"def helper(db):\n    {KWIK}\n    db.flush()\n", "helper(session)", {"helper": ["db.flush()"]}),
+        ("def helper(db):\n    db.add(1)\n    db.other()\n", "helper(session)", {}),
+        ("def helper(db):\n    db.flush()\n", "helper(Session(eng))", {}),
+        ("def helper(db):\n    db.flush()\n", "helper(made())", {}),
+        ("def helper(db: Session):\n    db.flush()\n", "helper(session)", {}),
+    ],
+)
+def test_an_async_session_given_to_a_parameter_without_a_type(
+    tmp_path: Path, helpers: str, call: str, uses: dict[str, list[str]]
+) -> None:
+    """What the function does with it is not proven, so it is reported there, once for each function."""
+    a = source_analysis(tmp_path, f"{helpers}{ROUTE}{call}\n    session.flush()\n")
+    found: dict[str, list[str]] = {}
+    for item in a.blocked:
+        assert item.code == "CV022"
+        found.setdefault(item.holder.removeprefix("app.m."), []).append(text_at(a, item.site))
+    assert found == uses
+    assert codes(a) == ["CV022"] * len(uses)
+
+
+# -- calls under a decorator -----------------------------------------------------------------------------------
+
+
+BOTH = (
+    "def deco(fn):\n    if inspect.iscoroutinefunction(fn):\n        @functools.wraps(fn)\n"
+    "        async def outer(*args):\n            made()\n            return await fn(*args)\n        return outer\n"
+    "    @functools.wraps(fn)\n    def inner(*args):\n        result = fn(*args)\n        return result\n"
+    "    return inner\n"
+)
+ASSIGNED = (
+    "def deco(fn):\n    async def outer(*args):\n        return await fn(*args)\n"
+    "    def inner(*args):\n        return fn(*args)\n"
+    "    wrapper = outer if asyncio.iscoroutinefunction(fn) else inner\n    return functools.wraps(fn)(wrapper)\n"
+)
+PASSED = (
+    "def deco(fn):\n    @functools.wraps(fn)\n    def inner(*args):\n        made()\n        return fn(*args)\n"
+    "    return inner\n"
+)
+WRAPS = "def deco(fn):\n    def inner(*args):\n        {}\n    return inner\n"
+
+
+@pytest.mark.parametrize(
+    ("decorator", "use"),
+    [
+        (f"import inspect\n{BOTH}", "@deco"),
+        (f"import inspect\ndef make(name):\n{indent(BOTH, '    ')}    return deco\n", "@make(1)"),
+        (ASSIGNED, "@deco"),
+        (PASSED, "@deco"),
+        ("def deco(fn):\n    made(fn)\n    fn.tag = 1\n    return fn\n", "@deco"),
+        ("def make(name):\n    def deco(fn):\n        return fn\n    return deco\n", "@make('x')"),
+        (WRAPS.format("x = fn(*args)\n        return x"), "@deco"),
+        ("import tenacity\n", "@tenacity.retry(stop=1)"),
+        ("from tenacity import retry\n", "@retry"),
+        ("import backoff\n", "@backoff.on_exception(1, 2)"),
+        ("from typing_extensions import deprecated\n", "@deprecated('x')"),
+        ("from pydantic import validate_call\n", "@validate_call"),
+    ],
+)
+def test_a_decorator_that_gives_the_coroutine(tmp_path: Path, decorator: str, use: str) -> None:
+    """A call of the function gives its coroutine, so the caller is converted as for any other function."""
+    a = source_analysis(tmp_path, f"{decorator}{use}\n{LOAD}def f():\n    return load()\n")
+    assert names(a) == {"load", "f"}
+    assert awaited(a) == [KWIK, "load()"]
+    assert (blocked(a), a.entries) == ([], ())
+
+
+@pytest.mark.parametrize(
+    ("decorator", "use"),
+    [
+        # What runs is not known, or not that.
+        ("", "@wrap"),
+        (WRAPS.format("x = fn(*args)\n        made(x)\n        return x"), "@deco"),
+        (WRAPS.format("return [fn(*args)]"), "@deco"),
+        (WRAPS.format("if made():\n            return 1\n        return fn(*args)"), "@deco"),
+        (WRAPS.format("if made():\n            return fn(*args)"), "@deco"),
+        (PASSED.replace("made()", "crud_users.get(entity_id=2, context=None)"), "@deco"),
+        (BOTH.replace("inspect.iscoroutinefunction(fn)", "made()"), "@deco"),
+        (BOTH.replace("await fn", "fn"), "@deco"),
+    ],
+)
+def test_a_decorator_that_may_give_something_else(tmp_path: Path, decorator: str, use: str) -> None:
+    """The caller has to be edited: it is one finding, with the function and its decorator."""
+    source = f"import inspect\n{decorator}{use}\n{LOAD}def f():\n    load()\n    return load()\n"
+    a = source_analysis(tmp_path, source)
+    assert "load" in names(a)
+    assert "f" not in names(a)
+    assert [item for item in blocked(a) if item[0] == "load()"] == [("load()", "CV022")] * 2
+    [entry] = [entry for entry in a.entries if "`app.m.f`" in entry.message]
+    assert (entry.code, "`app.m.load`" in entry.message, use.partition("(")[0][1:] in entry.message) == (
+        "CV022",
+        True,
+        True,
+    )
+
+
+def test_calls_that_are_not_proven_are_callers(tmp_path: Path) -> None:
+    """A function that is also named somewhere has callers then, so that place is only to be reviewed."""
+    a = source_analysis(tmp_path, f"@wrap\n{LOAD}table = [load]\ndef f():\n    load()\n")
+    assert codes(a) == ["CV011", "CV022"]
+    assert "app.m.f" in a.entries[1].message
+
+
+def test_a_method_of_the_project_behind_a_class_of_kwik(tmp_path: Path) -> None:
+    """Kwik has no public method that the table does not list, so the next class of the order may define it."""
+    source = (
+        "from kwik.crud import AutoCRUD\nclass Search:\n    def search(self):\n"
+        f"        return {KWIK}\n    def _hidden(self):\n        return {KWIK}\n"
+        "class Books(AutoCRUD, Search): ...\nbooks = Books()\n"
+        "def f():\n    books.search()\ndef g():\n    books._hidden()\n"
+    )
+    a = source_analysis(tmp_path, source)
+    assert names(a) == {"Search.search", "Search._hidden", "f"}
+    assert blocked(a) == [("books._hidden()", "CV022")]
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "    if made():\n        wrapper = outer\n    else:\n        wrapper = inner\n    return wrapper\n",
+        "    wrapper = functools.wraps(f)(inner)\n    return wrapper\n",
+        "    return inner\n",
+    ],
+)
+def test_the_sync_variant_of_a_decorator_that_is_assigned_first(tmp_path: Path, ending: str) -> None:
+    """A function with an async and a sync one in it that returns one of them has a variant for each kind."""
+    source = "def deco(f):\n    async def outer():\n        load()\n    def inner():\n        load()\n"
+    a = source_analysis(tmp_path, f"{LOAD}{source}{ending}")
+    assert (names(a), awaited(a), blocked(a)) == ({"load"}, [KWIK, "load()"], [("load()", "CV030")])
+
+
+@pytest.mark.parametrize("decorator", ["functools.lru_cache(maxsize=1)", "functools.lru_cache", "functools.cache"])
+def test_a_cached_function_is_not_converted(tmp_path: Path, decorator: str) -> None:
+    """The cache would keep a coroutine, which can be awaited once."""
+    a = source_analysis(tmp_path, f"{LOAD}@{decorator}\ndef f():\n    return load()\ndef g():\n    return f()\n")
+    assert (names(a), blocked(a)) == ({"load"}, [("load()", "CV030")])

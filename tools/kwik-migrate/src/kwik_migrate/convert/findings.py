@@ -37,13 +37,17 @@ EXTERNAL = "in a method that a library calls without awaiting it, or in one that
 ITERATED = "it becomes an async generator, which only `async for` or FastAPI can read"
 MANAGED = "it becomes an async generator, which `contextmanager` cannot use"
 IN_THREAD = "it runs in a thread, where nothing awaits it"
-UNPROVEN = "a call that may lead to a function that becomes a coroutine"
+UNPROVEN = "it is called in a way that does not prove that its coroutine comes back"
+OF_PROTOCOL = "it is a method of the protocol `{}`, which any class may take the place of"
+HIDDEN = "its decorator {} may not give its coroutine"
 DECORATED = "its decorator calls it without awaiting it"
 IN_TABLE = "it is named here and not called, and nothing in sight calls it"
 PASSED_ON = "it is named here and not called: what calls it from there must await it"
 UNDER_DECORATOR = "a decorator that is not known calls it, and nothing in sight does"
 SESSION_FOR = "it makes a session that `{}` uses, in a function that stays sync"
 GIVEN_ASYNC = "it is given an engine or a session that becomes async"
+UNTOLD = "it is a coroutine if the object is a session, which its sources do not settle"
+UNTYPED = "async code gives it the object, and nothing in the function shows that it is an async one"
 PASSES_ASYNC = "it is given a session that becomes async, and stays sync"
 SHARED_FACTORY = "what it makes is used from `{}`, which runs in the event loop, and from `{}`, which stays sync"
 
@@ -57,6 +61,8 @@ KINDS = {
 
 RUN_MAIN = "start it with `runner.script(main)`"
 AWAIT_IT = "await it in the event loop, or add the function that calls it to `async_roots`"
+ANNOTATE = "annotate the object with its async class, as in `db: AsyncSession`, and convert again"
+AWAIT_HIDDEN = "await the call, once what is between it and the function gives the coroutine"
 ADD_ROOT = "add it to `async_roots` when what calls it awaits it"
 SPLIT = "split it by hand: an async version for the first and a sync one for the second"
 SPLIT_FACTORY = "make a sync one of its own for the code that stays sync"
@@ -134,8 +140,8 @@ class Findings:
         others = sorted({item.holder for item in items} - {first.holder})
         if others:
             message += f"; also {_names(others)}"
-        is_main = self._is_in_main(first.site)
-        return self._entry("CV022", first.site.module, first.site.line, message, RUN_MAIN if is_main else AWAIT_IT)
+        fix = first.fix or (RUN_MAIN if self._is_in_main(first.site) else AWAIT_IT)
+        return self._entry("CV022", first.site.module, first.site.line, message, fix)
 
     def _is_in_main(self, site: CallSite) -> bool:
         """Tell whether a place is in the ``if __name__ == "__main__":`` block of its module."""

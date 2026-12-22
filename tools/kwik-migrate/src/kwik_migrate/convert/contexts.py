@@ -11,14 +11,14 @@ from typing import TYPE_CHECKING
 import libcst
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.decorators import inner_functions
 from kwik_migrate.convert.inference import PROPERTIES, is_accessor
 from kwik_migrate.convert.roots import DEPENDENCY, FIXTURE
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
     from kwik_migrate.convert.calls import ValueReference
     from kwik_migrate.convert.roots import Roots
+    from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
 
 SPECIAL_METHOD = "special method that Python calls without awaiting it"
@@ -26,6 +26,7 @@ PROPERTY = "property"
 VALIDATOR = "function that Pydantic calls"
 SQLALCHEMY = "function that SQLAlchemy calls"
 EVENT_HANDLER = "event handler of SQLAlchemy"
+CACHED = "function whose result a cache keeps"
 GENERATOR = "generator that is neither a dependency nor a fixture"
 DELEGATING = "generator with `yield from` or a returned value, which an async one cannot have"
 VARIANT = "sync variant of a function that is also defined as async"
@@ -94,9 +95,10 @@ def _by_definition(info: FunctionInfo, symbols: SymbolIndex, roots: Roots) -> st
     if names.EVENT_DECORATOR in info.decorators:
         return EVENT_HANDLER
     for package, reason in (("pydantic.", VALIDATOR), ("sqlalchemy.", SQLALCHEMY)):
-        if any(decorator.startswith(package) for decorator in info.decorators):
+        if any(name.startswith(package) and name not in names.COROUTINE_DECORATORS for name in info.decorators):
             return reason
-    return _of_generator(info, symbols, roots) if info.is_generator else None
+    reason = _of_generator(info, symbols, roots) if info.is_generator else None
+    return reason if names.CACHES.isdisjoint(info.decorators) else CACHED
 
 
 def _of_generator(info: FunctionInfo, symbols: SymbolIndex, roots: Roots) -> str | None:
@@ -123,38 +125,25 @@ class _Delegates(libcst.CSTVisitor):
 
 def _variants(symbols: SymbolIndex) -> set[str]:
     """
-    Return the sync functions that have an async twin: one of the same name, or one that the same function returns.
+    Return the sync functions that have an async twin: one of the same name, or one that the same function defines.
 
-    A decorator that wraps sync and async functions returns either of two functions defined in it.
+    A decorator for sync and async functions defines one of each, and returns either.
     """
     found: set[str] = set()
     for name, infos in symbols.redefinitions.items():
         if len({getattr(info, "is_async", None) for info in infos}) > 1:
             found.add(name)
-    inner: dict[str, list[FunctionInfo]] = {}
-    for info in symbols.function_of.values():
-        outer, _, _ = info.name.rpartition(".<locals>.")
-        if outer:
-            inner.setdefault(outer, []).append(info)
-    for outer, infos in inner.items():
-        if outer not in symbols.functions or len({info.is_async for info in infos}) == 1:
+    inner: dict[Scope, list[bool]] = {}
+    for raw in symbols.raw_functions.values():
+        inner.setdefault(raw.enclosing, []).append(raw.node.asynchronous is not None)
+    for scope, kinds in inner.items():
+        if scope.kind != "function" or len(set(kinds)) == 1:
             continue
-        returned = set(_returned_names(symbols, outer))
-        given = [info for info in infos if info.node.name.value in returned]
-        if any(info.is_async for info in given):
-            found.update(info.name for info in given if not info.is_async)
+        outer = symbols.raw_functions[scope]
+        for value in outer.returned:
+            given = inner_functions(value, outer, symbols)
+            found.update(raw.name for raw in given if raw is not None and raw.node.asynchronous is None)
     return found
-
-
-def _returned_names(symbols: SymbolIndex, function: str) -> Iterator[str]:
-    """Yield the names in what a function returns, also those it gives to a call, as in ``wraps(f)(wrapper)``."""
-    for raw in symbols.definitions_of(function, rebound=True):
-        pending: list[libcst.CSTNode] = list(raw.returned)
-        while pending:
-            node = pending.pop()
-            if isinstance(node, libcst.Name):
-                yield node.value
-            pending.extend(node.children)
 
 
 def find_excluded(symbols: SymbolIndex) -> frozenset[str]:

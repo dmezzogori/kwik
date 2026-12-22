@@ -13,9 +13,17 @@ from typing import TYPE_CHECKING, Literal
 import libcst
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.decorators import Decorators
 from kwik_migrate.convert.families import is_store_session
 from kwik_migrate.convert.inference import argument, without_subscript
-from kwik_migrate.convert.resolve import Resolved, resolve_call, resolve_on_session, run_sync_callback
+from kwik_migrate.convert.resolve import (
+    CONVERTED_OWNERS,
+    OWNERS,
+    Resolved,
+    resolve_call,
+    resolve_on_session,
+    run_sync_callback,
+)
 from kwik_migrate.convert.values import Site as FactorySite
 from kwik_migrate.convert.values import State
 
@@ -25,7 +33,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.calls import CallGraph
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.sites import Site
-    from kwik_migrate.convert.symbols import SymbolIndex
+    from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
     from kwik_migrate.convert.values import Value
 
 Form = Literal["await", "enter"]
@@ -77,6 +85,10 @@ class Use:
     passes: frozenset[CallSite] = frozenset()
     is_done: bool = False
     """The call is awaited already, or entered with ``async with``."""
+    is_untold: bool = False
+    """The object may be a session or another one, so it is not proven that its method is a coroutine."""
+    through: frozenset[str] = frozenset()
+    """The wrappers of the project's decorators that give the coroutine as long as they stay sync."""
     runner: str | None = None
     """The function that is given the coroutine and runs it."""
 
@@ -108,6 +120,7 @@ class Uses:
     """The calls in a lambda that ``run_sync`` runs."""
     passes: Mapping[libcst.CSTNode, frozenset[CallSite]]
     """The factories of the sessions a call of a function of the project passes, or is made on, when there are any."""
+    decorators: Decorators
     run_by: Mapping[libcst.CSTNode, str]
     """What runs the coroutine of a call it is given, by the call."""
     symbols: SymbolIndex = field(repr=False)
@@ -138,6 +151,7 @@ def find_uses(
         frozenset(finder.sync_calls),
         frozenset(finder.in_run_sync),
         finder.passes,
+        finder.decorators,
         finder.runners,
         symbols,
     )
@@ -157,6 +171,7 @@ class _Finder:
         self.in_run_sync: set[libcst.CSTNode] = set()
         self.passes: dict[libcst.CSTNode, frozenset[CallSite]] = {}
         self.runners: dict[libcst.CSTNode, str] = {}
+        self.decorators = Decorators(symbols, graph.code)
         self._symbols = symbols
         self._graph = graph
         self._code = graph.code
@@ -220,6 +235,8 @@ class _Finder:
         *,
         needs: frozenset[CallSite] = frozenset(),
         passes: frozenset[CallSite] = frozenset(),
+        is_untold: bool = False,
+        through: frozenset[str] = frozenset(),
     ) -> None:
         place: Place = "annotation" if site.node in self._code.in_annotations else "body"
         within = None
@@ -241,6 +258,8 @@ class _Finder:
                 needs=needs,
                 passes=passes,
                 is_done=site.node in self._code.awaited,
+                is_untold=is_untold,
+                through=through,
                 runner=self.runners.get(site.node),
             )
         )
@@ -267,6 +286,13 @@ class _Finder:
             self._add(site, "await", "loop", names.ASYNCIO_RUN)
         found = self._resolved(site)
         if found is None:
+            if (callee := self._decorated(site)) is not None:
+                passes = self._passed(call, scope)
+                self._add(
+                    site, "await", "project", callee.name, passes=passes, through=self.decorators.wrappers(callee)
+                )
+            else:
+                self._read_untold(site)
             return
         if found.kind == "project":
             self._add(site, "await", "project", found.target, passes=self._passed(call, scope))
@@ -284,12 +310,37 @@ class _Finder:
             elif found.kind == "session_awaitable":
                 self._add(site, "await", "session", target, needs=needs)
 
+    def _decorated(self, site: Site[libcst.Call]) -> FunctionInfo | None:
+        """Return the function a call leads to when only its decorators, which give its coroutine, hide it."""
+        symbols, func = self._symbols, site.node.func
+        found = symbols.functions_behind(func, site.scope)
+        if len(found) != 1 or self._code.is_bound(func) or symbols.variable_bindings(found[0].name):
+            return None
+        [info] = found
+        is_stub = info.class_name is not None and symbols.is_protocol(info.class_name)
+        is_known = symbols.functions[info.name] is info and info.name not in symbols.redefinitions
+        return info if is_known and not is_stub and info.decorators and self.decorators.give_coroutine(info) else None
+
+    def _read_untold(self, site: Site[libcst.Call]) -> None:
+        """Add a method that is a coroutine of one of the classes its object may be of."""
+        func = site.node.func
+        if not isinstance(func, libcst.Attribute) or self._symbols.type_of(func.value, site.scope) is not None:
+            return
+        methods = [self._symbols.manifest.session_methods.get((owner, func.attr.value)) for owner in OWNERS.values()]
+        if not any(method is not None and method.awaitable for method in methods):
+            return
+        value = self._symbols.origins.value(func.value, site.scope)
+        if value.state == State.ASYNC and value.kind not in CONVERTED_OWNERS:
+            self._add(site, "await", "session", func.attr.value, needs=self._sites(value), is_untold=True)
+
     def _read_entered(self, site: Site[libcst.BaseExpression]) -> None:
         """Add what ``with`` enters besides the methods of sessions, engines and connections."""
         node, scope = site.node, site.scope
         callee = self._symbols.resolve(node.func, scope) if isinstance(node, libcst.Call) else None
         type_ = self._symbols.type_of(node, scope)
         is_scope = callee in SYNC_SESSION_CONTEXTS
+        if type_ is None and not is_scope and not self._gives_generator(site):
+            type_ = self._symbols.origins.value(node, scope).kind
         if not is_scope and (type_ is None or not self._is_entered(type_)):
             return
         if isinstance(node, libcst.Call):
@@ -303,6 +354,11 @@ class _Finder:
         self._add(site, "enter", "session", target, needs=self._sites(value))
         if is_scope and callee is not None:
             self._add_factory(self._calls[node], callee, value)
+
+    def _gives_generator(self, site: Site[libcst.BaseExpression]) -> bool:
+        """Tell whether ``with`` enters a context manager made of a generator, and not what it yields."""
+        func = site.node.func if isinstance(site.node, libcst.Call) else None
+        return func is not None and any(info.is_generator for info in self._symbols.functions_behind(func, site.scope))
 
     def _is_entered(self, type_: str) -> bool:
         return any(self._symbols.is_subclass(type_, cls) for cls in ENTERED_TYPES)

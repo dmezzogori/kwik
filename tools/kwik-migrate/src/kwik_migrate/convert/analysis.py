@@ -60,6 +60,7 @@ from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
 from kwik_migrate.convert.resolve import is_transparent
 from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, TEST
 from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.untyped import UntypedReader
 from kwik_migrate.convert.uses import CallSite, direct_offload
 
 if TYPE_CHECKING:
@@ -99,6 +100,8 @@ class Blocked:
     reason: str
     within: CallSite | None = None
     cause: CallSite | None = None
+    fix: str | None = None
+    """What to do, when it is not what its code says for the others."""
     entry: Entry | None = None
 
 
@@ -186,6 +189,7 @@ def _analyse(facts: Facts) -> Analysis:
     outcome.place_factories()
     outcome.place_uses()
     outcome.place_edges()
+    outcome.place_untyped()
     outcome.place_references()
     blocked, entries = outcome.findings()
     return Analysis(
@@ -261,6 +265,10 @@ class _Outcome:
         is_shared = owner.name in self.facts.sync_only and owner.name in self.async_labels
         return is_shared or owner.name not in self.facts.pinned
 
+    def _runs_async(self, owner: FunctionInfo | ClassInfo | None) -> bool:
+        """Tell whether a function runs in the event loop, with async sessions, whether or not it awaits."""
+        return self._awaits(owner) or self._has_async_session(owner)
+
     def _async_labels(self) -> dict[str, str]:
         """
         Return the functions that async code leads to, each with the nearest root, without what only tests lead to.
@@ -314,7 +322,7 @@ class _Outcome:
         needed: set[CallSite] = set()
         for use in self.facts.uses.uses:
             owner = use.code.owner
-            if use.place == "run_sync" or not (self._awaits(owner) or self._has_async_session(owner)):
+            if use.is_untold or use.place == "run_sync" or not self._runs_async(owner):
                 continue
             is_coroutine = use.kind == "kwik" or (use.kind == "project" and use.target in self.converted)
             sites = use.needs if use.kind == "session" else use.passes if is_coroutine else frozenset()
@@ -377,6 +385,9 @@ class _Outcome:
                 continue
             if not self._gives_coroutine(use):
                 continue
+            if use.is_untold:
+                self._block(use.code, use.target, use.site, use=use, detail=findings.UNTOLD, fix=findings.ANNOTATE)
+                continue
             is_generator = use.kind == "project" and facts.symbols.functions[use.target].is_generator
             if is_generator:
                 self._block(use.code, use.target, use.site, use=use, detail=findings.ITERATED)
@@ -406,13 +417,13 @@ class _Outcome:
         In the event loop the function would run there too, and be converted or reported itself.
         """
         passed = self.facts.uses.passes.get(code.node, frozenset())
-        is_inside = self._awaits(code.owner) or self._has_async_session(code.owner)
+        is_inside = self._runs_async(code.owner)
         return not is_inside and callee in self.facts.reaching and not passed.isdisjoint(self.rewritten)
 
     def _leave(self, use: Use) -> None:
         """Record a use of a session that stays sync, when async code would have had an async one."""
         owner = use.code.owner
-        if not (self._awaits(owner) or self._has_async_session(owner)):
+        if not self._runs_async(owner):
             return
         cause = next((site for site in sorted(use.needs & self.final.failed) if site in self.causes), None)
         if cause is not None and cause != use.site:
@@ -425,7 +436,7 @@ class _Outcome:
     def _record(self, blocked: Blocked, key: Key) -> None:
         self.blocked.setdefault((blocked.site, blocked.target), (blocked, key))
 
-    def _block(
+    def _block(  # noqa: PLR0913
         self,
         code: Site[libcst.CSTNode],
         target: str,
@@ -433,11 +444,12 @@ class _Outcome:
         *,
         use: Use | None = None,
         detail: str = "",
+        fix: str | None = None,
     ) -> None:
         """Record a coroutine that is not awaited; without ``use``, the function around it is what counts."""
         within = None if use is None else use.within
         found, reason, key = self._finding(code.owner, code.caller, use)
-        self._record(Blocked(site, target, code.caller, found, detail or reason, within=within), key)
+        self._record(Blocked(site, target, code.caller, found, detail or reason, within=within, fix=fix), key)
 
     def _finding(  # noqa: PLR0911
         self, owner: FunctionInfo | ClassInfo | None, holder: str, use: Use | None
@@ -479,7 +491,8 @@ class _Outcome:
     def place_edges(self) -> None:
         """Record the calls of converted functions that go through a thread, or that are not proven."""
         facts = self.facts
-        settled = facts.graph.code.awaited | facts.uses.run_by.keys()
+        proven = {use.code.node for use in facts.uses.uses if use.kind == "project"}
+        settled = facts.graph.code.awaited | facts.uses.run_by.keys() | proven
         calls = {site.node: site for site in facts.graph.code.calls}
         for edge in facts.graph.edges:
             if edge.node not in calls or edge.node in facts.more:
@@ -501,10 +514,25 @@ class _Outcome:
             elif edge.kind == "unproven" and edge.node not in settled:
                 if isinstance(edge.node.func, libcst.Call) and self._makes_manager(edge.node.func, code.scope):
                     continue  # the function is reported where ``contextmanager`` gets it
-                is_silent = code.caller in facts.excluded or code.caller in facts.tasks
-                found = None if is_silent else "CV010"
-                self._record(Blocked(site, edge.callee, edge.caller, found, findings.UNPROVEN), ("", edge.caller))
+                self._block(code, edge.callee, site, detail=self._why_hidden(edge.callee), fix=findings.AWAIT_HIDDEN)
         self._place_wrappers()
+
+    def _why_hidden(self, function: str) -> str:
+        """Return why a call that leads to a function does not prove that it gives its coroutine."""
+        symbols = self.facts.symbols
+        info = symbols.functions[function]
+        if info.class_name is not None and symbols.is_protocol(info.class_name):
+            return findings.OF_PROTOCOL.format(info.class_name)
+        unknown = [f"`{name}`" for name in info.decorators if not is_transparent(name, symbols)]
+        return findings.HIDDEN.format(", ".join(unknown)) if unknown else findings.UNPROVEN
+
+    def place_untyped(self) -> None:
+        """Record what functions await on an async object that only the calls of async code show them to have."""
+        facts = self.facts
+        reader = UntypedReader(facts.symbols, facts.graph, facts.uses, self.final.failed)
+        infos = (info for info in facts.symbols.function_of.values() if self._runs_async(info))
+        for use in reader.read(info.scope for info in infos):
+            self._block(use.code, use.target, use.site, detail=findings.UNTYPED, fix=findings.ANNOTATE)
 
     def _place_wrappers(self) -> None:
         """Record the calls that a decorator of the project makes of a converted function it is written on."""
@@ -517,6 +545,10 @@ class _Outcome:
         for function, others in facts.graph.wrappers.items():
             if function not in self.converted or any(name in facts.asynchronous for name in others):
                 continue  # the decorator has a wrapper for coroutines
+            if facts.uses.decorators.give_coroutine(facts.symbols.functions[function]) and not (
+                self.converted & set(others)
+            ):
+                continue
             for name in others:
                 decorator = facts.symbols.functions.get(name.rpartition(".<locals>.")[0])
                 given = set() if decorator is None else {parameter.name for parameter in decorator.parameters}
@@ -535,7 +567,12 @@ class _Outcome:
             for use in facts.uses.uses
             if use.kind == "project" and self._awaits(use.code.owner) and use.holder != use.target
         }
-        unproven = {edge.callee for edge in facts.graph.edges if edge.kind == "unproven"}
+        unproven = {
+            facts.families.of(edge.callee)[0]
+            for edge in facts.graph.edges
+            if edge.kind == "unproven" and edge.caller != edge.callee
+        }
+        called |= unproven
         given = set(facts.more.values())
         seen: set[str] = set()
         for reference in facts.graph.references:
@@ -558,7 +595,7 @@ class _Outcome:
                 self._record(Blocked(site, function, reference.holder, code, reason), ("value", function))
         for name in sorted(self.converted - seen):
             info = symbols.functions[name]
-            is_open = facts.families.of(name)[0] in called or name in unproven
+            is_open = facts.families.of(name)[0] in called or facts.uses.decorators.give_coroutine(info)
             # A fixture outside the tests is a registration that was not followed.
             if self._is_unrooted(name) and not is_open and info.pytest_role is None:
                 unknown = [found for found in info.decorators if not is_transparent(found, symbols)]

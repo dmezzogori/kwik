@@ -221,6 +221,21 @@ EVENT_DECORATOR = "sqlalchemy.event.listens_for"
 EVENT_LISTEN = "sqlalchemy.event.listen"
 CONTEXT_MANAGER = "contextlib.contextmanager"
 
+CACHES = frozenset({"functools.lru_cache", "functools.cache", "cachetools.cached"})
+"""The decorators that keep what a function gives: a coroutine can only be awaited once."""
+COROUTINE_DECORATORS = frozenset(
+    {
+        *("tenacity.retry", "stamina.retry", "backoff.on_exception", "backoff.on_predicate"),
+        *("pydantic.validate_call", "typing_extensions.deprecated", "warnings.deprecated"),
+    }
+)
+"""The decorators of libraries whose source asks whether the function is a coroutine function, and gives one then."""
+ASKS_FOR_COROUTINE = frozenset(
+    {"inspect.iscoroutinefunction", "asyncio.iscoroutinefunction", "asgiref.sync.iscoroutinefunction"}
+)
+WRAPPER_ARGUMENTS = {"functools.update_wrapper": 0, "typing.cast": 1}
+"""The functions that give back one of their arguments, with its position."""
+
 GENERATOR_CONSUMERS = frozenset(
     f"builtins.{name}" for name in ("any", "all", "sum", "sorted", "list", "set", "tuple", "min", "max", "dict")
 )

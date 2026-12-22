@@ -30,6 +30,7 @@ from kwik_migrate.convert.values import (
     PLAIN,
     SYNC,
     UNPROVEN,
+    UNTOLD,
     Site,
     State,
     Value,
@@ -69,6 +70,17 @@ ASYNC_CLASSES = (names.ASYNC_SESSION, names.ASYNC_ENGINE, names.ASYNC_CONNECTION
 SYNC_CLASSES = frozenset({names.SESSION, names.ENGINE, names.CONNECTION, names.SESSIONMAKER})
 CONVERTED_ANNOTATIONS = frozenset({names.SESSION, names.SESSIONMAKER})
 """The sync classes that the conversion replaces in annotations."""
+KINDS = {
+    names.SESSION: names.SESSION,
+    names.ENGINE: names.ENGINE,
+    names.CONNECTION: names.CONNECTION,
+    names.SESSIONMAKER: names.SESSIONMAKER,
+    names.ASYNC_SESSION: names.SESSION,
+    names.ASYNC_ENGINE: names.ENGINE,
+    names.ASYNC_CONNECTION: names.CONNECTION,
+    names.ASYNC_SESSIONMAKER: names.SESSIONMAKER,
+}
+"""The sync class that stands for either one of each pair."""
 SYNC_CONTEXTS = frozenset(path for path, cls in names.SESSION_CONTEXTS.items() if cls == names.SESSION)
 
 
@@ -162,6 +174,23 @@ class Origins:
         """Return what is known of the value of ``expression`` in ``scope``, whoever calls the function."""
         return self._value(expression, scope, ())
 
+    def passed(
+        self, function: RawFunction, call: libcst.Call, scope: Scope, given: Given = ()
+    ) -> tuple[tuple[str, Value], ...]:
+        """
+        Return what ``call`` passes to ``function``, by parameter, when its own function was ``given`` values.
+
+        A constructor also gets the object, of which nothing is known before.
+        """
+        is_direct = isinstance(call.func, libcst.Attribute) and call.func.attr.value == function.node.name.value
+        if function.node.name.value == "__init__" and not is_direct:
+            return self._passed(call, function, scope, given, receiver=PLAIN)
+        return self._passed_to(function, call, scope, given)
+
+    def value_for(self, expression: libcst.BaseExpression, scope: Scope, given: Given) -> Value:
+        """Return what is known of the value of ``expression`` when a call has ``given`` the function these values."""
+        return self._value(expression, scope, given)
+
     def entered(self, context: libcst.BaseExpression, scope: Scope) -> Value:
         """Return what is known of what ``with context`` gives, which needs the rewrite of a context manager of kwik."""
         return self._entered(context, scope, (), is_async=False)
@@ -181,11 +210,16 @@ class Origins:
     def _followed(self, type_: str | None) -> str | None:
         return type_ if type_ and (type_ in SYNC_CLASSES or self._is_async(type_)) else None
 
+    def _kind(self, type_: str | None) -> str | None:
+        """Return the sync class that stands for a class of sessions, engines, connections or session factories."""
+        return next((kind for cls, kind in KINDS.items() if type_ and self._symbols.is_subclass(type_, cls)), None)
+
     def _declared(self, value: Value, type_: str | None) -> Value:
         """Return a value whose type an annotation gives: the annotation decides when nothing else is known of it."""
         if value.state != State.PLAIN or type_ is None:
             return value
-        return ASYNC.needing(value.conditions) if type_ in CONVERTED_ANNOTATIONS or self._is_async(type_) else value
+        is_async = type_ in CONVERTED_ANNOTATIONS or self._is_async(type_)
+        return ASYNC.needing(value.conditions).of_kind(self._kind(type_)) if is_async else value
 
     def _value(self, expression: libcst.BaseExpression, scope: Scope, given: Given) -> Value:
         if is_none(expression):
@@ -280,7 +314,7 @@ class Origins:
             # The annotation of a test says nothing of what the fixture gives, unless it names an async class.
             return self._declared(found, type_) if type_ and self._is_async(type_) else found
         if parameter.fixture in names.SYNC_FIXTURES:
-            return SYNC
+            return SYNC.of_kind(names.SESSION if parameter.fixture == "sync_session" else names.ENGINE)
         if parameter.fixture is not None:
             return self._declared(PLAIN, self._followed(self._symbols.fixture_type(parameter.fixture)))
         annotation = None if param.annotation is None else param.annotation.annotation
@@ -425,11 +459,14 @@ class Origins:
         callee = self._symbols.resolve(without_subscript(func), scope) or ""
         type_ = self._type(call, scope)
         if callee in names.LIBRARY_FACTORIES:
-            return ASYNC if self._is_async(names.LIBRARY_FACTORIES[callee]) else SYNC
+            made = names.LIBRARY_FACTORIES[callee]
+            return (ASYNC if self._is_async(made) else SYNC).of_kind(self._kind(made))
         if self._is_sync_class(callee, type_):
-            return SYNC
+            return SYNC.of_kind(self._kind(type_))
         if callee in names.FACTORY_RESULTS:
-            return ASYNC if type_ and self._is_async(type_) else self._made(call, callee, call.args, scope, given)
+            is_async = type_ is not None and self._is_async(type_)
+            made = ASYNC if is_async else self._made(call, callee, call.args, scope, given)
+            return made.of_kind(self._kind(names.FACTORY_RESULTS[callee]))
         if callee in names.SESSION_CONTEXTS:
             return hold(self._values((arg.value for arg in call.args), scope, given))
         if (maker := self._type(func, scope)) is not None:
@@ -453,7 +490,20 @@ class Origins:
             return PLAIN  # a function of kwik gives data
         if isinstance(func, libcst.Attribute) and self._type(func.value, scope) is not None:
             return self._member(func, type_, scope, given)
-        return self._declared(derive(self._values(_parts(call), scope, given)), type_)
+        return self._by_kind(call, scope, given) or self._declared(
+            derive(self._values(_parts(call), scope, given)), type_
+        )
+
+    def _by_kind(self, call: libcst.Call, scope: Scope, given: Given) -> Value | None:
+        """Return the session of a session factory, or connection of an engine, that only its origin shows to be one."""
+        func = call.func
+        if isinstance(func, libcst.Attribute):
+            holder = self._value(func.value, scope, given)
+            made = names.METHOD_RESULTS.get((holder.kind or "", func.attr.value))
+            return None if made is None else holder.of_kind(made)
+        if self._value(func, scope, given).kind == names.SESSIONMAKER:
+            return self._from_maker(call, names.SESSIONMAKER, scope, given)
+        return None
 
     def _run(self, call: libcst.Call, callee: str, scope: Scope, given: Given) -> list[Value]:
         """Return what each function of the project that a call may run gives."""
@@ -490,6 +540,9 @@ class Origins:
         self, call: libcst.Call, maker: str, scope: Scope, given: Given, *, is_async: bool = False
     ) -> Value:
         """Return the session a call of a session factory gives."""
+        return self._made_by_maker(call, maker, scope, given, is_async=is_async).of_kind(names.SESSION)
+
+    def _made_by_maker(self, call: libcst.Call, maker: str, scope: Scope, given: Given, *, is_async: bool) -> Value:
         factory = self._value(call.func, scope, given)
         bound = self._values((arg.value for arg in call.args), scope, given)
         if any(value.state == State.SYNC for value in (factory, *bound)):
@@ -639,7 +692,7 @@ class Origins:
         type_ = self._type(expression, scope)
         last = holder.attr.value if isinstance(holder, libcst.Attribute) else None
         if type_ == names.SESSIONMAKER and (last, name) == names.APP_SESSION_FACTORY:
-            return ASYNC  # ``Kwik`` creates it
+            return ASYNC.of_kind(names.SESSIONMAKER)  # ``Kwik`` creates it
         classes, after = self._symbols.classes_read(holder, scope)
         if classes:
             return self._read(name, type_, None, classes, after=after)
@@ -667,10 +720,10 @@ class Origins:
     def _member(self, expression: libcst.Attribute, type_: str | None, scope: Scope, given: Given) -> Value:
         """Return what a member of a session, engine or connection gives: another of them, or data."""
         if expression.attr.value in names.SYNC_LINKS:
-            return SYNC
+            return SYNC.of_kind(self._kind(type_))
         holder = self._value(expression.value, scope, given)
         if type_ is not None:
-            return holder
+            return holder.of_kind(self._kind(type_))
         return derive([holder]) if expression.attr.value in names.LINKS else PLAIN
 
     def _read(
@@ -777,7 +830,8 @@ class Origins:
             sites = [] if is_async or callee not in SYNC_CONTEXTS else [Site(scope, context, callee)]
             if callee not in names.SESSION_SCOPES:
                 made = self._made(context, callee, context.args, scope, given)
-                return Value(made.state, made.holds, made.conditions - {Site(scope, context, callee)}).needing(sites)
+                others = Value(made.state, made.holds, made.conditions - {Site(scope, context, callee)})
+                return others.of_kind(names.SESSION).needing(sites)
             named = [arg for arg in context.args if arg.keyword is not None and arg.keyword.value == "session"]
             values = self._values((arg.value for arg in named or context.args), scope, given)
             session = values[0] if named else derive(values)
@@ -785,8 +839,11 @@ class Origins:
         maker = self._type(func, scope)
         if maker is not None:
             return self._from_maker(context, maker, scope, given, is_async=is_async)
-        if isinstance(func, libcst.Attribute) and self._type(func.value, scope) is not None:
-            return self._value(func.value, scope, given)  # ``engine.begin()``: a connection of that engine
+        if isinstance(func, libcst.Attribute) and callee not in self._symbols.functions:
+            holder = self._value(func.value, scope, given)
+            kind = names.ENTERED_RESULTS.get((holder.kind or "", func.attr.value))  # ``engine.begin()``: a connection
+            if kind is not None or self._type(func.value, scope) is not None:
+                return holder.of_kind(UNTOLD if kind is None else kind)
         return self._value(context, scope, given)
 
 

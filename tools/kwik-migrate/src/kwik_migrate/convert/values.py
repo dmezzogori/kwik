@@ -7,7 +7,7 @@ least value above two others.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from functools import cached_property
 from typing import TYPE_CHECKING
@@ -21,6 +21,10 @@ if TYPE_CHECKING:
 
 MAX_DEPTH = 3
 """How many objects inside each other keep what their constructors were given."""
+
+
+UNTOLD = ""
+"""The kind of a value that may be of several."""
 
 
 class State(IntEnum):
@@ -71,7 +75,9 @@ class Value:
     """
     What is known of a value.
 
-    ``conditions`` are the calls that must be rewritten for it to be async. ``given`` is what the constructor of an
+    ``conditions`` are the calls that must be rewritten for it to be async. ``kind`` is the sync class of SQLAlchemy
+    that a session, engine, connection or session factory is of, also when no annotation says so: None for any other
+    value, and ``UNTOLD`` when its sources do not agree. ``given`` is what the constructor of an
     object of the class ``cls`` received, by parameter, and None for an object whose construction is not known.
     """
 
@@ -80,6 +86,7 @@ class Value:
     conditions: frozenset[Need] = frozenset()
     cls: str | None = None
     given: tuple[tuple[str, Value], ...] | None = None
+    kind: str | None = None
 
     @property
     def is_sync(self) -> bool:
@@ -93,7 +100,7 @@ class Value:
 
     @cached_property
     def _hash(self) -> int:
-        return hash((self.state, self.holds, self.conditions, self.cls, self.given))
+        return hash((self.state, self.holds, self.conditions, self.cls, self.given, self.kind))
 
     def __hash__(self) -> int:
         """Return the hash of all fields, computed once: a value is a part of many keys."""
@@ -102,7 +109,11 @@ class Value:
     def needing(self, conditions: Iterable[Need]) -> Value:
         """Return the value with more conditions."""
         more = self.conditions.union(conditions)
-        return self if more == self.conditions else Value(self.state, self.holds, more, self.cls, self.given)
+        return self if more == self.conditions else replace(self, conditions=more)
+
+    def of_kind(self, kind: str | None) -> Value:
+        """Return the value of a session, engine, connection or session factory with its class."""
+        return self if kind is None or kind == self.kind or self.state < State.ASYNC else replace(self, kind=kind)
 
 
 NONE = Value(State.NONE, Holds.NONE)
@@ -133,7 +144,9 @@ def unite(values: Iterable[Value]) -> Value:
     if first.given is not None and all(value.cls == first.cls and _names(value) == _names(first) for value in others):
         given = tuple((name, unite(dict(value.given or ())[name] for value in known)) for name in _names(first))
     cls = None if given is None else first.cls
-    return Value(state, max(value.holds for value in known), _conditions(known), cls, given)
+    kinds = {value.kind for value in known}
+    kind = kinds.pop() if len(kinds) == 1 else UNTOLD
+    return Value(state, max(value.holds for value in known), _conditions(known), cls, given, kind)
 
 
 def rise(values: Iterable[Value]) -> Value:
@@ -179,15 +192,15 @@ def set_aside(value: Value, path: tuple[str, ...], kept: dict[Need, frozenset[Ne
     mark = Passed(path)
     kept[mark] = value.conditions
     given = value.given and tuple((name, set_aside(inner, (*path, name), kept)) for name, inner in value.given)
-    return Value(value.state, value.holds, frozenset({mark}), value.cls, given)
+    return replace(value, conditions=frozenset({mark}), given=given)
 
 
 def put_back(value: Value, kept: dict[Need, frozenset[Need]]) -> Value:
     """Return ``value`` with the conditions ``set_aside`` has taken out."""
     conditions = frozenset().union(*(kept.get(condition, {condition}) for condition in value.conditions))
     given = value.given and tuple((name, put_back(inner, kept)) for name, inner in value.given)
-    return Value(value.state, value.holds, conditions, value.cls, given)
+    return replace(value, conditions=conditions, given=given)
 
 
 def _shallow(value: Value) -> Value:
-    return Value(value.state, value.holds, value.conditions)
+    return Value(value.state, value.holds, value.conditions, kind=value.kind)

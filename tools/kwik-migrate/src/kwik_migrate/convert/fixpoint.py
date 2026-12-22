@@ -6,7 +6,7 @@ What decides which functions are converted, and the two nested fixpoints that do
 
 from __future__ import annotations
 
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -86,6 +86,9 @@ class Facts:
         """The sync roots."""
         tasks = {name: info for name, info in find_tasks(symbols, graph).items() if name not in self.forced}
         self.reaching = self._reaching()
+        # A wrapper that becomes a coroutine itself no longer returns what the function gives.
+        kept = tuple(use for use in self.uses.uses if use.through.isdisjoint(self.reaching))
+        self.uses = replace(self.uses, uses=kept)
         self.tasks = classify_tasks(tasks, symbols, self.reaching)
         self.split_tasks = frozenset(name for name, task in self.tasks.items() if task.state == "split")
 
@@ -121,7 +124,7 @@ class Facts:
         self.session_needs: dict[str, list[frozenset[CallSite]]] = {}
         for use in self.uses.uses:
             self.by_holder.setdefault(use.holder, []).append(use)
-            if use.place != "body" or use.is_done or use.runner is not None:
+            if use.place != "body" or use.is_done or use.is_untold or use.runner is not None:
                 continue
             if use.kind == "session":
                 self.session_needs.setdefault(use.holder, []).append(use.needs)

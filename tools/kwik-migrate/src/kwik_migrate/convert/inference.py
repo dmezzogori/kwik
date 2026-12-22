@@ -371,7 +371,10 @@ class Inference:
             found = None if name in raw.writes else self._name_in(raw.scope, name)
             return None if found and self._variable(found) is not None else found
 
-        return self._search(order, name, in_project, lambda current: self._manifest_method(current, name))
+        is_listed = not name.startswith("_")
+        return self._search(
+            order, name, in_project, lambda current: self._manifest_method(current, name), is_listed=is_listed
+        )
 
     def annotated_type(self, annotation: libcst.BaseExpression, scope: Scope) -> str | None:
         """Return the class an annotation names."""
@@ -680,18 +683,20 @@ class Inference:
         name: str,
         in_project: Callable[[RawClass], str | None],
         in_manifest: Callable[[str], str | None],
+        *,
+        is_listed: bool = False,
     ) -> str | None:
         """
         Return what the first class of ``order`` that has ``name`` gives for it.
 
-        The table lists only the members of kwik that change, so a kwik class without a row for ``name`` may still
-        define it: after one, only kwik classes are searched. The search stops at any other class whose members are
-        not known.
+        A kwik class without a row for ``name`` may still define it: after one, only kwik classes are searched, unless
+        the name ``is_listed``, as the public methods are. The search stops at any other class whose members are not
+        known.
         """
         passed_kwik = False
         for current in order:
             raw = self._raw_classes.get(current)
-            if current in self._ambiguous or (raw is not None and passed_kwik):
+            if current in self._ambiguous or (raw is not None and passed_kwik and not is_listed):
                 return None
             if raw is not None:
                 if name in raw.scope.bindings or name in raw.writes:

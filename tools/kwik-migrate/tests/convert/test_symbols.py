@@ -1307,19 +1307,20 @@ def test_an_import_of_an_unknown_module_hides_earlier_names(tmp_path: Path) -> N
         assert s.functions[f"app.{module}.f"].parameters[0].type == "app.models.Book", module
 
 
-def test_a_kwik_class_without_a_row_for_a_name_ends_the_search(tmp_path: Path) -> None:
-    """A kwik class may define a name the table does not list, so a later class of the order is not searched."""
+def test_a_kwik_class_without_a_row_for_a_private_name_ends_the_search(tmp_path: Path) -> None:
+    """The table lists the public methods of kwik: it may define any other name, which a later class then does not."""
     s = project(
         tmp_path,
         {
             "src/app/m.py": (
                 "from kwik.crud import AutoCRUD\n"
-                "class Mixin:\n    tag: int\n    def run(self): ...\n    def get(self): ...\n"
+                "class Mixin:\n    tag: int\n    def run(self): ...\n    def _run(self): ...\n    def get(self): ...\n"
                 "class C(AutoCRUD, Mixin): ...\n"
             )
         },
     )
-    assert s.find_method("app.m.C", "run") is None
+    assert s.find_method("app.m.C", "run") == "app.m.Mixin.run"
+    assert s.find_method("app.m.C", "_run") is None
     assert s.attribute_type("app.m.C", "tag") is None
     assert s.find_method("app.m.C", "get") == f"{AUTOCRUD}.get"
     assert s.find_method("kwik.crud.users._CRUDUsers", "get") == f"{AUTOCRUD}.get"
