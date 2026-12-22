@@ -40,8 +40,9 @@ is in a transaction, the test fails at once when it sends a request or uses `ses
 | `client.sibling` | method | `client.sibling(client_address=...)`: a second client of the same application and test, \
 with another peer address. |
 | `concurrent_client` | function | A client whose requests may run at the same time, with real commits, on a clone of \
-the worker's database that is dropped after the test. It is refused with `session`, and needs every engine on the \
-database to be in `engine_registry`. An override extends it by requesting `concurrent_client`. |
+the worker's database that is dropped after the test. It is refused with `session` and `sync_session`, and needs every \
+engine on the database to be in `engine_registry` and the right to create databases. An override extends it by \
+requesting `concurrent_client`. |
 
 Three rules concern the time while a request runs:
 

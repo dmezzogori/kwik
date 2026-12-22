@@ -20,6 +20,7 @@ from uuid import uuid4
 import anyio
 import pytest
 from sqlalchemy import event, make_url, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.pool import NullPool
 
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
     import weakref
     from collections.abc import AsyncGenerator, Iterable
 
-    from sqlalchemy.engine import URL, Engine
+    from sqlalchemy.engine import Engine
     from sqlalchemy.pool import ConnectionPoolEntry
 
     from kwik._next.applications import Kwik
@@ -50,11 +51,10 @@ _OPEN_CONNECTIONS = text(
     "SELECT pid, application_name, state, query FROM pg_stat_activity "
     "WHERE datname = :database AND backend_type = 'client backend' ORDER BY pid"
 )
-_WITH_SESSION = (
-    "concurrent_client cannot be used with the session fixture, which holds a connection to the database that has to "
-    "be cloned. The test, a fixture it uses (client, the contexts and the factories use session) or an autouse fixture "
-    "requests it: read and write with sessions from app.state.SessionLocal of the application instead"
-)
+# The longest name PostgreSQL gives a database, in bytes; it cuts a longer one, also in a statement or a URL.
+_NAME_BYTES = 63
+# The fixtures that hold a connection to the worker's database, where the application is not during the test.
+_SESSION_FIXTURES = ("session", "sync_session")
 
 
 def _close_on_return(_connection: object, record: ConnectionPoolEntry) -> None:
@@ -62,14 +62,37 @@ def _close_on_return(_connection: object, record: ConnectionPoolEntry) -> None:
     record.invalidate()
 
 
-async def _dispose_engines(engines: Iterable[Engine | AsyncEngine], url: URL) -> None:
+def _cut(name: str, size: int) -> str:
+    """Return at most `size` bytes of `name`, without a part of a character at the end, as PostgreSQL cuts a name."""
+    return name.encode()[:size].decode(errors="ignore")
+
+
+def _clone_name(source: str) -> str:
     """
-    Close the idle connections of the engines on the database of `url`, whose host may be spelled in another way.
+    Return a name for a clone of the database `source`, short enough for PostgreSQL to keep all of it.
+
+    Raises
+    ------
+    RuntimeError
+        When it is the name of the source.
+
+    """
+    suffix = f"_c_{uuid4().hex[:8]}"
+    clone = _cut(source, _NAME_BYTES - len(suffix)) + suffix
+    if clone == source:
+        msg = f"the clone of the database {source!r} would have the name of the database itself"
+        raise RuntimeError(msg)
+    return clone
+
+
+async def _dispose_engines(engines: Iterable[Engine | AsyncEngine], source: str) -> None:
+    """
+    Close the idle connections of the engines on the database `source`, whatever host and port their URLs have.
 
     A connection that is in use now is closed when it comes back.
     """
     for engine in list(engines):
-        if (engine.url.database, engine.url.port) != (url.database, url.port):
+        if _cut(engine.url.database or "", _NAME_BYTES) != source:
             continue
         replaced = engine.pool
         if isinstance(engine, AsyncEngine):
@@ -97,10 +120,43 @@ async def _fail_on_open_connections(maintenance: AsyncEngine, database: str) -> 
         )
         pytest.fail(
             f"concurrent_client cannot clone the database {database!r} while connections to it are open:\n{lines}\n"
-            "Close what a fixture or another test holds (sync_session holds one), and add an engine that kwik did not "
-            "create to the engine_registry fixture",
+            "Close what a fixture or another test holds, and add an engine that kwik did not create to the "
+            "engine_registry fixture",
             pytrace=False,
         )
+
+
+async def _execute(maintenance: AsyncEngine, statement: str) -> None:
+    """Run one statement on a connection of its own."""
+    async with maintenance.connect() as connection:
+        await connection.exec_driver_sql(statement)
+
+
+async def _finish(statement: asyncio.Task[None]) -> None:
+    """
+    Wait until `statement` is done, also when the caller is cancelled, which is raised only then.
+
+    The server goes on with a statement whose client is gone, and a second cancellation would not even wait for that.
+    """
+    cancellation: asyncio.CancelledError | None = None
+    with anyio.CancelScope(shield=True):
+        while not statement.done():
+            try:
+                # Unlike `await statement`, this does not cancel the statement with the caller.
+                await asyncio.wait({statement})
+            except asyncio.CancelledError as error:
+                cancellation = error
+    if cancellation is not None:
+        raise cancellation
+    statement.result()
+
+
+def _may_have_made(creation: asyncio.Task[None]) -> bool:
+    """Return whether the clone may exist: always, unless the server answered that it did not make it."""
+    if creation.cancelled():
+        return True
+    error = creation.exception()
+    return error is None or (isinstance(error, DBAPIError) and error.connection_invalidated)
 
 
 @asynccontextmanager
@@ -112,24 +168,23 @@ async def _cloned_database(
 
     `engines` are the ones that may be connected to the database; they connect again when they are next used.
     """
-    url = make_url(settings.SQLALCHEMY_DATABASE_URI)
+    source = _cut(make_url(settings.SQLALCHEMY_DATABASE_URI).database or "", _NAME_BYTES)
+    clone = _clone_name(source)
     maintenance = create_async_engine(settings, poolclass=NullPool, database=_MAINTENANCE_DATABASE).execution_options(
         isolation_level="AUTOCOMMIT"
     )
     quoted = maintenance.dialect.identifier_preparer.quote_identifier
-    clone = f"{url.database}_c_{uuid4().hex[:8]}"
-    await _dispose_engines(engines, url)
-    await _fail_on_open_connections(maintenance, url.database)
+    await _dispose_engines(engines, source)
+    await _fail_on_open_connections(maintenance, source)
+    creation = asyncio.create_task(_execute(maintenance, f"CREATE DATABASE {quoted(clone)} TEMPLATE {quoted(source)}"))
     try:
-        # Shielded: when the client goes away the server still completes the statement, possibly after the DROP below.
-        with anyio.CancelScope(shield=True):
-            async with maintenance.connect() as connection:
-                await connection.exec_driver_sql(f"CREATE DATABASE {quoted(clone)} TEMPLATE {quoted(url.database)}")
+        await _finish(creation)
         yield clone
     finally:
-        with anyio.CancelScope(shield=True):
-            async with maintenance.connect() as connection:
-                await connection.exec_driver_sql(f"DROP DATABASE IF EXISTS {quoted(clone)} WITH (FORCE)")
+        # A clone that the server refused to make may be the database of somebody else.
+        if _may_have_made(creation):
+            drop = f"DROP DATABASE IF EXISTS {quoted(clone)} WITH (FORCE)"
+            await _finish(asyncio.create_task(_execute(maintenance, drop)))
 
 
 @asynccontextmanager
@@ -159,15 +214,32 @@ async def client_on_a_clone(
         try:
             with _restored(app, problems):
                 app.state.SessionLocal = create_async_session_factory(engine)
-                async with aclosing(KwikClient(app)) as client:
-                    client._commits = True  # noqa: SLF001 - the fixture's side of the client
-                    yield client
-            problems += await leaks.problems()
+                try:
+                    async with aclosing(KwikClient(app)) as client:
+                        client._commits = True  # noqa: SLF001 - the fixture's side of the client
+                        yield client
+                finally:
+                    # Before the application is put back: a request that still runs may open another session.
+                    with anyio.CancelScope(shield=True):
+                        problems += await leaks.problems()
         finally:
             with anyio.CancelScope(shield=True):
                 await engine.dispose()
     if problems:
         pytest.fail("\n".join(problems), pytrace=False)
+
+
+def _refuse_sessions(request: pytest.FixtureRequest) -> None:
+    """Fail the test when it, or a fixture it uses, has requested one of `_SESSION_FIXTURES` so far."""
+    requested = [name for name in _SESSION_FIXTURES if name in request.fixturenames]
+    if requested:
+        pytest.fail(
+            f"concurrent_client cannot be used with the {' and '.join(requested)} fixture: its connection to the "
+            "worker's database keeps that from being cloned, and what it writes is not on the clone the application "
+            "uses. The test requests it, or a fixture does (client, the contexts and the factories use session), also "
+            "an autouse one. Read and write with sessions from client.app.state.SessionLocal instead",
+            pytrace=False,
+        )
 
 
 @pytest.fixture
@@ -187,17 +259,32 @@ async def concurrent_client(  # noqa: PLR0913, PLR0917 - fixtures
 
     The database is a clone of the worker's, with the seeded users, and is dropped after the test. Each request has a
     session on a connection of its own from a pool, and what it commits is committed: for a test of concurrency, of a
-    commit that must not depend on the request's, or of a cancelled request. The test reads and writes the clone with
-    sessions of its own from `client.app.state.SessionLocal`; `engine` and an engine that the application made itself
-    stay on the worker's database.
+    commit that must not depend on the request's, or of a cancelled request.
 
-    A test cannot use it with `session`, nor with a fixture that requests `session`, autouse fixtures included. The
-    test fails when a connection to the worker's database is open that is not an idle one of an engine in
-    `engine_registry`. As with `client`, what the test changes on the application is put back afterwards, and the test
-    fails if it leaves dependency overrides, threads or asyncio tasks behind.
+        async def test_reading_at_the_same_time(concurrent_client, admin_user):
+            async with concurrent_client.app.state.SessionLocal.begin() as session:
+                session.add(Role(name="reader", is_active=True, creator_user_id=admin_user.id))
+            users = IdentityAwareTestClient(concurrent_client)
+
+            responses = await asyncio.gather(*(users.get_as(admin_user, "/api/v1/roles/") for _ in range(2)))
+
+            assert [response.status_code for response in responses] == [200, 200]
+
+    The test adds and reads data with sessions of the application, as above; the factories write to `session`, and
+    cannot be used. `IdentityAwareTestClient` sends requests as a user. `engine`, and an engine that the application
+    made itself, stay on the worker's database.
+
+    A test with `session` or `sync_session` is refused, also when another fixture requests it: `client`, a factory, an
+    autouse fixture. One that is requested only while the test runs fails it at its end.
+
+    PostgreSQL clones a database only while nobody is connected to it. The fixture closes the idle connections of the
+    engines in `engine_registry`. When others are still open after five seconds, the test fails and lists them. The
+    database user of `settings` needs the right to create databases and to connect to the database `postgres`.
+
+    As with `client`, what the test changes on the application is put back afterwards, and the test fails if it leaves
+    dependency overrides, threads or asyncio tasks behind.
     """
-    if "session" in request.fixturenames:
-        pytest.fail(_WITH_SESSION, pytrace=False)
+    _refuse_sessions(request)
     async with client_on_a_clone(
         kwik_app,
         settings=settings,
@@ -206,3 +293,5 @@ async def concurrent_client(  # noqa: PLR0913, PLR0917 - fixtures
         allowed_thread_prefixes=kwik_allowed_thread_prefixes,
     ) as client:
         yield client
+    # Again, for a fixture that the test requested while it ran.
+    _refuse_sessions(request)

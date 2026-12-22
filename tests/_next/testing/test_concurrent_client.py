@@ -9,14 +9,17 @@ from __future__ import annotations
 import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING, NoReturn
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import anyio
 import pytest
-from sqlalchemy import event, make_url, select, text
+from fastapi import APIRouter, Request
+from sqlalchemy import create_engine, event, make_url, select, text
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.pool import NullPool
 
-from kwik._next.testing.fixtures import DEFAULT_ALLOWED_THREAD_PREFIXES, concurrent, rolled_back_session
+from kwik._next.applications import Kwik
+from kwik._next.testing.fixtures import DEFAULT_ALLOWED_THREAD_PREFIXES, app_client, concurrent, rolled_back_session
 from kwik._next.testing.fixtures.app_client import LifespanRegistry, bound_client
 from kwik._next.testing.fixtures.concurrent import client_on_a_clone
 from kwik.database import create_async_engine, on_engine_created
@@ -33,11 +36,11 @@ if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
     from sqlalchemy.ext.asyncio import AsyncEngine
 
-    from kwik._next.applications import Kwik
     from kwik._next.testing.client import KwikClient
     from kwik.database import KwikAsyncSession
     from kwik.settings import BaseKwikSettings
 
+    type MakeDatabase = Callable[[str], Awaitable[str]]
     type OnAClone = Callable[..., AbstractAsyncContextManager[KwikClient]]
     type Leave = Callable[[AbstractAsyncContextManager[KwikClient]], Awaitable[None]]
 
@@ -47,9 +50,22 @@ FAILURE = "failed on purpose"
 APPLICATION_NAME = "kwik-test-holder"
 LEFT_TASK = "left-by-the-test"
 SHORT_GRACE = 0.1
+SHORT_WAIT = 0.02
 POOL_SIZE = 3
+# Longer than what a request that a test leaves behind takes, also on a loaded machine.
+LONG_GRACE = 30.0
+LATE_PATH = "/api/v1/late"
 CREATE_DATABASE = "CREATE DATABASE"
+DROP_DATABASE = "DROP DATABASE"
 RUNNING_CREATE = text("SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND starts_with(query, :prefix)")
+# PostgreSQL cuts longer names. A clone has eleven bytes after the name of its source.
+NAME_BYTES = 63
+FULL_NAME = "full_name_".ljust(NAME_BYTES, "x")
+LONGER_NAME = "longer_name_".ljust(NAME_BYTES + 7, "x")
+# The two bytes of the first accented letter are the 52nd and the 53rd, where the name of the clone is cut.
+ACCENTED_NAME = "accented_name_".ljust(51, "x") + 6 * "è"
+FIXED_ID = UUID("0123456789abcdef0123456789abcdef")
+FIXED_SUFFIX = "_c_01234567"
 INNER_DATABASE_VARIABLE = "KWIK_POSTGRES_DB"
 
 
@@ -106,11 +122,39 @@ def on_a_clone(  # noqa: PLR0913, PLR0917 - fixtures
     return make
 
 
+@pytest.fixture
+async def make_database(maintenance: AsyncEngine) -> AsyncGenerator[MakeDatabase, None]:
+    """Return a function that creates a database and returns its name on the server; it is dropped after the test."""
+    quoted = maintenance.dialect.identifier_preparer.quote_identifier
+    made: list[str] = []
+
+    async def make(name: str) -> str:
+        async with maintenance.connect() as connection:
+            await connection.exec_driver_sql(f"CREATE DATABASE {quoted(name)}")
+            made.append(await connection.scalar(text("SELECT CAST(CAST(:name AS name) AS text)"), {"name": name}))
+        return made[-1]
+
+    yield make
+    async with maintenance.connect() as connection:
+        for name in made:
+            await connection.exec_driver_sql(f"DROP DATABASE IF EXISTS {quoted(name)} WITH (FORCE)")
+
+
+def settings_on(settings: BaseKwikSettings, database: str) -> BaseKwikSettings:
+    """Return the settings with another database."""
+    url = make_url(settings.SQLALCHEMY_DATABASE_URI).set(database=database)
+    return settings.model_copy(update={"SQLALCHEMY_DATABASE_URI": url.render_as_string(hide_password=False)})
+
+
+async def databases_of(maintenance: AsyncEngine) -> list[str]:
+    """Return the names of all databases on the server."""
+    async with maintenance.connect() as connection:
+        return list(await connection.scalars(text("SELECT datname FROM pg_database")))
+
+
 async def clones_of(maintenance: AsyncEngine, database: str) -> list[str]:
     """Return the names of the clones of `database` that exist."""
-    statement = text("SELECT datname FROM pg_database WHERE starts_with(datname, :prefix)")
-    async with maintenance.connect() as connection:
-        return list(await connection.scalars(statement, {"prefix": f"{database}_c_"}))
+    return [name for name in await databases_of(maintenance) if name.startswith(f"{database}_c_")]
 
 
 def database_of(client: KwikClient) -> str:
@@ -135,12 +179,14 @@ async def test_the_application_commits_on_a_clone_with_the_data_of_the_worker(
     assert await count_roles_outside(engine, name) == NO_ROLE
 
 
-@pytest.mark.parametrize("fixture", ["session", "client"])
-def test_a_test_with_a_session_is_refused(request: pytest.FixtureRequest, fixture: str) -> None:
-    """The test's session, also when another fixture requests it, has a connection to the database to be cloned."""
+@pytest.mark.parametrize(
+    ("fixture", "refused"), [("session", "session"), ("client", "session"), ("sync_session", "sync_session")]
+)
+def test_a_test_with_a_session_is_refused(request: pytest.FixtureRequest, fixture: str, refused: str) -> None:
+    """A session of the test, also when another fixture requests it, has a connection to the database to be cloned."""
     request.getfixturevalue(fixture)
 
-    with pytest.raises(pytest.fail.Exception, match="cannot be used with the session fixture"):
+    with pytest.raises(pytest.fail.Exception, match=f"cannot be used with the {refused} fixture"):
         request.getfixturevalue("concurrent_client")
 
 
@@ -228,37 +274,151 @@ async def test_the_clone_is_dropped_however_the_test_ends(
     assert kwik_app.app.state.SessionLocal().bind.url.database == settings.POSTGRES_DB
 
 
+@pytest.mark.parametrize("statement", [CREATE_DATABASE, DROP_DATABASE])
 @pytest.mark.parametrize("cancel", ["task", "scope"])
-async def test_a_cancellation_while_the_clone_is_made_leaves_none(
-    on_a_clone: OnAClone, maintenance: AsyncEngine, settings: BaseKwikSettings, cancel: str
+async def test_a_cancellation_while_the_clone_is_made_or_dropped_leaves_none(
+    on_a_clone: OnAClone, maintenance: AsyncEngine, settings: BaseKwikSettings, cancel: str, statement: str
 ) -> None:
-    """The server goes on with a statement whose client is gone, so the clone must not be made after it was dropped."""
+    """Both statements run to their end, and the cancellation of a task, as by Ctrl-C, is raised after that."""
+    scope = anyio.CancelScope()
 
-    def cancel_the_statement(_connection: object, _cursor: object, statement: str, *_: object) -> None:
-        if statement.startswith(CREATE_DATABASE):
-            (scope if cancel == "scope" else asyncio.current_task()).cancel()
+    async def use() -> None:
+        with scope:
+            async with on_a_clone():
+                if statement == CREATE_DATABASE:
+                    # A cancellation that was held back until the clone was made arrives here at the latest.
+                    await anyio.sleep_forever()
+
+    def cancel_twice(_connection: object, _cursor: object, sent: str, *_: object) -> None:
+        if sent.startswith(statement):
+            cancelled = scope if cancel == "scope" else using
+            cancelled.cancel()
+            asyncio.get_running_loop().call_later(SHORT_WAIT, cancelled.cancel)
 
     def listen(engine: Engine | AsyncEngine) -> None:
         if engine.url.database == maintenance.url.database:
-            event.listen(engine.sync_engine, "before_cursor_execute", cancel_the_statement)
-
-    async def enter() -> None:
-        async with on_a_clone():
-            # A cancellation that was held back until the clone was made arrives here.
-            await anyio.sleep_forever()
+            event.listen(engine.sync_engine, "before_cursor_execute", cancel_twice)
 
     unregister = on_engine_created(listen)
     try:
-        with anyio.CancelScope() as scope:
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.create_task(enter()) if cancel == "task" else await enter()
+        using = asyncio.create_task(use())
+        await asyncio.wait({using})
     finally:
         unregister()
 
+    assert using.cancelled() is (cancel == "task")
     async with maintenance.connect() as connection:
         while await connection.scalar(RUNNING_CREATE, {"prefix": CREATE_DATABASE}):  # noqa: ASYNC110 - no event
             await asyncio.sleep(SHORT_GRACE)
     assert await clones_of(maintenance, settings.POSTGRES_DB) == []
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_request_left_running_stays_on_the_clone(
+    on_a_clone: OnAClone, settings: BaseKwikSettings, monkeypatch: pytest.MonkeyPatch, *, fails: bool
+) -> None:
+    """A session that the application opens after the test ended or failed is not on the database of the worker."""
+    monkeypatch.setattr(app_client, "_LEAK_GRACE", LONG_GRACE)
+    databases: list[str] = []
+    arrived = asyncio.Event()
+    router = APIRouter()
+
+    @router.get("/late")
+    async def open_a_session_late(request: Request) -> None:
+        arrived.set()
+        await asyncio.sleep(SHORT_WAIT)
+        async with request.app.state.SessionLocal() as session:
+            databases.append(await session.scalar(text("SELECT CAST(current_database() AS text)")))
+
+    try:
+        async with on_a_clone(Kwik(settings=settings, api_router=router)) as client:
+            clone = database_of(client)
+            left = asyncio.create_task(client.get(LATE_PATH))
+            await arrived.wait()
+            if fails:
+                raise RuntimeError(FAILURE)  # noqa: TRY301 - the failure of a test
+    except RuntimeError:
+        assert fails
+
+    await asyncio.wait({left})
+    assert databases == [clone]
+
+
+@pytest.mark.parametrize("name", [FULL_NAME, LONGER_NAME, ACCENTED_NAME], ids=["full", "longer", "accented"])
+async def test_a_long_name_is_cut_before_the_suffix_of_the_clone(
+    make_database: MakeDatabase, maintenance: AsyncEngine, settings: BaseKwikSettings, name: str
+) -> None:
+    """The clone has a name of its own that PostgreSQL does not cut, so that the source is not dropped in its place."""
+    source = await make_database(name)
+    on_source = settings_on(settings, name)
+
+    async with concurrent._cloned_database(on_source, []) as clone:
+        assert clone != source
+        assert len(clone.encode()) <= NAME_BYTES
+        engine = create_async_engine(on_source, poolclass=NullPool, database=clone)
+        async with engine.connect() as connection:
+            assert await connection.scalar(text("SELECT CAST(current_database() AS text)")) == clone
+
+    left = await databases_of(maintenance)
+    assert source in left
+    assert clone not in left
+
+
+async def test_an_open_connection_to_a_database_with_a_long_name_is_named(
+    make_database: MakeDatabase, settings: BaseKwikSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server knows the database by the cut name, and lists the connections to it under that."""
+    await make_database(LONGER_NAME)
+    on_source = settings_on(settings, LONGER_NAME)
+    monkeypatch.setattr(concurrent, "_DISCONNECT_GRACE", SHORT_GRACE)
+
+    async with create_async_engine(on_source, poolclass=NullPool).connect() as connection:
+        pid = await connection.scalar(text("SELECT pg_backend_pid()"))
+        with pytest.raises(pytest.fail.Exception, match=f"pid {pid}"):
+            async with concurrent._cloned_database(on_source, []):
+                pytest.fail("the database was cloned")
+
+
+async def test_a_database_that_the_fixture_did_not_make_is_not_dropped(
+    on_a_clone: OnAClone,
+    make_database: MakeDatabase,
+    maintenance: AsyncEngine,
+    settings: BaseKwikSettings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the server refuses to make the clone, a database that has its name belongs to somebody else."""
+    monkeypatch.setattr(concurrent, "uuid4", lambda: FIXED_ID)
+    foreign = await make_database(f"{settings.POSTGRES_DB}{FIXED_SUFFIX}")
+
+    with pytest.raises(ProgrammingError, match="already exists"):
+        async with on_a_clone():
+            pytest.fail("the database was cloned")
+
+    assert foreign in await databases_of(maintenance)
+
+
+def test_a_clone_never_has_the_name_of_its_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The one name for which that would happen is refused."""
+    monkeypatch.setattr(concurrent, "uuid4", lambda: FIXED_ID)
+    source = FULL_NAME[: -len(FIXED_SUFFIX)] + FIXED_SUFFIX
+
+    with pytest.raises(RuntimeError, match=source):
+        concurrent._clone_name(source)
+
+
+async def test_engines_are_known_by_the_name_of_their_database() -> None:
+    """The host and the port may be written in more than one way, and a name that PostgreSQL cuts at two lengths."""
+    urls = ("//host/", "//host:5432/", "//127.0.0.1:5432/")
+    engines = [create_engine(f"postgresql+psycopg:{url}{LONGER_NAME}") for url in urls]
+    engines.append(create_engine(f"postgresql+psycopg://host/{LONGER_NAME[:NAME_BYTES]}"))
+    others = [create_engine("postgresql+psycopg://host/another"), create_engine("postgresql+psycopg://host")]
+    disposed: list[Engine] = []
+    for engine in (*engines, *others):
+        event.listen(engine, "engine_disposed", disposed.append)
+
+    await concurrent._dispose_engines([*engines, *others], LONGER_NAME[:NAME_BYTES])
+
+    assert disposed == engines
 
 
 async def test_a_connection_of_the_test_does_not_keep_the_clone(
@@ -343,9 +503,12 @@ pytest_plugins = ("kwik._next.testing.fixtures",)
 def settings() -> BaseKwikSettings:
     return BaseKwikSettings()
 """
-INNER_TESTS = """
+IN_ORDER = """
+import asyncio
+
 from sqlalchemy import func, select
 
+from kwik._next.testing import IdentityAwareTestClient
 from kwik.models import Role, User
 
 NAME = "kwik-test-inner"
@@ -380,9 +543,83 @@ class TestInOrder:
         assert await count(factory) == 0
         await add_role(factory, admin_user)
 
+    async def test_example_of_the_docstring(self, concurrent_client, admin_user):
+        async with concurrent_client.app.state.SessionLocal.begin() as session:
+            session.add(Role(name="reader", is_active=True, creator_user_id=admin_user.id))
+        users = IdentityAwareTestClient(concurrent_client)
+
+        responses = await asyncio.gather(*(users.get_as(admin_user, "/api/v1/roles/") for _ in range(2)))
+
+        assert [response.status_code for response in responses] == [200, 200]
+        assert "reader" in responses[0].text
+
     async def test_that_fails(self, concurrent_client, kwik_app, admin_user):
         await add_role(kwik_app.app.state.SessionLocal, admin_user)
         raise AssertionError("failed on purpose")
+"""
+
+# A request that a test leaves behind opens a session of its own when the test is over.
+LATE_REQUESTS = """
+import asyncio
+
+import pytest
+from fastapi import APIRouter, Request
+from sqlalchemy import func, select
+
+from kwik._next.applications import Kwik
+from kwik._next.testing.fixtures import app_client
+from kwik.models import Role
+
+app_client._LEAK_GRACE = 30.0
+NAME = "kwik-test-late"
+arrivals = []
+databases = []
+requests = []
+router = APIRouter()
+
+
+@router.post("/late")
+async def write_late(creator_id: int, request: Request) -> None:
+    arrivals.append(creator_id)
+    await asyncio.sleep(0.02)
+    async with request.app.state.SessionLocal.begin() as session:
+        databases.append(session.bind.url.database)
+        session.add(Role(name=NAME, is_active=True, creator_user_id=creator_id))
+
+
+@pytest.fixture(scope="session")
+def kwik_app(settings):
+    return Kwik(settings=settings, api_router=router)
+
+
+async def leave_a_request(client, admin_user):
+    before = len(arrivals)
+    requests.append(asyncio.create_task(client.post("/api/v1/late", params={"creator_id": admin_user.id})))
+    while len(arrivals) == before:
+        await asyncio.sleep(0)
+
+
+class TestLateRequests:
+    async def test_that_passes(self, concurrent_client, admin_user):
+        await leave_a_request(concurrent_client, admin_user)
+
+    async def test_that_fails(self, concurrent_client, admin_user):
+        await leave_a_request(concurrent_client, admin_user)
+        raise AssertionError("failed on purpose")
+
+    async def test_that_sees_nothing_of_them(self, session, settings):
+        assert [request.result().status_code for request in requests] == [200, 200]
+        assert settings.POSTGRES_DB not in databases
+        assert await session.scalar(select(func.count()).select_from(Role).where(Role.name == NAME)) == 0
+"""
+# Requested later, a session is refused when the test is over.
+LATER_SESSIONS = """
+import pytest
+
+
+@pytest.mark.parametrize("fixture", ["session", "client", "sync_session"])
+def test_with_a_later_session(request, concurrent_client, fixture):
+    request.getfixturevalue(fixture)
 """
 
 
@@ -410,14 +647,27 @@ def test_tests_that_follow_each_other_in_one_process(
     inner_database: str,
     settings: BaseKwikSettings,
 ) -> None:
-    """The first test of a project may use the fixture, and the engine and the application work for the next ones."""
+    """
+    The first test of a project may use the fixture, and the engine and the application work for the next ones.
+
+    Those see nothing of a request that a test left behind. A session that a test requests later fails it at its end.
+    """
     pytester.makeini(INI)
     pytester.makeconftest(INNER_CONFTEST)
-    pytester.makepyfile(INNER_TESTS)
+    pytester.makepyfile(test_1_in_order=IN_ORDER, test_2_late=LATE_REQUESTS, test_3_later=LATER_SESSIONS)
 
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
 
-    result.assert_outcomes(passed=3, failed=1)
+    result.assert_outcomes(passed=9, failed=2, errors=3)
+    result.stdout.fnmatch_lines_random(
+        [
+            "*ERROR at teardown of test_with_a_later_session?session?*",
+            "concurrent_client cannot be used with the session fixture*",
+            "*ERROR at teardown of test_with_a_later_session?client?*",
+            "*ERROR at teardown of test_with_a_later_session?sync_session?*",
+            "concurrent_client cannot be used with the sync_session fixture*",
+        ]
+    )
 
     async def remaining_clones() -> list[str]:
         engine = create_async_engine(settings, poolclass=NullPool, database="postgres")
