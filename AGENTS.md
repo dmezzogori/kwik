@@ -102,7 +102,6 @@ tests/
 │   ├── test_factories.py               # Test factory tests
 │   └── test_scenario.py                # Test scenario tests
 └── utils/                               # Test utilities
-    ├── helpers.py                       # Helper functions for tests
     └── test_files.py                    # File utility tests
 ```
 
