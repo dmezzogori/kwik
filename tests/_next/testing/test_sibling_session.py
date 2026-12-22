@@ -345,7 +345,7 @@ async def test_a_request_is_refused_while_the_block_of_a_task_is_open(
                 client.put(path, params=renamed),
                 IdentityAwareTestClient(client).put_as(regular_user, path, params=renamed),
             ):
-                with pytest.raises(pytest.fail.Exception, match=r"block of task_runner is open.*after the block"):
+                with pytest.raises(pytest.fail.Exception, match=r"task_runner is open.*send the request after it"):
                     await send
             raise ZeroDivisionError
 

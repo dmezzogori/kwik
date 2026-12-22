@@ -652,9 +652,11 @@ def test_a_request_left_behind_commits_nothing_for_real(inner_project: pytest.Py
     result.stdout.fnmatch_lines(["*failed on purpose*"])
 
 
-async def test_a_task_left_behind_is_cancelled_while_the_sessions_are_bound(bind: Bind, role_app: Kwik) -> None:
+async def test_a_task_left_behind_is_cancelled_while_the_sessions_are_bound(
+    bind: Bind, settings: BaseKwikSettings
+) -> None:
     """What it does then still goes to the test, also when the block ends with an exception."""
-    app = role_app.app
+    app = role_application(settings).app
     factories: list[object] = []
 
     async def use_a_session_at_the_end() -> None:

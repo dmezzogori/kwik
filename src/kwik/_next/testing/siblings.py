@@ -160,7 +160,7 @@ def fail_inside_a_transaction(session: AsyncSession) -> None:
     if any(task_session.in_transaction() for task_session in session.info.get(_TASKS_KEY, ())):
         pytest.fail(
             "a transaction block of task_runner is open, and what the application commits would be discarded with it "
-            "if it failed: send the request after the block"
+            "if it failed: commit in the block first, or send the request after it"
         )
 
 

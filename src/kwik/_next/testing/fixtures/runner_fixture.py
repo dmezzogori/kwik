@@ -40,8 +40,8 @@ def task_runner(session: KwikAsyncSession) -> Generator[None, None, None]:
     - A block fails the test when it uses the connection while a sibling session is in a transaction, or while a
       request runs that it is not part of.
     - A request that is sent while a block is in a transaction fails the test too, also when the task itself calls the
-      API of the application inside its block. What `session` commits then is not checked: it is lost when the block
-      fails.
+      API of the application inside its block. What `session` or its sibling commits then is not checked: it is lost
+      when the block fails.
     - A statement that is cancelled takes the connection with it, and `session` cannot be used afterwards.
     - A thread that the test starts without its context, as ``threading.Thread`` does, does not see the fixture. There
       `transaction` raises ``RuntimeError``, since it would commit for real.

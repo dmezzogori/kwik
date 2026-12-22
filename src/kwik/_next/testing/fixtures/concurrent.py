@@ -241,8 +241,8 @@ def _refuse_sessions(request: pytest.FixtureRequest) -> None:
         pytest.fail(
             f"concurrent_client cannot be used with the {' and '.join(requested)} fixture: its connection to the "
             "worker's database keeps that from being cloned, and what it writes is not on the clone the application "
-            "uses. The test requests it, or a fixture does (client, the contexts and the factories use session), also "
-            "an autouse one. Read and write with sessions from client.app.state.SessionLocal instead",
+            "uses. The test requests it, or a fixture does (client, task_runner, the contexts and the factories use "
+            "session), also an autouse one. Read and write with sessions from client.app.state.SessionLocal instead",
             pytrace=False,
         )
 
@@ -276,11 +276,13 @@ async def concurrent_client(  # noqa: PLR0913, PLR0917 - fixtures
             assert [response.status_code for response in responses] == [200, 200]
 
     The test adds and reads data with sessions of the application, as above; the factories write to `session`, and
-    cannot be used. `IdentityAwareTestClient` sends requests as a user. `engine`, the engine of an `AsyncRunner` and any
-    that the application made itself stay on the worker's database.
+    cannot be used. `IdentityAwareTestClient` sends requests as a user. `engine` and any engine that the application
+    made itself stay on the worker's database. An `AsyncRunner` connects to the database of its own settings, not to the
+    clone.
 
-    A test with `session` or `sync_session` is refused, also when another fixture requests it: `client`, a factory, an
-    autouse fixture. One that is requested only while the test runs fails it at its end.
+    A test with `session` or `sync_session` is refused, also when another fixture requests it: `client`, `task_runner`,
+    a factory, an autouse fixture. One that is requested only while the test runs fails it at its end. Without
+    `task_runner` a test cannot await a task that uses `runner.transaction()`.
 
     PostgreSQL clones a database only while nobody is connected to it. The fixture closes the idle connections of the
     engines in `engine_registry`. When others are still open after five seconds, the test fails and lists them. The
