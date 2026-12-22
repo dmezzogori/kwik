@@ -44,7 +44,7 @@ def converted_sources(analysis: Analysis) -> dict[Path, str]:
     found = {}
     for name, info in analysis.facts.symbols.index.modules.items():
         module = info.wrapper.module
-        changed = module.visit(_Rewrite(analysis, name))
+        changed = module.visit(Rewrite(analysis, name))
         if not changed.deep_equals(module):
             found[info.path] = _with_imports(changed)
     return found
@@ -79,23 +79,26 @@ def _with_imports(module: libcst.Module) -> str:
     return module.with_changes(body=[*module.body[:place], *added, *module.body[place:]]).code
 
 
-class _Rewrite(libcst.CSTTransformer):
-    """Rewrites one module."""
+class Rewrite(libcst.CSTTransformer):
+    """Rewrites a module by the tables of an analysis."""
 
     def __init__(self, analysis: Analysis, module: str) -> None:
+        """Rewrite ``module`` of the project."""
         super().__init__()
         self.a, self.module, self.symbols = analysis, module, analysis.facts.symbols
         self.functions = {info.node: info for info in self.symbols.function_of.values()}
         self.classes = {info.node: info for info in self.symbols.classes.values()}
 
-    def _at(self, node: libcst.CSTNode) -> CallSite:
+    def at(self, node: libcst.CSTNode) -> CallSite:
+        """Return the place of a node."""
         span = self.symbols.span_of(self.module, node)
         return CallSite(self.module, span.line, span.column, span.end_line, span.end_column)
 
     @override
     def leave_FunctionDef(
         self, original_node: libcst.FunctionDef, updated_node: libcst.FunctionDef
-    ) -> libcst.FunctionDef:
+    ) -> libcst.BaseStatement | libcst.FlattenSentinel[libcst.BaseStatement]:
+        """Convert a function, and change its annotations."""
         info = self.functions[original_node]
         changed = self.a.retyped_functions.get(info.name, ())
         types = _Types(self.symbols, self.symbols.raw_functions[info.scope].outer)
@@ -110,6 +113,7 @@ class _Rewrite(libcst.CSTTransformer):
 
     @override
     def leave_ClassDef(self, original_node: libcst.ClassDef, updated_node: libcst.ClassDef) -> libcst.ClassDef:
+        """Change the annotations of attributes."""
         info = self.classes.get(original_node)
         changed = () if info is None else self.a.retyped_attributes.get(info.name, ())
         if info is None or not changed:
@@ -120,7 +124,7 @@ class _Rewrite(libcst.CSTTransformer):
     @override
     def leave_With(self, original_node: libcst.With, updated_node: libcst.With) -> libcst.With:
         """Enter with ``async with``, in nested statements when only some of the items are."""
-        kinds = [self._at(item.item) in self.a.enter_sites for item in original_node.items]
+        kinds = [self.at(item.item) in self.a.enter_sites for item in original_node.items]
         if not any(kinds):
             return updated_node
         body: libcst.BaseSuite = updated_node.body
@@ -135,7 +139,8 @@ class _Rewrite(libcst.CSTTransformer):
 
     @override
     def leave_Call(self, original_node: libcst.Call, updated_node: libcst.Call) -> libcst.BaseExpression:
-        site = self._at(original_node)
+        """Await a call, make an async object, or put a call in the place of a thread."""
+        site = self.at(original_node)
         if site in self.a.offload_sites:
             updated_node = self._without_thread(original_node, updated_node)
         if site in self.a.factory_sites:

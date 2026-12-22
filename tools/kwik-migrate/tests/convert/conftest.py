@@ -268,8 +268,9 @@ def _with_async_sessions(
             if not any(symbols.origins.holds_sync(arg, scope) for arg in args):
                 calls.append((reference.holder, reference.function, set()))
     others = {name for name, found in reasons.items() if found - {BACKGROUND_TASK, ALREADY_ASYNC}}
-    known = awaited | added
-    starts = others | {name for name, found in reasons.items() if ALREADY_ASYNC in found and name not in known}
+    starts = others | {
+        name for name, found in reasons.items() if ALREADY_ASYNC in found and name not in awaited | added
+    }
     # What stays sync by its own nature may not be called by async code with a session of its own.
     left = {name for name in symbols.functions if name.partition(".<locals>")[0] in a.tasks}
     left |= a.facts.roots.sync_roots.keys() - a.to_async | a.excluded

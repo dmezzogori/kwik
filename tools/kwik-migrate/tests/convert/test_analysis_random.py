@@ -21,23 +21,24 @@ from typing import Self, override
 
 import libcst
 import pytest
-from kwik_migrate.convert.analysis import Analysis, CallSite
+from kwik_migrate.convert.analysis import Analysis
 from kwik_migrate.convert.symbols import FunctionInfo
 
 from .conftest import analyse_, analyse_backwards, check_invariants, project
-from .rewriting import assert_nothing_left
+from .rewriting import Rewrite, assert_nothing_left
 
 HEADER = """
 import asyncio
 import inspect
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
 from celery import Celery
 from fastapi import APIRouter, Depends
 from kwik.crud import crud_users
 from kwik.database import create_engine, create_session, session_scope
 from kwik.database import async_session_scope, create_async_engine, create_async_session
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
 from sqlalchemy import create_engine as plain_engine
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import Session
@@ -55,14 +56,6 @@ ROUTES = (
 """The last one has a session of either kind."""
 MODULES = ("engines", "wrap", "two", "one", "three", "api", "script", "kept", "others", "jobs", "checks")
 """In an order in which they can be run."""
-ASYNC_NAMES = {
-    "create_engine": "create_async_engine",
-    "create_session": "create_async_session",
-    "session_scope": "async_session_scope",
-}
-
-ASYNC_CLASSES = {"Session": "AsyncSession", "Engine": "AsyncEngine"}
-
 # Statements of a body: each adds a number to ``t``. {f} is a function, {c} a class, {s} a session in sight.
 STATEMENTS = (
     "t += crud_users.get(entity_id=1, context=None)",
@@ -99,12 +92,34 @@ STATEMENTS = (
     "t += check(engine)",
     "s9 = opened(engine)\n    t += s9.execute(1)",
     "s10 = Session(archive) if clock() else new_session()\n    t += s10.execute(1)",
+    "t += copied(Session(archive), {s})",
+    "t += copied({s}, {s})",
+    "t += Dual({s}).run()",
+    "t += Record({s}).session.execute(1)",
+    "t += Record(Session(archive)).session.execute(1)",
+    "for s11 in ({s}, {s}):\n        t += s11.execute(1)",
+    "for s12 in [{s}, Session(archive)]:\n        t += s12.execute(1)",
+    "t += several({s}, {s})",
+    "t += several({s}, Session(archive))",
+    "s13, n = pair()\n    t += s13.execute(n)",
+    "with {s}.connection() as c1:\n        t += c1.execute(1)",
+    "c2 = {s}.connection()\n    t += c2.execute(1)",
+    "with engine.connect().execution_options(x=1) as c3:\n        t += c3.execute(1)",
+    "with {s}.begin_nested() as n1:\n        t += n1.rollback()",
+    "n2 = {s}.begin_nested()\n    t += n2.rollback()",
+    "t += sum(map(loose, [{s}]))",
+    "g1 = partial(loose, {s})\n    t += g1()",
+    "with Session(engine) as s14:\n        t += s14.execute(1)",
+    "t += held({s})()",
 )
 DEFINITIONS = (("\ndef ", "("), ("\nasync def ", "("), ("\nclass ", ""), ("\n", " = ["), ("\n", " = _"))
 IN_ASYNC = (
     "t += await asyncio.to_thread({f}, {s})",
     "t += await asyncio.to_thread(partial({f}, {s}))",
     "t += await aleaf({s})",
+    "t += await given({s})()",
+    "t += await given(Session(archive))()",
+    "with Session(engine) as s15:\n        t += s15.execute(1)",
 )
 OTHERS = """
 def new_session() -> Session:
@@ -144,6 +159,45 @@ class Holder:
 
 def pick(session: Session) -> Base:
     return Left(session)
+
+def copied(src: Session, dst: Session):
+    return dst.execute(src.execute(1))
+
+class Dual:
+    def __init__(self, session: Session):
+        self.session = session
+        self.old = Session(archive)
+    def run(self):
+        return self.session.execute(self.old.execute(1))
+
+@dataclass
+class Record:
+    session: Session
+
+def several(*sessions: Session):
+    t = 0
+    for s in sessions:
+        t += s.execute(1)
+    return t
+
+def pair() -> tuple[Session, int]:
+    return create_session(engine), 1
+
+def held(session: Session):
+    def read():
+        return session.execute(1)
+    return read
+
+def given(session: Session):
+    async def read():
+        return session.execute(1)
+    return read
+
+def on_change(session: Session):
+    return session.execute(1)
+
+if not event.contains(Session, "x", on_change):
+    event.listen(Session, "x", on_change)
 
 async def aleaf(session: Session):
     return session.execute(1)
@@ -224,6 +278,13 @@ def committing(function):
         return result
     return wrapper
 
+def saving(function):
+    def wrapper(self, *args):
+        result = function(self, *args)
+        self.session.execute(2)
+        return result
+    return wrapper
+
 def checking(function):
     def wrapper(session: Session, *args):
         if session.execute(2) == 2:
@@ -267,6 +328,7 @@ NAMES += (
     "delegated",
 )
 NAMES += ("audit", "measure", "register", "both", "hidden", "raw_session", "get_db", "loose", "chain", "Loose")
+NAMES += ("copied", "Dual", "Record", "several", "pair", "held", "given", "saving")
 
 
 def _indented(text: str) -> str:
@@ -324,7 +386,10 @@ class _Writer:
 
     def hierarchy(self) -> str:
         """Return a class with a method, which one or two subclasses override, and a property."""
-        run, size, left, right = (_indented(self.function(name, "self")) for name in ("run", "size", "run", "run"))
+        run, left, right = (
+            _indented(("@saving\n" if self.happens(0.15) else "") + self.function("run", "self")) for _ in range(3)
+        )
+        size = _indented(self.function("size", "self"))
         right = right if self.happens(0.5) else "    ...\n"
         start = "class Base:\n    def __init__(self, session: Session):\n        self.session = session\n"
         return f"{start}{run}    @property\n{size}class Left(Base):\n{left}class Right(Base):\n{right}"
@@ -350,7 +415,8 @@ def random_project(seed: int) -> dict[str, str]:
     sources["script"] = writer.function("script0", "") if writer.happens(0.5) else ""
     if writer.happens(0.2):
         methods = writer.function("check") + writer.function("_aid").replace("(session", "(self, session")
-        methods += "def go(self, session: Session):\n    return self._aid(session)\n"
+        aid = rng.choice(("self._aid(session)", "sum(map(self._aid, [session]))", "[self._aid][0](session)"))
+        methods += f"def go(self, session: Session):\n    return {aid}\n"
         sources["script"] += f"class Own(Hook):\n{_indented(methods)}"
     sources["kept"] = writer.function("kept0", "") if writer.happens(0.3) else ""
     # A function in a task that is ``async def`` already could not start an event loop before.
@@ -374,15 +440,12 @@ def random_project(seed: int) -> dict[str, str]:
 # -- the conversion --------------------------------------------------------------------------------------------
 
 
-class Rewrite(libcst.CSTTransformer):
+class Runnable(Rewrite):
     """Rewrites a module by the data of an analysis, and puts a neutral value in the place of what is reported."""
 
     def __init__(self, analysis: Analysis, module: str) -> None:
         """Rewrite ``module`` of the project."""
-        super().__init__()
-        self.a, self.module = analysis, module
-        self.symbols = analysis.facts.symbols
-        self.converted = {info.node for info in self.symbols.function_of.values() if info.name in analysis.to_async}
+        super().__init__(analysis, module)
         # What a factory that is reported makes is sync for its users, but nothing works in a reported function.
         factories = analysis.facts.uses.factories
         self.neutral = {item.site for item in analysis.blocked if item.cause not in factories}
@@ -402,29 +465,17 @@ class Rewrite(libcst.CSTTransformer):
         is_kept = not info.is_async and info.name not in self.a.to_async and info.name in self.reported
         return is_kept or info.name in self.a.pinned
 
-    def at(self, node: libcst.CSTNode) -> CallSite:
-        """Return the place of a node."""
-        span = self.symbols.span_of(self.module, node)
-        return CallSite(self.module, span.line, span.column, span.end_line, span.end_column)
-
     @override
     def leave_FunctionDef(
         self, original_node: libcst.FunctionDef, updated_node: libcst.FunctionDef
     ) -> libcst.FunctionDef | libcst.FlattenSentinel[libcst.BaseStatement]:
         """Convert a function and its annotations; to run it, check what it is given, and correct a wrapper."""
-        info = next(info for info in self.symbols.function_of.values() if info.node is original_node)
-        changed = self.a.retyped_functions.get(info.name, ())
-        params = [_retyped(param) if param.name.value in changed else param for param in updated_node.params.params]
-        updated_node = updated_node.with_changes(params=updated_node.params.with_changes(params=params))
-        if "return" in changed:
-            updated_node = _retyped(updated_node, "returns")
-        if original_node in self.converted:
-            assert original_node.asynchronous is None
-            updated_node = updated_node.with_changes(asynchronous=libcst.Asynchronous())
+        info = self.functions[original_node]
+        updated_node = super().leave_FunctionDef(original_node, updated_node)  # type: ignore[assignment]
         given = [
             f"expect({param.name.value}, {param.annotation.annotation.value}, {self.is_left(info)})"
-            for param in params
-            if param.annotation is not None
+            for param in updated_node.params.params
+            if param.annotation is not None and isinstance(param.annotation.annotation, libcst.Name)
         ]
         updated_node = _starting_with(updated_node, given)
         twin = _Twin(self, original_node)
@@ -449,31 +500,11 @@ class Rewrite(libcst.CSTTransformer):
         return updated_node.with_changes(value=libcst.parse_expression("Neutral()")) if is_left else updated_node
 
     @override
-    def leave_With(self, original_node: libcst.With, updated_node: libcst.With) -> libcst.CSTNode:
-        """Enter with ``async with``."""
-        if not any(self.at(item.item) in self.a.enter_sites for item in original_node.items):
-            return updated_node
-        return updated_node.with_changes(asynchronous=libcst.Asynchronous())
-
-    @override
     def leave_Call(self, original_node: libcst.Call, updated_node: libcst.Call) -> libcst.BaseExpression:
-        """Await a call, make an async session, or leave out what is reported."""
-        site = self.at(original_node)
-        if site in self.neutral:
+        """Leave out what is reported."""
+        if self.at(original_node) in self.neutral:
             return libcst.parse_expression("Neutral()")
-        if site in self.a.offload_sites:
-            first, *rest = updated_node.args
-            if isinstance(first.value, libcst.Call):
-                first, *rest = first.value.args
-            return libcst.Call(first.value, rest)
-        if site in self.a.loop_sites:
-            return libcst.Await(updated_node.args[0].value, lpar=[libcst.LeftParen()], rpar=[libcst.RightParen()])
-        if site in self.a.factory_sites:
-            name = ASYNC_NAMES[self.a.factory_sites[site].rpartition(".")[2]]
-            updated_node = updated_node.with_changes(func=libcst.Name(name))
-        if site not in self.a.await_sites:
-            return updated_node
-        return libcst.Await(updated_node, lpar=[libcst.LeftParen()], rpar=[libcst.RightParen()])
+        return super().leave_Call(original_node, updated_node)
 
     @override
     def leave_WithItem(self, original_node: libcst.WithItem, updated_node: libcst.WithItem) -> libcst.WithItem:
@@ -497,13 +528,6 @@ class Rewrite(libcst.CSTTransformer):
         return updated_node.with_changes(value=libcst.parse_expression("Neutral()")) if is_left else updated_node
 
 
-def _retyped[Node: libcst.CSTNode](node: Node, field: str = "annotation") -> Node:
-    """Return a parameter or function whose annotation has the async class."""
-    annotation = getattr(node, field)
-    name = libcst.Name(ASYNC_CLASSES[annotation.annotation.value])
-    return node.with_changes(**{field: annotation.with_changes(annotation=name)})
-
-
 def _starting_with(node: libcst.FunctionDef, code: list[str]) -> libcst.FunctionDef:
     statements = [libcst.parse_statement(text) for text in code]
     return node.with_changes(body=node.body.with_changes(body=[*statements, *node.body.body]))
@@ -512,7 +536,7 @@ def _starting_with(node: libcst.FunctionDef, code: list[str]) -> libcst.Function
 class _Twin(libcst.CSTTransformer):
     """Makes the ``async def`` counterpart of a reported wrapper, which awaits what is reported in it."""
 
-    def __init__(self, rewrite: Rewrite, wrapper: libcst.FunctionDef) -> None:
+    def __init__(self, rewrite: Runnable, wrapper: libcst.FunctionDef) -> None:
         super().__init__()
         self.rewrite, self.wrapper = rewrite, wrapper
         self.function = ""
@@ -537,7 +561,7 @@ class _Twin(libcst.CSTTransformer):
 
 
 class _Sites(libcst.CSTVisitor):
-    def __init__(self, rewrite: Rewrite) -> None:
+    def __init__(self, rewrite: Runnable) -> None:
         super().__init__()
         self.rewrite = rewrite
         self.found = False
@@ -564,7 +588,7 @@ class Neutral(int):
         """Return zero."""
         return self
 
-    close = run = begin = connect = lambda self: self
+    close = run = begin = begin_nested = rollback = connect = connection = lambda self: self
 
     def _same(self, _: object) -> "Neutral":
         return self
@@ -615,6 +639,16 @@ class SyncSession:
         """Return what ``with`` enters."""
         return self
 
+    def rollback(self) -> int:
+        """Return a number."""
+        return 0
+
+    begin_nested = connection = begin
+
+    def execution_options(self, **_: object) -> Self:
+        """Return the connection itself."""
+        return self
+
     def __enter__(self) -> Self:
         """Give the session."""
         return self
@@ -640,12 +674,77 @@ class AsyncSession:
         """Return what ``async with`` enters."""
         return self
 
+    def begin_nested(self) -> "AsyncTransaction":
+        """Return what is awaited, or entered with ``async with``."""
+        return AsyncTransaction()
+
+    async def connection(self) -> "StartedConnection":
+        """Return a connection that nothing enters."""
+        return StartedConnection()
+
     async def __aenter__(self) -> Self:
         """Give the session."""
         return self
 
     async def __aexit__(self, *_: object) -> None:
         """Do nothing."""
+
+
+class StartedConnection:
+    """A connection that is started already."""
+
+    async def execute(self, _: object) -> int:
+        """Return a number."""
+        return 1
+
+
+class AsyncTransaction:
+    """A transaction that begins when it is awaited or entered."""
+
+    is_begun = False
+
+    async def __aenter__(self) -> Self:
+        """Begin."""
+        self.is_begun = True
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        """Do nothing."""
+
+    def __await__(self) -> Iterator[None]:
+        """Begin."""
+        return self.__aenter__().__await__()
+
+    async def rollback(self) -> int:
+        """Return a number."""
+        assert self.is_begun
+        return 0
+
+
+class Event:
+    """Calls a handler at once, with a sync session."""
+
+    @staticmethod
+    def contains(*_: object) -> bool:
+        """Return that there is no handler yet."""
+        return False
+
+    @staticmethod
+    def listen(_: object, __: str, handler: Callable[[object], object]) -> None:
+        """Call the handler."""
+        assert handler(SyncSession(SyncEngine())) == 1
+
+
+def record(cls: type, *, is_left: bool) -> Callable[[object], object]:
+    """Return a class that takes a session of the kind in its annotation, or of any when it is given both."""
+    kind = cls.__annotations__["session"]
+
+    def make(session: object) -> object:
+        if not is_left:
+            expect(session, kind, is_left)
+        return SimpleNamespace(session=session)
+
+    return make
 
 
 class Engine:
@@ -757,6 +856,8 @@ def namespace() -> dict[str, object]:
         "Celery": lambda _: SimpleNamespace(task=lambda function: function),
         "Depends": lambda function: function,
         "contextmanager": contextmanager,
+        "dataclass": partial(record, is_left=False),
+        "event": Event,
         "inspect": inspect,
         "partial": partial,
         "APIRouter": Router,
@@ -791,12 +892,21 @@ def _path(name: str) -> str:
 def rewritten(analysis: Analysis) -> dict[str, str]:
     """Return the sources of a converted project, by module."""
     modules = analysis.facts.symbols.index.modules
-    rewrites = {name: Rewrite(analysis, _path(name)) for name in MODULES}
+    rewrites = {name: Runnable(analysis, _path(name)) for name in MODULES}
     return {name: modules[_path(name)].wrapper.module.visit(rewrite).code for name, rewrite in rewrites.items()}
 
 
 async def _last(items: AsyncIterator[object]) -> int:
     return len([item async for item in items])
+
+
+def _has_records_of_both_kinds(analysis: Analysis) -> bool:
+    """Tell whether some code makes a record with a sync session, so that no annotation is right for all."""
+    calls = [site for site in analysis.facts.graph.code.calls if getattr(site.node.func, "value", "") == "Record"]
+    is_sync = [
+        site.caller not in analysis.in_event_loop or isinstance(site.node.args[0].value, libcst.Call) for site in calls
+    ]
+    return any(is_sync)
 
 
 def run(analysis: Analysis) -> None:
@@ -824,6 +934,7 @@ def run(analysis: Analysis) -> None:
         given = namespace()
         if name not in analysis.in_event_loop or info.module.startswith("tests") or "TABLE[0](" in "".join(sources):
             given["expect"] = lambda *_: None  # its session may be one that no annotation is chosen for
+        given["dataclass"] = partial(record, is_left=_has_records_of_both_kinds(analysis))
         for source in sources:
             exec(compile(source, "app", "exec"), given)  # noqa: S102
         # What nothing is known to call in the event loop keeps the sync session it had.
