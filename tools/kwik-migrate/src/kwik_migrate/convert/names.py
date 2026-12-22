@@ -173,6 +173,9 @@ The coroutines that give a connection which is started already.
 Only one that is not can be entered with ``async with``, and none can be with ``with``.
 """
 
+GIVE_CONNECTIONS = frozenset({"AsyncEngine.connect", "AsyncSession.connection", f"AsyncConnection.{OPTIONS}"})
+"""The coroutines that give a connection, whose own methods are coroutines then."""
+
 CLASS_ALIASES = {
     "kwik.crud.context.UserCtx": CONTEXT,
     "kwik.crud.context.MaybeUserCtx": CONTEXT,

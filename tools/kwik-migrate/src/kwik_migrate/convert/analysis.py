@@ -488,7 +488,7 @@ class _Outcome:
             )
             sites = use.needs if use.is_of_session else use.passes if is_coroutine else frozenset()
             stuck = sites & failed
-            if stuck and use.is_offload and use.is_of_session:
+            if use.is_offload and use.is_of_session and (stuck or not self._replaces_thread(use)):
                 continue  # a thread uses the sync session as before
             for site in sites:
                 found[site] = min(use.holder, found.get(site, use.holder))
@@ -594,16 +594,25 @@ class _Outcome:
 
     def _place_offload(self, use: Use) -> None:
         """
-        Replace a call that runs a coroutine in a thread, where the code awaits or runs what the call gives.
+        Replace a call that runs a coroutine in a thread, or record it.
 
         A session that stays sync is used in the thread as before.
         """
         if not self._gives_coroutine(use):
             return
-        if (use.is_done or use.runner is not None) and not self._keeps_offloads(use.holder):
+        if self._replaces_thread(use):
             self.offloaded[use.site] = use.target
         else:
             self._block(use.code, use.target, use.site, detail=findings.IN_THREAD)
+
+    def _replaces_thread(self, use: Use) -> bool:
+        """
+        Tell whether the coroutine can take the place of its thread: the code awaits or runs what the call gives.
+
+        What the code does with a connection that a thread gives is not known to need an ``await``, so that one stays.
+        """
+        is_run = use.is_done or use.runner is not None
+        return is_run and use.target not in names.GIVE_CONNECTIONS and not self._keeps_offloads(use.holder)
 
     def _keeps_offloads(self, holder: str) -> bool:
         """Tell whether the source of a function is left as it is, with what it runs in threads."""

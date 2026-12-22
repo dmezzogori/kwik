@@ -428,9 +428,12 @@ class _Finder:
         """
         Add a coroutine of kwik, or of a session, that a call runs in a thread and that is named there.
 
-        For the functions of the project, the graph of the calls has the thread.
+        For the functions of the project, the graph of the calls has the thread. One that an executor runs has its place
+        where it is named, since nothing awaits it there.
         """
         call = call_in_thread(site.node, site.scope, self._symbols)
+        if call is None and (call := _call_in_executor(site.node, site.scope, self._symbols)) is not None:
+            site = replace(site, node=call.func, anchor=call.func)
         found = None if call is None else self._resolved(replace(site, node=call))
         if call is None or found is None:
             return
@@ -840,7 +843,21 @@ def call_in_thread(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> lib
     given = argument(call, 0, "func") if symbols.resolve(call.func, scope) in names.THREAD_OFFLOADS else None
     if given is None:
         return None
-    args = [arg for arg in call.args if arg.value is not given]
+    return _call_of(given, [arg for arg in call.args if arg.value is not given], scope, symbols)
+
+
+def _call_in_executor(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> libcst.Call | None:
+    """Return the call that an executor makes of the function it is given, as in ``pool.submit(session.commit)``."""
+    method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
+    place = names.PASSED_ARGUMENTS[method] if method in names.THREAD_CONSUMER_METHODS else None
+    given = None if place is None else argument(call, place)
+    return None if given is None else _call_of(given, call.args[place + 1 :], scope, symbols)
+
+
+def _call_of(
+    given: libcst.BaseExpression, args: Sequence[libcst.Arg], scope: Scope, symbols: SymbolIndex
+) -> libcst.Call | None:
+    """Return the call of a function, which may be in ``partial``, with ``args``."""
     if isinstance(given, libcst.Call) and symbols.resolve(given.func, scope) == names.PARTIAL:
         function = argument(given, 0)
         if function is None:
