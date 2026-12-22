@@ -60,12 +60,6 @@ def runs_before(first: Place, then: Place, *, is_later: bool = False) -> bool:
     return position is not None and (is_later or first[-1][1] < position)
 
 
-def comes_after(first: Place, then: Place) -> bool:
-    """Tell whether the statement at ``first`` is below the code at ``then``, in the innermost block that has both."""
-    shared = [(one[1], other[1]) for one, other in zip(first, then, strict=False) if one[0] is other[0]]
-    return bool(shared) and shared[-1][0] > shared[-1][1]
-
-
 def run_together(first: Place, other: Place, then: Place) -> bool:
     """Tell whether two statements of one block have both run when the code at ``then``, outside the block, runs."""
     return first[-1][0] is other[-1][0] and _in_block_of(first, then) is None
@@ -99,6 +93,8 @@ class Bindings(libcst.CSTVisitor):
         self.stars: list[Place] = []
         self.taken_away: set[str] = set()
         """The names that a ``del`` or ``= None`` takes away, in any scope."""
+        self.none: set[str] = set()
+        """The names that are None in some scope for another reason than an import that failed."""
         self._symbols = symbols
         self._top = symbols.module_scopes[module]
         self._chain: list[libcst.CSTNode] = []
@@ -145,7 +141,9 @@ class Bindings(libcst.CSTVisitor):
             case libcst.Del(target=target):
                 self.taken_away.update(name.value for name in bound_names(target))
             case libcst.Assign(value=libcst.Name(value="None"), targets=targets):
-                self.taken_away.update(name.value for one in targets for name in bound_names(one.target))
+                names = {name.value for one in targets for name in bound_names(one.target)}
+                self.taken_away |= names
+                self.none |= names if not any(isinstance(one, libcst.ExceptHandler) for one in self._chain) else set()
         return not isinstance(node, WITHOUT_STATEMENTS)
 
     def on_leave(self, original_node: libcst.CSTNode) -> None:  # noqa: ARG002

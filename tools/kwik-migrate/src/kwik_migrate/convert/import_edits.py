@@ -32,7 +32,6 @@ from kwik_migrate.convert.places import (
     IMPORTS,
     WITHOUT_STATEMENTS,
     Bindings,
-    comes_after,
     is_direct,
     place_of,
     run_together,
@@ -170,7 +169,7 @@ class ImportEdits:
 
         The second value tells whether nothing else may: ``name = None``, for an import that fails, gives nothing. In a
         class body, a name of the module may take the place of one that the class does not have yet. Code that runs sees
-        no import for a type checker, and none that is below it, but what there is besides, None as well.
+        no import for a type checker.
         """
         local = old.partition(".")[0]
         binder, bindings = self._symbols.possible_bindings(local, scope)
@@ -180,17 +179,11 @@ class ImportEdits:
             # All that is known of a library is that it has what this module imports from it.
             local in self._symbols.names_from_stars(binder) or any(path in modules for path, _ in binder.stars)
         )
-        is_typed = any(item.is_typing for item in found)
-        others = [binding for binding in bindings if is_typed or not binds_none(binding)]
-        is_seen = self._is_only_read() or any(self._may_have_run(item, scope) for item in found)
+        others = [binding for binding in bindings if local in self._bindings.none or not binds_none(binding)]
+        is_seen = self._is_only_read() or not all(item.is_typing for item in found)
         is_only = len(found) == len(others) and not is_offered
         are_all = bool(found) and is_seen and is_only and binder.kind != "class"
         return sorted(found, key=lambda item: -len(item.path) * f"{old}.".startswith(f"{item.path}.")), are_all
-
-    def _may_have_run(self, item: ImportedName, scope: Scope) -> bool:
-        """Tell whether an import can have run when the code of ``scope`` that is visited does."""
-        is_later = item.scope is self._top and any(one.kind == "function" for one in _around(scope))
-        return not item.is_typing and (is_later or not comes_after(item.place, place_of([*self._parents, self.here])))
 
     def _is_only_read(self) -> bool:
         """Tell whether the code here is an annotation that Python does not evaluate when it defines a function."""

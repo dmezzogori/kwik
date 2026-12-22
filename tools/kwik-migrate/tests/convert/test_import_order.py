@@ -104,8 +104,9 @@ ANNOTATED = [
     f"{TYPED}if TYPE_CHECKING:\n    {SESSION}else:\n    Session = None\n{READ}",
     f"{TYPED}Session = None\nif TYPE_CHECKING:\n    {SESSION}{READ}",
     f"{TYPED}from os.path import *\nif TYPE_CHECKING:\n    {SESSION}{READ}",
-    # the run has None until the import below the function
+    # the run has None until the import below the function, or after one that does not run
     f"Session = None\n{READ}{SESSION}",
+    f"try:\n    import sys\nexcept ImportError:\n    {SESSION}Session = None\n{READ}",
     # a class that has the name, or gets it for itself
     f"{SESSION}class A:\n    AsyncSession = 1\n    def f(self, s: Session):\n        s.commit()\nf = A().f\n",
     (  # it sees the name of the module when its own import does not run
