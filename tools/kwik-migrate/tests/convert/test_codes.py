@@ -69,6 +69,11 @@ def test_each_code_has_its_severity_and_family() -> None:
     assert {code: (spec.severity, spec.family) for code, spec in CODES.items()} == EXPECTED
 
 
+def test_each_call_with_a_listener_has_an_entry() -> None:
+    """Adding a listener, removing it and asking for it are one entry each, not one for the listener."""
+    assert CODES["CV072"].unit == "per call"
+
+
 def test_entry_takes_severity_and_family_from_the_table(tmp_path: Path) -> None:
     """An entry is created from a code, a place and a message."""
     path = tmp_path / "m.py"

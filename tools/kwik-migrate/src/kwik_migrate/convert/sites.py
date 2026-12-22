@@ -92,6 +92,8 @@ class Code:
     """The containers that are written out in a comparison."""
     awaited: set[libcst.CSTNode] = field(default_factory=set)
     """What is awaited, or entered with ``async with``, already."""
+    started: list[Site[libcst.BaseExpression]] = field(default_factory=list)
+    """The same with the scope of each."""
     awaited_names: list[tuple[libcst.Name, Scope]] = field(default_factory=list)
     """The variables that are awaited, each with the scope of the code that does it."""
     in_annotations: set[libcst.Call] = field(default_factory=set)
@@ -270,6 +272,7 @@ class _Collector(libcst.CSTVisitor):
     def _note_awaited(self, node: libcst.BaseExpression) -> None:
         """Note what is awaited or entered, with each part of it that may give the value."""
         self.code.awaited.add(node)
+        self.code.started.append(self._site(node))
         match node:
             case libcst.IfExp(body=left, orelse=right) | libcst.BooleanOperation(left=left, right=right):
                 self._note_awaited(left)

@@ -273,8 +273,10 @@ LINKS = frozenset({"bind", "get_bind", "engine", "sync_session", "sync_engine", 
 CONTEXT_NAMES = frozenset({"ctx", "context"})
 """Names that hold a kwik context by convention, when nothing says what they are."""
 
-SYNC_LINKS = frozenset({"sync_session", "sync_engine", "sync_connection"})
-"""The members of an async session, engine or connection that are the sync one inside it."""
+SYNC_MEMBERS = {"AsyncSession": "sync_session", "AsyncEngine": "sync_engine", "AsyncConnection": "sync_connection"}
+"""The member of each async class that is the sync object inside it, which has the events."""
+SYNC_LINKS = frozenset(SYNC_MEMBERS.values())
+"""All of them."""
 
 SYNC_FIXTURES = frozenset({"sync_session", "sync_engine"})
 """The fixtures of kwik that stay sync in 2.0."""
@@ -428,8 +430,13 @@ EVENT_DECORATOR = "sqlalchemy.event.listens_for"
 EVENT_LISTEN = "sqlalchemy.event.listen"
 EVENT_QUERIES = frozenset({"sqlalchemy.event.contains", "sqlalchemy.event.remove"})
 """The functions that only look a handler up, and never call it."""
+LISTENER_FUNCTIONS = EVENT_QUERIES | {EVENT_DECORATOR, EVENT_LISTEN}
+"""The functions whose first argument is the object that has the events: an async one has none."""
+AFTER_COMMIT_EVENTS = frozenset({"after_commit", "after_transaction_end"})
+"""The events of a session that ``kwik.database.after_commit`` is for."""
 CONTEXT_MANAGER = "contextlib.contextmanager"
 ASYNC_CONTEXT_MANAGER = "contextlib.asynccontextmanager"
+CLOSING = "contextlib.closing"
 ENTER_ASYNC = "enter_async_context"
 """The method of ``contextlib.AsyncExitStack`` that does what ``async with`` does."""
 ABSTRACT = "abc.abstractmethod"

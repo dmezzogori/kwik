@@ -426,6 +426,19 @@ def test_which_functions_stay_sync(tmp_path: Path, source: str) -> None:
     check(tmp_path, source, kept=kept if "app.kept" in source else "")
 
 
+def test_function_with_a_session_that_is_an_async_one_elsewhere(tmp_path: Path) -> None:
+    """What the special rewrites say nothing of counts: a query, what ``with`` enters, and all of code that is kept."""
+    lacks, given = "ctx.session.bulk_save_objects([])", "return ctx.session.begin()"
+    source = (
+        "def one(ctx: Context):  # CV021\n    return ctx.session.query(1)\n"
+        "def two(ctx: Context):  # CV021\n    with ctx.session.begin():\n        ...\n"
+        f"def three(ctx: Context):\n    {given}\nSTEPS = (one, two, three)\n"
+        f"{GET}def route():  # CV021\n    Session(eng).bulk_save_objects([])\n"
+    )
+    kept = f"def main(ctx: Context):  # CV021\n    {lacks}\ndef begun(ctx: Context):  # CV021\n    {given}\n"
+    check(tmp_path, source, kept=kept)
+
+
 def test_function_that_a_module_which_stays_sync_calls(tmp_path: Path) -> None:
     """Code of a module that stays sync counts as a caller, also outside of any function."""
     source = (

@@ -415,11 +415,12 @@ def test_an_offload_in_code_that_stays_sync(tmp_path: Path) -> None:
         f"import asyncio\nfrom sqlalchemy.orm import Session\n{USERS}"
         "def f(ctx):\n    return asyncio.to_thread(crud_users.get, entity_id=1, context=ctx)\n"
         "def g(session: Session):\n    return asyncio.to_thread(session.commit)\n"
+        "async def h(ctx):\n    await asyncio.to_thread(crud_users.get, entity_id=1, context=ctx)\n"
     )
     files = {"pyproject.toml": '[tool.kwik-migrate]\nkeep_sync = ["app.m"]\n', "src/app/m.py": source}
     project = convert_files(tmp_path, files)
     assert project.files["src/app/m.py"] == source
-    assert project.codes == ["CV022"]
+    assert project.codes == ["CV022", "CV022"]
 
 
 ENTERED_LATER = [

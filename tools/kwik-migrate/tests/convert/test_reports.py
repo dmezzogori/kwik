@@ -88,12 +88,30 @@ MEETINGS = [
     Meeting("CV036", "def use(app):\n    app.dependency_overrides[made] = lambda: app.state.SessionLocal()  # CV011\n"),
     Meeting("CV036", f"{OF_APP}return lambda: app.state.SessionLocal().scalar(1)  # CV022\n"),
     Meeting("CV036", f"{OF_APP}return app.state.SessionLocal().query(Book)  # CV039\n"),
+    # What the special rewrites say of a call: of its function, or of what makes the session, there is no more to say.
+    Meeting("CV021", f"async def run():\n    load()\ndef load():\n    {OWN.replace('own:', 'own:  # CV024')}"),
+    Meeting("CV021", f"{ROUTE}save(ctx)\ndef save(ctx: Context):\n    ctx.session.bulk_save_objects([])  # CV025\n"),
+    Meeting(
+        "CV021",
+        (
+            f"{ROUTE}with begun(ctx):\n        session.flush()\n"
+            "def begun(ctx: Context):\n    return ctx.session.begin()  # CV032\n"
+        ),
+    ),
+    Meeting("CV036", f"{OF_APP}t = app.state.SessionLocal.begin()  # CV032\n    t.commit()\n"),
+    Meeting(
+        "CV036",
+        f"{OF_APP}event.listen(app.state.SessionLocal, 'before_flush', made)  # CV030\n",
+        kept="def main(app):\n    event.listen(app.state.SessionLocal, 'before_flush', made)  # CV036\n",
+    ),
+    Meeting("CV036", f"{OF_APP}event.remove(app.state.SessionLocal, 'after_commit', made)  # CV072\n"),
     # In a function that stays sync, whose entry says what to do.
     Meeting("CV036", "class H(Hook):\n    def emit(self, app):  # CV021\n        app.state.SessionLocal().scalar(1)\n"),
 ]
 ALONE = (
     f"{ROUTE}made(session.get(Book, 1).shelf)  # CV045\n"
     "def use(app, session: Session):  # CV021\n    made(app.state.SessionLocal)  # CV036\n    session.scalar(1)\n"
+    f"{OF_APP}made(app.state.SessionLocal.begin())  # CV036\n"
 )
 """Code with each entry that is left elsewhere."""
 

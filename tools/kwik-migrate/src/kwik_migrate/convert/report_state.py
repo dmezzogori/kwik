@@ -23,6 +23,7 @@ from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.loading import dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE
 from kwik_migrate.convert.objects import WITH_QUERY, LazyRead, ObjectReader, StaleRead
+from kwik_migrate.convert.resolve import method_of
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, OUTSIDE_TESTS
 from kwik_migrate.convert.session_calls import ASYNC_SESSION, SessionCalls, is_inside, shown
 from kwik_migrate.convert.symbols import FunctionInfo
@@ -35,7 +36,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.calls import ValueReference
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.loaded import Entity
-    from kwik_migrate.convert.manifest import Symbol
+    from kwik_migrate.convert.manifest import SessionMethod, Symbol
     from kwik_migrate.convert.session_calls import SessionCall
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.report import Entry
@@ -154,9 +155,10 @@ class _Rules:
         Yield ``CV036`` for each read of ``app.state.SessionLocal``, also where it is called.
 
         One whose session ``async with`` enters, also through ``begin()``, is as 2.0 has it already. One that is in a
-        registered lambda, or whose call has a finding, or gives the session of a ``query``, has the entry of that, and
-        one that gives the session of a function that stays sync has that of the function. The application is an object
-        known to be a FastAPI one, or a name or attribute ``app``.
+        registered lambda, or whose call has a finding, or gives the session of a ``query``, has the entry of that. One
+        that has a listener, or whose ``begin()`` nothing enters, has that of the special rewrites, and one that gives
+        the session of a function that stays sync has that of the function. The application is an object known to be a
+        FastAPI one, or a name or attribute ``app``.
 
         Not seen: the state under a name of its own (``state = app.state``), ``getattr``, and an application of another
         name whose class nothing says.
@@ -169,7 +171,7 @@ class _Rules:
         reported |= {self._place(site.module, site.node.value) for site in self._reported_queries}
         told = {(info, place) for info, uses in self._kept.items() for use in uses for place in use.shared}
         for site in self._attributes():
-            if site.node in entered or is_inside(site.caller, self._analysis.excluded):
+            if site.node in entered or site.node in self._told or is_inside(site.caller, self._analysis.excluded):
                 continue
             if self._symbols.is_app_session_factory(site.node, site.scope) and self._is_read(site):
                 own, *around = (
@@ -179,6 +181,21 @@ class _Rules:
                     continue
                 message = FACTORY.format(self._shown(site.module, site.node))
                 yield self._entry("CV036", site.module, self._line(site.module, site.node.attr), message, CHECK_FACTORY)
+
+    @cached_property
+    def _told(self) -> set[libcst.CSTNode]:
+        """The session factories of which the special rewrites say what to do."""
+        found, transactions = set(), self._analysis.transactions
+        for site in self._code.calls:
+            call, factory = site.node, None
+            if self._symbols.resolve(call.func, site.scope) in names.LISTENER_FUNCTIONS:
+                factory = argument(call, 0, "target")
+            elif isinstance(call.func, libcst.Attribute) and call.func.attr.value == BEGIN:
+                is_reported = transactions.is_left(call) or transactions.ends_in_vain(call)
+                factory = call.func.value if is_reported and call not in self._entered else None
+            if factory is not None and self._analysis.is_async_value(factory, site.scope):
+                found.add(factory)
+        return found
 
     def _place(self, module: str, node: libcst.CSTNode) -> CallSite:
         return CallSite(module, *astuple(self._symbols.span_of(module, node)))
@@ -421,9 +438,10 @@ class _Rules:
         Yield ``CV021`` for each function that stays sync and uses a session, unless it has a finding already.
 
         To use a session is to enter it, or to call a method that ``AsyncSession`` lacks or makes a coroutine: with
-        ``add`` and the like, the function works with either session. A function that SQLAlchemy, or the bridge of
-        kwik, gives the sync session inside an async one is as it has to be, and so is one of the tests that has a sync
-        session. The tasks of Celery have rules of their own.
+        ``add`` and the like, or when it only gives a transaction, the function works with either session. A sync
+        session that blocks the event loop has a finding of the special rewrites, and so has a method that is missing.
+        A function that SQLAlchemy, or the bridge of kwik, gives the sync session inside an async one is as it has to
+        be, and so is one of the tests that has a sync session. The tasks of Celery have rules of their own.
 
         Not seen: a function that only makes a session, or passes one on, to code that is reported itself or that is
         not in the project; code of a module or class; engines and connections; a session that nothing in the function
@@ -450,6 +468,7 @@ class _Rules:
         covered = {item.holder for item in self._analysis.blocked if item.code in OWN_FINDINGS}
         covered |= self._analysis.split_needed.keys() | {site.caller for site in self._reported_queries}
         covered |= {item.function for item in self._facts.roots.unfollowed if item.problem == OUTSIDE_TESTS}
+        covered |= {site.caller for site in self._code.calls if site.node in self._analysis.sync_sessions}
         # Of a method, the analysis may have an entry for what kwik or a library does with it.
         at = {(item.path, item.line) for item in self._analysis.entries if item.code in OWN_FINDINGS}
         found: dict[FunctionInfo, list[_Use]] = {}
@@ -477,8 +496,9 @@ class _Rules:
 
         found: list[_Use] = []
         for call in self._calls:
-            method = self._symbols.manifest.session_methods.get((ASYNC_SESSION, call.method))
-            if method is None or method.awaitable or method.context_manager:
+            method = method_of(ASYNC_SESSION, call.method, self._symbols.manifest)
+            is_used = method is None or method.awaitable or method.context_manager
+            if is_used and not self._is_told(call, method):
                 text = self._shown(call.site.module, call.site.node.func)
                 needs = call.needs if call.state == "unchanged" else frozenset()
                 found.append(use(call.site, text, needs, is_sync=call.state == "sync"))
@@ -488,6 +508,23 @@ class _Rules:
                 text = f"with {self._shown(site.module, site.node)}"
                 found.append(use(site, text, self._facts.uses.sites_of(value), is_sync=value.is_sync))
         return sorted(found, key=lambda use: (use.site.module, self._line(use.site.module, use.site.node), use.text))
+
+    def _is_told(self, call: SessionCall, method: SessionMethod | None) -> bool:
+        """
+        Tell whether the special rewrites say what to do with a call, if anything.
+
+        They do of a method that ``AsyncSession`` lacks, but for ``query``, and of a transaction that is begun here and
+        that no ``with`` enters: the function then works with an async session, like one that calls ``add``.
+        """
+        site, analysis = call.site, self._analysis
+        is_left = method is None or (method.context_manager and site.node not in self._entered)
+        if call.state == "sync" or call.method == QUERY or not is_left or analysis.stays(site.owner, site.module):
+            return False
+        return analysis.is_async(libcst.ensure_type(site.node.func, libcst.Attribute).value, call.needs, site.scope)
+
+    @cached_property
+    def _entered(self) -> set[libcst.CSTNode]:
+        return {site.node for site in self._code.entered}
 
     def _enters_session(self, site: Site[libcst.BaseExpression]) -> bool:
         if self._code.is_bound(site.node):

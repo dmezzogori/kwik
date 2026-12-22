@@ -114,8 +114,22 @@ def test_a_thread_whose_result_goes_elsewhere(tmp_path: Path) -> None:
 def test_a_sync_session_that_only_a_thread_uses(tmp_path: Path) -> None:
     """A function that stays sync makes it, and nothing asks for an async one: it works in the thread as before."""
     made = "def f(engine):\n    s = create_session(engine)\n    return asyncio.to_thread(s.commit)\n"
-    analysis = source_analysis(tmp_path, f"{made}async def g(engine):\n    await f(engine)\n")
+    calls = "async def g(engine):\n    await f(engine)\n"
+    analysis = source_analysis(tmp_path / "session", f"{made}{calls}")
     assert (names(analysis), analysis.factory_sites, blocked(analysis)) == (set(), {}, [])
+    # a coroutine of kwik cannot use it there
+    given = "crud_users.get, context=Context(session=s)"
+    analysis = source_analysis(tmp_path / "kwik", f"{made.replace('s.commit', given)}{calls}")
+    expected = [("create_session(engine)", "CV022"), (f"asyncio.to_thread({given})", "CV022")]
+    assert blocked(analysis) == expected
+
+
+def test_a_thread_that_may_get_a_sync_session(tmp_path: Path) -> None:
+    """The object of either kind is reported where a thread gets it too."""
+    call = "asyncio.to_thread(crud_users.get, context=Context(session=s))"
+    route = "@router.get('/')\nasync def f(session: Session, ctx: Context):\n    "
+    analysis = source_analysis(tmp_path, f"{route}s = session if ctx else Session(eng)\n    await {call}\n")
+    assert blocked(analysis) == [("Context(session=s)", "CV022")]
 
 
 def test_already_async_entry_seeds_helper(convert_roots: Path) -> None:

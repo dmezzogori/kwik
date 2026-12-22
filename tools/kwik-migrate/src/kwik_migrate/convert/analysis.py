@@ -67,6 +67,7 @@ from __future__ import annotations
 
 from copy import copy
 from dataclasses import astuple, dataclass, field, replace
+from functools import cached_property
 from typing import TYPE_CHECKING, Protocol
 
 import libcst
@@ -76,16 +77,20 @@ from kwik_migrate.convert.aliases import retyped_elsewhere
 from kwik_migrate.convert.annotations import RETYPED, Annotations
 from kwik_migrate.convert.contexts import CALLBACK, GENERATOR, RUN_SYNC, WRAPPER, consumer_of
 from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
-from kwik_migrate.convert.resolve import is_transparent
+from kwik_migrate.convert.flow import Flow, Transactions
+from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, TEST
 from kwik_migrate.convert.scopes import LOCALS
 from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.sync_sessions import SyncSessions
 from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, code_of, direct_offload
+from kwik_migrate.convert.values import State
 from kwik_migrate.convert.wrappers import calls_of
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
+    from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.calls import CallEdge, ValueReference
     from kwik_migrate.convert.config import Config
@@ -210,6 +215,50 @@ class Analysis:
     """The findings made here, in their order."""
     facts: Facts = field(repr=False, compare=False)
     """What the analysis was made from."""
+
+    @cached_property
+    def transactions(self) -> Transactions:
+        """What becomes of the transactions of the project; to find it, all its code is read, and so once for all."""
+        return Transactions(Flow(self.facts.symbols, self.facts.graph, self.to_async), self.stays, self.settles)
+
+    @cached_property
+    def sync_sessions(self) -> Mapping[libcst.Call, bool]:
+        """The calls that make a sync session in the event loop, each with whether its engine is an async one."""
+        return SyncSessions(self).find()
+
+    @cached_property
+    def reported(self) -> frozenset[CallSite]:
+        """The places of ``blocked``, for whoever would say something of them too."""
+        return frozenset(item.site for item in self.blocked)
+
+    def settles(self, call: Site[libcst.Call]) -> bool:
+        """Tell whether the conversion awaits a call, or reports it, also as one of a method that is not there."""
+        site, symbols = _at(self.facts, call), self.facts.symbols
+        if site in self.await_sites or site in self.reported:
+            return True
+        found = resolve_call(
+            call.node, module=call.module, function=call.owner, symbols=symbols, manifest=symbols.manifest
+        )
+        return isinstance(found, Resolved) and found.kind == "session_unknown"
+
+    def stays(self, owner: FunctionInfo | ClassInfo | None, module: str) -> bool:
+        """Tell whether some code keeps the sync objects it has: it is of the sync side, or left as a whole."""
+        facts, name = self.facts, module if owner is None else owner.name
+        is_kept = not isinstance(owner, FunctionInfo) and facts.config.matches_keep_sync(name)
+        return is_kept or name in facts.pinned or name in facts.in_task or name in facts.excluded
+
+    def is_async(self, node: libcst.BaseExpression, needs: AbstractSet[CallSite], scope: Scope) -> bool:
+        """Tell whether an object that may become async, once the factories in ``needs`` are rewritten, does so."""
+        if needs:
+            return needs <= self.factory_sites.keys() | self.maker_calls.keys()
+        type_, symbols = self.facts.symbols.type_of(node, scope) or "", self.facts.symbols
+        is_declared = any(symbols.is_subclass(type_, cls) for cls in names.ASYNC_CLASSES.values())
+        return is_declared or scope.name in self.in_event_loop
+
+    def is_async_value(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether an object is async once the project is converted, also in code that stays sync."""
+        value = self.facts.symbols.origins.value(node, scope)
+        return value.state == State.ASYNC and self.is_async(node, self.facts.uses.sites_of(value), scope)
 
 
 class FixtureCalls(Protocol):

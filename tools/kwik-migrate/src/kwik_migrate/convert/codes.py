@@ -82,7 +82,7 @@ CODES: dict[str, CodeSpec] = {
     "CV070": CodeSpec("edit", "blocking", "per call", "blocking call reachable from async code"),
     "CV071": CodeSpec("edit", "blocking", "per handler", "event handler doing blocking I/O"),
     "CV072": CodeSpec(
-        "edit", "conversion", "per listener", "hand-rolled after-commit listener; use `kwik.database.after_commit`"
+        "edit", "conversion", "per call", "hand-rolled after-commit listener; use `kwik.database.after_commit`"
     ),
     "CV080": CodeSpec("edit", "conversion", "per import", "import of a removed name"),
     "CV081": CodeSpec("edit", "test", "per fixture", "override of a retyped kwik fixture"),

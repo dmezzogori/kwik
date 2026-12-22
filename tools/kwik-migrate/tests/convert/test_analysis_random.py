@@ -183,6 +183,10 @@ LAST_IN_ASYNC = (
     "t += await asyncio.to_thread(add, {s}, more=2, count=3)",
     "t += await asyncio.to_thread(partial(add, {s}, 2), 3)",
     "t += await asyncio.to_thread(partial(add, more=2), {s}, 3)",
+    "t += await asyncio.to_thread({s}.execute, 1)",
+    "t += await asyncio.to_thread(partial(crud_users.get, entity_id=1), context=None)",
+    "j1 = asyncio.to_thread({s}.execute, 1)\n    t += await j1",
+    "j2 = [asyncio.to_thread({s}.execute, 1)]\n    t += await j2[0]",
 )
 CALLS = (
     "t += {s}.execute(1)",
@@ -1202,6 +1206,12 @@ class _AsyncioBefore:
 
 class _Asyncio:
     @staticmethod
+    async def to_thread(function: Callable[..., object], *args: object, **kwargs: object) -> object:
+        result = function(*args, **kwargs)
+        assert not inspect.iscoroutine(result)
+        return result
+
+    @staticmethod
     def run(coroutine: object) -> object:
         return coroutine if isinstance(coroutine, Neutral) else asyncio.run(coroutine)
 
@@ -1525,13 +1535,19 @@ def check_entries(first: Analysis, result: ConvertResult, second: Analysis, last
     Assert that the second run asks for no edit that the first did not ask for.
 
     What was left may have another code then, or be reported at a function that leads to it, since the code around it is
-    async: it is the same use of the same coroutine, or a call of a function that has one.
+    async: it is the same use of the same coroutine, or a call of a function that has one. A hook leaves to the analysis
+    what that reports, and may be the one that reports it in the second run. Of a function that nothing in sight runs,
+    it only knows then that the session is an async one.
     """
     known = {(entry.code, entry.message.split("`")[1]) for entry in result.entries}
     left = {(item.holder, item.target) for item in first.blocked}
     holders = {holder for holder, _ in left}
     for entry in last.entries:
-        if entry.severity == "edit" and (entry.code, entry.message.split("`")[1]) not in known:
+        holder = entry.message.split("`")[1]
+        if entry.severity == "edit" and (entry.code, holder) not in known:
+            if entry not in second.entries:
+                assert holder in holders or holder not in first.in_event_loop, entry
+                continue
             places = {(item.holder, item.target) for item in second.blocked if item.entry == entry}
             assert places, entry
             assert all(place in left or place[1] in holders for place in places), entry
