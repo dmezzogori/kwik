@@ -109,6 +109,7 @@ ON_SYNC = (
     "`bind` of a session, `session.get_bind()` gives the sync engine or connection"
 )
 OF_HANDLER = "it runs in an event handler, which cannot await, and the session is the async one around it"
+CALL_SYNC = "call a sync version of it, and give that what the handler is given, `{}`"
 USE_GIVEN = "use what the handler is given, `{}`: it is, or has, the sync session or connection of the event"
 
 KINDS = {

@@ -346,6 +346,11 @@ SCRIPT = "def script():\n    "
             "Db(eng).make()",
         ),
         ("def make(e: Engine):\n    return create_session_factory(e)\n", "make({})()", "make(eng)"),
+        (
+            "def make(e: Engine, n=1) -> Session:\n    return make(e, 0) if n else create_session(e)\n",
+            "make({})",
+            "make(eng)",
+        ),
     ],
 )
 @pytest.mark.parametrize("is_async_anyway", [False, True])
@@ -429,6 +434,7 @@ def test_a_model_that_gets_sessions_of_both_kinds(tmp_path: Path, other: str) ->
         f"from sqlalchemy.ext.asyncio import AsyncSession as A\n{MODEL.replace(': Session', ': Session | A')}{BOTH}",
         f"{MODEL}{BOTH.partition('def script')[0]}",
         f"{MODEL}def script{BOTH.partition('def script')[2]}",
+        f"{MODEL}{MODEL.replace('Job', 'Old')}{BOTH.replace('Job(session=Session', 'Old(session=Session')}",
         f"{MODEL.replace('(BaseModel)', '')}    def __init__(self, session): self.session = session\n{BOTH}",
     ],
 )

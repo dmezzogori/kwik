@@ -221,6 +221,13 @@ AUDIT = (
             ),
             "add(session)",
         ),
+        (
+            (
+                f"def add(db: Session):\n    db.execute(1)\n{ROUTE}@event.listens_for(session, 'before_commit')\n"
+                f"    def write(s):\n        add(session)\n    {GOES}    add(session)\n"
+            ),
+            "add(session)",
+        ),
     ],
 )
 def test_a_handler_that_uses_the_session_around_it(tmp_path: Path, source: str, call: str) -> None:
@@ -230,6 +237,17 @@ def test_a_handler_that_uses_the_session_around_it(tmp_path: Path, source: str, 
     assert (text_at(a, item.site), item.code) == (call, "CV030")
     assert item.fix is not None
     assert "`s`" in item.fix
+
+
+def test_a_handler_that_follows_the_finding_for_a_coroutine(tmp_path: Path) -> None:
+    """The function that the route awaits has a sync version for the handler."""
+    source = (
+        "def add(db: Session):\n    db.execute(1)\ndef add_now(db: Session):\n    db.execute(1)\n"
+        f"{ROUTE}@event.listens_for(session, 'x')\n    def write(s):\n        add_now(s)\n    {GOES}    add(session)\n"
+    )
+    a = source_analysis(tmp_path, source)
+    assert blocked(a) == []
+    assert {"app.m.add", "app.m.route"} == a.to_async
 
 
 @pytest.mark.parametrize(

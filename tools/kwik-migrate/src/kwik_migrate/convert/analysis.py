@@ -862,8 +862,9 @@ class _Outcome:
             fix = findings.AWAIT_IN_TEST
         elif fix is None and found == "CV030" and reason == WRAPPER:
             fix = findings.AWAIT_IN_WRAPPER
-        elif fix is None and found == "CV030" and reason == EVENT_HANDLER and use is not None and use.is_of_session:
-            detail, fix = findings.OF_HANDLER, self._use_given(code.caller)
+        elif fix is None and found == "CV030" and reason == EVENT_HANDLER and use is not None and use.kind != "kwik":
+            detail = findings.OF_HANDLER if use.is_of_session else ""
+            fix = self._use_given(code.caller, findings.USE_GIVEN if use.is_of_session else findings.CALL_SYNC)
         self._record(Blocked(site, target, code.caller, found, detail or reason, within=within, fix=fix), key)
 
     def _finding(  # noqa: C901, PLR0911, PLR0912
@@ -1118,11 +1119,11 @@ class _Outcome:
         blocked = Blocked(site, target, handler, "CV030", findings.OF_HANDLER, fix=self._use_given(handler))
         self._record(blocked, ("", handler))
 
-    def _use_given(self, handler: str) -> str:
-        """Return what an event handler has to do instead of using an async session."""
+    def _use_given(self, handler: str, fix: str = findings.USE_GIVEN) -> str:
+        """Return what an event handler has to do instead of using an async session, or a coroutine."""
         info = self.facts.symbols.functions[handler]
         given = [one.name for one in info.parameters if one.name != info.scope.self_name]
-        return findings.USE_GIVEN.format(given[0] if given else "session")
+        return fix.format(given[0] if given else "session")
 
     def place_wrappers(self) -> None:
         """Record what the decorators of converted functions do around the coroutine without awaiting it."""
