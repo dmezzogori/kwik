@@ -1,9 +1,10 @@
 """
 Pytest fixtures for testing kwik applications.
 
-Load the package as a plugin, `pytest_plugins = ("kwik._next.testing.fixtures",)`, and set
-`asyncio_default_fixture_loop_scope = "session"` in the pytest configuration. The plugin's hooks, the bcrypt memo
-fixtures, the engine registry and the registry of lifespans are part of the plugin but not of the public names.
+Load the package as a plugin, `pytest_plugins = ("kwik._next.testing.fixtures",)`, and set `asyncio_mode = "auto"` and
+`asyncio_default_fixture_loop_scope = "session"` in the pytest configuration; a run without them, or with
+`-p no:warnings`, is refused. The plugin's hooks, the bcrypt memo fixtures, the engine registry and the registry of
+lifespans are part of the plugin but not of the public names.
 
 An application overrides a fixture by defining one with the same name, in a conftest or in a test module. What an
 override has to keep, and what it can rely on:

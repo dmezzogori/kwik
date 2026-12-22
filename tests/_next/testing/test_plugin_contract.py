@@ -2,7 +2,8 @@
 The contract of the 2.0 test plugin and of the lazy-raise emulation the 2.0 suite runs under.
 
 Every coroutine test and every async fixture runs on one event loop per test session; a project that does not set
-`asyncio_default_fixture_loop_scope = "session"` gets a usage error; a coroutine that is never awaited fails its test.
+`asyncio_mode = "auto"` and `asyncio_default_fixture_loop_scope = "session"` gets a usage error; a coroutine that is
+never awaited fails its test.
 """
 
 from __future__ import annotations
@@ -16,12 +17,16 @@ from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, selectinload, sessionmaker
 
 from tests._next.support import lazy_raise_listener
+from tests._next.testing.inner_run import LIMIT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Generator
 
 PLUGIN = "kwik._next.testing.plugin"
+MODE_SETTING = "asyncio_mode"
 LOOP_SCOPE_SETTING = "asyncio_default_fixture_loop_scope"
+SETTINGS = f"[pytest]\n{MODE_SETTING} = auto\n{LOOP_SCOPE_SETTING} = session\n"
+FORGOTTEN_AWAIT = "async def f(): pass\ndef test_x():\n    f()\n"
 CHILD_COUNT = 2
 
 
@@ -116,10 +121,41 @@ def test_missing_loop_scope_setting_is_a_usage_error(pytester: pytest.Pytester) 
     result.stderr.fnmatch_lines([f'*{LOOP_SCOPE_SETTING} = "session"*'])
 
 
+@pytest.mark.parametrize(("ini", "options"), [("", ()), ("asyncio_mode = auto\n", ("--asyncio-mode=strict",))])
+def test_the_strict_mode_is_a_usage_error(pytester: pytest.Pytester, ini: str, options: tuple[str, ...]) -> None:
+    """In the strict mode of pytest-asyncio, its default, no async fixture works; the error names both settings."""
+    pytester.makeini(f"[pytest]\n{LOOP_SCOPE_SETTING} = session\n{ini}")
+
+    result = pytester.runpytest("-p", PLUGIN, *options)
+
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+    result.stderr.fnmatch_lines([f'*{MODE_SETTING} = "auto"*{LOOP_SCOPE_SETTING} = "session"*'])
+
+
+@pytest.mark.parametrize("blocked", ["warnings", "unraisableexception"])
+def test_a_run_that_cannot_see_a_missing_await_is_a_usage_error(pytester: pytest.Pytester, blocked: str) -> None:
+    """Without one of pytest's plugins that report the warning, a forgotten `await` would pass."""
+    pytester.makeini(SETTINGS)
+    pytester.makepyfile(FORGOTTEN_AWAIT)
+
+    result = pytester.runpytest_subprocess("-p", PLUGIN, "-p", f"no:{blocked}", timeout=LIMIT_SECONDS)
+
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+    result.stderr.fnmatch_lines([f"*-p no:{blocked}*--disable-warnings*"])
+
+
+def test_the_summary_of_warnings_can_be_hidden(pytester: pytest.Pytester) -> None:
+    """`--disable-warnings`, which the error names, leaves the check alone."""
+    pytester.makeini(SETTINGS)
+    pytester.makepyfile(FORGOTTEN_AWAIT)
+
+    pytester.runpytest_subprocess("-p", PLUGIN, "--disable-warnings", timeout=LIMIT_SECONDS).assert_outcomes(failed=1)
+
+
 def test_never_awaited_coroutine_fails(pytester: pytest.Pytester) -> None:
     """A test that creates a coroutine and never awaits it fails."""
-    pytester.makeini(f"[pytest]\nasyncio_mode = auto\n{LOOP_SCOPE_SETTING} = session\n")
-    pytester.makepyfile("async def f(): pass\ndef test_x():\n    f()\n")
+    pytester.makeini(SETTINGS)
+    pytester.makepyfile(FORGOTTEN_AWAIT)
 
     pytester.runpytest("-p", PLUGIN).assert_outcomes(failed=1)
 
