@@ -88,6 +88,8 @@ MEETINGS = [
     Meeting("CV036", "def use(app):\n    app.dependency_overrides[made] = lambda: app.state.SessionLocal()  # CV011\n"),
     Meeting("CV036", f"{OF_APP}return lambda: app.state.SessionLocal().scalar(1)  # CV022\n"),
     Meeting("CV036", f"{OF_APP}return app.state.SessionLocal().query(Book)  # CV039\n"),
+    # In a function that stays sync, whose entry says what to do.
+    Meeting("CV036", "class H(Hook):\n    def emit(self, app):  # CV021\n        app.state.SessionLocal().scalar(1)\n"),
 ]
 ALONE = (
     f"{ROUTE}made(session.get(Book, 1).shelf)  # CV045\n"

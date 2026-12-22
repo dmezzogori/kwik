@@ -15,14 +15,17 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping
 
+    import libcst
+
 Step = tuple[str | None, str]
 """An attribute that a loader option names, with its class when it is known."""
 
 
 @dataclass(frozen=True)
 class Cause:
-    """The call that left attributes without a value, and its line: a flush, or an expiration."""
+    """The call that left attributes without a value, with its code and line: a flush, or an expiration."""
 
+    call: libcst.Call = field(repr=False, compare=False)
     code: str
     line: int
     is_flush: bool = False

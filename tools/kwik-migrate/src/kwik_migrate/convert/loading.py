@@ -266,7 +266,7 @@ class CallReader(ABC):
         return (span.line, span.column)
 
     def _cause(self, node: libcst.Call, *, is_flush: bool = False) -> Cause:
-        return Cause(shown(self._symbols.index.modules[self._scope.module], node), self._at(node)[0], is_flush)
+        return Cause(node, shown(self._symbols.index.modules[self._scope.module], node), self._at(node)[0], is_flush)
 
     # Sessions.
 

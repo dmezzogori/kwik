@@ -7,7 +7,7 @@ what it does not see. No rule reports anything of a function that works on a syn
 
 from __future__ import annotations
 
-from dataclasses import astuple, replace
+from dataclasses import astuple, dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -19,6 +19,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.contexts import WITH_SYNC_SESSION
 from kwik_migrate.convert.fixpoint import nearest
+from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.loading import dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE
 from kwik_migrate.convert.objects import WITH_QUERY, LazyRead, ObjectReader, StaleRead
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
 
     from kwik_migrate.convert.analysis import Analysis
+    from kwik_migrate.convert.calls import ValueReference
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.loaded import Entity
     from kwik_migrate.convert.manifest import Symbol
@@ -102,6 +104,21 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:
     )
 
 
+@dataclass(frozen=True)
+class _Use:
+    """
+    A use of a session, with its code as ``text``.
+
+    The session ``is_own`` when it is certainly a sync one that the function makes. One from the factory of the
+    application is not: in 2.0 it is an async one, wherever it is made. ``shared`` has the calls of that factory.
+    """
+
+    site: Site[libcst.BaseExpression]
+    text: str
+    is_own: bool
+    shared: frozenset[CallSite]
+
+
 class _Rules:
     def __init__(self, analysis: Analysis, config: Config) -> None:
         self._analysis = analysis
@@ -137,8 +154,9 @@ class _Rules:
         Yield ``CV036`` for each read of ``app.state.SessionLocal``, also where it is called.
 
         One whose session ``async with`` enters, also through ``begin()``, is as 2.0 has it already. One that is in a
-        registered lambda, or whose call has a finding, or gives the session of a ``query``, has the entry of that. The
-        application is an object known to be a FastAPI one, or a name or attribute ``app``.
+        registered lambda, or whose call has a finding, or gives the session of a ``query``, has the entry of that, and
+        one that gives the session of a function that stays sync has that of the function. The application is an object
+        known to be a FastAPI one, or a name or attribute ``app``.
 
         Not seen: the state under a name of its own (``state = app.state``), ``getattr``, and an application of another
         name whose class nothing says.
@@ -149,12 +167,15 @@ class _Rules:
         reported = {item.site for item in self._analysis.blocked if item.code is not None}
         reported |= {CallSite(item.module, *astuple(item.span)) for item in self._facts.roots.unfollowed}
         reported |= {self._place(site.module, site.node.value) for site in self._reported_queries}
+        told = {(info, place) for info, uses in self._kept.items() for use in uses for place in use.shared}
         for site in self._attributes():
             if site.node in entered or is_inside(site.caller, self._analysis.excluded):
                 continue
             if self._symbols.is_app_session_factory(site.node, site.scope) and self._is_read(site):
-                around = (calls.get(site.node, site.node), *site.within)
-                if any(self._place(site.module, node) in reported for node in around):
+                own, *around = (
+                    self._place(site.module, node) for node in (calls.get(site.node, site.node), *site.within)
+                )
+                if (site.owner, own) in told or not reported.isdisjoint((own, *around)):
                     continue
                 message = FACTORY.format(self._shown(site.module, site.node))
                 yield self._entry("CV036", site.module, self._line(site.module, site.node.attr), message, CHECK_FACTORY)
@@ -276,7 +297,8 @@ class _Rules:
         effect, fix = (FLUSHED, LOAD_FLUSHED) if read.cause.is_flush else (EXPIRED, LOAD_AGAIN)
         message = STALE.format(self._shown(module, read.node), read.cause.code, read.cause.line, effect)
         line = self._line(module, read.node.attr)
-        call = REFRESH.format(self._session_to_load(info, {name}), name or "...", read.node.attr.value)
+        session = self._one_session(info, self._sessions_named_in(info, read.cause.call))
+        call = REFRESH.format(session, name or "...", read.node.attr.value)
         return self._entry("CV037", module, line, message, fix.format(f"await {call}"))
 
     def _lazy_entry(self, info: FunctionInfo, read: LazyRead, *, is_async: bool) -> Entry:
@@ -302,32 +324,65 @@ class _Rules:
             objects = {(one.at, one.via): one for one in sorted(known, key=lambda one: one.under)}
             options = dict.fromkeys(_options_of(objects[key], read.lazy) for key in sorted(objects))
             return LOAD_WITH.format(" and ".join(options))
-        given = {one.place or "" if one.stage == "given" else "" for one in read.missing}
-        holder, session = dotted(read.node.value) or "...", self._session_to_load(info, given)
+        session = self._one_session(info, set().union(*(self._sessions_with(info, one) for one in read.missing)))
+        holder = dotted(read.node.value) or "..."
         if read.is_far and is_async:
-            return GET_PERMISSIONS.format(holder, session.rpartition(".")[0] or "...")
+            context = session.removesuffix(".session")
+            has_context = context != session and self._session_in(info, libcst.parse_expression(context)) == session
+            return GET_PERMISSIONS.format(holder, context if has_context else "...")
         if read.is_far:
             roles = REFRESH.format(session, holder, "roles")
             return LOAD_EACH.format(roles, holder, REFRESH.format(session, "role", "permissions"))
         call = REFRESH.format(session, holder, read.node.attr.value)
         return LOAD_BEFORE.format(f"await {call}" if is_async else call)
 
-    def _session_to_load(self, info: FunctionInfo, given: set[str]) -> str:
+    def _one_session(self, info: FunctionInfo, found: set[str]) -> str:
         """
-        Return the session for an object with one of some names: that of the context when it is the user of one.
+        Return the session that has an object, by its name in a function, from those ``found`` where it comes from.
 
-        For any other object it is one that the function has a name for, or else that of its context.
+        When nothing is found it is the only one that the function has. It is ``session`` where that is not settled.
         """
-        symbols = self._symbols
-        context, _, attribute = min(given).rpartition(".")
-        if len(given) == 1 and context and attribute == "user":
-            cls = symbols.type_of(libcst.parse_expression(context), info.scope)
-            if symbols.is_subclass(cls or "", names.CONTEXT):
-                return f"{context}.session"
-        types = {name: symbols.type_of(libcst.Name(name), info.scope) or "" for name in info.scope.bindings}
-        own = [name for name, cls in types.items() if cls in {names.SESSION, names.ASYNC_SESSION}]
-        own += [f"{name}.session" for name, cls in types.items() if symbols.is_subclass(cls, names.CONTEXT)]
-        return own[0] if own else "session"
+        own = (self._session_in(info, libcst.Name(name)) for name in info.scope.bindings)
+        only, *others = found or {name for name in own if name is not None} or {""}
+        return "session" if others or not only else only
+
+    def _sessions_with(self, info: FunctionInfo, one: Entity) -> set[str]:
+        """Return the sessions that may have an object: that of the context whose user it is, or of what gives it."""
+        context = (one.place or "").rpartition(".")[0] if one.stage == "given" else ""
+        if context:
+            name = self._session_in(info, libcst.parse_expression(context))
+            return set() if name is None else {name}
+        calls = self._calls_at.get((info.module, *one.at), ())
+        return set().union(*(self._sessions_named_in(info, call) for call in calls))
+
+    def _sessions_named_in(self, info: FunctionInfo, call: libcst.Call) -> set[str]:
+        """Return the sessions that a call is made on or given, and those of the contexts that it is given."""
+        parts = [call.func.value] if isinstance(call.func, libcst.Attribute) else []
+        found = {self._session_in(info, part) for part in (*parts, *(arg.value for arg in call.args))}
+        context = argument(call, None, "context")  # nothing may say its type
+        if context is not None:
+            found.add(_of_context(context))
+        return {name for name in found if name is not None}
+
+    def _session_in(self, info: FunctionInfo, node: libcst.BaseExpression) -> str | None:
+        """Return the name of a session, or of that of a context: empty when it has none, None for anything else."""
+        cls = self._symbols.type_of(node, info.scope)
+        if self._is_session(cls):
+            return dotted(node)
+        return _of_context(node) if self._symbols.is_subclass(cls or "", names.CONTEXT) else None
+
+    def _is_session(self, cls: str | None) -> bool:
+        bases = (names.SESSION, names.ASYNC_SESSION)
+        return cls is not None and any(self._symbols.is_subclass(cls, base) for base in bases)
+
+    @cached_property
+    def _calls_at(self) -> dict[tuple[str, int, int], list[libcst.Call]]:
+        """The calls that begin at each place."""
+        found: dict[tuple[str, int, int], list[libcst.Call]] = {}
+        for site in self._code.calls:
+            span = self._symbols.span_of(site.module, site.node)
+            found.setdefault((site.module, span.line, span.column), []).append(site.node)
+        return found
 
     # -- legacy queries ----------------------------------------------------------------------------------------
 
@@ -366,39 +421,47 @@ class _Rules:
         Yield ``CV021`` for each function that stays sync and uses a session, unless it has a finding already.
 
         To use a session is to enter it, or to call a method that ``AsyncSession`` lacks or makes a coroutine: with
-        ``add`` and the like, the function works with either session. A function that SQLAlchemy gives the sync session
-        inside an async one is as it has to be, and so is one of the tests that has a sync session. The tasks of Celery
-        have rules of their own.
+        ``add`` and the like, the function works with either session. A function that SQLAlchemy, or the bridge of
+        kwik, gives the sync session inside an async one is as it has to be, and so is one of the tests that has a sync
+        session. The tasks of Celery have rules of their own.
 
         Not seen: a function that only makes a session, or passes one on, to code that is reported itself or that is
         not in the project; code of a module or class; engines and connections; and a session that nothing in the
         function shows to be one. A function that is ``async def`` already is not one that stays sync.
         """
+        # In a second run the engine may be an async one already.
+        on_async_engine = {
+            site.caller
+            for site in self._code.calls
+            if any(self._symbols.type_of(arg.value, site.scope) == names.ASYNC_ENGINE for arg in site.node.args)
+        }
+        for info, uses in self._kept.items():
+            has_own = all(use.is_own for use in uses)
+            reason, fix = self._why_sync(info.name, has_own=has_own, is_async=info.name in on_async_engine)
+            message = f"`{info.name}` stays sync and uses a session, as in `{uses[0].text}`: {reason}"
+            yield self._entry("CV021", info.module, info.span.line, message, fix)
+
+    @cached_property
+    def _kept(self) -> dict[FunctionInfo, list[_Use]]:
+        """The functions that stay sync, use a session and have no finding, with what they do with it."""
         covered = {item.holder for item in self._analysis.blocked if item.code in OWN_FINDINGS}
         covered |= self._analysis.split_needed.keys() | {site.caller for site in self._reported_queries}
         covered |= {item.function for item in self._facts.roots.unfollowed if item.problem == OUTSIDE_TESTS}
         # Of a method, the analysis may have an entry for what kwik or a library does with it.
         at = {(item.path, item.line) for item in self._analysis.entries if item.code in OWN_FINDINGS}
-        found: dict[FunctionInfo, list[tuple[str, bool]]] = {}
-        for site, what, is_own in self._session_uses():
-            info = site.owner
+        found: dict[FunctionInfo, list[_Use]] = {}
+        for use in self._session_uses():
+            info = use.site.owner
             if not isinstance(info, FunctionInfo) or info.name in covered or not self._stays_sync(info):
                 continue
             if (self._symbols.index.modules[info.module].path, info.span.line) in at:
                 continue
-            if not self._is_right(info, is_own=is_own):
-                found.setdefault(info, []).append((what, is_own))
-        for info, uses in found.items():
-            reason, fix = self._why_sync(info.name, has_own=all(is_own for _, is_own in uses))
-            message = f"`{info.name}` stays sync and uses a session, as in `{uses[0][0]}`: {reason}"
-            yield self._entry("CV021", info.module, info.span.line, message, fix)
+            if not self._is_right(info, is_own=use.is_own):
+                found.setdefault(info, []).append(use)
+        return found
 
-    def _session_uses(self) -> list[tuple[Site[libcst.BaseExpression], str, bool]]:
-        """
-        Return where a session is used, with the code that does and whether it is certainly a sync one of its own.
-
-        One that the factory of the application makes is not: in 2.0 it is an async one, wherever it is made.
-        """
+    def _session_uses(self) -> list[_Use]:
+        """Return where a session is used, in the order of the source."""
         shared = {
             place
             for place, factory in self._facts.uses.factories.items()
@@ -406,21 +469,22 @@ class _Rules:
             and self._symbols.is_app_session_factory(call.func, factory.code.scope)
         }
 
-        def is_own_one(needs: frozenset[CallSite]) -> bool:
-            return bool(needs) and needs.isdisjoint(shared)
+        def use(site: Site[libcst.BaseExpression], text: str, needs: frozenset[CallSite], *, is_sync: bool) -> _Use:
+            return _Use(site, text, is_sync or (bool(needs) and needs.isdisjoint(shared)), needs & shared)
 
-        found: list[tuple[Site[libcst.BaseExpression], str, bool]] = []
+        found: list[_Use] = []
         for call in self._calls:
             method = self._symbols.manifest.session_methods.get((ASYNC_SESSION, call.method))
             if method is None or method.awaitable or method.context_manager:
-                is_own = call.state == "sync" or (call.state == "unchanged" and is_own_one(call.needs))
-                found.append((call.site, self._shown(call.site.module, call.site.node.func), is_own))
+                text = self._shown(call.site.module, call.site.node.func)
+                needs = call.needs if call.state == "unchanged" else frozenset()
+                found.append(use(call.site, text, needs, is_sync=call.state == "sync"))
         for site in self._code.entered:
             if self._enters_session(site):
                 value = self._symbols.origins.entered(site.node, site.scope)
-                is_own = value.is_sync or is_own_one(self._facts.uses.sites_of(value))
-                found.append((site, f"with {self._shown(site.module, site.node)}", is_own))
-        return sorted(found, key=lambda use: (use[0].module, self._line(use[0].module, use[0].node), use[1]))
+                text = f"with {self._shown(site.module, site.node)}"
+                found.append(use(site, text, self._facts.uses.sites_of(value), is_sync=value.is_sync))
+        return sorted(found, key=lambda use: (use.site.module, self._line(use.site.module, use.site.node), use.text))
 
     def _enters_session(self, site: Site[libcst.BaseExpression]) -> bool:
         if self._code.is_bound(site.node):
@@ -428,10 +492,7 @@ class _Rules:
         node, symbols = site.node, self._symbols
         if isinstance(node, libcst.Call) and symbols.resolve(node.func, site.scope) in names.SESSION_CONTEXTS:
             return True
-        type_ = symbols.type_of(node, site.scope)
-        return type_ is not None and any(
-            symbols.is_subclass(type_, cls) for cls in (names.SESSION, names.ASYNC_SESSION)
-        )
+        return self._is_session(symbols.type_of(node, site.scope))
 
     def _stays_sync(self, info: FunctionInfo) -> bool:
         analysis = self._analysis
@@ -440,8 +501,8 @@ class _Rules:
 
     def _is_right(self, info: FunctionInfo, *, is_own: bool) -> bool:
         """Tell whether a function that stays sync has the sync session that a test, or SQLAlchemy, has to give it."""
-        if info.module in self._facts.test_modules:
-            return is_own or info.name in self._facts.pinned
+        if info.module in self._facts.test_modules and (is_own or info.name in self._facts.pinned):
+            return True
         return not is_own and info.name in self._lent
 
     def _reached_from(self, starts: Iterable[str]) -> frozenset[str]:
@@ -452,6 +513,7 @@ class _Rules:
         """The functions of the application that only SQLAlchemy gives a session: the sync one inside an async one."""
         facts, functions = self._facts, self._symbols.functions
         starts = {name for name, reason in self._analysis.sync_only.items() if reason in WITH_SYNC_SESSION}
+        starts |= {item.function for item in facts.graph.references if self._is_in_bridge(item)}
         others = {name for name in facts.sync_roots if name not in functions or not facts.is_test_code(name)}
         for edge in facts.graph.edges:
             if edge.node in facts.uses.in_run_sync:
@@ -460,13 +522,25 @@ class _Rules:
                 others.add(edge.callee)
         return self._reached_from(starts) - self._reached_from(others)
 
+    def _is_in_bridge(self, item: ValueReference) -> bool:
+        """Tell whether a function is the one that ``kwik.bridge.call_sync`` runs."""
+        if item.receiver is None or argument(item.receiver, 1) not in (item.node, item.call):
+            return False
+        scope = self._symbols.scope_named(item.holder, item.module)
+        return self._symbols.resolve(item.receiver.func, scope) == names.BRIDGE_CALL
+
     @cached_property
     def _from_tasks(self) -> frozenset[str]:
         """The functions that tasks of Celery lead to."""
         return self._reached_from(self._facts.tasks)
 
-    def _why_sync(self, function: str, *, has_own: bool) -> tuple[str, str]:  # noqa: PLR0911
-        """Return why a function stays sync, and what to do: nothing when its sessions are sync ones of its own."""
+    def _why_sync(self, function: str, *, has_own: bool, is_async: bool) -> tuple[str, str]:  # noqa: PLR0911
+        """
+        Return why a function stays sync, and what to do: nothing when its sessions are sync ones of its own.
+
+        With ``is_async`` it has an async engine, on which no sync session works.
+        """
+        has_own = has_own and not is_async
         facts, fix = self._facts, NOTHING_TO_DO if has_own else OWN_SESSION
         if self._config.matches_keep_sync(function):
             return "the `keep_sync` setting keeps it sync", fix
@@ -477,13 +551,19 @@ class _Rules:
         if (label := facts.pinned.get(function)) is not None:
             if label in facts.sync_roots:
                 return f"it is reached from `{label}`, which stays sync", fix
-            return f"`{label}` gives it, or what calls it, a sync session", NOTHING_TO_DO
+            return f"`{label}` gives it, or what calls it, a sync session", OWN_SESSION if is_async else NOTHING_TO_DO
         if function in self._analysis.in_event_loop:
             return "its session is a sync one", fix
         if function in self._from_tasks:
             return "only tasks of Celery that stay sync lead to it", fix
         root = f"{ADD_ROOT}: {NOTHING_TO_DO}" if has_own else f"{ADD_ROOT}, or {OWN_SESSION.partition(':')[0]}"
         return "nothing in sight runs it in the event loop", root
+
+
+def _of_context(node: libcst.BaseExpression) -> str:
+    """Return the name of the session of a context, empty when the context has none."""
+    name = dotted(node)
+    return name and f"{name}.session"
 
 
 def _options_of(missing: Entity, lazy: str) -> str:
