@@ -1122,6 +1122,72 @@ def test_an_external_override_and_its_helpers(tmp_path: Path) -> None:
     assert codes(a) == ["CV031", "CV031", "CV022"]
 
 
+OWN = "class Own(Hook):\n    def check(self):\n        return {}\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "helpers", "path", "left"),
+    [
+        ("self._one()", {"_one": KWIK}, ["_one"], 1),
+        ("self._one() + self._two()", {"_one": KWIK, "_two": KWIK}, ["_one", "_two"], 2),
+        ("self._one()", {"_one": "self._two()", "_two": KWIK}, ["_one", "_two"], 1),
+        (f"self._one() + {KWIK}", {"_one": KWIK}, ["_one"], 2),
+    ],
+)
+def test_the_private_methods_of_an_external_override(
+    tmp_path: Path, body: str, helpers: dict[str, str], path: list[str], left: int
+) -> None:
+    """They are helpers of the method that calls them, which is the one that the library calls."""
+    methods = "".join(f"    def {name}(self):\n        return {code}\n" for name, code in helpers.items())
+    a = source_analysis(tmp_path, f"{LOAD}{OWN.format(body)}{methods}")
+    [entry] = a.entries
+    assert (entry.code, "`app.m.Own.check` is called by a library" in entry.message) == ("CV031", True)
+    assert f"through {', '.join(f'`app.m.Own.{name}`' for name in path)}" in entry.message
+    assert "AutoCRUD.get`" in entry.message
+    assert [code for _, code in blocked(a)] == ["CV031"] * left
+    assert names(a) == {"load"}
+
+
+@pytest.mark.parametrize(
+    ("methods", "roots"),
+    [
+        ("    def _one(self):\n        return load()\n", ["_one"]),
+        ("    def _one(self):\n        return self._one()\n", ["_one"]),
+        (
+            "    def _one(self):\n        return self._two()\n    def _two(self):\n        self._one()\n",
+            ["_one", "_two"],
+        ),
+        ("    def __call__(self):\n        return self._one()\n    def _one(self): ...\n", ["__call__"]),
+        ("    def go(self):\n        return super()._one()\n    def _one(self): ...\n", ["_one", "go"]),
+        ("    def go(self):\n        return 1\n    def other(self):\n        return self.go()\n", ["go", "other"]),
+    ],
+)
+def test_the_methods_that_a_library_may_call(tmp_path: Path, methods: str, roots: list[str]) -> None:
+    """A private one that no other method leads to is one of its hooks."""
+    a = source_analysis(tmp_path, f"{LOAD}class Own(Hook):\n{methods}def f():\n    Own()._one()\n")
+    assert sorted(a.facts.kept) == [f"app.m.Own.{name}" for name in roots]
+
+
+def test_an_external_override_that_reaches_no_coroutine(tmp_path: Path) -> None:
+    """What only a test gives an async session keeps the sync one of the method: there is nothing to say of it."""
+    app = f"{READ}class Own(Hook):\n    def check(self, session: Session):\n        return read(session)\n"
+    a = in_tests(
+        tmp_path,
+        f"{ENGINE}{LOAD.replace('load', 'app_load')}{app}",
+        "def test_a(session: Session):\n    read(session)\n",
+    )
+    assert codes(a) == ["CV054"]
+
+
+def test_the_closure_that_a_function_returns(tmp_path: Path) -> None:
+    """It is no root of its own: what calls the function gets it, and awaits what it gives."""
+    a = source_analysis(tmp_path, f"def make():\n    def inner():\n        return {KWIK}\n    return inner\n")
+    [entry] = a.entries
+    assert (entry.code, entry.line) == ("CV022", source_line(a, "return inner"))
+    assert "async_roots" not in (entry.fix or "")
+    assert "`app.m.make`" in (entry.fix or "")
+
+
 @pytest.mark.parametrize("body", ["        yield 1\n", "        return 1\n"])
 def test_what_kwik_awaits_and_cannot_be_a_coroutine(tmp_path: Path, body: str) -> None:
     """A generator or a property in the place of a coroutine of kwik has to change by hand."""

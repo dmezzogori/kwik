@@ -20,7 +20,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import CallableReader
 from kwik_migrate.convert.calls import CONSTRUCTORS, CallGraph
 from kwik_migrate.convert.inference import TYPING, UNKNOWN, argument, without_subscript
-from kwik_migrate.convert.scopes import Assigned
+from kwik_migrate.convert.scopes import LOCALS, Assigned
 from kwik_migrate.convert.symbols import ClassInfo
 
 if TYPE_CHECKING:
@@ -198,10 +198,13 @@ def find_roots(symbols: SymbolIndex, config: Config, manifest: Manifest) -> Root
             found.add(info.name, ALREADY_ASYNC)
     found.unfollowed.update(_tests_with_an_unknown_base(symbols, found, bases))
     sync_roots: dict[str, str] = {}
+    helpers = _find_helpers(symbols, graph, bases)
     for info in symbols.function_of.values():
         if config.matches_keep_sync(info.name):
             sync_roots[info.name] = KEEP_SYNC
-        elif info.name not in found.reasons and _is_run_from_outside(info, symbols, config, bases):
+        elif info.name in found.reasons or info.name in helpers:
+            continue
+        elif _is_run_from_outside(info, symbols, config, bases):
             sync_roots[info.name] = EXTERNAL_OVERRIDE
     reasons = {name: tuple(filter(found.reasons[name].__contains__, REASONS)) for name in sorted(found.reasons)}
     return Roots(
@@ -237,6 +240,44 @@ def _is_run_from_outside(info: FunctionInfo, symbols: SymbolIndex, config: Confi
     if cls is None or not bases.has_foreign_base(cls):
         return _is_run_by_unittest(info, bases)
     return bases.is_unittest(cls) or not (_is_of_tests(cls, symbols) and is_in_tests(info.module, symbols, config))
+
+
+def _find_helpers(symbols: SymbolIndex, graph: CallGraph, bases: _Bases) -> set[str]:
+    """
+    Return the private methods of classes with an external base that other methods of the class lead to.
+
+    The library knows nothing of them. A private method that no other one calls may be one of its hooks, and so may
+    all those of a circle that nothing else enters.
+    """
+    calls: dict[str, set[str]] = {}
+    methods = {
+        name: info.class_name
+        for name, info in symbols.functions.items()
+        if info.class_name is not None and bases.has_foreign_base(info.class_name)
+    }
+    for edge in graph.edges:
+        caller = edge.caller.partition(f".{LOCALS}.")[0]
+        cls, own = methods.get(caller), methods.get(edge.callee)
+        if (
+            caller != edge.callee
+            and cls
+            and own
+            and (own in symbols.order_behind(cls) or cls in symbols.order_behind(own))
+        ):
+            calls.setdefault(caller, set()).update((edge.callee, *graph.overrides.get(edge.callee, ())))
+    private = {name for name in methods if _is_private(name.rpartition(".")[2])}
+    called = {callee for callees in calls.values() for callee in callees}
+    found: set[str] = set()
+    pending = [name for name in methods if name not in private or name not in called]
+    while pending:
+        following = calls.get(pending.pop(), set()) & private - found
+        found |= following
+        pending += following
+    return found
+
+
+def _is_private(name: str) -> bool:
+    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
 
 
 def _add_test(info: FunctionInfo, found: _Registrations, *, is_inside: bool) -> None:

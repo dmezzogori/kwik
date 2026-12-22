@@ -78,6 +78,7 @@ ANNOTATE = "annotate the object with its async class, as in `db: AsyncSession`, 
 AWAIT_PROTOCOL = "await the call, and make the method a coroutine in every class that takes the place of the protocol"
 AWAIT_HIDDEN = "await the call, once what is between it and the function gives the coroutine"
 ADD_ROOT = "add it to `async_roots` when what calls it awaits it"
+AWAIT_CLOSURE = "await what a call of the function that `{}` gives returns"
 SPLIT = "split it by hand: an async version for the first and a sync one for the second"
 OWN_SYNC = "give it a sync engine or session of its own"
 FIX_TEST = "make the test async, with the fixtures of kwik, or test a function that stays sync with `sync_session`"
@@ -168,7 +169,7 @@ class Findings:
                 return self._entry("CV022", *place, message, first.fix or "")
             case "value":
                 message = f"`{first.target}` becomes a coroutine, and in `{first.holder}` {first.reason}"
-                return self._entry(first.code or "", *place, message, ADD_ROOT)
+                return self._entry(first.code or "", *place, message, first.fix or ADD_ROOT)
         return self._caller(first, items)
 
     def _split(self, functions: Sequence[str], split: Mapping[str, tuple[str, str]]) -> Entry:

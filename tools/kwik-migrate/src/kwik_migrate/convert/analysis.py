@@ -59,6 +59,7 @@ from kwik_migrate.convert.contexts import CALLBACK, GENERATOR, RUN_SYNC, consume
 from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
 from kwik_migrate.convert.resolve import is_transparent
 from kwik_migrate.convert.roots import ALREADY_ASYNC, EXTERNAL_OVERRIDE, FIXTURE, TEST
+from kwik_migrate.convert.scopes import LOCALS
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, direct_offload
@@ -757,7 +758,9 @@ class _Outcome:
                 seen.add(function)
                 is_called = facts.families.of(function)[0] in called
                 code, reason = ("CV011", findings.PASSED_ON) if is_called else ("CV022", findings.IN_TABLE)
-                blocked = Blocked(_place_of(reference), function, reference.holder, code, reason)
+                is_given = reference.use == "value" and function.startswith(f"{reference.holder}.{LOCALS}.")
+                fix = findings.AWAIT_CLOSURE.format(reference.holder) if is_given else None
+                blocked = Blocked(_place_of(reference), function, reference.holder, code, reason, fix=fix)
                 self._record(blocked, ("value", function))
         for name in sorted(self.converted - seen):
             self._place_decorated(name, called)
@@ -922,6 +925,8 @@ class _Outcome:
             path: list[str] = []
             if key[0] == "external":
                 path, items = self._behind(str(key[1]), items)  # noqa: PLW2901
+                if not items:
+                    continue
             made[key] = report.entry_for(key, sorted(items, key=_place), self.split, path)
         blocked = [
             replace(item, entry=made.get(key) if item.cause is None else None) for item, key in self.blocked.values()
@@ -931,31 +936,33 @@ class _Outcome:
 
     def _behind(self, method: str, items: list[Blocked]) -> tuple[list[str], list[Blocked]]:
         """
-        Return the functions through which a method that a library calls reaches a coroutine, and what it calls there.
+        Return the functions through which a method that a library calls reaches ``items``, and these.
 
-        That is none for a coroutine that the method, or one of its family, calls itself.
+        Without ``items``, which have the method as their only root, they are those of the nearest function that has
+        some. There may be none: what the method calls would be converted for others, and has no coroutine for it.
         """
-        own = [item for item in items if item.holder in self.facts.families.of(method)]
-        if own:
-            return [], items
         by_holder: dict[str, list[Blocked]] = {}
         for item, _ in self.blocked.values():
             by_holder.setdefault(item.holder, []).append(item)
+        wanted = {item.holder for item in items} - set(self.facts.families.of(method))
         before: dict[str, str] = {method: ""}
+        path: dict[str, None] = {}
         level = [method]
-        while level:
+        while level and (wanted or not items):
             following: list[str] = []
             for name in level:
                 for callee in sorted(set(self.facts.called.get(name, ())) - before.keys()):
                     before[callee] = name
                     following.append(callee)
-                    if callee in by_holder:
-                        path = [callee]
-                        while (caller := before[path[-1]]) != method:
-                            path.append(caller)
-                        return path[::-1], items or by_holder[callee]
+                    if callee in wanted or (not items and callee in by_holder):
+                        items = items or by_holder[callee]
+                        wanted.discard(callee)
+                        way = [callee]
+                        while (caller := before[way[-1]]) != method:
+                            way.append(caller)
+                        path |= dict.fromkeys(reversed(way))
             level = following
-        return [], items
+        return list(path), items
 
     def _reaching_from_outside(self) -> set[str]:
         """Return the methods a library calls that lead to a coroutine through functions they keep sync."""
