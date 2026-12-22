@@ -11,7 +11,7 @@ after it. So they must end in the reverse order of their start, and only the inn
 
 `guard_connection` fails the test at once when a session does not keep to them, and `fail_inside_a_transaction` when a
 request does not. The blocks of tasks may be inside each other, as in production, where each has its own connection;
-`has_lost_commit` tells whether one of them discarded what another one had committed.
+`has_lost_commit` tells whether one of them discarded what another one wrote and committed.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from sqlalchemy.orm.session import SessionTransactionState
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
 
+    from sqlalchemy.engine import Connection, ExecutionContext
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import Session, SessionTransaction
 
@@ -43,6 +44,8 @@ _TASKS_KEY = "kwik_tasks"
 # first, and a statement or `Session.connection` gets the connection from the second. Then those with which it ends.
 _USES = ("_begin", "_connection_for_bind")
 _ENDS = ("commit", "rollback", "close")
+# How the statements begin that write nothing: queries, and what the transactions themselves send.
+_NO_WRITES = ("select", "savepoint", "release", "rollback")
 
 
 @dataclass(eq=False)
@@ -55,43 +58,90 @@ class RunningRequest:
     in_application: bool
 
 
+# The session with which this task, or other code with a context of its own, used the connection of a test last.
+_last_user: ContextVar[AsyncSession | None] = ContextVar("kwik_last_user", default=None)
+
+
 @dataclass
 class _TaskBlocks:
     """The blocks of the tasks of a test, whose transactions are savepoints inside each other."""
 
     sessions: WeakSet[AsyncSession] = field(default_factory=WeakSet)
-    # The transactions that have reached the database and have not ended, the oldest first. Each is inside the one
-    # before it, and its commit puts what it wrote into that one.
-    open: list[SessionTransaction] = field(default_factory=list)
-    # Those among them that what another block committed is part of.
-    holding: set[SessionTransaction] = field(default_factory=set)
-    has_lost_commit: bool = False
+    # The transactions that have reached the database and have not ended, the oldest first, each with those that wrote
+    # inside it. Whichever writes, it does so inside the last one, whose commit puts that into the one before it.
+    writers: dict[SessionTransaction, set[SessionTransaction]] = field(default_factory=dict)
+    committed: set[SessionTransaction] = field(default_factory=set)
+    # Those that wrote inside a transaction that was rolled back, be it their own or another block's.
+    losers: set[SessionTransaction] = field(default_factory=set)
+
+    @property
+    def has_lost_commit(self) -> bool:
+        """
+        Whether a write was lost although its block committed, and before that each savepoint of the block around it.
+
+        That is never so when the transaction that was rolled back is one of these.
+        """
+        return any(self.committed.issuperset(_with_parents(loser)) for loser in self.losers)
 
     def watch(self, task_session: AsyncSession) -> None:
         """Follow the transactions of `task_session`, the session of a new block."""
         self.sessions.add(task_session)
 
         def on_begin(_session: Session, transaction: SessionTransaction, _connection: object) -> None:
-            self.open.append(transaction)
+            self.writers[transaction] = set()
 
         def on_commit(session: Session) -> None:
             transaction = session.get_nested_transaction() or session.get_transaction()
-            position = self.open.index(transaction) if transaction in self.open else 0
-            # The commit of a savepoint is not that of the block, but takes along what others committed inside it.
-            if position and (transaction.parent is None or transaction in self.holding):
-                self.holding.add(self.open[position - 1])
-            self.holding.discard(transaction)
+            self.committed.add(transaction)
+            written = self.writers.pop(transaction, set())
+            if self.writers:
+                self.writers[next(reversed(self.writers))] |= written
 
         def on_end(_session: Session, transaction: SessionTransaction) -> None:
-            if transaction in self.open:
-                self.open.remove(transaction)
-            if transaction in self.holding:
-                self.holding.remove(transaction)
-                self.has_lost_commit = True
+            self.losers |= self.writers.pop(transaction, set())
 
         event.listen(task_session.sync_session, "after_begin", on_begin)
         event.listen(task_session.sync_session, "after_commit", on_commit)
         event.listen(task_session.sync_session, "after_transaction_end", on_end)
+
+    def watch_statements(self, connection: Connection) -> None:
+        """
+        Record which transaction writes, for each statement on `connection`.
+
+        After the statement, and not after the flush it is part of: another task can begin a transaction, and end it,
+        between two statements of a flush.
+        """
+
+        def on_statement(
+            _connection: Connection,
+            _cursor: object,
+            statement: str,
+            _parameters: object,
+            context: ExecutionContext,
+            _executemany: object,
+        ) -> None:
+            user = _last_user.get()
+            if not self.writers or user is None or not _writes(statement, context):
+                return
+            writer = user.sync_session.get_nested_transaction() or user.sync_session.get_transaction()
+            if writer is not None:
+                self.writers[next(reversed(self.writers))].add(writer)
+
+        event.listen(connection, "after_cursor_execute", on_statement)
+
+
+def _with_parents(transaction: SessionTransaction) -> list[SessionTransaction]:
+    """Return `transaction` and those of its session that it is inside of, that of the block last."""
+    found = [transaction]
+    while found[-1].parent is not None:
+        found.append(found[-1].parent)
+    return found
+
+
+def _writes(statement: str, context: ExecutionContext) -> bool:
+    """Return whether `statement` may write, which every one may that is no query and is not about a savepoint."""
+    is_query = context.invoked_statement is not None and context.invoked_statement.is_select
+    return not is_query and not statement.lstrip()[: len("savepoint")].lower().startswith(_NO_WRITES)
 
 
 # The request that this code runs in, also in the tasks it starts, which may outlast the request.
@@ -142,11 +192,15 @@ def guard_joined(session: AsyncSession, joined: AsyncSession) -> None:
 def guard_task(session: AsyncSession, task_session: AsyncSession) -> None:
     """Guard `task_session`, that of a task's block, and refuse requests while it is in a transaction."""
     guard_joined(session, task_session)
-    session.info.setdefault(_TASKS_KEY, _TaskBlocks()).watch(task_session)
+    blocks: _TaskBlocks | None = session.info.get(_TASKS_KEY)
+    if blocks is None:
+        blocks = session.info[_TASKS_KEY] = _TaskBlocks()
+        blocks.watch_statements(session.bind.sync_connection)
+    blocks.watch(task_session)
 
 
 def has_lost_commit(session: AsyncSession) -> bool:
-    """Return whether a task's block on the connection of `session` was rolled back with a commit of another inside."""
+    """Return whether a task's block on the connection of `session` was rolled back with writes of a committed one."""
     blocks: _TaskBlocks | None = session.info.get(_TASKS_KEY)
     return blocks is not None and blocks.has_lost_commit
 
@@ -168,6 +222,8 @@ def guard_connection(session: AsyncSession) -> None:
             # can be lost once the test's outer transaction is over.
             if (method.__name__ in _USES or has_savepoint(session)) and session.bind.in_transaction():
                 _fail_out_of_turn(session)
+            if method.__name__ in _USES:
+                _last_user.set(session)
             return method(*args, **kwargs)
 
         return check_first

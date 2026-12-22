@@ -37,10 +37,15 @@ def task_runner(session: KwikAsyncSession) -> Generator[None, None, None]:
 
     - A block that begins while another one is open, in the same task or in another one, as under ``asyncio.gather``, is
       inside that one. It sees the rows that the outer one has not committed yet.
-    - What a block commits inside another one is discarded when the outer one is rolled back, or ends without a commit.
-      In production it is kept, so the test then fails at its end, although the ``after_commit`` callbacks have run.
-      This is also so when the inner one only read, unless it has ``commit=False``. To test such blocks, commit for
-      real: call `run` in a sync test without this fixture, with a runner whose settings name the test database.
+    - What an older block writes while a younger one is open is inside the younger one, too. So a block that is rolled
+      back, or ends without a commit, discards what the others wrote while it was open, also when they commit. In
+      production that is kept, so the test then fails at its end, although the ``after_commit`` callbacks have run. To
+      test such blocks, commit for real: call `run` in a sync test without this fixture, with a runner whose settings
+      name the test database.
+    - Only writes count for that. A query counts as a read, also one with side effects, such as a ``select()`` of what
+      an ``insert()`` in a CTE returns: the test does not fail when they are lost. SQL given as text counts as a write
+      unless it begins with ``SELECT``. A statement on ``await session.connection()`` is taken for one of the session
+      that the same task used last.
     - When the outer one ends first, as it can in several tasks, the end of the inner one fails because its savepoint
       does not exist any more, and `session` cannot be used afterwards.
     - A block fails the test when it uses the connection while a sibling session is in a transaction, or while a
@@ -63,8 +68,8 @@ def task_runner(session: KwikAsyncSession) -> Generator[None, None, None]:
         yield
     if has_lost_commit(session):
         pytest.fail(
-            "a transaction block of task_runner was rolled back after another one had committed inside it, and what "
-            "that one committed is gone. In production it is kept, since each block has a connection of its own. The "
-            "docstring of task_runner says how to test such blocks",
+            "a transaction block of task_runner was rolled back with what another one had written while it was open, "
+            "and that one has committed. In production its writes are kept, since each block has a connection of its "
+            "own. The docstring of task_runner says how to test such blocks",
             pytrace=False,
         )

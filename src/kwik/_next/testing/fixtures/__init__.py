@@ -20,18 +20,23 @@ pytest-xdist it has to name another database for each worker. |
 | `kwik_schema` | session | Creates the tables on `engine`; an override may do nothing when they exist. |
 | `admin_user`, `regular_user` | session | Seeded once, idempotently, and shared: every test of a worker gets the same \
 two detached objects. What a test changes on them is put back after it, also when a session took one in because an \
-object that refers to it was added. An override may return any committed user. |
+object that refers to it was added; only a user that nothing but `request.getfixturevalue` asks for is not put back. \
+An override may return any committed user. |
 | `session` | function | Rolled back after the test; an override makes it with `rolled_back_session(engine)`. The \
 application gets sessions of its own on the same connection, so `session.rollback()` after a request also undoes what \
 the application committed there, when `session` had sent a statement in its transaction before the request. A \
 statement of either fails when it waits more than five seconds for a lock. The test fails if it leaves asyncio tasks \
-running, which are cancelled; an override does not check that. |
+running, which are cancelled; an override does not check that. A fixture that stops such a task requests `session` \
+itself, so that it is torn down before the check. |
 | `kwik_app` | session | Any `Kwik`. Its lifespan starts once per worker, for the first test whose `client` or \
 `concurrent_client` uses it, and stops at the end of the test session, where it must leave no thread or task running. \
 When directories have a `kwik_app` each, what the later ones request may be torn down before that: a shutdown must not \
 need it. The code of the lifespan, its tasks included, keeps the application's own session factory during a test: it \
 does not see what the requests of the test commit, and what it commits is committed for real, on the worker's \
-database. |
+database. The same holds for a job that a request puts into a queue of the lifespan: it commits for real, also into \
+the row of a shared user, and waits for a row that the request changed until the test ends. A plain \
+`threading.Thread`, and a scheduler whose timer a request sets again, run without the lifespan's context and still get \
+the test's connection. |
 | `auth_store` | session | The store of the default `kwik_app`, which alone requests it; an application that overrides \
 `kwik_app` with a store of its own, or one it builds per request, ignores it. |
 | `client` | function | Binds the application's sessions to the test, fails the test for changes that are not flushed \
@@ -48,8 +53,8 @@ own threads; `client` and `concurrent_client` read it for each test. |
 | `sibling_session` | function | A second session on the test's connection, entered once with `async with`. While it \
 is in a transaction, the test fails at once when it sends a request or uses `session` on the connection. |
 | `task_runner` | function | Puts the transactions of every `AsyncRunner` on the test's connection, where a block that \
-begins while another one is open is inside that. The test fails when a block is rolled back after another one had \
-committed inside it, since that commit is lost only in the test. |
+begins while another one is open is inside that. The test fails when a block is rolled back with what another one \
+wrote and committed, since that is lost only in the test. |
 | `client.sibling` | method | A second client of the same application and test, with another peer address \
 (`client_address`) or one that returns the 500 response (`raise_server_exceptions=False`). |
 | `concurrent_client` | function | A client whose requests may run at the same time, with real commits, on a clone of \
