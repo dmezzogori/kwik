@@ -661,11 +661,10 @@ def test_a_connection_with_options_that_is_not_started(tmp_path: Path) -> None:
         ),
     )
     assert (awaited(a), a.blocked) == (["c.execute(1)"], ())
-    # A connection that gets them where it is opened is no finding: the engine can have them instead.
     a = source_analysis(
         tmp_path, f"{ENGINES}{ROUTE}with engine.connect().execution_options(a=1) as c:\n        c.execute(1)\n"
     )
-    assert ("c.execute(1)" in awaited(a), a.blocked) == (True, ())
+    assert (awaited(a), a.blocked) == (["c.execute(1)"], ())
 
 
 # -- what needs a sync engine ----------------------------------------------------------------------------------

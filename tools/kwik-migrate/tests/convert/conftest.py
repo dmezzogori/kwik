@@ -10,6 +10,7 @@ from textwrap import dedent
 from typing import override
 
 import libcst
+import libcst.matchers as m
 import pytest
 from kwik_migrate.convert import names
 from kwik_migrate.convert.analysis import Analysis, CallSite, analyse
@@ -315,9 +316,18 @@ def _check_origins(a: Analysis, known: set[CallSite], rewritten: set[CallSite]) 
     running = {
         of_tests: _with_async_sessions(a, in_run_sync, rewritten, of_tests=of_tests) for of_tests in (True, False)
     }
+    # ``async with`` enters the connection of an engine with options, in the place of the one that gets them.
+    entered = a.enter_sites.keys() | {item.site for item in a.blocked}
+    opened = {
+        site.node.func.value
+        for site in graph.code.entered
+        if _place(symbols, site) in entered and m.matches(site.node, m.Call(func=m.Attribute()))
+    }
     for site in graph.code.calls:
         func = site.node.func
         if site.is_quoted or site.node in graph.code.awaited or not isinstance(func, libcst.Attribute):
+            continue
+        if site.node in opened and func.attr.value == "connect":
             continue
         value = symbols.origins.value(func.value, site.scope)
         # Without a known kind, the object may be any of them.

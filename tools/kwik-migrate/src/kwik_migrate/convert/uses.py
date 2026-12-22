@@ -253,6 +253,8 @@ class _Finder:
         self._excluded = excluded
         self._calls = {site.node: site for site in graph.code.calls if not site.is_quoted}
         self._entered = {site.node for site in graph.code.entered}
+        self._opened = {connect for node in self._entered if (connect := connection_with_options(node)) is not None}
+        """The calls of ``connect`` whose connection gets options before ``with`` enters it."""
         self._readers: dict[libcst.CSTNode, str] = {}
         self._given: dict[libcst.Name, tuple[Scope, str, bool]] = {}
         """The variables that are awaited, or given to what runs a coroutine or many, with where and with what does."""
@@ -419,11 +421,14 @@ class _Finder:
     def _read_session_method(self, site: Site[libcst.Call], owner: str, method: str) -> None:
         """Add the call of a method of a session, engine, connection or transaction that is async."""
         call = site.node
+        if call in self._opened:
+            return  # ``async with`` opens it, and enters what gives it the options
         known = method_of(owner, method, self._symbols.manifest)
         if known is None or not isinstance(call.func, libcst.Attribute):
             return
         target, values = f"{owner}.{method}", [self._symbols.origins.value(call.func.value, site.scope)]
-        if known.context_manager and call in self._entered:
+        is_manager = known.context_manager or connection_with_options(call) is not None
+        if is_manager and call in self._entered:
             self._add(site, "enter", "session", target, values=values)
         elif self._gives_started(call, owner, method):
             self._add_started(site, target, values)
@@ -452,19 +457,7 @@ class _Finder:
     # -- started connections -----------------------------------------------------------------------------------
 
     def _gives_started(self, call: libcst.Call, owner: str, method: str) -> bool:
-        """
-        Tell whether ``with`` enters what a coroutine gives, which is a connection that is started already.
-
-        ``engine.connect().execution_options(...)`` is another matter: the engine can be given the options instead.
-        """
-        match call:
-            case libcst.Call(
-                func=libcst.Attribute(
-                    value=libcst.Call(func=libcst.Attribute(attr=libcst.Name(value="connect"))),
-                    attr=libcst.Name(value=names.OPTIONS),
-                )
-            ):
-                return False
+        """Tell whether ``with`` enters what a coroutine gives, which is a connection that is started already."""
         is_plain = call in self._entered and call not in self._code.awaited
         return is_plain and (owner, method) in names.STARTED_CONNECTIONS
 
@@ -757,6 +750,24 @@ def handed_to(value: Value, holder: str) -> frozenset[str]:
     return frozenset(name for name in found if holder.startswith(f"{name}.{LOCALS}."))
 
 
+def connection_with_options(node: libcst.CSTNode) -> libcst.Call | None:
+    """
+    Return ``engine.connect()`` in ``engine.connect().execution_options(...)``, None for any other expression.
+
+    An async connection takes options only once it is open, and ``async with`` cannot enter it then: the engine has to
+    take them.
+    """
+    match node:
+        case libcst.Call(
+            func=libcst.Attribute(
+                value=libcst.Call(func=libcst.Attribute(attr=libcst.Name(value="connect"))) as connect,
+                attr=libcst.Name(value=names.OPTIONS),
+            )
+        ):
+            return connect
+    return None
+
+
 def factories_of(value: Value, symbols: SymbolIndex) -> frozenset[CallSite]:
     """Return the places of the factories of kwik that a value comes from."""
     needs = [need for need in value.conditions if isinstance(need, FactorySite)]
@@ -862,7 +873,7 @@ def call_in_thread(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> lib
     """
     Return the call that a thread makes, None when ``call`` starts none or does not show what the thread runs.
 
-    It has the arguments of ``partial``, when the function is in one, before those of ``call``.
+    It has the arguments of ``partial``, when the function is in one, with those of ``call``.
     """
     given = argument(call, 0, "func") if symbols.resolve(call.func, scope) in names.THREAD_OFFLOADS else None
     if given is None:
@@ -872,8 +883,19 @@ def call_in_thread(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> lib
         function = argument(given, 0)
         if function is None:
             return None
-        return libcst.Call(function, [*(arg for arg in given.args if arg.value is not function), *args])
+        return libcst.Call(function, joined_arguments([arg for arg in given.args if arg.value is not function], args))
     return libcst.Call(given, args)
+
+
+def joined_arguments(bound: Sequence[libcst.Arg], given: Sequence[libcst.Arg]) -> list[libcst.Arg]:
+    """
+    Return the arguments of the call that ``partial`` makes of those it has and those it is ``given``.
+
+    What it has comes first, but for the named arguments, which come last and which it is given again.
+    """
+    again = {arg.keyword.value for arg in given if arg.keyword is not None}
+    args = [*(arg for arg in bound if arg.keyword is None or arg.keyword.value not in again), *given]
+    return sorted(args, key=lambda arg: arg.keyword is not None or arg.star == "**")
 
 
 ANY = libcst.Name("_")

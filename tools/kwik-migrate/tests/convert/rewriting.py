@@ -10,6 +10,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.analysis import Analysis, CallSite
 from kwik_migrate.convert.scopes import Scope
 from kwik_migrate.convert.symbols import SymbolIndex
+from kwik_migrate.convert.uses import joined_arguments
 
 FACTORIES = {
     "kwik.database.create_engine": "create_async_engine",
@@ -162,7 +163,7 @@ class Rewrite(libcst.CSTTransformer):
         first, *rest = [arg for arg in call.args if arg.keyword is None or arg.keyword.value not in dropped]
         if isinstance(first.value, libcst.Call):
             first, *more = first.value.args
-            rest = [*more, *rest]
+            rest = joined_arguments(more, rest)
         return libcst.Call(first.value, [arg.with_changes(comma=libcst.MaybeSentinel.DEFAULT) for arg in rest])
 
 

@@ -167,14 +167,16 @@ def test_a_thread_that_runs_a_decorated_function(tmp_path: Path) -> None:
         "asyncio.to_thread(use, session={})",
         "asyncio.to_thread(partial(use, {}))",
         "anyio.to_thread.run_sync(partial(use, session={}), limiter=None)",
+        "asyncio.to_thread(partial(use, more=1), {})",
+        "asyncio.to_thread(partial(use, session=1), session={})",
     ],
 )
 def test_what_a_thread_gives_to_its_function(tmp_path: Path, call: str) -> None:
     """The arguments are those of a call of the function."""
-    untyped = "def use(session):\n    session.flush()\n"
+    untyped = "def use(session, more=0):\n    session.flush()\n"
     a = source_analysis(tmp_path, f"{untyped}async def f(s: Session):\n    await {call.format('s')}\n")
     assert blocked(a) == [("session.flush()", "CV022")]
-    typed = "def use(session: Session):\n    session.flush()\n"
+    typed = "def use(session: Session, more=0):\n    session.flush()\n"
     a = source_analysis(tmp_path, f"{typed}async def f(s: Session):\n    await {call.format('Session(eng)')}\n")
     assert (a.to_async, list(a.pinned), a.blocked) == (frozenset(), ["app.m.use"], ())
 
@@ -337,6 +339,41 @@ def test_async_with_converts_as_an_await_does(tmp_path: Path, entered: str, targ
     a = source_analysis(tmp_path, f"{ROUTE}with {entered} as s:\n        s.info\n")
     assert (names(a), awaited(a)) == ({"route"}, [])
     assert {text_at(a, site): found for site, found in a.enter_sites.items()} == {entered: target}
+
+
+@pytest.mark.parametrize(
+    ("body", "entered", "await_sites"),
+    [
+        (
+            "with create_engine(1).connect().execution_options(x=1) as c:\n        c.scalar(1)",
+            ["create_engine(1).connect().execution_options(x=1)"],
+            ["c.scalar(1)"],
+        ),
+        (
+            "with create_engine(1).execution_options(x=1).connect() as c:\n        c.scalar(1)",
+            ["create_engine(1).execution_options(x=1).connect()"],
+            ["c.scalar(1)"],
+        ),
+        (
+            "c = create_engine(1).connect().execution_options(x=1)\n    c.scalar(1)",
+            [],
+            ["create_engine(1).connect()", "create_engine(1).connect().execution_options(x=1)", "c.scalar(1)"],
+        ),
+    ],
+)
+def test_a_connection_with_options(tmp_path: Path, body: str, entered: list[str], await_sites: list[str]) -> None:
+    """Options give the same engine or connection back. One that is awaited is open: ``async with`` cannot enter it."""
+    a = source_analysis(tmp_path, f"{ROUTE}{body}\n")
+    assert [text_at(a, site) for site in a.enter_sites] == entered
+    assert (names(a), awaited(a), a.blocked) == ({"route"}, await_sites, ())
+    after = (
+        body.replace("with", "async with").replace("create_engine", "create_async_engine").replace("c.sc", "await c.sc")
+    )
+    if entered and body.index("exec") < body.index("connect()"):
+        again = source_analysis(
+            tmp_path, f"from kwik.database import create_async_engine\n{ROUTE.replace('def', 'async def')}{after}\n"
+        )
+        assert (awaited(again), again.blocked) == ([], ())
 
 
 @pytest.mark.parametrize(
