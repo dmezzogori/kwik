@@ -256,6 +256,48 @@ def test_a_coroutine_that_goes_out_of_sight(tmp_path: Path, helpers: str, body: 
     assert_runs_as_before(a, "go")
 
 
+BRIDGED = (
+    "from kwik import bridge\nfrom kwik.bridge import call_sync, wait\n@router.get('/')\n"
+    "async def route(session: Session, ctx: Context):\n    return await call_sync(session, hook, ctx)\n"
+)
+"""Async code that gives a function to the bridge of kwik, which runs it as a sync one."""
+CRUD = "crud_users.get(entity_id=1, context=ctx)"
+FIND = f"def find(ctx):\n    return {CRUD}\n"
+EMIT = "def hook(ctx): ...\nclass H(Hook):\n    def emit(self, ctx):\n        "
+"""The start of a method that a library calls."""
+
+
+@pytest.mark.parametrize(
+    ("source", "converted"),
+    [
+        (f"def hook(ctx):\n    return bridge.wait({CRUD})\n", []),
+        (f"def hook(ctx):\n    return wait(awaitable={CRUD})\n", []),
+        (f"def hook(ctx):\n    found = {CRUD}\n    return wait(found)\n", []),
+        (f"def hook(ctx):\n    return deep(ctx)\ndef deep(ctx):\n    return wait({CRUD})\n", []),
+        (f"{FIND}def hook(ctx):\n    return wait(find(ctx))\n", ["find"]),
+        (f"async {FIND}def hook(ctx):\n    return wait(find(ctx))\n", []),
+        # A method that a library calls, corrected as its entry says.
+        (f"{EMIT}wait({CRUD})\n", []),
+        (f"{FIND}{EMIT}wait(find(ctx))\n", ["find"]),
+        (f"{FIND}{EMIT}self._go(ctx)\n    def _go(self, ctx):\n        x = find(ctx)\n        wait(x)\n", ["find"]),
+    ],
+)
+def test_a_coroutine_that_the_bridge_runs(tmp_path: Path, source: str, converted: list[str]) -> None:
+    """The function that waits for it stays sync, and what it gives to the bridge is a coroutine and no result."""
+    a = source_analysis(tmp_path, f"{BRIDGED}{source}")
+    assert (names(a), a.entries) == ({*converted}, ())
+    assert awaited(a) == [CRUD] * ("find(ctx)" in source)
+    again = analyse_(copy_converted(a, tmp_path))
+    check_invariants(again)
+    assert again.entries == ()
+
+
+def test_a_method_that_waits_for_one_of_two_coroutines(tmp_path: Path) -> None:
+    """The other one still reaches it from code that a library calls."""
+    a = source_analysis(tmp_path, f"{BRIDGED}{FIND}{EMIT}wait(find(ctx))\n        find(ctx)\n")
+    assert codes(a) == ["CV031"]
+
+
 def test_the_annotations_around_a_coroutine_that_goes_out_of_sight(tmp_path: Path) -> None:
     """They change like others in code that is not converted, unless it cannot await: then it was reported before."""
     keep = "    job = Job()\n    job.coro = notify(1)\n    return job.coro\n"

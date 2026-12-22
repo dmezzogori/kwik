@@ -438,7 +438,8 @@ class _Rules:
         Yield ``CV021`` for each function that stays sync and uses a session, unless it has a finding already.
 
         To use a session is to enter it, or to call a method that ``AsyncSession`` lacks or makes a coroutine: with
-        ``add`` and the like, or when it only gives a transaction, the function works with either session. A sync
+        ``add`` and the like, or when it only gives a transaction, the function works with either session. A call whose
+        coroutine something runs, as in ``bridge.wait(session.flush())``, is one of an async session, and right. A sync
         session that blocks the event loop has a finding of the special rewrites, and so has a method that is missing.
         A function that SQLAlchemy, or the bridge of kwik, gives the sync session inside an async one is as it has to
         be, and so is one of the tests that has a sync session. The tasks of Celery have rules of their own.
@@ -496,6 +497,8 @@ class _Rules:
 
         found: list[_Use] = []
         for call in self._calls:
+            if call.site.node in self._facts.uses.run_by:
+                continue
             method = method_of(ASYNC_SESSION, call.method, self._symbols.manifest)
             is_used = method is None or method.awaitable or method.context_manager
             if is_used and not self._is_told(call, method):

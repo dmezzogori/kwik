@@ -131,8 +131,17 @@ class Facts:
         """The functions that never get an async session, whoever calls them."""
         self.outside = self.apart | self.kept.keys()
         """Those, and the sync roots: none of them counts as run in the event loop."""
-        self.called = self.calls_that(lambda edge: edge.caller not in with_sync_session or self.passes_parameter(edge))
-        """What each function calls, in whatever way; what SQLAlchemy calls only counts with the session it is given."""
+        self.called = self.calls_that(
+            lambda edge: (
+                self.uses.run_by.get(edge.node) != names.BRIDGE_WAIT
+                and (edge.caller not in with_sync_session or self.passes_parameter(edge))
+            )
+        )
+        """
+        What each function calls, in whatever way; what SQLAlchemy calls only counts with the session it is given.
+
+        What it gives to ``wait`` of the bridge is left out: that runs in the event loop, whatever keeps this one sync.
+        """
         self.pinned, self.failing, self.shares = self._sync_side(with_sync_session)
         self.loop_starts = sorted((roots.async_roots.keys() | self.split_tasks) - self.outside - self._only_with_sync())
         self.idle = {

@@ -565,6 +565,18 @@ def test_function_in_the_bridge_that_is_handed_the_async_session(
     check(tmp_path, source)
 
 
+def test_function_in_the_bridge_that_waits_for_the_async_session(tmp_path: Path) -> None:
+    """What it waits for is a coroutine of that session, which is right; what else it does with it is not."""
+    source = (
+        "from kwik.bridge import call_sync, wait\nasync def go(session: Session, ctx: Context):\n"
+        "    await call_sync(session, one, ctx)\n    await call_sync(session, two, session)\n"
+        "def one(ctx: Context):\n    wait(ctx.session.flush())\n"
+        "def two(session: Session):  # CV021\n    wait(session.flush())\n    session.scalar(1)\n"
+        "class H(Hook):\n    def emit(self, ctx: Context):\n        x = ctx.session.scalar(1)\n        wait(x)\n"
+    )
+    check(tmp_path, source)
+
+
 def test_code_of_tests_that_stays_sync(tmp_path: Path) -> None:
     """A test with a sync session is as it has to be; a helper that nothing calls is not."""
     tests = (

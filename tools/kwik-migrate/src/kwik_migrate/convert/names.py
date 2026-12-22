@@ -310,16 +310,21 @@ APP_SESSION_FACTORY = ("state", "SessionLocal")
 ASYNCIO_RUN = "asyncio.run"
 """Starts an event loop for a coroutine, which fails where one runs already."""
 COROUTINE_CONSUMERS = frozenset(
-    f"asyncio.{name}"
-    for name in (
-        *("run", "gather", "wait", "wait_for", "shield", "create_task", "ensure_future", "as_completed"),
-        *("run_coroutine_threadsafe", "Task"),
-    )
+    {
+        *(
+            f"asyncio.{name}"
+            for name in (
+                *("run", "gather", "wait", "wait_for", "shield", "create_task", "ensure_future", "as_completed"),
+                *("run_coroutine_threadsafe", "Task"),
+            )
+        ),
+        "kwik.bridge.wait",
+    }
 )
 """The functions that take a coroutine and run it: what is given to them is not awaited in its place."""
 GATHER = "asyncio.gather"
 """The one that runs all its arguments; of the others, it is the first one, or one of these names."""
-COROUTINE_ARGUMENTS = frozenset({"arg", "coro", "coro_or_future", "fs", "fut", "future", "main"})
+COROUTINE_ARGUMENTS = frozenset({"arg", "awaitable", "coro", "coro_or_future", "fs", "fut", "future", "main"})
 CONSUMERS_OF_MANY = frozenset({"asyncio.wait", "asyncio.as_completed"})
 """Those of them that take a list of coroutines, or another container of them, as one argument."""
 COROUTINE_CONSUMER_METHODS = frozenset({"create_task", "ensure_future", "run_until_complete", "start_soon"})
