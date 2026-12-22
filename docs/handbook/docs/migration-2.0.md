@@ -112,7 +112,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.crud.users.crud_users` | instance | unchanged | Instance of `kwik.crud.users._CRUDUsers`. Also importable as `kwik.crud.crud_users`. |
 | `kwik.database.KwikAsyncSession` | class | new | AsyncSession whose commit runs the after-commit callbacks. Bases: `sqlalchemy.ext.asyncio.session.AsyncSession`. |
 | `kwik.database.after_commit` | function | new | Runs a callback once the session's outermost transaction commits. |
-| `kwik.database.async_session_scope` | function | new | Async context manager with the commit, rollback and close semantics of session_scope. Used with `async with`. |
+| `kwik.database.async_session_scope` | function | new | Async context manager with the commit, rollback and close semantics of session_scope, but when the rollback fails it logs that and raises the original exception. Used with `async with`. |
 | `kwik.database.create_async_engine` | function | new | Async engine over the same URL and pool settings. |
 | `kwik.database.create_async_session` | function | new | Returns a KwikAsyncSession. |
 | `kwik.database.create_async_session_factory` | function | new | Returns an async_sessionmaker of KwikAsyncSession. |

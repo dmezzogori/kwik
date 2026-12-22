@@ -4,7 +4,9 @@ kwik's built-in routes are those of 1.18, and nothing they run blocks the event 
 ``data/routes_1_18.json`` is the route table of kwik 1.18, in registration order: for each route its path, methods and
 name (which the operation id of the OpenAPI document is made of), its response model and status code, the qualified
 names of its dependencies, and the permissions that its ``has_permission`` checks ask for. It is frozen: what differs on
-purpose is in `ADDED_DEPENDENCIES`. It was written once, with the ``api_router`` of 1.18 and `route_table`:
+purpose is in `ADDED_DEPENDENCIES`. It was written once, with kwik 1.18 installed, by the script below. It cannot import
+from this module, which needs ``kwik._next``: copy `route_table`, `model_name`, `asked_permissions` and
+`CHECK_PERMISSIONS` into it, with the imports they use.
 
     import json
     from pathlib import Path

@@ -23,6 +23,9 @@ What runs in the bridge runs on the event loop:
   ``wait(run_blocking(fn, ...))``, with ``run_blocking`` from ``kwik.concurrency``. ``fn`` must not use the session.
 - Reading an attribute or a relationship that is not loaded yet runs its query, as in any ``run_sync`` block. A
   relationship mapped with ``lazy="raise"`` still raises.
+- On a loop with an eager task factory (``asyncio.eager_task_factory``), create a task that uses the async API inside a
+  coroutine given to ``wait``, not in the sync function itself: there SQLAlchemy swaps the results of the two, without
+  an error.
 
 Functions:
     call_sync: Runs a sync function in the bridge, on a session, and awaits its result.

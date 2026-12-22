@@ -1069,7 +1069,7 @@ added_params = []
 replacement = ""
 context_manager = true
 blocking = false
-note = "Async context manager with the commit, rollback and close semantics of session_scope"
+note = "Async context manager with the commit, rollback and close semantics of session_scope, but when the rollback fails it logs that and raises the original exception"
 
 [[symbol]]
 name = "kwik.database.create_async_engine"
