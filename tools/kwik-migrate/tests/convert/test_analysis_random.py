@@ -3,7 +3,8 @@ Random projects, converted by the data of the analysis alone and then run.
 
 What is run stands for kwik and SQLAlchemy: a coroutine that nothing awaits, an ``await`` on what is no coroutine, a
 sync session where an async one is expected and the reverse all raise. A place that the analysis reports gives a neutral
-value instead, as if it had been corrected by hand. So a project that runs has no mistake that was not reported.
+value instead, as if it had been corrected by hand; a wrapper that is reported gets the ``async def`` one its finding
+asks for. So a project that runs has no mistake that was not reported. Its annotations are checked as well.
 """
 
 import asyncio
