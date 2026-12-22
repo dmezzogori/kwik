@@ -19,6 +19,7 @@ from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, method_of, resolve_call
 from kwik_migrate.convert.uses import CallSite, call_in_thread, handed_to, is_mixed
 from kwik_migrate.convert.values import ASYNC, PLAIN, State, pack
+from kwik_migrate.convert.values import Site as FactorySite
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -105,22 +106,26 @@ def _declared(function: FunctionInfo, position: int, symbols: SymbolIndex) -> Va
 class UntypedReader:
     """Follows the async objects that calls pass."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         symbols: SymbolIndex,
         graph: CallGraph,
         uses: Uses,
         rewritten: AbstractSet[CallSite],
         pinned: AbstractSet[str],
+        *,
+        reported: AbstractSet[CallSite] = frozenset(),
     ) -> None:
         """
         Follow the calls of ``graph``.
 
         An object is async when the factories it comes from are ``rewritten``, unless a closure of a ``pinned``
-        function takes it from there.
+        function takes it from there. The call of a session factory is none that is rewritten: what it gives is async
+        when the session factory is. The calls that are ``reported`` have a finding, which covers what is done with it.
         """
         self._symbols = symbols
         self._rewritten = rewritten
+        self._reported = reported
         self._pinned = pinned
         self._uses = uses
         self._overrides = graph.overrides
@@ -212,7 +217,13 @@ class UntypedReader:
         One that may be a sync object keeps saying so.
         """
         if value.state == State.ASYNC or is_mixed(value):
-            sites = self._uses.sites_of(value)
+            made = frozenset(
+                need
+                for need in value.conditions
+                if isinstance(need, FactorySite) and need.factory == names.SESSIONMAKER
+            )
+            settled = self._uses.sites_of(replace(value, conditions=made)) - self._reported
+            sites = self._uses.sites_of(value) - settled
             is_async = bool(sites) or handed_to(value, scope.name).isdisjoint(self._pinned)
             found = replace(value, conditions=frozenset(), cls=None, given=None, item=None)
             return found if is_async and sites <= self._rewritten else PLAIN
@@ -243,8 +254,11 @@ class UntypedReader:
                 if target is not None:
                     yield UntypedUse(self._at(site), site, target, is_mixed(holder))
         for item in self._entered.get(scope, ()):
-            if (item.node, "enter") in self._known or item.node in self._settled or isinstance(item.node, libcst.Call):
+            if (item.node, "enter") in self._known or item.node in self._settled:
                 continue
+            is_call = isinstance(item.node, libcst.Call)
+            if is_call and self._value(item.node.func, scope, given).kind != names.SESSIONMAKER:
+                continue  # what a method gives is read with the calls, and a function may give a context manager
             value = self._value(item.node, scope, given)
             if (value.state == State.ASYNC or is_mixed(value)) and value.kind in ENTERED:
                 target = (value.kind or "").rpartition(".")[2]

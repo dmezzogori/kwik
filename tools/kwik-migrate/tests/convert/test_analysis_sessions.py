@@ -466,6 +466,56 @@ def test_an_untyped_function_that_gets_an_object_that_stays_sync(tmp_path: Path)
     assert (a.blocked, a.entries) == ((), ())
 
 
+MAKERS = (
+    "from collections.abc import Callable\nfrom fastapi import Request\nfrom sqlalchemy.orm import sessionmaker\n"
+    "engine = create_engine(1)\nLocal = create_session_factory(engine)\nold = sessionmaker(eng)\n"
+)
+COUNT = "def count({}):\n    s = make()\n    s.scalar(1)\n    s.close()\n"
+OPENED = "def count(make):\n    with make() as s:\n        s.scalar(1)\n"
+OUTER = "def outer(make):\n    count(make)\n"
+LATE = "def late(s):\n    s.scalar(1)\n    s.close()\ndef count({}):\n    s = make()\n    late(s)\n"
+USES_OF_MADE = [("s.scalar(1)", "CV022"), ("s.close()", "CV022")]
+
+
+@pytest.mark.parametrize("factory", ["request.app.state.SessionLocal", "Local"])
+@pytest.mark.parametrize(
+    ("source", "use", "left"),
+    [
+        (COUNT.format("make: Callable[[], Session]"), "count({})", USES_OF_MADE),
+        (COUNT.format("make"), "count({})", USES_OF_MADE),
+        (OPENED, "count({})", [("make()", "CV022"), ("s.scalar(1)", "CV022")]),
+        (COUNT.format("make"), "await asyncio.to_thread(count, {})", USES_OF_MADE),
+        (f"{COUNT.format('make')}{OUTER}", "outer({})", USES_OF_MADE),
+        (LATE.format("make"), "count({})", USES_OF_MADE),
+        (LATE.format("make: sessionmaker"), "count({})", USES_OF_MADE),
+    ],
+)
+def test_an_untyped_function_that_gets_a_session_factory(
+    tmp_path: Path, factory: str, source: str, use: str, left: list[tuple[str, str]]
+) -> None:
+    """What it makes is async when the factory is: the call itself is no factory of kwik that would be rewritten."""
+    start = f"{MAKERS}{source}@router.get('/')\nasync def route(request: Request):\n    await Local().flush()\n"
+    a = source_analysis(tmp_path, f"{start}    {use.format(factory)}\n")
+    assert (blocked(a), codes(a)) == (left, ["CV022"])
+    # Of one that stays sync there is nothing to say.
+    assert source_analysis(tmp_path, f"{start}    {use.format('old')}\n").blocked == ()
+
+
+def test_an_untyped_function_that_gets_a_session_factory_and_is_converted(tmp_path: Path) -> None:
+    """The session would be closed in vain."""
+    source = f"{MAKERS}{COUNT.format('make')}    {KWIK}\n@router.get('/')\ndef route(request: Request):\n"
+    a = source_analysis(tmp_path, f"{source}    count(request.app.state.SessionLocal)\n")
+    assert (names(a), blocked(a)) == ({"count", "route"}, USES_OF_MADE)
+
+
+def test_a_session_that_is_made_where_nothing_awaits(tmp_path: Path) -> None:
+    """The finding at the call covers what another function does with the session."""
+    source = f"{MAKERS}def late(s):\n    s.close()\nclass K:\n    def __init__(self):\n        self.s = Local()\n"
+    a = source_analysis(tmp_path, f"{source}        late(self.s)\n{ROUTE}Local().flush()\n    K()\n")
+    assert ("Local()", "CV030") in blocked(a)
+    assert "s.close()" not in dict(blocked(a))
+
+
 @pytest.mark.parametrize("use", ["{}, 1", "partial({}, 1)", "{}, args=(1,)"])
 def test_a_function_that_is_passed_on_with_something_else(tmp_path: Path, use: str) -> None:
     """Only the arguments that it is given count."""

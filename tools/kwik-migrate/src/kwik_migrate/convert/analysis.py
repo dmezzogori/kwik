@@ -302,7 +302,7 @@ class _Outcome:
         self.blocked: dict[tuple[CallSite, str], tuple[Blocked, Key]] = {}
         """With each, what stands for its finding: all that have the same key are covered by one entry."""
         self.causes: dict[CallSite, tuple[Blocked, Key]] = {}
-        """The factories that stay sync."""
+        """The factories that stay sync, with their findings."""
         self.managers = self._find_managers()
         self.async_labels = self._async_labels()
         self.split = self._find_split()
@@ -764,7 +764,9 @@ class _Outcome:
     def _reader(self) -> UntypedReader:
         facts = self.facts
         only_sync = facts.pinned.keys() - facts.on_both_sides
-        return UntypedReader(facts.symbols, facts.graph, facts.uses, self.rewritten, only_sync)
+        return UntypedReader(
+            facts.symbols, facts.graph, facts.uses, self.rewritten, only_sync, reported=self.causes.keys()
+        )
 
     def _untyped_starts(self) -> tuple[list[Scope], list[tuple[RawFunction, Given]]]:
         """Return the functions that have async objects, and the wrappers that get those of what they are around."""
