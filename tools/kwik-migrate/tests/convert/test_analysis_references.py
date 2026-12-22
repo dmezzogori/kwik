@@ -306,6 +306,69 @@ def test_a_table_that_something_unknown_gets(tmp_path: Path) -> None:
     assert (codes(a), "`app.m` gives what is in it to other code" in a.entries[0].message) == (["CV011"], True)
 
 
+FILLED = (
+    ("{}", "TABLE['a'] = load", "TABLE['a']()"),
+    ("dict()", "TABLE.setdefault('a', load)", "TABLE.get('a')()"),
+    ("{}", "TABLE.update(a=1)\nTABLE.update({'a': load})", "[one() for one in TABLE.values()]"),
+    ("[]", "TABLE.append(load)", "[one() for one in TABLE]"),
+    ("defaultdict(list)", "TABLE['a'].append(load)", "[one() for one in TABLE['a']]"),
+    ("[]", "TABLE.append(('a', load))", "[one() for _, one in TABLE]"),
+    ("dict(b=None)", "TABLE.update(a=load, c=1)", "TABLE['a']()"),
+)
+
+
+@pytest.mark.parametrize(("made", "fill", "call"), FILLED)
+def test_a_table_that_is_filled_later(tmp_path: Path, made: str, fill: str, call: str) -> None:
+    """What calls a function from there decides, as for a table that is written out."""
+    start = f"from collections import defaultdict\n{LOAD}TABLE = {made}\n"
+    awaits = call.replace("one()", "await one()") if "one()" in call else f"await {call}"
+    a = source_analysis(tmp_path, f"{start}{fill}\nasync def go():\n    {awaits}\n")
+    assert (names(a), codes(a)) == ({"load"}, [])
+    [entry] = source_analysis(tmp_path, f"{start}{fill}\ndef go():\n    {call}\n").entries
+    assert (entry.code, "`app.m.go` calls " in entry.message, "without awaiting" in entry.message) == (
+        "CV022",
+        True,
+        True,
+    )
+    # The same in a function, in a class, and in another module.
+    inside = "\n    ".join(fill.split("\n"))
+    a = source_analysis(tmp_path, f"{start}async def go():\n    TABLE = {made}\n    {inside}\n    {awaits}\n")
+    assert codes(a) == []
+    fills, calls = (code.replace("TABLE", "self.all") for code in (inside.replace("\n", "\n    "), awaits))
+    cls = f"class Bus:\n    def __init__(self):\n        self.all = {made}\n        {fills}\n"
+    assert codes(source_analysis(tmp_path, f"{start}{cls}    async def go(self):\n        {calls}\n")) == []
+    other = f"from app.m import TABLE\nasync def go():\n    {awaits}\n"
+    assert codes(source_analysis(tmp_path, f"{start}{fill}\n", other=other)) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "TABLE = {}\nTABLE['a'] = load\n",
+        "TABLE = made()\nTABLE['a'] = load\nasync def go():\n    await TABLE['a']()\n",
+        "TABLE = []\nTABLE.append(load)\nmade(TABLE)\n",
+        "def fill(table):\n    table['a'] = load\n",
+        "def fill(table: list):\n    table.append(load)\n",
+    ],
+)
+def test_a_table_that_is_filled_for_other_code(tmp_path: Path, source: str) -> None:
+    """Nothing in sight calls the function, or its table is not one of the project."""
+    a = source_analysis(tmp_path, f"{LOAD}{source}")
+    assert (names(a), codes(a)) == ({"load"}, ["CV022"])
+
+
+@pytest.mark.parametrize("use", ["made(TABLE)", "def give():\n    return made(TABLE)", "OTHER = [made(TABLE)]"])
+def test_a_table_that_is_filled_and_given_away(tmp_path: Path, use: str) -> None:
+    """What gets it may call the function too, also when another module gives it."""
+    source = f"{LOAD}TABLE = {{}}\nTABLE['a'] = load\nasync def go():\n    await TABLE['a']()\n"
+    for a in (
+        source_analysis(tmp_path / "one", f"{source}{use}\n"),
+        source_analysis(tmp_path / "two", source, other=f"from app.m import TABLE\n{use}\n"),
+    ):
+        [entry] = a.entries
+        assert (entry.code, "gives it to other code" in entry.message) == ("CV011", True), entry
+
+
 def test_a_table_made_of_itself(tmp_path: Path) -> None:
     """What is in it is found once."""
     source = f"{LOAD}TABLE = [load]\nTABLE = [TABLE, load]\nasync def run():\n    await TABLE[1]()\n    made(TABLE)\n"
@@ -585,6 +648,27 @@ def test_a_function_whose_wrapper_has_the_finding(tmp_path: Path) -> None:
     assert len(a.entries) == 1
 
 
+@pytest.mark.parametrize("kept", ["in a dictionary", "in a method", "in another function", "the wrapper"])
+@pytest.mark.parametrize(
+    ("run", "is_right"),
+    [
+        ("await one(1)", True),
+        ("if inspect.iscoroutinefunction(one):\n            await one(1)\n        else:\n            one(1)", True),
+        ("one(1)", False),
+        ("await one(1)\n        made(one)", False),
+    ],
+)
+def test_a_registry_whose_functions_are_awaited(tmp_path: Path, kept: str, run: str, *, is_right: bool) -> None:
+    """Then there is nothing to do, when all that is done with them is in sight."""
+    decorator, name, _ = KEPT_BY[kept]
+    tables = {"in a dictionary": "HANDLERS.values()", "in a method": "BUS.all.values()"}
+    table = tables.get(kept, "ALL.values()" if kept == "the wrapper" else "[one for _, one in ALL]")
+    load = LOAD.replace("()", "(x)", 1)
+    source = f"import inspect\n{decorator}{name}{load}async def go():\n    for one in {table}:\n        {run}\n"
+    a = source_analysis(tmp_path, source)
+    assert (names(a), codes(a)) == ({"load"}, [] if is_right else ["CV011"])
+
+
 def test_a_function_that_a_decorator_keeps_and_the_framework_calls(tmp_path: Path) -> None:
     """It is as for a root whose name is written in a table."""
     source = f"{KEPT_BY['in a list'][0]}@router.get('/')\n@reg\n{LOAD}"
@@ -803,12 +887,20 @@ OTHERS = "SPECS = [Spec(load)]\nasync def run(ctx):\n    for spec in SPECS:\n   
         "others = others or ('a',)\n    others.handler(1)",
         "data = []\n    data = data if text else [1]\n    data.handler(1)",
         "data = {}\n    more = data or {}\n    data = more or {}\n    data.handler(1)",
+        "named = named or {}\n    named.handler(1)",
+        "data = {'a': 1}.copy()\n    data.handler(1)",
+        "data = {}\n    more = data.copy()\n    more.handler(1)",
+        "rows = ['a', 'b']\n    rows[0].handler(1)",
+        "rows = {'a': 1}\n    rows['a'].handler(1)",
+        "for row in ('a', 'b'):\n        row.handler(1)",
+        "rows = [{}, {'a': 1}]\n    for row in rows: row.handler(1)",
+        "[row.handler(1) for row in ['a', vendor.Client()]]",
     ],
 )
 def test_an_object_that_is_known_to_be_another_one(tmp_path: Path, use: str) -> None:
     """A dictionary that is written out, or an object of a library, has no function of the project."""
     rest = "class Holder:\n    def __init__(self): self.client = vendor.Client()\nCLIENT = vendor.Client()\n"
-    rest += f"def other(text, *others, **given):\n    {use}\n"
+    rest += f"def other(text, *others, named: dict | None = None, **given):\n    {use}\n"
     source = f"import json, vendor\n{LOAD}{SPEC}{OTHERS}"
     assert codes(source_analysis(tmp_path, source + rest)) == []
     # It is no call of the function either.
@@ -824,6 +916,14 @@ def test_an_object_that_is_known_to_be_another_one(tmp_path: Path, use: str) -> 
         "made().handler(1)",
         "data = {}\n    data = data or text\n    data.handler(1)",
         "data = {}\n    more = data or text\n    data = more or {}\n    data.handler(1)",
+        "text = text or {}\n    text.handler(1)",
+        "text.copy().handler(1)",
+        "rows = ['a', made()]\n    rows[0].handler(1)",
+        "rows = []\n    rows.append(made())\n    rows[0].handler(1)",
+        "for row in (text, 1):\n        row.handler(1)",
+        "for row in made():\n        row.handler(1)",
+        "rows = [text]\n    [row.handler(1) for row in rows]",
+        "rows = []\n    made(rows)\n    rows[0].handler(1)",
     ],
 )
 def test_an_object_that_may_be_one_with_a_function(tmp_path: Path, use: str) -> None:

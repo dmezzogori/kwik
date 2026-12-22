@@ -115,11 +115,166 @@ def test_a_function_that_nothing_gives_an_async_session(tmp_path: Path, source: 
     ],
 )
 def test_a_function_that_its_decorator_gives_away(tmp_path: Path, decorator: str, line: str) -> None:
-    """What calls it may have an async session."""
+    """What calls it may have an async session: that is a question, when nothing in sight says so."""
     source = f"{decorator}{PUT}{GO.format('')}"
     [entry] = kept(source_analysis(tmp_path, source))
-    assert (entry.severity, f"in line {line_of(source, line)}," in entry.message) == ("edit", True), entry.message
+    assert (entry.severity, f"in line {line_of(source, line)}," in entry.message) == ("review", True), entry.message
     assert "a decorator gives it to other code" in entry.message
+    assert "which may call it with an async session" in entry.message
+    assert "when async code runs it" in (entry.fix or "")
+
+
+BY_KEY = (
+    "ALL = {}\ndef on(key):\n    def deco(fn):\n        ALL[key] = fn\n        return fn\n    return deco\n@on(1)\n"
+)
+IN_LIST = "ALL = []\ndef on(fn):\n    ALL.append(fn)\n    return fn\n@on\n"
+IN_OBJECT = (
+    "class Bus:\n    def __init__(self): self.all = {}\n    def on(self, key):\n        def decorate(fn):\n"
+    "            self.all.setdefault(key, []).append(fn)\n            return fn\n        return decorate\n"
+    "    def emit(self, session: Session, key):\n        for one in self.all[key]:\n            one(session, 1)\n"
+    "BUS = Bus()\n@BUS.on('a')\n"
+)
+SPECS = (
+    "class Spec:\n    def __init__(self, run): self.run = run\n"
+    "ALL = []\ndef on(fn):\n    ALL.append(Spec(fn))\n    return fn\n@on\n"
+)
+EACH = "for one in ALL: one({}, 1)"
+WITH_SYNC = "def main():\n    with Session(eng) as s:\n        {}\n"
+
+
+@pytest.mark.parametrize(
+    ("decorator", "use", "call"),
+    [
+        (IN_LIST, EACH, "one({}, 1)"),
+        (BY_KEY, "ALL[made()]({}, 1)", "ALL[made()]({}, 1)"),
+        (BY_KEY, "fn = ALL.get(1); fn({}, 1)", "fn({}, 1)"),
+        (BY_KEY, "[fn({}, 1) for fn in ALL.values()]", "fn({}, 1)"),
+        (IN_OBJECT, "BUS.emit({}, 'a')", "one(session, 1)"),
+        (SPECS, "for spec in ALL: spec.run({}, 1)", "spec.run({}, 1)"),
+        (
+            "@functools.singledispatch\ndef base(session: Session, x): ...\n@base.register(int)\n",
+            "base({}, 1)",
+            "base({}, 1)",
+        ),
+    ],
+)
+def test_a_registry_that_code_in_sight_calls_from(tmp_path: Path, decorator: str, use: str, call: str) -> None:
+    """With an async session, it is one to correct; with sync ones only, as in a script, there is none to correct."""
+    source = f"{decorator}{PUT}{GO.format(use.format('session'))}"
+    [entry] = kept(source_analysis(tmp_path / "async", source))
+    place = f"in line {line_of(source, call.format('session'))}"
+    assert (entry.severity, entry.message.endswith(place)) == ("edit", True), entry.message
+    assert "gives an async session to what may be this function, or may call it" in entry.message
+    for other in ("", GO.format("made(session)")):
+        found = kept(
+            source_analysis(
+                tmp_path / f"sync{len(other)}", f"{decorator}{PUT}{WITH_SYNC.format(use.format('s'))}{other}"
+            )
+        )
+        assert [entry.severity for entry in found] == ["review"] * len(found), found
+        assert any("`app.m.put`" in entry.message for entry in found)
+
+
+@pytest.mark.parametrize(
+    ("source", "call"),
+    [
+        (f"{PUT}{RETRY}{GO.format('with_retry(put, session, 1)')}", "put(s, 1)"),
+        (f"{PUT}T = {{'a': put}}\n{GO.format('T[made()](session, 1)')}", "put(s, 1)"),
+        (f"{SERVICE}{SAVE.format('svc')}{GO.format('save(Notes(), session)')}", "Notes().put(s, 1)"),
+        (f"{IN_LIST}{PUT}{GO.format(EACH.format('session'))}", "put(s, 1)"),
+    ],
+)
+def test_a_function_that_a_script_calls_too(tmp_path: Path, source: str, call: str) -> None:
+    """The sync session of the script says nothing of the other one: it is one to correct, for both."""
+    a = source_analysis(tmp_path, f"{source}{WITH_SYNC.format(call)}")
+    assert "put" not in names(a)
+    [entry] = [entry for entry in kept(a) if "`app.m.main` stays" not in entry.message]
+    assert (entry.severity, "gives an async session to what may be this function" in entry.message) == ("edit", True)
+    assert "keep this one for `app.m.main`" in (entry.fix or "")
+
+
+def test_a_function_that_a_script_calls_and_a_library_has(tmp_path: Path) -> None:
+    """That the library may call it is no more than a question: it has the sync session of the script."""
+    a = source_analysis(tmp_path, f"@wrap\n{PUT}{WITH_SYNC.format('put(s, 1)')}{GO.format('')}")
+    assert [entry.severity for entry in kept(a)] == ["review"] * len(kept(a))
+
+
+HAS_SESSION = (
+    "class {}:\n    def __init__(self, session: Session): self.session = session\n"
+    "    def put(self, x):\n        self.session.execute(x)\n"
+)
+TWO = "def one(svc): svc.put(1)\ndef two(svc): svc.put(1)\n"
+ARCHIVE = SERVICE.replace("Notes", "Archive")
+
+
+@pytest.mark.parametrize("name", ["Alpha", "Omega"])
+def test_two_classes_of_which_one_has_an_async_session(tmp_path: Path, name: str) -> None:
+    """The other one has a sync session, whatever the order of their names."""
+    classes = HAS_SESSION.format(name) + HAS_SESSION.format("Beta")
+    source = f"{classes}{TWO}{GO.format(f'one({name}(session))')}{WITH_SYNC.format('two(Beta(s))')}"
+    found = {entry.message.split("`")[1]: entry.severity for entry in kept(source_analysis(tmp_path, source))}
+    assert found == {f"app.m.{name}.put": "edit", "app.m.Beta.put": "review", "app.m.main": "review"}
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (f"{SERVICE}{ARCHIVE}{SAVE.format('svc')}{GO.format('save(Notes(), session)')}", "Notes"),
+        (
+            f"{SERVICE}{ARCHIVE}{SAVE.format('svc')}{GO.format('save(Notes(), session), save(Archive(), session)')}",
+            "both",
+        ),
+        (f"{SERVICE}{ARCHIVE}{SAVE.format('svc')}{GO.format('save(made(Archive), session)')}", "both"),
+        (f"{SERVICE}{ARCHIVE}{SAVE.format('svc')}{GO.format('')}", "none"),
+        (f"import vendor\n{SERVICE}{GO.format('svc = vendor.make(); svc.put(session, 1)')}", "none"),
+        (f"import vendor\n{SERVICE}{SAVE.format('svc')}{GO.format('save(vendor.make(), session)')}", "none"),
+        (
+            f"{SERVICE}class Late(Notes): ...\n{ARCHIVE}{SAVE.format('svc')}{GO.format('save(Late(), session)')}",
+            "Notes",
+        ),
+        (
+            (
+                f"{SERVICE}{ARCHIVE.replace('Archive', 'Archive(Notes)')}{SAVE.format('svc')}"
+                f"def go(one: Notes, session: Session):\n    save(one, session)\n{GO.format('go(made(), session)')}"
+            ),
+            "both",
+        ),
+        (f"import copy\n{SERVICE}{ARCHIVE}{GO.format('copy.copy(made).put(session, 1)')}", "both"),
+        (f"{SERVICE}{ARCHIVE}{GO.format('d = {}; made(d); d.popitem().put(session, 1)')}", "both"),
+    ],
+)
+def test_the_classes_that_a_method_is_called_on(tmp_path: Path, source: str, expected: str) -> None:
+    """When it is known what the object may be, a class with a method of that name is none of them."""
+    found = {
+        entry.message.split("`")[1] for entry in kept(source_analysis(tmp_path, source)) if entry.severity == "edit"
+    }
+    names_ = {"both": ("Notes", "Archive"), "none": ()}.get(expected, (expected,))
+    assert found == {f"app.m.{name}.put" for name in names_}
+
+
+@pytest.mark.parametrize(
+    ("table", "use", "expected"),
+    [
+        ("{'a': Notes()}", "T[made()].put(session, 1)", {"Notes"}),
+        ("{'a': Notes()}", "T.get(1).put(session, 1)", {"Notes"}),
+        ("{'a': Notes()}", "svc = T[made()]\n    svc.put(session, 1)", {"Notes"}),
+        ("[Notes(), Late()]", "for svc in T: svc.put(session, 1)", {"Notes"}),
+        ("{'a': NOTES}", "for svc in T.values(): svc.put(session, 1)", {"Notes"}),
+        ("{'a': Notes(), 'b': made()}", "T[made()].put(session, 1)", {"Notes", "Archive"}),
+        ("{'a': Notes()}\nT['b'] = Archive()", "T[made()].put(session, 1)", {"Notes", "Archive"}),
+        ("{**made(), 'a': Notes()}", "T[made()].put(session, 1)", {"Notes", "Archive"}),
+        ("made(Notes())", "T[made()].put(session, 1)", {"Notes", "Archive"}),
+        ("{'a': Notes()}", "svc = T[made()]\n    svc = made()\n    svc.put(session, 1)", {"Notes", "Archive"}),
+    ],
+)
+def test_the_classes_of_the_objects_in_a_table(tmp_path: Path, table: str, use: str, expected: set[str]) -> None:
+    """A class with a method of that name counts when the table has an object of it, or one that is not known."""
+    source = "from typing import Protocol\nclass Putter(Protocol):\n    def put(self, session: Session, x): ...\n"
+    source += f"{SERVICE}class Late(Notes): ...\n{ARCHIVE}NOTES = Notes()\nT = {table}\n{GO.format(use)}"
+    for name in ("T", "T: dict[str, Putter]"):
+        entries = kept(source_analysis(tmp_path / str(len(name)), source.replace("\nT = ", f"\n{name} = ")))
+        found = {entry.message.split("`")[1] for entry in entries if entry.severity == "edit"}
+        assert found == {f"app.m.{cls}.put" for cls in expected}
 
 
 def test_a_table_with_a_converted_function_and_one_that_stays(tmp_path: Path) -> None:
@@ -160,6 +315,14 @@ def test_a_function_that_follows_the_advice(tmp_path: Path) -> None:
                 "from collections.abc import Callable\ndef run(engine, job: Callable[[Session], None]):\n"
                 f"    with session_scope(engine=engine) as session:\n    {OWN}        job(session)\n"
                 f"{ROUTE}run(made(), made())\n"
+            ),
+            "job(session)",
+        ),
+        (
+            (
+                "from collections.abc import Callable\nclass Book(BaseModel): ...\n"
+                f"def run(session: Session, job: Callable[[Session], Book]):\n{OWN}    return job(session)\n"
+                f"{ROUTE}run(session, made())\n"
             ),
             "job(session)",
         ),
@@ -217,6 +380,11 @@ def test_a_parameter_that_is_called_with_an_async_session(tmp_path: Path, source
             f"{ROUTE}run(session, Repo)\n"
         ),
         f"def run(session: Session, make: type[Hook]):\n{OWN}    return make(session)\n{ROUTE}run(session, Hook)\n",
+        (
+            "from collections.abc import Callable\nclass Repo:\n    def __init__(self, session): ...\n"
+            f"def run(session: Session, make: Callable[[Session], Repo]):\n{OWN}    return make(session)\n"
+            f"{ROUTE}run(session, made())\n"
+        ),
         (
             f"@wrap\ndef other(): ...\ndef deco(fn):\n    def inner(session: Session):\n        return fn(session)\n"
             f"    return inner\n@deco\ndef leaf(session: Session):\n{OWN}{ROUTE}leaf(session)\n"

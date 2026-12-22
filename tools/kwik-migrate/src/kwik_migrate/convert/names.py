@@ -475,6 +475,7 @@ TAKE_RESULTS = frozenset(
 MODELS = ("pydantic.BaseModel", "pydantic.main.BaseModel")
 """The classes whose objects check what their attributes are given."""
 DATACLASS = "dataclasses.dataclass"
+DATACLASS_FIELD = "dataclasses.field"
 HARMLESS_OPTIONS = frozenset({"eq", "frozen", "match_args", "order", "repr", "slots", "unsafe_hash", "weakref_slot"})
 """The options of a dataclass that change nothing of what its constructor takes."""
 NAMED_TUPLE = "typing.NamedTuple"
@@ -513,6 +514,8 @@ GIVE_THEIR_ARGUMENT = frozenset({CLOSING, NULL_CONTEXT})
 """The context managers that give what they get."""
 ABSTRACT = "abc.abstractmethod"
 
+REGISTER = "register"
+"""The method of a function under ``functools.singledispatch`` that adds one for another type."""
 CACHES = frozenset({"functools.lru_cache", "functools.cache", "cachetools.cached"})
 """The decorators that keep what a function gives: a coroutine can only be awaited once."""
 COROUTINE_DECORATORS = frozenset(

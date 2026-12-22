@@ -313,6 +313,11 @@ class References:
                 return replace(other, handling="unknown", attribute=attribute)
         return found
 
+    def are_awaited(self, node: libcst.BaseExpression, is_run: Callable[[Site[libcst.Call]], bool]) -> bool:
+        """Tell whether all that is done with the functions that some code puts in a table is right for coroutines."""
+        nodes = self.tables.put_in(node)
+        return bool(nodes) and self._kept(nodes, is_run).handling == "awaited"
+
     def _kept(
         self,
         nodes: Sequence[libcst.BaseExpression],

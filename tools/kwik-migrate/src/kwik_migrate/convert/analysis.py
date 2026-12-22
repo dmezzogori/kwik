@@ -68,7 +68,7 @@ from __future__ import annotations
 
 from copy import copy
 from dataclasses import astuple, dataclass, field, replace
-from functools import cached_property
+from functools import cached_property, partial
 from typing import TYPE_CHECKING, Protocol, cast
 
 import libcst
@@ -251,6 +251,8 @@ class Analysis:
     The functions that stay sync, use a session that they are given, and may be given an async one by code that is not
     in sight, each with the place that gives one away: the end of a sentence for ``CV021``.
     """
+    given_away: dict[str, str]
+    """Those of the others that a decorator gives to such code, each with the place, as the end of a sentence too."""
     blocked: tuple[Blocked, ...]
     """What is not awaited although it is a coroutine, in the order of the source."""
     entries: tuple[Entry, ...]
@@ -437,7 +439,8 @@ def _analyse(facts: Facts) -> Analysis:
         tasks=facts.tasks,
         stores=facts.stores,
         uncalled=outcome.uncalled(),
-        out_of_sight=outcome.out_of_sight(),
+        out_of_sight=(out_of_sight := outcome.out_of_sight()),
+        given_away=outcome.given_away(out_of_sight),
         blocked=blocked,
         entries=entries,
         facts=facts,
@@ -1443,26 +1446,41 @@ class _Outcome:
             self._record(blocked, ("parameter", place))
 
     def out_of_sight(self) -> dict[str, str]:
-        """Return the functions that stay sync and may be given an async session, each with the reason."""
+        """
+        Return the functions that stay sync and may be given an async session, each with the reason.
+
+        That other code gives one of them a sync session does not matter: it needs both then.
+        """
+        facts = self.facts
+        settled = self.converted | facts.asynchronous | self.final.running | facts.apart
+        return self.unseen.reasons(filter(self._is_given, sorted(facts.with_sessions.keys() - settled)))
+
+    def given_away(self, others: Mapping[str, str]) -> dict[str, str]:
+        """Return those that a decorator gives away, without the ``others`` and those that have a sync session."""
         facts = self.facts
         settled = self.converted | facts.asynchronous | self.final.running | facts.pinned.keys() | facts.apart
-        return self.unseen.reasons(
-            name for name in sorted(facts.with_sessions.keys() - settled) if self._is_given(name)
-        )
+        left = facts.with_sessions.keys() - settled - others.keys()
+        return self.unseen.given_away(filter(self._is_given, sorted(left)))
 
     def _is_given(self, name: str) -> bool:
         return name in self.facts.symbols.functions and self.facts.uses_given_session(name)
 
     def _place_registered(self) -> set[str]:
-        """Record the functions that decorators keep or give away, with one finding for each place, and return them."""
+        """
+        Return the functions that decorators keep or give away, and record them with one finding for each place.
+
+        There is none for a table when each call from there is awaited, or its function asks what it calls.
+        """
         facts, found = self.facts, set()
         registries = Registries(facts.symbols, facts.uses.decorators, facts.references.runs)
         for name in filter(self._is_unrooted, sorted(self.converted)):
-            if (place := registries.place_of(name)) is not None:
+            if (place := registries.place_of(name)) is None:
+                continue
+            found.add(name)
+            if not facts.references.are_awaited(place.node, partial(self._is_run, function=name)):
                 site = CallSite(place.scope.module, *astuple(facts.symbols.span_of(place.scope.module, place.node)))
                 reason = findings.REGISTERED.format(place.scope.name, "it")
                 self._record(Blocked(site, name, place.scope.name, "CV011", reason), ("registry", site))
-                found.add(name)
         return found
 
     def _place_value(self, reference: ValueReference, *, is_called: bool) -> None:
@@ -1524,7 +1542,8 @@ class _Outcome:
         """
         kept = self._kept(reference)
         # What else is done with another name of a function is found where that is.
-        is_right = kept.handling == "awaited" or (kept.handling == "given" and reference.use != "argument")
+        is_name = reference.use != "argument" and reference.node not in self.facts.references.tables.put_later
+        is_right = kept.handling == "awaited" or (kept.handling == "given" and is_name)
         if kept.handling == "alone" or is_right:
             return False if is_right else None
         code, reason = self._why_kept(kept, findings.KEPT_IN_OBJECT)

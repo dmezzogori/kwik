@@ -10,6 +10,9 @@ A function may also leave the code that is in sight, when a table is given to so
 is not known here. What looks at a table, or awaits what it takes out of it, does not count. An object of the project
 may go anywhere, since its class shows what reads it; only a parameter without a type, of a function of the project,
 hides that. An object of which nothing says what it is may be any: what reads ``handler`` of one may have ``load``.
+
+What code puts in a table later counts like what is written in it: ``HANDLERS[key] = load``, also with a parameter in
+the place of the function, as in the decorators that fill one.
 """
 
 from __future__ import annotations
@@ -21,8 +24,9 @@ from typing import TYPE_CHECKING, Literal
 import libcst
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.callables import UNTYPED
 from kwik_migrate.convert.inference import FIRST_ITEM, PARAMETRIZE, argument, parametrized_names, without_subscript
-from kwik_migrate.convert.scopes import Assigned, Derived, Entered, Received
+from kwik_migrate.convert.scopes import ADDING, Assigned, Derived, Entered, Received
 from kwik_migrate.convert.several import SeveralClasses
 from kwik_migrate.convert.sites import TABLES
 from kwik_migrate.convert.solver import Solver
@@ -41,6 +45,8 @@ CONTAINERS = (*TABLES, *COMPREHENSIONS)
 """What has items: a table, or what a comprehension makes of another one."""
 WRITTEN_OUT = (*CONTAINERS, libcst.BaseString, libcst.BaseNumber)
 """What is no object with a function as an attribute."""
+FILLING = ADDING.keys() - {"put", "put_nowait"}
+"""The methods that put something in a table, without those of queues."""
 View = Literal["", "values", "items", "pair"]
 """What of a dictionary it is: itself, its ``values()`` or ``items()``, or one of these; ``enumerate`` has pairs too."""
 
@@ -118,6 +124,13 @@ class Tables:
         """Where a function of the project gets one from a table and awaits it, by the name that puts it there."""
         self._solver: Solver[Things] = Solver(NOTHING, _all)
         self._named = {reference.node: reference.module for reference in graph.references}
+        self._put: dict[object, list[Assigned]] = {}
+        """What code puts in the table that a variable or attribute is, each time as a table with that alone."""
+        self._filling: set[libcst.Call] = set()
+        """The calls that do, as ``HANDLERS.append(load)``."""
+        self.put_later: set[libcst.Name] = set()
+        """The names in what is put there."""
+        self._read_filled()
         self._callers = graph.callers
         self._packages = {name.partition(".")[0] for name in symbols.module_scopes}
         self._under = {
@@ -138,6 +151,65 @@ class Tables:
         self._gone: dict[libcst.BaseExpression, dict[str, Gone]] = {}
         self._walked: set[str] = set()
         """The modules that have been read for what leaves them."""
+
+    def _read_filled(self) -> None:
+        """Note what the project puts in its tables after they are made."""
+        for target, value in self._code.stored:
+            if isinstance(target, libcst.Subscript):
+                self._fill(target, value.node, value.scope)
+        for site in self._code.calls:
+            call = site.node
+            if site.is_quoted or not isinstance(call.func, libcst.Attribute) or not call.args:
+                continue
+            holder, method = call.func.value, call.func.attr.value
+            # An object in a table may have a method of that name, which gets more than an item.
+            if method not in FILLING or (method in {"add", "append", "appendleft"} and len(call.args) > 1):
+                continue
+            for arg in call.args if ADDING[method] else call.args[-1:]:
+                table = arg.value if ADDING[method] else libcst.List([libcst.Element(arg.value)])
+                if method == "setdefault" or (arg.keyword is not None and ADDING[method]):
+                    table = _item(arg.value)
+                if self._fill(holder, table, site.scope):
+                    self._filling.add(call)
+
+    def _fill(self, holder: libcst.BaseExpression, value: libcst.BaseExpression, scope: Scope) -> bool:
+        """Note that ``holder`` has a value, when it is a table of the project or an item of one, and tell whether."""
+        while (table := table_of(holder)) is not None:
+            holder, value = table, _item(value)
+        name = self.table_name(holder, scope)
+        if name is None:
+            return False
+        self._put.setdefault(name, []).append(Assigned(value, scope))
+        is_own = name == (scope, getattr(holder, "value", None))
+        for one in names_in(value):
+            self.put_later.add(one)
+            _, bindings = self._symbols.possible_bindings(one.value, scope)
+            if not is_own and any(isinstance(binding, Received) for binding in bindings):
+                # What a function is given and keeps for others is followed from there.
+                self._named.setdefault(one, scope.module)
+        return True
+
+    def table_name(self, node: libcst.BaseExpression, scope: Scope) -> object:
+        """Return what stands for a variable or attribute that a table is assigned to, None for anything else."""
+        symbols, name, bindings = self._symbols, None, []
+        resolved = symbols.resolve(node, scope)
+        if bindings := [*symbols.variable_bindings(resolved)]:
+            name = resolved
+        elif isinstance(node, libcst.Name):
+            binder, bindings = symbols.possible_bindings(node.value, scope)
+            name = (binder, node.value)
+        elif isinstance(node, libcst.Attribute) and (cls := symbols.type_of(node.value, scope)) in symbols.classes:
+            bindings = [binding for binding, _ in symbols.attribute_bindings(cls or "", node.attr.value)]
+            name = (cls, node.attr.value)
+        return name if any(map(self._binds_table, bindings)) else None
+
+    def _binds_table(self, binding: Binding) -> bool:
+        match binding:
+            case Assigned(value=libcst.Call() as call, scope=scope):
+                return self.makes_table(call, scope)
+            case Assigned(value=value):
+                return isinstance(value, CONTAINERS)
+        return False
 
     def _read_calls(self) -> None:
         """Note what each call of the project calls, and what it asks about."""
@@ -176,6 +248,10 @@ class Tables:
 
     # -- the questions -----------------------------------------------------------------------------------------
 
+    def put_in(self, node: libcst.BaseExpression) -> list[libcst.Name]:
+        """Return the names in some code that put a function in a table, of which the questions below can be asked."""
+        return [name for name in names_in(node) if name in self._named]
+
     def calls_of(self, name: libcst.BaseExpression) -> Sequence[Site[libcst.Call]]:
         """Return the calls of the function that ``name`` puts in a table, an object or a variable, from there."""
         return self._calls.get(name, ())
@@ -210,7 +286,8 @@ class Tables:
         if self._reads_of is None:
             self._reads_of = {}
             for node, scope in self._unknown.items():
-                if not self._is_in_sight(node, scope):
+                # When it was read first, not all of its tables may have been.
+                if self.is_unknown(node.value, scope) and not self._is_in_sight(node, scope):
                     self._reads_of.setdefault(node.attr.value, []).append(node)
         return self._reads_of.get(attribute, ())
 
@@ -266,12 +343,15 @@ class Tables:
 
     @cached_property
     def _variables(self) -> dict[libcst.BaseExpression, set[str]]:
-        """The names of the variables of modules and classes, and of attributes, that have what is put somewhere."""
+        """The names of variables and attributes that have what is put somewhere, but for those of functions alone."""
         scopes = [*self._symbols.module_scopes.values(), *(cls.scope for cls in self._symbols.classes.values())]
         bindings = [(name, binding) for scope in scopes for name, own in scope.bindings.items() for binding in own]
         for cls in self._symbols.classes:
             for name in self._symbols.written_attributes(cls):
                 bindings += [(name, binding) for binding, _ in self._symbols.attribute_bindings(cls, name)]
+        for key, put in self._put.items():
+            name = key[1] if isinstance(key, tuple) else str(key).rpartition(".")[2]
+            bindings += [(name, binding) for binding in put]
         given = [(name, self._bound(binding)) for name, binding in bindings]
         for sites in self._made.values():
             for site in sites:
@@ -293,6 +373,16 @@ class Tables:
                 for thing in self.all_in(self._from_callers(function, position), with_objects=True):
                     found.setdefault(thing.node, set()).add(function.scope.module)
         return found
+
+    def classes_in(self, holder: libcst.BaseExpression, scope: Scope) -> set[str] | None:
+        """Return the classes of all objects that a table of the project has, None when that is not certain."""
+        if self.table_name(holder, scope) is None:
+            return None
+        tables = self._read(holder, scope)
+        items = [(item.value, thing.scope) for thing in tables for item in getattr(thing.node, "elements", ())]
+        found = {self._symbols.type_of(*item) or "" for item in items}
+        is_whole = all(isinstance(thing.node, TABLES) for thing in tables)
+        return found if is_whole and found and found <= self._symbols.classes.keys() else None
 
     # -- what an expression gives ------------------------------------------------------------------------------
 
@@ -340,16 +430,19 @@ class Tables:
             bindings = looped
         elif binder is None or binder.kind != "function":
             bindings = [*looped, *self._symbols.variable_bindings(self._symbols.resolve(node, scope))]
-        return self._own(node, scope) | _all(map(self._bound, bindings))
+        put = self._put.get(self._symbols.resolve(node, scope), ()) or self._put.get((binder, node.value), ())
+        return self._own(node, scope) | _all(map(self._bound, (*bindings, *put)))
 
     def _of_attribute(self, node: libcst.Attribute, scope: Scope) -> Things:
         name, holders = node.attr.value, self._read(node.value, scope)
-        bindings = [*self._symbols.variable_bindings(self._symbols.resolve(node, scope))]
+        resolved = self._symbols.resolve(node, scope)
+        bindings = [*self._symbols.variable_bindings(resolved), *self._put.get(resolved, ())]
         found = self._own(node, scope) | _all(self._attribute(holder, name) for holder in holders)
         if name == "__call__":
             found |= holders
         if (cls := self._symbols.type_of(node.value, scope)) in self._symbols.classes and cls is not None:
             bindings += [binding for binding, _ in self._symbols.attribute_bindings(cls, name)]
+            bindings += [binding for one in self._symbols.family(cls) for binding in self._put.get((one, name), ())]
             found |= self._solver.solve((cls, name), lambda: self._of_objects(cls, name))
         elif classes := self._classes_of_unknown(node, holders, scope):
             for one in sorted(classes):
@@ -369,8 +462,9 @@ class Tables:
         """
         Tell whether an expression certainly gives no object of the project.
 
-        That is so for a container, text or number that is written out, for what a class of a library makes, and for a
-        variable that has nothing else. A class is known by its name, which begins with a capital letter.
+        That is so for a container, text or number that is written out, or a copy of one, for what a class of a library
+        makes, for an item of a container that has nothing else, and for a variable with nothing else. A class is known
+        by its name, which begins with a capital letter.
 
         A variable may be made of itself, as in ``rows = rows or []``: what is in ``seen`` is being asked already, and
         its other values decide.
@@ -378,20 +472,34 @@ class Tables:
         if (node, scope) in seen:
             return True
         seen.add((node, scope))
-        if isinstance(node, libcst.IfExp | libcst.BooleanOperation):
-            sides = (node.body, node.orelse) if isinstance(node, libcst.IfExp) else (node.left, node.right)
-            return all(self._is_foreign(side, scope, seen) for side in sides)
-        if isinstance(node, libcst.Name):
-            bindings = self._symbols.variable_bindings(self._symbols.resolve(node, scope))
-            bindings = bindings or self._symbols.possible_bindings(node.value, scope)[1]
-            is_variable = bool(bindings) and not self._code.is_bound(node)
-            return is_variable and all(self._binds_foreign(binding, seen) for binding in bindings)
-        if not isinstance(node, libcst.Call):
-            return isinstance(node, WRITTEN_OUT)
-        name = self._symbols.resolve(without_subscript(node.func), scope) or ""
-        module, _, last = name.rpartition(".")
-        is_outside = module.partition(".")[0] not in self._packages
-        return name in names.MAKES_NO_OBJECT or (bool(module) and is_outside and last[:1].isupper())
+        match node:
+            case libcst.IfExp(body=left, orelse=right) | libcst.BooleanOperation(left=left, right=right):
+                found = self._is_foreign(left, scope, seen) and self._is_foreign(right, scope, seen)
+            case libcst.Name() if self._code.is_bound(node):  # by a comprehension, or by a lambda
+                found = node in self._code.loops and self._has_foreign(self._code.loops[node], scope, seen)
+            case libcst.Name(value=value):
+                bindings = self._symbols.variable_bindings(self._symbols.resolve(node, scope))
+                bindings = bindings or self._symbols.possible_bindings(value, scope)[1]
+                found = bool(bindings) and all(self._binds_foreign(binding, seen) for binding in bindings)
+            case libcst.Subscript(value=holder):
+                found = self._has_foreign(holder, scope, seen)
+            case libcst.Call(func=libcst.Attribute(value=copied, attr=libcst.Name(value="copy"))):
+                found = self._is_foreign(copied, scope, seen)
+            case libcst.Call(func=func):
+                name = self._symbols.resolve(without_subscript(func), scope) or ""
+                module, _, last = name.rpartition(".")
+                is_outside = bool(module) and module.partition(".")[0] not in self._packages
+                found = name in names.MAKES_NO_OBJECT or (is_outside and last[:1].isupper())
+            case _:
+                found = isinstance(node, WRITTEN_OUT)
+        return found
+
+    def _has_foreign(self, holder: libcst.BaseExpression, scope: Scope, seen: set[object]) -> bool:
+        """Tell the same for the items of a container: it is written out, with all that is in it."""
+        tables = self._read(holder, scope)
+        items = [(item.value, thing.scope) for thing in tables for item in getattr(thing.node, "elements", ())]
+        is_whole = bool(items) and all(isinstance(thing.node, TABLES) for thing in tables)
+        return is_whole and self._is_foreign(holder, scope, seen) and all(self._is_foreign(*one, seen) for one in items)
 
     def _binds_foreign(self, binding: Binding, seen: set[object]) -> bool:
         match binding:
@@ -400,7 +508,11 @@ class Tables:
             case Entered(context=context, scope=scope):
                 return self._is_foreign(context, scope, seen)
             case Received(function=function, position=position):
-                return function.parameters[position][0].startswith("var_")
+                type_ = self._symbols.function_of[function.scope].parameters[position].type
+                is_typed = type_ is not None and type_ not in self._symbols.classes and type_ not in UNTYPED
+                return function.parameters[position][0].startswith("var_") or is_typed
+            case Derived(source=source, scope=scope, path=(None,)):
+                return self._has_foreign(source, scope, seen)
         return False
 
     def _of_objects(self, cls: str, name: str) -> Things:
@@ -663,6 +775,10 @@ class Tables:
         """Tell whether a call makes a table of what it is given, as ``dict(...)`` does."""
         return self._symbols.resolve(call.func, scope) in names.MAKES_TABLE
 
+    def makes_table(self, call: libcst.Call, scope: Scope) -> bool:
+        """Tell the same for one that may do it later, as ``field(default_factory=dict)``."""
+        return self._copies(call, scope) or self._symbols.resolve(call.func, scope) == names.DATACLASS_FIELD
+
     def is_open(self, call: libcst.Call, scope: Scope) -> bool:
         """Tell whether a call is one of a function of the project."""
         return not self.is_known(call, scope) and bool(self._symbols.definitions_behind(call.func, scope))
@@ -677,7 +793,12 @@ class Tables:
         symbols, callee = self._symbols, self._symbols.resolve(without_subscript(call.func), scope) or ""
         is_given_back = arg.value is self._passed_through(call, scope) or (callee in FIRST_ITEM and arg is call.args[0])
         is_written_out = isinstance(arg.value, CONTAINERS) or arg.keyword is not None
-        if callee in names.ONLY_LOOKED_AT or is_given_back or (is_written_out and self._copies(call, scope)):
+        if (
+            callee in names.ONLY_LOOKED_AT
+            or call in self._filling
+            or is_given_back
+            or (is_written_out and self._copies(call, scope))
+        ):
             return True
         if callee in {PARAMETRIZE, names.PYTEST_PARAM} or self._class_of(call, scope) is not None:
             return callee in {PARAMETRIZE, names.PYTEST_PARAM} or bool(self._attributes_of(call, arg, scope))
@@ -719,6 +840,31 @@ def _parts(node: libcst.CSTNode) -> Iterator[libcst.CSTNode]:
         for part in value if isinstance(value, list | tuple) else (value,):
             if isinstance(part, libcst.CSTNode):
                 yield part
+
+
+def names_in(node: libcst.CSTNode) -> Iterator[libcst.Name]:
+    """Yield the names in some code, without those of attributes and keywords."""
+    if isinstance(node, libcst.Name):
+        yield node
+    for part in _parts(node):
+        if part is not getattr(node, "attr", None) and part is not getattr(node, "keyword", None):
+            yield from names_in(part)
+
+
+def _item(value: libcst.BaseExpression) -> libcst.Dict:
+    """Return a table with one value, whose key is of no matter."""
+    return libcst.Dict([libcst.DictElement(libcst.Ellipsis(), value)])
+
+
+def table_of(node: libcst.BaseExpression) -> libcst.BaseExpression | None:
+    """Return the table that an expression takes an item of, None when it does something else."""
+    match node:
+        case (
+            libcst.Subscript(value=table)
+            | libcst.Call(func=libcst.Attribute(value=table, attr=libcst.Name(value="get" | "setdefault")))
+        ):
+            return table
+    return None
 
 
 def _innermost(node: libcst.BaseExpression) -> libcst.BaseExpression:
@@ -870,7 +1016,9 @@ class _Uses:
             for thing in self._tables.read(func.value, scope):
                 # A method of an object that is not known may do anything with what the object has.
                 made = thing.node
-                if isinstance(made, libcst.Call) and not self._tables.is_known(made, thing.scope):
+                if isinstance(made, libcst.Call) and not (
+                    self._tables.is_known(made, thing.scope) or self._tables.makes_table(made, thing.scope)
+                ):
                     kept = {arg.keyword.value for arg in made.args if arg.keyword is not None}
                     if func.attr.value not in kept:
                         self._leaves(func.value, scope)
@@ -888,6 +1036,10 @@ class _Uses:
                 return True
             case libcst.Attribute(value=holder):
                 return self._symbols.type_of(holder, scope) in self._symbols.classes
+            case libcst.Subscript():
+                while (table := table_of(target)) is not None:
+                    target = table
+                return self._tables.table_name(target, scope) is not None
             case libcst.Tuple(elements=elements) | libcst.List(elements=elements):
                 return all(self._is_followed(element.value, scope) for element in elements)
         return False

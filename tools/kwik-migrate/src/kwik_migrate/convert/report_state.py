@@ -56,6 +56,8 @@ ADD_ROOT = "add it to `async_roots` when async code runs it"
 ONLY_TASKS = "only tasks of Celery that stay sync lead to it"
 AWAIT_THERE = f"add it to `async_roots`, and await it there, or {OWN_SESSION.partition(':')[0]}"
 """What to do about a function that may be given an async session: its entry has to be read, and is no question."""
+SPLIT_THERE = "write an `async def` version of it for that call, and await it there, and keep this one for `{}`"
+"""What to do when it is given a sync one as well."""
 REMOVE = "remove it, with what uses it"
 
 LAZY = "loads lazily, which an async session cannot do"
@@ -453,10 +455,10 @@ class _Rules:
         coroutine something runs, as in ``bridge.wait(session.flush())``, is one of an async session, and right. A sync
         session that blocks the event loop has a finding of the special rewrites, and so has a method that is missing.
         One that code out of sight may give an async session loses what it does with it: its entry is one to correct,
-        and no question. A function that SQLAlchemy, or the bridge of kwik, gives the sync session inside an async one
-        is as it has to be, and so is one of the tests that has a sync session. A task of Celery that is not split has
-        rules of its own, with the functions in it and those that only it leads to; one that is split is a coroutine
-        function here.
+        and no question, also when other code gives it a sync one. A function that SQLAlchemy, or the bridge of kwik,
+        gives the sync session inside an async one is as it has to be, and so is one of the tests that has a sync
+        session. A task of Celery that is not split has rules of its own, with the functions in it and those that only
+        it leads to; one that is split is a coroutine function here.
 
         Not seen: a function that only makes a session, or passes one on, to code that is reported itself or that is
         not in the project; code of a module or class; engines and connections; a session that nothing in the function
@@ -479,7 +481,7 @@ class _Rules:
                 continue
             message = f"`{info.name}` stays sync and uses a session, as in `{uses[0].text}`: {reason}"
             found = self._entry("CV021", info.module, info.span.line, message, fix)
-            yield replace(found, severity="edit") if fix == AWAIT_THERE else found
+            yield replace(found, severity="edit") if reason == self._analysis.out_of_sight.get(info.name) else found
 
     @cached_property
     def _kept(self) -> dict[FunctionInfo, list[_Use]]:
@@ -628,7 +630,10 @@ class _Rules:
             return "a library calls it without awaiting it", fix
         if function in facts.sync_only:
             return f"it cannot await ({facts.sync_only[function]})", fix
-        if (label := facts.pinned.get(function)) is not None:
+        label = facts.pinned.get(function)
+        if (reason := self._analysis.out_of_sight.get(function)) is not None:
+            return reason, AWAIT_THERE if label is None else SPLIT_THERE.format(label)
+        if label is not None:
             if label in facts.sync_roots:
                 return f"it is reached from `{label}`, which stays sync", fix
             return f"`{label}` gives it, or what calls it, a sync session", OWN_SESSION if is_async else NOTHING_TO_DO
@@ -636,10 +641,8 @@ class _Rules:
             return "its session is a sync one", fix
         if function in self._from_tasks:
             return ONLY_TASKS, fix
-        if (reason := self._analysis.out_of_sight.get(function)) is not None:
-            return reason, AWAIT_THERE
         root = f"{ADD_ROOT}: {NOTHING_TO_DO}" if has_own else f"{ADD_ROOT}, or {OWN_SESSION.partition(':')[0]}"
-        return "nothing in sight runs it in the event loop", root
+        return self._analysis.given_away.get(function, "nothing in sight runs it in the event loop"), root
 
 
 def _of_context(node: libcst.BaseExpression) -> str:

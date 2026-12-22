@@ -97,6 +97,14 @@ class CallableReader:
         """Return everything ``expression`` may stand for in ``scope``; nothing stands for None."""
         return list(dict.fromkeys(self._read(expression, scope, (), set())))
 
+    def given(self, expression: libcst.BaseExpression, scope: Scope) -> list[Thing]:
+        """Return everything that callers give the parameter that a name is, whatever its annotation says."""
+        name = expression.value if isinstance(expression, libcst.Name) else ""
+        _, bindings = self._symbols.possible_bindings(str(name), scope)
+        if not bindings or not all(isinstance(binding, Received) for binding in bindings):
+            return [UNKNOWN]
+        return list(dict.fromkeys(thing for binding in bindings for thing in self._bound(binding, (), set())))
+
     def returned(self, function: str) -> list[Thing]:
         """Return everything a function of the project may return, whatever it is given."""
         definitions = self._symbols.definitions_of(function, rebound=True)
