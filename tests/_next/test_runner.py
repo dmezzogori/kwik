@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import contextvars
 import gc
+import os
 import signal
 import sys
 import threading
@@ -97,6 +98,12 @@ def exit_process(_signum: int, _frame: FrameType | None) -> NoReturn:
     sys.exit(EXIT_STATUS)
 
 
+def press_ctrl_c_and_catch_it() -> None:
+    """Send SIGINT to this thread and swallow the exception it raises."""
+    with contextlib.suppress(KeyboardInterrupt):
+        signal.raise_signal(signal.SIGINT)
+
+
 def send_alarm_soon() -> None:
     """Send SIGALRM to this process in a moment."""
     signal.setitimer(signal.ITIMER_REAL, SIGNAL_INTERVAL)
@@ -104,14 +111,20 @@ def send_alarm_soon() -> None:
 
 @pytest.fixture
 def set_signal_handler() -> Generator[SetSignalHandler, None, None]:
-    """Return a function that sets the handler of SIGALRM or SIGUSR1; afterwards the previous ones are back."""
-    previous = {signum: signal.getsignal(signum) for signum in (signal.SIGALRM, signal.SIGUSR1)}
+    """
+    Return a function that sets the handler of SIGALRM or SIGUSR1; afterwards the previous ones are back.
+
+    During the test SIGINT has Python's default handler, also when the test process was started with SIGINT ignored, as
+    a background job of a shell is.
+    """
+    previous = {signum: signal.getsignal(signum) for signum in (signal.SIGALRM, signal.SIGUSR1, signal.SIGINT)}
 
     def install(signum: int, handler: SignalHandler) -> None:
         assert signum in previous
         signal.signal(signum, handler)
 
     try:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         yield install
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -183,6 +196,19 @@ def created_engines() -> Generator[list[Engine | AsyncEngine], None, None]:
 async def seeded_role(role_factory: RoleFactory) -> Role:
     """Return a role flushed in the test's session and committed nowhere."""
     return await role_factory(name=SEEDED_ROLE)
+
+
+def wait_for_child(child: int) -> int | None:
+    """Return the exit status of the process `child`, or kill it and return None when it does not end in time."""
+    deadline = time.monotonic() + WAIT_LIMIT
+    while time.monotonic() < deadline:
+        ended, status = os.waitpid(child, os.WNOHANG)
+        if ended:
+            return os.waitstatus_to_exitcode(status)
+        time.sleep(SIGNAL_INTERVAL)
+    os.kill(child, signal.SIGKILL)
+    os.waitpid(child, 0)
+    return None
 
 
 def refuse_settings() -> NoReturn:
@@ -446,6 +472,7 @@ def test_an_interruption_cancels_and_rolls_back(
     assert steps == [INTERRUPTED, CANCELLED]
 
 
+@pytest.mark.usefixtures("set_signal_handler")
 def test_ctrl_c_interrupts_like_a_time_limit() -> None:
     """The first Ctrl-C cancels the coroutine, which can clean up, and `run` raises `KeyboardInterrupt`."""
     steps: list[str] = []
@@ -462,6 +489,29 @@ def test_ctrl_c_interrupts_like_a_time_limit() -> None:
         AsyncRunner(refuse_settings).run(body)
 
     assert steps == [CLEANED]
+
+
+@pytest.mark.usefixtures("set_signal_handler")
+def test_a_second_ctrl_c_does_not_wait_for_the_clean_up() -> None:
+    """Ctrl-C raises at once while the coroutine cleans up, and is not reported as an exception that `run` drops."""
+    steps: list[str] = []
+    reports: list[dict[str, Any]] = []
+
+    async def body() -> None:
+        asyncio.get_running_loop().default_exception_handler = reports.append  # type: ignore[assignment, method-assign]
+        signal.raise_signal(signal.SIGINT)
+        try:
+            await asyncio.sleep(WAIT_LIMIT)
+        finally:
+            await asyncio.sleep(0)
+            signal.raise_signal(signal.SIGINT)
+            steps.append(CLEANED)
+
+    with pytest.raises(KeyboardInterrupt):
+        AsyncRunner(refuse_settings).run(body)
+
+    assert steps == []
+    assert reports == []
 
 
 def test_a_handler_that_does_not_raise_works_as_before(set_signal_handler: SetSignalHandler) -> None:
@@ -502,6 +552,68 @@ def test_a_signal_before_the_coroutine_starts(
 
     assert signals == []
     assert calls == []
+
+
+@pytest.mark.parametrize("is_restored_late", [False, True])
+def test_a_wrapper_that_outlives_the_run_lets_the_exception_through(
+    set_signal_handler: SetSignalHandler,
+    is_restored_late: bool,  # noqa: FBT001
+) -> None:
+    """
+    A handler works again after a run during which other code took it from `signal.getsignal`.
+
+    The code either puts it back after the run, or sets a handler of its own that calls it.
+    """
+    set_signal_handler(signal.SIGUSR1, exit_process)
+    kept: list[Any] = []
+
+    def call_the_kept_one(signum: int, frame: FrameType | None) -> None:
+        kept[0](signum, frame)
+
+    async def body() -> None:
+        kept.append(signal.getsignal(signal.SIGUSR1))
+        set_signal_handler(signal.SIGUSR1, call_the_kept_one)
+
+    async def wait_for_the_exit() -> None:
+        signal.raise_signal(signal.SIGUSR1)
+        await asyncio.sleep(WAIT_LIMIT)
+
+    runner = AsyncRunner(refuse_settings)
+    runner.run(body)
+    if is_restored_late:
+        set_signal_handler(signal.SIGUSR1, kept[0])
+
+    with pytest.raises(SystemExit):
+        signal.raise_signal(signal.SIGUSR1)
+    with pytest.raises(SystemExit):
+        runner.run(wait_for_the_exit)
+    if is_restored_late:
+        # The next run does not wrap the wrapper again, which would add a call for each run.
+        assert signal.getsignal(signal.SIGUSR1) is exit_process
+
+
+# Other threads of the test process hold no lock that the child needs: it only sends itself a signal.
+@pytest.mark.filterwarnings("ignore:.*use of fork:DeprecationWarning")
+def test_a_child_process_of_the_coroutine_has_the_handlers_of_the_caller(set_signal_handler: SetSignalHandler) -> None:
+    """In a process forked inside the coroutine, a handler that exits does exit."""
+    set_signal_handler(signal.SIGUSR1, exit_process)
+
+    async def body() -> int:
+        child = os.fork()
+        if child == 0:
+            status: Any = None
+            try:
+                signal.raise_signal(signal.SIGUSR1)
+            except SystemExit as error:
+                status = error.code
+            finally:
+                # The child must not go on with the test.
+                os._exit(EXIT_STATUS if status == EXIT_STATUS else 1)
+        return child
+
+    child = AsyncRunner(refuse_settings).run(body)
+
+    assert wait_for_child(child) == EXIT_STATUS
 
 
 @pytest.mark.parametrize("outcome", [None, ValueError(TASK_ERROR), TimeLimitError()])
@@ -575,6 +687,7 @@ def test_a_signal_while_the_handlers_are_put_back(
         pytest.param(lambda: sys.exit(EXIT_STATUS), SystemExit, [], id="clean-up"),
         # As with `asyncio.run`, Ctrl-C does not wait for a clean-up that has already begun.
         pytest.param(lambda: signal.raise_signal(signal.SIGINT), KeyboardInterrupt, [], id="ctrl-c"),
+        pytest.param(press_ctrl_c_and_catch_it, KeyboardInterrupt, [CLEANED], id="ctrl-c-caught"),
     ],
 )
 def test_an_exit_during_the_clean_up_replaces_the_time_limit(
@@ -730,8 +843,10 @@ def test_an_interrupted_coroutine_that_does_not_end_is_abandoned(  # noqa: PLR09
     """After the clean-up time `run` raises, though the coroutine still waits, and its connection is closed."""
     monkeypatch.setattr(kwik.runner, "CLEANUP_TIMEOUT", SHORT_CLEANUP)
     backends: list[int] = []
+    reports: list[dict[str, Any]] = []
 
     async def body() -> None:
+        asyncio.get_running_loop().default_exception_handler = reports.append  # type: ignore[assignment, method-assign]
         async with runner.transaction() as session:
             session.add(Role(name=role_name, is_active=True, creator_user_id=admin_user.id))
             await session.flush()
@@ -757,6 +872,8 @@ def test_an_interrupted_coroutine_that_does_not_end_is_abandoned(  # noqa: PLR09
         runner.run(body)
 
     assert any(CUT_SHORT in message for message in loguru_messages)
+    # The error with which asyncio notes that the loop was stopped is not another interruption.
+    assert reports == []
     assert runner.run(backend_is_gone, backends[0])
     assert runner.run(count_roles, runner, role_name) == 0
     gc.collect()

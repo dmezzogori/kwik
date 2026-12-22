@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import os
 import signal
 import sys
 import threading
 import weakref
 from contextlib import asynccontextmanager, contextmanager
-from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import anyio.from_thread
@@ -102,6 +102,18 @@ def _in_anyio_worker_thread() -> bool:
     return True
 
 
+class _SignalWrapper:
+    """What a run installs in place of a signal handler."""
+
+    def __init__(self, run: _Run, handler: _SignalHandler) -> None:
+        self._run = run
+        self.handler = handler
+
+    def __call__(self, signum: int, frame: FrameType | None) -> None:
+        """Call the handler; what it raises interrupts the run."""
+        self._run.on_signal(self.handler, signum, frame)
+
+
 class _Run:
     """One call of ``AsyncRunner.run``: its loop, its main task, its engine and the exception that interrupted it."""
 
@@ -109,6 +121,9 @@ class _Run:
         self.interruption: BaseException | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task[Any] | None = None
+        self._process = os.getpid()
+        # The signal handlers are back; a wrapper that is still called was kept by other code.
+        self._is_over = False
         # The loop has ended the main task and runs only to be closed.
         self._is_closing = False
         self._has_limit = False
@@ -127,23 +142,26 @@ class _Run:
         if threading.current_thread() is not threading.main_thread():
             yield
             return
-        wrapped: dict[int, tuple[_SignalHandler, _SignalHandler]] = {}
+        wrappers: dict[int, _SignalWrapper] = {}
         try:
             for signum in signal.valid_signals():
-                handler = signal.getsignal(signum)
+                installed = signal.getsignal(signum)
+                # A wrapper here is of an earlier run: other code took it then and has put it back since.
+                handler = installed.handler if isinstance(installed, _SignalWrapper) else installed
                 if callable(handler):
-                    wrapper = partial(self._on_signal, handler)
-                    wrapped[signum] = (handler, wrapper)
-                    signal.signal(signum, wrapper)
+                    wrappers[signum] = _SignalWrapper(self, handler)
+                    signal.signal(signum, wrappers[signum])
             yield
         finally:
-            self._put_back(wrapped)
+            self._put_back(wrappers)
+            self._is_over = True
 
-    def _put_back(self, wrapped: dict[int, tuple[_SignalHandler, _SignalHandler]]) -> None:
+    def _put_back(self, wrappers: dict[int, _SignalWrapper]) -> None:
         """Put each handler back where its wrapper is still installed."""
         while True:
             try:
-                for signum, (handler, wrapper) in wrapped.items():
+                for signum, wrapper in wrappers.items():
+                    handler = wrapper.handler
                     if signal.getsignal(signum) is wrapper:
                         signal.signal(signum, handler)
             except BaseException as error:  # noqa: BLE001 - `run` raises it
@@ -152,27 +170,35 @@ class _Run:
             else:
                 return
 
-    def _on_signal(self, handler: _SignalHandler, signum: int, frame: FrameType | None) -> None:
+    def on_signal(self, handler: _SignalHandler, signum: int, frame: FrameType | None) -> None:
         """Call the wrapped ``handler``, and interrupt the run with what it raises."""
         try:
             handler(signum, frame)
         except BaseException as error:
-            if isinstance(error, KeyboardInterrupt) and self.interruption is not None:
+            if self._is_over or os.getpid() != self._process:
+                # Nothing is left to interrupt, or it is in the parent of this process.
+                raise
+            is_cleaning_up = self.interruption is not None
+            self._interrupt(error)
+            if is_cleaning_up and isinstance(error, KeyboardInterrupt):
                 # As with ``asyncio.run``, Ctrl-C does not wait for a clean-up that has already begun.
                 raise
-            self._interrupt(error)
 
     def record(self, exception: BaseException) -> BaseException | None:
         """
         Keep the exception for ``run`` to raise, and return the one that it will not raise, if any.
 
-        The first exception counts, except that one that ends the process replaces one that does not.
+        The first exception counts, except that one that ends the process replaces one that does not. Of two that end
+        the process, the second changes nothing and is not returned.
         """
         earlier = self.interruption
-        if earlier is None or (isinstance(exception, _EXITS) and not isinstance(earlier, _EXITS)):
-            self.interruption = exception
-            return earlier
-        return exception if exception is not earlier else None
+        if isinstance(exception, _EXITS):
+            if isinstance(earlier, _EXITS):
+                return None
+        elif earlier is not None:
+            return exception if exception is not earlier else None
+        self.interruption = exception
+        return earlier
 
     def _interrupt(self, exception: BaseException) -> None:
         """
@@ -249,8 +275,9 @@ class _Run:
                         context=contextvars.copy_context(),
                     )
                 except BaseException as error:
-                    if self._task is None or not self._task.done():
-                        # It left the loop, not the coroutine.
+                    if not self._is_cut_short and (self._task is None or not self._task.done()):
+                        # It left the loop, not the coroutine. After the limit it is only asyncio's error for a loop
+                        # that was stopped.
                         self._interrupt(error)
                     raise
                 finally:
@@ -343,9 +370,10 @@ class AsyncRunner:
 
         What this means for a task with a time limit:
 
-        - The coroutine is interrupted at its next ``await``, not at once: until then its sync code goes on, and the
-          exception is never raised inside it, where it sees ``asyncio.CancelledError``. A task with long sync work
-          needs a hard time limit as well.
+        - The coroutine is interrupted at its next ``await``, not at once: until then its sync code goes on. It sees
+          ``asyncio.CancelledError``, not the exception. A task with long sync work needs a hard time limit as well.
+        - Only a Ctrl-C that comes while the coroutine already cleans up is raised inside it, at once. In rare cases
+          that breaks the clean-up, and `run` returns only at the limit.
         - A COMMIT already sent when the interruption comes may still take effect, without its ``after_commit``
           callbacks. A task that is retried after its time limit can therefore do its work twice.
 
