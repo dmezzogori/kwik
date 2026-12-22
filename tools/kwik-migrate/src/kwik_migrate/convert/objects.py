@@ -70,17 +70,17 @@ Doubt = Literal["class", "loads"]
 @dataclass(frozen=True)
 class LazyRead:
     """
-    A read of the ``relationship`` of an ``entity`` that does not have it; ``lazy`` says how it is loaded.
+    A read of a ``relationship`` that an object does not have; ``lazy`` says how it is loaded.
 
-    ``doubt`` says what is not proven: the class of the object, or that it lacks the relationship. The assignment of a
-    collection is one, because it reads the old one.
+    ``missing`` is what it would give, for each object that may be read. ``doubt`` says what is not proven: the class of
+    the object, or that it lacks the relationship. The assignment of a collection is a read, of the old one.
     """
 
     node: libcst.Attribute = field(compare=False)
-    entity: Entity
     relationship: str
     lazy: str
     doubt: Doubt | None
+    missing: tuple[Entity, ...]
 
 
 @dataclass(frozen=True)
@@ -531,18 +531,24 @@ class _Walker(CallReader):
             target = None if one.cls is None else self._models.target(one.cls, attribute)
             if target is None or len(one.via) == MAX_STEPS:
                 continue
-            below = one.loads.below(one.cls, attribute, self._reader.is_related)
-            if attribute in one.held:
-                below |= UNSEEN  # another object may have been assigned
-            name = f"{(one.cls or '').rpartition('.')[2]}.{attribute}"
-            inverse = self._models.inverse(one.cls or "", attribute)
-            back = None if inverse is None else (inverse, one)
-            given = Entity(target.cls, one.at, below, one.place, (*one.via, name), back)
+            given = self._related(one, attribute, target.cls)
             if target.is_many is not False:
                 found.add(Many(frozenset({given})))
             if not target.is_many:
                 found.add(given)
         return frozenset(found)
+
+    def _related(self, one: Entity, attribute: str, cls: str | None) -> Entity:
+        """Return the object of ``cls`` that a relationship of another one gives."""
+        is_related, is_first = self._reader.is_related, not one.via
+        below = one.loads.below(one.cls, attribute, is_related)
+        if attribute in one.held:
+            below |= UNSEEN  # another object may have been assigned
+        is_under = one.under == len(one.via) and one.loads.cover(one.cls, attribute, is_related)
+        via = (*one.via, f"{'alias' if one.is_alias and is_first else _last(one.cls)}.{attribute}")
+        inverse = self._models.inverse(one.cls or "", attribute)
+        back = None if inverse is None else (inverse, one)
+        return Entity(cls, one.at, below, one.place, via, one.under + is_under, back, one.is_alias)
 
     def _read(self, node: libcst.Attribute, objects: Sequence[Entity], method: str | None = None) -> None:
         """Note the read of an attribute that an object does not have, unless a read before it is noted for the same."""
@@ -590,8 +596,8 @@ class _Walker(CallReader):
             one.loads.is_open or len(left) < len(objects) or lazy not in PROVEN or self._may_be_none(one, attribute)
         )
         doubt: Doubt | None = "class" if one.cls is None else "loads" if is_doubtful else None
-        name = f"{(one.cls or '').rpartition('.')[2]}.{attribute}"
-        return LazyRead(node, one, name, lazy, doubt)
+        missing = tuple(self._related(one, attribute, None) for one, _ in left)
+        return LazyRead(node, f"{_last(one.cls)}.{attribute}", lazy, doubt, missing)
 
     def _may_be_none(self, one: Entity, attribute: str) -> bool:
         """Tell whether a relationship of an object made here may be None for want of a key, which takes no query."""
@@ -606,6 +612,10 @@ class _Walker(CallReader):
         if lazy is None and one.stage == "made" and self._models.target(one.cls, attribute) is not None:
             return WITH_QUERY
         return lazy
+
+
+def _last(name: str | None) -> str:
+    return (name or "").rpartition(".")[2]
 
 
 def _captured(pattern: libcst.CSTNode) -> list[libcst.Name]:

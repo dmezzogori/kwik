@@ -19,6 +19,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.contexts import WITH_SYNC_SESSION
 from kwik_migrate.convert.fixpoint import nearest
+from kwik_migrate.convert.loading import DELETED
 from kwik_migrate.convert.models import DYNAMIC, RAISE
 from kwik_migrate.convert.objects import WITH_QUERY, LazyRead, ObjectReader, StaleRead
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.config import Config
+    from kwik_migrate.convert.loaded import Entity
     from kwik_migrate.convert.manifest import Symbol
     from kwik_migrate.convert.session_calls import SessionCall
     from kwik_migrate.convert.sites import Site
@@ -62,20 +64,21 @@ CLASS_UNKNOWN = (
     "`{}` may read a relationship that is not loaded: some model has one of that name, and the class of the object "
     "from line {} is not known"
 )
-LOAD_WITH = "load it with the object: `{}` in {}"
-LOAD_BEFORE = 'load it before, by its name: `await session.refresh(..., ["{}"])`'
+LOAD_WITH = "load it with the object: {}"
+UNDER = "`.{}`, after the option that loads `{}`"
+OF_ALIAS = "{}, where `alias` is the `aliased(...)` that the statement selects,"
+IN_OPTIONS = "the options of the statement or of `get`"
+LOAD_BEFORE = "load it before, by its name: `{}`"
+LOAD_BEFORE_DELETED = "load it before the object is deleted, by its name: `{}`"
+REFRESH = 'await session.refresh({}, ["{}"])'
 CHECK_LOADED = "check that what loads the object loads `{}` with it"
 QUERY_APART = "read the related objects with a `select(...)` of their own"
-IN_OPTIONS = "the options of the statement or of `get`"
 
 STALE = "`{}` is read after `{}` on line {}, which may {}: an async session cannot load it on access"
 EXPIRED = "have removed its value"
 FLUSHED = "leave the value that the database made there"
-REFRESH = (
-    'load it again before it is read, as with `await session.refresh(..., ["{}"])`, '
-    "or keep the value in a variable from before"
-)
-REFRESH_FLUSHED = 'load it after the flush, as with `await session.refresh(..., ["{}"])`'
+LOAD_AGAIN = "load it again before it is read, as with `{}`, or keep the value in a variable from before"
+LOAD_FLUSHED = "load it after the flush, as with `{}`"
 
 MAX_SHOWN = 60
 """How much of an expression a message shows."""
@@ -233,27 +236,38 @@ class _Rules:
                 yield (self._lazy_entry if isinstance(read, LazyRead) else self._stale_entry)(info.module, read)
 
     def _stale_entry(self, module: str, read: StaleRead) -> Entry:
-        effect, fix = (FLUSHED, REFRESH_FLUSHED) if read.cause.is_flush else (EXPIRED, REFRESH)
+        effect, fix = (FLUSHED, LOAD_FLUSHED) if read.cause.is_flush else (EXPIRED, LOAD_AGAIN)
         message = STALE.format(self._shown(module, read.node), read.cause.code, read.cause.line, effect)
-        line, attribute = self._line(module, read.node.attr), read.node.attr.value
-        return self._entry("CV037", module, line, message, fix.format(attribute))
+        line = self._line(module, read.node.attr)
+        return self._entry("CV037", module, line, message, fix.format(self._refresh(module, read.node)))
+
+    def _refresh(self, module: str, node: libcst.Attribute) -> str:
+        """Return the call that loads an attribute, without the object where that has no name."""
+        holder = self._shown(module, node.value) if isinstance(node.value, libcst.Name) else "..."
+        return REFRESH.format(holder, node.attr.value)
 
     def _lazy_entry(self, module: str, read: LazyRead) -> Entry:
         text, attribute = self._shown(module, read.node), read.node.attr.value
+        lines = " or ".join(map(str, sorted({one.at[0] for one in read.missing})))
         if read.doubt == "class":
-            message, fix = CLASS_UNKNOWN.format(text, read.entity.at[0]), CHECK_LOADED.format(attribute)
+            message, fix = CLASS_UNKNOWN.format(text, lines), CHECK_LOADED.format(attribute)
         else:
-            action = READS.format(text, read.relationship)
             template = WITHOUT if read.doubt is None else UNCERTAIN
-            message = template.format(action, HOW_LOADED.get(read.lazy, LAZY), read.entity.at[0])
-            option = ".".join(f"selectinload({step})" for step in (*read.entity.via, read.relationship))
-            fix = LOAD_WITH.format(option, read.entity.place or IN_OPTIONS)
-            if read.lazy == DYNAMIC:
-                fix = QUERY_APART
-            elif read.entity.place is None:
-                fix = LOAD_BEFORE.format(attribute)
+            message = template.format(READS.format(text, read.relationship), HOW_LOADED.get(read.lazy, LAZY), lines)
+            fix = QUERY_APART if read.lazy == DYNAMIC else self._load(module, read)
         code = "CV045" if read.doubt is None else "CV038"
         return self._entry(code, module, self._line(module, read.node.attr), message, fix)
+
+    def _load(self, module: str, read: LazyRead) -> str:
+        """Return what loads a relationship: the options of each object that has some, or else a refresh by name."""
+        places = {one.place for one in read.missing}
+        if DELETED in places:
+            return LOAD_BEFORE_DELETED.format(REFRESH.format("...", read.node.attr.value))
+        if None in places:
+            return LOAD_BEFORE.format(self._refresh(module, read.node))
+        # Of the statements of one line, that with the most options says after which one the others go.
+        objects = {one.at: one for one in sorted(read.missing, key=lambda one: one.under)}
+        return LOAD_WITH.format(" and ".join(dict.fromkeys(map(_options_of, (objects[at] for at in sorted(objects))))))
 
     # -- legacy queries ----------------------------------------------------------------------------------------
 
@@ -390,6 +404,17 @@ class _Rules:
             return "only tasks of Celery that stay sync lead to it", fix
         root = f"{ADD_ROOT}: {NOTHING_TO_DO}" if has_own else f"{ADD_ROOT}, or {OWN_SESSION.partition(':')[0]}"
         return "nothing in sight runs it in the event loop", root
+
+
+def _options_of(missing: Entity) -> str:
+    """Return the loader options that load an object that is missing, and where they go."""
+    text = ".".join(f"selectinload({step})" for step in missing.via[missing.under :])
+    text = UNDER.format(text, missing.via[missing.under - 1]) if missing.under else f"`{text}`"
+    if missing.is_alias:
+        text = OF_ALIAS.format(text)
+    elif missing.under:
+        text = f"{text},"
+    return f"{text} in {missing.place or IN_OPTIONS}"
 
 
 def _at[Node: libcst.CSTNode](site: Site[libcst.Call], node: Node) -> Site[Node]:

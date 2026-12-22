@@ -197,13 +197,22 @@ CRUD_MODELS = {
 }
 """The model of each CRUD class of kwik."""
 
-CRUD_READS = frozenset(
-    {
-        *("get_by_email", "get_by_name", "authenticate"),
-        *("change_password", "reset_password", "admin_reset_password"),
-    }
-)
-"""The methods of these classes, besides those of ``AutoCRUD``, that load an object of the model and return it."""
+CRUD_READS = {
+    **dict.fromkeys(("get_by_email", "get_by_name", "authenticate")),
+    **dict.fromkeys(("change_password", "reset_password", "admin_reset_password")),
+    **dict.fromkeys(("get_users_with", "get_users_without"), "kwik.models.user.User"),
+    **dict.fromkeys(("get_roles", "get_roles_assigned_to", "get_roles_assignable_to"), "kwik.models.user.Role"),
+    **dict.fromkeys(
+        ("get_permissions", "get_permissions_assigned_to", "get_permissions_assignable_to"),
+        "kwik.models.user.Permission",
+    ),
+}
+"""
+The methods of these classes, besides those of ``AutoCRUD``, that load objects and return them.
+
+Without a class they give one object of the model, else a list of objects of that class. Not all of them apply the
+``select_options`` of the class.
+"""
 
 KWIK_RELATIONSHIPS = {
     ("kwik.models.user.User", "roles"): ("kwik.models.user.Role", True),

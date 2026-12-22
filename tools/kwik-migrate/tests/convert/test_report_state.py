@@ -615,6 +615,7 @@ MODELS = (
     "    parts: Mapped[list['Part']] = relationship(back_populates='volume')\n"
     "    tags: Mapped[list['Tag']] = relationship(back_populates='volumes')\n    extra = relationship(made())\n"
     "class Part(Base):\n    volume: Mapped[Volume] = relationship(back_populates='parts')\n"
+    "    next: Mapped['Part'] = relationship()\n    label: Mapped[Label] = relationship()\n"
     "class Tag(Base):\n    volumes: Mapped[list[Volume]] = relationship(back_populates='tags')\n"
     "class Case(Base):\n    label: Mapped[Label] = relationship()\n"
     "    card: Mapped['Card'] = relationship(back_populates='case')\n"
@@ -626,7 +627,7 @@ MODELS = (
     + "".join(f"    to{i}: Mapped['Link'] = relationship()\n" for i in range(9))
 )
 CRUD = (
-    "from kwik.crud import AutoCRUD, UserCtx\nfrom sqlalchemy.orm import selectinload\n"
+    "from kwik.crud import AutoCRUD, UserCtx\nfrom sqlalchemy.orm import joinedload, selectinload\n"
     "from app.models import Book, Shelf\n"
     "from sqlalchemy import select\n"
     "class BooksCRUD(AutoCRUD[UserCtx, Book, BaseModel, BaseModel, int]):\n"
@@ -637,6 +638,7 @@ CRUD = (
     "    def get_cached(self) -> Book: ...\n"
     "class LoadedCRUD(BooksCRUD):\n    select_options = (selectinload(Book.shelf),)\n"
     "class PlainCRUD(LoadedCRUD):\n    select_options = made()\n"
+    "class DeepCRUD(BooksCRUD):\n    select_options = (joinedload(Book.shelf),)\ndeep = DeepCRUD()\n"
     "books = BooksCRUD()\nloaded = LoadedCRUD()\nplain = PlainCRUD()\n"
     "@router.get('/all')\ndef use_all(ctx: UserCtx):\n    books.get_titled(title='x', context=ctx)\n"
     "    books.get_with_shelf(context=ctx)\n"
@@ -645,7 +647,7 @@ OBJECTS = (
     "from sqlalchemy import insert, select, text\nfrom sqlalchemy.orm import (\n"
     "    aliased, contains_eager, defaultload,\n"
     "    immediateload, joinedload, load_only, selectinload, subqueryload, Load\n)\n"
-    "from app.crud import books, loaded, plain\n"
+    "from app.crud import books, deep, loaded, plain\n"
     "from app.models import Book, Card, Case, Label, Link, Node, Novel, Shelf, Tale, Volume\n"
 )
 ROUTE = f"{GET}def route(session: Session, ctx: Context, flag: bool, given, stmt):\n    "
@@ -1385,9 +1387,100 @@ def test_messages_on_a_lazy_relationship(tmp_path: Path) -> None:
     )
     assert query.fix == "read the related objects with a `select(...)` of their own"
     assert nested.fix == (
-        "load it with the object: `selectinload(Book.shelf).selectinload(Shelf.label)` "
+        "load it with the object: `.selectinload(Shelf.label)`, after the option that loads `Book.shelf`, "
         "in the options of the statement or of `get`"
     )
+
+
+IN = "in the options of the statement or of `get`"
+UNDER = "`.{}`, after the option that loads `{}`, {}"
+
+
+@pytest.mark.parametrize(
+    ("body", "fix"),
+    [
+        # An option for the first relationship, whose way of loading a second one would contradict.
+        *(
+            (
+                f"book = session.scalar(select(Book).options({option}))\nreturn book.shelf.label  # CV045",
+                UNDER.format("selectinload(Shelf.label)", "Book.shelf", IN),
+            )
+            for option in ("joinedload(Book.shelf)", "contains_eager(Book.shelf).joinedload(Shelf.books)")
+        ),
+        (
+            (
+                "row = session.scalar(select(Volume).options(subqueryload(Volume.parts)))\n"
+                "return [part.next.label for part in row.parts]  # CV045 CV045"
+            ),
+            UNDER.format("selectinload(Part.next).selectinload(Part.label)", "Volume.parts", IN),
+        ),
+        (
+            "return deep.get(entity_id=1, context=ctx).shelf.label  # CV045",
+            UNDER.format("selectinload(Shelf.label)", "Book.shelf", "in the `select_options` of `DeepCRUD`"),
+        ),
+        (
+            (
+                "stmt = select(Book)\nif flag:\n    stmt = stmt.options(joinedload(Book.shelf))\n"
+                "return session.scalar(stmt).shelf.label  # CV038 CV045"
+            ),
+            UNDER.format("selectinload(Shelf.label)", "Book.shelf", IN),
+        ),
+        (
+            "return session.get(Book, 1).shelf.label  # CV045 CV045",
+            f"`selectinload(Book.shelf).selectinload(Shelf.label)` {IN}",
+        ),
+        # What leads back to an object is that object.
+        (
+            (
+                "row = session.get(Volume, 1, options=[selectinload(Volume.parts)])\n"
+                "return [part.volume.label for part in row.parts]  # CV045"
+            ),
+            f"`selectinload(Volume.label)` {IN}",
+        ),
+        # An alias has relationships of its own.
+        *(
+            (
+                f"book = aliased(Book)\nreturn session.scalar(select({alias}){options}).{read}  # CV045",
+                f"{code}, where `alias` is the `aliased(...)` that the statement selects, {IN}",
+            )
+            for alias, options, read, code in (
+                ("book", "", "shelf", "`selectinload(alias.shelf)`"),
+                ("aliased(Book)", "", "shelf", "`selectinload(alias.shelf)`"),
+                (
+                    *("book", ".options(joinedload(book.shelf))", "shelf.label"),
+                    "`.selectinload(Shelf.label)`, after the option that loads `alias.shelf`",
+                ),
+            )
+        ),
+        # Two objects, each with the options of its own.
+        (
+            (
+                "one = session.get(Book, 1)\nbook = one if flag else books.get(entity_id=1, context=ctx)\n"
+                "return book.shelf  # CV045"
+            ),
+            f"`selectinload(Book.shelf)` {IN} and `selectinload(Book.shelf)` in the `select_options` of `BooksCRUD`",
+        ),
+        (
+            "return books.delete(entity_id=1, context=ctx).shelf  # CV045",
+            "`selectinload(Book.shelf)` in the `select_options` of `BooksCRUD`",
+        ),
+    ],
+)
+def test_options_that_load_a_relationship(tmp_path: Path, body: str, fix: str) -> None:
+    """The entry says which option to add, and after which one when some of them are there."""
+    assert f"load it with the object: {fix}" in [entry.fix for entry in check_body(tmp_path, body)]
+
+
+def test_lines_of_several_objects(tmp_path: Path) -> None:
+    """A read of one of two objects names the lines of both."""
+    first = OBJECTS.count("\n") + HEADER.count("\n") + ROUTE.count("\n") + 1
+    source = (
+        "one = session.get(Book, 1)\ntwo = session.get(Book, 2)\nthree = session.scalar(select(Book))\n"
+        "made((two if flag else one).shelf)  # CV045\nreturn (one or three).other  # CV045"
+    )
+    both, known = check_body(tmp_path, source)
+    assert both.message.endswith(f"the object from line {first} or {first + 1} does not have it")
+    assert known.message.endswith(f"the object from line {first} or {first + 2} does not have it")
 
 
 def test_messages_on_objects_that_no_query_gives(tmp_path: Path) -> None:
@@ -1403,13 +1496,13 @@ def test_messages_on_objects_that_no_query_gives(tmp_path: Path) -> None:
         "`book.labels` reads `Book.labels`, which only a query loads, and an async session sends none on access: "
         f"the object from line {first} does not have it"
     )
-    assert eager.fix == 'load it before, by its name: `await session.refresh(..., ["labels"])`'
+    assert eager.fix == 'load it before, by its name: `await session.refresh(book, ["labels"])`'
     assert assigned.message == (
         "`session.get(Shelf, 1).books` reads `Shelf.books`, which loads lazily, which an async session cannot do: "
         f"the object from line {first + 4} does not have it"
     )
     assert expired.fix == (
-        'load it again before it is read, as with `await session.refresh(..., ["shelf"])`, '
+        'load it again before it is read, as with `await session.refresh(book, ["shelf"])`, '
         "or keep the value in a variable from before"
     )
     assert expired.message == (
@@ -1421,7 +1514,7 @@ def test_messages_on_objects_that_no_query_gives(tmp_path: Path) -> None:
         f"`book.size` is read after `session.flush()` on line {first + 10}, which may leave the value that the "
         "database made there: an async session cannot load it on access"
     )
-    assert flushed.fix == 'load it after the flush, as with `await session.refresh(..., ["size"])`'
+    assert flushed.fix == 'load it after the flush, as with `await session.refresh(book, ["size"])`'
 
 
 KWIK_MODELS = "from kwik.crud import crud_roles\nfrom kwik.models import ApiKey, Permission, Role, User\n"
@@ -1444,6 +1537,10 @@ KWIK_MODELS = "from kwik.crud import crud_roles\nfrom kwik.models import ApiKey,
         "return crud_users.get_by_email(email='x', context=ctx).roles  # CV045",
         "return crud_roles.get_by_name(name='x', context=ctx).users  # CV045",
         "return crud_users.get_multi(context=ctx)[1][0].roles  # CV045",
+        "return crud_users.delete(entity_id=1, context=ctx).roles  # CV045",
+        "return crud_users.get_roles(user=given, context=ctx)[0].permissions  # CV045",
+        "return [user.roles for user in crud_roles.get_users_with(role=given, context=ctx)]  # CV045",
+        "return crud_users.get_permissions(user=given, context=ctx)[0].roles  # CV045",
         "return crud_users.is_active(given).roles",
     ],
 )
@@ -1454,9 +1551,12 @@ def test_relationships_of_the_models_of_kwik(tmp_path: Path, body: str) -> None:
 
 def test_messages_on_the_relationships_of_kwik(tmp_path: Path) -> None:
     """The entry says that the read raises, and how to load what it reads."""
-    source = "made(session.get(User, 1).roles)  # CV045\nmade(crud_users.get(entity_id=1, context=ctx).roles)  # CV045"
+    source = (
+        "made(session.get(User, 1).roles)  # CV045\nmade(crud_users.get(entity_id=1, context=ctx).roles)  # CV045\n"
+        "user = crud_users.delete(entity_id=1, context=ctx)\nmade(user.roles)  # CV045"
+    )
     first = OBJECTS.count("\n") + HEADER.count("\n") + ROUTE.count("\n") + KWIK_MODELS.count("\n") + 1
-    loaded, crud = check_body(tmp_path, source, before=KWIK_MODELS)
+    loaded, crud, deleted = check_body(tmp_path, source, before=KWIK_MODELS)
     assert loaded.message == (
         '`session.get(User, 1).roles` reads `User.roles`, which is `lazy="raise"` in 2.0, so the read raises: '
         f"the object from line {first} does not have it"
@@ -1465,6 +1565,7 @@ def test_messages_on_the_relationships_of_kwik(tmp_path: Path) -> None:
         "load it with the object: `selectinload(User.roles)` in the options of the statement or of `get`"
     )
     assert crud.fix == 'load it before, by its name: `await session.refresh(..., ["roles"])`'
+    assert deleted.fix == ('load it before the object is deleted, by its name: `await session.refresh(..., ["roles"])`')
     assert (loaded.severity, loaded.family) == ("edit", "prepare")
 
 
@@ -1853,7 +1954,7 @@ def test_model_of_a_crud_class(tmp_path: Path, crud: str, body: str) -> None:
 
 
 STORE = (
-    "from kwik.crud import AutoCRUD, UserCtx\nfrom kwik.models import Base\nfrom sqlalchemy import select\n"
+    "from kwik.crud import AutoCRUD, UserCtx\nfrom kwik.models import Base, User\nfrom sqlalchemy import select\n"
     "from sqlalchemy.orm import joinedload, selectinload\nfrom app.crud import books\n"
     "from app.models import Book, Shelf, Volume\n"
     "def with_books():\n    return select(Shelf).options(joinedload(Shelf.books))\n"
@@ -1867,6 +1968,7 @@ STORE = (
     "        return super().get_if_exist(entity_id=entity_id, context=context)\n"
     "    def get_loose(self, context: UserCtx) -> M:\n        return context.session.scalar(context.stmt)\n"
     "    def newest(self, context: UserCtx):\n        return context.session.scalar(self._ordered())\n"
+    "    def get_user(self, context: UserCtx):\n        return context.session.scalar(select(User))\n"
     "    def _ordered(self):\n        return select(self.model).options(*self.select_options).order_by(self.model.id)\n"
     "class Shelves(AutoCRUD[UserCtx, Shelf, BaseModel, BaseModel, int]):\n"
     "    def _select(self):\n        return select(Shelf).options(selectinload(Shelf.books))\n"
@@ -1895,6 +1997,7 @@ STORE = (
     "    def count(self, context: UserCtx) -> int:\n        return context.session.scalar(select(Shelf.id))\n"
     "class Bare(Top[Book]): ...\n"
     "class Eager(Top[Book]):\n    select_options = (selectinload(Book.shelf),)\n"
+    "    def get_eager(self, context: UserCtx):\n        return context.session.scalar(select(self.model))\n"
     "class Older(Eager):\n    def get(self, *, entity_id, context: UserCtx):\n"
     "        return super().get(entity_id=entity_id, context=context)\n"
     "shelves = Shelves()\nbare = Bare()\neager = Eager()\nolder = Older()\n"
@@ -1909,6 +2012,7 @@ USES = "from app.store import eager, older, bare, shelves\n" + "".join(
                 for name in ("put", "count", "get_ids", "get_again", "rows", "book_of", "get_extra")
             ),
             *("bare.get_or_404(1, ctx)", "bare.get_loose(ctx)", "eager.newest(ctx)"),
+            *("bare.get_user(ctx)", "eager.get_eager(ctx)"),
             *("shelves.create(obj_in=1, context=ctx)", "shelves.update(entity_id=1, obj_in=1, context=ctx)"),
             "older.get(entity_id=1, context=ctx)",
             "eager.get_if_exist(entity_id=1, context=ctx)",
@@ -1969,17 +2073,27 @@ def test_message_on_what_a_method_loads(tmp_path: Path) -> None:
     """The entry names the model that is loaded, and where its options are."""
     body = (
         "made(shelves.get_full(ctx)[0].label)  # CV045\nmade(bare.get_or_404(1, ctx).shelf)  # CV045\n"
-        "made(shelves.put(ctx).books)  # CV045\nmade(shelves.get_raw(ctx).label)  # CV038"
+        "made(shelves.put(ctx).books)  # CV045\nmade(shelves.get_raw(ctx).label)  # CV038\n"
+        "made(bare.newest(ctx).shelf)  # CV045\nmade(bare.get_user(ctx).roles)  # CV045\n"
+        "made(older.get_eager(ctx).other)  # CV045"
     )
-    source = f"{OBJECTS}from app.store import bare, shelves\n{ROUTE}{indent(body, '    ').strip()}\n"
+    source = f"{OBJECTS}from app.store import bare, older, shelves\n{ROUTE}{indent(body, '    ').strip()}\n"
     files = {"models": MODELS, "crud": CRUD, "store": STORE, "uses": USES}
-    statement, options, new, unseen, _ = check(tmp_path, source, **files)
+    statement, options, new, unseen, shared, fixed, inherited, _ = check(tmp_path, source, **files)
     load = "load it with the object: `selectinload({})` in {}"
     assert statement.fix == load.format("Shelf.label", "the statement of `app.store.Shelves.get_full`")
     assert options.fix == load.format("Book.shelf", "the `select_options` of `Bare`")
     assert new.fix == 'load it before, by its name: `await session.refresh(..., ["books"])`'
     assert unseen.fix == load.format("Shelf.label", "the statement of `app.store.Shelves.get_raw`")
     assert "`Shelf.label`" in unseen.message
+    # The statement of a base that other classes use too cannot name the model of one of them.
+    assert shared.fix == load.format(
+        "Book.shelf",
+        "the `select_options` of `Bare`, unless they have it, which the statement of `app.store.Top.newest` "
+        "has to apply: `.options(*self.select_options)`",
+    )
+    assert fixed.fix == load.format("User.roles", "the statement of `app.store.Top.get_user`")
+    assert inherited.fix == load.format("Book.other", "the statement of `app.store.Eager.get_eager`")
 
 
 # -- a project with all of it ----------------------------------------------------------------------------------

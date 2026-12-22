@@ -85,8 +85,15 @@ OTHER_OPTIONS = frozenset(
 SESSION_GETS = frozenset({"get", "get_one"})
 SESSION_COLUMNS = frozenset({"scalars", "stream_scalars"})
 SESSION_ROWS = frozenset({"execute", "stream"})
-CRUD_ONE = frozenset({"get", "get_if_exist", "create", "create_if_not_exist", "update"})
+CRUD_DELETE = "delete"
+CRUD_ONE = frozenset({"get", "get_if_exist", "create", "create_if_not_exist", "update", CRUD_DELETE})
 CRUD_MANY = "get_multi"
+DELETED = "deleted"
+"""The place of an object that is not in its session any more, so that only what came before could load something."""
+SHARED = (
+    "the `select_options` of `{}`, unless they have it, which the statement of `{}` has to apply: "
+    "`.options(*self.select_options)`"
+)
 
 WITHOUT_LOADING = frozenset({"append", "add", "extend", "add_all", "remove"})
 """The methods of a relationship with ``lazy="dynamic"`` that send no query."""
@@ -294,7 +301,9 @@ class CallReader(ABC):
     def _objects(self, models: Values, loads: Loads, node: libcst.Call, place: str | None = "") -> Values:
         """Return an object of each of some models."""
         at = self._at(node)
-        return frozenset(Entity(model.cls, at, loads, place) for model in models if isinstance(model, Model))
+        return frozenset(
+            Entity(model.cls, at, loads, place, is_alias=model.is_alias) for model in models if isinstance(model, Model)
+        )
 
     def _each_statement(
         self,
@@ -403,8 +412,15 @@ class CallReader(ABC):
         if method not in {*CRUD_ONE, CRUD_MANY} and not (is_of_kwik and method in names.CRUD_READS):
             return None
         # Where it is not that of kwik, a base that is not known may have a method of that name.
-        place = f"the `{SELECT_OPTIONS}` of `{cls.rpartition('.')[2]}`" if cls in symbols.classes else None
         loads = self._select_options(cls) if is_of_kwik else UNSEEN
+        if method in names.CRUD_READS:
+            model, place = names.CRUD_READS[method], None
+            loads = Loads(is_open=loads != Loads() and model is None)
+            one = self._objects(frozenset({Model(model or self._models.model_of(cls))}), loads, node, place)
+            return one if model is None else many(one)
+        place = DELETED if method == CRUD_DELETE else None
+        if cls in symbols.classes:
+            place = f"the `{SELECT_OPTIONS}` of `{cls.rpartition('.')[2]}`"
         one = self._objects(frozenset({Model(self._models.model_of(cls))}), loads, node, place)
         return fixed((NOTHING, many(one))) if method == CRUD_MANY else one
 
@@ -417,6 +433,9 @@ class CallReader(ABC):
         """
         info, at, place = self._symbols.functions[method], self._at(node), f"the statement of `{method}`"
         declared, model = self._models.declared(info), self._models.model_of(cls)
+        # A statement of a base for several models cannot name one of them in its options.
+        is_shared = model is not None and self._models.model_of(method.rpartition(".")[0]) != model
+        shared = SHARED.format(cls.rpartition(".")[2], method)
         if declared is not None and (model is None or not self._symbols.is_subclass(model, declared.cls or "")):
             model = declared.cls
         made = self._reader.given_by(method, self._depth, cls)
@@ -425,12 +444,14 @@ class CallReader(ABC):
         if not given and declared is not None and declared.cls not in parameters:
             one = self._objects(frozenset({Model(model)}), UNSEEN, node)
             given = many(one) if declared.is_many else one
-        return change(
-            given,
-            lambda one: replace(
-                one, cls=one.cls if one.cls or one.via else model, at=at, place=place if one.place == "" else one.place
-            ),
-        )
+
+        def called(one: Entity) -> Entity:
+            cls = one.cls if one.cls or one.via else model
+            root = one.via[0].partition(".")[0] if one.via else (cls or "").rpartition(".")[2]
+            where = shared if is_shared and root == (model or "").rpartition(".")[2] else place
+            return replace(one, cls=cls, at=at, place=where if one.place == "" else one.place)
+
+        return change(given, called)
 
     def _select_options(self, cls: str) -> Loads:
         value = self._models.value_of(cls, SELECT_OPTIONS)
@@ -448,7 +469,7 @@ class CallReader(ABC):
                 return frozenset({Statement(None)})
             return frozenset({Statement(tuple(self._model(arg.value, given) for arg in node.args))})
         if last == ALIASED:
-            return self._model(argument(node, 0, "element"), given)
+            return frozenset(Model(one.cls, is_alias=True) for one in self._model(argument(node, 0, "element"), given))
         if last in WRITES | WITHOUT_OBJECTS:
             return frozenset({Statement(())})
         if last in LOADERS | NOT_LOADING | REFUSING | OTHER_OPTIONS:

@@ -81,9 +81,10 @@ class Option:
 
 @dataclass(frozen=True)
 class Model:
-    """A class that is loaded; None when nothing says which."""
+    """A class that is loaded, None when nothing says which; or an alias of it."""
 
     cls: str | None
+    is_alias: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,9 +109,9 @@ class Entity:
 
     ``at`` is the line and column where the function gets it. ``place`` says where its loader options are, empty for
     those of a statement or ``get``, None when there are none. ``via`` has the relationships that lead to it from the
-    object that the query names, and ``back`` the one that leads back to an object which the session has, with that
-    object. ``held`` has the attributes that got a value since, by an assignment or a ``refresh`` that names them, and
-    ``expired`` is what removed all values since.
+    object that the query names, as loader options name them, of which options load the first ``under``. ``back`` is
+    the one that leads back to an object which the session has, with that object. ``held`` has the attributes that got a
+    value since, by an assignment or a ``refresh`` that names them, and ``expired`` is what removed all values since.
 
     One that the function makes is ``new`` until a flush has ``made`` its row: it has what it was given then, and none
     of the relationships that a query loads with an object. ``computed`` are the attributes that it was given as SQL.
@@ -121,7 +122,9 @@ class Entity:
     loads: Loads = field(default_factory=Loads)
     place: str | None = ""
     via: tuple[str, ...] = ()
+    under: int = 0
     back: tuple[str, Entity] | None = None
+    is_alias: bool = False
     held: frozenset[str] = NAMES
     expired: Cause | None = None
     stage: Literal["new", "made", "loaded"] = "loaded"
