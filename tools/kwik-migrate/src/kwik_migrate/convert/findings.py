@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import libcst
+from libcst import matchers
 from libcst.metadata import PositionProvider
 
 from kwik_migrate.convert.codes import entry
@@ -13,6 +14,8 @@ from kwik_migrate.convert.uses import code_of
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
+
+    from libcst.metadata import MetadataWrapper
 
     from kwik_migrate.convert.analysis import Blocked
     from kwik_migrate.convert.fixpoint import Facts, Stay
@@ -132,6 +135,8 @@ AWAIT_BELOW = "make `{}` an `async def` wrapper that awaits it, chosen with `ins
 UNFIT = "give it another name, or make it a coroutine"
 SPLIT_FACTORY = "make a sync one of its own for the code that stays sync"
 BRIDGE = "run the coroutine through `kwik.bridge`, or keep a sync version of what it needs"
+HIDING = "`from {} import *` may give another value to {}: what they are below it is not known, and not converted"
+NAME_THEM = "import by name what is used of `{}`, or put each star import that gives its names above the other imports"
 FOLLOW = "check by hand what it runs, or add that function to `async_roots`"
 RUN_AS_TASK = (
     "Celery does not await it: give it a function that returns `runner.run({}, ...)` in its place, with"
@@ -296,6 +301,17 @@ class Findings:
             message += "it" if item.member == item.function else f"`{item.member}`, of its family,"
             yield self._at_function("CV031", item.function, f"{message} is a generator or a property", UNFIT)
 
+    def hidden(self) -> Iterator[Entry]:
+        """Yield an entry for each star import that may hide names which the conversion looks for."""
+        for star in self._facts.symbols.hiding_stars():
+            texts = [f"{_names(hidden)} in `{module}`" for module, hidden in star.hidden[:MANY]]
+            rest = len(star.hidden) - MANY
+            where = listed([*texts, *([f"names of {rest} more modules"] if rest > 0 else [])])
+            line = _line_of_star(self._facts.symbols.index.modules[star.module].wrapper, star.library)
+            yield self._entry(
+                "CV011", star.module, line, HIDING.format(star.library, where), NAME_THEM.format(star.library)
+            )
+
     def unfollowed(self) -> Iterator[Entry]:
         """
         Yield an entry for each registration that did not lead to a function.
@@ -319,6 +335,17 @@ def is_in_main(site: CallSite, symbols: SymbolIndex) -> bool:
             if span.start.line <= site.line <= span.end.line:
                 return True
     return False
+
+
+def _line_of_star(wrapper: MetadataWrapper, library: str) -> int:
+    """Return the line of ``from library import *``."""
+    places = wrapper.resolve(PositionProvider)
+    [*found] = (
+        node
+        for node in matchers.findall(wrapper.module, matchers.ImportFrom(names=matchers.ImportStar()))
+        if isinstance(node, libcst.ImportFrom) and node.module is not None and code_of(node.module) == library
+    )
+    return places[found[0]].start.line if found else 1
 
 
 def _is_main_test(test: libcst.BaseExpression) -> bool:

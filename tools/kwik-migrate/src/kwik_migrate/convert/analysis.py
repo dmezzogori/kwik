@@ -1409,7 +1409,7 @@ class _Outcome:
             replace(item, entry=made.get(_keys(key)[0]) if item.cause is None else None)
             for item, key in self.blocked.values()
         ]
-        others = (*report.unfollowed(), *report.missing_parameters(), *report.unfit())
+        others = (*report.unfollowed(), *report.missing_parameters(), *report.unfit(), *report.hidden())
         return tuple(sorted(blocked, key=_place)), tuple(sorted({*made.values(), *others}))
 
     def _behind(self, method: str, items: list[Blocked]) -> tuple[list[str], list[Blocked]]:

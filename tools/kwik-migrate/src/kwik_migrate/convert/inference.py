@@ -24,6 +24,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.imports import CONFTEST, is_test_module
+from kwik_migrate.convert.libraries import names_given_by
 from kwik_migrate.convert.scopes import (
     LOCALS,
     Assigned,
@@ -138,6 +139,19 @@ class Parameter:
     type: str | None
     has_default: bool
     fixture: str | None = None
+
+
+@dataclass(frozen=True)
+class HidingStar:
+    """
+    ``from library import *`` in ``module``, of a library of which it is not known what it gives.
+
+    ``hidden`` has the names that may be another thing below it, by the module that imports or defines them.
+    """
+
+    module: str
+    library: str
+    hidden: tuple[tuple[str, tuple[str, ...]], ...]
 
 
 @dataclass(frozen=True)
@@ -898,7 +912,7 @@ class Inference:
         """Return the names a module offers to a star import, without those of its own star imports."""
         scope = None if path is None else self.module_scopes.get(path)
         if scope is None:
-            return self._manifest_modules.get(path or "", set())
+            return self._manifest_modules.get(path or "") or set(names_given_by(path or "") or ())
         listed = self.listed(scope)
         return set(scope.bindings) if listed is None else listed
 
@@ -919,11 +933,48 @@ class Inference:
     def _is_open(self, path: str | None) -> bool:
         """Tell whether ``from path import *`` may bind names that are not known."""
         if path not in self._open:
-            self._open[path] = any(
-                module is None or (module not in self.module_scopes and module not in self._manifest_modules)
-                for module in self._reached_by_stars(path)
-            )
+            self._open[path] = any(map(self._is_unknown, self._reached_by_stars(path)))
         return self._open[path]
+
+    def _is_unknown(self, module: str | None) -> bool:
+        """Tell whether it is not known which names a module gives to a star import."""
+        is_known = module in self.module_scopes or module in self._manifest_modules
+        return module is None or not (is_known or names_given_by(module) is not None)
+
+    def hiding_stars(self) -> Iterator[HidingStar]:
+        """
+        Yield the star imports of libraries that may give another value to what a module imports or defines above them.
+
+        That may also be a module that takes all names from the one with the import.
+        """
+        found: dict[tuple[str, str], dict[str, list[str]]] = {}
+        for name, scope in self.module_scopes.items():
+            for path, place in scope.stars:
+                hidden = [
+                    one
+                    for one, bindings in scope.bindings.items()
+                    if scope.last_bound.get(one, 0) < place and self._hidden_by_unknown_star(scope, one)
+                    if any(self._names_known(binding, scope, one) for binding in bindings)
+                ]
+                if not hidden or not self._is_open(path):
+                    continue
+                reached = self._reached_by_stars(path)
+                within = [(at, star) for at in reached if at in self.module_scopes for star in self._stars_of(at)]
+                for at, library in [(name, path), *within]:
+                    if library is not None and library in reached and self._is_unknown(library):
+                        found.setdefault((at or "", library), {})[name] = hidden
+        for (module, library), names_ in sorted(found.items()):
+            yield HidingStar(module, library, tuple((one, tuple(hidden)) for one, hidden in sorted(names_.items())))
+
+    def _stars_of(self, module: str | None) -> list[str | None]:
+        return [path for path, _ in self.module_scopes[module or ""].stars]
+
+    def _names_known(self, binding: Binding, scope: Scope, name: str) -> bool:
+        """Tell whether an import or definition gives something of the project or of kwik, or a class to look for."""
+        target = self._target(binding, scope, name) if isinstance(binding, Imported | Defined) else None
+        return target is not None and (
+            self._is_defined(target) or self._is_class(target) or target in self.manifest.symbols
+        )
 
     def _stars_with(self, scope: Scope, name: str) -> list[str]:
         """Return the modules whose star import gives ``name`` its value in ``scope``, unless it is rebound later."""

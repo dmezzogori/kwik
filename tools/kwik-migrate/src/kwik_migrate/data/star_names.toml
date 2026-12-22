@@ -1,0 +1,73 @@
+# The names that `from <library> import *` gives, for the libraries whose names the conversion looks for.
+#
+# Taken from SQLAlchemy 2.1; a test compares them with the installed version. A star import of any other library may
+# give every name.
+
+"sqlalchemy" = """
+ARRAY AdaptedConnection AggregateOrderBy Alias AliasedReturnsRows Any AssertionPool AsyncAdaptedQueuePool BIGINT
+BINARY BLANK_SCHEMA BLOB BOOLEAN BaseDDLElement BaseRow BigInteger BinaryExpression BindParameter BindTyping Boolean
+BooleanClauseList CHAR CLOB CTE CacheKey Case Cast CheckConstraint CheckFirst ChunkedIteratorResult ClauseElement
+ClauseList CollectionAggregate Column ColumnClause ColumnCollection ColumnDefault ColumnElement
+ColumnExpressionArgument ColumnOperators Compiled CompoundSelect Computed Connection Constraint CreateEnginePlugin
+CreateTable CreateTableAs CreateView CursorResult DATE DATETIME DDL DDLElement DECIMAL DOUBLE DOUBLE_PRECISION Date
+DateTime DefaultClause Delete Dialect Double DropTable DropView Engine Enum ExceptionContext Executable
+ExecutableDDLElement ExecutionContext Exists Extract FLOAT False_ FetchedValue Float ForeignKey ForeignKeyConstraint
+ForeignKeyTarget FrameClause FrameClauseType FromClause FromGrouping FrozenResult Function FunctionElement
+FunctionFilter GenerativeSelect Grouping HasCTE HasPrefixes HasSuffixes INT INTEGER Identity Index Insert Inspector
+Integer Interval IteratorResult JSON Join LABEL_STYLE_DEFAULT LABEL_STYLE_DISAMBIGUATE_ONLY LABEL_STYLE_NONE
+LABEL_STYLE_TABLENAME_PLUS_COL Label LambdaElement LargeBinary Lateral MappingResult MergedResult MetaData NCHAR
+NUMERIC NVARCHAR Named NestedTransaction NotNullable Null NullPool Nullable Numeric NumericCommon Operators
+OrderByList Over PickleType Pool PoolProxiedConnection PoolResetState PrimaryKeyConstraint QueuePool REAL
+ReleaseSavepointClause Result ResultProxy ReturnsRows RollbackToSavepointClause RootTransaction Row RowMapping
+SMALLINT SQLColumnExpression SavepointClause ScalarResult ScalarSelect Select SelectBase SelectLabelStyle Selectable
+Sequence SingletonThreadPool SmallInteger StatementLambdaElement StaticPool String Subquery TEXT TIME TIMESTAMP
+TString Table TableClause TableSample TableValuedAlias TableValuedColumn Text TextAsFrom TextClause TextualSelect Time
+Transaction True_ TryCast Tuple TupleType TwoPhaseTransaction TypeClause TypeCoerce TypeCompiler TypeDecorator
+TypedColumns URL UUID UnaryExpression Unicode UnicodeText UniqueConstraint Update UpdateBase Uuid VARBINARY VARCHAR
+Values ValuesBase Visitable WithinGroup aggregate_order_by alias all_ and_ annotations any_ asc between bindparam
+bitwise_not case cast collate column create_engine create_mock_engine create_pool_from_url cte custom_op delete desc
+dialects distinct engine engine_from_config event exc except_ except_all exists extract false from_dml_column func
+funcfilter insert insert_sentinel inspect inspection intersect intersect_all join label lambda_stmt lateral literal
+literal_column log make_url modifier not_ null nulls_first nulls_last nullsfirst nullslast or_ outerjoin outparam over
+pool quoted_name result_tuple schema select sql table tablesample text true try_cast tstring tuple_ type_coerce types
+union union_all update util values within_group"""
+
+"sqlalchemy.orm" = """
+AliasOption Any AppenderQuery AttributeEventToken AttributeEvents AttributeState Bundle CascadeOptions ClassManager
+ColumnProperty Composite CompositeProperty DeclarativeBase DeclarativeBaseNoMeta DeclarativeMeta DictBundle
+DynamicMapped EXT_CONTINUE EXT_SKIP EXT_STOP FromStatement IdentityMap InspectionAttr InspectionAttrExtensionType
+InspectionAttrInfo InstanceEvents InstanceState InstrumentationEvents InstrumentedAttribute KeyFuncDict Load
+LoaderCallableStatus LoaderCriteriaOption MANYTOMANY MANYTOONE Mapped MappedAsDataclass MappedClassProtocol
+MappedCollection MappedColumn MappedSQLExpression Mapper MapperEvents MapperProperty NO_KEY NO_VALUE NotExtension
+ONETOMANY ORMDescriptor ORMExecuteState PassiveFlag PropComparator Query QueryContext QueryEvents
+QueryPropertyDescriptor QueryableAttribute RegistryEvents Relationship RelationshipDirection RelationshipProperty
+SQLORMExpression Session SessionEvents SessionTransaction SessionTransactionOrigin Synonym SynonymProperty TypeResolve
+UOWTransaction Unmapped UserDefinedOption WriteOnlyCollection WriteOnlyMapped add_mapped_attribute aliased annotations
+as_declarative as_typed_table attribute_keyed_dict attribute_mapped_collection attributes backref base
+bulk_persistence class_mapper clear_mappers close_all_sessions clsregistry collections column_keyed_dict
+column_mapped_collection column_property composite configure_mappers contains_alias contains_eager context
+create_session decl_api decl_base declarative_base declarative_mixin declared_attr defaultload defer deferred
+dependency descriptor_props dynamic dynamic_loader evaluator events exc foreign has_inherited_table identity
+immediateload instrumentation interfaces join joinedload keyfunc_mapping lazyload load_only loading make_transient
+make_transient_to_detached mapped_as_dataclass mapped_collection mapped_column mapper mapperlib merge_frozen_result
+merge_result noload object_mapper object_session orm_insert_sentinel outerjoin path_registry persistence
+polymorphic_union properties query query_expression raiseload reconstructor registry relationship relationships remote
+scoped_session scoping selectin_polymorphic selectinload session sessionmaker state state_changes strategies
+strategy_options subqueryload sync synonym synonym_for undefer undefer_group unitofwork unmapped_column
+unmapped_dataclass util validates was_deleted with_expression with_loader_criteria with_parent with_polymorphic
+writeonly"""
+
+"sqlalchemy.types" = """
+ARRAY BIGINT BINARY BLOB BOOLEAN BigInteger Boolean CHAR CLOB Concatenable DATE DATETIME DECIMAL DOUBLE
+DOUBLE_PRECISION Date DateTime Double Enum ExternalType FLOAT Float INT INTEGER Indexable Integer Interval JSON
+LargeBinary MatchType NCHAR NULLTYPE NUMERIC NVARCHAR NullType Numeric NumericCommon OperatorClass PickleType REAL
+SMALLINT STRINGTYPE SchemaType SmallInteger String TEXT TIME TIMESTAMP Text Time TupleType TypeDecorator TypeEngine
+UUID Unicode UnicodeText UserDefinedType Uuid VARBINARY VARCHAR Variant adapt_type annotations to_instance"""
+
+"sqlalchemy.dialects.postgresql" = """
+ARRAY All Any BIGINT BIT BOOLEAN BYTEA BitString CHAR CIDR CITEXT CreateDomainType CreateEnumType DATE DATEMULTIRANGE
+DATERANGE DOMAIN DOUBLE_PRECISION DropDomainType DropEnumType ENUM ExcludeConstraint FLOAT HSTORE INET INT4MULTIRANGE
+INT4RANGE INT8MULTIRANGE INT8RANGE INTEGER INTERVAL Insert JSON JSONB JSONPATH MACADDR MACADDR8 MONEY NUMERIC
+NUMMULTIRANGE NUMRANGE NamedType OID REAL REGCLASS REGCONFIG Range SMALLINT TEXT TIME TIMESTAMP TSMULTIRANGE TSQUERY
+TSRANGE TSTZMULTIRANGE TSTZRANGE TSVECTOR UUID VARCHAR aggregate_order_by array array_agg dialect distinct_on hstore
+insert"""
