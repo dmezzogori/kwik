@@ -173,8 +173,7 @@ class UnresolvedCalls:
     def _is_told(self, called: Called) -> bool:
         """Tell whether the special rewrites say what to do: with a transaction it ends, or a listener it is in."""
         analysis, site = self._analysis, called.outer
-        is_end = called.is_written and analysis.held_managers.is_end_of_reported(site)
-        return is_end or analysis.listeners.replaced.has(site)
+        return analysis.held_managers.is_end_of_reported(site) or analysis.listeners.replaced.has(site)
 
     def _is_run(self, called: Called, targets: Sequence[str]) -> bool:
         """Tell whether something runs what a call gives, and gets from it what it got before the conversion."""

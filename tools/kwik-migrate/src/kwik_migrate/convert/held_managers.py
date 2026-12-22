@@ -44,14 +44,14 @@ class HeldManagers:
 
     @cached_property
     def makers(self) -> Mapping[libcst.Call, Maker]:
-        """The calls that give one, each with what makes it, without those that the analysis awaits or reports."""
+        """The calls that give one, each with what makes it, without those that the analysis reports."""
         entered = {site.node for site in self._code.entered}
         found = {}
         for site in self._code.calls:
-            if site.is_quoted or site.node in entered or (maker := self._maker(site)) is None:
+            if site.node in entered or (maker := self._maker(site)) is None:
                 continue
             place = CallSite(site.module, *astuple(self._symbols.span_of(site.module, site.node)))
-            if place not in self._analysis.await_sites and place not in self._analysis.reported:
+            if place not in self._analysis.reported:
                 found[site.node] = maker
         return found
 

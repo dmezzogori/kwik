@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from kwik_migrate.convert import analysis
+from kwik_migrate.convert import analysis, findings
 from kwik_migrate.convert.flow import Flow
 
 from .conftest import analyse_, convert_snippet, write_files
@@ -798,6 +798,11 @@ def test_where_a_sync_session_blocks(tmp_path: Path) -> None:
     assert entries == [("CV024", "with Session(old) as s:"), ("CV021", "def threaded():")]
     test = f"{MODULE}def test_it(session):\n    session.flush()\n    with Session(old) as s:\n        s.scalar(1)\n"
     assert convert_files(tmp_path / "tested", {"tests/test_it.py": test}).entries == []
+    # On an async engine, a test has the entry whose advice has a sync engine too: a test may block.
+    test = "from sqlalchemy.orm import Session\nfrom app.m import engine\n"
+    test += "async def test_it():\n    with Session(engine) as s:\n        s.scalar(1)\n"
+    [entry] = convert_files(tmp_path / "engine", {"src/app/m.py": MODULE, "tests/test_it.py": test}).entries
+    assert (entry.code, entry.fix) == ("CV030", findings.MAKE_ASYNC)
 
 
 ON_ASYNC_ENGINE = [
@@ -937,6 +942,13 @@ PLACES = [
     ("def read():\n    yield {}\nasync def h():\n    await run_blocking(list, read())\n", False),
     (f"{IN_THREAD}@on\ndef read():\n    {{}}\nasync def h():\n    await read()\n", False),
     ("async def h():\n    made(lambda: {})\n", False),
+    (
+        (
+            "if made:\n    async def read():\n        pass\nelse:\n    def read():\n        {}\n"
+            "async def h():\n    await read()\n"
+        ),
+        False,
+    ),
     ("def read():\n    {}\nasync def h():\n    atexit.register(read)\n", False),
     ("@router.get('/')\ndef h():\n    {}\n", False),
 ]

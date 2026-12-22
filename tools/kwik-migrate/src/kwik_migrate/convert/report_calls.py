@@ -215,10 +215,9 @@ class _Report:
         """Yield the entries for what the analysis has left where nothing can await."""
         readers = {use.within: use.consumer for use in self._facts.uses.uses if use.consumer is not None}
         found: dict[tuple[str, object], list[Blocked]] = {}
-        told, replaced = self._told(), self._analysis.listeners.replaced.functions
+        told = self._told()
         for item in self._analysis.blocked:
-            is_told = item.cause is not None or item.site in told or item.holder in replaced
-            if item.code in {"CV030", "CV034"} and not is_told:
+            if item.code in {"CV030", "CV034"} and item.cause is None and item.site not in told:
                 # A lambda or generator expression has to become another one, whatever it uses.
                 found.setdefault((item.code, item.within or (item.site, item.target)), []).append(item)
         for (code, _), items in found.items():

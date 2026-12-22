@@ -247,13 +247,15 @@ class Transactions:
     has no entry.
     """
 
-    def __init__(self, flow: Flow, settles: Callable[[Site[libcst.Call]], bool]) -> None:
+    def __init__(
+        self, flow: Flow, awaits: Callable[[Site[libcst.Call]], bool], settles: Callable[[Site[libcst.Call]], bool]
+    ) -> None:
         """
         Answer for the project whose values ``flow`` follows.
 
-        ``settles`` tells whether the conversion awaits a call, or reports it.
+        ``awaits`` tells whether the conversion awaits a call, and ``settles`` whether it does so or reports it.
         """
-        self.flow, self._settles = flow, settles
+        self.flow, self._awaits, self._settles = flow, awaits, settles
         self._symbols, self._code = flow.symbols, flow.code
 
     def is_left(self, node: libcst.BaseExpression) -> bool:
@@ -262,13 +264,15 @@ class Transactions:
 
     @cached_property
     def started(self) -> set[libcst.CSTNode]:
-        """What is started, with all it may come from."""
-        starts = [(site.node, site.scope) for site in self._code.started]
+        """What is started, with all it may come from, and what the conversion begins with ``await`` in its place."""
+        starts, begun = [(site.node, site.scope) for site in self._code.started], set()
         for site in self._code.calls:
             match site.node.func:
                 case libcst.Attribute(value=value, attr=libcst.Name(value=method)) if method in STARTS:
                     starts.append((value, site.scope))
-        return {node for node, _ in self.flow.behind(*starts)}
+                case libcst.Attribute(attr=libcst.Name(value=method)) if method in names.BEGINS and self._awaits(site):
+                    begun.add(site.node)
+        return begun | {node for node, _ in self.flow.behind(*starts)}
 
     @cached_property
     def ended(self) -> dict[libcst.CSTNode, Site[libcst.Call]]:

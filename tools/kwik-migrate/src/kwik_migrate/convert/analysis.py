@@ -225,7 +225,7 @@ class Analysis:
     @cached_property
     def transactions(self) -> Transactions:
         """What becomes of the transactions of the project; to find it, all its code is read, and so once for all."""
-        return Transactions(Flow(self.facts.symbols, self.facts.graph, self.to_async), self.settles)
+        return Transactions(Flow(self.facts.symbols, self.facts.graph, self.to_async), self.awaits, self.settles)
 
     @cached_property
     def listeners(self) -> Listeners:
@@ -251,6 +251,10 @@ class Analysis:
     def reported(self) -> frozenset[CallSite]:
         """The places of ``blocked``, for whoever would say something of them too."""
         return frozenset(item.site for item in self.blocked)
+
+    def awaits(self, call: Site[libcst.Call]) -> bool:
+        """Tell whether the conversion puts an ``await`` before a call."""
+        return _at(self.facts, call) in self.await_sites
 
     def settles(self, call: Site[libcst.Call]) -> bool:
         """Tell whether the conversion awaits a call, or reports it, also as one of a method that is not there."""

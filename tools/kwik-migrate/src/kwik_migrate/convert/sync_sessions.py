@@ -4,7 +4,11 @@ The sync sessions that async code makes by hand: they block the event loop, or r
 The special rewrites report each of them, and no report says anything else of what makes one, or of the functions that
 use it. What the event loop runs is what ``blocking_reach`` finds, so a sync session blocks it where any other blocking
 call does. On an async engine it raises wherever async code uses it, also in a thread. A factory that has such an engine
-is what has to be changed, and not each place that gets a session of it.
+is what has to be changed, and not each place that gets a session of it. A test may block. When its engine becomes
+async, it has the entry of the analysis (``CV030``), whose advice has a sync engine too.
+
+A method that only a library calls, and a handler of events, have no entry here, although ``CV070`` and ``CV071`` count
+what they call: a sync session of their own is what the report of session state tells them to have.
 """
 
 from __future__ import annotations

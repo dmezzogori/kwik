@@ -21,6 +21,11 @@ MODELS = (
 )
 IMPORTS = f"{HEADER}from kwik.crud import AutoCRUD, UserCtx\nfrom app.models import Book\n"
 OF_APP = "@router.get('/')\ndef route(app):\n    "
+WITH_X = (
+    "from sqlalchemy.ext.asyncio import AsyncSession\nasync def f(session: AsyncSession, x):\n    session.flush()\n    "
+)
+GIVEN_X = "@router.get('/')\ndef given(session: Session, x):\n    session.flush()\n    "
+"""A coroutine function, and one that becomes it, with an object without a type."""
 OWN = "with Session(eng) as own:\n            own.scalar(1)\n"
 REPO = f"class Repo:\n    def load(self, key):\n        return {KWIK}\n"
 MANY = LOAD.replace("load", "many")
@@ -121,6 +126,7 @@ MEETINGS = [
         ),
     ),
     Meeting("CV036", f"{OF_APP}t = app.state.SessionLocal.begin()  # CV032\n    t.commit()\n"),
+    Meeting("CV036", f"{OF_APP}print(app.state.SessionLocal.begin())  # CV032\n"),
     Meeting(
         "CV036",
         f"{OF_APP}event.listen(app.state.SessionLocal, 'before_flush', made)  # CV030\n",
@@ -172,17 +178,11 @@ MEETINGS = [
         ),
     ),
     # -- beside a transaction that is held: its entry says that what ends it is awaited, wherever that is
-    Meeting(
-        "CV010",
-        f"{ROUTE}made.t = session.begin()  # CV032\n    made.t.commit()\n    made.t.rollback()\n",
-    ),
-    Meeting(
-        "CV010",
-        (
-            "from sqlalchemy.ext.asyncio import AsyncSession\nasync def f(session: AsyncSession, x):\n"
-            "    x.t = await session.begin()  # CV032\n    x.t.commit()\n"
-        ),
-    ),
+    Meeting("CV010", f"{WITH_X}x.t = session.begin()  # CV032\n    x.t.commit()\n    x.t.rollback()\n"),
+    Meeting("CV010", f"{WITH_X}x.t = await session.begin()  # CV032\n    x.t.commit()\n"),
+    # What the analysis begins with ``await`` is one too, when it does not see what ends it.
+    Meeting("CV010", f"{GIVEN_X}t = session.begin()  # CV032\n    x.t = t\n    x.t.commit()\n"),
+    Meeting("CV010", f"{GIVEN_X}t = session.begin()\n    x.t = t\n    t.commit()\n"),
     Meeting(
         "CV030",
         (
@@ -192,6 +192,16 @@ MEETINGS = [
             "    def __exit__(self, *_):\n        self.t.commit()\n"
         ),
     ),
+    Meeting("CV010", f"{WITH_X}x.t = session.begin()  # CV032\n    made(x.t.commit())\n"),
+    # Those in two phases have ``prepare()``. None has ``execute()``, so the object may be another one too.
+    Meeting(
+        "CV010",
+        (
+            f"class Job:\n    def prepare(self):\n        return {KWIK}\n"
+            f"{WITH_X}x.t = session.begin()  # CV032\n    x.t.prepare()\n"
+        ),
+    ),
+    Meeting("CV021", f"{WITH_X}x.t = session.begin()  # CV032\n    x.t.execute(1)  # CV010\n"),
     # One that the analysis has begun with ``await`` if it could.
     Meeting(
         "CV032",
@@ -215,6 +225,19 @@ MEETINGS = [
         f"{SHARED_BY}def both():\n    with Session(shared) as s:  # CV020\n        s.scalar(1)\n{ROUTE}both()\n",
         kept="def main():\n    both()\n",
     ),
+    # It blocks the event loop, whoever else runs the function; and all that use a factory have the entry of that.
+    Meeting(
+        "CV021",
+        f"def both():\n    {OWN.replace('own:', 'own:  # CV024')}async def f():\n    both()\n",
+        kept="def main():\n    both()\n",
+    ),
+    Meeting(
+        "CV021",
+        (
+            f"{SHARED_BY}own = sessionmaker(shared)  # CV024\ndef one():\n    own().scalar(1)\n"
+            "def two():\n    own().scalar(1)\nasync def f():\n    one()\n    two()\n"
+        ),
+    ),
     Meeting(
         "CV021",
         (
@@ -226,7 +249,10 @@ MEETINGS = [
     Meeting("CV030", f"{ROUTE}event.listen(session, 'after_commit', lambda s: {KWIK})  # CV072\n"),
     Meeting(
         "CV030",
-        (f"{ROUTE}event.listen(session, 'after_commit', on)  # CV072\n    {KWIK}\ndef on(s):\n    {KWIK}\n"),
+        (
+            f"{LOAD}{ROUTE}event.listen(session, 'after_commit', on)  # CV072\n    load()\n"
+            f"def on(s):\n    {KWIK}\n    made(lambda: load())\n"
+        ),
     ),
     Meeting(
         "CV030",
@@ -236,10 +262,15 @@ MEETINGS = [
             f"def on(s, *_):\n    {KWIK}  # CV030\n"
         ),
     ),
+    # One for the end of every transaction stays, so there are two things to do.
     Meeting(
-        "CV010",
-        f"{ROUTE}x = made()\n    event.listen(session, 'after_commit', lambda s: x.commit())  # CV072\n",
+        "CV021",
+        (
+            f"{ROUTE}event.listen(session, 'after_transaction_end', on)  # CV072\n    {KWIK}\n"
+            f"def on(s, t):\n    {KWIK}  # CV030\n"
+        ),
     ),
+    Meeting("CV010", f"{GIVEN_X}event.listen(session, 'after_commit', lambda s: x.commit())  # CV072\n"),
     Meeting(
         "CV036",
         (

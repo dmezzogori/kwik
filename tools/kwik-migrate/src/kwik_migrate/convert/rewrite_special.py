@@ -205,16 +205,16 @@ class SpecialRewrites(Hook):
         """Put a listener on the sync object, and look for what is reported."""
         if isinstance(updated, libcst.Await) or isinstance(self.context.parents[-1], libcst.Await):
             self._note_started(original)
+        if original in self._makers:
+            self._hold(original, updated.expression if isinstance(updated, libcst.Await) else updated)
         if not isinstance(updated, libcst.Call):
-            return updated  # what is awaited now is right
+            return updated  # what is awaited now is right, but for what ends it
         name = self._symbols.resolve(without_subscript(original.func), self.context.scope) or ""
         if name in names.LISTENER_FUNCTIONS:
             return self._listened(original, updated, name)
         if name in names.ASKS_FOR_COROUTINE:
             self._note_question(original)
-        if original in self._makers:
-            self._hold(original, updated)
-        else:
+        if original not in self._makers:
             self._note_missing(original, updated)
         self._note_closing(original, updated, name)
         self._note_sync_session(original)

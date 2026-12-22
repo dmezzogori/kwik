@@ -747,8 +747,9 @@ class ToRun(Hook):
         return self._or_neutral(original.value, updated, "value")
 
     def leave_Call(self, original: libcst.Call, updated: libcst.BaseExpression) -> libcst.BaseExpression:  # noqa: N802
-        """Leave out what is reported."""
-        return libcst.parse_expression("Neutral()") if self.at(original) in self.neutral else updated
+        """Leave out what is reported, also a transaction that nothing starts."""
+        is_left = self.at(original) in self.neutral or original in self.a.held_managers.reported
+        return libcst.parse_expression("Neutral()") if is_left else updated
 
     def leave_WithItem(self, original: libcst.WithItem, updated: libcst.WithItem) -> libcst.WithItem:  # noqa: N802
         """Leave out an object that is entered in a way that is reported."""
