@@ -32,13 +32,14 @@ class NameReader(libcst.CSTVisitor):
     Calls ``read`` for each name that the code reads or assigns, and for each dotted one.
 
     The names of attributes, keyword arguments, parameters and definitions are none, nor is anything in an ``import``.
-    ``read`` gets a dotted name before the names it starts with. A string is read where it may be a type.
+    ``read`` gets a dotted name before the names it starts with. With ``symbols``, which parse it, a string is read
+    where it may be a type.
     """
 
-    def __init__(self, symbols: SymbolIndex) -> None:
+    def __init__(self, symbols: SymbolIndex | None = None) -> None:
         """Start outside of any type."""
         super().__init__()
-        self.symbols = symbols
+        self._symbols = symbols
         self._quoting = 0
 
     @staticmethod
@@ -73,7 +74,8 @@ class NameReader(libcst.CSTVisitor):
 
     def visit_SimpleString(self, node: libcst.SimpleString) -> None:
         """Read what is in quotes."""
-        if self._quoting and (parsed := self.symbols.parse(node)) is not None:
+        parsed = None if self._symbols is None or not self._quoting else self._symbols.parse(node)
+        if parsed is not None:
             parsed.visit(self)
 
     def visit_Import(self, node: libcst.Import) -> bool:  # noqa: ARG002
@@ -123,6 +125,7 @@ class ScopedReader(NameReader):
     def __init__(self, symbols: SymbolIndex, module: str) -> None:
         """Start at the top of a module."""
         super().__init__(symbols)
+        self.symbols = symbols
         self.scope = symbols.module_scopes[module]
 
     def visit_body(self, node: libcst.FunctionDef | libcst.ClassDef) -> None:

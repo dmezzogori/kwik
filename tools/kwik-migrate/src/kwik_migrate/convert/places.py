@@ -24,26 +24,20 @@ DEFINITIONS = (libcst.FunctionDef, libcst.ClassDef)
 IMPORTS = (libcst.Import, libcst.ImportFrom)
 WITHOUT_STATEMENTS = libcst.BaseExpression | libcst.Annotation | libcst.Decorator | libcst.Parameters
 
-Place = tuple[tuple[libcst.CSTNode, tuple[int, int]], ...]
+Place = tuple[tuple[libcst.CSTNode, int], ...]
 """
-The blocks around some code, from the module inwards, each with the statement in it that has the code: the position of
-its line, and its own in the line. That of the start of a module or function is empty.
+The blocks around some code, from the module inwards, each with the position of the line in it that has the code. That
+of the start of a module or function is empty.
 """
 
 
 def place_of(chain: Sequence[libcst.CSTNode]) -> Place:
     """Return the place of the last node of ``chain``, which starts with the module and has all that is around it."""
-    steps: list[tuple[libcst.CSTNode, tuple[int, int]]] = []
-    for node, inner in pairwise(chain):
-        if isinstance(node, BLOCKS):
-            steps.append((node, (node.body.index(inner), 0)))  # type: ignore[arg-type]
-        elif isinstance(node, libcst.SimpleStatementLine) and inner in node.body:
-            block, (line, _) = steps.pop()
-            steps.append((block, (line, node.body.index(inner))))  # type: ignore[arg-type]
-    return tuple(steps)
+    blocks = ((node, inner) for node, inner in pairwise(chain) if isinstance(node, BLOCKS))
+    return tuple((node, node.body.index(inner)) for node, inner in blocks)  # type: ignore[arg-type]
 
 
-def _in_block_of(first: Place, then: Place) -> tuple[int, int] | None:
+def _in_block_of(first: Place, then: Place) -> int | None:
     """Return where in the block of ``first`` the code at ``then`` is, None when it is outside."""
     depth = len(first) - 1
     return then[depth][1] if depth < len(then) and then[depth][0] is first[depth][0] else None
@@ -63,8 +57,7 @@ def runs_before(first: Place, then: Place, *, is_later: bool = False) -> bool:
 
 def run_together(first: Place, other: Place, then: Place) -> bool:
     """Tell whether two statements of one block have both run when the code at ``then``, outside the block, runs."""
-    is_one_block = bool(first and other) and first[-1][0] is other[-1][0]
-    return is_one_block and _in_block_of(first, then) is None
+    return first[-1][0] is other[-1][0] and _in_block_of(first, then) is None
 
 
 @dataclass(frozen=True, eq=False)

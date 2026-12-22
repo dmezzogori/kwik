@@ -33,12 +33,10 @@ from kwik_migrate.convert.scopes import TypeAliased
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Sequence
 
-    from kwik_migrate.convert.places import ImportedName, Place
+    from kwik_migrate.convert.places import ImportedName, Place, Statement
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.symbols import SymbolIndex
     from kwik_migrate.index import ModuleInfo
-
-    Statement = libcst.Import | libcst.ImportFrom
 
 WORD = re.compile(r"[^\W\d]\w*")
 
@@ -68,6 +66,8 @@ class ImportEdits:
         self._is_package = module.path.name == "__init__.py"
         self._package = module.name if self._is_package else module.name.rpartition(".")[0]
         self._added: dict[tuple[Scope, str], _Added] = {}
+        self._inside: dict[tuple[Scope, str], str] = {}
+        """What the names that functions import for themselves stand for."""
         self._left: dict[Statement, Statement] = {}
         self._found: Bindings | None = None
 
@@ -106,9 +106,17 @@ class ImportEdits:
         known = self._known(new, scope, place_of([*self._parents, self.here]), ())
         if known is not None:
             return known, None
-        local = self._free_name(new, scope, scope)
-        self._added.setdefault((scope, local), _Added(new))  # no other name can be the same now
+        asked = (
+            local for (where, local), other in self._inside.items() if (where, other) == (scope, self._meaning(new))
+        )
+        local = next(asked, None) or self._free_name(new, scope, scope)
+        self._inside[scope, local] = self._meaning(new)
         return local, libcst.SimpleStatementLine(new_statements([NewImport.of(new, local)]))
+
+    def _meaning(self, new: str) -> str:
+        """Return the full name of what a module of the project offers at a path; any other path stands for itself."""
+        module, _, name = new.rpartition(".")
+        return self._symbols.module_globals.get(module, {}).get(name, new)
 
     def _name_for(self, new: str, scope: Scope, old: str) -> str:
         here = place_of([*self._parents, self.here])
@@ -148,12 +156,13 @@ class ImportEdits:
         """
         Return the imports that may give a scope the first word of ``old``, those of the longest path first.
 
-        The second value tells whether nothing else may.
+        The second value tells whether nothing else may. In a class body, a name of the module may take the place of one
+        that the class does not have yet.
         """
         local = old.partition(".")[0]
         binder, bindings = self._symbols.possible_bindings(local, scope)
         found = [item for item in self._bindings.imports if item.local == local and item.scope is binder]
-        are_all = 0 < len(found) == len(bindings) and not (binder is None or binder.stars)
+        are_all = 0 < len(found) == len(bindings) and not (binder is None or binder.stars or binder.kind == "class")
         return sorted(found, key=lambda item: -len(item.path) * f"{old}.".startswith(f"{item.path}.")), are_all
 
     def _known(self, new: str, scope: Scope, here: Place, homes: Sequence[ImportedName]) -> str | None:
@@ -162,14 +171,14 @@ class ImportEdits:
         locals_ = [
             local
             for local in dict.fromkeys([name, *(item.local for item in self._bindings.imports)])
-            if self._symbols.lookup(local, scope) == new and local not in self._bindings.deleted
+            if self._symbols.lookup(local, scope) == self._meaning(new) and local not in self._bindings.deleted
         ]
         if module == self._module.name and name in locals_:
             return name  # which it cannot import from itself
         found = [(self._symbols.possible_bindings(local, scope)[0], local) for local in locals_]
         found += [key for key, added in self._added.items() if added.new == new]
         for binder, local in found:
-            if binder is None or binder not in _around(scope) or self._is_hidden(local, scope, binder):
+            if binder not in _around(scope) or self._is_hidden(local, scope, binder):
                 continue
             places = self._places(binder, local)
             if any(self._has_run(place, here, scope, binder) for place in places) or (
@@ -199,10 +208,11 @@ class ImportEdits:
 
     def _is_taken(self, name: str, new: str, scope: Scope, target: Scope) -> bool:
         """Tell whether a name in ``target`` may be anything but ``new``, for the code of ``scope`` or any other."""
-        lookup = self._symbols.lookup
+        lookup, meaning = self._symbols.lookup, self._meaning(new)
         if name in self._bindings.deleted or self._is_hidden(name, scope, target):
             return True
-        if any(local == name and added.new != new for (_, local), added in self._added.items()):
+        others = {**self._inside, **{key: self._meaning(added.new) for key, added in self._added.items()}}
+        if any(local == name and other != meaning for (_, local), other in others.items()):
             return True
         # A function that imports a name loses the one that it sees around it.
         if target.kind == "function" and name not in target.bindings and (target, name) not in self._added:
@@ -210,15 +220,14 @@ class ImportEdits:
             if is_around or (self._top, name) in self._added:
                 return True
         bound = [one for one in self._scopes() if name in {*one.bindings, *one.inner_names}]
-        return lookup(name, self._top) not in {None, new} or any(lookup(name, one) != new for one in bound)
+        return lookup(name, self._top) not in {None, meaning} or any(lookup(name, one) != meaning for one in bound)
 
     def _scopes(self) -> Iterator[Scope]:
         yield self._top
         for info in self._symbols.owners.values():
             if info.module == self._module.name:
                 yield info.scope
-                if info.scope.parent is not None and info.scope.parent.kind == "type_parameters":
-                    yield info.scope.parent
+                yield info.scope.parent or self._top  # that of its type parameters, when it has some
         aliases = (binding for bindings in self._top.bindings.values() for binding in bindings)
         yield from (alias.scope for alias in aliases if isinstance(alias, TypeAliased))
 
@@ -379,7 +388,7 @@ class _Uses(NameReader):
         local = path.partition(".")[0]
         found = next((frame[local] for frame in reversed(self._frames) if local in frame), ())
         self.count.update(item for item in found if item.path == path)
-        self.first.update(found if path == local else ())
+        self.first.update(found)
 
 
 class _Own(libcst.CSTVisitor):

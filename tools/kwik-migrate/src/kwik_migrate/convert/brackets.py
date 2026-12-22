@@ -91,8 +91,7 @@ class Listed[Item: (libcst.ImportAlias, libcst.SubscriptElement, libcst.WithItem
 
 
 def _with_comma[Item: (libcst.ImportAlias, libcst.SubscriptElement, libcst.WithItem)](item: Item, space: Space) -> Item:
-    comma = item.comma if isinstance(item.comma, libcst.Comma) else libcst.Comma()
-    return item.with_changes(comma=comma.with_changes(whitespace_after=space))
+    return item.with_changes(comma=cast("libcst.Comma", item.comma).with_changes(whitespace_after=space))
 
 
 def _is_broken(space: Space) -> bool:

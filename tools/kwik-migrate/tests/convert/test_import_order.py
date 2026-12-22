@@ -61,6 +61,12 @@ ANNOTATED = [
         f"import sqlalchemy.event\nfrom typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import sqlalchemy.orm\n"
         f"{READ.replace('S', 'sqlalchemy.orm.S')}"
     ),
+    # a block needs the name for itself, although the module gets it further down
+    *(
+        f"from typing import TYPE_CHECKING\n{start}    {SESSION}{indented(READ.replace(' f(', ' g('))}"
+        f"from sqlalchemy.orm import Session as S\n{READ.replace('Session', 'S')}"
+        for start in ("if 1:\n", "if TYPE_CHECKING:\n    pass\nelse:\n")
+    ),
     # what may give the old name is no import alone
     f"from app.tools import *\nif 0:\n    {SESSION}{READ}",
     f"from app.tools import S1\n{READ.replace('Session', 'S1')}",
@@ -69,6 +75,10 @@ ANNOTATED = [
     f"# types\n{SESSION.strip()}; y: Session | None = None\n{READ}",
     # a class that has the name, or gets it for itself
     f"{SESSION}class A:\n    AsyncSession = 1\n    def f(self, s: Session):\n        s.commit()\nf = A().f\n",
+    (  # it sees the name of the module when its own import does not run
+        "import sqlalchemy.orm\nclass A:\n    if 0:\n        import sqlalchemy.event\n"
+        "    def f(self, s: sqlalchemy.orm.Session):\n        s.commit()\nf = A().f\n"
+    ),
     f"class A:\n    {SESSION}    def f(self, s: Session):\n        s.commit()\nf = A().f\n",
     f"class A:\n    if 1:\n        {SESSION}    def f(self, s: Session):\n        s.commit()\nf = A().f\n",
 ]
@@ -104,6 +114,10 @@ MADE = [
     f"def f(x):\n    if x or 1:\n        {MAKE}    def g():\n{indented(BODY)}    return g()\n",
     # the name is a variable that is one of two things
     f"def f(x):\n    if x:\n        {MAKE}    else:\n        {MAKE_AS}        create_session = make\n{BODY}",
+    (
+        f"from kwik.database import create_engine\ndef f(x):\n    if x:\n        {MAKE}    else:\n        {MAKE_AS}"
+        f"        create_session = make\n{BODY}"
+    ),
     f"{JOB}{MAKE}",
     f"{JOB}if 1:\n    {MAKE}",
 ]
@@ -148,6 +162,11 @@ DOTTED = [
         "import sqlalchemy.orm\nimport sqlalchemy.event\n",
         "X = sqlalchemy.Integer\n",
         f"{ASYNC_SESSION}import sqlalchemy.orm\nimport sqlalchemy.event\n",
+    ),
+    (
+        "import kwik.crud\nimport sqlalchemy.orm\n",
+        "X = sqlalchemy.Integer\n",
+        f"import kwik.crud\n{ASYNC_SESSION}import sqlalchemy.orm\n",
     ),
     ("import sqlalchemy.orm\n", "X = sqlalchemy.orm.relationship\n", f"{ASYNC_SESSION}import sqlalchemy.orm\n"),
     ("import sqlalchemy.orm\n", "X: 'sqlalchemy.orm.Mapper'\n", f"{ASYNC_SESSION}import sqlalchemy.orm\n"),

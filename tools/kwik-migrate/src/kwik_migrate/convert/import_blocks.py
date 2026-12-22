@@ -18,7 +18,7 @@ from kwik_migrate.convert.places import IMPORTS, WITHOUT_STATEMENTS
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
-    Statement = libcst.Import | libcst.ImportFrom
+    from kwik_migrate.convert.places import Statement
 
 
 @dataclass(frozen=True)
@@ -118,9 +118,8 @@ class ImportEditor(libcst.CSTTransformer):
         body: list[libcst.BaseStatement] = []
         carried: list[libcst.EmptyLine] = []
         for line in block.body:
-            if not isinstance(line, libcst.SimpleStatementLine) or self._changes.keys().isdisjoint(line.body):
-                new = [line]
-            else:
+            new = [line]
+            if isinstance(line, libcst.SimpleStatementLine) and not self._changes.keys().isdisjoint(line.body):
                 new, left = self._line(line)
                 carried += left
             if carried and new:
@@ -178,7 +177,7 @@ class ImportEditor(libcst.CSTTransformer):
             return [*new_statements(beside)]
         written, opening, closing = names.written()
         changed: dict[str, object] = {"names": written}
-        if isinstance(statement, libcst.ImportFrom) and statement.lpar is not None and statement.rpar is not None:
+        if isinstance(statement, libcst.ImportFrom) and statement.lpar and statement.rpar:
             changed["lpar"] = statement.lpar.with_changes(whitespace_after=opening)
             changed["rpar"] = statement.rpar.with_changes(whitespace_before=closing)
         return [*new_statements(beside), statement.with_changes(**changed)]

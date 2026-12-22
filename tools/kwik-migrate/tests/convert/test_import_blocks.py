@@ -57,6 +57,7 @@ NAMES = [
     ("from x import (\n    a, b,\n    c,\n)\n", ("a", ""), "from x import (\n    b,\n    c,\n)\n"),
     ("from x import (\n    a, b,\n    c,\n)\n", ("b", ""), "from x import (\n    a,\n    c,\n)\n"),
     ("from x import (a,\n               b)\n", ("a", ""), "from x import (\n               b)\n"),
+    ("from x import (\n    a,\n\n    b,\n)\n", ("b", "b>y.c"), "from y import c\nfrom x import (\n    a,\n)\n"),
     # a name takes its comments with it: those above it, and the one at the end of its line
     (
         "from x import (\n    # one\n    a,\n    # two\n    b,\n)\n",
@@ -124,6 +125,12 @@ LINES = [
     ("import a\n\nfrom y import b\n\n# c\nimport c\n", (("", ""), ("b", "")), "import a\n\n\n# c\nimport c\n"),
     ("import a\n# b\nfrom y import b\n", (("", ""), ("b", "")), "import a\n# b\n"),
     ("import a\nimport b\nx = 1\n", (("a", ""), ("b", "")), "x = 1\n"),
+    # what does not change keeps each character
+    (
+        "from y import b\na = 1; c = 2;\nif a: d = 3;\nif a:\n    e = 4 ; f = 5 ;\n",
+        (("b", "x.d"),),
+        "from x import d\na = 1; c = 2;\nif a: d = 3;\nif a:\n    e = 4 ; f = 5 ;\n",
+    ),
     # several statements on a line stay on it
     ("import a; from y import b; c = 1\n", (("", ""), ("b", "")), "import a; c = 1\n"),
     ("import a; from y import b\n", (("", ""), ("b", "")), "import a\n"),

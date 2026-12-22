@@ -67,6 +67,13 @@ IMPORTS = [
         "from sqlalchemy.ext.asyncio import AsyncSession as Live\n",
         READ_AFTER.replace("AsyncSession", "Live"),
     ),
+    (
+        f"from sqlalchemy.ext import asyncio as aio\nAsyncSession = aio.AsyncSession\n{SESSION}",
+        READ,
+        "from sqlalchemy.ext import asyncio as aio\nAsyncSession = aio.AsyncSession\n",
+        READ_AFTER,
+    ),
+    (f"from app.live import *\n{SESSION}", READ, "from app.live import *\n", READ_AFTER),
     # beside other names, in the place of the old one
     (
         "from kwik.database import create_engine, create_session, session_scope\n",
@@ -323,6 +330,18 @@ IMPORTS = [
         f"{TYPED}{ASYNC_SESSION}if TYPE_CHECKING:\n    pass\n",
         "async def f(x: 'AsyncSession'):\n    await x.commit()\nasync def g(x: AsyncSession):\n    await x.commit()\n",
     ),
+    (
+        f"{TYPED}if TYPE_CHECKING:\n    {SESSION}from sqlalchemy.orm import Session as S\n",
+        "def f(x: 'Session'):\n    x.commit()\ndef g(x: S):\n    x.commit()\n",
+        f"{TYPED}if TYPE_CHECKING:\n    pass\n{ASYNC_SESSION}",
+        "async def f(x: 'AsyncSession'):\n    await x.commit()\nasync def g(x: AsyncSession):\n    await x.commit()\n",
+    ),
+    (
+        f"{TYPED}from app.tools import *\nif TYPE_CHECKING:\n    {ASYNC_SESSION}",
+        READ,
+        f"{TYPED}from app.tools import *\n{ASYNC_SESSION}if TYPE_CHECKING:\n    pass\n",
+        READ_AFTER,
+    ),
     # the session of kwik keeps its name
     (
         "from kwik.dependencies import Session\nfrom sqlalchemy.orm import Session as Raw\n",
@@ -354,7 +373,7 @@ TOOLS = (
 @pytest.mark.parametrize(("header", "body", "new_header", "new_body"), IMPORTS)
 def test_imports(tmp_path: Path, header: str, body: str, new_header: str, new_body: str) -> None:
     """A new name is imported where the old one was, which goes with its last use."""
-    changed = convert_module(tmp_path, header + body, tools=TOOLS)
+    changed = convert_module(tmp_path, header + body, tools=TOOLS, live=ASYNC_SESSION)
     assert changed == new_header + new_body
     with imported(tmp_path) as module:
         assert module
@@ -442,12 +461,20 @@ def test_a_name_that_another_module_takes(tmp_path: Path, other: str, stays: boo
     assert changed == f"from kwik.database import create_async_session\n{old}{JOB_AFTER}"
 
 
+def test_a_name_that_another_module_has(tmp_path: Path) -> None:
+    """It takes no name from this one."""
+    assert convert_module(tmp_path, f"{SESSION}{READ}", other="AsyncSession = 1\n") == f"{ASYNC_SESSION}{READ_AFTER}"
+
+
 def test_a_package_keeps_its_imports(tmp_path: Path) -> None:
-    """What ``__init__.py`` imports is what the package offers."""
+    """What ``__init__.py`` imports is what the package offers, but not what a function in it does."""
+    late = "def g(e):\n    from kwik.database import create_session\n    create_session(e).commit()\n"
     files = {
-        "pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.sub"]\n',
+        "pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.sub", "app.late"]\n',
         "src/app/sub/__init__.py": f"from kwik.database import create_session\n{JOB}",
+        "src/app/late/__init__.py": late,
     }
+    assert "import create_session" not in convert_files(tmp_path / "late", files).files["src/app/late/__init__.py"]
     changed = convert_files(tmp_path, files).files["src/app/sub/__init__.py"]
     assert changed == (
         "from kwik.database import create_async_session\nfrom kwik.database import create_session\n" + JOB_AFTER
@@ -677,3 +704,36 @@ def test_a_name_that_a_function_imports_for_itself(tmp_path: Path, source: str, 
     assert expected in changed
     with imported(tmp_path) as module:
         assert module.f() in {1, (1, module.vendor_runner, 1) if "OTHER" in source else 1}
+
+
+class _Probes(Hook):
+    """Asks for the runner by the path of its definition, and then by the one that a package offers."""
+
+    def leave_Name(self, original: libcst.Name, updated: libcst.Name) -> libcst.Name:  # noqa: N802
+        """Import it at the top when the module does not have it."""
+        if original.value != "PLACE":
+            return updated
+        imports, scope = self.context.imports, self.context.scope
+        name, statement = imports.name_inside("app.jobs.runners.runner", scope)
+        return updated.with_changes(value=name if statement is None else imports.name_for("app.jobs.runner", scope))
+
+
+@pytest.mark.parametrize("header", ["", "from app.jobs import runner\n", "from app.jobs.runners import runner\n"])
+def test_one_thing_with_two_paths(tmp_path: Path, header: str) -> None:
+    """Asking for a name does not take it from the same thing by another path."""
+    files = {
+        "pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.m"]\n',
+        "src/app/m.py": f"{header}def f():\n    return PLACE\n",
+        "src/app/jobs/__init__.py": "from app.jobs.runners import runner\n",
+        "src/app/jobs/runners.py": "runner = object()\n",
+    }
+    symbols = project(tmp_path, files)
+    transformer = ModuleTransformer(
+        analyse_(tmp_path, symbols),
+        symbols.manifest,
+        Config.load(tmp_path),
+        symbols.index.modules["app.m"],
+        (CoreRewrites, _Probes),
+    )
+    header = header or "from app.jobs import runner\n"
+    assert transformer.rewrite() == f"{header}def f():\n    return runner\n"

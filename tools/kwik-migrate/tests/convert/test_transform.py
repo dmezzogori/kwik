@@ -14,7 +14,7 @@ from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.transform import FileStats, Hook, ModuleTransformer
 
 from .conftest import analyse_, project, symbol_row, write_files
-from .snippets import convert_files, convert_module
+from .snippets import convert_files, convert_module, imported
 
 USERS = "from kwik.crud import crud_users\n"
 CALL = "crud_users.get(entity_id=1, context=ctx)"
@@ -348,6 +348,7 @@ ROWS = (
     symbol_row("kwik.old.make", kind="function", fate="renamed", replacement="kwik.new.build")
     + symbol_row("kwik.old.Thing", kind="class", fate="renamed", replacement="kwik.old.Item", aliases=["kwik.Thing"])
     + symbol_row("kwik.old.Thing.load", kind="method", fate="renamed", replacement="kwik.old.Thing.fetch")
+    + symbol_row("kwik.old.start", kind="function", fate="renamed", replacement="kwik.old.trigger")
 )
 RENAMED = [
     ("from kwik.old import make\nx = make(1)\n", "from kwik.new import build\nx = build(1)\n"),
@@ -370,6 +371,16 @@ RENAMED = [
     ("from kwik.old import make\nm = make\nm(1)\n", "from kwik.new import build\nm = build\nm(1)\n"),
     ("from kwik.old import make\nmake(make=1).make\n", "from kwik.new import build\nbuild(make=1).make\n"),
     ("def make(make): ...\nx.make(make=1)\n", "def make(make): ...\nx.make(make=1)\n"),
+    # the last name of a statement, whose new one would come after it
+    ("from kwik.old import start\nstart(1)\n", "from kwik.old import trigger\ntrigger(1)\n"),
+    (
+        "from kwik.old import (\n    other,\n    start,  # it\n)\nstart(other)\n",
+        "from kwik.old import (\n    other,\n    trigger,  # it\n)\ntrigger(other)\n",
+    ),
+    (
+        "from kwik.old import start\nstart(1)\n__all__ = ['start']\n",
+        "from kwik.old import trigger\nfrom kwik.old import trigger as start\ntrigger(1)\n__all__ = ['start']\n",
+    ),
 ]
 
 
@@ -382,6 +393,9 @@ def test_a_symbol_with_a_new_name(tmp_path: Path, source: str, expected: str) ->
         "src/app/m.py": source,
     }
     assert convert_files(tmp_path, files).files["src/app/m.py"] == expected
+    if "start" in source:  # the others read what the stand-ins do not have
+        with imported(tmp_path) as module:
+            assert module.trigger
 
 
 # -- parameters added in 2.0 -----------------------------------------------------------------------------------

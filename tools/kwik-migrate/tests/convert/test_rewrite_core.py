@@ -279,6 +279,13 @@ WITHS = [
             "            async_session_scope(session=db) as b):\n            await b.scalar(a)"
         ),
     ),
+    (
+        "with (lock() as a,  # sync\n          session_scope(session=db) as b):  # async\n        b.scalar(a)",
+        (
+            "with (lock() as a,  # sync\n          ):\n        async with (async_session_scope(session=db) as b):"
+            "  # async\n            await b.scalar(a)"
+        ),
+    ),
     # what is entered is a session that a coroutine gives
     ("with opened(db) as b:\n        b.scalar(1)", "async with await opened(db) as b:\n        await b.scalar(1)"),
     ("with opened(db)as b:\n        b.scalar(1)", "async with (await opened(db))as b:\n        await b.scalar(1)"),
