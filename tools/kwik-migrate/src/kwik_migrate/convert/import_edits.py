@@ -28,7 +28,16 @@ from libcst.helpers import get_absolute_module_from_package_for_import, get_full
 from kwik_migrate.convert.import_blocks import Change, ImportEditor, NewImport, new_statements, with_imports
 from kwik_migrate.convert.inference import binds_none
 from kwik_migrate.convert.mentions import NameReader, names_taken
-from kwik_migrate.convert.places import IMPORTS, WITHOUT_STATEMENTS, Bindings, place_of, run_together, runs_before
+from kwik_migrate.convert.places import (
+    IMPORTS,
+    WITHOUT_STATEMENTS,
+    Bindings,
+    comes_after,
+    is_direct,
+    place_of,
+    run_together,
+    runs_before,
+)
 from kwik_migrate.convert.scopes import TypeAliased
 
 if TYPE_CHECKING:
@@ -139,7 +148,7 @@ class ImportEdits:
     def _beside(self, module: str, here: Place, scope: Scope) -> list[ImportedName]:
         """Return a name that the module imports from ``module`` at its top, before the code that needs another."""
         for item in self._bindings.imports:
-            is_there = _is_direct(item.place) and self._has_run(item.place, here, scope, self._top)
+            is_there = is_direct(item.place) and self._has_run(item.place, here, scope, self._top)
             if is_there and self._path_of(item) == module:
                 return [item]
         return []
@@ -160,7 +169,8 @@ class ImportEdits:
         Return the imports that may give a scope the first word of ``old``, those of the longest path first.
 
         The second value tells whether nothing else may: ``name = None``, for an import that fails, gives nothing. In a
-        class body, a name of the module may take the place of one that the class does not have yet.
+        class body, a name of the module may take the place of one that the class does not have yet. Code that runs sees
+        no import for a type checker, and none that is below it, but what there is besides, None as well.
         """
         local = old.partition(".")[0]
         binder, bindings = self._symbols.possible_bindings(local, scope)
@@ -170,9 +180,25 @@ class ImportEdits:
             # All that is known of a library is that it has what this module imports from it.
             local in self._symbols.names_from_stars(binder) or any(path in modules for path, _ in binder.stars)
         )
-        is_only = len(found) == sum(not binds_none(binding) for binding in bindings) and not is_offered
-        are_all = bool(found) and is_only and binder.kind != "class"
+        is_typed = any(item.is_typing for item in found)
+        others = [binding for binding in bindings if is_typed or not binds_none(binding)]
+        is_seen = self._is_only_read() or any(self._may_have_run(item, scope) for item in found)
+        is_only = len(found) == len(others) and not is_offered
+        are_all = bool(found) and is_seen and is_only and binder.kind != "class"
         return sorted(found, key=lambda item: -len(item.path) * f"{old}.".startswith(f"{item.path}.")), are_all
+
+    def _may_have_run(self, item: ImportedName, scope: Scope) -> bool:
+        """Tell whether an import can have run when the code of ``scope`` that is visited does."""
+        is_later = item.scope is self._top and any(one.kind == "function" for one in _around(scope))
+        return not item.is_typing and (is_later or not comes_after(item.place, place_of([*self._parents, self.here])))
+
+    def _is_only_read(self) -> bool:
+        """Tell whether the code here is an annotation that Python does not evaluate when it defines a function."""
+        if isinstance(self.here, libcst.SimpleString):
+            return True
+        is_annotation = any(isinstance(node, libcst.Annotation) for node in self._parents)
+        origins = {self._path_of(item) for item in self._bindings.imports if item.path == "annotations"}
+        return is_annotation and "__future__" in origins
 
     def _known(self, new: str, scope: Scope, here: Place, homes: Sequence[ImportedName]) -> str | None:
         """Return the name that ``new`` has already at a place, or wherever one of ``homes`` gives the old name."""
@@ -276,7 +302,7 @@ class ImportEdits:
                     change.added.append(NewImport.of(added.new, local, home.path))
             if added.is_at_start or any(home.statement not in self._left for home in homes):
                 start.append(NewImport.of(added.new, local))
-            if added.is_at_start or any(_is_direct(home.place) for home in homes):
+            if added.is_at_start or any(is_direct(home.place) for home in homes):
                 same = (item for item in self._bindings.imports if (item.scope, item.local) == (scope, local))
                 gone += [item for item in same if item.is_typing and item.statement in self._left]
         for item in gone:
@@ -287,7 +313,7 @@ class ImportEdits:
     def _needed(self, scope: Scope, local: str) -> list[ImportedName]:
         """Return where a name is added, without the places that have it already when they run, or need it no more."""
         places = self._places(scope, local)
-        has_direct = any(map(_is_direct, places))
+        has_direct = any(map(is_direct, places))
         return [
             home
             for home in self._added[scope, local].homes
@@ -408,8 +434,3 @@ def _listed(module: libcst.Module) -> set[str]:
     statements = m.findall(module, m.Assign() | m.AnnAssign() | m.AugAssign() | m.Expr())
     listing = (one for one in statements if m.findall(one, m.Name("__all__")))
     return {cast("libcst.SimpleString", text).raw_value for one in listing for text in m.findall(one, m.SimpleString())}
-
-
-def _is_direct(place: Place) -> bool:
-    """Tell whether a statement is in no block of its module."""
-    return len(place) <= 1

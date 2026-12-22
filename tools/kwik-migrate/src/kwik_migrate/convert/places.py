@@ -43,6 +43,11 @@ def _in_block_of(first: Place, then: Place) -> int | None:
     return then[depth][1] if depth < len(then) and then[depth][0] is first[depth][0] else None
 
 
+def is_direct(place: Place) -> bool:
+    """Tell whether a statement is in no block of its module."""
+    return len(place) <= 1
+
+
 def runs_before(first: Place, then: Place, *, is_later: bool = False) -> bool:
     """
     Tell whether the statement at ``first`` has run whenever the code at ``then`` runs.
@@ -53,6 +58,12 @@ def runs_before(first: Place, then: Place, *, is_later: bool = False) -> bool:
         return True
     position = _in_block_of(first, then)
     return position is not None and (is_later or first[-1][1] < position)
+
+
+def comes_after(first: Place, then: Place) -> bool:
+    """Tell whether the statement at ``first`` is below the code at ``then``, in the innermost block that has both."""
+    shared = [(one[1], other[1]) for one, other in zip(first, then, strict=False) if one[0] is other[0]]
+    return bool(shared) and shared[-1][0] > shared[-1][1]
 
 
 def run_together(first: Place, other: Place, then: Place) -> bool:
@@ -97,7 +108,31 @@ class Bindings(libcst.CSTVisitor):
         if name in scope.bindings:
             return [item.place for item in self.imports if (item.scope, item.local) == (scope, name)]
         is_given = name in self._symbols.names_from_stars(scope) and self._symbols.lookup(name, scope) is not None
-        return self.stars if is_given and len(self.stars) == 1 else []
+        return self.stars if is_given and len(self.stars) == 1 and self._is_offered(scope.stars[0][0], name) else []
+
+    def _is_offered(self, module: str | None, name: str) -> bool:
+        """
+        Tell whether ``import *`` of a module gives a name whenever it runs.
+
+        The import of it there may stand in a block, as one for a type checker does, and an ``__all__`` that is more
+        than one literal may leave it out. What a library has is known by the API table alone.
+        """
+        seen: set[str | None] = set()
+        while module not in seen:
+            seen.add(module)
+            scope = self._symbols.module_scopes.get(module or "")
+            if scope is None:
+                return True
+            if "__all__" in scope.bindings and self._symbols.listed(scope) is None:
+                return False
+            there = Bindings(self._symbols, scope.name)
+            self._symbols.index.modules[scope.name].wrapper.module.visit(there)
+            if name in scope.bindings:
+                return any(map(is_direct, there.places_of(scope, name)))
+            if len(there.stars) != 1 or not is_direct(there.stars[0]):
+                return False
+            module = scope.stars[0][0]
+        return False
 
     def on_visit(self, node: libcst.CSTNode) -> bool:
         """Note what a statement binds."""

@@ -17,6 +17,7 @@ SESSION = "from sqlalchemy.orm import Session\n"
 READ = "def f(s: Session):\n    s.commit()\n"
 MAKE = "from kwik.database import create_session\n"
 MAKE_ASYNC = "from kwik.database import create_async_session\n"
+TYPED = "from typing import TYPE_CHECKING\n"
 NEW, OLD = "sys.version_info >= (3, 0)", "sys.version_info < (3, 0)"
 TOOLS = f"{SESSION}S1 = Session\n"
 
@@ -24,6 +25,23 @@ TOOLS = f"{SESSION}S1 = Session\n"
 def indented(text: str, depth: int = 1) -> str:
     """Return a block of code further to the right."""
     return "".join(f"{'    ' * depth}{line}\n" for line in text.splitlines())
+
+
+OFFERED = {
+    "models": "class Book: ...\n",
+    "old": f"{SESSION}{MAKE}",
+    "live": f"{ASYNC_SESSION}{MAKE_ASYNC}",
+    "typed": f"{TYPED}if TYPE_CHECKING:\n{indented(ASYNC_SESSION + MAKE_ASYNC)}",
+    "listed": f"{ASYNC_SESSION}{MAKE_ASYNC}__all__ = ['Path']\n__all__ += ['Query']\nPath = Query = 1\n",
+    "branch": f"import sys\nif sys.version_info < (3, 0):\n{indented(ASYNC_SESSION + MAKE_ASYNC)}",
+    "nested": "from app.typed import *\n",
+    "circle": "from app.round import *\n",
+    "round": "from app.circle import *\n",
+}
+"""
+The modules of the project that a star import may read. They give no name, those of 1.x, those of 2.0, or none of 2.0
+although they have them: for a type checker, in no list, in a branch that does not run, or in a module behind them.
+"""
 
 
 # Each module has a function ``f`` with a parameter for a session; its annotation is the class that the run has.
@@ -80,6 +98,14 @@ ANNOTATED = [
     f"{SESSION}from app.models import *\n{READ}",
     f"from app.live import *\n{SESSION}{READ}",
     f"{SESSION}{READ}from app.live import *\n",
+    # one that may give the new name, or gives it to a type checker alone
+    *(f"from app.{name} import *\n{SESSION}{READ}" for name in ("typed", "listed", "branch", "nested", "circle")),
+    # a type checker alone has the old name, and the run has None, or what a library gives
+    f"{TYPED}if TYPE_CHECKING:\n    {SESSION}else:\n    Session = None\n{READ}",
+    f"{TYPED}Session = None\nif TYPE_CHECKING:\n    {SESSION}{READ}",
+    f"{TYPED}from os.path import *\nif TYPE_CHECKING:\n    {SESSION}{READ}",
+    # the run has None until the import below the function
+    f"Session = None\n{READ}{SESSION}",
     # a class that has the name, or gets it for itself
     f"{SESSION}class A:\n    AsyncSession = 1\n    def f(self, s: Session):\n        s.commit()\nf = A().f\n",
     (  # it sees the name of the module when its own import does not run
@@ -95,7 +121,7 @@ ANNOTATED = [
 def test_a_name_that_an_annotation_needs(tmp_path: Path, source: str) -> None:
     """The module can be imported, and the annotation is the async class, which the stand-in makes by its name."""
     tools = f"{TOOLS}__all__ = ['Session']\n" if "tools import *" in source else TOOLS
-    convert_module(tmp_path, source, tools=tools, models="class Book: ...\n", live=ASYNC_SESSION)
+    convert_module(tmp_path, source, tools=tools, **OFFERED)
     with imported(tmp_path) as module:
         assert [cls.__name__ for cls in module.f.__annotations__.values()] == ["AsyncSession"]
         asyncio.run(module.f(AsyncStandIn()))
@@ -282,9 +308,8 @@ FACTORIES = {
 NEW_ONES = (
     *(ASYNC_SESSION, MAKE_ASYNC, "from vendor import AsyncSession\n"),
     *("import sqlalchemy.event\n", "import kwik.crud\n", "AsyncSession = None\n", "create_async_session = None\n"),
+    *("Session = None\n", "S = None\n", "create_session = None\n"),
 )
-OFFERED = {"models": "class Book: ...\n", "old": f"{SESSION}{MAKE}", "live": f"{ASYNC_SESSION}{MAKE_ASYNC}"}
-"""The modules of the project that a star import may read, which give no name, those of 1.x, or those of 2.0."""
 STARS = (*(f"from app.{name} import *\n" for name in OFFERED), "from os.path import *\n")
 SHARE = 0.1
 """How often a name of 2.0 is deleted."""

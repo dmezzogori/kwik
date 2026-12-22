@@ -607,6 +607,36 @@ def test_a_dependency_of_another_module(tmp_path: Path) -> None:
     assert done.files["src/app/api.py"] == files["src/app/api.py"]
 
 
+@pytest.mark.parametrize(
+    ("registered", "called", "is_converted"),
+    [
+        ("app.deps import pagination", None, True),
+        ("app.deps import pagination", "app.deps.paging import page", False),
+        ("app.deps.paging import page", "app.deps import pagination", False),
+        ("app.deps import pagination as pages", "app.deps.paging import page as first", False),
+        ("app.deps.paging import page", "app.more import last", False),
+    ],
+)
+def test_a_dependency_with_other_names(
+    tmp_path: Path,
+    registered: str,
+    called: str | None,
+    is_converted: bool,  # noqa: FBT001
+) -> None:
+    """A call counts under each name that the function gets on the way."""
+    names = [None if one is None else one.split()[-1] for one in (registered, called)]
+    files = {
+        "src/app/deps/paging.py": PAGE,
+        "src/app/deps/__init__.py": "from app.deps.paging import page as pagination\n",
+        "src/app/more.py": "from app.deps import pagination as last\n",
+        "src/app/api.py": f"from fastapi import Depends, FastAPI\nfrom {registered}\n{USED.replace('page', names[0])}",
+        "src/app/job.py": "" if called is None else f"from {called}\nprint({names[1]}(3))\n",
+    }
+    done = convert_files(tmp_path, files | {"pyproject.toml": ""})
+    assert done.files["src/app/deps/paging.py"] == (f"async {PAGE}" if is_converted else PAGE)
+    assert done.codes == ["CV001"] * is_converted
+
+
 def test_a_generator_that_only_computes(tmp_path: Path) -> None:
     """It stays as it is, with its annotation."""
     source = (

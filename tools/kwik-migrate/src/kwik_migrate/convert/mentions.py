@@ -144,12 +144,26 @@ def count_mentions(symbols: SymbolIndex, wanted: Collection[str]) -> Counter[str
     """
     found: Counter[str] = Counter()
     if wanted:
-        last = {name.rpartition(".")[2] for name in wanted}
+        last = _with_other_names(symbols, {name.rpartition(".")[2] for name in wanted})
         for module in symbols.index.iter_modules():
-            mentions = _Mentions(symbols, module.name, wanted, last, found)
-            if any(name in module.code for name in mentions.names):
-                module.wrapper.module.visit(mentions)
+            if any(name in module.code for name in last):
+                module.wrapper.module.visit(_Mentions(symbols, module.name, wanted, last, found))
     return found
+
+
+def _with_other_names(symbols: SymbolIndex, names: set[str]) -> set[str]:
+    """Return some names with those that they get by ``import ... as``, one after the other, in any module."""
+    scopes = [*symbols.module_scopes.values(), *(info.scope for info in symbols.owners.values())]
+    renamed = {
+        (binding.name, name)
+        for scope in scopes
+        for name, bindings in scope.bindings.items()
+        for binding in bindings
+        if isinstance(binding, Imported) and binding.name != name
+    }
+    while more := {new for old, new in renamed if old in names} - names:
+        names |= more
+    return names
 
 
 class _Mentions(ScopedReader):
@@ -159,17 +173,11 @@ class _Mentions(ScopedReader):
         super().__init__(symbols, module)
         self._wanted = wanted
         self._found = found
-        own = [self.scope, *(info.scope for info in symbols.owners.values() if info.module == module)]
-        self.names = last | {
-            name
-            for scope in own
-            for name, bindings in scope.bindings.items()
-            if any(isinstance(binding, Imported) and binding.name in last for binding in bindings)
-        }
-        """The names that may stand for one of those that are wanted here."""
+        self._last = last
+        """The names that may stand for one of those that are wanted."""
 
     def read(self, node: libcst.Name | libcst.Attribute) -> None:
-        if (node.value if isinstance(node, libcst.Name) else node.attr.value) in self.names:
+        if (node.value if isinstance(node, libcst.Name) else node.attr.value) in self._last:
             found = {info.name for info in self.symbols.functions_behind(node, self.scope)}
             found.add(self.symbols.resolve(node, self.scope) or "")
             self._found.update(found.intersection(self._wanted))

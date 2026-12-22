@@ -870,7 +870,7 @@ class Inference:
             )
         return self._star_names[scope.name]
 
-    def _listed(self, scope: Scope) -> set[str] | None:
+    def listed(self, scope: Scope) -> set[str] | None:
         """Return the names of a literal ``__all__``, else None."""
         declared = scope.bindings.get("__all__", [])
         if len(declared) != 1 or not isinstance(declared[0], Assigned):
@@ -882,7 +882,7 @@ class Inference:
         """Return the names ``from path import *`` binds in the module ``importer``."""
         if (path, importer) not in self._exported:
             scope = None if path is None else self.module_scopes.get(path)
-            listed = None if scope is None else self._listed(scope)
+            listed = None if scope is None else self.listed(scope)
             if listed is None:
                 reached = self._reached_by_stars(path, frozenset({importer}))
                 found = (self._own_exports(module) for module in reached)
@@ -895,7 +895,7 @@ class Inference:
         scope = None if path is None else self.module_scopes.get(path)
         if scope is None:
             return self._manifest_modules.get(path or "", set())
-        listed = self._listed(scope)
+        listed = self.listed(scope)
         return set(scope.bindings) if listed is None else listed
 
     def _reached_by_stars(self, path: str | None, without: frozenset[str] = frozenset()) -> list[str | None]:
@@ -908,7 +908,7 @@ class Inference:
                 continue
             reached[module] = None
             scope = None if module is None else self.module_scopes.get(module)
-            if scope is not None and self._listed(scope) is None:
+            if scope is not None and self.listed(scope) is None:
                 pending += [star for star, _ in scope.stars]
         return list(reached)
 
