@@ -15,14 +15,14 @@ hides that. An object of which nothing says what it is may be any: what reads ``
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
-from functools import cache, cached_property
+from functools import cache, cached_property, partial
 from typing import TYPE_CHECKING, Literal
 
 import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import FIRST_ITEM, PARAMETRIZE, argument, parametrized_names, without_subscript
-from kwik_migrate.convert.scopes import Assigned, Derived, Received
+from kwik_migrate.convert.scopes import Assigned, Derived, Entered, Received
 from kwik_migrate.convert.sites import TABLES
 from kwik_migrate.convert.solver import Solver
 
@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 COMPREHENSIONS = (libcst.ListComp, libcst.SetComp, libcst.GeneratorExp, libcst.DictComp)
 CONTAINERS = (*TABLES, *COMPREHENSIONS)
 """What has items: a table, or what a comprehension makes of another one."""
+WRITTEN_OUT = (*CONTAINERS, libcst.BaseString, libcst.BaseNumber)
+"""What is no object with a function as an attribute."""
 View = Literal["", "values", "items", "pair"]
 """What of a dictionary it is: itself, its ``values()`` or ``items()``, or one of these; ``enumerate`` has pairs too."""
 
@@ -113,6 +115,7 @@ class Tables:
         self._solver: Solver[Things] = Solver(NOTHING, _all)
         self._named = {reference.node: reference.module for reference in graph.references}
         self._callers = graph.callers
+        self._packages = {name.partition(".")[0] for name in symbols.module_scopes}
         self._under = {
             reference.node: found for reference in graph.references if (found := self._attributes_with(reference))
         }
@@ -185,12 +188,21 @@ class Tables:
 
     def _is_in_sight(self, node: libcst.Attribute, scope: Scope) -> bool:
         """Tell whether an attribute is one of an object whose construction gives it, in sight."""
-        return any(
+        things = self._read(node.value, scope)
+        return bool(self._classes_made(things)) or any(
             node.attr.value in self._attributes_of(thing.node, arg, thing.scope)
-            for thing in self._read(node.value, scope)
+            for thing in things
             if isinstance(thing.node, libcst.Call) and not thing.view
             for arg in thing.node.args
         )
+
+    def _classes_made(self, things: Things) -> set[str]:
+        """Return the classes of the project that functions are annotated to give an object of, for calls of them."""
+        calls = [
+            (thing.node, thing.scope) for thing in things if isinstance(thing.node, libcst.Call) and not thing.view
+        ]
+        found = {self._symbols.type_of(*call) for call in calls if self._class_of(*call) is None}
+        return {cls for cls in found if cls is not None and cls in self._symbols.classes}
 
     def _attributes_with(self, reference: ValueReference) -> frozenset[str]:
         """Return the attributes that have a function which is given to the constructor of an object."""
@@ -305,6 +317,9 @@ class Tables:
         if (cls := self._symbols.type_of(node.value, scope)) in self._symbols.classes and cls is not None:
             bindings += [binding for binding, _ in self._symbols.attribute_bindings(cls, name)]
             found |= self._solver.solve((cls, name), lambda: self._of_objects(cls, name))
+        elif classes := self._classes_made(holders):
+            for one in sorted(classes):
+                found |= self._solver.solve((one, name), partial(self._of_objects, one, name))
         elif name in self._read_as and self._is_unknown(node, scope):
             self._unknown[node] = scope
             found |= {Thing(node, scope)}
@@ -314,7 +329,39 @@ class Tables:
         """Tell whether nothing says what an attribute is read of: it is no module or class either."""
         holder = self._symbols.resolve(node.value, scope)
         is_object = holder is None or bool(self._symbols.variable_bindings(holder))
-        return is_object and node not in self._named and self._symbols.type_of(node.value, scope) is None
+        is_open = is_object and node not in self._named and self._symbols.type_of(node.value, scope) is None
+        return is_open and not self._is_foreign(node.value, scope)
+
+    def _is_foreign(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        """
+        Tell whether an expression certainly gives no object of the project.
+
+        That is so for a container, text or number that is written out, for what a class of a library makes, and for a
+        variable that has nothing else. A class is known by its name, which begins with a capital letter.
+        """
+        if isinstance(node, libcst.IfExp | libcst.BooleanOperation):
+            sides = (node.body, node.orelse) if isinstance(node, libcst.IfExp) else (node.left, node.right)
+            return all(self._is_foreign(side, scope) for side in sides)
+        if isinstance(node, libcst.Name):
+            bindings = self._symbols.variable_bindings(self._symbols.resolve(node, scope))
+            bindings = bindings or self._symbols.possible_bindings(node.value, scope)[1]
+            return bool(bindings) and not self._code.is_bound(node) and all(map(self._binds_foreign, bindings))
+        if not isinstance(node, libcst.Call):
+            return isinstance(node, WRITTEN_OUT)
+        name = self._symbols.resolve(without_subscript(node.func), scope) or ""
+        module, _, last = name.rpartition(".")
+        is_outside = module.partition(".")[0] not in self._packages
+        return name in names.MAKES_NO_OBJECT or (bool(module) and is_outside and last[:1].isupper())
+
+    def _binds_foreign(self, binding: Binding) -> bool:
+        match binding:
+            case Assigned(value=value, scope=scope):
+                return value is not None and self._is_foreign(value, scope)
+            case Entered(context=context, scope=scope):
+                return self._is_foreign(context, scope)
+            case Received(function=function, position=position):
+                return function.parameters[position][0].startswith("var_")
+        return False
 
     def _of_objects(self, cls: str, name: str) -> Things:
         """Return what an attribute may be of an object of a class, by all that are made in sight."""

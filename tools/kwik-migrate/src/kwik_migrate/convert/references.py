@@ -196,6 +196,10 @@ class References:
         given = self._given(call, node, scope)
         return given is not None and given.handling == "awaited"
 
+    def runs(self, function: RawFunction, parameter: str) -> bool:
+        """Tell whether a function certainly calls the one that it gets as ``parameter`` without awaiting it."""
+        return self._handling(function, parameter) in {"called", "threaded"}
+
     def _handling(self, function: RawFunction, parameter: str) -> Handling:
         key = (function, parameter)
         if key not in self._handled:

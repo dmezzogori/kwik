@@ -86,6 +86,7 @@ from kwik_migrate.convert.flow import Flow, Transactions
 from kwik_migrate.convert.held_managers import HeldManagers
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.listeners import Listeners
+from kwik_migrate.convert.registries import Registries
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, TEST
 from kwik_migrate.convert.scopes import ADDING, LOCALS
@@ -1361,6 +1362,7 @@ class _Outcome:
             elif not self._place_received(reference) and function not in seen:
                 seen.add(function)
                 self._place_value(reference, is_called=facts.families.of(function)[0] in called)
+        kept |= self._place_registered() if with_values else set()
         for name in sorted(self.converted - seen - kept) if with_values else ():
             self._place_decorated(name, called)
 
@@ -1369,6 +1371,17 @@ class _Outcome:
         symbols, call = self.facts.symbols, reference.receiver
         scope = symbols.scope_named(reference.holder, reference.module)
         return call is not None and symbols.resolve(call.func, scope) in names.ONLY_LOOKED_AT
+
+    def _place_registered(self) -> set[str]:
+        """Record the functions that decorators keep or give away, with one finding for each place, and return them."""
+        facts, found = self.facts, set()
+        registries = Registries(facts.symbols, facts.uses.decorators, facts.references.runs)
+        for name in filter(self._is_unrooted, sorted(self.converted)):
+            if (place := registries.place_of(name)) is not None:
+                site = CallSite(place.scope.module, *astuple(facts.symbols.span_of(place.scope.module, place.node)))
+                self._record(Blocked(site, name, place.scope.name, "CV011", findings.REGISTERED), ("registry", site))
+                found.add(name)
+        return found
 
     def _place_value(self, reference: ValueReference, *, is_called: bool) -> None:
         """Record a function that is a value: it may be called from anywhere."""
@@ -1774,7 +1787,7 @@ class _Outcome:
         return {
             blocked.holder
             for blocked, key in self.blocked.values()
-            if blocked.cause is None and key[0] not in {"lost", "table", "value"}
+            if blocked.cause is None and key[0] not in {"lost", "registry", "table", "value"}
         }
 
     def _to_edit_before(self) -> set[str]:

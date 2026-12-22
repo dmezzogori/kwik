@@ -387,6 +387,126 @@ def test_a_table_that_is_only_compared_with(tmp_path: Path) -> None:
         assert (names(a), codes(a)) == ({"load", "more"}, [])
 
 
+# -- kept by a decorator ---------------------------------------------------------------------------------------
+
+
+KEPT_BY = {
+    "in a dictionary": (
+        (
+            "HANDLERS = {}\ndef on(key):\n    def decorate(function):\n        HANDLERS[key] = function\n"
+            "        return function\n    return decorate\n"
+        ),
+        "@on('a')\n",
+        "HANDLERS[key] = function",
+    ),
+    "in a list": ("ALL = []\ndef reg(fn):\n    ALL.append(fn)\n    return fn\n", "@reg\n", "ALL.append(fn)"),
+    "in a list for each key": (
+        "ALL = {}\ndef reg(fn):\n    if made():\n        ALL.setdefault('a', []).append(fn)\n    return fn\n",
+        "@reg\n",
+        "ALL.setdefault",
+    ),
+    "in an object": (
+        "ALL = []\ndef reg(fn):\n    ALL.append(made(fn, name=fn.__name__))\n    return fn\n",
+        "@reg\n",
+        "ALL.append(made(fn",
+    ),
+    "in a tuple": ("ALL = {}\ndef reg(fn):\n    ALL[1] = (1, fn)\n    return fn\n", "@reg\n", "ALL[1] ="),
+    "in a new list": (
+        "ALL = []\ndef reg(fn):\n    global ALL\n    ALL += [fn]\n    return fn\n",
+        "@reg\n",
+        "ALL +=",
+    ),
+    "the wrapper": (
+        (
+            "ALL = {}\ndef reg(fn):\n    @functools.wraps(fn)\n    def inner(*args):\n        return fn(*args)\n"
+            "    ALL['a'] = inner\n    return inner\n"
+        ),
+        "@reg\n",
+        "ALL['a'] = inner",
+    ),
+    "something else with it": (
+        (
+            "ALL = {}\ndef reg(fn):\n    def inner(*args):\n        return fn(*args)\n    name = inner\n"
+            "    ALL['a'] = name\n    return fn\n"
+        ),
+        "@reg\n",
+        "ALL['a'] = name",
+    ),
+    "in a method": (
+        (
+            "class Bus:\n    def __init__(self): self.all = {}\n    def on(self, key):\n        def decorate(fn):\n"
+            "            self.all[key] = fn\n            return fn\n        return decorate\nBUS = Bus()\n"
+        ),
+        "@BUS.on('a')\n",
+        "self.all[key] = fn",
+    ),
+    "in another function": (
+        "ALL = []\ndef add(key, fn):\n    ALL.append((key, fn))\ndef reg(fn):\n    add('a', fn)\n    return fn\n",
+        "@reg\n",
+        "ALL.append((key",
+    ),
+    "in a library": (
+        "import vendor\ndef reg(fn):\n    vendor.connect(fn)\n    return fn\n",
+        "@reg\n",
+        "vendor.connect",
+    ),
+    "without giving it back": ("ALL = []\ndef reg(fn):\n    ALL.append(fn)\n", "@reg\n", "ALL.append(fn)"),
+    "by calling it": (
+        "def call(fn):\n    fn(1)\ndef reg(fn):\n    call(fn)\n    return fn\n",
+        "@reg\n",
+        "    call(fn)",
+    ),
+}
+
+
+@pytest.mark.parametrize("kept", KEPT_BY)
+@pytest.mark.parametrize("use", ["", f"{ROUTE}load(1), more(1)\n"])
+def test_a_function_that_its_decorator_keeps(tmp_path: Path, kept: str, use: str) -> None:
+    """The place has one finding, which names all of them, also when they are called elsewhere too."""
+    decorator, name, text = KEPT_BY[kept]
+    functions = "".join(name + one.replace("()", "(x)", 1) for one in (LOAD, MORE))
+    a = source_analysis(tmp_path, f"{decorator}{functions}{use}")
+    assert {"load", "more"} <= names(a)
+    [entry] = [entry for entry in a.entries if entry.code == "CV011"]
+    line = next(n for n, line in enumerate((HEADER + decorator).splitlines(), 1) if text in line)
+    assert (entry.line, entry.severity) == (line, "review")
+    assert "`app.m.load` and `app.m.more` become coroutines" in entry.message
+    assert "what calls them from there must await them" in entry.message
+    # The name of a function that its decorator does not give back is None.
+    assert codes(a) == (["CV011", "CV022"] if use and "without giving" in kept else ["CV011"])
+
+
+@pytest.mark.parametrize(
+    "decorator",
+    [
+        "def reg(fn):\n    fn.key = 1\n    return fn\n",
+        "def reg(fn):\n    setattr(fn, 'key', 1)\n    print(fn)\n    return fn\n",
+        "ALL = []\ndef reg(fn):\n    ALL.append(fn.__name__)\n    return fn\n",
+        "ALL = {}\ndef reg(fn):\n    ALL[fn.__name__] = 1\n    return fn\n",
+        "import inspect\nALL = {}\ndef reg(fn):\n    ALL[1] = inspect.signature(fn)\n    return fn\n",
+        (
+            "def reg(fn):\n    @functools.wraps(fn)\n    def inner(*args):\n        return fn(*args)\n"
+            "    inner.original = fn\n    return inner\n"
+        ),
+        "def mark(fn):\n    fn.key = 1\ndef reg(fn):\n    mark(fn)\n    return fn\n",
+        (
+            "def log(fn):\n    def inner(*args):\n        return fn(*args)\n    return inner\n"
+            "def reg(fn):\n    found = log(fn)\n    return found\n"
+        ),
+    ],
+)
+def test_a_decorator_that_does_not_keep_a_function(tmp_path: Path, decorator: str) -> None:
+    """It says something of it, reads it, or puts something around it."""
+    a = source_analysis(tmp_path, f"{decorator}@reg\n{LOAD}{ROUTE}load()\n")
+    assert (names(a), codes(a)) == ({"load", "route"}, [])
+
+
+def test_a_function_that_a_decorator_keeps_and_the_framework_calls(tmp_path: Path) -> None:
+    """It is as for a root whose name is written in a table."""
+    source = f"{KEPT_BY['in a list'][0]}@router.get('/')\n@reg\n{LOAD}"
+    assert codes(source_analysis(tmp_path, source)) == []
+
+
 # -- kept in an object -----------------------------------------------------------------------------------------
 
 
@@ -579,6 +699,66 @@ def test_an_object_that_is_not_known_whose_function_goes_somewhere_else(tmp_path
     assert (entry.code, "`app.m.run` uses the `handler` of an object" in entry.message) == ("CV011", True)
     looked = "def run(spec):\n    return spec.handler.__name__, spec.handler is None\n"
     assert codes(source_analysis(tmp_path, f"{LOAD}{SPEC}LOAD = Spec(load)\n{KNOWN}{looked}")) == []
+
+
+OTHERS = "SPECS = [Spec(load)]\nasync def run(ctx):\n    for spec in SPECS:\n        await spec.handler(ctx)\n"
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "data = {'a': 1}\n    data.handler(1)",
+        "data = [1] if text else {}\n    data.handler(1)",
+        "data = 'a'\n    if text:\n        data = (1, 2)\n    data.handler(1)",
+        "data = dict(a=1)\n    data.handler(1)",
+        "json.loads(text).handler(1)",
+        "given.handler(1)",
+        "others.handler(1)",
+        "CLIENT.handler(1)",
+        "vendor.Client().handler(1)",
+        "with vendor.Client() as client, open(text) as file:\n        client.handler(1), file.handler(1)",
+        "Holder().client.handler(1)",
+    ],
+)
+def test_an_object_that_is_known_to_be_another_one(tmp_path: Path, use: str) -> None:
+    """A dictionary that is written out, or an object of a library, has no function of the project."""
+    rest = "class Holder:\n    def __init__(self): self.client = vendor.Client()\nCLIENT = vendor.Client()\n"
+    rest += f"def other(text, *others, **given):\n    {use}\n"
+    source = f"import json, vendor\n{LOAD}{SPEC}{OTHERS}"
+    assert codes(source_analysis(tmp_path, source + rest)) == []
+    # It is no call of the function either.
+    a = source_analysis(tmp_path, f"import json, vendor\n{LOAD}{SPEC}SPECS = [Spec(load)]\n{rest}")
+    assert (codes(a), "nothing in sight calls what is in it" in a.entries[0].message) == (["CV022"], True)
+
+
+@pytest.mark.parametrize(
+    "use", ["text.handler(1)", "data = {}\n    data = made(data)\n    data.handler(1)", "made().handler(1)"]
+)
+def test_an_object_that_may_be_one_with_a_function(tmp_path: Path, use: str) -> None:
+    """A parameter without a type may be any, and so may what a function of a library gives."""
+    a = source_analysis(tmp_path, f"{LOAD}{SPEC}{OTHERS}def other(text):\n    {use}\n")
+    assert (codes(a), "of an object that is not known" in a.entries[0].message) == (["CV011"], True)
+
+
+@pytest.mark.parametrize("read", ["inspect.getsource", "inspect.isfunction", "inspect.getfile", "get_type_hints"])
+def test_a_function_whose_source_is_read(tmp_path: Path, read: str) -> None:
+    """Nothing calls it there."""
+    source = f"from typing import get_type_hints\n{LOAD}{SPEC}{OTHERS}"
+    a = source_analysis(tmp_path, f"{source}def lines():\n    return [{read}(spec.handler) for spec in SPECS]\n")
+    assert (names(a), codes(a)) == ({"load"}, [])
+
+
+@pytest.mark.parametrize(
+    "run", ["for spec in SPECS.values():\n        {}spec.handler(1)", "spec = SPECS.get(1)\n    {}spec.handler(1)"]
+)
+def test_an_object_that_an_annotated_function_makes(tmp_path: Path, run: str) -> None:
+    """It is one of that class, also in a table beside one that is written out."""
+    source = f"{LOAD}{MORE}{SPEC}def entry(n) -> Spec:\n    return Spec(partial(more, n))\n"
+    source += "SPECS = {'a': Spec(load), 'b': entry(2)}\n"
+    a = source_analysis(tmp_path, f"{source}def run():\n    {run.format('')}\n")
+    assert codes(a) == ["CV022", "CV022"]
+    assert all("`app.m.run` calls" in entry.message for entry in a.entries)
+    assert codes(source_analysis(tmp_path, f"{source}async def run():\n    {run.format('await ')}\n")) == []
 
 
 ASK = (

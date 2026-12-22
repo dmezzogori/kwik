@@ -533,6 +533,8 @@ MAKES_TABLE = frozenset(
     }
 )
 """What makes a table with the items of a container, and with its named arguments."""
+MAKES_NO_OBJECT = MAKES_TABLE | {"builtins.open", "builtins.str", "json.load", "json.loads"}
+"""The functions whose results are no objects of the project, and have none of its functions as an attribute."""
 JOINED_ITEMS = frozenset({ENUMERATE, "builtins.zip"})
 """Those whose items are tuples of the items of their arguments."""
 CHAINED_ITEMS = "itertools.chain"
@@ -557,7 +559,14 @@ ONLY_READ = frozenset(
             f"builtins.{name}"
             for name in ("callable", "getattr", "hasattr", "hash", "id", "isinstance", "print", "repr")
         ),
-        *("builtins.str", "functools.update_wrapper", "functools.wraps", "inspect.getdoc", "inspect.signature"),
+        *("builtins.str", "functools.update_wrapper", "functools.wraps", "typing.get_type_hints"),
+        *(
+            f"inspect.{name}"
+            for name in (
+                *("getcomments", "getdoc", "getfile", "getfullargspec", "getmodule", "getsource", "getsourcefile"),
+                *("getsourcelines", "isfunction", "ismethod", "isroutine", "signature"),
+            )
+        ),
     }
 )
 """The functions that read something of a function they are given, and do not call it."""

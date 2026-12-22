@@ -33,7 +33,7 @@ CALLED = f"@deco\n{LOAD}def f():\n    return load()\n"
         (f"def make(name):\n{indent(BOTH, '    ')}    return deco\n", "@make(1)"),
         (ASSIGNED, "@deco"),
         (PASSED, "@deco"),
-        ("def deco(fn):\n    made(fn)\n    fn.tag = 1\n    return fn\n", "@deco"),
+        ("def deco(fn):\n    print(fn)\n    fn.tag = 1\n    return fn\n", "@deco"),
         ("def make(name):\n    def deco(fn):\n        return fn\n    return deco\n", "@make('x')"),
         ("import tenacity\n", "@tenacity.retry(stop=1)"),
         ("from tenacity import retry\n", "@retry"),

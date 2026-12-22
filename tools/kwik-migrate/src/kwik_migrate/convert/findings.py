@@ -140,6 +140,8 @@ AWAIT_GIVEN = "await it in `{}`, or give it a function that stays sync"
 AWAIT_ATTRIBUTE = "await what is called from there, or put a function that stays sync in its place"
 AWAIT_TABLE = "await what is called from the table, and add its functions to `async_roots`"
 AWAIT_LOST = "leave it if it is awaited or run from there, and await the call if its result is needed"
+REGISTERED = "a decorator keeps {1}, or gives {1} to other code, in `{0}`: what calls {1} from there must await {1}"
+AWAIT_REGISTERED = "await what is called from there, and add what the decorator is written on to `async_roots`"
 AWAIT_CLOSURE = "await what a call of the function that `{}` gives returns"
 SPLIT = "split it by hand: an async version for the first and a sync one for the second"
 SPLIT_CALL = "make both async, or do what works on the sync one in a function of its own"
@@ -227,6 +229,13 @@ def _names(given: Sequence[str]) -> str:
     return ", ".join(f"`{name}`" for name in unique[:MANY]) + (f" and {rest} more" if rest > 0 else "")
 
 
+def _become(items: Sequence[Blocked]) -> tuple[str, str]:
+    """Return that the functions of some items become coroutines, naming each, and the pronoun for them."""
+    functions = list(dict.fromkeys(f"`{item.target}`" for item in items))
+    is_one = len(functions) == 1
+    return f"{listed(functions)} {'becomes a coroutine' if is_one else 'become coroutines'}", "it" if is_one else "them"
+
+
 class Findings:
     """Makes the entries of an analysis."""
 
@@ -288,6 +297,8 @@ class Findings:
                 return self._entry("CV011", *place, message, first.fix or "")
             case "table":
                 return self._table(subject[0], items)  # type: ignore[index]
+            case "registry":
+                return self._registered(items)
             case "lost":
                 message = f"`{first.holder}` calls the coroutine `{first.target}` without awaiting it: {first.reason}"
                 return self._entry("CV011", *place, message, AWAIT_LOST)
@@ -321,11 +332,16 @@ class Findings:
             message += f", through {_names(path)}"
         return self._at_function("CV031", method, message, BRIDGE)
 
+    def _registered(self, items: Sequence[Blocked]) -> Entry:
+        """Return the entry of a decorator that keeps functions which become coroutines."""
+        become, them = _become(items)
+        message = f"{become}, and {REGISTERED.format(items[0].holder, them)}"
+        return self._entry("CV011", items[0].site.module, items[0].site.line, message, AWAIT_REGISTERED)
+
     def _table(self, table: CallSite, items: Sequence[Blocked]) -> Entry:
         """Return the entry of a table with functions that become coroutines, which it names one by one."""
-        functions = list(dict.fromkeys(f"`{item.target}`" for item in items))
-        one, them = ("becomes a coroutine", "it") if len(functions) == 1 else ("become coroutines", "them")
-        message = f"{listed(functions)} {one}, and in `{items[0].holder}` a table has {them}: "
+        become, them = _become(items)
+        message = f"{become}, and in `{items[0].holder}` a table has {them}: "
         return self._entry(items[0].code or "", table.module, table.line, message + items[0].reason, AWAIT_TABLE)
 
     def _caller(self, first: Blocked, items: Sequence[Blocked]) -> Entry:

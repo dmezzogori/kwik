@@ -214,6 +214,11 @@ def function_parameter(decorator: RawFunction, expression: libcst.BaseExpression
     """
     if not decorator.returned or decorator.is_generator or decorator.node.asynchronous is not None:
         return None
+    return given_parameter(decorator, expression, place)
+
+
+def given_parameter(decorator: RawFunction, expression: libcst.BaseExpression, place: int | str = 0) -> str | None:
+    """Return the same for one that may give nothing back."""
     named = [param.name.value for kind, param in decorator.parameters if not kind.startswith("var_")]
     if isinstance(place, int):
         positional = [param.name.value for kind, param in decorator.parameters if kind.startswith("positional")]
@@ -246,6 +251,14 @@ class Decorators:
                     stack.gives_coroutine, stack.kinds = False, kinds
                     stack.unknown.append(site)
         return self._known[info.scope]
+
+    def applied(self, info: FunctionInfo) -> Iterator[tuple[RawFunction, str]]:
+        """Yield the functions of the project that get a function as its decorators, each with its parameter."""
+        for site in self._of.get(info.scope, ()):
+            for raw in self._reader.functions(site.node, site.scope, set()):
+                parameter = None if raw is None else given_parameter(raw, site.node)
+                if raw is not None and parameter is not None:
+                    yield raw, parameter
 
     def give_coroutine(self, info: FunctionInfo) -> bool:
         """Tell whether a call of a function gives its coroutine through all its decorators."""
