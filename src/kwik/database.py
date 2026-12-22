@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import inspect
 from contextlib import asynccontextmanager, contextmanager
-from functools import partial
 from typing import TYPE_CHECKING, Any, Concatenate
 
 import anyio
@@ -33,6 +32,7 @@ from sqlalchemy.ext.asyncio import create_async_engine as _create_async_engine
 from sqlalchemy.orm import Session, SessionTransaction, sessionmaker
 from sqlalchemy.pool import QueuePool
 
+from kwik._callables import describe_callable, is_coroutine_callable
 from kwik.concurrency import run_blocking
 from kwik.logging import logger
 
@@ -76,11 +76,11 @@ def on_engine_created(callback: Callable[[Engine | AsyncEngine], object]) -> Cal
         wrapped in ``functools.partial``: kwik calls it synchronously and would never await it.
 
     """
-    target: object = callback
-    while isinstance(target, partial):
-        target = target.func
-    if inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(type(target).__call__):
-        msg = "on_engine_created needs a sync callable, not a coroutine function or an object with an async __call__"
+    if is_coroutine_callable(callback):
+        msg = (
+            f"on_engine_created needs a sync callable, and {describe_callable(callback)} is a coroutine function "
+            "or an object with an async __call__"
+        )
         raise TypeError(msg)
     token = object()
     _engine_created_callbacks[token] = callback

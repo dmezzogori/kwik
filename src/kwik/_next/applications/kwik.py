@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 from contextlib import asynccontextmanager
 from pprint import pformat
 from typing import TYPE_CHECKING
@@ -13,6 +12,8 @@ from fastapi.middleware.gzip import GZipMiddleware
 from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
+from kwik._callables import describe_callable, is_coroutine_callable
+from kwik._next.auth.store import _async_factory_error
 from kwik._next.dependencies.session import _commit_session
 
 # The time zone check lives in a module shared with the 1.x application; its names stay importable from here.
@@ -52,12 +53,6 @@ if TYPE_CHECKING:
 _LIFESPAN_STATE = ("settings", "SessionLocal")
 
 
-def _qualified_name(dependency: Callable[..., object]) -> str:
-    """Return the module and qualified name of a dependency; a callable object is named by its class."""
-    named = dependency if hasattr(dependency, "__qualname__") else type(dependency)
-    return f"{named.__module__}.{named.__qualname__}"
-
-
 def _warn_if_overrides_in_production(app: FastAPI, settings: BaseKwikSettings) -> None:
     """Warn when a production application starts with dependency overrides, which slow down every request."""
     if settings.APP_ENV != "production" or not app.dependency_overrides:
@@ -65,7 +60,7 @@ def _warn_if_overrides_in_production(app: FastAPI, settings: BaseKwikSettings) -
     logger.warning(
         "Dependency overrides are set in production: {}. With any override FastAPI rebuilds every request's "
         "dependency graph, which slows down all of them; keep overrides for tests.",
-        ", ".join(_qualified_name(dependency) for dependency in app.dependency_overrides),
+        ", ".join(describe_callable(dependency) for dependency in app.dependency_overrides),
     )
 
 
@@ -176,16 +171,17 @@ class Kwik:
         Raises
         ------
         TypeError
-            When `seed_db` is neither a coroutine function nor an object with an async `__call__`.
+            When `seed_db` is neither a coroutine function nor an object with an async `__call__`, or
+            `auth_session_store_factory` is one: the factory returns the store, not an awaitable.
         ValueError
             When both `auth_session_store` and `auth_session_store_factory` are given.
 
         """
-        if seed_db is not None and not (
-            inspect.iscoroutinefunction(seed_db) or inspect.iscoroutinefunction(type(seed_db).__call__)
-        ):
-            msg = f"seed_db must be a coroutine function (async def), and {_qualified_name(seed_db)} is not"
+        if seed_db is not None and not is_coroutine_callable(seed_db):
+            msg = f"seed_db must be a coroutine function (async def), and {describe_callable(seed_db)} is not"
             raise TypeError(msg)
+        if auth_session_store_factory is not None and is_coroutine_callable(auth_session_store_factory):
+            raise _async_factory_error(auth_session_store_factory)
         if auth_session_store is not None and auth_session_store_factory is not None:
             msg = "pass auth_session_store or auth_session_store_factory, not both"
             raise ValueError(msg)

@@ -30,7 +30,8 @@ TIME_ZONE_CHECK_TIMEOUT_MS = TIME_ZONE_CHECK_TIMEOUT_SECONDS * 1000
 # Drivers that accept `connect_timeout` and the `options` start-up parameter.
 TIME_LIMIT_DRIVERS = frozenset({"psycopg", "psycopg2"})
 # The check connects synchronously, from a worker thread, so for an async engine it uses this sync driver, a dependency
-# of kwik, whatever async driver the URL names.
+# of kwik, whatever async driver the URL names. The URL's options stay as they are: one that psycopg does not know, such
+# as another driver's `?ssl=require`, makes the check fail, which is only logged at debug level.
 SYNC_DRIVER_NAME = "postgresql+psycopg"
 
 

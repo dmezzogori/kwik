@@ -8,12 +8,13 @@ that lets a seed commit for real writes a marker role and deletes it, because th
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
 import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from functools import partial
+from functools import partial, wraps
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
@@ -32,9 +33,10 @@ from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from kwik._next.applications import Kwik
-from kwik._next.auth import InMemoryAuthSessionStore, open_session
+from kwik._next.auth import InMemoryAuthSessionStore, open_session, revoke_user_sessions
 from kwik._next.crud import Context, crud_roles, crud_users
 from kwik._next.dependencies import (  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
+    AuthSessions,
     Session,
     current_token,
 )
@@ -72,6 +74,8 @@ if TYPE_CHECKING:
 PING_PATH = "/ping"
 DATABASE_PATH = "/database"
 TOKEN_PATH = "/token"
+REVOKE_PATH = "/revoke"
+USER_ID = 1
 
 api_router = APIRouter()
 
@@ -92,6 +96,12 @@ async def read_from_database(session: Session) -> dict[str, int | None]:
 async def read_token(token: current_token) -> dict[str, int | None]:
     """Answer with the user of the bearer token, after the auth-session check."""
     return {"sub": token.sub}
+
+
+@api_router.post(REVOKE_PATH)
+async def revoke_sessions(store: AuthSessions) -> dict[str, bool]:
+    """Revoke a user's sessions and answer whether they were, as a password reset does."""
+    return {"revoked": await revoke_user_sessions(user_id=USER_ID, store=store)}
 
 
 @dataclass
@@ -217,6 +227,18 @@ class TestKwikApplicationCreation:
         assert app.exception_handlers[ValueError] is value_error_handler
 
 
+async def async_store_factory(
+    _request: Request | None, _session: AsyncSession, _settings: BaseKwikSettings
+) -> AuthSessionStore:
+    """Return a store, as a coroutine function: a factory that kwik refuses."""
+    return InMemoryAuthSessionStore()
+
+
+ASYNC_FACTORY_REFUSED = (
+    r"auth_session_store_factory must be a plain function that returns the store, and \S+\.async_store_factory "
+)
+
+
 class TestAuthSessionStoreConfiguration:
     """The application takes a store or a store factory, and holds both on its state from construction on."""
 
@@ -253,7 +275,6 @@ class TestAuthSessionStoreConfiguration:
     @pytest.mark.parametrize("after_construction", [False, True], ids=["passed", "assigned-after-construction"])
     async def test_factory_is_used_in_a_request(self, settings: BaseKwikSettings, *, after_construction: bool) -> None:
         """A factory, passed or assigned once the application exists, builds the store that checks a request's token."""
-        user_id = 1
         store = InMemoryAuthSessionStore()
         calls: list[tuple[str | None, AsyncSession, BaseKwikSettings]] = []
 
@@ -266,8 +287,8 @@ class TestAuthSessionStoreConfiguration:
             kwik_app.app.state.auth_session_store_factory = factory
         else:
             kwik_app = Kwik(settings=settings, api_router=api_router, auth_session_store_factory=factory)
-        known = await open_session(user_id=user_id, settings=settings, store=store)
-        unknown = await open_session(user_id=user_id, settings=settings, store=InMemoryAuthSessionStore())
+        known = await open_session(user_id=USER_ID, settings=settings, store=store)
+        unknown = await open_session(user_id=USER_ID, settings=settings, store=InMemoryAuthSessionStore())
         path = f"{settings.API_V1_STR}{TOKEN_PATH}"
 
         async with running(kwik_app.app), KwikClient(kwik_app.app) as client:
@@ -276,13 +297,41 @@ class TestAuthSessionStoreConfiguration:
             refused = await client.get(path, headers={"Authorization": f"Bearer {unknown.access_token}"})
 
         assert accepted.status_code == HTTPStatus.OK
-        assert accepted.json() == {"sub": user_id}
+        assert accepted.json() == {"sub": USER_ID}
         assert refused.status_code == HTTPStatus.UNAUTHORIZED
         assert [called_path for called_path, _, _ in calls] == [path, path]
         for _, session, passed_settings in calls:
             assert isinstance(session, KwikAsyncSession)
             assert session.bind is app_engine
             assert passed_settings is settings
+
+    @pytest.mark.parametrize("wrap", [lambda factory: factory, partial], ids=["function", "partial"])
+    def test_async_factory_is_rejected_at_construction(
+        self, settings: BaseKwikSettings, wrap: Callable[..., Any]
+    ) -> None:
+        """A coroutine function would give a coroutine for a store, so it is refused, by name."""
+        with pytest.raises(TypeError, match=ASYNC_FACTORY_REFUSED):
+            Kwik(settings=settings, api_router=api_router, auth_session_store_factory=wrap(async_store_factory))
+
+    async def test_async_factory_assigned_later_is_rejected_in_the_request(self, settings: BaseKwikSettings) -> None:
+        """A coroutine function assigned after construction fails a request with a valid token, with the same error."""
+        app = Kwik(settings=settings, api_router=api_router).app
+        app.state.auth_session_store_factory = async_store_factory
+        tokens = await open_session(user_id=USER_ID, settings=settings, store=InMemoryAuthSessionStore())
+        headers = {"Authorization": f"Bearer {tokens.access_token}"}
+
+        async with running(app), KwikClient(app) as client:
+            with pytest.raises(TypeError, match=ASYNC_FACTORY_REFUSED):
+                await client.get(f"{settings.API_V1_STR}{TOKEN_PATH}", headers=headers)
+
+    async def test_async_factory_fails_a_password_reset(self, settings: BaseKwikSettings) -> None:
+        """Revoking a user's sessions raises, instead of answering while the sessions stay active."""
+        app = Kwik(settings=settings, api_router=api_router).app
+        app.state.auth_session_store_factory = async_store_factory
+
+        async with running(app), KwikClient(app) as client:
+            with pytest.raises(TypeError, match=ASYNC_FACTORY_REFUSED):
+                await client.post(f"{settings.API_V1_STR}{REVOKE_PATH}")
 
     async def test_lifespan_leaves_the_store_attributes_alone(self, settings: BaseKwikSettings) -> None:
         """What the attributes hold when the application starts is there while it runs and after it stopped."""
@@ -323,6 +372,7 @@ async def coroutine_seed(_session: AsyncSession, _settings: BaseKwikSettings) ->
     """Do nothing."""
 
 
+@wraps(coroutine_seed)
 def wrapped_seed(session: AsyncSession, settings: BaseKwikSettings) -> Awaitable[None]:
     """Return the coroutine of `coroutine_seed`, as a sync wrapper around a seed does."""
     return coroutine_seed(session, settings)
@@ -382,20 +432,27 @@ class TestSeedingFunctionality:
         assert kwik_app._seed_db is None
 
     @pytest.mark.parametrize(
-        "seed_db",
-        [plain_seed, wrapped_seed, partial(plain_seed), MagicMock()],
-        ids=["function", "function-returning-a-coroutine", "partial", "mock"],
+        ("seed_db", "name"),
+        [
+            (plain_seed, f"{__name__}.plain_seed"),
+            (wrapped_seed, f"{__name__}.wrapped_seed (a wrapper of {__name__}.coroutine_seed)"),
+            (partial(plain_seed), f"{__name__}.plain_seed"),
+            (MagicMock(), "unittest.mock.MagicMock"),
+        ],
+        ids=["function", "wrapper-returning-a-coroutine", "partial", "mock"],
     )
     def test_plain_seed_db_is_rejected_at_construction(
-        self, settings: BaseKwikSettings, seed_db: Callable[..., Any]
+        self, settings: BaseKwikSettings, seed_db: Callable[..., Any], name: str
     ) -> None:
-        """A seed that is not a coroutine function is refused when the application is built, not when it starts."""
-        with pytest.raises(TypeError, match=r"seed_db must be a coroutine function \(async def\)"):
+        """A seed that is not a coroutine function is refused, by name, when the application is built."""
+        message = f"seed_db must be a coroutine function (async def), and {name} is not"
+        with pytest.raises(TypeError, match=re.escape(message)):
             Kwik(settings=settings, api_router=api_router, seed_db=seed_db)
 
     async def test_async_callables_are_accepted_as_seed_db(self, settings: BaseKwikSettings) -> None:
-        """An object with an async ``__call__`` and a partial of a coroutine function are awaited like one."""
+        """An object with an async ``__call__``, and a partial of one or of a coroutine function, are awaited."""
         seed = AsyncSeed()
+        seed_in_partial = AsyncSeed()
         sessions: list[AsyncSession] = []
 
         async def seed_with_label(label: str, session: AsyncSession, _settings: BaseKwikSettings) -> None:
@@ -404,9 +461,11 @@ class TestSeedingFunctionality:
 
         async with (
             running(Kwik(settings=settings, api_router=api_router, seed_db=seed).app),
+            running(Kwik(settings=settings, api_router=api_router, seed_db=partial(seed_in_partial)).app),
             running(Kwik(settings=settings, api_router=api_router, seed_db=partial(seed_with_label, "label")).app),
         ):
             assert len(seed.sessions) == 1
+            assert len(seed_in_partial.sessions) == 1
             assert len(sessions) == 1
 
 
@@ -900,6 +959,9 @@ class TestDatabaseTimeZoneCheck:
         assert_state_is_clean(app)
 
 
+TOO_FEW_CONNECTIONS = 1
+
+
 class TestLifespanEngine:
     """The lifespan creates one async engine, puts its session factory on the state, and always disposes of it."""
 
@@ -919,6 +981,18 @@ class TestLifespanEngine:
             assert app_engines.disposed == []
 
         assert_disposed_once(app_engines)
+
+    async def test_startup_warns_when_the_pools_can_exceed_the_connection_limit(
+        self, settings: BaseKwikSettings, loguru_messages: list[str]
+    ) -> None:
+        """The start-up compares the pool settings with the database's connection limit, and warns once."""
+        limited = settings.model_copy(update={"POSTGRES_MAX_CONNECTIONS": TOO_FEW_CONNECTIONS})
+
+        async with running(Kwik(settings=limited, api_router=api_router).app):
+            pass
+
+        warning = f"exceeds POSTGRES_MAX_CONNECTIONS={TOO_FEW_CONNECTIONS}"
+        assert len([message for message in loguru_messages if warning in message]) == 1
 
     async def test_state_is_set_for_the_seed_and_removed_at_shutdown(self, settings: BaseKwikSettings) -> None:
         """The settings and the session factory are on the state when the seed runs, and gone after the shutdown."""

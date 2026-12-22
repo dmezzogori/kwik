@@ -682,7 +682,7 @@ def test_on_engine_created_refuses_coroutine_functions() -> None:
     async def callback(_engine: Engine | AsyncEngine) -> None:
         return None
 
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match=r"\.callback is a coroutine function"):
         on_engine_created(callback)
 
 
@@ -693,9 +693,9 @@ def test_on_engine_created_refuses_objects_with_an_async_call() -> None:
         async def __call__(self, _engine: Engine | AsyncEngine) -> None:
             return None
 
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match=r"\.AsyncCallable is a coroutine function or an object"):
         on_engine_created(AsyncCallable())
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match=r"\.AsyncCallable is a coroutine function or an object"):
         on_engine_created(partial(AsyncCallable()))
 
 

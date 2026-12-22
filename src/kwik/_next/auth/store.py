@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import TYPE_CHECKING, Protocol
+
+from kwik._callables import describe_callable
 
 # The record lives in a module shared with the 1.x store; it stays importable from here.
 from kwik.auth._records import AuthSession
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from datetime import datetime
 
     from fastapi import FastAPI, Request
@@ -69,6 +73,14 @@ class AuthSessionStore(Protocol):
         """Set ``revoked_at`` on the session and on every session whose ``parent_session_id`` is it."""
 
 
+def _async_factory_error(factory: Callable[..., object]) -> TypeError:
+    """Return the error that refuses a store factory whose result has to be awaited."""
+    return TypeError(
+        "auth_session_store_factory must be a plain function that returns the store, "
+        f"and {describe_callable(factory)} returns an awaitable"
+    )
+
+
 def _application_store(
     app: FastAPI, *, request: Request | None, session: AsyncSession, settings: BaseKwikSettings | None = None
 ) -> AuthSessionStore | None:
@@ -77,6 +89,11 @@ def _application_store(
 
     The factory is called with ``request``, ``session`` and ``settings``. Without ``settings`` it gets
     ``app.state.settings``, which is read only when there is a factory.
+
+    Raises:
+        TypeError: If the factory returns an awaitable, as a coroutine function does. Taken for a store, it would fail
+            the requests with a token, and leave a user's sessions active when a password reset revokes them.
+
     """
     store: AuthSessionStore | None = getattr(app.state, "auth_session_store", None)
     if store is not None:
@@ -84,7 +101,12 @@ def _application_store(
     factory = getattr(app.state, "auth_session_store_factory", None)
     if factory is None:
         return None
-    return factory(request, session, app.state.settings if settings is None else settings)
+    built = factory(request, session, app.state.settings if settings is None else settings)
+    if inspect.isawaitable(built):
+        if inspect.iscoroutine(built):
+            built.close()
+        raise _async_factory_error(factory)
+    return built
 
 
 def store_for(app: FastAPI, session: AsyncSession) -> AuthSessionStore | None:
@@ -95,5 +117,9 @@ def store_for(app: FastAPI, session: AsyncSession) -> AuthSessionStore | None:
     ``app.state.auth_session_store_factory`` builds one, called with no request, ``session``
     and ``app.state.settings``, so a store bound to the caller's database session works here as
     it does in a request. Without either, the application has no store and this returns None.
+
+    Raises:
+        TypeError: If the factory returns an awaitable; it must be a plain function that returns the store.
+
     """
     return _application_store(app, request=None, session=session)

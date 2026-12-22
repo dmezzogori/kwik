@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+import pytest
 from fastapi import FastAPI
 
 from kwik._next.auth import AuthSession, InMemoryAuthSessionStore, store_for
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Coroutine
+
     from fastapi import Request
 
     from kwik.settings import BaseKwikSettings
@@ -192,3 +197,36 @@ def test_store_for_prefers_instance_then_factory(settings: BaseKwikSettings) -> 
     app.state.auth_session_store = instance
     assert store_for(app, _SENTINEL_SESSION) is instance  # type: ignore[arg-type]
     assert len(calls) == 1
+
+
+async def test_store_for_refuses_a_factory_that_gives_a_coroutine(settings: BaseKwikSettings) -> None:
+    """A coroutine is not a store: `store_for` closes it, so it is not reported as never awaited, and raises."""
+    given: list[Coroutine[object, object, InMemoryAuthSessionStore]] = []
+
+    async def build() -> InMemoryAuthSessionStore:
+        return InMemoryAuthSessionStore()
+
+    def coroutine_factory(*_: object) -> Awaitable[InMemoryAuthSessionStore]:
+        given.append(build())
+        return given[0]
+
+    app = FastAPI()
+    app.state.settings = settings
+    app.state.auth_session_store_factory = coroutine_factory
+
+    with pytest.raises(
+        TypeError, match=r"must be a plain function that returns the store, and \S+\.coroutine_factory "
+    ):
+        store_for(app, _SENTINEL_SESSION)  # type: ignore[arg-type]
+
+    assert inspect.getcoroutinestate(given[0]) == inspect.CORO_CLOSED
+
+
+async def test_store_for_refuses_a_factory_that_gives_another_awaitable(settings: BaseKwikSettings) -> None:
+    """An awaitable that is not a coroutine, a future for example, is refused as well."""
+    app = FastAPI()
+    app.state.settings = settings
+    app.state.auth_session_store_factory = lambda *_: asyncio.get_running_loop().create_future()
+
+    with pytest.raises(TypeError, match="must be a plain function that returns the store"):
+        store_for(app, _SENTINEL_SESSION)  # type: ignore[arg-type]
