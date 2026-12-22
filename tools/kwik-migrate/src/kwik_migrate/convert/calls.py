@@ -77,6 +77,8 @@ class ValueReference:
     node: libcst.BaseExpression = field(repr=False, compare=False)
     call: libcst.Call | None = field(default=None, repr=False, compare=False)
     receiver: libcst.Call | None = field(default=None, repr=False, compare=False)
+    table: libcst.BaseExpression | None = field(default=None, repr=False, compare=False)
+    """The outermost list, tuple, set or dictionary that it is in, also through a call such as ``Spec(handler=f)``."""
     within: tuple[libcst.BaseExpression, ...] = field(default=(), repr=False, compare=False)
 
 
@@ -201,6 +203,7 @@ class _Builder:
                         node=site.node,
                         call=call,
                         receiver=self._receiver(site, call),
+                        table=self.code.tables.get(site.node),
                         within=site.within,
                     )
                 )

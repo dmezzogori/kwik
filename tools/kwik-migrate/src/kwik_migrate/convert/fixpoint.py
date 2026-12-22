@@ -24,6 +24,7 @@ from kwik_migrate.convert.contexts import (
     is_run_in_thread,
 )
 from kwik_migrate.convert.families import Families, find_forced, find_stores, store_sessions
+from kwik_migrate.convert.references import References
 from kwik_migrate.convert.roots import BACKGROUND_TASK, EXTERNAL_OVERRIDE, is_in_tests
 from kwik_migrate.convert.scopes import LOCALS, parameters_of
 from kwik_migrate.convert.symbols import FunctionInfo
@@ -190,6 +191,11 @@ class Facts:
                 self.await_kwik.append(use.holder)
             elif use.kind == "loop":
                 self.starts_loop.add(use.holder)
+
+    @cached_property
+    def references(self) -> References:
+        """What reads the uses of functions that are named and not called."""
+        return References(self.symbols, self.graph)
 
     @cached_property
     def given_both(self) -> dict[str, tuple[str, tuple[Part, ...]]]:

@@ -60,6 +60,8 @@ AROUND = "it {}, and gets the coroutine before it has run"
 IN_WRAPPER = "in the wrapper `{}`, which has to await what it is around as well"
 LIBRARY_AROUND = "`{}` takes the plain wrapper `{}` for a sync function, and is done before the coroutine has run"
 IN_TABLE = "it is named here and not called, and nothing in sight calls it"
+IN_TABLE_ALONE = "nothing in sight calls what is in it"
+CALLED_FROM_TABLE = "`{}` calls what is in it without awaiting, in line {}"
 PASSED_ON = "it is named here and not called: what calls it from there must await it"
 UNDER_DECORATOR = "a decorator that is not known calls it, and nothing in sight does"
 SESSION_FOR = "it makes a session that `{}` uses, in a function that stays sync"
@@ -83,6 +85,7 @@ ANNOTATE = "annotate the object with its async class, as in `db: AsyncSession`, 
 AWAIT_PROTOCOL = "await the call, and make the method a coroutine in every class that takes the place of the protocol"
 AWAIT_HIDDEN = "await the call, once what is between it and the function gives the coroutine"
 ADD_ROOT = "add it to `async_roots` when what calls it awaits it"
+AWAIT_TABLE = "await what is called from the table, and add its functions to `async_roots`"
 AWAIT_CLOSURE = "await what a call of the function that `{}` gives returns"
 SPLIT = "split it by hand: an async version for the first and a sync one for the second"
 SPLIT_CALL = "make both async, or do what works on the sync one in a function of its own"
@@ -185,6 +188,8 @@ class Findings:
             case "script" | "stack":
                 message = f"`{first.target}` becomes a coroutine, and {first.reason}"
                 return self._entry("CV022", *place, message, first.fix or "")
+            case "table":
+                return self._table(subject, items)  # type: ignore[arg-type]
             case "value":
                 message = f"`{first.target}` becomes a coroutine, and in `{first.holder}` {first.reason}"
                 return self._entry(first.code or "", *place, message, first.fix or ADD_ROOT)
@@ -214,6 +219,13 @@ class Findings:
         if path:
             message += f", through {_names(path)}"
         return self._at_function("CV031", method, message, BRIDGE)
+
+    def _table(self, table: CallSite, items: Sequence[Blocked]) -> Entry:
+        """Return the entry of a table with functions that become coroutines, which it names one by one."""
+        functions = list(dict.fromkeys(f"`{item.target}`" for item in items))
+        one, them = ("becomes a coroutine", "it") if len(functions) == 1 else ("become coroutines", "them")
+        message = f"{listed(functions)} {one}, and in `{items[0].holder}` a table has {them}: "
+        return self._entry("CV022", table.module, table.line, message + items[0].reason, AWAIT_TABLE)
 
     def _caller(self, first: Blocked, items: Sequence[Blocked]) -> Entry:
         targets = _names([item.target for item in items])

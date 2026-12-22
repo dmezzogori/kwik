@@ -849,16 +849,37 @@ class _Outcome:
             # A fixture gives its closure to the calls that are known.
             if (function in given and reference.use == "value") or self._place_passed(reference):
                 continue
-            if self._is_unrooted(function) and function not in seen:
+            if not self._is_unrooted(function):
+                continue
+            if reference.table is not None:
                 seen.add(function)
-                is_called = facts.families.of(function)[0] in called
-                code, reason = ("CV011", findings.PASSED_ON) if is_called else ("CV022", findings.IN_TABLE)
-                is_given = reference.use == "value" and function.startswith(f"{reference.holder}.{LOCALS}.")
-                fix = findings.AWAIT_CLOSURE.format(reference.holder) if is_given else None
-                blocked = Blocked(_place_of(reference), function, reference.holder, code, reason, fix=fix)
-                self._record(blocked, ("value", function))
+                self._place_in_table(reference, reference.table)
+            elif function not in seen:
+                seen.add(function)
+                self._place_value(reference, is_called=facts.families.of(function)[0] in called)
         for name in sorted(self.converted - seen):
             self._place_decorated(name, called)
+
+    def _place_value(self, reference: ValueReference, *, is_called: bool) -> None:
+        """Record a function that is a value: it may be called from anywhere."""
+        function, holder = reference.function, reference.holder
+        code, reason = ("CV011", findings.PASSED_ON) if is_called else ("CV022", findings.IN_TABLE)
+        is_given = reference.use == "value" and function.startswith(f"{holder}.{LOCALS}.")
+        fix = findings.AWAIT_CLOSURE.format(holder) if is_given else None
+        self._record(Blocked(_place_of(reference), function, holder, code, reason, fix=fix), ("value", function))
+
+    def _place_in_table(self, reference: ValueReference, table: libcst.BaseExpression) -> None:
+        """Record a function in a table, unless what calls it from there awaits it: a table has one finding."""
+        facts, references = self.facts, self.facts.references
+        if references.are_awaited(table):
+            return
+        site = CallSite(reference.module, *astuple(facts.symbols.span_of(reference.module, table)))
+        places = references.places(table)
+        reason = findings.IN_TABLE_ALONE
+        if places:
+            reason = findings.CALLED_FROM_TABLE.format(places[0].caller, _at(facts, places[0]).line)
+        blocked = Blocked(_place_of(reference), reference.function, reference.holder, "CV022", reason)
+        self._record(blocked, ("table", site))
 
     def _called_families(self) -> set[str]:
         """Return the families, by their first member, of the functions that something in sight calls."""
@@ -1102,7 +1123,11 @@ class _Outcome:
         What another place is the cause of is reported there, and one that only names a function, which is converted,
         has nothing to change: the finding is about the function.
         """
-        return {blocked.holder for blocked, key in self.blocked.values() if blocked.cause is None and key[0] != "value"}
+        return {
+            blocked.holder
+            for blocked, key in self.blocked.values()
+            if blocked.cause is None and key[0] not in {"value", "table"}
+        }
 
     def _to_edit_before(self) -> set[str]:
         """

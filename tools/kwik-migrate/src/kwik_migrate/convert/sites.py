@@ -72,6 +72,8 @@ class Code:
     """The targets ``x[key]`` and ``x.name`` of assignments, and those of ``x |= y``, each with its value."""
     named: list[tuple[Site[libcst.BaseExpression], Use, libcst.Call | None]] = field(default_factory=list)
     """The names and dotted names used as values, each with the call that it is an argument of."""
+    tables: dict[libcst.BaseExpression, libcst.BaseExpression] = field(default_factory=dict)
+    """For each of these names in a list, tuple, set or dictionary, however deep, the outermost one."""
     receivers: dict[libcst.Call, libcst.Call] = field(default_factory=dict)
     """For each call that is an argument of another one, that other call."""
     bound: set[libcst.CSTNode] = field(default_factory=set)
@@ -96,6 +98,10 @@ class Code:
                 case _:
                     return False
         return node in self.bound
+
+
+TABLES = (libcst.List, libcst.Tuple, libcst.Set, libcst.Dict)
+"""The containers that are written out."""
 
 
 def collect_code(symbols: SymbolIndex) -> Code:
@@ -132,6 +138,8 @@ class _Collector(libcst.CSTVisitor):
         self.bound: frozenset[str] = frozenset()
         self.is_target = False
         self.annotation_depth = 0
+        self.table: libcst.BaseExpression | None = None
+        """The outermost container around the code."""
 
     def _site[Node: libcst.CSTNode](self, node: Node) -> Site[Node]:
         return Site(node, self.module, self.scope, self.owner, self.anchor or node, self.within)
@@ -266,6 +274,8 @@ class _Collector(libcst.CSTVisitor):
             case libcst.Name() | libcst.Attribute():
                 if self.anchor is None and not self.is_target:
                     self.code.named.append((self._site(node), use, call))
+                    if self.table is not None:
+                        self.code.tables[node] = self.table
             case libcst.IfExp(body=left, orelse=right) | libcst.BooleanOperation(left=left, right=right):
                 self._refer(left, use, call)
                 self._refer(right, use, call)
@@ -273,6 +283,18 @@ class _Collector(libcst.CSTVisitor):
                 self._refer(value, use, call)
             case libcst.Call() if call is not None:
                 self.code.receivers[node] = call
+
+    def on_visit(self, node: libcst.CSTNode) -> bool:
+        """Note the outermost container, which the names in it are read with."""
+        if self.table is None and isinstance(node, TABLES) and not self.is_target:
+            self.table = node
+        return super().on_visit(node)
+
+    def on_leave(self, original_node: libcst.CSTNode) -> None:
+        """Leave the outermost container."""
+        super().on_leave(original_node)
+        if original_node is self.table:
+            self.table = None
 
     def visit_Element(self, node: libcst.Element) -> None:
         self._refer(node.value, "item")

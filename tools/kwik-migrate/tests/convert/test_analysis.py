@@ -667,10 +667,12 @@ def test_a_generator_in_the_place_of_a_coroutine_is_not_forced(tmp_path: Path) -
     ("source", "expected"),
     [
         (f"{LOAD}table = {{'a': load}}\n", ["CV022"]),
-        (f"{LOAD}made(load)\ntable = [load]\n", ["CV022"]),
+        (f"{LOAD}made(load)\nx = load\n", ["CV022"]),
+        (f"{LOAD}made(load)\ntable = [load]\n", ["CV022", "CV022"]),
         (f"{LOAD}x = Depends(load)\n", []),
-        # What calls it from the table has to await it, although others do.
-        (f"{LOAD}table = [load]\ndef f():\n    load()\n", ["CV011"]),
+        # What calls it from there has to await it, although others do.
+        (f"{LOAD}made(load)\ndef f():\n    load()\n", ["CV011"]),
+        (f"{LOAD}table = [load]\ndef f():\n    load()\n", ["CV022"]),
         (f"@made.command()\n{LOAD}", ["CV022"]),
         (f"@wrap\n{LOAD}", ["CV022"]),
         (LOAD, []),
@@ -933,7 +935,7 @@ def test_an_async_session_that_sync_code_gives_to_an_untyped_parameter(tmp_path:
 
 def test_calls_that_are_not_proven_are_callers(tmp_path: Path) -> None:
     """A function that is also named somewhere has callers then, so that place is only to be reviewed."""
-    a = source_analysis(tmp_path, f"@wrap\n{LOAD}table = [load]\ndef f():\n    load()\n")
+    a = source_analysis(tmp_path, f"@wrap\n{LOAD}made(load)\ndef f():\n    load()\n")
     assert codes(a) == ["CV011", "CV022"]
     assert "app.m.f" in a.entries[1].message
 
