@@ -5,11 +5,16 @@ from unittest.mock import Mock, patch
 import pytest
 from pydantic import BaseModel
 from sqlalchemy import Column, Integer, String, select
+from sqlalchemy.orm import DeclarativeBase
 
 import kwik.crud
 from kwik.crud.autocrud import AutoCRUD, _sort_query, sort_query
 from kwik.crud.context import NoUserCtx, UserCtx
 from kwik.models import Base
+
+
+class _LocalBase(DeclarativeBase):
+    """The base of the models that a test declares: `Base` would keep tables that no database has."""
 
 
 class ModelWithAuditFields(Base):
@@ -95,7 +100,7 @@ class TestAutoCRUDValidation:
     def test_autocrud_with_only_creator_field_requires_userctx(self) -> None:
         """Test that having only creator_user_id field requires UserCtx."""
 
-        class ModelWithOnlyCreator(Base):
+        class ModelWithOnlyCreator(_LocalBase):
             __tablename__ = "model_with_only_creator"
 
             id = Column(Integer, primary_key=True)
@@ -115,7 +120,7 @@ class TestAutoCRUDValidation:
     def test_autocrud_with_only_modifier_field_requires_userctx(self) -> None:
         """Test that having only last_modifier_user_id field requires UserCtx."""
 
-        class ModelWithOnlyModifier(Base):
+        class ModelWithOnlyModifier(_LocalBase):
             __tablename__ = "model_with_only_modifier"
 
             id = Column(Integer, primary_key=True)

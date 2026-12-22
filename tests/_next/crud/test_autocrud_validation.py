@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import pytest
 from pydantic import BaseModel
 from sqlalchemy import Column, Integer, String, select
+from sqlalchemy.orm import DeclarativeBase
 
 import kwik._next.crud
 from kwik._next.crud import Context
@@ -19,6 +20,10 @@ from kwik.models import Base
 if TYPE_CHECKING:
     from kwik.database import KwikAsyncSession
     from kwik.models import User
+
+
+class _LocalBase(DeclarativeBase):
+    """The base of the models that a test declares: `Base` would keep tables that no database has."""
 
 
 class ModelWithAuditFields(Base):
@@ -119,7 +124,7 @@ class TestAutoCRUDValidation:
     def test_autocrud_with_only_creator_field_requires_userctx(self) -> None:
         """Test that having only creator_user_id field requires UserCtx."""
 
-        class ModelWithOnlyCreator(Base):
+        class ModelWithOnlyCreator(_LocalBase):
             __tablename__ = "kwik_test_next_model_with_only_creator"
 
             id = Column(Integer, primary_key=True)
@@ -139,7 +144,7 @@ class TestAutoCRUDValidation:
     def test_autocrud_with_only_modifier_field_requires_userctx(self) -> None:
         """Test that having only last_modifier_user_id field requires UserCtx."""
 
-        class ModelWithOnlyModifier(Base):
+        class ModelWithOnlyModifier(_LocalBase):
             __tablename__ = "kwik_test_next_model_with_only_modifier"
 
             id = Column(Integer, primary_key=True)
