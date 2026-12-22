@@ -43,6 +43,9 @@ class RunningRequest:
     """A request that is running, compared by identity."""
 
     description: str
+    # Whether the application runs, and not the client, which uses the test's session: for a token, a callback or the
+    # refresh.
+    in_application: bool
 
 
 # The request that this code runs in, also in the tasks it starts, which may outlast the request.
@@ -58,6 +61,12 @@ def request_in_the_way(session: AsyncSession) -> RunningRequest | None:
     """Return the innermost request that runs on the connection of `session`, or None when this code runs in it."""
     running = requests_of(session)
     return running[-1] if running and running[-1] is not current_request.get() else None
+
+
+def is_in_application() -> bool:
+    """Return whether this code is the application's, in a request or in a task that one left behind."""
+    request = current_request.get()
+    return request is not None and request.in_application
 
 
 def siblings_of(session: AsyncSession) -> Sequence[AsyncSession]:
@@ -119,10 +128,15 @@ def _fail_out_of_turn(session: AsyncSession) -> None:
             f"{request.description} is still running, and only its own code can use the connection of the test: "
             "await the request first, then use the test's session, its sibling or a task of task_runner"
         )
+    fail_in_transaction_of_sibling(session)
+
+
+def fail_in_transaction_of_sibling(session: AsyncSession) -> None:
+    """Fail the test when a sibling, other than `session` itself, is in a transaction on the connection."""
     if any(has_savepoint(sibling) for sibling in siblings_of(session) if sibling is not session):
         pytest.fail(
-            "the sibling session is in a transaction, and shares its connection with the test's session and the tasks "
-            "of task_runner: commit or roll back the sibling first"
+            "the sibling session is in a transaction, and what else is done on the connection of the test would be "
+            "discarded with it: commit or roll back the sibling first"
         )
 
 
@@ -145,9 +159,11 @@ def release_savepoints(session: Session) -> None:
 __all__ = [
     "RunningRequest",
     "current_request",
+    "fail_in_transaction_of_sibling",
     "guard_connection",
     "guard_joined",
     "has_savepoint",
+    "is_in_application",
     "open_sibling",
     "release_savepoints",
     "request_in_the_way",

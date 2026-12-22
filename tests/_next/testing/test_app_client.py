@@ -8,6 +8,7 @@ application is put back; and a test that leaves dependency overrides, threads or
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING
@@ -445,6 +446,26 @@ async def test_a_task_left_running_fails_the_test_and_is_cancelled(bind: Bind) -
             task = asyncio.create_task(wait_forever())
 
     assert task.cancelled()
+
+
+async def test_a_task_that_ignores_its_cancellation_can_write_for_real(bind: Bind) -> None:
+    """It outlives the sessions of the test, and the failure says what that means."""
+    release = asyncio.Event()
+
+    async def go_on() -> None:
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    try:
+        with pytest.raises(pytest.fail.Exception, match=r"may now write to the worker's database: .*go_on") as raised:
+            async with bind(FastAPI()):
+                tasks = [asyncio.create_task(go_on()), asyncio.create_task(asyncio.Event().wait())]
+    finally:
+        release.set()
+
+    await tasks[0]
+    assert str(raised.value).count("Event.wait") == 1
 
 
 async def test_a_task_that_is_about_to_end_passes(bind: Bind) -> None:

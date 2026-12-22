@@ -16,6 +16,7 @@ from kwik._next.security import decode_token
 from kwik._next.testing import IdentityAwareTestClient
 from kwik._next.testing.client import KwikClient
 from tests._next.testing.role_app import (
+    ACT_PATH,
     CALLER_PATH,
     DatabaseAuthSessionStore,
     SavedAuthSession,
@@ -23,6 +24,9 @@ from tests._next.testing.role_app import (
 )
 
 if TYPE_CHECKING:
+    from fastapi import BackgroundTasks
+    from sqlalchemy.ext.asyncio import AsyncSession
+
     from kwik._next.applications import Kwik
     from kwik.database import KwikAsyncSession
     from kwik.models import User
@@ -164,6 +168,49 @@ class TestApplicationStore:
         response = await identity_client.get_as(regular_user, CALLER_PATH)
         assert response.json()["user_id"] == regular_user.id
         assert await _saved_sessions(session, regular_user.id) == 1
+
+    @pytest.mark.parametrize("given", [False, True])
+    async def test_an_endpoint_cannot_have_a_token_written_through_the_session_of_the_test(
+        self, client: KwikClient, session: KwikAsyncSession, regular_user: User, admin_user: User, *, given: bool
+    ) -> None:
+        """Its own transaction would end the test's with it; one made before works, and so does one of a callback."""
+        client.app.state.auth_session_store_factory = database_store
+        store = DatabaseAuthSessionStore(session) if given else None
+        identity_client = IdentityAwareTestClient(client, auth_session_store=store)
+        await identity_client.token_for(regular_user)
+        await session.commit()
+        statuses: list[int] = []
+
+        async def act(_background: BackgroundTasks) -> None:
+            statuses.append((await identity_client.get_as(regular_user, CALLER_PATH)).status_code)
+            for make in (identity_client.token_for(admin_user), identity_client.get_as(admin_user, CALLER_PATH)):
+                with pytest.raises(pytest.fail.Exception, match=r"token.*before the request"):
+                    await make
+
+        async def callback(_session: AsyncSession) -> None:
+            statuses.append((await identity_client.get_as(admin_user, CALLER_PATH)).status_code)
+
+        client.app.state.act = act
+        client.after_request(callback)
+        await client.post(ACT_PATH)
+
+        assert statuses == [HTTPStatus.OK] * 2
+        await session.commit()
+
+    async def test_an_endpoint_can_have_a_token_of_the_shared_store_made(
+        self, client: KwikClient, regular_user: User
+    ) -> None:
+        """The store that the application has for all its requests does not use the session of the test."""
+        client.app.state.auth_session_store = InMemoryAuthSessionStore()
+        statuses: list[int] = []
+
+        async def act(_background: BackgroundTasks) -> None:
+            statuses.append((await IdentityAwareTestClient(client).get_as(regular_user, CALLER_PATH)).status_code)
+
+        client.app.state.act = act
+        await client.post(ACT_PATH)
+
+        assert statuses == [HTTPStatus.OK]
 
     async def test_a_given_store_on_the_session_of_the_test_is_flushed_too(
         self, client: KwikClient, session: KwikAsyncSession, regular_user: User

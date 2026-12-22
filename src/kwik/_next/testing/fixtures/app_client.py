@@ -172,11 +172,15 @@ async def _describe_leftovers(
         names = sorted(thread.name for thread in threads)
         problems.append(f"{owner} started threads that are still running: {names}")
     if tasks:
-        names = sorted(f"{task.get_name()} ({_coroutine_name(task)})" for task in tasks)
-        problems.append(f"{owner} started asyncio tasks that are still pending: {names}")
+        problems.append(f"{owner} started asyncio tasks that are still pending: {_task_names(tasks)}")
         for task in tasks:
             task.cancel()
-        await asyncio.wait(tasks, timeout=_LEAK_GRACE)
+        _, pending = await asyncio.wait(tasks, timeout=_LEAK_GRACE)
+        if pending:
+            problems.append(
+                "tasks that go on after they were cancelled may now write to the worker's database: "
+                f"{_task_names(pending)}"
+            )
     return problems
 
 
@@ -214,10 +218,10 @@ class _LeakCheck:
         return [task for task in asyncio.all_tasks() if task not in known and task.get_context().get(_lifespan) is None]
 
 
-def _coroutine_name(task: asyncio.Task[object]) -> str:
-    """Return the qualified name of the coroutine a task runs."""
-    coroutine = task.get_coro()
-    return getattr(coroutine, "__qualname__", repr(coroutine))
+def _task_names(tasks: Collection[asyncio.Task[object]]) -> list[str]:
+    """Return the name of each task with the qualified name of the coroutine it runs."""
+    coroutines = [(task.get_name(), task.get_coro()) for task in tasks]
+    return sorted(f"{name} ({getattr(coroutine, '__qualname__', repr(coroutine))})" for name, coroutine in coroutines)
 
 
 @contextmanager
@@ -414,7 +418,8 @@ def sibling_session(session: KwikAsyncSession) -> AbstractAsyncContextManager[Kw
     Return a second session on the test's connection: ``async with sibling_session as other:``.
 
     It sees what `session` flushed, as the application's sessions do, and what it commits is rolled back with the
-    test. What it has not committed when the block ends is discarded. The block can be entered once.
+    test, or by a later ``session.rollback()`` when `session` was in a transaction already. What it has not committed
+    when the block ends is discarded. The block can be entered once.
 
     The two sessions share one connection, where a transaction that begins later must end first. So commit or roll back
     `other`, whose first statement or flush begins a transaction, before `session` or `client` is used again: until

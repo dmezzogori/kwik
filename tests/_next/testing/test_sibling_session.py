@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from contextlib import AbstractAsyncContextManager
 
-    from sqlalchemy.ext.asyncio import AsyncEngine
+    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
     from kwik._next.applications import Kwik
     from kwik.database import KwikAsyncSession
@@ -125,6 +125,28 @@ class TestRequestsInsideTheBlock:
 
             await sibling.rollback()
             assert (await client.get(ROLES_PATH, params={"name": ADDED})).json() == {"count": 0}
+
+    async def test_a_sibling_in_a_transaction_refuses_the_request_of_a_callback(
+        self, client: KwikClient, sibling_session: Sibling, session: KwikAsyncSession, role: Role
+    ) -> None:
+        """What it commits would be discarded too; the unflushed changes of either session do not matter there."""
+        async with sibling_session as sibling:
+
+            async def callback(_session: AsyncSession) -> None:
+                session.add(another(role))
+                sibling.add(another(role))
+                await client.get(HEALTH_PATH)
+                await sibling.flush()
+                with pytest.raises(pytest.fail.Exception, match=rf"{IN_TRANSACTION}.*commit or roll back"):
+                    await client.put(f"{ROLES_PATH}/{role.id}", params={"name": NEW})
+                await sibling.rollback()
+                await client.put(f"{ROLES_PATH}/{role.id}", params={"name": NEW})
+
+            client.after_request(callback)
+            await client.get(HEALTH_PATH)
+
+        assert await count_roles(session, NEW) == ONE_ROLE
+        assert await count_roles(session, ADDED) == ONE_ROLE
 
     async def test_the_unflushed_changes_of_a_sibling_are_named(
         self, client: KwikClient, sibling_session: Sibling, role: Role

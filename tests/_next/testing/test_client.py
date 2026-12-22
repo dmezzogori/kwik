@@ -58,6 +58,7 @@ ADDED = "kwik-test-client-added"
 UNFLUSHED = "not flushed"
 OVERLAPPING = "concurrent_client"
 STILL_RUNNING = "is still running"
+MADE_IN = "before the one it is made in"
 CALLBACK_FAILURE = "the callback failed"
 LONG_ENOUGH_SECONDS = 60
 # A refusal comes at once; past this many seconds a request was sent that should have been refused.
@@ -728,7 +729,7 @@ class TestOverlappingRequests:
             await asyncio.wait_for(reached.wait(), REFUSED_WITHIN_SECONDS)
 
         client.app.state.act = act
-        with pytest.raises(pytest.fail.Exception, match=rf"(?s)PUT {HELD_PATH}.*{OVERLAPPING}"):
+        with pytest.raises(pytest.fail.Exception, match=rf"after POST {ACT_PATH} .*PUT {HELD_PATH}.*{MADE_IN}"):
             await client.post(ACT_PATH)
 
         client.app.state.release.set()

@@ -34,7 +34,9 @@ from kwik._next.testing.refresh import refresh_held_objects
 from kwik._next.testing.siblings import (
     RunningRequest,
     current_request,
+    fail_in_transaction_of_sibling,
     has_savepoint,
+    is_in_application,
     release_savepoints,
     request_in_the_way,
     requests_of,
@@ -78,8 +80,10 @@ class KwikClient(httpx2.AsyncClient):
     - A second request while one is running fails the test, also from a `sibling`: both would use the one connection.
       So does code outside the request that uses it through the test's session, a sibling session or ``task_runner``.
       A request that is made inside the running one, by an endpoint, a background task or a callback of
-      `after_request`, is a part of that, and is sent without these steps. Two of those cannot overlap either, and each
-      must have ended when the request around it ends.
+      `after_request`, is a part of that, and is sent without these steps, but not while a sibling session is in a
+      transaction. Two of those cannot overlap either, and each must have ended when the request around it ends. One
+      that is still running then fails the request around it. One that begins only then, while the held objects are read
+      again, is refused, but the request around it succeeds: the test learns of it only if something awaits that task.
 
     A cancellation that hits the application while a statement runs closes the connection. The test's session cannot be
     used after that, and the objects it holds cannot be read. The server may go on with the statement, and keep the
@@ -198,7 +202,8 @@ class KwikClient(httpx2.AsyncClient):
         if session is None:
             return
         try:
-            with self._only_request("the refresh after a request"), anyio.CancelScope(shield=True):
+            description = f"the refresh after {requests_of(session)[0].description}"
+            with self._only_request(description, in_application=False), anyio.CancelScope(shield=True):
                 for callback in self._after_request:
                     await callback(session)
                 for held_by in (session, *siblings_of(session)):
@@ -216,11 +221,12 @@ class KwikClient(httpx2.AsyncClient):
             error.add_note(f"after the request the objects that the test holds could not be read again: {failure!r}")
 
     @contextmanager
-    def _only_request(self, description: str) -> Generator[bool, None, None]:
+    def _only_request(self, description: str, *, in_application: bool | None = None) -> Generator[bool, None, None]:
         """
         Count as a request of the test's session that runs, or fail the test when it would overlap another one.
 
         It overlaps when one is running, unless the code runs in the innermost of those. Yields whether it does.
+        `in_application` says whether the application runs in it; None means that it does when it is the caller.
         """
         if self._session is None:
             yield False
@@ -229,11 +235,11 @@ class KwikClient(httpx2.AsyncClient):
         if overlapped is not None:
             pytest.fail(
                 f"{description} overlaps with {overlapped.description}, which is still running: the requests of a test "
-                "share one connection. Await one before the next, or test concurrency with the concurrent_client "
-                "fixture"
+                "share one connection. Await one before the next; one that the application starts has to end before "
+                "the one it is made in. Test concurrency with the concurrent_client fixture"
             )
         running = requests_of(self._session)
-        request = RunningRequest(description)
+        request = RunningRequest(description, is_in_application() if in_application is None else in_application)
         running.append(request)
         token = current_request.set(request)
         try:
@@ -248,8 +254,9 @@ class KwikClient(httpx2.AsyncClient):
         **kwargs: Any,  # noqa: ANN401 - forwarded to `httpx2.AsyncClient.send`, whose arguments they are
     ) -> httpx2.Response:
         """Send `request`, running the hooks before it and after the response."""
-        with self._only_request(f"{request.method} {request.url.path}") as inside:
+        with self._only_request(f"{request.method} {request.url.path}", in_application=True) as inside:
             if inside:
+                fail_in_transaction_of_sibling(self._session)
                 return await super().send(request, **kwargs)
             for before in self._before_request:
                 await _call(before, request)
@@ -417,7 +424,8 @@ class IdentityAwareTestClient:
         ``state.settings``). When there is an auth session store, the one given or the application's,
         the call opens a session in it, so the token passes the per-request session check. A store that
         the application builds on a database session gets the test's, which is then flushed, so the
-        application finds the auth session.
+        application finds the auth session. An endpoint cannot have a new token made with such a store, nor with
+        the ``auth_session_store`` argument: that fails the test.
 
         Args:
             user: User to authenticate as
@@ -435,6 +443,13 @@ class IdentityAwareTestClient:
 
         settings = self._signing_settings()
         store = self._store()
+        # The store that the requests of the application share is not built on the test's session. Any other may be.
+        is_shared = store is self._app_state_attribute("auth_session_store")
+        if not is_shared and self._session is not None and is_in_application():
+            pytest.fail(
+                "a new token would be written through the test's session, inside the transaction of the running "
+                "request: make the token with token_for before the request"
+            )
         if store is None:
             token = create_token(user_id=user.id, settings=settings).access_token
         else:
