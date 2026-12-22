@@ -918,14 +918,14 @@ def test_an_engine_that_an_async_factory_gets_already(tmp_path: Path) -> None:
         ),
         (
             (
-                "class Box(BaseModel):\n    session: Session\nclass More(Box): ...\n"
+                "class Box:\n    session: Session\nclass More(Box): ...\n"
                 f"{ROUTE}Box(session=session).session.flush()\n    More(session=Session(eng))\n"
             ),
             {},
         ),
         (
             (
-                "class Box(BaseModel):\n    session: Session\nclass Own(Hook):\n"
+                "class Box:\n    session: Session\nclass Own(Hook):\n"
                 "    def check(self, session: Session):\n        return Box(session=session)\n"
                 f"{ROUTE}Box(session=session).session.flush()\n"
             ),

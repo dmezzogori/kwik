@@ -32,7 +32,7 @@ from kwik_migrate.convert.scopes import LOCALS, parameters_of
 from kwik_migrate.convert.shared_engines import SharedEngines, names_in
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.tasks import Surroundings, classify_tasks, find_tasks
-from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
+from kwik_migrate.convert.untyped import SyncReader, UntypedReader, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, find_uses, given_to
 from kwik_migrate.convert.values import State
 
@@ -630,6 +630,7 @@ class Facts:
             for site, factory in self.uses.factories.items()
             if (label := self._keeps_sync(factory, by_roots)) is not None
         }
+        failing = {site: calls[0].caller for site, calls in self.given_sync[False].items()} | failing
         shares = {
             name: self._shared_by(info.node.body, info.scope) for name in by_roots for info in self._definitions(name)
         }
@@ -637,6 +638,18 @@ class Facts:
             if self.config.matches_keep_sync(module):
                 shares[module] = self._shared_by(self.symbols.index.modules[module].wrapper.module, scope)
         return pinned, failing, {name: found for name, found in shares.items() if found}
+
+    @cached_property
+    def given_sync(self) -> dict[bool, dict[CallSite, list[Site[libcst.CSTNode]]]]:
+        """
+        The factories that get a sync engine or session of a caller of their function, with the calls that give it.
+
+        The key tells whether these calls are in the tests.
+        """
+        reader, starts = SyncReader(self.symbols, self.graph, self.uses), {False: [], True: []}
+        for scope in (*self.symbols.function_of, *self.symbols.module_scopes.values()):
+            starts[scope.module in self.test_modules].append(scope)
+        return {of_tests: reader.given_sync(scopes) for of_tests, scopes in starts.items()}
 
     def _given_by_closures(self, pinned: Mapping[str, str]) -> dict[str, str]:
         """

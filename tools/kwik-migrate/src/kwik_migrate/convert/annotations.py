@@ -42,12 +42,13 @@ RETURN = "return"
 
 @dataclass(frozen=True)
 class _Object:
-    """An object of ``cls`` that the code of ``holder`` makes, with the attributes that get a sync session."""
+    """An object of ``cls`` that the code of ``holder`` makes, with the attributes that get a sync or async session."""
 
     site: CallSite
     cls: str
     holder: str
     sync: frozenset[str]
+    asynchronous: frozenset[str]
     is_of_test: bool
     """A test makes it of a class of the application."""
 
@@ -253,6 +254,34 @@ class Annotations:
             and any(name in changed.get(cls, ()) for cls in symbols.order_behind(one.cls) for name in one.sync)
         ]
 
+    def divided(self) -> list[tuple[str, str, str, str]]:
+        """
+        Return the models of which one object gets a sync session and another one an async one, in the same attribute.
+
+        Each comes with the attribute and the code that makes such an object, first the one with the async session. An
+        attribute that is annotated as either takes both.
+        """
+        symbols, found = self._facts.symbols, []
+        in_loop = [one for one in self._objects if one.holder in self._running and self._counts(one)]
+        for cls in sorted({one.cls for one in in_loop}):
+            if not any(symbols.is_subclass(cls, model) for model in names.MODELS):
+                continue
+            own = [one for one in self._objects if one.cls == cls and self._counts(one)]
+            for name in sorted(frozenset().union(*(one.asynchronous for one in in_loop if one.cls == cls))):
+                sync = [one for one in own if name in one.sync]
+                if sync and any(self._takes_one_kind(base, name) for base in symbols.order_behind(cls)):
+                    first = next(one for one in in_loop if one.cls == cls and name in one.asynchronous)
+                    found.append((cls, name, first.holder, sync[0].holder))
+        return found
+
+    def _takes_one_kind(self, cls: str, attribute: str) -> bool:
+        """Tell whether a class annotates an attribute as a session or the like, and not as an async one too."""
+        info = self._facts.symbols.classes.get(cls)
+        if info is None or attribute not in info.annotations:
+            return False
+        named = [self._facts.symbols.classes_in(one, info.scope) for one in self._annotations_of(cls, attribute)]
+        return any(found.isdisjoint(names.ASYNC_CLASSES.values()) for found in named)
+
     def _counts(self, one: _Object) -> bool:
         """Tell whether an object says something of its class: that of a test does not when the application has some."""
         return not one.is_of_test or one.cls not in self._made_by_application
@@ -278,18 +307,20 @@ class Annotations:
             if value.cls not in symbols.classes or value.given is None:
                 continue
             is_pinned = site.caller in facts.pinned
+            parts = [(path[0], part) for path, part in symbols.origins.sessions_in(value)]
             sync = frozenset(
-                path[0]
-                for path, part in symbols.origins.sessions_in(value)
+                name
+                for name, part in parts
                 if part.state != State.ASYNC or (is_pinned and not facts.uses.sites_of(part))
             )
+            others = frozenset(name for name, part in parts if self._is_async(part, site.caller)) - sync
             if dict(value.given).get(OTHERS, PLAIN).state == State.DOUBT:
                 sync |= {OTHERS}  # it is not known which attribute gets the sync session
             is_of_test = (
                 site.module in facts.test_modules and symbols.classes[value.cls].module not in facts.test_modules
             )
             place = CallSite(site.module, *astuple(symbols.span_of(site.module, site.node)))
-            found.append(_Object(place, value.cls, site.caller, sync, is_of_test=is_of_test))
+            found.append(_Object(place, value.cls, site.caller, sync, others, is_of_test=is_of_test))
         return found
 
     def _may_make(self, call: libcst.Call, scope: Scope) -> bool:

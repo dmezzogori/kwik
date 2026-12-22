@@ -169,7 +169,7 @@ class UntypedReader:
         """
         found: dict[tuple[CallSite, str, bool], UntypedUse] = {}
         read: dict[RawFunction, set[Given]] = {}
-        pending = [*given, *(passed for scope in starts for passed in self._passed(scope, ()))]
+        pending = [*given, *(passed for scope in starts for _, *passed in self._passed(scope, ()))]
         while pending:
             function, values = pending.pop()
             readings = read.setdefault(function, set())
@@ -178,17 +178,25 @@ class UntypedReader:
             readings.add(values)
             for use in self._uses_in(function.scope, values):
                 found.setdefault((use.site, use.target, not use.is_mixed), use)
-            pending += self._passed(function.scope, values)
+            pending += [passed for _, *passed in self._passed(function.scope, values)]
         return [found[key] for key in sorted(found)]
 
-    def _passed(self, scope: Scope, given: Given) -> Iterator[tuple[RawFunction, Given]]:
-        """Yield the functions that the code of a function gives async objects to, with what they are given."""
+    def _passed(
+        self, scope: Scope, given: Given, *, only: AbstractSet[libcst.CSTNode] | None = None
+    ) -> Iterator[tuple[Site[libcst.CSTNode], RawFunction, Given]]:
+        """
+        Yield the functions that the code of a function gives async objects to, where, and what they are given.
+
+        With ``only``, no other calls are read.
+        """
         for read, name in self._reads.get(scope, ()):
             holder = self._bare(self._symbols.origins.value_for(read.node.value, scope, given), scope)
             for function in self._symbols.definitions_of(name, rebound=True) if holder != PLAIN else ():
                 if function.scope.self_name is not None:
-                    yield function, ((function.scope.self_name, holder),)
+                    yield read, function, ((function.scope.self_name, holder),)
         for site in (*self._calls.get(scope, ()), *self._handed.get(scope, ())):
+            if only is not None and site.node not in only:
+                continue
             call = call_in_thread(site.node, scope, self._symbols) or site.node
             for function, passing in self._run_by(call, self._callees.get(site.node, ())):
                 values = self._symbols.origins.passed(function, passing, scope, given)
@@ -196,7 +204,7 @@ class UntypedReader:
                 kept = tuple((name, value) for name, value in bare if value != PLAIN)
                 # A function in this one sees its variables, whatever it is given.
                 if kept or function.enclosing is scope:
-                    yield function, kept
+                    yield site, function, kept
 
     def _run_by(self, call: libcst.Call, callees: Iterable[str]) -> Iterator[tuple[RawFunction, libcst.Call]]:
         """
@@ -300,3 +308,36 @@ class UntypedReader:
 
     def _at(self, site: Site[libcst.BaseExpression]) -> CallSite:
         return CallSite(site.module, *astuple(self._symbols.span_of(site.module, site.node)))
+
+
+class SyncReader(UntypedReader):
+    """Follows the objects that calls pass and that are sync for certain, or have one that is, to factories of kwik."""
+
+    def __init__(self, symbols: SymbolIndex, graph: CallGraph, uses: Uses) -> None:
+        """Follow the calls of ``graph``."""
+        super().__init__(symbols, graph, uses, frozenset(), frozenset())
+        self._sync_calls = uses.sync_calls
+        self._made: dict[Scope, list[tuple[CallSite, libcst.Call]]] = {}
+        for site, factory in uses.factories.items():
+            if isinstance(factory.code.node, libcst.Call):
+                self._made.setdefault(factory.code.scope, []).append((site, factory.code.node))
+
+    def given_sync(self, starts: Iterable[Scope]) -> dict[CallSite, list[Site[libcst.CSTNode]]]:
+        """Return the factories that calls in ``starts`` give a sync object through other functions, with the calls."""
+        found: dict[CallSite, list[Site[libcst.CSTNode]]] = {}
+        for scope in starts:
+            pending, seen = list(self._passed(scope, (), only=self._sync_calls)), set()
+            for first, function, given in pending:  # it grows
+                if (first, function, given) in seen or len(seen) == MAX_READINGS:
+                    continue
+                seen.add((first, function, given))
+                for site, call in self._made.get(function.scope, ()):
+                    values = [self._symbols.origins.value_for(arg.value, function.scope, given) for arg in call.args]
+                    if any(value.state == State.SYNC for value in values):
+                        found.setdefault(site, []).append(first)
+                pending += [(first, *passed) for _, *passed in self._passed(function.scope, given)]
+        return found
+
+    def _bare(self, value: Value, scope: Scope) -> Value:  # noqa: ARG002
+        """Return a value that is sync or has a sync object, and any other as a plain one."""
+        return replace(value, conditions=frozenset()) if value.is_sync else PLAIN

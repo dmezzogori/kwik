@@ -96,6 +96,11 @@ UNTYPED = "async code gives it the object, and nothing in the function shows tha
 PASSES_ASYNC = "it is given a session that becomes async, and stays sync"
 SHARED_FACTORY = "what it makes is used from `{}`, which runs in the event loop, and from `{}`, which stays sync"
 
+GIVEN_BOTH = "`{}` in `{}`, line {}, gives it a sync engine or session, and `{}` needs an async one of it"
+DIVIDED = "its `{}` is an async session in `{}` and a sync one in `{}`, and Pydantic refuses one of the two"
+EITHER_KIND = "annotate it as either, as in `session: Session | AsyncSession`, or make a model for each"
+MAKES_OF_SYNC = "it is given a sync engine or session, and makes an async one of what it gets"
+
 KINDS = {
     "external": "which a library calls",
     "sync": "which stays sync for `{}`",
@@ -157,6 +162,16 @@ def shortened(node: libcst.CSTNode) -> str:
     if isinstance(node, libcst.Call):
         return f"{code_of(node.func)}(...)"
     return code_of(node)
+
+
+MAX_CODE = 60
+"""How long the code of an expression may be to be repeated in a message."""
+
+
+def shown(node: libcst.CSTNode) -> str:
+    """Return the source of some code, of a call without its arguments when it is long."""
+    text = code_of(node)
+    return text if len(text) <= MAX_CODE else shortened(node)
 
 
 def describe(stay: Stay) -> str:
@@ -224,6 +239,10 @@ class Findings:
             case "test":
                 message = f"`{first.holder}` uses {targets}: {first.reason}"
                 return self._entry("CV054", *place, message, first.fix or FIX_TEST)
+            case "model":
+                return self._entry(
+                    "CV020", *place, f"`{first.holder}` is made for both: {first.reason}", first.fix or ""
+                )
             case "started":
                 message = f"`{first.holder}` enters what `{first.target}` gives: {first.reason}"
                 return self._entry("CV022", *place, message, first.fix or "")

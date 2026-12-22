@@ -1,15 +1,19 @@
 """Tests for sessions that come through a function of the library, a lambda or a parameter that makes them."""
 
+import re
 from pathlib import Path
 
 import pytest
 from kwik_migrate.convert.analysis import Analysis
 
+from .conftest import analyse_, check_invariants, project
 from .snippets import (
+    HEADER,
     ROUTE,
     blocked,
     codes,
     converted_sources,
+    copy_converted,
     names,
     source_analysis,
 )
@@ -273,3 +277,121 @@ def test_a_transaction_that_a_helper_begins(tmp_path: Path, typed: str) -> None:
         tmp_path, f"def go(db{typed}):\n    db.begin_nested()\n{ROUTE}go(session)\n    session.flush()\n"
     )
     assert blocked(a) == ([] if typed else [("db.begin_nested()", "CV022")])
+
+
+# -- factories that get engines of both kinds ------------------------------------------------------------------
+
+MAKE = "def make(e: Engine) -> Session:\n    return create_session(e)\n"
+ENTERS = "with {} as s:\n        return s.scalar(1)\n"
+SCRIPT = "def script():\n    "
+
+
+@pytest.mark.parametrize(
+    ("make", "call", "shown"),
+    [
+        (MAKE, "make({})", "make(eng)"),
+        ("def make(e):\n    return create_session(e)\n", "make({})", "make(eng)"),
+        ("def make(e: Engine) -> list[Session]:\n    return [create_session(e)]\n", "make({})[0]", "make(eng)"),
+        ("def make(e: Engine):\n    return {'a': create_session(e)}\n", "make({})['a']", "make(eng)"),
+        (
+            f"{MAKE.replace('make', 'inner')}def make(e: Engine) -> Session:\n    return inner(e)\n",
+            "make({})",
+            "make(eng)",
+        ),
+        (
+            (
+                "class Db:\n    def __init__(self, e: Engine):\n        self.e = e\n"
+                "    def make(self):\n        return create_session(self.e)\n"
+            ),
+            "Db({}).make()",
+            "Db(eng).make()",
+        ),
+        ("def make(e: Engine):\n    return create_session_factory(e)\n", "make({})()", "make(eng)"),
+    ],
+)
+@pytest.mark.parametrize("is_async_anyway", [False, True])
+def test_a_factory_that_gets_engines_of_both_kinds(
+    tmp_path: Path, make: str, call: str, shown: str, *, is_async_anyway: bool
+) -> None:
+    """It stays, and one finding names what gives it a sync engine and what needs an async session of it."""
+    code = f"{make}{ROUTE}{ENTERS.format(call.format('engine'))}{SCRIPT}{ENTERS.format(call.format('eng'))}"
+    more = USED.replace("def route", "def used") if is_async_anyway else ""
+    a = source_analysis(tmp_path, f"{IMPORTS}{code}{more}")
+    [entry] = a.entries
+    assert entry.code == "CV020"
+    assert f"`{shown}` in `app.m.script`" in entry.message
+    assert "`app.m.route` needs an async one" in entry.message
+    assert names(a) == ({"used"} if is_async_anyway else set())
+    [again] = analyse_(copy_converted(a, tmp_path / "again")).entries
+    assert re.sub(r"line \d+", "", again.message) == re.sub(r"line \d+", "", entry.message)
+
+
+def test_a_module_that_gives_a_factory_a_sync_engine(tmp_path: Path) -> None:
+    """Code outside functions counts too."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{MAKE}{ROUTE}{ENTERS.format('make(engine)')}OLD = make(eng)\n")
+    [entry] = a.entries
+    assert (entry.code, names(a)) == ("CV020", set())
+    assert "`app.m`" in entry.message
+
+
+@pytest.mark.parametrize("given", ["engine", "create_engine(2)"])
+def test_a_factory_that_gets_two_engines(tmp_path: Path, given: str) -> None:
+    """Both become async, and so does what it makes."""
+    two = ROUTE.replace("def route", "def two")
+    code = f"{MAKE}{ROUTE}{ENTERS.format('make(engine)')}{two}{ENTERS.format(f'make({given})')}"
+    a = source_analysis(tmp_path, f"{IMPORTS}{code}")
+    assert codes(a) == []
+    assert "return create_async_session(e)" in converted(a)
+
+
+def test_a_test_that_gives_a_factory_a_sync_engine(tmp_path: Path) -> None:
+    """The application is converted, and the test has to give it an async one."""
+    files = {
+        "src/app/m.py": f"{HEADER}{IMPORTS}{MAKE}{ROUTE}{ENTERS.format('make(engine)')}",
+        "tests/test_m.py": "from app.m import eng, make\ndef test_make():\n    assert make(eng).scalar(1) == 1\n",
+    }
+    a = analyse_(tmp_path, project(tmp_path, files))
+    check_invariants(a)
+    assert names(a) == {"route"}
+    assert a.sync_tests == {"tests.test_m.test_make": ("app.m.make",)}
+
+
+# -- models that get sessions of both kinds --------------------------------------------------------------------
+
+MODEL = (
+    "class Job(BaseModel):\n    model_config = {'arbitrary_types_allowed': True}\n    session: Session\n"
+    "    def run(self):\n        return 1\n"
+)
+BOTH = f"{ROUTE}return Job(session=session).run()\ndef script():\n    return Job(session=Session(eng)).run()\n"
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "def script():\n    Job(session=Session(eng))\n",
+        "class Own(Hook):\n    def script(self, s: Session):\n        Job(session=s)\n",
+    ],
+)
+def test_a_model_that_gets_sessions_of_both_kinds(tmp_path: Path, other: str) -> None:
+    """Pydantic checks the class of what it gets, so one annotation is not enough: one finding at the class."""
+    a = source_analysis(tmp_path, f"{MODEL}{BOTH.partition('def script')[0]}{other}")
+    [entry] = a.entries
+    assert (entry.code, entry.line) == ("CV020", a.facts.symbols.classes["app.m.Job"].span.line)
+    assert "`session`" in entry.message
+    assert "`app.m.route`" in entry.message
+    assert ".script`" in entry.message
+    assert a.retyped_attributes == {}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"from sqlalchemy.ext.asyncio import AsyncSession as A\n{MODEL.replace(': Session', ': Session | A')}{BOTH}",
+        f"{MODEL}{BOTH.partition('def script')[0]}",
+        f"{MODEL}def script{BOTH.partition('def script')[2]}",
+        f"{MODEL.replace('(BaseModel)', '')}    def __init__(self, session): self.session = session\n{BOTH}",
+    ],
+)
+def test_a_model_that_is_right(tmp_path: Path, source: str) -> None:
+    """It names both classes, gets one kind only, or checks nothing."""
+    assert codes(source_analysis(tmp_path, source)) == []

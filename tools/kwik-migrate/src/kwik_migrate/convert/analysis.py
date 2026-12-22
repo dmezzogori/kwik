@@ -367,6 +367,7 @@ def _analyse(facts: Facts) -> Analysis:
     if left := tasks_to_leave(facts, outcome.converted, outcome.blocked.keys()):
         return _analyse(facts.leaving(left))
     outcome.place_untyped()
+    outcome.place_sync_tests_of_factories()
     outcome.place_tests_of_sync_code()
     outcome.place_entry_points()
     annotations = outcome.annotations()
@@ -555,6 +556,8 @@ class _Outcome:
             )
             sites = use.needs if use.is_of_session else use.passes if is_coroutine else frozenset()
             stuck = sites & failed
+            if not stuck.isdisjoint(self.facts.given_sync[False]):
+                stuck = sites  # what else the session is made from is given to the one that fails
             if use.is_offload and use.is_of_session and (stuck or not self._replaces_thread(use)):
                 continue  # a thread uses the sync session as before
             for site in sites:
@@ -615,10 +618,24 @@ class _Outcome:
                 self._block(factory.code, factory.name, site, detail=findings.GIVEN_ASYNC)
         self.causes = {site: item for (site, _), item in self.blocked.items()}
 
+    def place_sync_tests_of_factories(self) -> None:
+        """Record the tests that give a factory a sync engine or session, when it becomes an async one."""
+        facts, known = self.facts, {site for site, _ in self.blocked}
+        for site, calls in facts.given_sync[True].items():
+            holder = facts.uses.factories[site].code
+            for call in calls if site in self.rewritten and holder.module not in facts.test_modules else ():
+                if (place := _at(facts, call)) not in known:
+                    known.add(place)
+                    blocked = Blocked(place, holder.caller, call.caller, "CV054", findings.MAKES_OF_SYNC)
+                    self._record(blocked, ("test", call.caller))
+
     def _block_shared(self, factory: Factory, label: str) -> None:
         """Record a factory that a sync root keeps sync."""
         user = self.demanded[factory.site]
         reason = findings.SHARED_FACTORY.format(self.async_labels.get(user, user), label)
+        if (calls := self.facts.given_sync[False].get(factory.site)) is not None:
+            shown, line = findings.shown(calls[0].anchor), _at(self.facts, calls[0]).line
+            reason = findings.GIVEN_BOTH.format(shown, label, line, user)
         key = ("factory", factory.site)
         if factory.code.caller in self.split:
             key = self._family_key("CV020", factory.code.caller)
@@ -1496,9 +1513,13 @@ class _Outcome:
         )
 
     def place_models(self, annotations: Annotations) -> None:
-        """Record the tests that give a sync session to a model of the application that takes an async one."""
+        """Record the tests that give a model of the application a sync session, and the models that get both kinds."""
         for site, cls, holder in annotations.refused():
             self._record(Blocked(site, cls, holder, "CV054", findings.MODEL_GIVEN_SYNC), ("test", holder))
+        for cls, attribute, first, other in annotations.divided():
+            info = self.facts.symbols.classes[cls]
+            site, reason = CallSite(info.module, *astuple(info.span)), findings.DIVIDED.format(attribute, first, other)
+            self._record(Blocked(site, attribute, cls, "CV020", reason, fix=findings.EITHER_KIND), ("model", cls))
 
     def _to_edit(self) -> set[str]:
         """
@@ -1543,8 +1564,8 @@ def _takes_session(info: FunctionInfo) -> bool:
     return any(parameter.annotation in RETYPED for parameter in info.parameters)
 
 
-def _at(facts: Facts, site: Site[libcst.Call]) -> CallSite:
-    return CallSite(site.module, *astuple(facts.symbols.span_of(site.module, site.node)))
+def _at(facts: Facts, site: Site[libcst.CSTNode]) -> CallSite:
+    return CallSite(site.module, *astuple(facts.symbols.span_of(site.module, site.anchor)))
 
 
 def _place_of(reference: ValueReference) -> CallSite:
