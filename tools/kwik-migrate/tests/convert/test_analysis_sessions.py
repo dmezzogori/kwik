@@ -576,6 +576,25 @@ def test_the_items_that_an_annotation_gives(
     assert ("use" in retyped(a)) == bool(sites)
 
 
+@pytest.mark.parametrize(
+    ("alias", "annotation"),
+    [
+        ("Tree = list['Tree | int']", "Tree"),
+        ("Tree = dict[str, 'Tree'] | list['Tree'] | str | None", "Tree"),
+        ("type Tree = dict[str, Tree] | list[Tree] | str", "list[Tree]"),
+        ("Tree = list['Other']\nOther = dict[str, 'Tree']", "Other"),
+        ("Tree = list['Tree | Session']", "Tree"),
+        ("Tree = tuple['Tree', Session]", "Tree"),
+        ("Tree = dict[str, 'Tree | list[Session]']", "Tree"),
+    ],
+)
+def test_an_annotation_that_is_made_of_itself(tmp_path: Path, alias: str, annotation: str) -> None:
+    """It ends, whether or not a session is in it."""
+    source = f"{alias}\ndef walk(tree: {annotation}) -> {annotation}:\n    for part in tree:\n        walk(part)\n"
+    a = source_analysis(tmp_path, f"{source}    return tree\n{ROUTE}session.flush()\n    walk([session])\n")
+    assert names(a) == {"route"}
+
+
 # -- transactions and connections ------------------------------------------------------------------------------
 
 

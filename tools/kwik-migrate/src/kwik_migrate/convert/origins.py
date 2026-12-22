@@ -27,6 +27,7 @@ from kwik_migrate.convert.values import (
     ASYNC,
     ITEM,
     LITERAL_NONE,
+    MAX_DEPTH,
     NONE,
     PLAIN,
     SYNC,
@@ -316,12 +317,20 @@ class Origins:
         """Return the sync class that stands for a class of sessions, engines, connections or session factories."""
         return next((kind for cls, kind in KINDS.items() if type_ and self._symbols.is_subclass(type_, cls)), None)
 
-    def _declared_items(self, annotation: libcst.BaseExpression | None, scope: Scope) -> Value | None:
-        """Return the container an annotation gives, None when it is of none with sessions or the like in it."""
+    def _declared_items(
+        self, annotation: libcst.BaseExpression | None, scope: Scope, depth: int = MAX_DEPTH
+    ) -> Value | None:
+        """
+        Return the container an annotation gives, None when it is of none with sessions or the like in it.
+
+        One that is made of itself, as in ``JSON = dict[str, "JSON"] | str``, has no end: it is read ``depth`` deep.
+        """
         found = []
-        items, is_fixed = ([], False) if annotation is None else self._symbols.annotated_items(annotation, scope)
+        items, is_fixed = [], False
+        if annotation is not None and depth:
+            items, is_fixed = self._symbols.annotated_items(annotation, scope)
         for item, at in items:
-            inner = self._declared_items(item, at)
+            inner = self._declared_items(item, at, depth - 1)
             type_ = self._followed(self._symbols.annotated_type(item, at))
             found.append(self._declared(PLAIN, type_) if inner is None else inner)
         is_known = any(item.state != State.PLAIN or item.item is not None for item in found)

@@ -1,5 +1,7 @@
 """Tests for the functions that are named and not called: in tables, in tests, and given to other functions."""
 
+import importlib.util
+import shutil
 import time
 from pathlib import Path
 
@@ -307,6 +309,54 @@ def test_a_table_made_of_itself(tmp_path: Path) -> None:
     """What is in it is found once."""
     source = f"{LOAD}TABLE = [load]\nTABLE = [TABLE, load]\nasync def run():\n    await TABLE[1]()\n    made(TABLE)\n"
     assert codes(source_analysis(tmp_path, source)) == ["CV011", "CV011"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "rows = [*rows, plain]",
+        "rows = (*rows, plain)",
+        "rows = [row for row in rows]",
+        "rows = {**rows, 'x': plain}",
+        "rows = sorted(rows)",
+        "rows = list(rows)",
+        "rows = tuple(reversed(rows))",
+        "rows = dict(rows)",
+        "rows = rows.copy()",
+        "rows = [rows, *rows]",
+        "rows = {'x': rows, **rows}",
+        "rows = zip(rows, rows)",
+        "rows = rows.items()",
+        "rows = replace(rows, steps=(*rows.steps, rows))",
+        "for rows in rows:\n            made()",
+    ],
+)
+def test_a_table_that_grows_in_a_loop(tmp_path: Path, line: str) -> None:
+    """It is made of itself: what is in it is found all the same, and the search ends."""
+    start = "{'a': load}" if "**" in line or "dict" in line or "items" in line else "[load]"
+    source = f"{LOAD}def plain(): ...\ndef run(path):\n    rows = {start}\n    for _ in 'ab':\n        {line}\n"
+    source += "    for row in rows:\n        row.strip()\n    return rows[0](1)\n"
+    a = source_analysis(tmp_path, source)
+    assert names(a) == {"load"}
+    [entry] = a.entries
+    assert (entry.code, "`app.m.run` calls what is in it without awaiting" in entry.message) == ("CV022", True)
+    # Tables that nothing converted is in are read as well.
+    other = f"def names(rows):\n    for _ in 'ab':\n        {line}\n    for row in rows:\n        row.strip()\n"
+    a = source_analysis(tmp_path, f"{LOAD}TABLE = [load]\nasync def run():\n    await TABLE[0]()\n{other}")
+    assert a.entries == ()
+
+
+@pytest.mark.parametrize("library", ["h11", "pluggy", "starlette"])
+def test_the_source_of_a_library(tmp_path: Path, library: str) -> None:
+    """A function in a table, and one that is given to a method, have every shape of code read."""
+    [source] = importlib.util.find_spec(library).submodule_search_locations  # type: ignore[union-attr]
+    shutil.copytree(source, tmp_path / "src" / library, ignore=shutil.ignore_patterns("__pycache__"))
+    runner = "class Runner:\n    def run(self, fn):\n        fn()\n"
+    code = f"{HEADER}{LOAD}TABLE = [load]\n{runner}def go():\n    Runner().run(load)\n"
+    a = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": code, "pyproject.toml": ""}))
+    own = [(entry.code, entry.line) for entry in a.entries if entry.path.name == "m.py"]
+    lines = code.splitlines()
+    assert own == [("CV022", lines.index(line) + 1) for line in ("TABLE = [load]", "    Runner().run(load)")]
 
 
 def test_the_items_of_a_row(tmp_path: Path) -> None:
@@ -641,6 +691,24 @@ def test_a_method_that_other_classes_override(tmp_path: Path, runner: str, code:
     passed = "class Outer:\n    def go(self, fn, r: Runner):\n        return r.run(fn, 1)\n"
     a = source_analysis(tmp_path, f"{source}{passed}def use(o: Outer, r: Runner):\n    o.go(load, r)\n")
     assert codes(a) == ([] if code is None else [code])
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "with s:\n            return fn(s)",
+        "if s:\n            return fn(s)",
+        "for _ in s:\n            fn(s)",
+        "try:\n            fn(s)\n        finally:\n            made()",
+        "'Run it.'\n        if s:\n            raise NotImplementedError\n        return fn(s)",
+    ],
+)
+def test_a_method_with_a_compound_statement(tmp_path: Path, body: str) -> None:
+    """It is no stub, whatever its first statement is."""
+    runner = f"class Runner:\n    def run(self, fn, s):\n        {body}\n"
+    a = source_analysis(tmp_path, f"{LOAD}{runner}def use(r: Runner):\n    r.run(load, 1)\n")
+    [entry] = a.entries
+    assert (entry.code, "`app.m.Runner.run`, which gets it, calls it without" in entry.message) == ("CV022", True)
 
 
 def test_a_method_of_a_class_that_has_no_certain_name(tmp_path: Path) -> None:

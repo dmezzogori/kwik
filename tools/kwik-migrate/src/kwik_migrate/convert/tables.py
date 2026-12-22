@@ -262,7 +262,14 @@ class Tables:
     # -- what is in a thing ------------------------------------------------------------------------------------
 
     def _item(self, thing: Thing, place: int | None) -> Things:
-        """Return what ``thing[key]`` gives: any item, or the one at a ``place`` of a tuple."""
+        """
+        Return what ``thing[key]`` gives: any item, or the one at a ``place`` of a tuple.
+
+        A table may be made of itself, as in ``rows = [*rows, row]``: this is a question of its own, like ``_each``.
+        """
+        return self._solver.solve(("item", thing, place), lambda: self._find_item(thing, place))
+
+    def _find_item(self, thing: Thing, place: int | None) -> Things:
         match thing.node:
             case libcst.Dict() | libcst.DictComp() if not thing.view:
                 return self._each(replace(thing, view="values"), None)
@@ -277,6 +284,9 @@ class Tables:
 
     def _each(self, thing: Thing, place: int | None) -> Things:
         """Return what a loop over a thing gives, or an unpacking: the item at a ``place``, or any."""
+        return self._solver.solve(("each", thing, place), lambda: self._find_each(thing, place))
+
+    def _find_each(self, thing: Thing, place: int | None) -> Things:
         node, scope = thing.node, thing.scope
         match node:
             case libcst.Dict() | libcst.DictComp():

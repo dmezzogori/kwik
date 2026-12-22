@@ -164,7 +164,7 @@ class Annotations:
         """Tell whether each object that an annotation names by one of the classes is async, in the value it is of."""
         items, is_fixed = self._facts.symbols.annotated_items(annotation, scope)
         named = [(place, item, at) for place, (item, at) in enumerate(items) if self.retyped_in(item, at)]
-        if not named:
+        if not named or value.item is None:  # an annotation may be made of itself, and a value is not
             return self._is_async(value, holder)
         if not is_fixed and len({frozenset(self.retyped_in(item, at)) for _, item, at in named}) > 1:
             return False  # it is not known which of them an item is

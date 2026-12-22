@@ -236,7 +236,9 @@ class References:
             return False
         decorators = self._symbols.function_of[function.scope].decorators
         is_abstract = names.ABSTRACT in decorators or self._symbols.is_protocol(function.enclosing.name)
-        lines = [line for block in function.node.body.body for line in getattr(block, "body", [block])]
+        lines: list[libcst.CSTNode] = []
+        for statement in function.node.body.body:
+            lines += statement.body if isinstance(statement, libcst.SimpleStatementLine) else [statement]
         return is_abstract or all(map(_does_nothing, lines))
 
     # -- kept in a table or an object ------------------------------------------------------------------------------
