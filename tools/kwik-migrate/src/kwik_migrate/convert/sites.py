@@ -88,6 +88,8 @@ class Code:
     """For each name in a loop or comprehension that binds it, what that one goes over: the innermost, if several do."""
     words: dict[str, set[str]] = field(default_factory=dict)
     """All names in the code of each module, also those of attributes and of what it imports."""
+    comparisons: list[Site[libcst.Comparison]] = field(default_factory=list)
+    matches: list[Site[libcst.Match]] = field(default_factory=list)
     compared: set[libcst.BaseExpression] = field(default_factory=set)
     """The containers that are written out in a comparison."""
     awaited: set[libcst.CSTNode] = field(default_factory=set)
@@ -278,6 +280,10 @@ class _Collector(libcst.CSTVisitor):
     def visit_Comparison(self, node: libcst.Comparison) -> None:
         sides = [node.left, *(target.comparator for target in node.comparisons)]
         self.code.compared.update(side for side in sides if isinstance(side, TABLES))
+        self.code.comparisons.append(self._site(node))
+
+    def visit_Match(self, node: libcst.Match) -> None:
+        self.code.matches.append(self._site(node))
 
     def visit_Await(self, node: libcst.Await) -> None:
         self._note_awaited(node.expression)

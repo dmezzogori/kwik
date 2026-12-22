@@ -54,7 +54,12 @@ CODES: dict[str, CodeSpec] = {
     "CV030": CodeSpec("edit", "conversion", "per site", "sync-only context reaches a coroutine"),
     "CV031": CodeSpec("edit", "conversion", "per method", "override of an external base reaches a coroutine"),
     "CV032": CodeSpec("edit", "conversion", "per call", "async context manager held in a variable"),
-    "CV033": CodeSpec("review", "conversion", "per branch", "`iscoroutinefunction` branch on converted code"),
+    "CV033": CodeSpec(
+        "review",
+        "conversion",
+        "per branch",
+        "branch on converted code: `iscoroutinefunction`, or the class of a session",
+    ),
     "CV034": CodeSpec(
         "edit", "conversion", "per expression", "generator expression that would await, consumed by a builtin"
     ),

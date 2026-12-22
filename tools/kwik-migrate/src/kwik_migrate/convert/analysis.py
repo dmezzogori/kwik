@@ -79,6 +79,7 @@ from kwik_migrate.convert.annotations import RETYPED, Annotations
 from kwik_migrate.convert.beside_session import tasks_to_leave
 from kwik_migrate.convert.blocking import BlockingCalls
 from kwik_migrate.convert.blocking_reach import Reach
+from kwik_migrate.convert.class_checks import class_checks
 from kwik_migrate.convert.contexts import CALLBACK, EVENT_HANDLER, GENERATOR, RUN_SYNC, WRAPPER, consumer_of
 from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
 from kwik_migrate.convert.flow import Flow, Transactions
@@ -209,7 +210,15 @@ class Analysis:
     retyped_elsewhere: tuple[CallSite, ...]
     """
     The other annotations that change, by the place of the expression: of local and module variables, and of attributes
-    that a method sets, and the values of type aliases that stand for async objects wherever they are used.
+    that a method sets, and the values of type aliases that stand for async objects wherever they are used. Also the
+    classes that code asks for, as in ``isinstance(x, Session)``, or names in ``cast``, of an object that is async.
+    """
+    class_questions: dict[CallSite, str]
+    """
+    The classes that code asks for, by their place, of an object of which nothing shows whether it is async.
+
+    Each is the sync class of a session, session factory, engine or connection. An async object is not of it, so other
+    code may run than before: a person has to look (``CV033``).
     """
     sync_only: dict[str, str]
     """The functions that cannot await because of what they are, with the reason."""
@@ -384,6 +393,7 @@ def _analyse(facts: Facts) -> Analysis:
     outcome.place_models(annotations)
     outcome.place_handlers(annotations)
     blocked, entries = outcome.findings()
+    checked, questions = class_checks(facts.symbols, facts.graph.code, annotations)
     return Analysis(
         to_async=outcome.converted,
         forced=facts.forced,
@@ -399,7 +409,8 @@ def _analyse(facts: Facts) -> Analysis:
         sync_tests=outcome.sync_tests(),
         retyped_functions=annotations.functions(),
         retyped_attributes=annotations.attributes(),
-        retyped_elsewhere=retyped_elsewhere(facts.symbols, facts.graph, annotations),
+        retyped_elsewhere=tuple(sorted((*retyped_elsewhere(facts.symbols, facts.graph, annotations), *checked))),
+        class_questions=questions,
         sync_only=facts.sync_only,
         pinned=dict(sorted(facts.pinned.items())),
         in_event_loop=outcome.final.running - facts.pinned.keys(),

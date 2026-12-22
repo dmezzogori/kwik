@@ -129,6 +129,8 @@ LIBRARY_FACTORIES = {
 }
 """What a call gives of each factory that stays as it is: those of SQLAlchemy, and the sync view of the bridge."""
 
+ANY_OBJECT = frozenset({None, "builtins.object", "typing.Any"})
+"""The types that say nothing of an object."""
 CAST = "typing.cast"
 CONTEXT_MANAGER_TYPES = frozenset({"contextlib.AbstractContextManager", "typing.ContextManager"})
 """The annotations that say of an object only that ``with`` enters it."""

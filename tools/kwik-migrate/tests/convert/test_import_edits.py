@@ -428,11 +428,12 @@ KEPT = [
     # another use: a value, a name in quotes, a string that is a type
     (f"{SESSION}{READ}print(Session)\n", True),
     (f'{SESSION}{READ}X = list["Session"]\n', True),
-    (f'from typing import cast\n{SESSION}{READ}def g(x):\n    return cast("Session", x)\n', True),
+    (f'from typing import cast\n{SESSION}{READ}def g(x):\n    return cast("type[Session]", x)\n', True),
     (f"{SESSION}{READ}def g(x: 'type[Session]'): ...\n", True),
     (f"{SESSION}{READ}type X = 'list[Session]'\n", True),
     # no use, or none that stays
     (f"{SESSION}{READ}def g(x: 'list[Session]'): ...\n", False),
+    (f'from typing import cast\n{SESSION}{READ}def g(x):\n    return cast("Session", x)\n', False),
     (f"{SESSION}{READ}def g(x):\n    return x.Session, x(Session=1), 'Session'\n", False),
     (f"{SESSION}{READ}def g(Session=1): ...\n", False),
     # what the module offers

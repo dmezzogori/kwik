@@ -20,6 +20,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.annotations import RETURN
 from kwik_migrate.convert.brackets import NO_SPACE, Listed
 from kwik_migrate.convert.calls import CallGraph
+from kwik_migrate.convert.class_checks import classes_named
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.inference import argument, without_subscript
 from kwik_migrate.convert.mentions import NameReader
@@ -209,8 +210,24 @@ class CoreRewrites(Hook):
 
     # -- calls -------------------------------------------------------------------------------------------------
 
+    def visit_Comparison(self, node: libcst.Comparison) -> None:
+        """Note the classes that ``type(x)`` is compared with."""
+        for side in (node.left, *(target.comparator for target in node.comparisons)):
+            self._note_classes(side)
+
+    def visit_MatchClass(self, node: libcst.MatchClass) -> None:
+        """Note the class of a pattern."""
+        self._note_classes(node.cls)
+
+    def _note_classes(self, node: libcst.BaseExpression) -> None:
+        for cls in classes_named(node) if self._elsewhere else ():
+            self._note_elsewhere(cls)
+
     def visit_Call(self, node: libcst.Call) -> None:
-        """Note the factory whose async counterpart is called."""
+        """Note the factory whose async counterpart is called, and the classes that a call is given."""
+        for arg in node.args if self._elsewhere else ():
+            self._note_elsewhere(arg.value)
+            self._note_classes(arg.value)
         factory = self.context.analysis.factory_sites.get(self.context.at(node), "")
         if new := names.ASYNC_FACTORIES.get(factory):
             func = without_subscript(node.func)

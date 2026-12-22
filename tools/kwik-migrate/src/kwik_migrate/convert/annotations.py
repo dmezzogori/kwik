@@ -26,7 +26,7 @@ from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.type_names import all_type_names
 from kwik_migrate.convert.uses import CallSite, handed_to
-from kwik_migrate.convert.values import PLAIN, State, item_of
+from kwik_migrate.convert.values import PLAIN, UNTOLD, State, item_of
 
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
@@ -81,8 +81,8 @@ class Annotations:
         """The functions that both sides lead to."""
         self._rewritten = rewritten
         self._always = always
-        may_await = converted | facts.asynchronous | facts.split_tasks
-        self._left = (reported - may_await) | facts.excluded | facts.in_task.keys()
+        self._reported = reported - converted - facts.asynchronous - facts.split_tasks
+        self._left = self._reported | facts.excluded | facts.in_task.keys()
 
     def _only_led_to(self) -> set[str]:
         """
@@ -179,6 +179,28 @@ class Annotations:
         """Tell whether the annotation of such a variable changes, which names one of the classes."""
         value = self._variable(variable, scope, holder)
         return value is not None and self._all_async(value, annotation, scope, holder)
+
+    def is_of(self, subject: libcst.BaseExpression, cls: str, scope: Scope, holder: str) -> bool | None:
+        """
+        Tell whether an object in the code of ``holder`` is async in the place of one of the sync class ``cls``.
+
+        None when that is not known, in code that runs in the event loop of a project with something async: also when
+        sync code calls it too, with an object of its own, or when it has to be written by hand.
+        """
+        origins, symbols = self._facts.symbols.origins, self._facts.symbols
+        is_open = holder in self._shared or holder in self._running & self._reported
+        value = origins.value(subject, scope) if is_open else self._variable(subject, scope, holder)
+        is_other = value is None or value.kind not in {None, UNTOLD, cls} or value.state in {State.NONE, State.SYNC}
+        if is_other or (value.kind is None and symbols.type_of(subject, scope) not in names.ANY_OBJECT):
+            return False
+        is_known = value.state == State.ASYNC and value.kind == cls
+        if is_known and (not is_open or self._facts.uses.sites_of(value)):
+            return self._is_async(value, holder)
+        return None if self._has_something_async else False
+
+    @cached_property
+    def _has_something_async(self) -> bool:
+        return bool(self._rewritten or self.functions())
 
     def _variable(self, variable: libcst.BaseExpression, scope: Scope, holder: str) -> Value | None:
         value = self._facts.symbols.origins.value(variable, scope)
