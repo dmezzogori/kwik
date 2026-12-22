@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.scopes import LOCALS
+from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.values import State
 
@@ -46,26 +46,13 @@ class Annotations:
         Take what the conversion does.
 
         ``running`` has the functions that run in the event loop, ``rewritten`` the factories that become async, and
-        ``reported`` the functions, classes and modules with a finding for something that is not awaited.
+        ``reported`` the functions, classes and modules whose own code a finding asks to change, also one of the run
+        that converted the project.
         """
         self._facts = facts
         self._running = running - facts.pinned.keys()
         self._rewritten = rewritten
-        may_await = converted | facts.asynchronous
-        # What is ``async def`` already is not reported where it is used in vain, but was, if it is so since the last
-        # run, which left the function then.
-        named = {ref.holder for ref in facts.graph.references if ref.function in facts.asynchronous}
-        reported = (
-            reported
-            | named
-            | {
-                use.holder
-                for use in facts.uses.uses
-                if use.kind == "project" and use.target in facts.asynchronous and not use.is_done and use.runner is None
-            }
-        )
-        left = {name for holder in reported for name in _enclosing(holder) if name not in may_await}
-        self._left = left | facts.excluded | facts.in_task.keys()
+        self._left = (reported - converted - facts.asynchronous) | facts.excluded | facts.in_task.keys()
 
     def functions(self) -> dict[str, tuple[str, ...]]:
         """Return, for each function, the parameters whose annotation changes, and ``RETURN`` when that one does."""
@@ -121,14 +108,18 @@ class Annotations:
         mixed = {symbols.functions[name].class_name for name in facts.pinned}
         found = {}
         for cls in sorted(used & symbols.classes.keys() - mixed):
-            attributes = [name for name, type_ in symbols.classes[cls].annotations.items() if type_ in RETYPED]
+            attributes = [name for name in symbols.classes[cls].annotations if self._names_class(cls, name)]
             kept = tuple(name for name in sorted(attributes) if self._is_async(symbols.origins.attribute(cls, name)))
             if kept:
                 found[cls] = kept
         return found
 
-
-def _enclosing(name: str) -> list[str]:
-    """Return a name and those of the functions it is defined in, whose variables its code may use."""
-    parts = name.split(f".{LOCALS}.")
-    return [f".{LOCALS}.".join(parts[:count]) for count in range(1, len(parts) + 1)]
+    def _names_class(self, cls: str, attribute: str) -> bool:
+        """Tell whether the annotation of an attribute has the name of one of the classes, and not of an alias."""
+        symbols, scope = self._facts.symbols, self._facts.symbols.classes[cls].scope
+        annotations = [
+            binding.annotation
+            for binding in scope.bindings[attribute]
+            if isinstance(binding, Assigned) and binding.annotation is not None
+        ]
+        return any(symbols.named_class(annotation, scope) in RETYPED for annotation in annotations)

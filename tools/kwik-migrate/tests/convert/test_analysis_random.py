@@ -25,6 +25,7 @@ from kwik_migrate.convert.analysis import Analysis, CallSite
 from kwik_migrate.convert.symbols import FunctionInfo
 
 from .conftest import analyse_, analyse_backwards, check_invariants, project
+from .rewriting import assert_nothing_left
 
 HEADER = """
 import asyncio
@@ -374,34 +375,27 @@ def random_project(seed: int) -> dict[str, str]:
 
 
 class Rewrite(libcst.CSTTransformer):
-    """Rewrites a module by the data of an analysis; to run it, a neutral value replaces what is reported."""
+    """Rewrites a module by the data of an analysis, and puts a neutral value in the place of what is reported."""
 
-    def __init__(self, analysis: Analysis, module: str, *, to_run: bool) -> None:
+    def __init__(self, analysis: Analysis, module: str) -> None:
         """Rewrite ``module`` of the project."""
         super().__init__()
         self.a, self.module = analysis, module
         self.symbols = analysis.facts.symbols
         self.converted = {info.node for info in self.symbols.function_of.values() if info.name in analysis.to_async}
-        self.to_run = to_run
         # What a factory that is reported makes is sync for its users, but nothing works in a reported function.
         factories = analysis.facts.uses.factories
-        self.neutral = {item.site for item in analysis.blocked if to_run and item.cause not in factories}
+        self.neutral = {item.site for item in analysis.blocked if item.cause not in factories}
         # A reported wrapper gets the other one that its finding asks for.
         around = {name for others in analysis.facts.graph.wrappers.values() for name in others}
-        self.left = {
-            item.site for item in analysis.blocked if to_run and item.holder in around and item.code == "CV022"
-        }
+        self.left = {item.site for item in analysis.blocked if item.holder in around and item.code == "CV022"}
         # It keeps the plain one for functions that are none, which may still have an async session.
         self.neutral -= {item.site for item in analysis.blocked if item.site in self.left and item.cause is None}
         # The finding of code that shares an engine is at the first place where it does.
         shares = analysis.facts.shares
-        holders = {item.holder for item in analysis.blocked if to_run and item.holder in shares}
+        holders = {item.holder for item in analysis.blocked if item.holder in shares}
         self.neutral |= {place.site for holder in holders for place in shares[holder] if place.name.endswith(".engine")}
-        self.reported = {
-            item.holder.partition(".<locals>.")[0] if ".<locals>." in item.holder else item.holder
-            for item in analysis.blocked
-        }
-        self.reported |= {item.holder for item in analysis.blocked}
+        self.reported = {item.holder for item in analysis.blocked}
 
     def is_left(self, info: FunctionInfo) -> bool:
         """Tell whether a function may keep its annotations: it is reported, or both sides reach it."""
@@ -427,8 +421,6 @@ class Rewrite(libcst.CSTTransformer):
         if original_node in self.converted:
             assert original_node.asynchronous is None
             updated_node = updated_node.with_changes(asynchronous=libcst.Asynchronous())
-        if not self.to_run:
-            return updated_node
         given = [
             f"expect({param.name.value}, {param.annotation.annotation.value}, {self.is_left(info)})"
             for param in params
@@ -499,7 +491,7 @@ class Rewrite(libcst.CSTTransformer):
     def leave_Element(self, original_node: libcst.Element, updated_node: libcst.Element) -> libcst.Element:
         """Leave out a function in a table, when it is reported or nothing says that async code calls it."""
         name = self.symbols.resolve(original_node.value, self.symbols.module_scopes[self.module])
-        if name not in self.symbols.functions or not self.to_run:
+        if name not in self.symbols.functions:
             return updated_node
         is_left = name not in self.a.in_event_loop or self.at(original_node.value) in self.neutral
         return updated_node.with_changes(value=libcst.parse_expression("Neutral()")) if is_left else updated_node
@@ -796,10 +788,10 @@ def _path(name: str) -> str:
     return "tests.test_checks" if name == "checks" else f"app.{name}"
 
 
-def rewritten(analysis: Analysis, *, to_run: bool = False) -> dict[str, str]:
+def rewritten(analysis: Analysis) -> dict[str, str]:
     """Return the sources of a converted project, by module."""
     modules = analysis.facts.symbols.index.modules
-    rewrites = {name: Rewrite(analysis, _path(name), to_run=to_run) for name in MODULES}
+    rewrites = {name: Rewrite(analysis, _path(name)) for name in MODULES}
     return {name: modules[_path(name)].wrapper.module.visit(rewrite).code for name, rewrite in rewrites.items()}
 
 
@@ -812,7 +804,7 @@ def run(analysis: Analysis) -> None:
     symbols = analysis.facts.symbols
     sources = [
         "\n".join(line for line in code.splitlines() if not line.startswith(("from ", "import ")))
-        for code in rewritten(analysis, to_run=True).values()
+        for code in rewritten(analysis).values()
     ]
     for name, info in symbols.functions.items():
         is_case = info.node.name.value == "test_case"
@@ -865,22 +857,13 @@ def check_wrappers(analysis: Analysis, files: dict[str, str]) -> None:
 @pytest.mark.parametrize("seed", range(SEEDS))
 def test_a_random_project(tmp_path: Path, seed: int) -> None:
     """Whatever is not reported works once converted, and there is nothing left to convert."""
-    first, second = tmp_path / "first", tmp_path / "second"
     files = random_project(seed)
-    analysis = analyse_(first, project(first, files))
+    analysis = analyse_(tmp_path, project(tmp_path, files))
     check_invariants(analysis)
     check_wrappers(analysis, files)
-    assert analysis == analyse_backwards(first)
+    assert analysis == analyse_backwards(tmp_path)
     with warnings.catch_warnings(record=True) as unawaited:
         warnings.simplefilter("always")
         run(analysis)
     assert [str(warning.message) for warning in unawaited] == []
-
-    converted = {
-        "tests/test_checks.py" if name == "checks" else f"src/app/{name}.py": source
-        for name, source in rewritten(analysis).items()
-    }
-    again = analyse_(second, project(second, files | converted))
-    assert (again.to_async, again.await_sites, again.enter_sites) == (frozenset(), {}, {})
-    assert (again.loop_sites, again.offload_sites, again.factory_sites) == ({}, {}, {})
-    assert (again.retyped_functions, again.retyped_attributes) == ({}, {})
+    assert_nothing_left(analysis)

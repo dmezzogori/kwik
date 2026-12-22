@@ -7,6 +7,7 @@ from kwik_migrate.convert.analysis import Analysis, CallSite
 from tests.conftest import write
 
 from .conftest import analyse_, check_invariants, project
+from .rewriting import assert_nothing_left
 
 HEADER = (
     "import asyncio\nimport functools\nfrom contextlib import contextmanager\nfrom functools import partial\n"
@@ -30,6 +31,7 @@ def source_analysis(tmp_path: Path, source: str, **files: str) -> Analysis:
     others = {f"src/app/{name}.py": HEADER + text for name, text in files.items()}
     a = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": HEADER + source, **others}))
     check_invariants(a)
+    assert_nothing_left(a)
     return a
 
 

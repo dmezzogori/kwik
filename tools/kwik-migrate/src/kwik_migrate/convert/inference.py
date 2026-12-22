@@ -380,6 +380,10 @@ class Inference:
         """Return the class an annotation names."""
         return self._annotated(annotation, scope) or None
 
+    def named_class(self, annotation: libcst.BaseExpression, scope: Scope) -> str | None:
+        """Return the qualified name in an annotation, as ``Parameter.annotation`` has it: aliases are not followed."""
+        return self._annotated(annotation, scope, follow=False) or None
+
     def annotated_result(self, function: RawFunction) -> str | None:
         """Return the class in the return annotation of a function, or in the iterator that a generator gives."""
         if function.node.returns is None:

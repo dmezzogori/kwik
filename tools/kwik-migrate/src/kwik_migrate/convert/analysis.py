@@ -56,6 +56,7 @@ later from the same data.
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import astuple, dataclass, field, replace
 from typing import TYPE_CHECKING, Protocol
 
@@ -220,16 +221,12 @@ def _analyse(facts: Facts) -> Analysis:
     outcome = _Outcome(facts, solve(facts, with_pins=True), solve(facts, with_pins=False))
     outcome.place_shared()
     outcome.place_factories()
-    outcome.place_uses()
-    outcome.place_edges()
-    outcome.place_wrappers()
+    outcome.place_calls()
     outcome.place_untyped()
     outcome.place_tests_of_sync_code()
-    outcome.place_references()
-    outcome.place_fakes()
     outcome.place_entry_points()
-    blocked, entries = outcome.findings()
     annotations = outcome.annotations()
+    blocked, entries = outcome.findings()
     return Analysis(
         to_async=outcome.converted,
         forced=facts.forced,
@@ -448,6 +445,14 @@ class _Outcome:
         self._record(Blocked(factory.site, factory.name, factory.code.caller, "CV020", reason), key)
 
     # -- uses --------------------------------------------------------------------------------------------------
+
+    def place_calls(self) -> None:
+        """Decide for each call and each reference that may lead to a converted function what becomes of it."""
+        self.place_uses()
+        self.place_edges()
+        self.place_wrappers()
+        self.place_references()
+        self.place_fakes()
 
     def place_uses(self) -> None:
         """Decide for each use whether it is awaited, run by something else, or left and why."""
@@ -1033,9 +1038,31 @@ class _Outcome:
             running=self.final.running,
             converted=self.converted,
             rewritten=self.rewritten,
-            # What another place is the cause of is reported there.
-            reported={blocked.holder for blocked, _ in self.blocked.values() if blocked.cause is None},
+            reported=self._to_edit() | self._to_edit_before(),
         )
+
+    def _to_edit(self) -> set[str]:
+        """
+        Return the functions, classes and modules whose own code a finding asks to change.
+
+        What another place is the cause of is reported there, and one that only names a function, which is converted,
+        has nothing to change: the finding is about the function.
+        """
+        return {blocked.holder for blocked, key in self.blocked.values() if blocked.cause is None and key[0] != "value"}
+
+    def _to_edit_before(self) -> set[str]:
+        """
+        Return those that the findings of the last run were in, when the project was converted by one.
+
+        What is ``async def`` already is taken as it is, and nothing is reported where it is used in vain. It was if it
+        has been so since that run, which left the code around it then: so do the next ones, by the same rules.
+        """
+        before = copy(self)
+        before.converted = self.converted | self.facts.asynchronous
+        before.awaited, before.entered, before.run, before.loops, before.offloaded = {}, {}, {}, {}, {}
+        before.blocked = {}
+        before.place_calls()
+        return before._to_edit()  # noqa: SLF001
 
 
 def _takes_session(info: FunctionInfo) -> bool:

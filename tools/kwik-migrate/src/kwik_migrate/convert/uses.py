@@ -395,6 +395,8 @@ class _Finder:
         callee = self._symbols.resolve(node.func, scope) if isinstance(node, libcst.Call) else None
         type_ = self._symbols.type_of(node, scope)
         is_scope = callee in SYNC_SESSION_CONTEXTS
+        if is_scope and node in self._code.awaited:
+            return  # one that has the same name in 2.0
         if type_ is None and not is_scope and not self._gives_generator(site):
             type_ = self._symbols.origins.value(node, scope).kind
         if not is_scope and (type_ is None or not self._is_entered(type_)):

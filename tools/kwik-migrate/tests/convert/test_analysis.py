@@ -8,11 +8,13 @@ from pathlib import Path
 import pytest
 from kwik_migrate.convert import tasks
 from kwik_migrate.convert.analysis import Analysis, extend_with_fixtures
+from kwik_migrate.convert.names import SESSION
 from kwik_migrate.convert.tasks import Task
 
 from tests.conftest import write
 
 from .conftest import FIXTURES, analyse_, analyse_backwards, check_invariants, last_call, project
+from .rewriting import assert_nothing_left
 from .snippets import HEADER, KWIK, LOAD, READ, ROUTE, awaited, blocked, codes, names, source_analysis, text_at
 
 
@@ -779,9 +781,10 @@ PROJECTS = ("convert_index", "convert_roots", "convert_sessions")
 
 @pytest.mark.parametrize("name", PROJECTS)
 def test_the_rewrite_can_rely_on_the_analysis(name: str) -> None:
-    """The data is consistent, and the same whatever the order of the files."""
+    """The data is consistent, and the same whatever the order of the files; converted, there is nothing left."""
     a = analyse_(FIXTURES / name)
     check_invariants(a)
+    assert_nothing_left(a)
     assert a == analyse_(FIXTURES / name) == analyse_backwards(FIXTURES / name)
 
 
@@ -1015,6 +1018,7 @@ def in_tests(tmp_path: Path, app: str, test: str) -> Analysis:
     """Analyse an application with one module of tests."""
     a = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": HEADER + app, "tests/test_m.py": IN_TESTS + test}))
     check_invariants(a)
+    assert_nothing_left(a)
     return a
 
 
@@ -1051,14 +1055,16 @@ def test_a_callback_in_a_test_does_not_keep_the_application_sync(tmp_path: Path,
         "class Fake(A, Hook):\n    def go(self): ...\n",
         "class Fake(A):\n    @property\n    def go(self): ...\n",
         "class Fake(A):\n    def go(self):\n        yield 1\n",
+        "class Fake(A):\n    def go(self, s: Session = Depends(new)):\n        yield 1\n",
         "class Fake(A, unittest.TestCase):\n    def go(self): ...\n",
     ],
 )
 def test_a_fake_in_a_test_does_not_keep_the_application_sync(tmp_path: Path, fake: str) -> None:
     """The methods of the application are converted, and the fake that cannot be is reported."""
-    app = f"{FAMILY}{CALLS_IT}"
+    app = f"{FAMILY}{CALLS_IT}def new():\n    return Local()\n"
     test = (
-        f"import unittest\nfrom app.m import A\nfrom vendor import Hook\n{fake}class Plain(A):\n    def go(self): ...\n"
+        f"import unittest\nfrom fastapi import Depends\nfrom app.m import A, new\nfrom vendor import Hook\n"
+        f"{fake}class Plain(A):\n    def go(self): ...\n"
     )
     a = in_tests(tmp_path, f"{APP}{app}", test)
     assert {"app.m.A.go", "app.m.B.go", "app.m.C.go", "app.m.f", "tests.test_m.Plain.go"} <= a.to_async
@@ -1482,7 +1488,7 @@ def test_the_annotations_that_change(tmp_path: Path) -> None:
                 "def make(s: Session):\n    @functools.cache\n    def inner():\n        s.flush()\n    inner()\n"
                 "ROUTE make(session)\n"
             ),
-            {"route": ("session",)},
+            {"make": ("s",), "route": ("session",)},
         ),
         (
             (
@@ -1517,6 +1523,62 @@ def test_the_origin_of_each_parameter_decides(
     a = source_analysis(tmp_path, f"{imports}{used}{source}")
     assert {name.removeprefix("app.m."): found for name, found in a.retyped_functions.items()} == expected
     assert a.retyped_attributes == {}
+
+
+@pytest.mark.parametrize(
+    ("source", "kept"),
+    [
+        # What a finding asks its author to change keeps its annotations, in this run and in the next one.
+        (
+            (
+                f"LOCK = made()\ndef hold(fn):\n    def w(session: Session, *a):\n        with LOCK:\n"
+                f"            return fn(session, *a)\n    return w\n@hold\n{READ}def f(s: Session):\n    read(s)\n"
+            ),
+            {"hold.<locals>.w"},
+        ),
+        (f"@made()\n{READ}def f(s: Session):\n    read(s)\n", {"f"}),
+        (
+            (
+                "class P(Protocol):\n    def go(self, s: Session): ...\nclass A(P):\n    def go(self, s: Session):\n"
+                "        s.flush()\ndef use(p: P, s: Session):\n    p.go(s)\n"
+                "def f(s: Session):\n    A().go(s)\n    use(A(), s)\n"
+            ),
+            {"use"},
+        ),
+        (
+            f"def make():\n    {READ.replace('    ', '        ')}    return read\ndef f(s: Session):\n    make()(s)\n",
+            {"f"},
+        ),
+        (f"{READ}def f(s: Session):\n    p = partial(read)\n    p(s)\n", {"f"}),
+        # What only names or defines a function, whose own code awaits, does not.
+        (
+            (
+                "def make(session: Session):\n    def check():\n        return session.scalar(1)\n    return check\n"
+                "def f(s: Session):\n    make(s)()\n"
+            ),
+            {"f"},
+        ),
+        (
+            (
+                "def make(session: Session):\n    @functools.cache\n    def check():\n        session.flush()\n"
+                "    check()\ndef f(s: Session):\n    make(s)\n"
+            ),
+            set(),
+        ),
+    ],
+)
+def test_what_is_reported_keeps_its_annotations(tmp_path: Path, source: str, kept: set[str]) -> None:
+    """A second run that found it no longer reported would change them."""
+    a = source_analysis(
+        tmp_path,
+        f"from typing import Protocol\n{source}@router.get('/')\ndef route(session: Session):\n    f(session)\n",
+    )
+    annotated = {
+        name.removeprefix("app.m.")
+        for name, info in a.facts.symbols.functions.items()
+        if any(parameter.annotation == SESSION for parameter in info.parameters)
+    }
+    assert annotated - {name.removeprefix("app.m.") for name in a.retyped_functions} == kept
 
 
 def test_the_annotations_of_a_function_whose_session_stays_sync(tmp_path: Path) -> None:
