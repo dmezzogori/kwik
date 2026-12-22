@@ -426,18 +426,21 @@ class _Rules:
         session. The tasks of Celery have rules of their own.
 
         Not seen: a function that only makes a session, or passes one on, to code that is reported itself or that is
-        not in the project; code of a module or class; engines and connections; and a session that nothing in the
-        function shows to be one. A function that is ``async def`` already is not one that stays sync.
+        not in the project; code of a module or class; engines and connections; a session that nothing in the function
+        shows to be one; and the async session of an object whose method the bridge runs, as in
+        ``call_sync(session, Library(session).run)``. A function that is ``async def`` already is not one that stays
+        sync.
         """
         # In a second run the engine may be an async one already.
         on_async_engine = {
             site.caller
             for site in self._code.calls
-            if any(self._symbols.type_of(arg.value, site.scope) == names.ASYNC_ENGINE for arg in site.node.args)
+            if self._symbols.type_of(site.node, site.scope) in {names.SESSION, names.SESSIONMAKER}
+            and any(self._symbols.type_of(arg.value, site.scope) == names.ASYNC_ENGINE for arg in site.node.args)
         }
         for info, uses in self._kept.items():
-            has_own = all(use.is_own for use in uses)
-            reason, fix = self._why_sync(info.name, has_own=has_own, is_async=info.name in on_async_engine)
+            has_own, is_async = all(use.is_own for use in uses), any(use.shared for use in uses)
+            reason, fix = self._why_sync(info.name, has_own=has_own, is_async=is_async or info.name in on_async_engine)
             message = f"`{info.name}` stays sync and uses a session, as in `{uses[0].text}`: {reason}"
             yield self._entry("CV021", info.module, info.span.line, message, fix)
 
@@ -513,8 +516,10 @@ class _Rules:
         """The functions of the application that only SQLAlchemy gives a session: the sync one inside an async one."""
         facts, functions = self._facts, self._symbols.functions
         starts = {name for name, reason in self._analysis.sync_only.items() if reason in WITH_SYNC_SESSION}
-        starts |= {item.function for item in facts.graph.references if self._is_in_bridge(item)}
         others = {name for name in facts.sync_roots if name not in functions or not facts.is_test_code(name)}
+        for item in facts.graph.references:
+            if self._is_in_bridge(item):
+                (others if self._is_handed_async(item) else starts).add(item.function)
         for edge in facts.graph.edges:
             if edge.node in facts.uses.in_run_sync:
                 starts.add(edge.callee)
@@ -529,6 +534,17 @@ class _Rules:
         scope = self._symbols.scope_named(item.holder, item.module)
         return self._symbols.resolve(item.receiver.func, scope) == names.BRIDGE_CALL
 
+    def _is_handed_async(self, item: ValueReference) -> bool:
+        """Tell whether the bridge gives a function an async session or a context, and not the sync one inside it."""
+        symbols, scope = self._symbols, self._symbols.scope_named(item.holder, item.module)
+        in_partial = () if item.call in (None, item.receiver) else item.call.args[1:]
+        given = [arg.value for arg in (*item.receiver.args[2:], *in_partial)]
+        return any(
+            not symbols.origins.value(node, scope).is_sync
+            for node in given
+            if self._is_session(cls := symbols.type_of(node, scope)) or symbols.is_subclass(cls or "", names.CONTEXT)
+        )
+
     @cached_property
     def _from_tasks(self) -> frozenset[str]:
         """The functions that tasks of Celery lead to."""
@@ -538,7 +554,7 @@ class _Rules:
         """
         Return why a function stays sync, and what to do: nothing when its sessions are sync ones of its own.
 
-        With ``is_async`` it has an async engine, on which no sync session works.
+        With ``is_async`` one of them is on an async engine, or comes from the factory of the application.
         """
         has_own = has_own and not is_async
         facts, fix = self._facts, NOTHING_TO_DO if has_own else OWN_SESSION

@@ -527,6 +527,31 @@ def test_function_that_the_bridge_runs(tmp_path: Path) -> None:
     check(tmp_path, source, tests)
 
 
+@pytest.mark.parametrize(
+    ("given", "parameters", "use"),
+    [
+        ("work, session, 1", "own: Session, i", "own"),
+        ("work, i=1, own=session", "i, own: Session", "own"),
+        ("partial(work, session), 1", "own: Session, i", "own"),
+        ("partial(work, own=session), 1", "i, own: Session", "own"),
+        ("work, ctx, 1", "ctx: Context, i", "ctx.session"),
+        ("work, ctx.session, 1", "own: Session, i", "own"),
+    ],
+)
+@pytest.mark.parametrize("other", ["", "    await call_sync(session, work, session.sync_session, 1)\n"])
+def test_function_in_the_bridge_that_is_handed_the_async_session(
+    tmp_path: Path, given: str, parameters: str, use: str, other: str
+) -> None:
+    """It works on that one, whose coroutines nothing awaits there, whatever another call hands to it."""
+    source = (
+        f"from kwik.bridge import call_sync\nasync def go(session: Session, ctx: Context):\n"
+        f"    await call_sync(session, {given})\n{other}"
+        f"def work({parameters}):  # CV021\n    {use}.flush()\n    deep({use})\n"
+        "def deep(session: Session):  # CV021\n    session.scalar(1)\n"
+    )
+    check(tmp_path, source)
+
+
 def test_code_of_tests_that_stays_sync(tmp_path: Path) -> None:
     """A test with a sync session is as it has to be; a helper that nothing calls is not."""
     tests = (
@@ -643,6 +668,29 @@ def test_other_reads_of_the_factory_in_a_function_that_stays_sync(tmp_path: Path
     check(tmp_path, source)
 
 
+def test_session_of_the_application_beside_one_that_is_given(tmp_path: Path) -> None:
+    """The one that a caller gives is a sync one, and the other is not."""
+    source = (
+        "def work(app, given: Session):  # CV021\n    given.scalar(1)\n    app.state.SessionLocal().scalar(1)\n"
+        "def start():\n    work(made, Session(eng))\n"
+    )
+    [entry] = check(tmp_path, source)
+    assert entry.fix == "give it a sync engine or session of its own: it cannot use one of the async code"
+
+
+def second_run(tmp_path: Path, **files: str) -> dict[str, Entry]:
+    """Convert a project whose route uses ``app.m.engine``, and return the entries of a second run by their module."""
+    app = f"engine = create_engine()\n{GET}def route():\n    create_session(engine).scalar(1)\n"
+    sources = {f"src/app/{name}.py": HEADER + text for name, text in {"m": app, **files}.items()}
+    write_files(tmp_path, sources | {"pyproject.toml": TOOL})
+    config, manifest = Config.load(tmp_path), Manifest.load()
+    for path, source in convert(tmp_path, config, manifest).sources.items():
+        path.write_text(source)
+    entries = convert(tmp_path, config, manifest).entries
+    assert [entry.code for entry in entries] == ["CV021"] * len(files)
+    return {entry.path.stem: entry for entry in entries}
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -650,29 +698,29 @@ def test_other_reads_of_the_factory_in_a_function_that_stays_sync(tmp_path: Path
         "with Session(engine) as session:\n    session.scalar(1)",
         "create_session(bind=engine).scalar(1)",
         "given.scalar(1)\nSession(engine).scalar(1)",
+        "sqlalchemy.orm.sessionmaker(engine)().scalar(1)",
     ],
 )
 def test_session_on_an_engine_that_became_async(tmp_path: Path, body: str) -> None:
     """In a second run its function has a ``CV021`` alone, which does not say that all is well."""
-    app = f"engine = create_engine()\n{GET}def route():\n    create_session(engine).scalar(1)\n"
     main = f"from app.m import engine\ndef main(given: Session):\n{indent(body, '    ')}\n"
-    files = {
-        "m": app,
-        "kept": main,
-        "script": f"{main}if __name__ == '__main__':\n    main(made)\n",
-        "pinned": f"{main}def start():\n    main(Session(eng))\n",
-        "hook": (
-            f"from app.m import engine\nclass H(Hook):\n    def emit(self, given: Session):\n{indent(body, ' ' * 8)}\n"
-        ),
-    }
-    sources = {f"src/app/{name}.py": HEADER + text for name, text in files.items()}
-    write_files(tmp_path, sources | {"pyproject.toml": TOOL})
-    config, manifest = Config.load(tmp_path), Manifest.load()
-    for path, source in convert(tmp_path, config, manifest).sources.items():
-        path.write_text(source)
-    found = {entry.path.stem: entry for entry in convert(tmp_path, config, manifest).entries}
-    assert {name: entry.code for name, entry in found.items()} == dict.fromkeys(files.keys() - {"m"}, "CV021")
+    hook = f"from app.m import engine\nclass H(Hook):\n    def emit(self, given: Session):\n{indent(body, ' ' * 8)}\n"
+    found = second_run(
+        tmp_path,
+        kept=main,
+        script=f"{main}if __name__ == '__main__':\n    main(made)\n",
+        pinned=f"{main}def start():\n    main(Session(eng))\n",
+        hook=hook,
+    )
     assert all("give it a sync engine or session of its own" in entry.fix for entry in found.values())
+
+
+@pytest.mark.parametrize("use", ["made('on %s', engine)", "str(engine)", "asyncio.run(made(engine))"])
+def test_async_engine_beside_a_session_on_a_sync_one(tmp_path: Path, use: str) -> None:
+    """What else gets the engine says nothing of the session."""
+    body = f"    {use}\n    with create_session(eng) as session:\n        session.scalar(1)\n"
+    found = second_run(tmp_path, kept=f"from app.m import engine\ndef main():\n{body}")
+    assert found["kept"].fix == "its session needs no change while it stays sync"
 
 
 # -- relationships that load lazily ----------------------------------------------------------------------------
