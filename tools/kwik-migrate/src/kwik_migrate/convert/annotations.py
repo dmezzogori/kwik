@@ -74,7 +74,8 @@ class Annotations:
         self._facts = facts
         self._running = running - facts.pinned.keys()
         self._rewritten = rewritten
-        self._left = (reported - converted - facts.asynchronous) | facts.excluded | facts.in_task.keys()
+        may_await = converted | facts.asynchronous | facts.split_tasks
+        self._left = (reported - may_await) | facts.excluded | facts.in_task.keys()
 
     def functions(self) -> dict[str, tuple[str, ...]]:
         """Return, for each function, the parameters whose annotation changes, and ``RETURN`` when that one does."""

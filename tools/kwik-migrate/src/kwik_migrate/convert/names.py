@@ -320,6 +320,12 @@ APP_SESSION_FACTORY = ("state", "SessionLocal")
 
 ASYNCIO_RUN = "asyncio.run"
 """Starts an event loop for a coroutine, which fails where one runs already."""
+LOOP_STARTERS = frozenset({ASYNCIO_RUN, "asyncio.Runner", "anyio.run", "asgiref.sync.async_to_sync"})
+"""What starts an event loop, for a coroutine or for several."""
+RUN_UNTIL_COMPLETE = "run_until_complete"
+"""The method of an event loop that starts it."""
+RUNNER_CALLS = frozenset({f"{ASYNC_RUNNER}.run", f"{ASYNC_RUNNER}.script"})
+"""The methods of the runner that do so."""
 COROUTINE_CONSUMERS = frozenset(
     {
         *(
@@ -338,7 +344,7 @@ GATHER = "asyncio.gather"
 COROUTINE_ARGUMENTS = frozenset({"arg", "awaitable", "coro", "coro_or_future", "fs", "fut", "future", "main"})
 CONSUMERS_OF_MANY = frozenset({"asyncio.wait", "asyncio.as_completed"})
 """Those of them that take a list of coroutines, or another container of them, as one argument."""
-COROUTINE_CONSUMER_METHODS = frozenset({"create_task", "ensure_future", "run_until_complete", "start_soon"})
+COROUTINE_CONSUMER_METHODS = frozenset({"create_task", "ensure_future", RUN_UNTIL_COMPLETE, "start_soon"})
 """The methods of event loops and task groups that do the same."""
 TAKE_COROUTINES = frozenset({"kwik.bridge.wait", "kwik.runner.AsyncRunner.run"})
 """The functions of kwik that run a coroutine; to any other one, it is a value like others."""
@@ -564,6 +570,19 @@ STORE_SESSION = "session"
 CELERY = "celery."
 TASK = "task"
 SHARED_TASK = "shared_task"
+EAGER_CALLS = frozenset({"run", "apply"})
+"""The methods of a task that run it in their place, as a call of it does; the others send it to a worker."""
+APPLY = "apply"
+"""The one that a signature has as well, and what is made of several: a chain, a group, a chord."""
+SIGNATURES = frozenset({"s", "si", "signature", "subtask"})
+"""The methods of a task that give a signature of it; a call of one runs the task in its place."""
+EAGER = "always_eager"
+ALWAYS_EAGER = frozenset(f"{start}{EAGER}" for start in ("task_", "celery_task_", "celery_"))
+"""The names, in small letters, of the setting that makes tasks run where they are sent."""
+SOFT_TIME_LIMITS = frozenset(
+    f"{module}.SoftTimeLimitExceeded" for module in ("celery.exceptions", "billiard", "billiard.exceptions")
+)
+"""What a worker raises in a task that takes too long: the runner cancels the coroutine then, and raises it itself."""
 
 RUN_BLOCKING = "kwik.concurrency.run_blocking"
 AFTER_COMMIT = "kwik.database.after_commit"

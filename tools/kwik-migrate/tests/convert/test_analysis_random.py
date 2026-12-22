@@ -30,6 +30,7 @@ import libcst
 import pytest
 from kwik_migrate.convert import findings, pipeline
 from kwik_migrate.convert.analysis import Analysis, Blocked, CallSite, analyse
+from kwik_migrate.convert.celery import split_tasks
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.manifest import Manifest
@@ -1419,8 +1420,9 @@ def run(analysis: Analysis, module: str | None = None) -> None:
         is_helper = info.module in {"app.others", "app.wrap"} and not name.endswith(".get_db")
         # A test of code that stays sync is reported as a whole.
         is_reported = any(item.site.line == info.span.line and item.holder == name for item in analysis.blocked)
-        # What runs in the event loop does so from a route, a test or a coroutine that is run here too.
-        is_reached = name in analysis.in_event_loop and name not in analysis.facts.roots.async_roots
+        # What runs in the event loop does so from a route, a test, a task or a coroutine that is run here too.
+        starts = analysis.facts.roots.async_roots.keys() | analysis.facts.split_tasks
+        is_reached = name in analysis.in_event_loop and name not in starts
         if (
             is_helper
             or is_reported
@@ -1533,24 +1535,36 @@ def converted(path: Path) -> tuple[ConvertResult, Analysis]:
     return result, found[0]
 
 
+def names_after(first: Analysis) -> Callable[[str], str]:
+    """Return what gives the name that a function has after a conversion: the body of a split task has a new one."""
+    bodies = split_tasks(first)
+
+    def now(name: str) -> str:
+        task, *inner = name.split(".<locals>.", 1)
+        return ".<locals>.".join([bodies.get(task, task), *inner])
+
+    return now
+
+
 def check_entries(first: Analysis, result: ConvertResult, second: Analysis, last: ConvertResult) -> None:
     """
     Assert that the second run asks for no edit that the first did not ask for.
 
     What was left may have another code then, or be reported at a function that leads to it, since the code around it is
-    async: it is the same use of the same coroutine, or a call of a function that has one. A hook leaves to the analysis
-    what that reports, and may be the one that reports it in the second run. Of a function that nothing in sight runs,
-    it only knows then that the session is an async one.
+    async: it is the same use of the same coroutine, or a call of a function that has one. The body of a task that was
+    split has another name. A hook leaves to the analysis what that reports, and may be the one that reports it in the
+    second run. Of a function that nothing in sight runs, it only knows then that the session is an async one.
     """
-    known = {(entry.code, entry.message.split("`")[1]) for entry in result.entries}
-    left = {(item.holder, item.target) for item in first.blocked}
+    now = names_after(first)
+    known = {(entry.code, now(entry.message.split("`")[1])) for entry in result.entries}
+    left = {(now(item.holder), item.target) for item in first.blocked}
     holders = {holder for holder, _ in left}
     for entry in last.entries:
         holder = entry.message.split("`")[1]
         if entry.severity == "edit" and (entry.code, holder) not in known:
             places = {(item.holder, item.target) for item in second.blocked if _covers(entry, item, second)}
             if not places and entry not in second.entries:
-                assert holder in holders or holder not in first.in_event_loop, entry
+                assert holder in holders or holder not in map(now, first.in_event_loop), entry
                 continue
             assert places, entry
             assert all(place in left or place[1] in holders for place in places), entry
@@ -1572,7 +1586,7 @@ def check_nothing_is_forgotten(first: Analysis, second: Analysis, last: ConvertR
     - an async generator that something reads as a sync one, a fake in the tests, or an entry point in
       ``pyproject.toml``.
     """
-    callers: dict[str, list[str]] = {}
+    now, callers = names_after(first), dict[str, list[str]]()
     for caller, callees in second.facts.calls_that(lambda _: True).items():
         for callee in callees:
             callers.setdefault(callee, []).append(caller)
@@ -1585,7 +1599,7 @@ def check_nothing_is_forgotten(first: Analysis, second: Analysis, last: ConvertR
     for item in first.blocked:
         is_coroutine = item.target in first.to_async or first.facts.manifest.is_coroutine(item.target)
         if item.code is not None and is_coroutine and item.site in calls and item.target != "app.others.handed":
-            assert not named.isdisjoint(nearest({item.holder: ""}, callers)), item
+            assert not named.isdisjoint(nearest({now(item.holder): ""}, callers)), item
 
 
 def _covers(entry: Entry, item: Blocked, analysis: Analysis) -> bool:

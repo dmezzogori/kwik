@@ -1,8 +1,8 @@
 """
 A module written in a test, with the usual imports, what its analysis says of its code, and its conversion.
 
-A project that is analysed here is converted by the core of the rewriting, which does what the tables say and nothing
-else: a second analysis finds nothing left to change in any of them.
+A project that is analysed here is converted by the core of the rewriting and the split of the tasks, which do what the
+tables say and nothing else: a second analysis finds nothing left to change in any of them.
 """
 
 import importlib
@@ -21,6 +21,7 @@ import fastapi  # noqa: F401 - what a converted module imports stays loaded betw
 import sqlalchemy.event
 import sqlalchemy.orm  # noqa: F401
 from kwik_migrate.convert.analysis import Analysis, CallSite
+from kwik_migrate.convert.celery import CeleryTasks
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.pipeline import ConvertResult, convert
@@ -74,7 +75,7 @@ def converted_sources(analysis: Analysis) -> dict[Path, str]:
     """Return the new source of each module that changes by what the tables of an analysis say, by its path."""
     facts, found = analysis.facts, {}
     for module in facts.symbols.index.iter_modules():
-        transformer = ModuleTransformer(analysis, facts.manifest, facts.config, module, [CoreRewrites])
+        transformer = ModuleTransformer(analysis, facts.manifest, facts.config, module, [CoreRewrites, CeleryTasks])
         source = transformer.rewrite()
         if source != module.code:
             compile(source, module.name, "exec", dont_inherit=True)

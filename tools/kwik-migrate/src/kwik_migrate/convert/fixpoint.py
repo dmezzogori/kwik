@@ -24,11 +24,13 @@ from kwik_migrate.convert.contexts import (
     is_run_in_thread,
 )
 from kwik_migrate.convert.families import Families, find_forced, find_stores, store_sessions
+from kwik_migrate.convert.inference import is_none
 from kwik_migrate.convert.references import References
 from kwik_migrate.convert.roots import BACKGROUND_TASK, EXTERNAL_OVERRIDE, is_in_tests
-from kwik_migrate.convert.scopes import LOCALS, parameters_of
+from kwik_migrate.convert.runners import find_runner, values_behind
+from kwik_migrate.convert.scopes import LOCALS, Assigned, parameters_of
 from kwik_migrate.convert.symbols import FunctionInfo
-from kwik_migrate.convert.tasks import classify_tasks, find_tasks
+from kwik_migrate.convert.tasks import Surroundings, classify_tasks, find_tasks
 from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, find_uses, given_to
 from kwik_migrate.convert.values import State
@@ -40,10 +42,11 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.roots import Roots
-    from kwik_migrate.convert.scopes import Scope
+    from kwik_migrate.convert.scopes import Binding, Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import SymbolIndex
     from kwik_migrate.convert.uses import Factory, Part, Use
+    from kwik_migrate.convert.values import Value
 
 StayKind = Literal["external", "context", "sync", "task", "excluded"]
 STAY_KINDS: tuple[StayKind, ...] = ("external", "sync", "context", "task", "excluded")
@@ -116,10 +119,7 @@ class Facts:
         for name, others in self.wrapped.items():
             for other in others:
                 self.around.setdefault(other, []).append(name)
-        tasks = {name: info for name, info in find_tasks(symbols, graph).items() if name not in self.forced}
-        self.reaching = self._reaching()
-        self.tasks = classify_tasks(tasks, symbols, self.reaching)
-        self.split_tasks = frozenset(name for name, task in self.tasks.items() if task.state == "split")
+        self._sort_tasks()
 
         with_sync_session = {name for name, reason in self.sync_only.items() if reason in WITH_SYNC_SESSION}
         whole = self.tasks.keys() - self.split_tasks
@@ -172,6 +172,22 @@ class Facts:
             for need in factory.needs:
                 self.dependents.setdefault(need, []).append(site)
         self.makers = {site for site, factory in self.uses.factories.items() if self._only_makes(factory)}
+
+    def _sort_tasks(self) -> None:
+        """Find the tasks of Celery, and which of them are split."""
+        symbols, graph, setting = self.symbols, self.graph, self.config.runner
+        tasks = {
+            name: info
+            for name, info in find_tasks(symbols, graph).items()
+            if name not in self.forced and name not in self.kept
+        }
+        self.found_tasks = tasks.keys()
+        self.runner = find_runner(setting, symbols) if tasks else None
+        """The runner of the tasks."""
+        self.reaching = self._reaching()
+        around = Surroundings(symbols, graph, self.reaching, self.kept, setting, self.runner, self._of_modules)
+        self.tasks = classify_tasks(tasks, around)
+        self.split_tasks = frozenset(name for name, task in self.tasks.items() if task.state == "split")
 
     def _sort_uses(self) -> None:
         """Fill the tables that say what each function awaits."""
@@ -463,6 +479,7 @@ class Facts:
         Return what each function may run: what it calls, what it gives to a function that calls it, and overrides.
 
         ``reachable_from`` follows calls alone, and functions that are passed on are no calls; ``sorted(key=f)`` is.
+        The decorators of a task are left out: what they do around it runs in the worker, not in the loop of its body.
         """
         found: dict[str, dict[str, None]] = {}
         for edge in self.graph.edges:
@@ -478,7 +495,8 @@ class Facts:
             is_followed = reference not in handed or follow(handed[reference].edge)
             if (is_run or is_helper) and is_followed:
                 found.setdefault(reference.holder, {})[reference.function] = None
-        for table in (self.graph.overrides, self.graph.wrappers):
+        wrappers = {name: others for name, others in self.graph.wrappers.items() if name not in self.found_tasks}
+        for table in (self.graph.overrides, wrappers):
             for name, others in table.items():
                 found.setdefault(name, {}).update(dict.fromkeys(others))
         for name, others in self.idle.items() if not with_idle else ():
@@ -590,8 +608,12 @@ class Facts:
         return self.symbols.functions[function].module
 
     def _is_beyond(self, starts: Mapping[str, str]) -> frozenset[str]:
-        """Return the functions that the sync side does not enter: they are forced or run in an event loop."""
-        return self.forced | (self.asynchronous - starts.keys())
+        """
+        Return the functions that the sync side does not enter: they are forced or run in an event loop.
+
+        A task that is split starts one itself, whoever calls it.
+        """
+        return self.forced | self.split_tasks | (self.asynchronous - starts.keys())
 
     def _pinned_by(self, starts: Mapping[str, str]) -> dict[str, str]:
         application = {name: label for name, label in starts.items() if self._module_of(name) not in self.test_modules}
@@ -644,12 +666,9 @@ class Facts:
 
         A function that is named and not called, as in ``Depends(get_db)``, reads nothing.
         """
-        code = _OwnCode()
-        node.visit(code)
         found = []
-        for expression in code.found:
-            name = self.symbols.resolve(expression, scope)
-            if name is None or not self.symbols.variable_bindings(name):
+        for expression, name in self._names_in(node, scope):
+            if not self.symbols.variable_bindings(name):
                 continue  # what a function makes is reported there
             factories = self._makes(expression, scope)
             shared = frozenset(
@@ -661,6 +680,58 @@ class Facts:
                 span = self.symbols.span_of(scope.module, expression)
                 found.append(Shared(CallSite(scope.module, *astuple(span)), name, shared))
         return found
+
+    def _names_in(self, node: libcst.CSTNode, scope: Scope) -> Iterator[tuple[libcst.BaseExpression, str]]:
+        """Yield the names in some code that stand for something with a full name, each with that one."""
+        code = _OwnCode()
+        node.visit(code)
+        for expression in code.found:
+            name = self.symbols.resolve(expression, scope)
+            if name is not None:
+                yield expression, name
+
+    def _of_modules(self, info: FunctionInfo) -> Iterator[tuple[CallSite, str]]:
+        """
+        Yield the places in a function that name an async engine or the like of a module, or an object with one.
+
+        What a function gives under a cache is kept for all as well, as if it were in a variable. An attribute that a
+        class only declares is kept by each of its objects.
+        """
+        symbols = self.symbols
+        for expression, name in self._names_in(info.node.body, info.scope):
+            function, bindings = symbols.functions.get(name), symbols.variable_bindings(name)
+            if name.rpartition(".")[0] in symbols.classes:
+                bindings = [one for one in bindings if _has_value(one, symbols)]
+            if bindings:
+                made = [(expression, info.scope)]
+            elif function is not None and not names.CACHES.isdisjoint(function.decorators):
+                made = [(node, function.scope) for node in symbols.raw_functions[function.scope].returned]
+            else:
+                continue
+            if self._is_made_with_async(made):
+                yield CallSite(info.module, *astuple(symbols.span_of(info.module, expression))), name
+
+    def _is_made_with_async(self, pending: list[tuple[libcst.BaseExpression, Scope]]) -> bool:
+        """
+        Tell whether one of some values is an async session, engine or the like in the converted project, or has one.
+
+        The value of a dataclass does not say what it got by position, so the calls that make an object are read too.
+        """
+        symbols, seen = self.symbols, set()
+        while pending:
+            node, scope = pending.pop()
+            value = symbols.origins.value(node, scope)
+            if _has_async(value):
+                return True
+            if value.cls is None or node in seen:
+                continue
+            seen.add(node)
+            pending += values_behind(node, scope, symbols)
+            if isinstance(node, libcst.Call):
+                pending += [(arg.value, scope) for arg in node.args]
+                made = symbols.definitions_behind(node.func, scope)
+                pending += [(one, function.scope) for function in made for one in function.returned]
+        return False
 
     # -- factories ---------------------------------------------------------------------------------------------
 
@@ -688,6 +759,21 @@ def _around(name: str) -> Iterator[str]:
     separator = f".{LOCALS}."
     parts = name.split(separator)
     yield from (separator.join(parts[:count]) for count in range(1, len(parts) + 1))
+
+
+def _has_value(binding: Binding, symbols: SymbolIndex) -> bool:
+    """Tell whether a class gives an attribute a value: not when it declares it, also with None or ``field(...)``."""
+    if not isinstance(binding, Assigned):
+        return True
+    if binding.value is None or is_none(binding.value):
+        return False
+    called = binding.value.func if isinstance(binding.value, libcst.Call) else binding.value
+    return symbols.resolve(called, binding.scope) != "dataclasses.field"
+
+
+def _has_async(value: Value) -> bool:
+    """Tell whether a value is an async session, engine or the like in the converted project, or has one inside."""
+    return value.state == State.ASYNC or any(_has_async(inner) for _, inner in value.given or ())
 
 
 def _starts_from(node: libcst.BaseExpression, starts: Collection[str]) -> bool:

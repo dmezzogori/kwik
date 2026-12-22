@@ -42,7 +42,9 @@ that one lambda or generator expression uses is one entry.
 
 None of these three codes is for what an entry of the special rewrites covers: a call that ends a transaction which
 nothing starts, or which was started and is ended without ``await`` (``CV032``); one that makes a sync session in async
-code (``CV024``); and all in a listener that ``kwik.database.after_commit`` takes the place of (``CV072``).
+code (``CV024``); and all in a listener that ``kwik.database.after_commit`` takes the place of (``CV072``). Nor are they
+for a task of Celery that is left as it is, whose entry comes first, or for a sync session of its own that an object
+makes for tasks alone: that may block the event loop of a worker, which has nothing else to do.
 
 **CV011** is here for a lambda that is registered, as in ``Depends(lambda: settings)``, when no call in it has an entry.
 
@@ -131,6 +133,9 @@ GIVEN_TO = {
 }
 """What a coroutine is given to, by the reason that this does not await it."""
 
+MAKES_SESSION = findings.SESSION_FOR.partition("{")[0]
+"""How the reason begins for a factory of a session that async code uses."""
+
 SYNC_INSIDE = "gives the sync session inside the async one, which can only be used in `run_sync`"
 ASYNC_FOUND = "gives an async session, whose methods have to be awaited"
 USE_ASYNC = (
@@ -217,11 +222,17 @@ class _Report:
         found: dict[tuple[str, object], list[Blocked]] = {}
         told = self._told()
         for item in self._analysis.blocked:
-            if item.code in {"CV030", "CV034"} and item.cause is None and item.site not in told:
+            is_told = item.site in told or self._is_right_in_tasks(item)
+            if item.code in {"CV030", "CV034"} and item.cause is None and not is_told:
                 # A lambda or generator expression has to become another one, whatever it uses.
                 found.setdefault((item.code, item.within or (item.site, item.target)), []).append(item)
         for (code, _), items in found.items():
             yield self._context(items) if code == "CV030" else self._generator(items, readers)
+
+    def _is_right_in_tasks(self, item: Blocked) -> bool:
+        """Tell whether something makes a sync session of its own that only tasks of Celery use, as they did before."""
+        users = {other.holder for other in self._analysis.blocked if other.cause == item.site}
+        return item.reason.startswith(MAKES_SESSION) and bool(users) and users <= self._analysis.reach.of_tasks
 
     def _told(self) -> set[CallSite]:
         """

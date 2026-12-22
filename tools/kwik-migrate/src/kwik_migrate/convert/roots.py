@@ -410,6 +410,11 @@ class _Bases:
         )
 
 
+def has_foreign_base(cls: str, symbols: SymbolIndex) -> bool:
+    """Tell whether a class of the project derives from one of another library, whose code runs with its objects."""
+    return _Bases(symbols, symbols.manifest).has_foreign_base(cls)
+
+
 class _Registrations:
     """The functions that the code of a project registers somewhere."""
 

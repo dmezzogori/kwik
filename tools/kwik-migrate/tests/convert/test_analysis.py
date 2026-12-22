@@ -7,12 +7,10 @@ import time
 from pathlib import Path
 
 import pytest
-from kwik_migrate.convert import tasks
 from kwik_migrate.convert.analysis import Analysis, analyse, extend_with_fixtures
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.contexts import EVENT_HANDLER
 from kwik_migrate.convert.names import SESSION
-from kwik_migrate.convert.tasks import Task
 
 from tests.conftest import write
 
@@ -954,20 +952,33 @@ def test_a_task_never_becomes_a_coroutine(tmp_path: Path) -> None:
     assert blocked(a) == [("load()", None)]
 
 
-def test_a_task_of_a_supported_shape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+KEEP = (
+    "from kwik.runner import AsyncRunner\nfrom vendor import make\nrunner = AsyncRunner(make)\n"
+    f"{TASKS}@queue.task\ndef keep(x):\n"
+    "    with session_scope(session=create_session(create_engine(make()))) as s:\n        s.flush()\n"
+)
+WITH_RUNNER = {"pyproject.toml": '[tool.kwik-migrate]\nrunner = "app.m:runner"\n'}
+
+
+def test_a_task_of_a_supported_shape(tmp_path: Path) -> None:
     """Its body becomes async, so what is in it is awaited; the function itself does not change."""
-    monkeypatch.setattr(tasks, "SHAPES", (lambda info, _: "plain" if info.name.endswith("store") else None,))
-    a = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": HEADER + TASKS}))
-    assert a.tasks["app.m.store"] == Task("app.m.store", "split", "plain")
-    assert "app.m.store" not in a.to_async
+    a = analyse_(tmp_path, project(tmp_path, WITH_RUNNER | {"src/app/m.py": HEADER + KEEP}))
+    check_invariants(a)
+    assert (a.tasks["app.m.keep"].state, "app.m.keep" in a.to_async) == ("split", False)
     assert awaited(a) == [KWIK, "s.flush()"]
-    assert len(a.factory_sites) == len(("create_session", "create_engine"))
-    # Also what an earlier run converted, as it does before there is a runner for the tasks.
-    source = ADD.replace("def add", "def note") + TASKS.replace("s.flush()\n", "s.flush()\n        note(s)\n")
-    a = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": HEADER + source}))
+    assert {name.rpartition(".")[2] for name in a.factory_sites.values()} == {
+        "session_scope",
+        "create_session",
+        "create_engine",
+    }
+
+
+def test_a_task_that_calls_what_is_async_already(tmp_path: Path) -> None:
+    """An earlier run converted it, as it does before there is a runner for the tasks."""
+    files = {"src/app/m.py": f"{HEADER}{ADD.replace('def add', 'def note')}{KEEP}        note(s)\n"}
+    a = analyse_(tmp_path / "with", project(tmp_path / "with", WITH_RUNNER | files))
     assert awaited(a) == [KWIK, "s.flush()", "note(s)"]
-    monkeypatch.setattr(tasks, "SHAPES", ())
-    a = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": HEADER + source}))
+    a = analyse_(tmp_path / "without", project(tmp_path / "without", files))
     assert (awaited(a), codes(a)) == ([KWIK], [])
 
 
@@ -1003,7 +1014,7 @@ def test_the_calls_that_only_the_fixtures_explain(tmp_path: Path) -> None:
 # -- every project ---------------------------------------------------------------------------------------------
 
 
-PROJECTS = ("convert_index", "convert_roots", "convert_sessions")
+PROJECTS = ("convert_celery", "convert_index", "convert_roots", "convert_sessions")
 
 
 @pytest.mark.parametrize("name", PROJECTS)

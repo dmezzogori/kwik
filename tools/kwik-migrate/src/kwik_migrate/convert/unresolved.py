@@ -163,7 +163,7 @@ class UnresolvedCalls:
 
     def _is_explained(self, called: Called) -> bool:
         """Tell whether the analysis says what becomes of a call, or leaves the whole function around it alone."""
-        if called.site.caller in self._analysis.excluded:
+        if called.site.caller in self._analysis.excluded or self._analysis.is_in_left_task(called.site.caller):
             return True
         known = self._named.get(called.site.node, ()) if called.runs == "later" else ()
         if any((called.site.caller, name) in self._reported for name in known):

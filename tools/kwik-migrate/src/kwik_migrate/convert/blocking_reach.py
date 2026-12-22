@@ -498,10 +498,11 @@ class Reach:
 
     def _find_starts(self) -> frozenset[str]:
         kept = {name for name, reason in self._facts.kept.items() if reason == KEEP_SYNC}
-        return frozenset(self.coroutines - kept - self.tests - self._of_tasks())
+        return frozenset(self.coroutines - kept - self.tests - self.of_tasks)
 
-    def _of_tasks(self) -> set[str]:
-        """Return the functions that only tasks of Celery lead to: the loop of a worker has nothing else to run."""
+    @cached_property
+    def of_tasks(self) -> set[str]:
+        """The functions that only tasks of Celery lead to: the loop of a worker has nothing else to run."""
         facts, roots = self._facts, self._facts.roots
         called = {name: {*others} for name, others in facts.called.items()}
         for name, steps in self.steps.items():

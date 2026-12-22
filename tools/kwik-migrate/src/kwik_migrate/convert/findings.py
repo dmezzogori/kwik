@@ -133,6 +133,10 @@ UNFIT = "give it another name, or make it a coroutine"
 SPLIT_FACTORY = "make a sync one of its own for the code that stays sync"
 BRIDGE = "run the coroutine through `kwik.bridge`, or keep a sync version of what it needs"
 FOLLOW = "check by hand what it runs, or add that function to `async_roots`"
+RUN_AS_TASK = (
+    "Celery does not await it: give it a function that returns `runner.run({}, ...)` in its place, with"
+    ' `name="{}"` for the name that the task has now'
+)
 MANY = 3
 """How many targets a message names."""
 

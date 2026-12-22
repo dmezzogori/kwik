@@ -74,6 +74,14 @@ def test_each_call_with_a_listener_has_an_entry() -> None:
     assert CODES["CV072"].unit == "per call"
 
 
+def test_the_code_of_a_runner_says_that_it_may_be_there() -> None:
+    """It is for one that is missing, for one that cannot be read, and for one with other settings."""
+    assert CODES["CV043"].summary == (
+        "no runner configured, one whose settings cannot be read, or one with other settings than the tasks"
+    )
+    assert CODES["CV043"].unit == "per runner, or per task without one"
+
+
 def test_entry_takes_severity_and_family_from_the_table(tmp_path: Path) -> None:
     """An entry is created from a code, a place and a message."""
     path = tmp_path / "m.py"

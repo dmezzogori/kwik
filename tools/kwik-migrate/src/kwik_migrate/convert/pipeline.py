@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from kwik_migrate.convert import (
+    celery,
     purity,
     report_blocking,
     report_calls,
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
 HOOKS: tuple[Callable[[ModuleContext], Hook], ...] = (
     rewrite_core.CoreRewrites,
     rewrite_special.SpecialRewrites,
+    celery.CeleryTasks,
 )
 """What edits each module, in this order: core, special rewrites, tasks of Celery, tests. See ``transform.Hook``."""
 
@@ -42,6 +44,7 @@ REPORTS: tuple[Callable[[Analysis, Config], list[Entry]], ...] = (
     report_calls.report,
     report_blocking.report,
     report_state.report,
+    celery.report,
 )
 """What adds entries without an edit: each reads the original source, and returns its entries in the order of it."""
 

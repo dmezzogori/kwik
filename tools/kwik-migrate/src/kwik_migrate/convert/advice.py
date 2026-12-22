@@ -204,7 +204,7 @@ class Advice:
 
     def _can_await(self, site: Site[libcst.CSTNode]) -> bool:
         """Tell whether the function around some code is a coroutine, now or after the conversion."""
-        return site.caller in self._analysis.to_async or getattr(site.owner, "is_async", False)
+        return self._analysis.can_await(site.owner)
 
     def _convert(self, site: Site[libcst.CSTNode]) -> str | None:
         """Return how a function becomes one that can await, None when something keeps it, or its family, sync."""

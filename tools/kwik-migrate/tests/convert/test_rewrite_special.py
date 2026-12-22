@@ -186,7 +186,9 @@ def test_code_on_the_sync_side_of_a_shared_engine(tmp_path: Path) -> None:
     assert {name: project.files[name] for name in ("src/app/script.py", "src/app/jobs.py")} == {
         name: files[name] for name in ("src/app/script.py", "src/app/jobs.py")
     }
-    assert set(project.codes) <= {"CV020"}
+    codes = {path: [entry.code for entry in project.entries if entry.path.name == path] for path in ("jobs.py", "m.py")}
+    assert codes == {"jobs.py": ["CV042"], "m.py": []}
+    assert set(project.codes) == {"CV020", "CV042"}
 
 
 def test_listeners_of_code_that_stays_sync(tmp_path: Path) -> None:

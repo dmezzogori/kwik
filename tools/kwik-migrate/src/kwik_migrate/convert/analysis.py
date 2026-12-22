@@ -88,6 +88,7 @@ from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, TEST
 from kwik_migrate.convert.scopes import LOCALS
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.sync_sessions import BEGIN, SyncSessions
+from kwik_migrate.convert.tasks import is_task
 from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, code_of, direct_offload
 from kwik_migrate.convert.values import State
@@ -122,10 +123,11 @@ class Blocked:
     A place where a coroutine is called, or a session is used or made, that is left as it is.
 
     ``code`` is that of the finding that covers it: ``entry`` when it is made here, and None when a later rule makes it
-    from this data (``CV030``, ``CV034``). Without a code nothing is reported: the ``holder`` is a task of Celery or a
-    function in it, which has findings of its own, or works on a sync connection. ``within`` is the lambda or generator
-    expression that cannot await. ``cause`` is the place that is covered instead, and then there is no entry: the call
-    of a factory that is not rewritten, for a session that therefore stays sync, or a context manager of the project.
+    from this data (``CV030``, ``CV034``). Without a code nothing is reported: the ``holder`` is a task of Celery that
+    is not split, or a function in one, which has a finding of its own, or works on a sync connection. ``within`` is
+    the lambda or generator expression that cannot await. ``cause`` is the place that is covered instead, and then
+    there is no entry: the call of a factory that is not rewritten, for a session that therefore stays sync, or a
+    context manager of the project.
     """
 
     site: CallSite
@@ -271,6 +273,17 @@ class Analysis:
         facts, name = self.facts, module if owner is None else owner.name
         is_kept = not isinstance(owner, FunctionInfo) and facts.config.matches_keep_sync(name)
         return is_kept or name in facts.pinned or name in facts.in_task or name in facts.excluded
+
+    def can_await(self, owner: FunctionInfo | ClassInfo | None) -> bool:
+        """Tell whether code is in a coroutine once the project is converted, or in the body of a split task."""
+        if not isinstance(owner, FunctionInfo):
+            return False
+        return owner.is_async or owner.name in self.to_async or owner.name in self.facts.split_tasks
+
+    def is_in_left_task(self, name: str) -> bool:
+        """Tell whether a function is a task of Celery that is left as it is, or in one: the task has its entry."""
+        task = self.tasks.get(self.facts.in_task.get(name, ""))
+        return task is not None and task.state == "reported"
 
     def is_async(self, node: libcst.BaseExpression, needs: AbstractSet[CallSite], scope: Scope) -> bool:
         """Tell whether an object that may become async, once the factories in ``needs`` are rewritten, does so."""
@@ -801,7 +814,7 @@ class _Outcome:
         facts = self.facts
         is_function = isinstance(owner, FunctionInfo)
         is_test = module in facts.test_modules
-        if holder in facts.in_task or holder in facts.split_tasks:
+        if holder in facts.in_task:
             return None, findings.TASK, ("", holder)
         if is_function and holder in facts.excluded:
             return None, findings.EXCLUDED, ("", holder)
@@ -1079,6 +1092,10 @@ class _Outcome:
         code, reason = ("CV011", findings.PASSED_ON) if is_called else ("CV022", findings.IN_TABLE)
         is_given = reference.use == "value" and function.startswith(f"{holder}.{LOCALS}.")
         fix = findings.AWAIT_CLOSURE.format(holder) if is_given else None
+        if reference.receiver is not None:
+            scope = self.facts.symbols.scope_named(holder, reference.module)
+            if is_task(reference.receiver.func, scope, self.facts.symbols):
+                fix = findings.RUN_AS_TASK.format(function.rpartition(".")[2], function)
         self._record(Blocked(_place_of(reference), function, holder, code, reason, fix=fix), ("value", function))
 
     def _is_held(self, call: libcst.CSTNode, function: str) -> bool:

@@ -362,9 +362,7 @@ class SpecialRewrites(Hook):
 
     def _in_coroutine(self, owner: FunctionInfo | ClassInfo | None, fix: str) -> str:
         """Return what to do in code, which has to be in an ``async def`` for it."""
-        is_function = isinstance(owner, FunctionInfo)
-        is_coroutine = is_function and (owner.is_async or owner.name in self._analysis.to_async)
-        return fix if is_coroutine else f"in an `async def`, {fix}"
+        return fix if self._analysis.can_await(owner) else f"in an `async def`, {fix}"
 
     def leave_Module(self, original: libcst.Module, updated: libcst.Module) -> libcst.Module:  # noqa: ARG002
         """Report what only the whole module shows."""

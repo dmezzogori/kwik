@@ -212,12 +212,15 @@ def check_invariants(a: Analysis) -> None:
     """
     symbols, graph = a.facts.symbols, a.facts.graph
     places = {_place(symbols, s): s for s in (*graph.code.calls, *graph.code.entered) if s.anchor is s.node}
+    # The body of a task that is split runs in an event loop, and its transaction gives it an async session.
+    split = {name for name, task in a.tasks.items() if task.state == "split"}
+    assert {task.shape.scope for task in a.tasks.values() if task.shape is not None} <= a.enter_sites.keys()
     # What awaits is in the body of a function that is or becomes async, and not awaited already.
     for table in (a.await_sites, a.enter_sites, a.loop_sites):
         for place in table:
             site = places[place]
             assert isinstance(site.owner, FunctionInfo), place
-            assert site.owner.is_async or site.owner.name in a.to_async, place
+            assert site.owner.is_async or site.owner.name in a.to_async | split, place
             assert not any(isinstance(node, libcst.Lambda | libcst.GeneratorExp) for node in site.within), place
             assert site.node not in graph.code.awaited, place
     # Each call of a coroutine is awaited, run by something else, or covered by one entry.
@@ -229,7 +232,8 @@ def check_invariants(a: Analysis) -> None:
         assert item.cause is None or item.cause in causes, item
         is_made_here = item.code in {"CV011", "CV020", "CV022", "CV031", "CV054"} and item.cause is None
         assert (item.entry in a.entries) == is_made_here, item
-        assert item.code is not None or item.holder in a.excluded or item.holder.partition(".<locals>")[0] in a.tasks
+        is_in_task = item.holder.partition(".<locals>")[0] in a.tasks.keys() - split
+        assert item.code is not None or item.holder in a.excluded or is_in_task
     for site in graph.code.calls:
         found = resolve_call(
             site.node, module=site.module, function=site.owner, symbols=symbols, manifest=symbols.manifest

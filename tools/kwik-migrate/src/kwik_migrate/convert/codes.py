@@ -68,7 +68,12 @@ CODES: dict[str, CodeSpec] = {
     "CV040": CodeSpec("edit", "conversion", "per task", "bound Celery task"),
     "CV041": CodeSpec("edit", "conversion", "per task", "task already uses `asyncio.run`"),
     "CV042": CodeSpec("edit", "conversion", "per task", "non-plain engine/session use in a task"),
-    "CV043": CodeSpec("edit", "conversion", "per task", "no runner configured"),
+    "CV043": CodeSpec(
+        "edit",
+        "conversion",
+        "per runner, or per task without one",
+        "no runner configured, one whose settings cannot be read, or one with other settings than the tasks",
+    ),
     "CV044": CodeSpec("edit", "test", "per test", "test patches engine/session factories on a task module"),
     "CV045": CodeSpec("edit", "prepare", "per access", "the same with the receiver class proven"),
     "CV050": CodeSpec("review", "test", "per patch", "patch target unresolvable or a string path"),
