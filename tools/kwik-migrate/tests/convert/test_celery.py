@@ -708,6 +708,11 @@ LEFT = {
         "CV042",
         "outside the `session_scope`",
     ),
+    "the method of a transaction given away": (
+        f"{TASK}        tx = db.begin_nested()\n        log(tx.commit)\n",
+        "CV042",
+        "it passes on a function or method that uses its session",
+    ),
     "two names": (f"@queue.task\ndef t(x):\n{PLAIN_BODY}        s.scalar(1)\n", "CV042", "or under two names"),
     "the name bound again": (
         f"@queue.task\ndef t(x):\n{PLAIN_BODY}        db = log(1)\n",

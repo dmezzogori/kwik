@@ -598,6 +598,49 @@ def test_a_function_that_awaits_what_the_task_passes_on(tmp_path: Path) -> None:
     assert outcome(tmp_path / "new", Stage(is_new=True), [1, 2]) == before
 
 
+REPO = (
+    "from app.books import add\nfrom sqlalchemy.orm import Session\nclass Repo:\n"
+    "    def __init__(self, session: Session):\n        self.session = session\n"
+    "    def store(self, n):\n        add(self.session, n)\n"
+)
+
+
+def test_a_task_and_what_a_later_conversion_no_longer_awaits(tmp_path: Path) -> None:
+    """
+    A method that only the task uses calls what a route has made a coroutine function, which the first run leaves.
+
+    When the task is split after its entry is carried out, the report of unresolved calls says so. Corrected before, the
+    task does what it did; corrected afterwards, the call in the body of the task has an entry of its own.
+    """
+    store = "list(map(repo.store, x))"
+    files = SUPPORT | {
+        "src/app/books.py": BOOKS,
+        "src/app/api.py": ROUTE,
+        "src/app/repo.py": REPO,
+        TASKS: f"{HEADER}from app.repo import Repo\n{OWN}        repo = Repo(db)\n        {store}\n",
+    }
+    write_files(tmp_path / "old", files)
+    first = convert_files(tmp_path / "first", files)
+    # ``map`` calls ``store`` without awaiting it, so that stays sync as well.
+    assert (first.codes, "async def add" in first.files["src/app/books.py"]) == (["CV030", "CV042"], True)
+    files |= first.files | {TASKS: first.files[TASKS].replace(store, "[repo.store(n) for n in x]")}
+    split = convert_files(tmp_path / "split", files)
+    assert "async def _t_body" in split.files[TASKS]
+    [entry] = split.entries
+    assert (entry.code, entry.path.name, entry.message.partition("` in ")[0]) == ("CV010", "repo.py", "`add")
+
+    def corrected(source: str) -> str:
+        return source.replace("def store", "async def store").replace("        add(", "        await add(")
+
+    repo = {"src/app/repo.py": corrected(files["src/app/repo.py"])}
+    before = convert_files(tmp_path / "new", files | repo)
+    assert (before.codes, "[await repo.store(n) for n in x]" in before.files[TASKS]) == ([], True)
+    done = outcome(tmp_path / "old", Stage(is_new=False), [1, 2])
+    assert outcome(tmp_path / "new", Stage(is_new=True), [1, 2]) == done
+    [entry] = convert_files(tmp_path / "late", files | split.files | repo).entries
+    assert (entry.code, entry.path.name, entry.message.partition("` in ")[0]) == ("CV010", "tasks.py", "`repo.store")
+
+
 GIVEN = (
     "def put(session: Session, n):\n    session.delete(n)\nclass Keep:\n    def __init__(self, session: Session):\n"
     "        self.session = session\n    def put(self, n):\n        self.session.delete(n)\n"
@@ -682,6 +725,54 @@ def test_a_coroutine_function_that_an_earlier_run_made(tmp_path: Path, name: str
     assert "async def " in first.files[TASKS]
     second = convert_files(tmp_path / "twice", files | first.files | {JOBS: SUPPORT[JOBS]})
     assert _said(entry for entry in second.entries if entry.code != "CV021") == _said([once])
+
+
+ASKING = {
+    "for a coroutine function": (
+        (
+            "async def load(session: Session, keep):\n    if inspect.iscoroutinefunction(keep):\n"
+            "        await keep(session, 1)\n    else:\n        keep(session, 1)\n"
+        ),
+        "load(db, put)",
+    ),
+    "for something to await": (
+        (
+            "async def load(session: Session, keep):\n    found = keep(session, 1)\n"
+            "    if inspect.isawaitable(found):\n        found = await found\n    return found\n"
+        ),
+        "load(db, put)",
+    ),
+    "for something to await, of a list": (
+        (
+            "async def load(session: Session, steps):\n    for step in steps:\n        found = step(session, 1)\n"
+            "        if inspect.isawaitable(found):\n            await found\n"
+        ),
+        "load(db, [put])",
+    ),
+    "for something to await, of a class": (
+        (
+            "async def load(session: Session, cls):\n    found = cls(session).put(1)\n"
+            "    if inspect.isawaitable(found):\n        await found\n"
+        ),
+        "load(db, Keep)",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", ASKING)
+def test_a_coroutine_function_that_asks(tmp_path: Path, name: str) -> None:
+    """
+    It awaits a coroutine, and takes what stays sync for a function that is done: nothing fails, and nothing is stored.
+
+    So the task is left, until the function that it passes on is a coroutine function too.
+    """
+    source, use = ASKING[name]
+    tasks = f"{HEADER}import inspect\nfrom sqlalchemy.orm import Session\n{GIVEN}{source}{OWN}        {use}\n"
+    left = convert_files(tmp_path / "left", SUPPORT | {TASKS: tasks})
+    assert [entry.code for entry in left.entries if entry.code != "CV021"] == ["CV042"]
+    tasks = tasks.replace("def put", "async def put").replace(" session.delete", " await session.delete")
+    tasks = tasks.replace("self.session.delete", "await self.session.delete")
+    assert convert_files(tmp_path / "split", SUPPORT | {TASKS: tasks}).codes == []
 
 
 @pytest.mark.parametrize(

@@ -47,7 +47,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.calls import CallGraph
 from kwik_migrate.convert.inference import PROPERTIES, argument, without_subscript
 from kwik_migrate.convert.mentions import NameReader
-from kwik_migrate.convert.resolve import Resolved, resolve_call
+from kwik_migrate.convert.resolve import Resolved, method_of, resolve_call
 from kwik_migrate.convert.roots import has_foreign_base
 from kwik_migrate.convert.runners import values_behind
 from kwik_migrate.convert.scopes import Assigned
@@ -469,7 +469,7 @@ class _Reader:
         call, manifest = libcst.Call(node), symbols.manifest
         found = resolve_call(call, module=site.module, function=site.owner, symbols=symbols, manifest=manifest)
         if isinstance(found, Resolved) and found.owner is not None:
-            method = manifest.session_methods.get((found.owner, found.target))
+            method = method_of(found.owner, found.target, manifest)
             return method is not None and (method.awaitable or method.context_manager)
         return self._leads_to_method(node, site.scope) and self._has_session(own, site.scope, node)
 

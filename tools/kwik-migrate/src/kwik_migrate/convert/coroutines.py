@@ -42,9 +42,6 @@ ADDING = names.CONTAINER_METHODS | {"add", "appendleft"}
 AWAIT_WHAT_IT_GIVES = {names.AFTER_COMMIT: 1, f"{names.ASYNC_RUNNER}.run": 0}
 """The functions of kwik that call a function and await its result, with the position of that function."""
 
-ASKING = frozenset({"asyncio.iscoroutine", "inspect.isawaitable", "inspect.iscoroutine"})
-"""The functions with which code asks whether it has got a coroutine: it knows what to do with one."""
-
 JOINING = frozenset({"asyncio.gather", "asyncio.wait", "asyncio.wait_for"})
 """The functions that code awaits together with the coroutines that it gives them."""
 
@@ -209,10 +206,9 @@ def _run_by(facts: Facts) -> dict[libcst.CSTNode, str]:
 
 
 def _asked(facts: Facts) -> set[libcst.BaseExpression]:
-    """Return the variables of which the code asks whether they hold a coroutine."""
-    asking = (
-        site.node for site in facts.graph.code.calls if facts.symbols.resolve(site.node.func, site.scope) in ASKING
-    )
+    """Return the variables of which the code asks whether they hold a coroutine: it knows what to do with one."""
+    symbols, asks = facts.symbols, names.ASKS_FOR_AWAITABLE
+    asking = (site.node for site in facts.graph.code.calls if symbols.resolve(site.node.func, site.scope) in asks)
     return {arg.value for call in asking for arg in call.args if isinstance(arg.value, libcst.Name)}
 
 

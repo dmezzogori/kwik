@@ -6,8 +6,9 @@ converts ``put`` because of it. When nothing else does either, it stays sync and
 task: nothing awaits what it does with it, and what it writes is lost without an error. Such a task is left after all.
 
 A function that is converted has a finding where it is passed on. An ``async def`` function may get both when it awaits
-what it calls; one that an earlier run made so does not. Which functions are converted is only known at the end, so the
-analysis starts again when it finds such a task. Each time leaves at least one more, so it ends.
+what it calls. One that an earlier run made so does not, and one that asks whether it has got a coroutine takes what
+stays sync for done. Which functions are converted is only known at the end, so the analysis starts again when it finds
+such a task. Each time leaves at least one more, so it ends.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING
 
 import libcst
 
+from kwik_migrate.convert import names
 from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.runners import values_behind
 from kwik_migrate.convert.scopes import LOCALS, parameters_of
@@ -58,7 +60,7 @@ def tasks_to_leave(
         callees = facts.symbols.definitions_behind(site.node.func, site.scope)
         if not callees and not facts.symbols.classes_named(site.node.func, site.scope):
             continue  # what is not of the project gives a function no session, or the task is left already
-        given = _beside(site, facts, converted, reported)
+        given = _beside(site, callees, facts, converted, reported)
         what = next((one for one, is_certain in given if is_certain or not _await_what_they_have(callees, facts)), None)
         if what is not None:
             callee = libcst.Module([]).code_for_node(site.node.func)
@@ -86,9 +88,8 @@ def _await_what_they_have(callees: Sequence[RawFunction], facts: Facts) -> bool:
     """
     if not callees or any(raw.node.asynchronous is None for raw in callees):
         return False
-    symbols, reached = facts.symbols, nearest({raw.name: raw.name for raw in callees}, facts.called)
-    functions = [raw for name in reached for raw in symbols.definitions_of(name, rebound=True)]
-    for call, scope in ((call, raw.scope) for raw in functions for call in raw.calls):
+    symbols = facts.symbols
+    for call, scope in ((call, raw.scope) for raw in _reached(callees, facts) for call in raw.calls):
         func = call.func
         if isinstance(func, libcst.Attribute):
             is_own = isinstance(func.value, libcst.Name) and func.value.value == scope.self_name
@@ -101,8 +102,24 @@ def _await_what_they_have(callees: Sequence[RawFunction], facts: Facts) -> bool:
     return True
 
 
+def _reached(callees: Sequence[RawFunction], facts: Facts) -> list[RawFunction]:
+    """Return some functions with all that they call."""
+    reached = nearest({raw.name: raw.name for raw in callees}, facts.called)
+    return [raw for name in reached for raw in facts.symbols.definitions_of(name, rebound=True)]
+
+
+def _asks(callees: Sequence[RawFunction], facts: Facts) -> bool:
+    """Tell whether functions, or what they call, ask if they have a coroutine, or a function that gives one."""
+    asking, resolve = names.ASKS_FOR_COROUTINE | names.ASKS_FOR_AWAITABLE, facts.symbols.resolve
+    return any(resolve(call.func, raw.scope) in asking for raw in _reached(callees, facts) for call in raw.calls)
+
+
 def _beside(
-    call: Site[libcst.Call], facts: Facts, converted: AbstractSet[str], reported: Collection[tuple[CallSite, str]]
+    call: Site[libcst.Call],
+    callees: Sequence[RawFunction],
+    facts: Facts,
+    converted: AbstractSet[str],
+    reported: Collection[tuple[CallSite, str]],
 ) -> Iterator[tuple[str, bool]]:
     """
     Yield what a call is given that may use a session and has no finding: functions, lambdas and classes.
@@ -110,7 +127,7 @@ def _beside(
     They may also be in a list, or in the object whose method it calls. A task has a session of its own. Each comes with
     whether it is certain that nothing awaits it there, as when the source shows what is done with one function.
     """
-    symbols = facts.symbols
+    symbols, asks = facts.symbols, _asks(callees, facts)
     passed = _with_items([arg.value for arg in call.node.args], call.scope, symbols)
     given = _with_items(given_to(call.node), call.scope, symbols)
     places = [site_of(node, scope.module, symbols) for node, scope in given]
@@ -120,8 +137,9 @@ def _beside(
             continue
         known = facts.references.given_to(reference)
         handling = "unknown" if known is None else known.handling
-        if handling != "awaited" and _may_use_session(name, facts):
-            yield f"`{name}`", handling != "unknown"
+        is_taken_for_done = asks and name not in converted and name not in facts.asynchronous
+        if (handling != "awaited" or is_taken_for_done) and _may_use_session(name, facts):
+            yield f"`{name}`", handling != "unknown" or is_taken_for_done
     for node, scope in passed:
         if isinstance(node, libcst.Lambda):
             own = {param.name.value for _, param in parameters_of(node.params)}

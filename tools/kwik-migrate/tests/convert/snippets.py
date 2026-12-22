@@ -144,7 +144,7 @@ def convert_files(tmp_path: Path, files: dict[str, str]) -> Project:
     Write ``files``, whose module ``app.m`` is async, and convert them, as the command would.
 
     The result is written back and converted again, which must change nothing, and which gives no code that the first
-    run did not. A coroutine that goes out of sight has another one then, since it is one before the conversion.
+    run did not. A call that nothing awaits has another one then, since its function is a coroutine function already.
     """
     write_files(tmp_path, {"pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.m"]\n'} | files)
     config = Config.load(tmp_path)
@@ -156,7 +156,8 @@ def convert_files(tmp_path: Path, files: dict[str, str]) -> Project:
     again = convert(tmp_path, config, manifest)
     assert again.sources == {}
     codes = {entry.code for entry in result.entries}
-    assert {entry.code for entry in again.entries} <= codes | ({"CV010"} if "CV011" in codes else set())
+    is_dropped = not codes.isdisjoint({"CV011", "CV030"})
+    assert {entry.code for entry in again.entries} <= codes | ({"CV010"} if is_dropped else set())
     texts = {tmp_path / name: text for name, text in files.items() if name.endswith(".py")} | result.sources
     return Project(
         {path.relative_to(tmp_path).as_posix(): text for path, text in texts.items()}, result.entries, result
