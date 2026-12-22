@@ -157,7 +157,7 @@ class Converted:
 def convert_snippet(header: str, body: str) -> Converted:
     """Convert ``header`` and ``body`` as the module ``app.probe``, all of it async, of a copy of ``convert_basic``."""
     with tempfile.TemporaryDirectory() as directory:
-        root = Path(shutil.copytree(FIXTURES / "convert_basic", Path(directory) / "convert_basic"))
+        root = Path(shutil.copytree(FIXTURES / "convert_basic", Path(directory).resolve() / "convert_basic"))
         path = write(root / "src/app/probe.py", header + body)
         config = Config.load(root)
         result = convert(root, config, Manifest.load(overlays=config.manifest_overlays))
