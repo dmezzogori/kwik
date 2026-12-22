@@ -47,7 +47,7 @@ def symbol_notes(symbol: dict[str, Any]) -> str:
     if symbol["replacement"]:
         parts.append(f"Replaced by `{symbol['replacement']}`.")
     if symbol["added_params"]:
-        parts.append(f"New keyword-only parameters: {code_list(symbol['added_params'])}.")
+        parts.append(f"New parameters, passed by keyword: {code_list(symbol['added_params'])}.")
     if symbol["instance_of"]:
         parts.append(f"Instance of `{symbol['instance_of']}`.")
     if symbol["bases"]:
@@ -92,6 +92,13 @@ def render_fixtures(table: dict[str, Any]) -> list[str]:
     return lines
 
 
+def awaited(row: dict[str, Any]) -> str:
+    """Return the Awaited cell of a method of an async class."""
+    if row["awaitable"] and row["context_manager"]:
+        return "unless entered with `async with`"
+    return "yes" if row["awaitable"] else "no"
+
+
 def render_session_methods(table: dict[str, Any]) -> list[str]:
     """Render the rows for the methods of SQLAlchemy's async classes."""
     lines = [
@@ -102,8 +109,7 @@ def render_session_methods(table: dict[str, Any]) -> list[str]:
     ]
     rows = sorted(table["asyncsession"], key=lambda row: (row["owner"], row["method"]))
     lines.extend(
-        f"| `{row['owner']}` | `{row['method']}` | {'yes' if row['awaitable'] else 'no'} | "
-        f"{'yes' if row['context_manager'] else 'no'} |"
+        f"| `{row['owner']}` | `{row['method']}` | {awaited(row)} | {'yes' if row['context_manager'] else 'no'} |"
         for row in rows
     )
     return lines

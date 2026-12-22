@@ -123,7 +123,7 @@ SESSION_HEADER = (
         ("ctx: Store", "ctx.session.flush()", Unresolved("flush"), None),
         ("other", "other.session.flush()", Unresolved("flush"), None),
         ("s: Session", "s.query(q)", Resolved("query", "session_unknown"), SESSION),
-        ("s: Session", "s.begin()", Resolved("begin", "session_sync"), SESSION),
+        ("s: Session", "s.begin()", Resolved("begin", "session_awaitable"), SESSION),
         ("s: Session", "s.__contains__(q)", Unresolved("__contains__"), None),
         ("", "from vendor import ctx\nctx.session.flush()", Unresolved("flush"), None),
         ("s: Session", "s.info.get(q)", Unresolved("get"), None),

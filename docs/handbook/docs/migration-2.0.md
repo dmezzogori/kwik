@@ -34,12 +34,62 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 |---|---|---|---|
 | `app.state.SessionLocal` | attribute | retyped | An async_sessionmaker of AsyncSession. |
 | `app.state.auth_session_store` | attribute | unchanged |  |
-| `app.state.auth_session_store_factory` | attribute | new | Builds the store when auth_session_store is None: called with the request (None outside one), its AsyncSession and the settings. |
+| `app.state.auth_session_store_factory` | attribute | new | Builds the store when auth_session_store is None: called with the request or WebSocket (None outside both), its AsyncSession and the settings. |
 | `app.state.settings` | attribute | unchanged |  |
 | `kwik.api.api.api_router` | instance | unchanged | Instance of `fastapi.routing.APIRouter`. Also importable as `kwik.api.api_router`, `kwik.api_router`. |
 | `kwik.api.api.build_api_router` | function | unchanged | Also importable as `kwik.api.build_api_router`. |
-| `kwik.applications.kwik.Kwik` | class | retyped | seed_db is a coroutine function taking an AsyncSession, and a plain function raises TypeError at construction; the lifespan creates an async engine and session factory. New keyword-only parameters: `auth_session_store_factory`. Also importable as `kwik.Kwik`, `kwik.applications.Kwik`. |
+| `kwik.api.endpoints.login.impersonate` | function | coroutine |  |
+| `kwik.api.endpoints.login.is_impersonating` | function | coroutine |  |
+| `kwik.api.endpoints.login.login_access_token` | function | coroutine |  |
+| `kwik.api.endpoints.login.login_router` | instance | unchanged | Instance of `fastapi.routing.APIRouter`. Also importable as `kwik.api.endpoints.login_router`. |
+| `kwik.api.endpoints.login.logout` | function | coroutine |  |
+| `kwik.api.endpoints.login.refresh` | function | coroutine |  |
+| `kwik.api.endpoints.login.reset_password` | function | coroutine |  |
+| `kwik.api.endpoints.login.stop_impersonating` | function | coroutine |  |
+| `kwik.api.endpoints.login.test_token` | function | coroutine |  |
+| `kwik.api.endpoints.permissions.create_permission` | function | coroutine |  |
+| `kwik.api.endpoints.permissions.delete_permission` | function | coroutine |  |
+| `kwik.api.endpoints.permissions.permissions_router` | instance | unchanged | Instance of `kwik.routers.AuthenticatedRouter`. Also importable as `kwik.api.endpoints.permissions_router`. |
+| `kwik.api.endpoints.permissions.purge_all_roles` | function | coroutine |  |
+| `kwik.api.endpoints.permissions.read_available_roles_for_permission` | function | coroutine |  |
+| `kwik.api.endpoints.permissions.read_permission_by_id` | function | coroutine |  |
+| `kwik.api.endpoints.permissions.read_permissions` | function | coroutine |  |
+| `kwik.api.endpoints.permissions.read_roles_by_permission` | function | coroutine |  |
+| `kwik.api.endpoints.permissions.update_permission` | function | coroutine |  |
+| `kwik.api.endpoints.roles.assign_permission_to_role` | function | coroutine |  |
+| `kwik.api.endpoints.roles.assign_user_to_role` | function | coroutine |  |
+| `kwik.api.endpoints.roles.available_users_for_role` | function | coroutine |  |
+| `kwik.api.endpoints.roles.create_role` | function | coroutine |  |
+| `kwik.api.endpoints.roles.delete_role` | function | coroutine |  |
+| `kwik.api.endpoints.roles.read_available_permissions_for_role` | function | coroutine |  |
+| `kwik.api.endpoints.roles.read_permissions_by_role` | function | coroutine |  |
+| `kwik.api.endpoints.roles.read_role_by_id` | function | coroutine |  |
+| `kwik.api.endpoints.roles.read_roles` | function | coroutine |  |
+| `kwik.api.endpoints.roles.remove_all_permissions_from_role` | function | coroutine |  |
+| `kwik.api.endpoints.roles.remove_all_users_from_role` | function | coroutine |  |
+| `kwik.api.endpoints.roles.remove_permission_from_role` | function | coroutine |  |
+| `kwik.api.endpoints.roles.remove_user_from_role` | function | coroutine |  |
+| `kwik.api.endpoints.roles.roles_router` | instance | unchanged | Instance of `kwik.routers.AuthenticatedRouter`. Also importable as `kwik.api.endpoints.roles_router`. |
+| `kwik.api.endpoints.roles.update_role` | function | coroutine |  |
+| `kwik.api.endpoints.roles.users_with_role` | function | coroutine |  |
+| `kwik.api.endpoints.users.admin_reset_password` | function | coroutine |  |
+| `kwik.api.endpoints.users.create_user` | function | coroutine |  |
+| `kwik.api.endpoints.users.read_permissions_of_current_user` | function | coroutine | New parameters, passed by keyword: `context`. |
+| `kwik.api.endpoints.users.read_roles_of_current_user` | function | coroutine | New parameters, passed by keyword: `context`. |
+| `kwik.api.endpoints.users.read_user_by_id` | function | coroutine |  |
+| `kwik.api.endpoints.users.read_user_me` | function | coroutine |  |
+| `kwik.api.endpoints.users.read_user_permissions` | function | coroutine |  |
+| `kwik.api.endpoints.users.read_user_roles` | function | coroutine |  |
+| `kwik.api.endpoints.users.read_users` | function | coroutine |  |
+| `kwik.api.endpoints.users.update_my_password` | function | coroutine |  |
+| `kwik.api.endpoints.users.update_myself` | function | coroutine |  |
+| `kwik.api.endpoints.users.update_password` | function | coroutine |  |
+| `kwik.api.endpoints.users.update_user` | function | coroutine |  |
+| `kwik.api.endpoints.users.users_router` | instance | unchanged | Instance of `kwik.routers.AuthenticatedRouter`. Also importable as `kwik.api.endpoints.users_router`. |
+| `kwik.applications.gunicorn.KwikGunicornApplication` | class | unchanged | Bases: `gunicorn.app.base.BaseApplication`. |
+| `kwik.applications.kwik.Kwik` | class | retyped | seed_db is a coroutine function taking an AsyncSession, and a plain function raises TypeError at construction; the lifespan creates an async engine and session factory. New parameters, passed by keyword: `auth_session_store_factory`. Also importable as `kwik.Kwik`, `kwik.applications.Kwik`. |
 | `kwik.applications.run.run` | function | unchanged | Also importable as `kwik.applications.run`, `kwik.run`. |
+| `kwik.applications.uvicorn.KwikUvicornWorker` | class | unchanged | Bases: `uvicorn_worker._workers.UvicornWorker`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore` | class | unchanged | Implements the async protocol; its methods are coroutines. Also importable as `kwik.auth.InMemoryAuthSessionStore`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.create` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.create`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.get` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.get`. |
@@ -59,6 +109,10 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.bridge.session` | function | new | Not awaited; the sync view of the session given to call_sync. |
 | `kwik.bridge.wait` | function | new | Not awaited; runs a coroutine to its end from the sync code that call_sync runs. |
 | `kwik.concurrency.run_blocking` | function | new | Coroutine; runs a blocking callable in a worker thread and returns its result. |
+| `kwik.core.BCRYPT_MAX_PASSWORD_BYTES` | attribute | unchanged |  |
+| `kwik.core.enum.PermissionNamesBase` | class | unchanged | Bases: `enum.StrEnum`. |
+| `kwik.core.enum.Permissions` | class | unchanged | Bases: `enum.StrEnum`. |
+| `kwik.core.password_policy.DEFAULT_PASSWORD_MIN_LENGTH` | attribute | unchanged | Also importable as `kwik.core.DEFAULT_PASSWORD_MIN_LENGTH`. |
 | `kwik.core.password_policy.configure_password_policy` | function | unchanged | Also importable as `kwik.security.configure_password_policy`. |
 | `kwik.core.password_policy.password_min_length` | function | unchanged | Also importable as `kwik.security.password_min_length`. |
 | `kwik.crud.autocrud.AutoCRUD` | class | unchanged | Also importable as `kwik.crud.AutoCRUD`. |
@@ -72,7 +126,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.crud.autocrud.NoDatabaseConnectionError` | class | unchanged | Bases: `builtins.Exception`. Also importable as `kwik.crud.NoDatabaseConnectionError`. |
 | `kwik.crud.autocrud._sort_query` | function | removed | Deprecated alias of sort_query. Replaced by `kwik.crud.sort_query`. |
 | `kwik.crud.autocrud.sort_query` | function | unchanged | Builds a statement; nothing to await. Also importable as `kwik.crud.sort_query`. |
-| `kwik.crud.context.Context` | class | retyped | session is an AsyncSession. Also importable as `kwik.crud.Context`. |
+| `kwik.crud.context.Context` | class | retyped | session is an AsyncSession; a sync Session raises TypeError. Also importable as `kwik.crud.Context`. |
 | `kwik.crud.context.MaybeUserCtx` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.crud.MaybeUserCtx`. |
 | `kwik.crud.context.NoUserCtx` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.crud.NoUserCtx`. |
 | `kwik.crud.context.UserCtx` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.crud.UserCtx`. |
@@ -80,7 +134,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.crud.permissions.CRUDPermission.delete` | method | coroutine | Also importable as `kwik.crud.crud_permissions.delete`, `kwik.crud.permissions.crud_permissions.delete`. |
 | `kwik.crud.permissions.CRUDPermission.get_by_name` | method | coroutine | Also importable as `kwik.crud.crud_permissions.get_by_name`, `kwik.crud.permissions.crud_permissions.get_by_name`. |
 | `kwik.crud.permissions.CRUDPermission.get_roles_assignable_to` | method | coroutine | Also importable as `kwik.crud.crud_permissions.get_roles_assignable_to`, `kwik.crud.permissions.crud_permissions.get_roles_assignable_to`. |
-| `kwik.crud.permissions.CRUDPermission.get_roles_assigned_to` | method | coroutine | Takes context. New keyword-only parameters: `context`. Also importable as `kwik.crud.crud_permissions.get_roles_assigned_to`, `kwik.crud.permissions.crud_permissions.get_roles_assigned_to`. |
+| `kwik.crud.permissions.CRUDPermission.get_roles_assigned_to` | method | coroutine | Takes context. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_permissions.get_roles_assigned_to`, `kwik.crud.permissions.crud_permissions.get_roles_assigned_to`. |
 | `kwik.crud.permissions.CRUDPermission.purge_all_roles` | method | coroutine | Also importable as `kwik.crud.crud_permissions.purge_all_roles`, `kwik.crud.permissions.crud_permissions.purge_all_roles`. |
 | `kwik.crud.permissions.crud_permissions` | instance | unchanged | Instance of `kwik.crud.permissions.CRUDPermission`. Also importable as `kwik.crud.crud_permissions`. |
 | `kwik.crud.roles.CRUDRole` | class | unchanged | Bases: `kwik.crud.autocrud.AutoCRUD`. |
@@ -88,8 +142,8 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.crud.roles.CRUDRole.assign_user` | method | coroutine | Also importable as `kwik.crud.crud_roles.assign_user`, `kwik.crud.roles.crud_roles.assign_user`. |
 | `kwik.crud.roles.CRUDRole.get_by_name` | method | coroutine | Also importable as `kwik.crud.crud_roles.get_by_name`, `kwik.crud.roles.crud_roles.get_by_name`. |
 | `kwik.crud.roles.CRUDRole.get_permissions_assignable_to` | method | coroutine | Also importable as `kwik.crud.crud_roles.get_permissions_assignable_to`, `kwik.crud.roles.crud_roles.get_permissions_assignable_to`. |
-| `kwik.crud.roles.CRUDRole.get_permissions_assigned_to` | method | coroutine | Takes context. New keyword-only parameters: `context`. Also importable as `kwik.crud.crud_roles.get_permissions_assigned_to`, `kwik.crud.roles.crud_roles.get_permissions_assigned_to`. |
-| `kwik.crud.roles.CRUDRole.get_users_with` | method | coroutine | Takes context. New keyword-only parameters: `context`. Also importable as `kwik.crud.crud_roles.get_users_with`, `kwik.crud.roles.crud_roles.get_users_with`. |
+| `kwik.crud.roles.CRUDRole.get_permissions_assigned_to` | method | coroutine | Takes context. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_roles.get_permissions_assigned_to`, `kwik.crud.roles.crud_roles.get_permissions_assigned_to`. |
+| `kwik.crud.roles.CRUDRole.get_users_with` | method | coroutine | Takes context. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_roles.get_users_with`, `kwik.crud.roles.crud_roles.get_users_with`. |
 | `kwik.crud.roles.CRUDRole.get_users_without` | method | coroutine | Also importable as `kwik.crud.crud_roles.get_users_without`, `kwik.crud.roles.crud_roles.get_users_without`. |
 | `kwik.crud.roles.CRUDRole.remove_all_permissions` | method | coroutine | Also importable as `kwik.crud.crud_roles.remove_all_permissions`, `kwik.crud.roles.crud_roles.remove_all_permissions`. |
 | `kwik.crud.roles.CRUDRole.remove_all_users` | method | coroutine | Also importable as `kwik.crud.crud_roles.remove_all_users`, `kwik.crud.roles.crud_roles.remove_all_users`. |
@@ -103,10 +157,10 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.crud.users._CRUDUsers.create` | method | coroutine | Also importable as `kwik.crud.crud_users.create`, `kwik.crud.users.crud_users.create`. |
 | `kwik.crud.users._CRUDUsers.create_if_not_exist` | method | coroutine | Also importable as `kwik.crud.crud_users.create_if_not_exist`, `kwik.crud.users.crud_users.create_if_not_exist`. |
 | `kwik.crud.users._CRUDUsers.get_by_email` | method | coroutine | Also importable as `kwik.crud.crud_users.get_by_email`, `kwik.crud.users.crud_users.get_by_email`. |
-| `kwik.crud.users._CRUDUsers.get_permissions` | method | coroutine | Takes context. New keyword-only parameters: `context`. Also importable as `kwik.crud.crud_users.get_permissions`, `kwik.crud.users.crud_users.get_permissions`. |
-| `kwik.crud.users._CRUDUsers.get_roles` | method | coroutine | Takes context. New keyword-only parameters: `context`. Also importable as `kwik.crud.crud_users.get_roles`, `kwik.crud.users.crud_users.get_roles`. |
-| `kwik.crud.users._CRUDUsers.has_permissions` | method | coroutine | Takes context and no longer falls back to a detached user. New keyword-only parameters: `context`. Also importable as `kwik.crud.crud_users.has_permissions`, `kwik.crud.users.crud_users.has_permissions`. |
-| `kwik.crud.users._CRUDUsers.has_roles` | method | coroutine | Takes context. New keyword-only parameters: `context`. Also importable as `kwik.crud.crud_users.has_roles`, `kwik.crud.users.crud_users.has_roles`. |
+| `kwik.crud.users._CRUDUsers.get_permissions` | method | coroutine | Takes context. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_users.get_permissions`, `kwik.crud.users.crud_users.get_permissions`. |
+| `kwik.crud.users._CRUDUsers.get_roles` | method | coroutine | Takes context. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_users.get_roles`, `kwik.crud.users.crud_users.get_roles`. |
+| `kwik.crud.users._CRUDUsers.has_permissions` | method | coroutine | Takes context and no longer falls back to a detached user. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_users.has_permissions`, `kwik.crud.users.crud_users.has_permissions`. |
+| `kwik.crud.users._CRUDUsers.has_roles` | method | coroutine | Takes context. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_users.has_roles`, `kwik.crud.users.crud_users.has_roles`. |
 | `kwik.crud.users._CRUDUsers.is_active` | method | unchanged | Pure check; stays sync. Also importable as `kwik.crud.crud_users.is_active`, `kwik.crud.users.crud_users.is_active`. |
 | `kwik.crud.users._CRUDUsers.reset_password` | method | coroutine | Also importable as `kwik.crud.crud_users.reset_password`, `kwik.crud.users.crud_users.reset_password`. |
 | `kwik.crud.users.crud_users` | instance | unchanged | Instance of `kwik.crud.users._CRUDUsers`. Also importable as `kwik.crud.crud_users`. |
@@ -116,12 +170,12 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.database.create_async_engine` | function | new | Async engine over the same URL and pool settings. |
 | `kwik.database.create_async_session` | function | new | Returns a KwikAsyncSession. |
 | `kwik.database.create_async_session_factory` | function | new | Returns an async_sessionmaker of KwikAsyncSession. |
-| `kwik.database.create_engine` | function | unchanged | Sync; for Alembic, scripts and offline tools. |
-| `kwik.database.create_session` | function | unchanged | Sync; for Alembic, scripts and offline tools. |
-| `kwik.database.create_session_factory` | function | unchanged | Sync; for Alembic, scripts and offline tools. |
+| `kwik.database.create_engine` | function | unchanged | Sync; for Alembic and offline tools. A script that uses CRUD classes takes its session from kwik.runner.AsyncRunner. |
+| `kwik.database.create_session` | function | unchanged | Sync; for Alembic and offline tools. A script that uses CRUD classes takes its session from kwik.runner.AsyncRunner. |
+| `kwik.database.create_session_factory` | function | unchanged | Sync; for Alembic and offline tools. A script that uses CRUD classes takes its session from kwik.runner.AsyncRunner. |
 | `kwik.database.drain_after_commit` | function | new | Runs the callbacks queued by after_commit. |
 | `kwik.database.on_engine_created` | function | new | Registers a callback kwik calls for every engine it creates. |
-| `kwik.database.session_scope` | function | unchanged | Sync context manager; the async counterpart is async_session_scope. |
+| `kwik.database.session_scope` | function | unchanged | Sync context manager; an AsyncSession raises TypeError, and async_session_scope is its counterpart. |
 | `kwik.database.warn_if_pool_exceeds_connections` | function | unchanged |  |
 | `kwik.dependencies.api_key.ApiKeyContext` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.dependencies.ApiKeyContext`. |
 | `kwik.dependencies.api_key._verify_api_key` | function | coroutine | Same identity; now an async def dependency. Also importable as `kwik.dependencies.api_key.verify_api_key`, `kwik.dependencies.verify_api_key`. |
@@ -135,7 +189,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.dependencies.list_query._list_query` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.pagination.Pagination` | attribute | unchanged | Also importable as `kwik.dependencies.Pagination`. |
 | `kwik.dependencies.pagination._parse_pagination_parameters` | function | coroutine | Same identity; now an async def dependency. |
-| `kwik.dependencies.permissions.forbid_privilege_escalation` | function | coroutine | Awaited; takes the CRUD context. New keyword-only parameters: `context`. Also importable as `kwik.dependencies.forbid_privilege_escalation`. |
+| `kwik.dependencies.permissions.forbid_privilege_escalation` | function | coroutine | Awaited; takes the CRUD context. New parameters, passed by keyword: `context`. Also importable as `kwik.dependencies.forbid_privilege_escalation`. |
 | `kwik.dependencies.permissions.has_permission` | function | unchanged | Sync factory; the dependency it returns is async. Also importable as `kwik.dependencies.has_permission`. |
 | `kwik.dependencies.permissions.has_permission.<locals>.check_permissions` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.session.Session` | attribute | retyped | Annotated AsyncSession. Also importable as `kwik.dependencies.Session`. |
@@ -166,11 +220,14 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.exceptions.base.EntityNotFoundError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.EntityNotFoundError`. |
 | `kwik.exceptions.base.FileTooLargeError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.FileTooLargeError`. |
 | `kwik.exceptions.base.KwikError` | class | unchanged | Bases: `builtins.Exception`. Also importable as `kwik.exceptions.KwikError`. |
+| `kwik.exceptions.base.TokenValidationError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. |
 | `kwik.exceptions.handler.kwik_exception_handler` | function | unchanged | Also importable as `kwik.exceptions.kwik_exception_handler`. |
 | `kwik.exceptions.handler.value_error_handler` | function | unchanged | Also importable as `kwik.exceptions.value_error_handler`. |
 | `kwik.exceptions.users.AuthenticationFailedError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AuthenticationFailedError`. |
 | `kwik.exceptions.users.InactiveUserError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.InactiveUserError`. |
+| `kwik.exceptions.users.PasswordTooLongError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. |
 | `kwik.exceptions.users.UserNotFoundError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.UserNotFoundError`. |
+| `kwik.logging.configure_logging` | function | unchanged |  |
 | `kwik.models.api_key.ApiKey` | class | unchanged | Bases: `kwik.models.base.Base`. Also importable as `kwik.models.ApiKey`. |
 | `kwik.models.base.Base` | class | unchanged | Adds awaitable_attrs for async sessions. Bases: `sqlalchemy.ext.asyncio.session.AsyncAttrs`, `sqlalchemy.orm.decl_api.DeclarativeBase`. Also importable as `kwik.models.Base`. |
 | `kwik.models.mixins.RecordInfoMixin` | class | unchanged | Bases: `kwik.models.mixins.TimeStampsMixin`, `kwik.models.mixins.UserMixin`. Also importable as `kwik.models.RecordInfoMixin`. |
@@ -188,6 +245,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.runner.AsyncRunner.script` | method | new | Sync; runs a coroutine function and exits the process with the status it returns. |
 | `kwik.runner.AsyncRunner.transaction` | method | new | Gives the coroutine that run drives a KwikAsyncSession, committed when the block completes unless commit is false. Used with `async with`. |
 | `kwik.schemas.auth.RefreshRequest` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.RefreshRequest`. |
+| `kwik.schemas.mixins.AtLeastOneFieldMixin` | class | unchanged | Bases: `pydantic.main.BaseModel`. |
 | `kwik.schemas.mixins.ORMMixin` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.ORMMixin`. |
 | `kwik.schemas.mixins.RecordInfoMixin` | class | unchanged | Bases: `kwik.schemas.mixins.ORMMixin`. Also importable as `kwik.schemas.RecordInfoMixin`. |
 | `kwik.schemas.pagination.Paginated` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.Paginated`. |
@@ -208,6 +266,8 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.schemas.user.UserProfileUpdate` | class | unchanged | Bases: `kwik.schemas.mixins.AtLeastOneFieldMixin`. Also importable as `kwik.schemas.UserProfileUpdate`. |
 | `kwik.schemas.user.UserRegistration` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.UserRegistration`. |
 | `kwik.schemas.user.UserSelfUpdate` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.UserSelfUpdate`. |
+| `kwik.security.ALGORITHM` | attribute | unchanged |  |
+| `kwik.security.SECONDS_PER_MINUTE` | attribute | unchanged |  |
 | `kwik.security._assert_acting_account_active` | function | coroutine | Awaited; takes an AsyncSession. |
 | `kwik.security.authenticate_from_token` | function | coroutine | Awaited; takes an AsyncSession. |
 | `kwik.security.burn_password_check` | function | unchanged | Sync and blocking; burn_password_check_async is the coroutine. Blocks the calling thread. |
@@ -270,7 +330,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.testing.fixtures.worker_client.WorkerClientRegistry` | class | removed | Replaced by the checks the client fixture runs. |
 | `kwik.testing.fixtures.worker_client._kwik_worker_clients` | fixture | removed | Internal; removed with WorkerClient. Also importable as `kwik.testing.fixtures._kwik_worker_clients`. |
 | `kwik.testing.is_refresh` | function | new | True for a statement with which the client reads the objects a test holds again; for a before_cursor_execute listener. |
-| `kwik.testing.query_counting.assert_max_queries` | function | retyped | Takes an AsyncSession or an AsyncEngine. Also importable as `kwik.testing.assert_max_queries`. |
+| `kwik.testing.query_counting.assert_max_queries` | function | retyped | Takes an AsyncSession or an AsyncEngine as its first parameter, renamed from session to target. Also importable as `kwik.testing.assert_max_queries`. |
 | `kwik.testing.scenario.Scenario` | class | unchanged | Also importable as `kwik.testing.Scenario`. |
 | `kwik.testing.scenario.Scenario.build` | method | coroutine | Also importable as `kwik.testing.Scenario.build`. |
 | `kwik.testing.scenario.ScenarioResult` | class | unchanged | Also importable as `kwik.testing.ScenarioResult`. |
@@ -318,9 +378,9 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | Class | Method | Awaited | Used with `async with` |
 |---|---|---|---|
 | `AsyncConnection` | `aclose` | yes | no |
-| `AsyncConnection` | `begin` | no | yes |
-| `AsyncConnection` | `begin_nested` | no | yes |
-| `AsyncConnection` | `begin_twophase` | no | no |
+| `AsyncConnection` | `begin` | unless entered with `async with` | yes |
+| `AsyncConnection` | `begin_nested` | unless entered with `async with` | yes |
+| `AsyncConnection` | `begin_twophase` | unless entered with `async with` | yes |
 | `AsyncConnection` | `close` | yes | no |
 | `AsyncConnection` | `commit` | yes | no |
 | `AsyncConnection` | `commit_prepared` | yes | no |
@@ -341,11 +401,11 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `AsyncConnection` | `scalar` | yes | no |
 | `AsyncConnection` | `scalars` | yes | no |
 | `AsyncConnection` | `start` | yes | no |
-| `AsyncConnection` | `stream` | yes | no |
-| `AsyncConnection` | `stream_scalars` | yes | no |
+| `AsyncConnection` | `stream` | unless entered with `async with` | yes |
+| `AsyncConnection` | `stream_scalars` | unless entered with `async with` | yes |
 | `AsyncEngine` | `begin` | no | yes |
 | `AsyncEngine` | `clear_compiled_cache` | no | no |
-| `AsyncEngine` | `connect` | yes | yes |
+| `AsyncEngine` | `connect` | unless entered with `async with` | yes |
 | `AsyncEngine` | `dispose` | yes | no |
 | `AsyncEngine` | `execution_options` | no | no |
 | `AsyncEngine` | `get_execution_options` | no | no |
@@ -354,8 +414,8 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `AsyncSession` | `aclose` | yes | no |
 | `AsyncSession` | `add` | no | no |
 | `AsyncSession` | `add_all` | no | no |
-| `AsyncSession` | `begin` | no | yes |
-| `AsyncSession` | `begin_nested` | no | yes |
+| `AsyncSession` | `begin` | unless entered with `async with` | yes |
+| `AsyncSession` | `begin_nested` | unless entered with `async with` | yes |
 | `AsyncSession` | `bind_mapper` | no | no |
 | `AsyncSession` | `bind_table` | no | no |
 | `AsyncSession` | `close` | yes | no |

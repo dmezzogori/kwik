@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import sqlalchemy.ext.asyncio
 from _pytest.fixtures import FixtureFunctionDefinition
 from fastapi.dependencies.utils import get_dependant
 from fastapi.params import Depends
@@ -54,26 +55,12 @@ FATES = frozenset({"coroutine", "unchanged", "renamed", "retyped", "removed", "n
 KINDS = frozenset({"function", "method", "class", "instance", "attribute", "module", "fixture"})
 FIXTURE_SCOPES = frozenset({"function", "class", "module", "package", "session"})
 
-PUBLIC_MODULES = (
-    "kwik",
-    "kwik.api",
-    "kwik.applications",
-    "kwik.auth",
-    "kwik.bridge",
-    "kwik.concurrency",
-    "kwik.crud",
-    "kwik.database",
-    "kwik.dependencies",
-    "kwik.exceptions",
-    "kwik.models",
-    "kwik.routers",
-    "kwik.runner",
-    "kwik.schemas",
-    "kwik.testing",
-    "kwik.testing.fixtures",
-    "kwik.utils",
-)
+# The modules of `kwik.testing` hold internals too: what is public there is in the `__all__` of its two packages.
+TESTING_PACKAGES = ("kwik.testing", "kwik.testing.fixtures")
+# Names that no `__all__` lists and that the module does not define itself, or that are no function or class.
 SECURITY_NAMES = (
+    "ALGORITHM",
+    "SECONDS_PER_MINUTE",
     "authenticate_from_token",
     "burn_password_check",
     "configure_password_policy",
@@ -87,8 +74,7 @@ SECURITY_NAMES = (
     "verify_password",
     "verify_password_reset_token",
 )
-SETTINGS_NAMES = ("BaseKwikSettings", "ServerSettings", "UploadSettings", "redacted_settings_dump")
-EXPLICIT_NAMES = {"kwik.security": SECURITY_NAMES, "kwik.settings": SETTINGS_NAMES}
+EXPLICIT_NAMES = {"kwik.security": SECURITY_NAMES, "kwik.core": ("BCRYPT_MAX_PASSWORD_BYTES",)}
 CRUD_CLASSES = (AutoCRUD, _CRUDUsers, CRUDRole, CRUDPermission)
 SESSION_OWNERS = (AsyncSession, AsyncEngine, AsyncConnection)
 KIND_CHECKS: dict[str, Callable[[object], bool]] = {
@@ -261,12 +247,45 @@ def in_deleted_module(name: str) -> bool:
     return name.startswith(tuple(f"{module}." for module in DELETED_MODULES))
 
 
+def is_public_module(name: str) -> bool:
+    """Return whether the names of the module are public: no part of its path is private, nor is it a testing module."""
+    if any(part.startswith("_") for part in name.split(".")):
+        return False
+    return name in TESTING_PACKAGES or not name.startswith(f"{TESTING_PACKAGES[0]}.")
+
+
+def public_modules() -> list[ModuleType]:
+    """Import and return every public module of the package."""
+    found = [info.name for info in pkgutil.walk_packages(kwik.__path__, f"{kwik.__name__}.")]
+    return [kwik, *(importlib.import_module(name) for name in found if is_public_module(name))]
+
+
+def public_names(module: ModuleType) -> list[str]:
+    """Return what the `__all__` of a module lists, or else the functions and classes it defines; no private name."""
+    listed = getattr(module, "__all__", None)
+    if listed is None:
+        listed = [
+            name
+            for name, member in vars(module).items()
+            if (inspect.isfunction(member) or inspect.isclass(member)) and member.__module__ == module.__name__
+        ]
+    return [name for name in listed if not name.startswith("_")]
+
+
+def test_public_modules_are_found() -> None:
+    """The walk reaches packages, their modules and the testing packages, and leaves out what is private."""
+    names = {module.__name__ for module in public_modules()}
+
+    assert {"kwik", "kwik.api.endpoints", "kwik.core.enum", "kwik.database", "kwik.logging"} <= names
+    assert {name for name in names if name.startswith("kwik.testing")} == set(TESTING_PACKAGES)
+    assert not [name for name in names if "._" in name]
+
+
 def test_every_public_name_has_a_row() -> None:
-    """Every name in the public `__all__` lists, and in the explicit lists, has a row."""
+    """Every public name of every public module, and those in the explicit lists, have a row."""
     names = all_names(load_table())
-    for module_name in PUBLIC_MODULES:
-        for exported in importlib.import_module(module_name).__all__:
-            assert f"{module_name}.{exported}" in names, f"{module_name}.{exported}"
+    public = {f"{module.__name__}.{name}" for module in public_modules() for name in public_names(module)}
+    assert sorted(public - names) == []
     for module_name, explicit in EXPLICIT_NAMES.items():
         for name in explicit:
             assert f"{module_name}.{name}" in names, f"{module_name}.{name}"
@@ -468,6 +487,29 @@ def test_asyncsession_rows_match_sqlalchemy() -> None:
                 assert row.get("hand") or row["awaitable"] == inspect.iscoroutinefunction(func), (owner.__name__, name)
 
 
+def enters_a_context(function: Callable[..., Any]) -> bool:
+    """
+    Return whether `async with` can enter what a method of SQLAlchemy's async classes returns.
+
+    It returns such an object itself, by its annotation, or a decorator makes one of an async generator function.
+    """
+    if inspect.isasyncgenfunction(inspect.unwrap(function)):
+        return True
+    returned = getattr(sqlalchemy.ext.asyncio, str(inspect.signature(function).return_annotation), None)
+    return hasattr(returned, "__aenter__") and not inspect.iscoroutinefunction(function)
+
+
+def test_asyncsession_rows_say_what_async_with_enters() -> None:
+    """The `context_manager` flag of each row is what SQLAlchemy's method returns; no row is set by hand here."""
+    owners = {owner.__name__: owner for owner in SESSION_OWNERS}
+    wrong = [
+        (row["owner"], row["method"])
+        for row in load_table()["asyncsession"]
+        if row["context_manager"] != enters_a_context(underlying(getattr(owners[row["owner"]], row["method"])))
+    ]
+    assert wrong == []
+
+
 def test_dependency_trees_have_rows() -> None:
     """Every kwik callable in the built-in routes' dependency trees, and behind a dependency name, has a row."""
     names = all_names(load_table())
@@ -483,6 +525,14 @@ def test_dependency_trees_have_rows() -> None:
         name = row_name(call)
         if name is not None:
             assert name in names, name
+
+
+def test_endpoints_have_rows() -> None:
+    """Every function behind a built-in route has a row that says it becomes a coroutine: applications call them too."""
+    fates = {symbol["name"]: symbol["fate"] for symbol in load_table()["symbol"]}
+    endpoints = {row_name(route.endpoint) for route in build_api_router().routes if isinstance(route, APIRoute)}
+    assert endpoints
+    assert {name: fates.get(str(name)) for name in endpoints} == dict.fromkeys(endpoints, "coroutine")
 
 
 def test_fates_valid() -> None:

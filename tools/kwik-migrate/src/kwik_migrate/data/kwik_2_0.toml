@@ -15,8 +15,9 @@
 # [[protocol]]    a protocol an application implements; `methods` are the ones 2.0 makes coroutines.
 # [[fixture]]     pytest fixtures of kwik.testing.fixtures: scope, whether the fixture is async, the type of its value.
 #                 Each also has a `kind = "fixture"` symbol row with the same fate, which holds its import paths.
-# [[asyncsession]] one row per public method AsyncSession, AsyncEngine and AsyncConnection define; `hand` marks a value
-#                 corrected by hand, which tests/test_api_table.py does not check against SQLAlchemy.
+# [[asyncsession]] one row per public method AsyncSession, AsyncEngine and AsyncConnection define. One that is `awaitable`
+#                 and a `context_manager` is awaited unless it is entered with `async with`; `hand` marks an `awaitable`
+#                 value corrected by hand, which tests/test_api_table.py does not check against SQLAlchemy.
 
 [[symbol]]
 name = "app.state.SessionLocal"
@@ -55,7 +56,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Builds the store when auth_session_store is None: called with the request (None outside one), its AsyncSession and the settings"
+note = "Builds the store when auth_session_store is None: called with the request or WebSocket (None outside both), its AsyncSession and the settings"
 
 [[symbol]]
 name = "app.state.settings"
@@ -97,6 +98,643 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.api.endpoints.login.impersonate"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.login.is_impersonating"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.login.login_access_token"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.login.login_router"
+kind = "instance"
+fate = "unchanged"
+aliases = ["kwik.api.endpoints.login_router"]
+instance_of = "fastapi.routing.APIRouter"
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.login.logout"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.login.refresh"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.login.reset_password"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.login.stop_impersonating"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.login.test_token"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.permissions.create_permission"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.permissions.delete_permission"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.permissions.permissions_router"
+kind = "instance"
+fate = "unchanged"
+aliases = ["kwik.api.endpoints.permissions_router"]
+instance_of = "kwik.routers.AuthenticatedRouter"
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.permissions.purge_all_roles"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.permissions.read_available_roles_for_permission"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.permissions.read_permission_by_id"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.permissions.read_permissions"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.permissions.read_roles_by_permission"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.permissions.update_permission"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.assign_permission_to_role"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.assign_user_to_role"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.available_users_for_role"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.create_role"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.delete_role"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.read_available_permissions_for_role"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.read_permissions_by_role"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.read_role_by_id"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.read_roles"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.remove_all_permissions_from_role"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.remove_all_users_from_role"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.remove_permission_from_role"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.remove_user_from_role"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.roles_router"
+kind = "instance"
+fate = "unchanged"
+aliases = ["kwik.api.endpoints.roles_router"]
+instance_of = "kwik.routers.AuthenticatedRouter"
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.update_role"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.roles.users_with_role"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.users.admin_reset_password"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.users.create_user"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.users.read_permissions_of_current_user"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = ["context"]
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.users.read_roles_of_current_user"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = ["context"]
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.users.read_user_by_id"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.users.read_user_me"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.users.read_user_permissions"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.users.read_user_roles"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.users.read_users"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.users.update_my_password"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.users.update_myself"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.users.update_password"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.users.update_user"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.users.users_router"
+kind = "instance"
+fate = "unchanged"
+aliases = ["kwik.api.endpoints.users_router"]
+instance_of = "kwik.routers.AuthenticatedRouter"
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.applications.gunicorn.KwikGunicornApplication"
+kind = "class"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = ["gunicorn.app.base.BaseApplication"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
 name = "kwik.applications.kwik.Kwik"
 kind = "class"
 fate = "retyped"
@@ -116,6 +754,19 @@ fate = "unchanged"
 aliases = ["kwik.applications.run", "kwik.run"]
 instance_of = ""
 bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.applications.uvicorn.KwikUvicornWorker"
+kind = "class"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = ["uvicorn_worker._workers.UvicornWorker"]
 added_params = []
 replacement = ""
 context_manager = false
@@ -370,6 +1021,58 @@ blocking = false
 note = "Coroutine; runs a blocking callable in a worker thread and returns its result"
 
 [[symbol]]
+name = "kwik.core.BCRYPT_MAX_PASSWORD_BYTES"
+kind = "attribute"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.core.enum.PermissionNamesBase"
+kind = "class"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = ["enum.StrEnum"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.core.enum.Permissions"
+kind = "class"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = ["enum.StrEnum"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.core.password_policy.DEFAULT_PASSWORD_MIN_LENGTH"
+kind = "attribute"
+fate = "unchanged"
+aliases = ["kwik.core.DEFAULT_PASSWORD_MIN_LENGTH"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
 name = "kwik.core.password_policy.configure_password_policy"
 kind = "function"
 fate = "unchanged"
@@ -549,7 +1252,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "session is an AsyncSession"
+note = "session is an AsyncSession; a sync Session raises TypeError"
 
 [[symbol]]
 name = "kwik.crud.context.MaybeUserCtx"
@@ -1121,7 +1824,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Sync; for Alembic, scripts and offline tools"
+note = "Sync; for Alembic and offline tools. A script that uses CRUD classes takes its session from kwik.runner.AsyncRunner"
 
 [[symbol]]
 name = "kwik.database.create_session"
@@ -1134,7 +1837,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Sync; for Alembic, scripts and offline tools"
+note = "Sync; for Alembic and offline tools. A script that uses CRUD classes takes its session from kwik.runner.AsyncRunner"
 
 [[symbol]]
 name = "kwik.database.create_session_factory"
@@ -1147,7 +1850,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Sync; for Alembic, scripts and offline tools"
+note = "Sync; for Alembic and offline tools. A script that uses CRUD classes takes its session from kwik.runner.AsyncRunner"
 
 [[symbol]]
 name = "kwik.database.drain_after_commit"
@@ -1186,7 +1889,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Sync context manager; the async counterpart is async_session_scope"
+note = "Sync context manager; an AsyncSession raises TypeError, and async_session_scope is its counterpart"
 
 [[symbol]]
 name = "kwik.database.warn_if_pool_exceeds_connections"
@@ -1761,6 +2464,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.exceptions.base.TokenValidationError"
+kind = "class"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
 name = "kwik.exceptions.handler.kwik_exception_handler"
 kind = "function"
 fate = "unchanged"
@@ -1813,12 +2529,38 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.exceptions.users.PasswordTooLongError"
+kind = "class"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
 name = "kwik.exceptions.users.UserNotFoundError"
 kind = "class"
 fate = "unchanged"
 aliases = ["kwik.exceptions.UserNotFoundError"]
 instance_of = ""
 bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.logging.configure_logging"
+kind = "function"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
 added_params = []
 replacement = ""
 context_manager = false
@@ -2038,6 +2780,19 @@ name = "kwik.schemas.auth.RefreshRequest"
 kind = "class"
 fate = "unchanged"
 aliases = ["kwik.schemas.RefreshRequest"]
+instance_of = ""
+bases = ["pydantic.main.BaseModel"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.schemas.mixins.AtLeastOneFieldMixin"
+kind = "class"
+fate = "unchanged"
+aliases = []
 instance_of = ""
 bases = ["pydantic.main.BaseModel"]
 added_params = []
@@ -2300,6 +3055,32 @@ fate = "unchanged"
 aliases = ["kwik.schemas.UserSelfUpdate"]
 instance_of = ""
 bases = ["pydantic.main.BaseModel"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.security.ALGORITHM"
+kind = "attribute"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.security.SECONDS_PER_MINUTE"
+kind = "attribute"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
 added_params = []
 replacement = ""
 context_manager = false
@@ -3123,7 +3904,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Takes an AsyncSession or an AsyncEngine"
+note = "Takes an AsyncSession or an AsyncEngine as its first parameter, renamed from session to target"
 
 [[symbol]]
 name = "kwik.testing.scenario.Scenario"
@@ -3539,16 +4320,16 @@ hand = false
 [[asyncsession]]
 owner = "AsyncSession"
 method = "begin"
-awaitable = false
+awaitable = true
 context_manager = true
-hand = false
+hand = true
 
 [[asyncsession]]
 owner = "AsyncSession"
 method = "begin_nested"
-awaitable = false
+awaitable = true
 context_manager = true
-hand = false
+hand = true
 
 [[asyncsession]]
 owner = "AsyncSession"
@@ -3749,23 +4530,23 @@ hand = false
 [[asyncsession]]
 owner = "AsyncConnection"
 method = "begin"
-awaitable = false
+awaitable = true
 context_manager = true
-hand = false
+hand = true
 
 [[asyncsession]]
 owner = "AsyncConnection"
 method = "begin_nested"
-awaitable = false
+awaitable = true
 context_manager = true
-hand = false
+hand = true
 
 [[asyncsession]]
 owner = "AsyncConnection"
 method = "begin_twophase"
-awaitable = false
-context_manager = false
-hand = false
+awaitable = true
+context_manager = true
+hand = true
 
 [[asyncsession]]
 owner = "AsyncConnection"
@@ -3876,7 +4657,7 @@ hand = false
 owner = "AsyncConnection"
 method = "stream"
 awaitable = true
-context_manager = false
+context_manager = true
 hand = true
 
 [[asyncsession]]
@@ -3904,7 +4685,7 @@ hand = false
 owner = "AsyncConnection"
 method = "stream_scalars"
 awaitable = true
-context_manager = false
+context_manager = true
 hand = true
 
 [[asyncsession]]
