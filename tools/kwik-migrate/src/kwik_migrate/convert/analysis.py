@@ -78,12 +78,13 @@ from kwik_migrate.convert.annotations import RETYPED, Annotations
 from kwik_migrate.convert.contexts import CALLBACK, GENERATOR, RUN_SYNC, WRAPPER, consumer_of
 from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
 from kwik_migrate.convert.flow import Flow, Transactions
+from kwik_migrate.convert.held_managers import HeldManagers
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, TEST
 from kwik_migrate.convert.scopes import LOCALS
 from kwik_migrate.convert.symbols import FunctionInfo
-from kwik_migrate.convert.sync_sessions import SyncSessions
+from kwik_migrate.convert.sync_sessions import BEGIN, SyncSessions
 from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, code_of, direct_offload
 from kwik_migrate.convert.values import State
@@ -228,6 +229,11 @@ class Analysis:
         return SyncSessions(self).find()
 
     @cached_property
+    def held_managers(self) -> HeldManagers:
+        """The async context managers that no ``with`` enters where they are made, and which of them have an entry."""
+        return HeldManagers(self)
+
+    @cached_property
     def reported(self) -> frozenset[CallSite]:
         """The places of ``blocked``, for whoever would say something of them too."""
         return frozenset(item.site for item in self.blocked)
@@ -260,6 +266,32 @@ class Analysis:
         """Tell whether an object is async once the project is converted, also in code that stays sync."""
         value = self.facts.symbols.origins.value(node, scope)
         return value.state == State.ASYNC and self.is_async(node, self.facts.uses.sites_of(value), scope)
+
+    def is_async_factory(
+        self, node: libcst.BaseExpression, owner: FunctionInfo | ClassInfo | None, scope: Scope
+    ) -> bool:
+        """Tell whether an object is a session factory that is async, in code that does not keep its sync objects."""
+        is_factory = self.facts.symbols.origins.value(node, scope).kind == names.SESSIONMAKER
+        return is_factory and not self.stays(owner, scope.module) and self.is_async_value(node, scope)
+
+    def async_method(self, call: libcst.Call, owner: FunctionInfo | ClassInfo | None, scope: Scope) -> Resolved | None:
+        """Return the method that is called when it is one of an async session, engine or connection."""
+        facts, func = self.facts, call.func
+        is_method = isinstance(func, libcst.Attribute) and not facts.graph.code.is_bound(func)
+        if not is_method or self.stays(owner, scope.module):
+            return None
+        found = resolve_call(call, module=scope.module, function=owner, symbols=facts.symbols, manifest=facts.manifest)
+        if not isinstance(found, Resolved) or found.owner is None:
+            return None
+        needs = {CallSite(item.module, *astuple(item.span)) for item in found.conditions}
+        return found if self.is_async(func.value, needs, scope) else None
+
+    def async_class(
+        self, node: libcst.BaseExpression, owner: FunctionInfo | ClassInfo | None, scope: Scope
+    ) -> str | None:
+        """Return which of these three classes an object is of, by the rules for a call of a method they all have."""
+        found = self.async_method(libcst.Call(libcst.Attribute(node, libcst.Name(BEGIN))), owner, scope)
+        return None if found is None else found.owner
 
 
 class FixtureCalls(Protocol):
@@ -1253,10 +1285,50 @@ class _Outcome:
                     ("wrapper", item.holder),
                 )
 
+    def _join_shared(self) -> None:
+        """
+        Make one finding of an engine that both sides share and of what is made of it in the same place.
+
+        In code that cannot await, only an engine of its own helps, for all else that is done there with it as well: the
+        finding of the engine stays. Elsewhere what is made of it has one that says so.
+        """
+        items = [(item, key) for item, key in self.blocked.values() if item.code is not None and item.cause is None]
+        for shared, own in items:
+            if shared.reason != findings.SHARED:
+                continue
+            around = [(item, key) for item, key in items if item is not shared and item.site.has(shared.site)]
+            is_alone = shared.code not in findings.MADE_HERE  # an entry for each place, whatever its key is
+            is_covered = any(item.code in findings.MADE_HERE if is_alone else key != own for item, key in around)
+            if is_covered:
+                del self.blocked[shared.site, shared.target]
+            if is_alone:
+                joined = {item.site for item, _ in around if not self._is_coroutine(item.target)}
+                self._join_uses_of_shared(shared, set() if is_covered else joined)
+
+    def _join_uses_of_shared(self, shared: Blocked, around: set[CallSite]) -> None:
+        """
+        Say of what code that cannot await does with a shared engine what is said of the engine.
+
+        What is ``around`` it has the same finding, and each further use one of its own. A coroutine stays one whatever
+        engine it is given.
+        """
+        facts, places = self.facts, self.facts.shares[shared.holder]
+        engines = frozenset().union(*(place.factories for place in places))
+        given = {site for site, factory in facts.uses.factories.items() if not engines.isdisjoint(factory.needs)}
+        given |= {use.site for use in facts.by_holder.get(shared.holder, ()) if not engines.isdisjoint(use.needs)}
+        for key, (item, group) in list(self.blocked.items()):
+            if item.site in around:
+                self.blocked[key] = replace(item, cause=shared.site), group
+            elif (item.code, item.holder, item.cause) == ("CV030", shared.holder, None) and item is not shared:
+                is_use = item.site in given or any(item.site.has(place.site) for place in places)
+                if is_use and not self._is_coroutine(item.target):
+                    self.blocked[key] = replace(item, fix=findings.OWN_SYNC), group
+
     def findings(self) -> tuple[tuple[Blocked, ...], tuple[Entry, ...]]:
         """Return what is not awaited, each with the entry that covers it, and all entries."""
         self._join_managers()
         self._join_wrappers()
+        self._join_shared()
         report = findings.Findings(self.facts)
         by_key: dict[Key, list[Blocked]] = {}
         for blocked, key in self.blocked.values():

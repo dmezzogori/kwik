@@ -120,6 +120,8 @@ class Advice:
     def of_blocked(self, item: Blocked) -> str:
         """Return what to do about a use that the analysis has left where nothing can await."""
         own = self._facts.sync_only.get(item.holder)
+        if item.reason == findings.SHARED or item.fix == findings.OWN_SYNC:
+            return findings.OWN_SYNC
         if item.reason in OF_GIVEN and item.reason != own:
             return OF_GIVEN[item.reason]
         if item.reason == findings.PLACES["lambda"] and item.within in self._lambda_at:
@@ -235,7 +237,7 @@ class Advice:
     def unknown_in(self, called: Called) -> libcst.BaseExpression:
         """Return what is not known in a call: the object, or the function when its class is known and lacks it."""
         func = called.func
-        if isinstance(func, libcst.Name) or self._is_class_known(called):
+        if not isinstance(func, libcst.Attribute) or self._is_class_known(called):
             return func
         return func.value
 
@@ -281,7 +283,7 @@ class Advice:
             if not bindings:
                 return None
             # A name that is bound twice, once without an annotation, has no type.
-            if len(bindings) == 1 and self._takes_annotation(bindings[0]):
+            if len(bindings) == 1 and self._takes_annotation(holder.value, bindings[0]):
                 return f"annotate `{text}` with its class" + (f", as in `{text}: {cls}`" if cls else "")
         # Not in the body of a class: SQLAlchemy and Pydantic read the annotations there.
         name = holder.attr.value if isinstance(holder, libcst.Attribute) else (cls or "").lower()
@@ -290,10 +292,16 @@ class Advice:
         example = f", as in `{name}: {cls} = {text}`" if cls else ""
         return f"give `{text}` to a variable that is annotated with its class{example}, and use that in the call"
 
-    def _takes_annotation(self, binding: Binding) -> bool:
-        """Tell whether a name is a parameter or bound by ``x = ...``; ``x := ...`` and ``x = y = ...`` take none."""
+    def _takes_annotation(self, name: str, binding: Binding) -> bool:
+        """
+        Tell whether a name is a parameter or bound by ``x = ...``; ``x := ...`` and ``x = y = ...`` take none.
+
+        Nor does a name in a function that declares it ``global`` or ``nonlocal``.
+        """
         if not isinstance(binding, Assigned) or binding.value is None:
             return isinstance(binding, Assigned | Received)
+        if name in binding.scope.redirects:
+            return False
         around = self._symbols.index.modules[binding.scope.module].wrapper.resolve(ParentNodeProvider)[binding.value]
         return isinstance(around, libcst.AnnAssign) or (isinstance(around, libcst.Assign) and len(around.targets) == 1)
 

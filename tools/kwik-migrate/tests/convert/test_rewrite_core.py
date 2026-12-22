@@ -444,8 +444,7 @@ def test_a_thread_that_is_left(tmp_path: Path, body: str, of: str) -> None:
     header = (
         "import asyncio\nfrom functools import partial\nfrom kwik.database import create_engine\n"
         f"from vendor import loop, made, pool\n{USERS}engine = create_engine(1)\n"
-        "def write(c):\n    c.scalar(1)\n"
-    )
+    ) + ("def write(c):\n    c.scalar(1)\n" if "write" in body else "")
     function = f"async def f(ctx):\n    {body}\n"
     alone = convert_files(tmp_path / "alone", {"src/app/m.py": f"{header}{function}"})
     assert alone.files["src/app/m.py"] == f"{header}{function}"

@@ -143,7 +143,8 @@ def convert_files(tmp_path: Path, files: dict[str, str], *, only_later: Collecti
     Write ``files``, whose module ``app.m`` is async, and convert them, as the command would.
 
     The result is written back and converted again, which must change nothing. An entry of the second run has a code of
-    the first one, or one in ``only_later``: that of what the first run tells in a record that no report reads yet.
+    the first one, or one in ``only_later``. A coroutine that goes out of sight has another code then, since it is one
+    before the conversion.
     """
     write_files(tmp_path, {"pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.m"]\n'} | files)
     config = Config.load(tmp_path)
@@ -154,7 +155,9 @@ def convert_files(tmp_path: Path, files: dict[str, str], *, only_later: Collecti
     assert not any("was not converted" in entry.message for entry in result.entries)
     again = convert(tmp_path, config, manifest)
     assert again.sources == {}
-    assert {entry.code for entry in again.entries} <= {entry.code for entry in result.entries} | {*only_later}
+    codes = {entry.code for entry in result.entries}
+    codes |= {*only_later, *({"CV010"} if "CV011" in codes else ())}
+    assert {entry.code for entry in again.entries} <= codes
     texts = {tmp_path / name: text for name, text in files.items() if name.endswith(".py")} | result.sources
     return Project(
         {path.relative_to(tmp_path).as_posix(): text for path, text in texts.items()}, result.entries, result

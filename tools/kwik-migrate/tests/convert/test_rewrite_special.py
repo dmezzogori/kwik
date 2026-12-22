@@ -260,7 +260,7 @@ LEFT = [
     ("with Own(old) as s, s.begin():\n        s.scalar(1)", ["CV024"]),
     ("with create_session(old) as s:\n        s.scalar(1)", ["CV024"]),
     ("s = maker()", ["CV024"]),
-    ("made(lambda: session.scalar(Session(old)))", ["CV024"]),
+    ("made(lambda: made(Session(old)))", ["CV024"]),
     ("s = maker\n    t = sessionmaker(old)", []),
     ("one: 'list[Session(old)]' = []\n    print(one)", []),
     ("[(maker(), factory.begin()) for maker, factory in name]", []),
@@ -536,8 +536,9 @@ UNPACKED = [
 
 @pytest.mark.parametrize(("body", "count"), UNPACKED)
 def test_transactions_that_are_unpacked(tmp_path: Path, body: str, count: int) -> None:
-    """A name has its own part of what is unpacked, by its position."""
-    assert convert_files(tmp_path, {"src/app/m.py": f"{MODULE}{AFTER}{body}\n"}).codes == ["CV032"] * count
+    """A name has its own part of what is unpacked, by its position; the ``other`` one may be a session."""
+    others = ["CV010"] if "other.commit()" in body else []
+    assert convert_files(tmp_path, {"src/app/m.py": f"{MODULE}{AFTER}{body}\n"}).codes == [*others, *["CV032"] * count]
 
 
 RETURNS = ("CV032", "return s.begin()")
@@ -639,6 +640,7 @@ def test_a_transaction_that_the_analysis_reports(tmp_path: Path) -> None:
     assert blocked(analyse_(tmp_path / "analysed")) == [("s.begin_nested()", "CV030"), ("t.commit()", "CV022")]
     project = convert_files(tmp_path / "converted", files)
     assert [(entry.code, entry.message.split("`")[1]) for entry in project.entries] == [
+        ("CV030", "app.m.Unit.__init__"),
         ("CV022", "app.m.end"),
         ("CV032", "app.m.h"),  # which nothing starts
     ]

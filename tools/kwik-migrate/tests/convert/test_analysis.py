@@ -912,8 +912,9 @@ def test_contextmanager_needs_a_sync_generator(tmp_path: Path) -> None:
 
 
 def test_registrations_that_were_not_followed(tmp_path: Path) -> None:
-    """Each is one entry to review."""
-    a = source_analysis(tmp_path, "router.add_api_route('/', lambda: 1)\n" * 2)
+    """Each is one entry to review, but for a lambda, which the report of the calls in it has."""
+    lines = "router.add_api_route('/', unknown())\n" * 2 + "router.add_api_route('/', lambda: 1)\n"
+    a = source_analysis(tmp_path, lines)
     assert [(e.code, e.severity, e.line) for e in a.entries] == [
         ("CV011", "review", HEADER.count("\n") + 1),
         ("CV011", "review", HEADER.count("\n") + 2),

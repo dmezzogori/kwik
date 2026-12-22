@@ -13,7 +13,10 @@ to be another one that has the method, or when everything that gets the coroutin
 - in a function that is a coroutine, now or after the conversion, or a ``def`` that the event loop runs, or in one
   inside it, the call is one of a method of a sync session that becomes a coroutine of ``AsyncSession``, on a name or an
   attribute or item of one, with arguments that SQLAlchemy takes: ``x.get(key, 0)`` is no call of a session, and
-  ``x.get(Book, 0)`` is one. What a method of a session gives is not taken for another session;
+  ``x.get(Book, 0)`` is one. What a method of a session gives is not taken for another session. Files, clients and
+  many other objects have ``close`` and ``flush``: these, also of a session class of the project, only count on an
+  object whose name ends in ``session``, ``sess`` or ``db``, or on which the same function makes another call of a
+  session, as ``x.add(book)``;
 - the function is ``async def`` already because of an earlier conversion, or because somebody corrected it by hand as an
   entry says, and its coroutine is lost: no conversion adds the ``await`` any more. Such a function names or awaits what
   only 2.0 has, or it awaits a call that may be one of these coroutines, also through a variable or ``partial``, or
@@ -31,10 +34,13 @@ An object whose class lacks the method is another one than it seems, unless a ba
 the attribute that SQLAlchemy, SQLModel, Pydantic, ``dataclasses`` or ``attrs`` describes in the body of a class, as
 ``relationship`` and ``field`` do. Nothing proves which one an object is that may be of two classes. It is reported when
 one of them has the coroutine, and also when the method stays sync in both, and a third class has a converted one of the
-name. ``receivers`` finds these. A function that a parameter holds is not reported where it is called when the analysis
-reports the place where it is given.
+name. ``receivers`` finds these. A function that a parameter or a variable holds is not reported where it is called when
+the analysis reports the place where it is given or named.
 
-**CV030** and **CV034** are the places that ``Analysis.blocked`` has for them: this module only says what to do.
+**CV030** and **CV034** are the places that ``Analysis.blocked`` has for them: this module only says what to do. All
+that one lambda or generator expression uses is one entry.
+
+**CV011** is here for a lambda that is registered, as in ``Depends(lambda: settings)``, when no call in it has an entry.
 
 **CV035** is for ``object_session(x)``, and for ``.session`` of ``inspect(x)``, which give the sync session inside an
 async one. Such code stands in properties of models, which any code may read, so it is reported wherever it is not
@@ -48,12 +54,15 @@ certain that the code stays sync. A state that a variable holds has one entry, h
   or another root. For a method of an object that is not known nothing does, unless it is given to one of the functions
   in ``called``, which has not all that call one (``filter``, ``max``, ``Timer``): nearly all attributes that are read
   are data;
-- a function that is ``async def`` already and is given to ``partial``, whose result may be awaited;
+- a function that is ``async def`` already and is given to ``partial``, when that is not called in its place: what
+  calls it may await the result;
 - a coroutine that a variable holds and that is awaited in only one branch, or before the variable gets another one;
 - a function that was a coroutine before any conversion: code that works awaits it wherever that is needed;
 - a function that is ``async def`` because of a conversion and does not show it: a dependency that became one without
   any ``await``, and one that was corrected by hand and only awaits a task, what a ``def`` gives back, or the
   transaction of an object that is not known;
+- a wrapper that only does something else before it gives the coroutine back, as ``x = f(); log(); return x``: it may be
+  written for coroutines. The run that makes ``f`` one has an entry for the wrapper;
 - a caller that drops what a function gives back, when another one awaits it and this one is ``getattr(a, "f")(x)``,
   reads a property of an object that is not known, or calls an object whose ``__call__`` is converted;
 - an attribute that a class below the one that is known gives another object, or code outside the class, as with
@@ -61,6 +70,9 @@ certain that the code stays sync. A state that a variable holds has one entry, h
 - an unresolved ``x.execute(...)`` in a function that stays ``def`` and that nothing in sight runs in the event loop;
 - a session that a call or another expression gives, as in ``get_db().execute(...)`` and ``(a or b).execute(...)``, when
   nothing says that it is one;
+- ``s.close()`` and ``s.flush()`` on a session whose name does not say so, when the function does nothing else with it
+  that only a session does: it is opened elsewhere and only closed there, or one method has ``self.s.add(book)`` and
+  another one ``self.s.flush()``. The connection is not given back, or the rows are written later than the code expects;
 - the methods of ``AsyncSession`` that a sync session does not have, such as ``stream``;
 - an object that is called itself, as in ``check(x)``, when only its class would show that ``__call__`` is converted;
 - a store of auth sessions under a name that does not say so;
@@ -78,6 +90,7 @@ certain that the code stays sync. A state that a variable holds has one entry, h
 
 from __future__ import annotations
 
+from dataclasses import astuple
 from typing import TYPE_CHECKING
 
 import libcst
@@ -94,19 +107,19 @@ from kwik_migrate.convert.receivers import (
     ReceiverReader,
 )
 from kwik_migrate.convert.resolve import run_sync_callback
-from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE
+from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, LAMBDA
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.unresolved import UnresolvedCalls
+from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
     from kwik_migrate.convert.analysis import Analysis, Blocked
     from kwik_migrate.convert.callables import Thing
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.unresolved import Found
-    from kwik_migrate.convert.uses import CallSite
     from kwik_migrate.report import Entry
 
 GIVEN_TO = {
@@ -126,7 +139,8 @@ LOAD_BEFORE = "load what it needs before, or make it a coroutine that takes the 
 def report(analysis: Analysis, config: Config) -> list[Entry]:
     """Return the entries for calls that are not resolved and places that cannot await, in the order of the source."""
     found = _Report(analysis, config)
-    return sorted([*found.unresolved(), *found.contexts(), *found.sessions_of_objects()])
+    entries = [*found.unresolved(), *found.contexts(), *found.sessions_of_objects()]
+    return sorted([*entries, *found.lambdas()])
 
 
 def _either(targets: Sequence[str]) -> str:
@@ -136,6 +150,11 @@ def _either(targets: Sequence[str]) -> str:
         parts.append(f"{len(targets) - MANY} more")
     *others, last = parts
     return f"{', '.join(others)} or {last}" if others else last
+
+
+def _all_of(items: Sequence[Blocked]) -> str:
+    """Return what the code of one expression uses, each name once."""
+    return findings.listed([f"`{name}`" for name in dict.fromkeys(item.target for item in items)])
 
 
 class _Report:
@@ -151,8 +170,11 @@ class _Report:
         self._reader = ReceiverReader(self._symbols, self._code, find_callers(analysis))
         self._unresolved = UnresolvedCalls(analysis, self._reader)
         self._advice = Advice(analysis, self._reader)
+        self._places: list[CallSite] = []
+        """The places of the entries that are made."""
 
     def _entry(self, code: str, site: CallSite, message: str, fix: str) -> Entry:
+        self._places.append(site)
         return entry(code, self._symbols.index.modules[site.module].path, site.line, message, fix)
 
     def _shown(self, module: str, node: libcst.BaseExpression) -> str:
@@ -189,23 +211,27 @@ class _Report:
     def contexts(self) -> Iterator[Entry]:
         """Yield the entries for what the analysis has left where nothing can await."""
         readers = {use.within: use.consumer for use in self._facts.uses.uses if use.consumer is not None}
-        expressions: dict[CallSite, list[Blocked]] = {}
+        found: dict[tuple[str, object], list[Blocked]] = {}
+        ended = self._ends_of_reported()
         for item in self._analysis.blocked:
-            if item.cause is not None:
-                continue  # its cause is reported
-            if item.code == "CV030":
-                yield self._context(item)
-            elif item.code == "CV034" and item.within is not None:
-                expressions.setdefault(item.within, []).append(item)
-        for place, items in expressions.items():
-            yield self._generator(place, items, readers[place])
+            if item.code in {"CV030", "CV034"} and item.cause is None and item.site not in ended:
+                # A lambda or generator expression has to become another one, whatever it uses.
+                found.setdefault((item.code, item.within or (item.site, item.target)), []).append(item)
+        for (code, _), items in found.items():
+            yield self._context(items) if code == "CV030" else self._generator(items, readers)
 
-    def _context(self, item: Blocked) -> Entry:
-        """Return the entry for a use that cannot be awaited where it is."""
+    def _ends_of_reported(self) -> set[CallSite]:
+        """Return the places that end a transaction whose entry says what to do with them."""
+        held = self._analysis.held_managers
+        return {self._unresolved.place_of(site) for site in self._code.calls if held.is_end_of_reported(site)}
+
+    def _context(self, items: Sequence[Blocked]) -> Entry:
+        """Return the entry for a use that cannot be awaited where it is, or for all in one expression."""
+        item = items[0]
         holder, target, reason = item.holder, item.target, item.reason
         own = self._facts.sync_only.get(holder)
         if reason in findings.PLACES.values():
-            message = f"`{holder}` uses `{target}` {reason}"
+            message = f"`{holder}` uses {_all_of(items)} {reason}"
         elif reason == own:
             article = "an" if reason[0] in "aeiou" else "a"
             message = f"`{holder}` uses `{target}` and cannot await it: it is {article} {reason}"
@@ -217,12 +243,20 @@ class _Report:
             message = f"`{holder}` uses `{target}`: {reason}"
         return self._entry("CV030", item.site, message, self._advice.of_blocked(item))
 
-    def _generator(self, place: CallSite, items: Sequence[Blocked], reader: str) -> Entry:
+    def _generator(self, items: Sequence[Blocked], readers: Mapping[CallSite | None, str]) -> Entry:
         """Return the entry for a generator expression that something reads to its end."""
-        targets = findings.listed([f"`{name}`" for name in dict.fromkeys(item.target for item in items)])
-        message = f"`{items[0].holder}` uses {targets} in a generator expression that `{reader}` reads"
+        place = items[0].within or items[0].site
+        reader = readers[place]
+        message = f"`{items[0].holder}` uses {_all_of(items)} in a generator expression that `{reader}` reads"
         fix = f"give `{reader}` a list comprehension, which can await in an `async def` function"
         return self._entry("CV034", place, f"{message}, which cannot read an async one", fix)
+
+    def lambdas(self) -> Iterator[Entry]:
+        """Yield an entry for each lambda that is registered, unless a call in it has one, which says more."""
+        for item in self._facts.roots.unfollowed:
+            place = CallSite(item.module, *astuple(item.span))
+            if item.problem == LAMBDA and not any(place.has(one) for one in self._places):
+                yield findings.Findings(self._facts).of_unfollowed(item)
 
     # -- the session of an object ------------------------------------------------------------------------------
 

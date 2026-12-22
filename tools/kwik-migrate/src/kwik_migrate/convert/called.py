@@ -51,7 +51,7 @@ MORE = (libcst.Arg(ANY, star="*"), libcst.Arg(ANY, star="**"))
 @dataclass(frozen=True, eq=False)
 class Called:
     """
-    A call of a name or an attribute.
+    A call, most often of a name or an attribute.
 
     ``site`` is the place of ``call`` in the source: that of the call itself, or of the function that ``outer`` is given
     and calls. ``runs`` is None for a call that is written there.
@@ -68,14 +68,17 @@ class Called:
         return self.call is self.outer.node
 
     @property
-    def func(self) -> libcst.Name | libcst.Attribute:
-        """The name or attribute that is called."""
-        return self.call.func  # type: ignore[return-value]
+    def func(self) -> libcst.BaseExpression:
+        """What is called."""
+        return self.call.func
 
     @property
     def method(self) -> str:
-        """The last part of its name."""
-        return self.func.value if isinstance(self.func, libcst.Name) else self.func.attr.value
+        """The last part of its name, which only a name and an attribute have."""
+        match self.func:
+            case libcst.Name(value=name) | libcst.Attribute(attr=libcst.Name(value=name)):
+                return name
+        return ""
 
 
 def find_called(sites: Iterable[Site[libcst.Call]], symbols: SymbolIndex) -> Iterator[Called]:
@@ -87,6 +90,8 @@ def find_called(sites: Iterable[Site[libcst.Call]], symbols: SymbolIndex) -> Ite
         call, func = site.node, site.node.func
         if (named := _named(func, site.scope, symbols)) is not None:
             yield Called(site, call if named is func else libcst.Call(named, call.args), site)
+        elif not (isinstance(func, libcst.Call) and symbols.resolve(func.func, site.scope) == names.PARTIAL):
+            yield Called(site, call, site)  # what is given to ``partial`` has its own
         if (started := call_in_thread(call, site.scope, symbols)) is not None:
             offloaded.add(argument(call, 0, "func"))
             extra = names.THREAD_ONLY_KEYWORDS.get(symbols.resolve(func, site.scope) or "", ())

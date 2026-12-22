@@ -78,6 +78,12 @@ class CallSite:
     end_line: int
     end_column: int
 
+    def has(self, other: CallSite) -> bool:
+        """Tell whether ``other`` is the same place, or one inside it."""
+        is_after = (self.line, self.column) <= (other.line, other.column)
+        is_before = (other.end_line, other.end_column) <= (self.end_line, self.end_column)
+        return self.module == other.module and is_after and is_before
+
 
 @dataclass(frozen=True, eq=False)
 class Use:

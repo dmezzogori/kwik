@@ -185,14 +185,13 @@ class _Rules:
     @cached_property
     def _told(self) -> set[libcst.CSTNode]:
         """The session factories of which the special rewrites say what to do."""
-        found, transactions = set(), self._analysis.transactions
+        found = set()
         for site in self._code.calls:
             call, factory = site.node, None
             if self._symbols.resolve(call.func, site.scope) in names.LISTENER_FUNCTIONS:
                 factory = argument(call, 0, "target")
-            elif isinstance(call.func, libcst.Attribute) and call.func.attr.value == BEGIN:
-                is_reported = transactions.is_left(call) or transactions.ends_in_vain(call)
-                factory = call.func.value if is_reported and call not in self._entered else None
+            elif isinstance(call.func, libcst.Attribute) and call in self._analysis.held_managers.reported:
+                factory = call.func.value
             if factory is not None and self._analysis.is_async_value(factory, site.scope):
                 found.add(factory)
         return found

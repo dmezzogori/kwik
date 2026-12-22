@@ -7,6 +7,7 @@ give it back to its callers, and await it in another place. It counts as lost un
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -40,6 +41,9 @@ ADDING = names.CONTAINER_METHODS | {"add", "appendleft"}
 
 AWAIT_WHAT_IT_GIVES = {names.AFTER_COMMIT: 1, f"{names.ASYNC_RUNNER}.run": 0}
 """The functions of kwik that call a function and await its result, with the position of that function."""
+
+ASKING = frozenset({"asyncio.iscoroutine", "inspect.isawaitable", "inspect.iscoroutine"})
+"""The functions with which code asks whether it has got a coroutine: it knows what to do with one."""
 
 JOINING = frozenset({"asyncio.gather", "asyncio.wait", "asyncio.wait_for"})
 """The functions that code awaits together with the coroutines that it gives them."""
@@ -85,6 +89,11 @@ class _Fates:
             case libcst.Assign(targets=targets) if any(self._keeps(t.target, parents, is_called=True) for t in targets):
                 return "used"
         return "lost"
+
+    def call_of(self, node: libcst.CSTNode, module: str) -> libcst.Call | None:
+        """Return the call of what an expression gives, when it is called in its place."""
+        parent = self._parents_in(module)[node]
+        return parent if isinstance(parent, libcst.Call) else None
 
     def _parents_in(self, module: str) -> Parents:
         if module not in self._parents:
@@ -199,6 +208,14 @@ def _run_by(facts: Facts) -> dict[libcst.CSTNode, str]:
     return found | dict(facts.uses.run_by)
 
 
+def _asked(facts: Facts) -> set[libcst.BaseExpression]:
+    """Return the variables of which the code asks whether they hold a coroutine."""
+    asking = (
+        site.node for site in facts.graph.code.calls if facts.symbols.resolve(site.node.func, site.scope) in ASKING
+    )
+    return {arg.value for call in asking for arg in call.args if isinstance(arg.value, libcst.Name)}
+
+
 def _calls_by_callee(facts: Facts) -> dict[str, list[Place]]:
     """Return the calls of each function."""
     calls: dict[str, list[Place]] = {}
@@ -233,12 +250,17 @@ class Coroutines:
         """Answer for the calls of a project."""
         facts = analysis.facts
         self._families = facts.families
-        used = {*facts.graph.code.awaited, *_run_by(facts)}
+        used = {*facts.graph.code.awaited, *_run_by(facts), *_asked(facts)}
         self._fates = _Fates(facts.symbols, used)
         by_name = called_by_name(facts, facts.symbols.functions, without=used)
         self._open = given_away(facts) | by_name | facts.asynchronous | analysis.to_async
         """The functions that something else may call, or that give a coroutine of their own around what they return."""
         self._calls = _calls_by_callee(facts)
+
+    def may_be_used(self, partial: Site[libcst.Call]) -> bool:
+        """Tell whether the coroutine that a call of a ``partial`` gives may be awaited, wherever it is called."""
+        call = self._fates.call_of(partial.node, partial.module)
+        return call is None or self.is_used(replace(partial, node=call))
 
     def is_used(self, site: Site[libcst.Call]) -> bool:
         """Tell whether the coroutine of a call is awaited or run, also by all that call the function around it."""

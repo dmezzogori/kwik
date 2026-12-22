@@ -290,14 +290,14 @@ class Transactions:
                     if method == PLAIN_ENTER or (site.node not in self.started and site.node not in self._passed_on):
                         calls[value, site.scope] = site
         starts = sorted(calls, key=lambda start: self._settles(calls[start]))
-        return {node: calls[start] for node, start in self._behind_awaited(starts).items()}
+        return {node: calls[start] for node, start in self.behind(*starts).items()}
 
     @cached_property
     def entered(self) -> dict[libcst.CSTNode, Placed]:
         """What any ``with`` enters, with all it may come from, and what is awaited on the way: each with the item."""
-        return self._behind_awaited((site.node, site.scope) for site in self._code.entered)
+        return self.behind(*((site.node, site.scope) for site in self._code.entered))
 
-    def _behind_awaited(self, starts: Iterable[Placed]) -> dict[libcst.CSTNode, Placed]:
+    def behind(self, *starts: Placed) -> dict[libcst.CSTNode, Placed]:
         """Return what ``starts`` may come from, also through an ``await``: each with the one that leads to it."""
         found = self.flow.behind(*starts)
         awaited = {

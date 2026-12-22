@@ -6,7 +6,14 @@ import warnings
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from kwik_migrate.convert import purity, report_state, rewrite_core, rewrite_special
+from kwik_migrate.convert import (
+    purity,
+    report_blocking,
+    report_calls,
+    report_state,
+    rewrite_core,
+    rewrite_special,
+)
 from kwik_migrate.convert.analysis import analyse
 from kwik_migrate.convert.roots import find_roots
 from kwik_migrate.convert.symbols import SymbolIndex
@@ -32,6 +39,8 @@ HOOKS: tuple[Callable[[ModuleContext], Hook], ...] = (
 
 REPORTS: tuple[Callable[[Analysis, Config], list[Entry]], ...] = (
     rewrite_core.report,
+    report_calls.report,
+    report_blocking.report,
     report_state.report,
 )
 """What adds entries without an edit: each reads the original source, and returns its entries in the order of it."""

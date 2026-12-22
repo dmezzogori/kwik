@@ -8,6 +8,7 @@ import libcst
 from libcst.metadata import PositionProvider
 
 from kwik_migrate.convert.codes import entry
+from kwik_migrate.convert.roots import LAMBDA
 from kwik_migrate.convert.uses import code_of
 
 if TYPE_CHECKING:
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.analysis import Blocked
     from kwik_migrate.convert.fixpoint import Facts, Stay
+    from kwik_migrate.convert.roots import Unfollowed
     from kwik_migrate.convert.symbols import SymbolIndex
     from kwik_migrate.convert.uses import CallSite, Part
     from kwik_migrate.report import Entry
@@ -291,11 +293,17 @@ class Findings:
             yield self._at_function("CV031", item.function, f"{message} is a generator or a property", UNFIT)
 
     def unfollowed(self) -> Iterator[Entry]:
-        """Yield an entry for each registration that did not lead to a function."""
-        for item in self._facts.roots.unfollowed:
-            where = f" in `{item.function}`" if item.function is not None else ""
-            message = f"{item.kind}{where}: {item.problem}"
-            yield self._entry("CV011", item.module, item.span.line, message, FOLLOW)
+        """
+        Yield an entry for each registration that did not lead to a function.
+
+        Those of a lambda are left out: ``report_calls`` has them, unless it has one for a call in the lambda.
+        """
+        yield from map(self.of_unfollowed, (one for one in self._facts.roots.unfollowed if one.problem != LAMBDA))
+
+    def of_unfollowed(self, item: Unfollowed) -> Entry:
+        """Return the entry for a registration that did not lead to a function."""
+        where = f" in `{item.function}`" if item.function is not None else ""
+        return self._entry("CV011", item.module, item.span.line, f"{item.kind}{where}: {item.problem}", FOLLOW)
 
 
 def is_in_main(site: CallSite, symbols: SymbolIndex) -> bool:

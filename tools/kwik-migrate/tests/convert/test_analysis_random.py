@@ -29,12 +29,14 @@ from unittest.mock import patch
 import libcst
 import pytest
 from kwik_migrate.convert import findings, pipeline
-from kwik_migrate.convert.analysis import Analysis, CallSite, analyse
+from kwik_migrate.convert.analysis import Analysis, Blocked, CallSite, analyse
 from kwik_migrate.convert.config import Config
+from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.pipeline import HOOKS, ConvertResult, convert
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.transform import Hook, ModuleContext, ModuleTransformer
+from kwik_migrate.report import Entry
 
 from .conftest import analyse_, analyse_backwards, check_invariants, project, write_files
 from .snippets import edits
@@ -1545,12 +1547,52 @@ def check_entries(first: Analysis, result: ConvertResult, second: Analysis, last
     for entry in last.entries:
         holder = entry.message.split("`")[1]
         if entry.severity == "edit" and (entry.code, holder) not in known:
-            if entry not in second.entries:
+            places = {(item.holder, item.target) for item in second.blocked if _covers(entry, item, second)}
+            if not places and entry not in second.entries:
                 assert holder in holders or holder not in first.in_event_loop, entry
                 continue
-            places = {(item.holder, item.target) for item in second.blocked if item.entry == entry}
             assert places, entry
             assert all(place in left or place[1] in holders for place in places), entry
+
+
+def check_nothing_is_forgotten(first: Analysis, second: Analysis, last: ConvertResult) -> None:
+    """
+    Assert that a second run still names each coroutine that nobody awaits, when nothing was corrected in between.
+
+    It has an entry of any code, at the function that calls it or at one that leads there. That is so where a coroutine
+    of the project or of kwik is called, but for ``handed``: it gave a coroutine before, and what gets that runs it.
+    Not found again yet is
+
+    - a function that is given to another one of the project, which calls it or runs it in a thread: ``retry(load, 1)``;
+    - one in a table, whether something calls what is in it, as ``HANDLERS[kind](1)`` does, or nothing;
+    - one that is only named, as in ``scheduler.add_job(load)``, or that an object keeps, as in ``Bus(load).fire()``;
+    - an engine that became async in ``Session(engine)`` or ``create_all(engine)``;
+    - an engine or a session that is given to a factory, or that both sides share;
+    - an async generator that something reads as a sync one, a fake in the tests, or an entry point in
+      ``pyproject.toml``;
+    - the call in a wrapper that only does something else before it gives the coroutine back.
+    """
+    callers: dict[str, list[str]] = {}
+    for caller, callees in second.facts.calls_that(lambda _: True).items():
+        for callee in callees:
+            callers.setdefault(callee, []).append(caller)
+    named = {name for entry in last.entries for name in re.findall(r"`([^`]+)`", entry.message)}
+    symbols = first.facts.symbols
+    calls = {
+        CallSite(site.module, *dataclasses.astuple(symbols.span_of(site.module, site.node)))
+        for site in first.facts.graph.code.calls
+    }
+    for item in first.blocked:
+        is_coroutine = item.target in first.to_async or first.facts.manifest.is_coroutine(item.target)
+        if item.code is not None and is_coroutine and item.site in calls and item.target != "app.others.handed":
+            assert not named.isdisjoint(nearest({item.holder: ""}, callers)), item
+
+
+def _covers(entry: Entry, item: Blocked, analysis: Analysis) -> bool:
+    """Tell whether an entry is the one of what the analysis has left; the reports make those of some codes."""
+    path = analysis.facts.symbols.index.modules[item.site.module].path
+    is_there = (entry.code, entry.path, entry.line) == (item.code, path, item.site.line)
+    return item.entry == entry or (item.entry is None and item.cause is None and is_there)
 
 
 @pytest.mark.parametrize("seed", range(SEEDS))
@@ -1576,6 +1618,7 @@ def test_a_random_project(tmp_path: Path, seed: int) -> None:
     assert last.sources == {}
     assert edits(again) == {}
     check_entries(analysis, result, again, last)
+    check_nothing_is_forgotten(analysis, again, last)
 
 
 @pytest.mark.parametrize("seed", range(SEEDS_AGAIN))

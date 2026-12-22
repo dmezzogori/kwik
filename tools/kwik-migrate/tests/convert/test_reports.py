@@ -1,14 +1,17 @@
-"""Tests for the entries of the pipeline together, on one project: no place has two of them for one cause."""
+"""The entries of the analysis and of all reports together: a cause has one, from the one whose advice works."""
 
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
+from kwik_migrate.convert import advice, contexts, findings, report_state
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
-from kwik_migrate.convert.pipeline import convert
+from kwik_migrate.convert.pipeline import ConvertResult, convert
+from kwik_migrate.report import Entry
 
-from .conftest import write_files
+from .conftest import analyse_, check_invariants, write_files
 from .snippets import HEADER, KWIK, LOAD, ROUTE
 
 EXPECTED = re.compile(r"# (CV\d{3})$")
@@ -19,6 +22,17 @@ MODELS = (
 IMPORTS = f"{HEADER}from kwik.crud import AutoCRUD, UserCtx\nfrom app.models import Book\n"
 OF_APP = "@router.get('/')\ndef route(app):\n    "
 OWN = "with Session(eng) as own:\n            own.scalar(1)\n"
+REPO = f"class Repo:\n    def load(self, key):\n        return {KWIK}\n"
+MANY = LOAD.replace("load", "many")
+READ = "def read(session: Session):\n    return session.scalar(1)\n"
+USED = f"{ROUTE}f(session, [session])\n    read(session)\n"
+SHARED = (
+    f"engine = create_engine('x')\n{ROUTE}with create_session(engine) as s:\n        s.execute(1)\n"
+    "class Holder:\n    def __init__(self):\n        self.own = "
+)
+"""An engine that async code uses, and an object that uses it as well."""
+HOLDS = "def main():\n    Holder()\n"
+"""Code of the sync side that makes such an object."""
 
 
 @dataclass(frozen=True)
@@ -28,12 +42,15 @@ class Meeting:
 
     A comment ``# CV021`` at the end of a line says that the line has an entry with that code, and no other one: that
     of the rule that wins, and not the ``left`` one. ``kept`` is code of a module that stays sync, and has the names of
-    the other one.
+    the other one. The entries of one that ``is_lost`` are not there in a second run, when nobody corrected anything:
+    a function is only given away, an engine became async in code that stays sync, or a coroutine that was one before
+    goes out of sight.
     """
 
     left: str
     source: str
     kept: str = ""
+    is_lost: bool = False
 
 
 MEETINGS = [
@@ -107,29 +124,122 @@ MEETINGS = [
     Meeting("CV036", f"{OF_APP}event.remove(app.state.SessionLocal, 'after_commit', made)  # CV072\n"),
     # In a function that stays sync, whose entry says what to do.
     Meeting("CV036", "class H(Hook):\n    def emit(self, app):  # CV021\n        app.state.SessionLocal().scalar(1)\n"),
+    # -- calls that are not resolved, and places that cannot await
+    Meeting("CV011", f"{REPO}def f(x):\n    return Depends(lambda: x.load(1))  # CV010\n"),
+    Meeting("CV010", f"{REPO}def f(x):\n    return Depends(x.load)  # CV011\n"),
+    Meeting("CV011", f"{LOAD}def f():\n    return Depends(\n        lambda: load()  # CV030\n    )\n"),
+    Meeting("CV010", f"{READ}def f(s: Session, x):\n    x.add(partial(read, s))  # CV011\n{USED}", is_lost=True),
+    # Nothing else calls the function, which stays sync.
+    Meeting("CV010", f"{READ.replace(':\n', ':  # CV021\n', 1)}{ROUTE}made().add(partial(read, session))\n"),
+    Meeting("CV010", f"{READ}def f(s: Session, x):\n    p = partial(read)\n    p(s)  # CV022\n{USED}"),
+    Meeting("CV010", f"{MANY}ALL = [many]  # CV022\ndef f():\n    many = ALL[0]\n    many()\n"),
+    Meeting("CV010", f"{READ}def f(s, x):\n    x[0].commit()  # CV022\n{USED}"),
+    Meeting("CV010", f"{LOAD}def f():\n    return made(lambda: load())  # CV030\n"),
+    Meeting(
+        "CV010",
+        "from sqlalchemy.orm import object_session\nasync def f(x):\n    object_session(x).commit()  # CV035\n",
+    ),
+    # A coroutine that was one before, and goes out of sight.
+    Meeting(
+        "CV010",
+        f"async def notify():\n    await asyncio.sleep(0)\ndef f():\n    {KWIK}\n    x = made(notify())  # CV011\n",
+        is_lost=True,
+    ),
+    # The thread is replaced when the object is known.
+    Meeting("CV010", f"{REPO}async def f(x: Repo):\n    await asyncio.to_thread(x.load, 1)\n"),
+    Meeting("CV010", f"{REPO}async def f(x):\n    await asyncio.to_thread(x.load, 1)  # CV010\n"),
+    # A session that is certainly a sync one, also in a container.
+    Meeting("CV010", "old = Session(eng)\nasync def f():\n    for s in (old, old):\n        s.commit()\n"),
+    Meeting("CV010", "old = Session(eng)\nasync def f():\n    d = {'a': old}\n    d['a'].commit()\n"),
+    # Two entries for an engine and what is made of it.
+    Meeting("CV030", f"{SHARED}create_session(engine)  # CV030\n", kept=HOLDS, is_lost=True),
+    Meeting("CV030", f"{SHARED}engine  # CV030\n", kept=HOLDS, is_lost=True),
+    # -- beside the state of sessions
+    Meeting("CV010", "async def f(app):\n    s = app.state.SessionLocal()  # CV036\n    s.commit()\n    s.close()\n"),
+    Meeting("CV010", "async def f(app):\n    s = app.state.SessionLocal()  # CV036\n    made(partial(s.commit))\n"),
+    Meeting("CV030", f"def f(session: Session):\n    {KWIK}\n    return lambda: session.query(1).all()  # CV039\n"),
+    Meeting("CV030", f"{ROUTE}return any(session.query(one).first() for one in 'ab')  # CV039\n"),
+    Meeting(
+        "CV021",
+        (
+            f"{LOAD}class C:\n    def __init__(self, session: Session):\n        session.scalar(1)\n"
+            "        load()  # CV030\n"
+        ),
+    ),
+    # -- beside a transaction that is held: its entry says that what ends it is awaited, wherever that is
+    Meeting(
+        "CV010",
+        f"{ROUTE}made.t = session.begin()  # CV032\n    made.t.commit()\n    made.t.rollback()\n",
+    ),
+    Meeting(
+        "CV010",
+        (
+            "from sqlalchemy.ext.asyncio import AsyncSession\nasync def f(session: AsyncSession, x):\n"
+            "    x.t = await session.begin()  # CV032\n    x.t.commit()\n"
+        ),
+    ),
+    Meeting(
+        "CV030",
+        (
+            f"{ROUTE}with Unit(session):\n        pass\nclass Unit:\n    def __init__(self, session: Session):\n"
+            "        self.session = session\n    def __enter__(self):\n"
+            "        self.t = self.session.begin()  # CV032\n"
+            "    def __exit__(self, *_):\n        self.t.commit()\n"
+        ),
+    ),
+    # One that the analysis has begun with ``await`` if it could.
+    Meeting(
+        "CV032",
+        (
+            f"{ROUTE}made(Unit(session))\nclass Unit:\n    def __init__(self, session: Session):\n"
+            "        session.begin_nested()  # CV030\n"
+        ),
+    ),
+    # -- blocking calls
+    Meeting(
+        "CV010",
+        (
+            f"import requests\ndef load():\n    requests.get(1)  # CV070\n    return {KWIK}\n"
+            "async def f():\n    await asyncio.to_thread(load)\n"
+        ),
+    ),
+    Meeting("CV070", "import requests\n@event.listens_for(Session, 'x')\ndef on(s):  # CV071\n    requests.get(1)\n"),
+    Meeting(
+        "CV021",
+        (
+            "import requests\n@event.listens_for(Session, 'x')\ndef on(s: Session):  # CV071\n"
+            "    s.scalar(1)\n    requests.get(1)\n"
+        ),
+    ),
 ]
 ALONE = (
-    f"{ROUTE}made(session.get(Book, 1).shelf)  # CV045\n"
+    f"{REPO}{LOAD}{ROUTE}made(session.get(Book, 1).shelf)  # CV045\n"
     "def use(app, session: Session):  # CV021\n    made(app.state.SessionLocal)  # CV036\n    session.scalar(1)\n"
     f"{OF_APP}made(app.state.SessionLocal.begin())  # CV036\n"
+    "def f(x):\n    x.load(1)  # CV010\n    made(Depends(lambda: 1))  # CV011\n    made(lambda: load())  # CV030\n"
+    "import requests\nasync def g():\n    requests.get(1)  # CV070\n"
+    f"{ROUTE}print(session.begin())  # CV032\n"
 )
 """Code with each entry that is left elsewhere."""
 
 
-@pytest.fixture(scope="module")
-def found(tmp_path_factory: pytest.TempPathFactory) -> dict[str, list[tuple[int, str]]]:
-    """Return the lines and codes of the entries of each module of the project with all these pieces of code."""
-    root = tmp_path_factory.mktemp("reports")
+def converted(root: Path, meetings: list[Meeting]) -> ConvertResult:
+    """Convert a project with a module, and one that stays sync, for each of ``meetings``, and with ``ALONE``."""
     sources = {"models": MODELS, "alone": IMPORTS + ALONE}
-    for number, one in enumerate(MEETINGS):
+    for number, one in enumerate(meetings):
         sources[f"p{number}"] = IMPORTS + one.source
         sources[f"kept{number}"] = f"{IMPORTS}{one.kept}from app.p{number} import *\n"
-    keep_sync = ", ".join(f'"app.kept{number}"' for number in range(len(MEETINGS)))
-    files = {f"src/app/{name}.py": source for name, source in sources.items()}
-    write_files(root, files | {"pyproject.toml": f"[tool.kwik-migrate]\nkeep_sync = [{keep_sync}]\n"})
-    found: dict[str, list[tuple[int, str]]] = {name: [] for name in sources}
-    for entry in convert(root, Config.load(root), Manifest.load()).entries:
-        found[entry.path.stem].append((entry.line, entry.code))
+    keep_sync = ", ".join(f'"app.kept{number}"' for number in range(len(meetings)))
+    settings = {"pyproject.toml": f"[tool.kwik-migrate]\nkeep_sync = [{keep_sync}]\n"}
+    write_files(root, settings | {f"src/app/{name}.py": source for name, source in sources.items()})
+    return convert(root, Config.load(root), Manifest.load())
+
+
+def places(result: ConvertResult) -> dict[str, list[tuple[int, str]]]:
+    """Return the lines and codes of the entries of each module that has some."""
+    found: dict[str, list[tuple[int, str]]] = {}
+    for entry in result.entries:
+        found.setdefault(entry.path.stem, []).append((entry.line, entry.code))
     return found
 
 
@@ -139,16 +249,93 @@ def announced(source: str) -> list[tuple[int, str]]:
     return [(number, match[1]) for number, line in lines if (match := EXPECTED.search(line))]
 
 
-@pytest.mark.parametrize("number", range(len(MEETINGS)))
-def test_one_entry_for_one_cause(found: dict[str, list[tuple[int, str]]], number: int) -> None:
-    """The analysis wins over a report, and what is certain over what has to be checked."""
-    one = MEETINGS[number]
-    assert found[f"p{number}"] == announced(one.source)
-    assert found[f"kept{number}"] == announced(one.kept)
-    assert one.left in {code for _, code in found["alone"]}
+def expected(meetings: list[Meeting]) -> dict[str, list[tuple[int, str]]]:
+    """Return what the modules of a project announce."""
+    found = {"alone": announced(ALONE)}
+    for number, one in enumerate(meetings):
+        found |= {f"p{number}": announced(one.source), f"kept{number}": announced(one.kept)}
+    return {name: lines for name, lines in found.items() if lines}
 
 
-def test_entries_that_meet_no_other(found: dict[str, list[tuple[int, str]]]) -> None:
-    """The same rules give their entry where nothing else has one."""
-    assert found["alone"] == announced(ALONE)
-    assert found["models"] == []
+@pytest.mark.parametrize("one", MEETINGS)
+def test_one_entry_for_one_cause(tmp_path: Path, one: Meeting) -> None:
+    """The one speaks whose advice works: the analysis, or what is certain and not what has to be checked."""
+    assert places(converted(tmp_path, [one])) == expected([one])
+    assert one.left in {code for _, code in announced(ALONE)}
+
+
+def test_all_entries_of_a_project(tmp_path: Path) -> None:
+    """What is said of a module does not depend on the others, and all of it comes in the order of the source."""
+    result = converted(tmp_path, MEETINGS)
+    assert places(result) == expected(MEETINGS)
+    assert result.entries == sorted(result.entries)
+
+
+def entries_of(root: Path, source: str) -> list[Entry]:
+    """Return the entries of a module whose ``Holder`` code of the sync side makes."""
+    return [entry for entry in converted(root, [Meeting("", source, HOLDS)]).entries if entry.path.stem == "p0"]
+
+
+@pytest.mark.parametrize(
+    ("uses", "count"),
+    [
+        ("engine", 1),
+        ("create_session(engine)", 1),
+        ("Session(engine)", 1),
+        ("sqlalchemy.inspect(engine)", 1),
+        ("engine.connect()", 1),
+        ("lambda: engine.dispose()", 1),
+        ("create_session(engine).scalar(1)", 1),
+        # The first entry is about the engine, also for what only names it; what cannot stay as it is has its own.
+        ("create_session(engine)\n        self.raw = engine", 1),
+        ("create_session(engine)\n        engine.dispose()", 2),
+        ("engine\n        self.of = create_session(engine)\n        sqlalchemy.inspect(engine)", 3),
+        ("engine\n        made(lambda: engine.dispose())", 2),
+        ("engine.connect()\n        self.own.execute(1)", 2),
+        ("engine\n        self.of = create_session(self.own)", 2),
+    ],
+)
+def test_what_to_do_about_a_shared_engine(tmp_path: Path, uses: str, count: int) -> None:
+    """Nothing can be awaited there, and with an engine of its own the code is right as it is."""
+    entries = entries_of(tmp_path / "a", f"{SHARED}{uses}\n")
+    assert [(entry.code, entry.fix) for entry in entries] == [("CV030", findings.OWN_SYNC)] * count
+    assert len({entry.line for entry in entries}) == count
+    check_invariants(analyse_(tmp_path / "a"))
+    own = re.sub(r"\bengine\b", "own", uses)
+    # What is left says that a function which stays sync with a sync session is right.
+    left = entries_of(tmp_path / "b", f"own = create_engine('y')\n{SHARED}{own}\n")
+    assert {(entry.code, entry.fix) for entry in left} <= {("CV021", report_state.NOTHING_TO_DO)}
+
+
+def test_functions_that_get_a_shared_engine(tmp_path: Path) -> None:
+    """A coroutine stays one with another engine, and is a second thing to correct; a function that is sync is not."""
+    call = f"{SHARED}crud_users.get(entity_id=1, context=made(engine))\n"
+    fixes = {entry.fix for entry in entries_of(tmp_path / "a", call)}
+    assert fixes == {findings.OWN_SYNC, advice.FIXES[contexts.SPECIAL_METHOD]}
+    sync = f"def sync(e):\n    return {KWIK}\n{SHARED}sync(engine)\n        sync(engine)\n"
+    [of_sync, *entries] = entries_of(tmp_path / "b", sync)
+    assert (of_sync.code, [entry.fix for entry in entries]) == ("CV022", [findings.OWN_SYNC] * 2)
+    corrected = f"own = create_engine('y')\n{sync.replace('sync(engine)', 'sync(own)')}"
+    assert [entry.code for entry in entries_of(tmp_path / "c", corrected)] == ["CV022"]
+
+
+def test_object_of_both_sides_with_a_shared_engine(tmp_path: Path) -> None:
+    """The factory whose session both use has an entry that says so, and what else is done with the engine has one."""
+    made = f"{SHARED}create_session(engine)\n        engine.dispose()\n"
+    source = made.replace("s.execute(1)", "Holder().own.execute(1)")
+    fixes = [(entry.code, entry.fix) for entry in entries_of(tmp_path, source)]
+    assert fixes == [("CV020", findings.SPLIT_FACTORY), ("CV030", findings.OWN_SYNC)]
+    check_invariants(analyse_(tmp_path))
+
+
+def test_entries_of_a_second_run(tmp_path: Path) -> None:
+    """A project that nobody has corrected has entries in the same modules when it is converted again."""
+    first = converted(tmp_path, MEETINGS)
+    for path, source in first.sources.items():
+        path.write_text(source, encoding="utf-8")
+    second = convert(tmp_path, Config.load(tmp_path), Manifest.load())
+    assert second.sources == {}
+    lost = {f"p{number}" for number, one in enumerate(MEETINGS) if one.is_lost}
+    assert places(first).keys() - places(second).keys() == lost
+    lines = [(entry.path, entry.line) for entry in second.entries]
+    assert len(lines) == len(set(lines))
