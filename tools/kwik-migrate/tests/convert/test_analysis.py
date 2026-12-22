@@ -426,6 +426,7 @@ def test_a_test_is_no_reason_to_split(tmp_path: Path, body: str) -> None:
             "K(session).x",
             True,
         ),
+        ("def helper(session: Session):\n    return list(map(read, [session]))\n", "helper(session)", True),
         # Code that makes its own session has none of the test.
         ("from app.kept import report\n", "report()", False),
         (

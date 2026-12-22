@@ -113,11 +113,11 @@ class Facts:
         self.outside = self.apart | self.kept.keys()
         """Those, and the sync roots: none of them counts as run in the event loop."""
         self.loop_starts = sorted((roots.async_roots.keys() | self.split_tasks) - self.outside)
-        self.leads_to = self._called(self.in_loop)
+        self.leads_to = self.calls_that(self.in_loop)
         """What each function calls that runs in the event loop, or in a thread it waits for, when it does."""
-        self.leads_directly_to = self._called(lambda _: True, with_threads=False)
+        self.leads_directly_to = self.calls_that(lambda _: True, with_threads=False)
         """What each function calls in its own thread, whatever it passes."""
-        self.called = self._called(lambda edge: edge.caller not in with_sync_session or self.passes_parameter(edge))
+        self.called = self.calls_that(lambda edge: edge.caller not in with_sync_session or self.passes_parameter(edge))
         """What each function calls, in whatever way; what SQLAlchemy calls only counts with the session it is given."""
         self.pinned, self.failing, self.shares = self._sync_side(with_sync_session)
 
@@ -188,7 +188,9 @@ class Facts:
             return False
         return isinstance(edge.node, libcst.Call) and any(_starts_from(node, own) for node in given_to(edge.node))
 
-    def _called(self, follow: Callable[[CallEdge], bool], *, with_threads: bool = True) -> dict[str, tuple[str, ...]]:
+    def calls_that(
+        self, follow: Callable[[CallEdge], bool], *, with_threads: bool = True
+    ) -> dict[str, tuple[str, ...]]:
         """
         Return what each function may run: what it calls, what it gives to a function that calls it, and overrides.
 
@@ -211,7 +213,7 @@ class Facts:
     def _reaching(self) -> frozenset[str]:
         """Return the functions that lead to the use of a coroutine if everything that can be converted is."""
         callers: dict[str, list[str]] = {}
-        for caller, callees in self._called(lambda edge: edge.kind != "run_sync").items():
+        for caller, callees in self.calls_that(lambda edge: edge.kind != "run_sync").items():
             for callee in callees:
                 callers.setdefault(callee, []).append(caller)
         found: set[str] = set()

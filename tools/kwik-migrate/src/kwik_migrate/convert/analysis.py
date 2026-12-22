@@ -601,20 +601,20 @@ class _Outcome:
         When other async code does so too, that code is reported instead. A function that makes its own session, or
         gets one that stays sync, has none of the test.
         """
-        facts, graph = self.facts, self.facts.graph
+        facts = self.facts
         left = {
             name: name
             for name in facts.session_needs
             if facts.uses_given_session(name) and name in facts.pinned and name not in self.async_labels
         }
         callers: dict[str, set[str]] = {}
-        for edge in graph.edges:
-            passed = facts.uses.passes.get(edge.node, frozenset())
-            if facts.in_loop(edge) and passed.isdisjoint(self.final.failed):
-                callers.setdefault(edge.callee, set()).add(edge.caller)
-        for method, others in graph.overrides.items():
-            for other in others:
-                callers.setdefault(other, set()).add(method)
+        for caller, callees in facts.calls_that(
+            lambda edge: (
+                facts.in_loop(edge) and facts.uses.passes.get(edge.node, frozenset()).isdisjoint(self.final.failed)
+            )
+        ).items():
+            for callee in callees:
+                callers.setdefault(callee, set()).add(caller)
         own = {name for name in facts.kept if not _takes_session(facts.symbols.functions[name])}
         reached = nearest(left, {name: sorted(found) for name, found in callers.items()}, without=facts.apart | own)
         for name, target in reached.items():
