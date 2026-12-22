@@ -214,6 +214,8 @@ class CoreRewrites(Hook):
         factory = self.context.analysis.factory_sites.get(self.context.at(node), "")
         if new := names.ASYNC_FACTORIES.get(factory):
             func = without_subscript(node.func)
+            if self.context.symbols.resolve(func, self.context.scope) == names.PARTIAL:
+                func = node.args[0].value
             self._edits[func] = self._replacing(func, new, self.context.scope)
 
     def leave_Call(self, original: libcst.Call, updated: libcst.Call) -> libcst.BaseExpression:

@@ -377,6 +377,8 @@ class Origins:
                 return self._attribute(expression, scope, given)
             case libcst.Call():
                 return self._call(expression, scope, given)
+            case libcst.Lambda(body=body) if (made := _factory_of(self._value(body, scope, given))) is not None:
+                return made
             case _:
                 return self._of_containers(expression, scope, given) or derive(
                     self._values(_parts(expression), scope, given)
@@ -438,8 +440,10 @@ class Origins:
         return value
 
     def _collected(self, call: libcst.Call, callee: str, scope: Scope, given: Given) -> Value | None:
-        """Return what a function of Python makes of the items of others, or the first of them; else None."""
+        """Return what a function of Python gives back, or makes of the items of others; else None."""
         args = [arg for arg in call.args if arg.keyword is None]
+        if (same := self._given_back(call, callee, scope, given)) is not None:
+            return same
         if callee in FIRST_ITEM and call.args:
             value = self._value(call.args[0].value, scope, given)
             return value if value.item is None else value.item
@@ -481,7 +485,16 @@ class Origins:
         """Return what is known of a variable, function or class of a module or class."""
         if bindings := self._symbols.variable_bindings(name):
             return self._solve(("variable", name), lambda: unite(self._binding(binding, ()) for binding in bindings))
-        return derive([self._results(name)])
+        return self._function(name)
+
+    def _function(self, name: str) -> Value:
+        """Return what is known of a function or class that is a value: a function that gives a session makes them."""
+        found = self._results(name)
+        is_plain = not any(
+            raw.is_generator or raw.node.asynchronous or raw.node.decorators
+            for raw in self._symbols.definitions_of(name, rebound=True)
+        )
+        return (_factory_of(found) if is_plain else None) or derive([found])
 
     def _binding(self, binding: Binding, given: Given) -> Value:  # noqa: PLR0911
         match binding:
@@ -502,7 +515,7 @@ class Origins:
             case Derived():
                 return self._taken(binding, given)
             case Defined(name=name):
-                return derive([self._results(name)])
+                return self._function(name)
             case _:
                 return PLAIN
 
@@ -745,6 +758,27 @@ class Origins:
         return self._by_kind(call, scope, given) or self._declared(
             derive(self._values(_parts(call), scope, given)), type_
         )
+
+    def _given_back(self, call: libcst.Call, callee: str, scope: Scope, given: Given) -> Value | None:
+        """Return what a function of Python gives that gives back what it gets, or a part of it; else None."""
+        args = [arg.value for arg in call.args]
+        is_enter = isinstance(call.func, libcst.Attribute) and call.func.attr.value == names.ENTER_CONTEXT
+        match args:
+            case [type_, value] if callee == names.CAST:
+                cls = self._followed(self._symbols.annotated_type(type_, scope))
+                return self._with_items(self._declared(self._value(value, scope, given), cls), type_, scope)
+            case [value] if callee == names.NULL_CONTEXT:
+                return self._value(value, scope, given)
+            case [value] if is_enter and callee not in self._symbols.functions:
+                return self._entered(value, scope, given, is_async=False)
+            case [factory, *_] if callee == names.PARTIAL:
+                name = self._symbols.resolve(factory, scope) or ""
+                kind = names.FACTORY_RESULTS.get(name)
+                if kind not in names.MAKERS:
+                    return None
+                made = ASYNC if self._is_async(kind) else self._made(call, name, call.args[1:], scope, given)
+                return made.of_kind(names.SESSIONMAKER)
+        return None
 
     def _by_kind(self, call: libcst.Call, scope: Scope, given: Given) -> Value | None:
         """Return the session of a session factory, or connection of an engine, that only its origin shows to be one."""
@@ -1109,6 +1143,11 @@ class Origins:
 
     def _entered(self, context: libcst.BaseExpression, scope: Scope, given: Given, *, is_async: bool) -> Value:
         """Return what ``target`` is in ``with context as target``, or in ``async with``."""
+        match context:
+            case libcst.Call(func=func, args=[libcst.Arg(value=value)]) if (
+                self._symbols.resolve(func, scope) in names.GIVE_THEIR_ARGUMENT
+            ):
+                context = value
         if not isinstance(context, libcst.Call):
             return self._value(context, scope, given)
         func = context.func
@@ -1153,6 +1192,15 @@ class _Construction:
 def _with_self(function: RawFunction, instance: Value) -> Given:
     name = function.scope.self_name
     return () if name is None or function.scope.receiver != "instance" else ((name, instance),)
+
+
+def _factory_of(value: Value) -> Value | None:
+    """Return the factory of a session that a function gives, None when it gives something else."""
+    if value == NONE:
+        return value  # nothing is known of what it gives yet
+    if value.kind != names.SESSION:
+        return None
+    return Value(value.state, conditions=value.conditions).of_kind(names.SESSIONMAKER)
 
 
 def _parts(node: libcst.CSTNode) -> Iterator[libcst.BaseExpression]:

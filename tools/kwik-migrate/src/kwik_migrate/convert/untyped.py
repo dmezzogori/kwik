@@ -17,6 +17,7 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, method_of, resolve_call
+from kwik_migrate.convert.sync_objects import SyncNeed, sync_need
 from kwik_migrate.convert.uses import CallSite, call_in_thread, handed_to, is_mixed
 from kwik_migrate.convert.values import ASYNC, PLAIN, State, pack
 from kwik_migrate.convert.values import Site as FactorySite
@@ -45,13 +46,15 @@ class UntypedUse:
     """
     A method of an async object that is called, or an async object that ``with`` enters, where no type shows it.
 
-    With ``is_mixed``, one source of the object is certainly sync, and others become async.
+    With ``is_mixed``, one source of the object is certainly sync, and others become async. ``need`` says what a call
+    of a library needs a sync object for, when it is one that gets the async one.
     """
 
     site: CallSite
     code: Site[libcst.BaseExpression]
     target: str
     is_mixed: bool
+    need: SyncNeed | None = None
 
 
 def awaitable_name(method: str, kind: str | None, symbols: SymbolIndex, *, is_entered: bool) -> str | None:
@@ -152,6 +155,8 @@ class UntypedReader:
             self._entered.setdefault(item.scope, []).append(item)
         self._known = {(use.code.node, use.form) for use in uses.uses}
         self._settled = graph.code.awaited
+        self._statements = graph.code.statements
+        self._needs: dict[libcst.Call, SyncNeed | None] = {}
         self._factories = {factory.code.node: site for site, factory in uses.factories.items() if site not in rewritten}
         self.stale: set[CallSite] = set()
         """The factories that are not rewritten and make something of an async object, among those in what is read."""
@@ -235,7 +240,7 @@ class UntypedReader:
             return PLAIN
         return replace(value, conditions=frozenset(), given=inner or None, item=item)
 
-    def _uses_in(self, scope: Scope, given: Given) -> Iterator[UntypedUse]:  # noqa: C901
+    def _uses_in(self, scope: Scope, given: Given) -> Iterator[UntypedUse]:  # noqa: C901, PLR0912
         for site in self._calls.get(scope, ()):
             # A call of a factory is replaced, so what kwik does in its own is of no matter.
             if site.node in self._factories and scope.name not in names.FACTORY_RESULTS:
@@ -243,7 +248,10 @@ class UntypedReader:
                 if any(self._bare(value, scope).state == State.ASYNC for value in values):
                     self.stale.add(self._factories[site.node])
             func = site.node.func
-            if not isinstance(func, libcst.Attribute) or (site.node, "await") in self._known:
+            if (site.node, "await") in self._known:
+                continue
+            yield from self._needs_in(site, scope, given)
+            if not isinstance(func, libcst.Attribute):
                 continue
             if (site.node, "enter") in self._known or site.node in self._settled:
                 continue
@@ -251,6 +259,8 @@ class UntypedReader:
             is_entered = any(item.node is site.node for item in self._entered.get(scope, ()))
             if (holder.state == State.ASYNC or is_mixed(holder)) and self._is_unproven(site):
                 target = awaitable_name(func.attr.value, holder.kind, self._symbols, is_entered=is_entered)
+                if target is None and site.node in self._statements:  # a transaction that is begun and dropped
+                    target = awaitable_name(func.attr.value, holder.kind, self._symbols, is_entered=True)
                 if target is not None:
                     yield UntypedUse(self._at(site), site, target, is_mixed(holder))
         for item in self._entered.get(scope, ()):
@@ -263,6 +273,17 @@ class UntypedReader:
             if (value.state == State.ASYNC or is_mixed(value)) and value.kind in ENTERED:
                 target = (value.kind or "").rpartition(".")[2]
                 yield UntypedUse(self._at(item), item, target, is_mixed(value))
+
+    def _needs_in(self, site: Site[libcst.Call], scope: Scope, given: Given) -> Iterator[UntypedUse]:
+        """Yield a call that needs a sync engine, connection or session, when it gets an async one."""
+        if site.node not in self._needs:
+            self._needs[site.node] = sync_need(site.node, scope, self._symbols)
+        # A call of a factory is replaced, so what kwik does in its own is of no matter.
+        need = None if scope.name in {**names.FACTORY_RESULTS, **names.SESSION_CONTEXTS} else self._needs[site.node]
+        values = [self._value(node, scope, given) for node in need.given] if need is not None else []
+        found = [value for value in values if value.state == State.ASYNC or is_mixed(value)]
+        if need is not None and found:
+            yield UntypedUse(self._at(site), site, need.target, any(map(is_mixed, found)), need)
 
     def _value(self, node: libcst.BaseExpression, scope: Scope, given: Given) -> Value:
         return self._bare(self._symbols.origins.value_for(node, scope, given), scope)

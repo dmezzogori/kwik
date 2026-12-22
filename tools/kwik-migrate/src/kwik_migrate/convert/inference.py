@@ -1624,7 +1624,7 @@ class Inference:
 
     # Annotations.
 
-    def _annotated(  # noqa: PLR0911
+    def _annotated(  # noqa: C901, PLR0911
         self, node: libcst.BaseExpression, scope: Scope, *, follow: bool = True
     ) -> str | None:
         """Return the class an annotation names, ``NOTHING`` for None; without ``follow``, aliases are not replaced."""
@@ -1645,6 +1645,10 @@ class Inference:
                     return self._union([self._annotated(argument, scope, follow=follow) for argument in arguments])
                 if form == names.MAPPED:
                     return None  # what the class gives; only an instance gives the value
+                if form in names.CALLABLES and arguments and not is_none(arguments[-1]):
+                    made = self._annotated(arguments[-1], scope)
+                    if made == NOTHING or made in names.MAKERS:
+                        return names.MAKERS.get(made or "", made)
                 class_ = self._named_class(value, scope, follow=True)
                 if not class_:
                     return class_

@@ -1,0 +1,275 @@
+"""Tests for sessions that come through a function of the library, a lambda or a parameter that makes them."""
+
+from pathlib import Path
+
+import pytest
+from kwik_migrate.convert.analysis import Analysis
+
+from .snippets import (
+    ROUTE,
+    blocked,
+    codes,
+    converted_sources,
+    names,
+    source_analysis,
+)
+
+IMPORTS = (
+    "from collections.abc import Callable\nfrom contextlib import (\n"
+    "    AbstractContextManager, ExitStack, closing, nullcontext\n)\nfrom dataclasses import dataclass\n"
+    "from typing import cast\nfrom kwik import bridge\nfrom sqlalchemy import Engine\n"
+    "from sqlalchemy.orm import sessionmaker\nengine = create_engine(1)\n"
+)
+USED = f"{ROUTE}return create_session(engine).scalar(1)\n"
+"""It makes ``engine`` an async one, whatever the code that comes after it does."""
+
+
+def converted(analysis: Analysis) -> str:
+    """Return the new source of the module ``app.m``."""
+    [source] = [text for path, text in converted_sources(analysis).items() if path.name == "m.py"]
+    return source
+
+
+# -- what gives back a session that it gets --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("body", "lines"),
+    [
+        ("s = cast(Session, session)\n    s.commit()\n", ["await s.commit()"]),
+        ("cast('Session', session).commit()\n", ["await cast(", ".commit()"]),
+        ("s = cast(Session, ctx.state)\n    s.commit()\n", ["await s.commit()"]),
+        (
+            "with nullcontext(session) as s:\n        s.commit()\n",
+            ["    with nullcontext(session)", "await s.commit()"],
+        ),
+        (
+            "with (nullcontext(session) if ctx else create_session(engine)) as s:\n        s.commit()\n",
+            ["async with (nullcontext(session) if ctx else create_async_session(engine))", "await s.commit()"],
+        ),
+        (
+            "cm = nullcontext(session) if ctx else create_session(engine)\n    with cm as s:\n        s.commit()\n",
+            ["async with cm as s", "await s.commit()"],
+        ),
+        (
+            "with closing(create_session(engine)) as s:\n        s.commit()\n",
+            ["    with closing(create_async_session(engine))", "await s.commit()"],
+        ),
+        ("x, y = session, 1\n    x.commit()\n", ["await x.commit()"]),
+    ],
+)
+def test_what_gives_back_a_session(tmp_path: Path, body: str, lines: list[str]) -> None:
+    """A cast, an empty context manager and one that closes the session give the session itself."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{ROUTE}{body}")
+    assert names(a) == {"route"}
+    source = converted(a)
+    assert [line for line in lines if line not in source] == []
+    assert codes(a) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["s = cast(Session, Session(eng))\n    s.commit()\n", "with nullcontext(Session(eng)) as s:\n        s.commit()\n"],
+)
+def test_what_gives_back_a_sync_session(tmp_path: Path, body: str) -> None:
+    """A session that stays sync does so."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{ROUTE}{body}")
+    assert (a.to_async, a.blocked) == (frozenset(), ())
+
+
+# -- functions that make a session -----------------------------------------------------------------------------
+
+WRITER = (
+    "class Writer:\n    def __init__(self, make: Callable[[], Session]):\n        self._make = make\n"
+    "    def write(self):\n        with self._make() as s:\n            s.commit()\n"
+)
+RECORD = f"@dataclass\nclass Writer:\n    _make: Callable[[], Session]\n{WRITER.partition('= make\n')[2]}"
+OPENED = "def opened():\n    return create_session(engine)\n"
+WRITES = f"{ROUTE}Writer({{}}).write()\n"
+
+
+@pytest.mark.parametrize("cls", [WRITER, RECORD, WRITER.replace("[Callable", "['Callable")])
+@pytest.mark.parametrize(
+    ("given", "before"),
+    [
+        ("create_session_factory(engine)", ""),
+        ("make", "make = create_session_factory(engine)\n"),
+        ("opened", OPENED),
+        ("lambda: create_session(engine)", ""),
+        ("partial(create_session, engine)", ""),
+    ],
+)
+def test_a_parameter_that_makes_sessions(tmp_path: Path, cls: str, given: str, before: str) -> None:
+    """What the annotation says that it gives is async, as with a session factory."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{before}{cls}{WRITES.format(given)}")
+    source = converted(a)
+    assert names(a) == {"Writer.write", "route"}
+    assert "async with self._make() as s:\n            await s.commit()" in source
+    assert "make: Callable[[], AsyncSession]" in source
+    assert "create_session(" not in source
+    assert codes(a) == []
+
+
+@pytest.mark.parametrize("given", ["sessionmaker(eng)", "lambda: Session(eng)", "old"])
+def test_a_parameter_that_makes_sync_sessions(tmp_path: Path, given: str) -> None:
+    """The class is as it was when all that it gets makes a sync session."""
+    old = "def old():\n    return Session(eng)\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{old}{WRITER}{USED}{WRITES.format(given).replace('def route', 'def two')}")
+    assert names(a) == {"route"}
+    assert (blocked(a), a.retyped_functions.keys()) == ([], {"app.m.route", "app.m.two"})
+
+
+@pytest.mark.parametrize(
+    "made",
+    [
+        "make = lambda: create_session(engine)\n",
+        "make = partial(create_session, engine)\n",
+        "make = partial(create_session, bind=engine)\n",
+        "MAKERS = {'a': lambda: create_session(engine)}\nmake = MAKERS['a']\n",
+    ],
+)
+def test_a_variable_that_makes_sessions(tmp_path: Path, made: str) -> None:
+    """Its factory is rewritten, and what it gives is entered and awaited."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{made}{ROUTE}with make() as s:\n        s.commit()\n")
+    source = converted(a)
+    assert "async with make() as s:\n        await s.commit()" in source
+    assert "create_async_session" in source
+    assert "create_session(" not in source
+    assert "partial(create_session," not in source
+    assert codes(a) == []
+
+
+def test_a_variable_with_an_async_factory(tmp_path: Path) -> None:
+    """The session of ``partial`` is async when its factory is."""
+    made = "from kwik.database import create_async_session\nmake = partial(create_async_session, engine)\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{made}{ROUTE}with make() as s:\n        s.commit()\n")
+    assert "async with make() as s:\n        await s.commit()" in converted(a)
+
+
+@pytest.mark.parametrize(
+    ("factory", "target"),
+    [("create_session_factory", "create_session_factory"), ("Session", "Session"), ("sessionmaker", "sessionmaker")],
+)
+def test_partial_with_a_factory_that_is_not_followed(tmp_path: Path, factory: str, target: str) -> None:
+    """It would make a sync object of an engine that is async: one finding where it is made."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{USED}make = partial({factory}, engine)\n")
+    [item] = a.blocked
+    assert (item.code, item.target, item.holder, item.cause) == ("CV030", target, "app.m", None)
+
+
+def test_a_session_that_an_exit_stack_enters(tmp_path: Path) -> None:
+    """Only the stack has to change, and its session is awaited."""
+    body = "with ExitStack() as stack:\n        s = stack.enter_context(create_session(engine))\n        s.commit()\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{ROUTE}{body}")
+    assert "await s.commit()" in converted(a)
+    [item] = a.blocked
+    assert (item.code, item.target) == ("CV030", "enter_context")
+    assert item.fix is not None
+    assert "enter_async_context" in item.fix
+
+
+# -- context managers and the bridge ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("annotation", ["AbstractContextManager[Session]", "'AbstractContextManager[Session]'"])
+def test_a_session_that_is_annotated_as_a_context_manager(tmp_path: Path, annotation: str) -> None:
+    """It is entered as an async one, since that is what the function gives."""
+    work = f"def work() -> {annotation}:\n    return create_session(engine)\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{work}{ROUTE}with work() as s:\n        s.commit()\n")
+    assert "async with work() as s:\n        await s.commit()" in converted(a)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "s: Session = bridge.session()\n    s.flush()\n",
+        "s = bridge.session()\n    s.flush()\n",
+        "with bridge.session() as s:\n        s.flush()\n",
+    ],
+)
+def test_the_session_of_the_bridge(tmp_path: Path, body: str) -> None:
+    """It is the sync view of a session, in whatever code asks for it."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{ROUTE}{body}    return session.scalar(1)\n")
+    source = converted(a)
+    assert body in source
+    assert codes(a) == []
+
+
+# -- sync objects that a helper needs --------------------------------------------------------------------------
+
+BASE = "from sqlalchemy.orm import DeclarativeBase\nclass Base(DeclarativeBase): ...\nclass Book(Base): ...\n"
+GOES = "create_session(engine).scalar(1)\n"
+
+
+@pytest.mark.parametrize(
+    ("helper", "use", "line"),
+    [
+        ("def reset(e: Engine):\n    Base.metadata.create_all(e)\n", "reset(engine)", "Base.metadata.create_all(e)"),
+        ("def reset(e):\n    Base.metadata.drop_all(bind=e)\n", "reset(engine)", "Base.metadata.drop_all(bind=e)"),
+        ("def reset(e):\n    Book.__table__.create(e)\n", "reset(engine)", "Book.__table__.create(e)"),
+        (
+            "books = sqlalchemy.Table('b', Base.metadata)\ndef reset(e):\n    books.drop(e)\n",
+            "reset(engine)",
+            "books.drop(e)",
+        ),
+        ("def reset(e: Engine):\n    return sqlalchemy.inspect(e)\n", "reset(engine)", "sqlalchemy.inspect(e)"),
+        ("def reset(e: Engine):\n    return Session(e)\n", "reset(engine)", "Session(e)"),
+        ("def reset(e):\n    return sessionmaker(bind=e)\n", "reset(engine)", "sessionmaker(bind=e)"),
+        (
+            (
+                "class Db:\n    def __init__(self, e):\n        self.e = e\n    def reset(self):\n"
+                "        Base.metadata.create_all(self.e)\n"
+            ),
+            "Db(engine).reset()",
+            "Base.metadata.create_all(self.e)",
+        ),
+        (
+            "def inner(e):\n    Base.metadata.create_all(e)\ndef reset(e):\n    inner(e)\n",
+            "reset(engine)",
+            "Base.metadata.create_all(e)",
+        ),
+    ],
+)
+@pytest.mark.parametrize("place", ["function", "module"])
+def test_a_helper_that_needs_a_sync_object(tmp_path: Path, helper: str, use: str, line: str, place: str) -> None:
+    """Its caller shows what it gets; the finding is where the object is used."""
+    used = f"{ROUTE}{use}\n    {GOES}" if place == "function" else f"{use}\n{USED}"
+    a = source_analysis(tmp_path, f"{IMPORTS}{BASE}{helper}{used}")
+    assert blocked(a) == [(line, "CV030")]
+    assert a.blocked[0].fix is not None
+
+
+@pytest.mark.parametrize("use", ["reset(eng)", "reset(Session(eng))"])
+def test_a_helper_that_gets_a_sync_object(tmp_path: Path, use: str) -> None:
+    """What it needs is what it has."""
+    helper = "def reset(e):\n    Base.metadata.create_all(e)\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{BASE}{helper}{ROUTE}{use}\n    {GOES}")
+    assert blocked(a) == []
+
+
+@pytest.mark.parametrize(
+    "given",
+    ["session.get_bind()", "session.bind", "session.connection()", "bind"],
+)
+def test_the_engine_of_a_session(tmp_path: Path, given: str) -> None:
+    """An async session has none that a call can use outside ``run_sync``."""
+    body = f"bind = session.get_bind()\n    Base.metadata.create_all({given})\n    session.scalar(1)\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{BASE}{ROUTE}{body}")
+    assert (f"Base.metadata.create_all({given})", "CV030") in blocked(a)
+    assert "route" in names(a)
+
+
+def test_a_method_with_the_name_of_one_of_sqlalchemy(tmp_path: Path) -> None:
+    """A method of the project may take any engine."""
+    cls = "class Books:\n    def create(self, e): ...\n    def create_all(self, e): ...\n"
+    body = f"Books().create(engine)\n    Books().create_all(engine)\n    {GOES}"
+    assert blocked(source_analysis(tmp_path, f"{IMPORTS}{cls}{ROUTE}{body}")) == []
+
+
+@pytest.mark.parametrize("typed", ["", ": Session"])
+def test_a_transaction_that_a_helper_begins(tmp_path: Path, typed: str) -> None:
+    """It is begun by the ``await`` alone, in a statement as well."""
+    a = source_analysis(
+        tmp_path, f"def go(db{typed}):\n    db.begin_nested()\n{ROUTE}go(session)\n    session.flush()\n"
+    )
+    assert blocked(a) == ([] if typed else [("db.begin_nested()", "CV022")])

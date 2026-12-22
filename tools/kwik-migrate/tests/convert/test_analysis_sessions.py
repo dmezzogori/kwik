@@ -439,7 +439,7 @@ def test_the_annotations_of_containers(tmp_path: Path) -> None:
     }
 
 
-@pytest.mark.parametrize("annotation", ["list[Session] | type[{}]", "list[Session] | Callable[[], {}]"])
+@pytest.mark.parametrize("annotation", ["list[Session] | type[{}]", "list[Session] | Callable[[{}], None]"])
 def test_an_annotation_that_names_a_class_for_something_else(tmp_path: Path, annotation: str) -> None:
     """What is a class or a function is no session: once the others are async, the annotation is right."""
     more = "from collections.abc import Callable\nfrom sqlalchemy.ext.asyncio import AsyncSession\n"
@@ -592,7 +592,6 @@ USES_OF_MADE = [("s.scalar(1)", "CV022"), ("s.close()", "CV022")]
 @pytest.mark.parametrize(
     ("source", "use", "left"),
     [
-        (COUNT.format("make: Callable[[], Session]"), "count({})", USES_OF_MADE),
         (COUNT.format("make"), "count({})", USES_OF_MADE),
         (OPENED, "count({})", [("make()", "CV022"), ("s.scalar(1)", "CV022")]),
         (COUNT.format("make"), "await asyncio.to_thread(count, {})", USES_OF_MADE),
@@ -673,7 +672,7 @@ def test_a_function_that_is_passed_on_with_a_sync_session(tmp_path: Path) -> Non
         ("tuple[int, Session]", ["both[1].flush()"], []),
         ("tuple[Session, ...]", ["both[0].flush()", "both[1].flush()"], []),
         ("tuple[int, Session] | list[Session]", [], [("both[0].flush()", "CV022"), ("both[1].flush()", "CV022")]),
-        ("Callable[[Session], Session]", [], []),
+        ("Callable[[Session], int]", [], []),
         ("made[Session]", [], []),
     ],
 )

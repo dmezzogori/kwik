@@ -91,7 +91,7 @@ from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.sync_sessions import BEGIN, SyncSessions
 from kwik_migrate.convert.tasks import is_task
 from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
-from kwik_migrate.convert.uses import CallSite, code_of, direct_offload
+from kwik_migrate.convert.uses import CallSite, code_of, direct_offload, given_to
 from kwik_migrate.convert.values import State
 from kwik_migrate.convert.wrappers import calls_of
 
@@ -691,13 +691,7 @@ class _Outcome:
         if use.kind == "started":
             self._place_started(use)
         elif use.kind in {"consumer", "maker"}:
-            # An ``await`` would not help, so it does not matter whether one can stand there.
-            code, reason, key = self._finding(use.code.owner, use.holder, None, module=use.code.module)
-            if code in {"CV022", "CV030"}:
-                code, reason, key = "CV030", findings.NEEDS_SYNC, ("", use.holder)
-            fix = findings.GIVE_SYNC if use.kind == "consumer" else findings.MAKE_ASYNC
-            blocked = Blocked(use.site, use.target, use.holder, code, reason, fix=fix)
-            self._record(blocked, key)
+            self._place_need(use.code, use.site, use.target, use.kind, use.fix)
         elif facts.is_sync_test_call(use):
             blocked = Blocked(use.site, use.target, use.holder, "CV054", findings.GIVEN_SYNC)
             self._record(blocked, ("test", use.holder))
@@ -710,6 +704,15 @@ class _Outcome:
         else:
             return False
         return True
+
+    def _place_need(self, code: Site[libcst.CSTNode], site: CallSite, target: str, kind: str, fix: str | None) -> None:
+        """Record a call that needs a sync object, and gets an async one."""
+        # An ``await`` would not help, so it does not matter whether one can stand there.
+        found, reason, key = self._finding(code.owner, code.caller, None, module=code.module)
+        if found in {"CV022", "CV030"}:
+            found, reason, key = "CV030", findings.NEEDS_SYNC, ("", code.caller)
+        fix = fix or (findings.GIVE_SYNC if kind == "consumer" else findings.MAKE_ASYNC)
+        self._record(Blocked(site, target, code.caller, found, reason, fix=fix), key)
 
     def _place_started(self, use: Use) -> None:
         """Record a connection that is started already where ``with`` enters it."""
@@ -968,11 +971,27 @@ class _Outcome:
             for around in facts.uses.decorators.of(info).wrappers
             if around.wrapper is not None
         ]
-        return [info.scope for info in infos], given
+        return [*self._modules_with_async(), *(info.scope for info in infos)], given
+
+    def _modules_with_async(self) -> list[Scope]:
+        """Return the modules whose own code gives a function of the project an object that is or becomes async."""
+        facts, scopes = self.facts, self.facts.symbols.module_scopes
+        value = facts.symbols.origins.value
+        found = {
+            edge.caller
+            for edge in facts.graph.edges
+            if edge.caller in scopes and isinstance(edge.node, libcst.Call) and not edge.within
+            if any(value(node, scopes[edge.caller]).state == State.ASYNC for node in given_to(edge.node))
+        }
+        found = {name for name in found if name not in facts.shares and not facts.config.matches_keep_sync(name)}
+        return [scopes[name] for name in sorted(found)]
 
     def place_untyped(self) -> None:
         """Record what functions await on an async object that only the calls of async code show them to have."""
         for use in self._reader().read(*self._untyped_starts()):
+            if use.need is not None and not use.is_mixed:
+                self._place_need(use.code, use.site, use.target, use.need.kind, use.need.fix)
+                continue
             # In a function that cannot await, a type would not help.
             code, _, _ = self._finding(use.code.owner, use.code.caller, None, module=use.code.module)
             fix = findings.ANNOTATE if code == "CV022" else None

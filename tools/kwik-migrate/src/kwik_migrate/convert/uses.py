@@ -34,6 +34,7 @@ from kwik_migrate.convert.resolve import (
 )
 from kwik_migrate.convert.scopes import LOCALS, Assigned, Entered, Received
 from kwik_migrate.convert.sites import Site, parts_of
+from kwik_migrate.convert.sync_objects import sync_need
 from kwik_migrate.convert.values import Handed as GivenByCallers
 from kwik_migrate.convert.values import Site as FactorySite
 from kwik_migrate.convert.values import State
@@ -296,9 +297,11 @@ class _Finder:
             if node in callees:
                 self._read_passed(site, callees[node])
         self._read_handed()
-        for own, need in self._factory_calls.items():
-            # Its own code does not show that it makes a session: only a caller that passes it one does.
-            self.factories.setdefault(own, Factory(own, self._calls[need.call], need.factory, frozenset()))
+        for own, need in list(self._factory_calls.items()):
+            # No type shows that it makes a session, or only a caller does that passes it a factory.
+            site = self._calls[need.call]
+            needs = self._sites(self._symbols.origins.value(site.node, site.scope)) - {own}
+            self.factories.setdefault(own, Factory(own, site, need.factory, needs))
 
     def _at(self, site: Site[libcst.CSTNode], node: libcst.CSTNode | None = None) -> CallSite:
         span = self._symbols.span_of(site.module, node or site.node)
@@ -522,31 +525,18 @@ class _Finder:
 
     def _read_sync_object(self, site: Site[libcst.Call]) -> None:
         """Add a call of a library that needs a sync engine, connection or session and is given another one."""
-        func = site.node.func
-        name = self._symbols.resolve(func, site.scope) or ""
-        method = func.attr.value if isinstance(func, libcst.Attribute) else ""
-        kind: Target = "consumer"
-        given = [arg.value for arg in site.node.args]
-        cls = self._symbols.resolve(without_subscript(func), site.scope) or ""
-        if any(self._symbols.is_subclass(cls, maker) for maker in names.SYNC_MAKERS):
-            kind, method = "maker", cls.rpartition(".")[2]
-        elif (
-            isinstance(func, libcst.Attribute) and method == names.CONFIGURE and name not in names.SYNC_OBJECT_FUNCTIONS
-        ):
-            kind, given = "maker", given if self._makes_sync_sessions(func.value, site.scope) else []
-        elif name not in names.SYNC_OBJECT_FUNCTIONS and method not in names.SYNC_OBJECT_METHODS:
-            given = [
-                arg.value for arg in site.node.args if arg.keyword and arg.keyword.value == names.SYNC_OBJECT_KEYWORD
-            ]
-        self._add_consumer(site, kind, method or name.rpartition(".")[2], given)
-
-    def _makes_sync_sessions(self, node: libcst.BaseExpression, scope: Scope) -> bool:
-        """Tell whether an object is a session factory of SQLAlchemy that stays one."""
-        value = self._symbols.origins.value(node, scope)
-        return value.state == State.SYNC and value.kind == names.SESSIONMAKER
+        need = sync_need(site.node, site.scope, self._symbols)
+        if need is not None:
+            self._add_consumer(site, need.kind, need.target, need.given, fix=need.fix)
 
     def _add_consumer(
-        self, site: Site[libcst.Call], kind: Target, target: str, given: Iterable[libcst.BaseExpression]
+        self,
+        site: Site[libcst.Call],
+        kind: Target,
+        target: str,
+        given: Iterable[libcst.BaseExpression],
+        *,
+        fix: str | None = None,
     ) -> None:
         """Add a call that needs a sync object, when one of those it is ``given`` is async, or becomes it."""
         values = {node: self._symbols.origins.value(node, site.scope) for node in given}
@@ -556,7 +546,7 @@ class _Finder:
             self._is_async_today(n, site.scope) for n in found
         )
         if found and is_new:
-            self._add(site, "await", kind, target, values=[values[node] for node in found])
+            self._add(site, "await", kind, target, values=[values[node] for node in found], fix=fix)
 
     def _is_async_today(self, node: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether the source annotates an object as one of an async class, or makes it by one."""
@@ -651,9 +641,10 @@ class _Finder:
         callee = self._symbols.resolve(node.func, scope) if isinstance(node, libcst.Call) else None
         type_ = self._symbols.type_of(node, scope)
         is_scope = callee in SYNC_SESSION_CONTEXTS
-        if is_scope and node in self._code.awaited:
-            return  # one that has the same name in 2.0
-        if type_ is None and not is_scope and not self._gives_generator(site):
+        if callee in names.GIVE_THEIR_ARGUMENT or (is_scope and node in self._code.awaited):
+            return  # the first ones are right in a plain ``with``, and the others have the same name in 2.0
+        is_untold = type_ is None or type_ in names.CONTEXT_MANAGER_TYPES
+        if is_untold and not is_scope and not self._gives_generator(site):
             type_ = self._symbols.origins.entered(node, scope).kind
         if not is_scope and (type_ is None or not self._is_entered(type_)):
             return
@@ -770,6 +761,10 @@ class _Finder:
     def _read_factory(self, site: Site[libcst.Call]) -> None:
         call, symbols = site.node, self._symbols
         name = symbols.resolve(without_subscript(call.func), site.scope) or ""
+        if name == names.PARTIAL and call.args:
+            name = symbols.resolve(call.args[0].value, site.scope) or ""
+            if names.FACTORY_RESULTS.get(name) not in names.MAKERS:
+                return
         if name not in names.FACTORY_RESULTS:
             if symbols.type_of(call.func, site.scope) != names.SESSIONMAKER:
                 return

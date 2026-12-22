@@ -43,8 +43,8 @@ def converted(tmp_path: Path, body: str) -> str:
         ('"Session | None"', '"AsyncSession | None"'),
         ("Optional['Session']", "Optional['AsyncSession']"),
         ("'Annotated[\"Session\", Depends(get_db)]'", "'Annotated[\"AsyncSession\", Depends(get_db)]'"),
-        # no table says anything of a value that is a function or a class
-        ("Callable[[], Session]", "Callable[[], Session]"),
+        # no table says anything of a value that is a class, or a function that gives something else
+        ("Callable[[Session], int]", "Callable[[Session], int]"),
         ("type[Session]", "type[Session]"),
     ],
 )
@@ -232,6 +232,8 @@ def test_another_name_of_the_class(tmp_path: Path) -> None:
         # these are no containers: nothing in them is an object that the parameter has
         ("x: list[Session] | type[Session]", "x: list[AsyncSession] | type[Session]"),
         ("x: list[Session] | Callable[[Session], int]", "x: list[AsyncSession] | Callable[[Session], int]"),
+        ("x: Callable[[], Session]", "x: Callable[[], AsyncSession]"),
+        ("x: 'Callable[[Engine], Session] | None'", "x: 'Callable[[AsyncEngine], AsyncSession] | None'"),
         ("x: list[Session] | typing.Literal['Session']", "x: list[AsyncSession] | typing.Literal['Session']"),
     ],
 )

@@ -21,8 +21,9 @@ def type_names(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) 
     Yield the names, plain or dotted, that say what the value of an annotation is or has in it.
 
     They stand alone, beside ``| None``, in ``Optional`` or ``Union``, first in ``Annotated`` or in an iterator, or in
-    a container, as in ``list[Session]``, or are ``sessionmaker`` and what it has in brackets. ``type[Session]`` and
-    ``Callable[[], Session]`` have none: the value is a class or a function. A part in quotes is yielded as its string.
+    a container, as in ``list[Session]``, or are ``sessionmaker`` and what it has in brackets. In
+    ``Callable[[Engine], Session]`` they are what the function takes and gives, but only for one that gives a session.
+    ``type[Session]`` has none: the value is a class. A part in quotes is yielded as its string.
     """
     match node:
         case libcst.Name() | libcst.Attribute() | libcst.SimpleString():
@@ -37,6 +38,9 @@ def type_names(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) 
                 yield form
             elif name in WRAPPERS | ITEM_TYPES:
                 parts = parts[:1]
+            elif name in names.CALLABLES and symbols.annotated_type(node, scope) in names.MAKERS.values():
+                taken = [one.value for part in parts[:1] if isinstance(part, libcst.List) for one in part.elements]
+                parts = [*taken, *parts[1:]]
             elif name not in UNIONS and not is_container(name or ""):
                 return
             for part in parts:

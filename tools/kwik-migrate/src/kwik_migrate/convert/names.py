@@ -83,6 +83,8 @@ SPELLINGS = {
     "sqlalchemy.engine.create_engine": "sqlalchemy.create_engine",
     "sqlalchemy.engine.create.create_engine": "sqlalchemy.create_engine",
     "sqlalchemy.ext.asyncio.engine.create_async_engine": "sqlalchemy.ext.asyncio.create_async_engine",
+    "sqlalchemy.ext.asyncio.session.async_session": "sqlalchemy.ext.asyncio.async_session",
+    "typing_extensions.cast": "typing.cast",
 }
 """The other import paths of those names."""
 
@@ -122,8 +124,19 @@ ASYNC_ITERATORS = {
 LIBRARY_FACTORIES = {
     "sqlalchemy.create_engine": ENGINE,
     "sqlalchemy.ext.asyncio.create_async_engine": ASYNC_ENGINE,
+    "sqlalchemy.ext.asyncio.async_session": ASYNC_SESSION,
+    "kwik.bridge.session": SESSION,
 }
-"""What a call of each factory of SQLAlchemy gives."""
+"""What a call gives of each factory that stays as it is: those of SQLAlchemy, and the sync view of the bridge."""
+
+CAST = "typing.cast"
+CONTEXT_MANAGER_TYPES = frozenset({"contextlib.AbstractContextManager", "typing.ContextManager"})
+"""The annotations that say of an object only that ``with`` enters it."""
+ENTER_CONTEXT = "enter_context"
+"""The method of a stack of context managers that enters one, and gives what it gives."""
+CALLABLES = frozenset({"collections.abc.Callable", "typing.Callable"})
+MAKERS = {SESSION: SESSIONMAKER, ASYNC_SESSION: ASYNC_SESSIONMAKER}
+"""The class of the factories of each class of sessions: also of a function or lambda that gives one."""
 
 BEGINS = frozenset({"begin", "begin_nested", "begin_twophase"})
 """The methods that begin a transaction; a session has no ``begin_twophase``."""
@@ -426,6 +439,11 @@ SYNC_OBJECT_FUNCTIONS = frozenset(
 """The functions that need a sync engine, connection or session, whatever they do with other objects."""
 SYNC_OBJECT_METHODS = frozenset({"create_all", "drop_all", "reflect"})
 """The methods of the metadata of SQLAlchemy that do."""
+TABLES = frozenset({"sqlalchemy.Table", "sqlalchemy.schema.Table", "sqlalchemy.sql.schema.Table"})
+MODEL_TABLE = "__table__"
+"""The attribute of a model with its table."""
+TABLE_METHODS = frozenset({"create", "drop"})
+"""The methods of a table that do."""
 SYNC_OBJECT_KEYWORD = "autoload_with"
 """The argument of ``Table``, and of what reads tables from a database, that does."""
 SYNC_MAKERS = (SESSION, SESSIONMAKER)
@@ -463,9 +481,13 @@ AFTER_COMMIT_EVENTS = frozenset({"after_commit", "after_transaction_end"})
 """The events of a session that ``kwik.database.after_commit`` is for."""
 CONTEXT_MANAGER = "contextlib.contextmanager"
 ASYNC_CONTEXT_MANAGER = "contextlib.asynccontextmanager"
-CLOSING = "contextlib.closing"
 ENTER_ASYNC = "enter_async_context"
 """The method of ``contextlib.AsyncExitStack`` that does what ``async with`` does."""
+CLOSING = "contextlib.closing"
+NULL_CONTEXT = "contextlib.nullcontext"
+"""A context manager for ``with`` and for ``async with``."""
+GIVE_THEIR_ARGUMENT = frozenset({CLOSING, NULL_CONTEXT})
+"""The context managers that give what they get."""
 ABSTRACT = "abc.abstractmethod"
 
 CACHES = frozenset({"functools.lru_cache", "functools.cache", "cachetools.cached"})
@@ -484,7 +506,7 @@ ASKS_FOR_COROUTINE = frozenset(
 )
 ASKS_FOR_AWAITABLE = frozenset({"inspect.isawaitable", "inspect.iscoroutine", "asyncio.iscoroutine"})
 UNWRAP = "inspect.unwrap"
-WRAPPER_ARGUMENTS = {"functools.update_wrapper": 0, UNWRAP: 0, "typing.cast": 1}
+WRAPPER_ARGUMENTS = {"functools.update_wrapper": 0, UNWRAP: 0, CAST: 1}
 """The functions that give back one of their arguments, with its position."""
 
 SAME_ITEMS = {
@@ -551,7 +573,7 @@ PURE_CALLS = CONTAINERS | {
     *(f"builtins.{name}" for name in ("abs", "bool", "callable", "enumerate", "float", "frozenset", "hasattr", "int")),
     *(f"builtins.{name}" for name in ("isinstance", "issubclass", "len", "max", "min", "range", "repr", "reversed")),
     *(f"builtins.{name}" for name in ("sorted", "str", "sum", "type", "zip")),
-    *(PARTIAL, "typing.cast"),
+    *(PARTIAL, CAST),
 }
 """The functions that prepare arguments: calling them touches nothing but what they are given."""
 
