@@ -323,11 +323,12 @@ async def test_failure_is_logged_and_the_others_run(
         await _cleanup(engine, names)
 
 
-async def test_plain_sessions_are_refused(settings: BaseKwikSettings, engine: Engine) -> None:
+async def test_plain_sessions_are_refused(settings: BaseKwikSettings) -> None:
     """A plain sync `Session`, a plain `AsyncSession` and its sync session raise `TypeError`."""
+    sync_engine = create_engine(settings)
     async_engine = create_async_engine(settings, poolclass=NullPool)
     try:
-        with Session(engine) as sync_session, pytest.raises(TypeError):
+        with Session(sync_engine) as sync_session, pytest.raises(TypeError):
             after_commit(sync_session, print)
         async with AsyncSession(async_engine) as plain:
             with pytest.raises(TypeError):
@@ -335,6 +336,7 @@ async def test_plain_sessions_are_refused(settings: BaseKwikSettings, engine: En
             with pytest.raises(TypeError):
                 after_commit(plain.sync_session, print)
     finally:
+        sync_engine.dispose()
         await async_engine.dispose()
 
 

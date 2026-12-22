@@ -38,6 +38,7 @@ ALLOWED_ORIGIN = "http://localhost:3000"
 OTHER_ORIGIN = "https://app.example.com"
 NEGATIVE = -1
 BEYOND_BIGINT = 2**63
+SMALL_MAX_LIMIT = 3
 
 
 def _bearer(token: str) -> dict[str, str]:
@@ -147,6 +148,23 @@ class TestPasswordChangeRevokesAccess:
 
         assert response.status_code == HTTPStatus.OK
         assert not await _is_accepted(client, user_token)
+
+    async def test_password_change_by_an_admin_revokes_the_users_sessions(
+        self, client: KwikClient, settings: BaseKwikSettings, regular_user: User
+    ) -> None:
+        """An administrator who changes a user's password ends the sessions of that user, not their own."""
+        user_token = await _login(client, regular_user.email, REGULAR_PASSWORD)
+        admin_token = await _admin_login(client, settings)
+
+        response = await client.put(
+            f"{API}/users/{regular_user.id}/password",
+            headers=_bearer(admin_token),
+            json={"old_password": REGULAR_PASSWORD, "new_password": NEW_PASSWORD},
+        )
+
+        assert response.status_code == HTTPStatus.OK
+        assert not await _is_accepted(client, user_token)
+        assert await _is_accepted(client, admin_token)
 
     async def test_self_service_reset_revokes_the_users_sessions(
         self, client: KwikClient, settings: BaseKwikSettings, regular_user: User
@@ -364,6 +382,20 @@ class TestListQueryValidation:
         over_cap = await client.get(
             f"{API}/users/", headers=headers, params={"limit": settings.PAGINATION_MAX_LIMIT + 1}
         )
+
+        assert at_cap.status_code == HTTPStatus.OK
+        assert over_cap.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+
+    async def test_limit_is_capped_at_the_configured_maximum(
+        self, client: KwikClient, settings: BaseKwikSettings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A PAGINATION_MAX_LIMIT that is not the default takes its place."""
+        assert settings.PAGINATION_MAX_LIMIT != SMALL_MAX_LIMIT
+        monkeypatch.setattr(settings, "PAGINATION_MAX_LIMIT", SMALL_MAX_LIMIT)
+        headers = _bearer(await _admin_login(client, settings))
+
+        at_cap = await client.get(f"{API}/users/", headers=headers, params={"limit": SMALL_MAX_LIMIT})
+        over_cap = await client.get(f"{API}/users/", headers=headers, params={"limit": SMALL_MAX_LIMIT + 1})
 
         assert at_cap.status_code == HTTPStatus.OK
         assert over_cap.status_code == HTTPStatus.UNPROCESSABLE_ENTITY

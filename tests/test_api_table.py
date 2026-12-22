@@ -396,6 +396,8 @@ def test_removed_rows_are_checked_as_absent_in_a_swapped_tree(monkeypatch: pytes
     assert removed
     monkeypatch.setattr(sys.modules[__name__], "tree_is_swapped", lambda: True)
     assert tree_is_swapped()
+    # The names are really there only until the swap.
+    monkeypatch.setattr(sys.modules[__name__], "resolve_defined", lambda _name: object())
     for symbol in removed:
         with pytest.raises(AssertionError, match="still exists"):
             check_row(symbol, swapped=tree_is_swapped())

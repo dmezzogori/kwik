@@ -1,7 +1,7 @@
 """
 Tests for the `concurrent_client` fixture: the database it makes, what it refuses, and what it leaves behind.
 
-The behaviour of requests that run at the same time is pinned in `tests/_next/test_concurrency_problems.py`.
+The behaviour of requests that run at the same time is pinned in `test_concurrency_problems.py`.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from kwik._next.testing.fixtures.app_client import LifespanRegistry, bound_clien
 from kwik._next.testing.fixtures.concurrent import client_on_a_clone
 from kwik.database import create_async_engine, on_engine_created
 from kwik.models import User
-from tests._next.testing.inner_run import INI
+from tests._next.testing.inner_run import INI, LIMIT_SECONDS
 from tests._next.testing.role_app import (
     ACT_PATH,
     CALLER_PATH,
@@ -772,7 +772,7 @@ def test_tests_that_follow_each_other_in_one_process(
     pytester.makeconftest(INNER_CONFTEST)
     pytester.makepyfile(test_1_in_order=IN_ORDER, test_2_late=LATE_REQUESTS, test_3_later=LATER_SESSIONS)
 
-    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
 
     result.assert_outcomes(passed=9, failed=2, errors=3)
     result.stdout.fnmatch_lines_random(

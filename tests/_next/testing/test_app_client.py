@@ -23,6 +23,7 @@ from kwik._next.testing import IdentityAwareTestClient
 from kwik._next.testing.fixtures import DEFAULT_ALLOWED_THREAD_PREFIXES
 from kwik._next.testing.fixtures.app_client import LifespanRegistry, bound_client
 from kwik.models import Role
+from tests._next.testing.inner_run import LIMIT_SECONDS
 from tests._next.testing.role_app import (
     HEALTH_PATH,
     HEALTHY,
@@ -580,7 +581,7 @@ def test_checks_and_clean_up_run_after_a_failed_and_a_cancelled_test(inner_proje
     """What a failed or cancelled test left is reported besides its failure, and its sync session is rolled back."""
     inner_project.makepyfile(AFTER_FAILURES)
 
-    result = inner_project.runpytest_subprocess("-p", "no:cacheprovider")
+    result = inner_project.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
 
     result.assert_outcomes(passed=1, failed=3, errors=2)
     result.stdout.fnmatch_lines(["*left-by-failed*"])
@@ -646,7 +647,7 @@ def test_a_request_left_behind_commits_nothing_for_real(inner_project: pytest.Py
     """It may end right after the test, failed or not, and has the sessions of that test until then."""
     inner_project.makepyfile(REQUESTS_LEFT_BEHIND)
 
-    result = inner_project.runpytest_subprocess("-p", "no:cacheprovider")
+    result = inner_project.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
 
     result.assert_outcomes(failed=1, passed=2)
     result.stdout.fnmatch_lines(["*failed on purpose*"])

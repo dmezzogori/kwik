@@ -16,7 +16,7 @@ from kwik._next.testing.seed import load_user
 from kwik.core.enum import Permissions
 from kwik.models import Permission
 from kwik.schemas import PermissionDefinition
-from tests._next.testing.inner_run import INI
+from tests._next.testing.inner_run import INI, LIMIT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -62,7 +62,7 @@ def test_test_without_db_fixtures_starts_no_container(pytester: Pytester) -> Non
         """,
     )
 
-    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
 
     result.assert_outcomes(passed=1)
 
@@ -210,7 +210,7 @@ def test_client_starts_a_seeding_app_after_the_schema(
         """,
     )
 
-    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
 
     result.assert_outcomes(passed=1)
 
@@ -270,7 +270,7 @@ def test_client_follows_each_directory_kwik_app(
         files[f"{name}/test_{name}"] = DIRECTORY_APP_TEST.format(name=name)
     pytester.makepyfile(**files)
 
-    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
 
     result.assert_outcomes(passed=2)
 

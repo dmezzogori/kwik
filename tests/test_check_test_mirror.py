@@ -2,7 +2,8 @@
 Tests for `scripts/check_test_mirror.py`, which checks that each 2.0 test file ports every test of its 1.x file.
 
 A file `tests/_next/<p>/test_x.py` mirrors `tests/<p>/test_x.py`: it holds every test node of the 1.x file, except
-the ones `tests/_next/DROPPED_TESTS.toml` lists under `[dropped]` with a reason.
+the ones `tests/_next/DROPPED_TESTS.toml` lists under `[dropped]` with a reason. With `--all`, every 1.x test file has
+such a port or is listed there under `[remove]` or `[keep]`.
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 MIRROR_SCRIPT = ROOT / "scripts" / "check_test_mirror.py"
 FAILED = 1
+# A 1.x test file without a port.
+UNPORTED = "tests/crud/test_unported.py"
 
 SYNC_TESTS = """
 def test_top():
@@ -72,20 +75,21 @@ def write(path: Path, text: str) -> None:
     path.write_text(text, "utf-8")
 
 
-def make_tree(root: Path, port: str, dropped: str = "") -> None:
-    """Write a 1.x test file, its port and a `DROPPED_TESTS.toml` whose `[dropped]` table holds `dropped`."""
+def make_tree(root: Path, port: str, dropped: str = "", removed: str = "", kept: str = "") -> None:
+    """Write a 1.x test file, its port and a `DROPPED_TESTS.toml` whose tables hold `dropped`, `removed` and `kept`."""
     write(root / "src" / "kwik" / "__init__.py", "")
     write(root / "tests" / "crud" / "test_x.py", SYNC_TESTS)
     write(root / "tests" / "_next" / "crud" / "test_x.py", port)
-    write(root / "tests" / "crud" / "test_unported.py", "def test_alone():\n    pass\n")
+    write(root / UNPORTED, "def test_alone():\n    pass\n")
     write(root / "tests" / "_next" / "crud" / "test_only_next.py", "async def test_new():\n    pass\n")
-    write(root / "tests" / "_next" / "DROPPED_TESTS.toml", f"[dropped]\n{dropped}\n[remove]\n\n[keep]\n")
+    tables = f"[dropped]\n{dropped}\n[remove]\n{removed}\n[keep]\n{kept}\n"
+    write(root / "tests" / "_next" / "DROPPED_TESTS.toml", tables)
 
 
-def run_check(cwd: Path) -> subprocess.CompletedProcess[str]:
-    """Run the mirror check from `cwd`."""
+def run_check(cwd: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+    """Run the mirror check with `arguments` from `cwd`."""
     return subprocess.run(  # noqa: S603 - the interpreter and the script path are this checkout's own
-        [sys.executable, str(MIRROR_SCRIPT)],
+        [sys.executable, str(MIRROR_SCRIPT), *arguments],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -141,6 +145,65 @@ def test_invalid_dropped_entry_fails(tmp_path: Path, entry: str, problem: str) -
     assert problem in result.stdout
 
 
+def test_all_names_a_file_without_a_port(tmp_path: Path) -> None:
+    """With `--all`, a 1.x test file that has no port and is in neither table fails, and only that one is named."""
+    make_tree(tmp_path, COMPLETE_PORT)
+    result = run_check(tmp_path, "--all")
+    assert result.returncode == FAILED
+    assert [line for line in result.stdout.splitlines() if ".py" in line] == [
+        f"not ported and not listed under [remove] or [keep]: {UNPORTED}"
+    ]
+
+
+@pytest.mark.parametrize("table", ["removed", "kept"])
+def test_all_passes_with_a_listed_file(tmp_path: Path, table: str) -> None:
+    """With `--all`, a 1.x test file that the swap deletes, or that 2.0 runs as it is, needs no port."""
+    make_tree(tmp_path, COMPLETE_PORT, **{table: f'"{UNPORTED}" = "a reason"\n'})
+    result = run_check(tmp_path, "--all")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_all_passes_over_the_tests_of_the_swap(tmp_path: Path) -> None:
+    """The tests that the swap deletes with its own scripts need no entry."""
+    make_tree(tmp_path, COMPLETE_PORT, kept=f'"{UNPORTED}" = "a reason"\n')
+    for name in ("test_swap_next.py", "test_check_test_mirror.py"):
+        write(tmp_path / "tests" / name, "def test_swap():\n    pass\n")
+    result = run_check(tmp_path, "--all")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("arguments", [[], ["--all"]])
+@pytest.mark.parametrize(
+    ("entry", "problem"),
+    [
+        (f'"{UNPORTED}" = ""', "reason"),
+        (f'"{UNPORTED}" = 1', "reason"),
+        ('"tests/crud/test_missing.py" = "gone"', "no such 1.x test file"),
+        ('"tests/crud/../crud/test_unported.py" = "climbs"', "tests/<path>/test_x.py"),
+        ('"tests/_next/crud/test_only_next.py" = "2.0"', "no such 1.x test file"),
+        ('"src/kwik/__init__.py" = "not a test"', "no such 1.x test file"),
+        ('"tests/crud/test_x.py" = "ported anyway"', "is ported"),
+    ],
+)
+def test_invalid_keep_entry_fails(tmp_path: Path, entry: str, problem: str, arguments: list[str]) -> None:
+    """A `[keep]` entry needs a reason and must name an existing 1.x test file without a port."""
+    make_tree(tmp_path, COMPLETE_PORT, kept=entry + "\n")
+    result = run_check(tmp_path, *arguments)
+    assert result.returncode == FAILED
+    assert "invalid [keep] entry" in result.stdout
+    assert problem in result.stdout
+
+
+def test_a_file_cannot_be_kept_and_removed(tmp_path: Path) -> None:
+    """A file that the swap deletes is not one that 2.0 runs."""
+    entry = f'"{UNPORTED}" = "a reason"\n'
+    make_tree(tmp_path, COMPLETE_PORT, removed=entry, kept=entry)
+    result = run_check(tmp_path)
+    assert result.returncode == FAILED
+    assert "invalid [keep] entry" in result.stdout
+    assert "[remove]" in result.stdout
+
+
 def test_check_refuses_to_run_outside_the_repository_root(tmp_path: Path) -> None:
     """Run from a directory without `src/kwik` and `tests`, the check fails."""
     result = run_check(tmp_path)
@@ -149,6 +212,6 @@ def test_check_refuses_to_run_outside_the_repository_root(tmp_path: Path) -> Non
 
 
 def test_repository_mirror_is_complete() -> None:
-    """The ports in this checkout are complete."""
-    result = run_check(ROOT)
+    """The ports in this checkout are complete, and every 1.x test file has one or is listed."""
+    result = run_check(ROOT, "--all")
     assert result.returncode == 0, result.stdout + result.stderr

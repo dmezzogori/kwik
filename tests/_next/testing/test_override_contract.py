@@ -19,6 +19,7 @@ from kwik._next.testing.fixtures import DEFAULT_ALLOWED_THREAD_PREFIXES, rolled_
 from kwik._next.testing.seed import load_user
 from kwik.database import create_async_session
 from kwik.models import Role, User
+from tests._next.testing.inner_run import LIMIT_SECONDS
 from tests._next.testing.role_app import (
     CALLER_PATH,
     ROLES_PATH,
@@ -200,7 +201,7 @@ async def test_database_fixtures(inner_project: pytest.Pytester, session: KwikAs
         conftest.write(DATABASE_OVERRIDES)
     inner_project.makepyfile(DATABASE_TEST)
 
-    result = inner_project.runpytest_subprocess("-p", "no:cacheprovider")
+    result = inner_project.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
 
     result.assert_outcomes(passed=2)
     assert await session.scalar(select(func.count()).select_from(User).where(User.id == admin_user.id)) == 1

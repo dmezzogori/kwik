@@ -5,6 +5,8 @@ from __future__ import annotations
 # The environment variables that tell an inner run where the outer run's PostgreSQL is.
 HOST_VARIABLE = "KWIK_TEST_OUTER_POSTGRES_HOST"
 PORT_VARIABLE = "KWIK_TEST_OUTER_POSTGRES_PORT"
+# An inner run takes a few seconds; past this many it is a hang.
+LIMIT_SECONDS = 120
 
 INI = """
 [pytest]

@@ -10,24 +10,34 @@ replaces at the swap (its own 1.x counterpart included), climb out of `_next` wi
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 import kwik
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 ROOT = Path(__file__).resolve().parents[1]
 SWAP_SCRIPT = ROOT / "scripts" / "swap_next.py"
 NEXT = "_next"
 # Each tree the swap replaces: its directory, relative to the repository root, and its package.
 NEXT_TREES = ((Path("src", "kwik"), "kwik"), (Path("tests"), "tests"))
+# A `_next` package in a dotted name, a path or a sentence, but not in a longer word such as `kwik_test_next_role`.
+NEXT_NAME = re.compile(rf"(?<!\w){NEXT}(?!\w)")
+# It finds out from its own module name whether the swap has been made.
+NEXT_AWARE_PLUGIN = "src/kwik/testing/plugin.py"
 # Dropped at the swap, so its imports never run in the 2.0 tree.
 EXPAND_ONLY_CONFTEST = Path("tests", NEXT, "conftest.py")
 SWAPPED_IMPORTS = (
@@ -46,9 +56,9 @@ requires_swap_suite = pytest.mark.skipif(
     os.environ.get("KWIK_SWAP_SUITE") != "1", reason="runs a suite in a swapped copy; set KWIK_SWAP_SUITE=1"
 )
 # Variables that would tie a pytest run in a swapped copy to this run: its xdist worker, its test, its extra options,
-# its environment.
-INHERITED_RUN_VARIABLES = ("PYTEST_ADDOPTS", "PYTEST_CURRENT_TEST", "VIRTUAL_ENV")
-INHERITED_RUN_PREFIXES = ("PYTEST_XDIST_",)
+# its environment, and the opt-in above. PYTEST_XDIST_AUTO_NUM_WORKERS, which limits the workers of any run, stays.
+INHERITED_RUN_VARIABLES = ("KWIK_SWAP_SUITE", "PYTEST_ADDOPTS", "PYTEST_CURRENT_TEST", "VIRTUAL_ENV")
+INHERITED_RUN_PREFIXES = ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID")
 # The plugin contract, plus a test that needs a fixture of the shared module, run in the swapped copy.
 SWAPPED_CONTRACT_TESTS = (
     "tests/testing/test_plugin_contract.py",
@@ -57,6 +67,8 @@ SWAPPED_CONTRACT_TESTS = (
 LOOP_SCOPE_LINE = 'asyncio_default_fixture_loop_scope = "session"'
 # A run in a swapped copy installs the copy's environment first; past this many seconds it is a hang, not a slow run.
 COPY_RUN_TIMEOUT_SECONDS = 900
+# How long a run that timed out may take to stop its workers and remove its containers before it is killed.
+CLEAN_UP_SECONDS = 60
 # A run that times out takes the processes it started with it: a child that outlives it, and how long to wait.
 HUNG_CHILD_SECONDS = 60
 SHORT_TIMEOUT_SECONDS = 1
@@ -169,11 +181,16 @@ def snapshot(root: Path) -> dict[str, bytes]:
     return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
 
-def make_miniature(root: Path, removed: str = '"tests/test_gone.py" = "no 2.0 counterpart"') -> None:
-    """Write a miniature tree with 1.x code, its `_next` twin, the four scaffolding files and a `[remove]` table."""
+def make_miniature(
+    root: Path,
+    removed: str = '"tests/test_gone.py" = "no 2.0 counterpart"',
+    removed_modules: str = '"src/kwik/gone.py" = "no 2.0 counterpart"',
+) -> None:
+    """Write a miniature tree with 1.x code, its `_next` twin, the four scaffolding files and the removal tables."""
     write(root / "src" / "kwik" / "__init__.py", "")
     write(root / "src" / "kwik" / "a.py", "VALUE = 1\n")
     write(root / "src" / "kwik" / "b.py", "SHARED = 1\n")
+    write(root / "src" / "kwik" / "gone.py", "OLD = 1\n")
     write(root / "src" / "kwik" / NEXT / "__init__.py", "")
     write(root / "src" / "kwik" / NEXT / "a.py", "from kwik._next.c import VALUE\n")
     write(root / "src" / "kwik" / NEXT / "c.py", "VALUE = 2\n")
@@ -188,7 +205,8 @@ def make_miniature(root: Path, removed: str = '"tests/test_gone.py" = "no 2.0 co
     write(root / "tests" / NEXT / "root_conftest.py", "from tests._next.support import *\n")
     write(root / "tests" / NEXT / "support.py", "x = 1\n")
     write(root / "tests" / NEXT / "sub" / "conftest.py", "NEW_SUB = True\n")
-    write(root / "tests" / NEXT / "DROPPED_TESTS.toml", f"[dropped]\n\n[remove]\n{removed}\n\n[keep]\n")
+    tables = f"[dropped]\n\n[remove]\n{removed}\n\n[remove_modules]\n{removed_modules}\n\n[keep]\n"
+    write(root / "tests" / NEXT / "DROPPED_TESTS.toml", tables)
     for scaffolding in ("scripts/swap_next.py", "scripts/check_test_mirror.py"):
         write(root / scaffolding, "")
     for scaffolding in ("tests/test_swap_next.py", "tests/test_check_test_mirror.py"):
@@ -251,20 +269,26 @@ def output_in_copy(copy: Path, script: str) -> str:
     return result.stdout.strip()
 
 
-def test_swapped_tree_imports(tmp_path: Path) -> None:
-    """A swapped copy of the working tree imports kwik's public packages from its own sources."""
-    swapped = tmp_path / "swapped"
-    run_swap("--into", str(swapped), cwd=ROOT)
+@pytest.fixture
+def swapped(tmp_path: Path) -> Generator[Path, None, None]:
+    """Return a swapped copy of the working tree, deleted after the test with the environment a run installs in it."""
+    copy = tmp_path / "swapped"
+    run_swap("--into", str(copy), cwd=ROOT)
+    try:
+        yield copy
+    finally:
+        shutil.rmtree(copy)
 
+
+def test_swapped_tree_imports(swapped: Path) -> None:
+    """A swapped copy of the working tree imports kwik's public packages from its own sources."""
     origin = output_in_copy(swapped, f"import {', '.join(SWAPPED_IMPORTS)}; print(kwik.__file__)")
 
     assert Path(origin).is_relative_to(swapped / "src")
 
 
-def test_swapped_root_package(tmp_path: Path) -> None:
+def test_swapped_root_package(swapped: Path) -> None:
     """In a swapped copy `kwik` exports the names it exports in 1.x, and the command line's module imports."""
-    swapped = tmp_path / "swapped"
-    run_swap("--into", str(swapped), cwd=ROOT)
     script = (
         "import json, kwik, kwik.__main__; "
         "print(json.dumps([kwik.__all__, [name for name in kwik.__all__ if not hasattr(kwik, name)]]))"
@@ -274,6 +298,17 @@ def test_swapped_root_package(tmp_path: Path) -> None:
 
     assert exported == kwik.__all__
     assert missing == []
+
+
+def test_swapped_tree_has_nothing_of_the_expand_phase(swapped: Path) -> None:
+    """In a swapped copy no file but the plugin's names a `_next` package, and the modules 2.0 deletes are gone."""
+    from tests.test_api_table import DELETED_MODULES  # noqa: PLC0415 - that module is skipped where the tool is missing
+
+    files = [path for directory, _ in NEXT_TREES for path in (swapped / directory).rglob("*") if path.is_file()]
+    naming = {path.relative_to(swapped).as_posix() for path in files if NEXT_NAME.search(path.read_text("utf-8"))}
+
+    assert naming == {NEXT_AWARE_PLUGIN}
+    assert [module for module in DELETED_MODULES if module_file(module, swapped) is not None] == []
 
 
 def child_environment() -> dict[str, str]:
@@ -291,8 +326,9 @@ def run_in_process_group(
     """
     Run `argv` in a process group of its own and return the result.
 
-    On a timeout the whole group is killed, so a command that starts others, as `uv run` starts pytest, leaves none
-    behind, and the timeout is re-raised.
+    On a timeout the command is interrupted as by Ctrl-C, on which a pytest run tears its fixtures down and so removes
+    its containers. Then the whole group is killed, so a command that starts others, as `uv run` starts pytest, leaves
+    none behind, and the timeout is re-raised.
     """
     with subprocess.Popen(  # noqa: S603 - the argument list is this test's own
         argv,
@@ -305,7 +341,12 @@ def run_in_process_group(
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
+            # Not the group: `uv run` passes the signal on, and pytest does not tear down when a second one comes.
+            process.send_signal(signal.SIGINT)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.communicate(timeout=CLEAN_UP_SECONDS)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
             process.communicate()
             raise
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
@@ -354,11 +395,16 @@ def run_in_copy(copy: Path, *command: str) -> subprocess.CompletedProcess[str]:
 
 
 @requires_swap_suite
-def test_swapped_plugin_contract(tmp_path: Path) -> None:
-    """In a swapped copy the plugin contract holds, and a project without the loop-scope setting gets a usage error."""
-    swapped = tmp_path / "swapped"
-    run_swap("--into", str(swapped), cwd=ROOT)
+def test_swapped_full_suite(swapped: Path) -> None:
+    """In a swapped copy the whole suite passes, with the command an ordinary run uses."""
+    suite = run_in_copy(swapped, "pytest", "-q", "-p", "no:cacheprovider")
 
+    assert suite.returncode == pytest.ExitCode.OK, suite.stdout + suite.stderr
+
+
+@requires_swap_suite
+def test_swapped_plugin_contract(tmp_path: Path, swapped: Path) -> None:
+    """In a swapped copy the plugin contract holds, and a project without the loop-scope setting gets a usage error."""
     suite = run_in_copy(swapped, "pytest", *SWAPPED_CONTRACT_TESTS, "-p", "no:cacheprovider")
 
     assert suite.returncode == pytest.ExitCode.OK, suite.stdout + suite.stderr
@@ -406,18 +452,35 @@ def test_a_timed_out_run_leaves_no_process_behind(tmp_path: Path) -> None:
     assert not process_is_running(child)
 
 
+def test_a_timed_out_run_can_clean_up(tmp_path: Path) -> None:
+    """When a run times out, the command is interrupted before it is killed, so it can put away what it made."""
+    cleaned = tmp_path / "cleaned"
+    script = f"trap 'touch {cleaned}; exit' INT; sleep {HUNG_CHILD_SECONDS} >/dev/null 2>&1 & wait"
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_in_process_group(["sh", "-c", script], environment=child_environment(), timeout=SHORT_TIMEOUT_SECONDS)
+
+    assert cleaned.exists()
+
+
 def test_child_environment_drops_the_run_variables(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A child pytest run inherits neither this run's xdist worker, current test, options nor virtual environment."""
-    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
-    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_x.py::test_x (call)")
-    monkeypatch.setenv("VIRTUAL_ENV", "/somewhere/.venv")
-    monkeypatch.setenv("PYTEST_ADDOPTS", "-x")
-    monkeypatch.setenv("KWIK_KEPT", "kept")
+    """A child pytest run inherits nothing that ties it to this run, but the limit on the number of workers."""
+    run_variables = {
+        "PYTEST_XDIST_WORKER": "gw0",
+        "PYTEST_XDIST_WORKER_COUNT": "2",
+        "PYTEST_XDIST_TESTRUNUID": "a-run",
+        "PYTEST_CURRENT_TEST": "tests/test_x.py::test_x (call)",
+        "PYTEST_ADDOPTS": "-x",
+        "VIRTUAL_ENV": "/somewhere/.venv",
+        "KWIK_SWAP_SUITE": "1",
+    }
+    others = {"PYTEST_XDIST_AUTO_NUM_WORKERS": "2", "KWIK_KEPT": "kept"}
+    for name, value in {**run_variables, **others}.items():
+        monkeypatch.setenv(name, value)
 
     environment = child_environment()
 
-    assert not {"PYTEST_XDIST_WORKER", "PYTEST_CURRENT_TEST", "VIRTUAL_ENV", "PYTEST_ADDOPTS"} & environment.keys()
-    assert environment["KWIK_KEPT"] == "kept"
+    assert not run_variables.keys() & environment.keys()
+    assert {name: environment[name] for name in others} == others
 
 
 def test_swap_on_a_miniature_tree(tmp_path: Path) -> None:
@@ -431,6 +494,7 @@ def test_swap_on_a_miniature_tree(tmp_path: Path) -> None:
     assert (kwik / "a.py").read_text("utf-8") == "from kwik.c import VALUE\n"
     assert (kwik / "b.py").read_text("utf-8") == "SHARED = 1\n"
     assert (kwik / "c.py").read_text("utf-8") == "VALUE = 2\n"
+    assert not (kwik / "gone.py").exists()
     assert not (kwik / NEXT).exists()
     assert (tests / "test_a.py").read_text("utf-8") == "from tests.support import x\n"
     assert (tests / "support.py").read_text("utf-8") == "x = 1\n"
@@ -524,9 +588,48 @@ def test_swap_rejects_unsafe_remove_entries(tmp_path: Path, key: str, reason: st
     assert outside.read_text("utf-8") == "keep me\n"
 
 
-def test_swap_rejects_a_remove_entry_without_a_reason(tmp_path: Path) -> None:
-    """A `[remove]` entry needs a non-empty reason."""
-    make_miniature(tmp_path, removed='"tests/test_gone.py" = ""')
+@pytest.mark.parametrize(
+    ("key", "reason"),
+    [
+        ("../outside.txt", "climbs out"),
+        ("OUTSIDE", "absolute"),
+        ("src/kwik", "a directory"),
+        ("src/kwik/./gone.py", "not normalised"),
+        ("src/kwik/missing.py", "no such file"),
+        ("src/other.py", "not under src/kwik"),
+        ("tests/test_gone.py", "not under src/kwik"),
+        ("src/kwik/_next/c.py", "under src/kwik/_next"),
+        ("src/kwik/a.py", "provided by src/kwik/_next"),
+        ("src/kwik/link.py", "a symlink out of the tree"),
+    ],
+)
+def test_swap_rejects_unsafe_remove_modules_entries(tmp_path: Path, key: str, reason: str) -> None:
+    """A `[remove_modules]` key that is not an existing 1.x module 2.0 does not replace fails before any change."""
+    root = tmp_path / "tree"
+    outside = tmp_path / "outside.txt"
+    write(outside, "keep me\n")
+    entry_key = str(outside) if key == "OUTSIDE" else key
+    make_miniature(root, removed_modules=f'"{entry_key}" = "{reason}"')
+    write(root / "src" / "other.py", "")
+    (root / "src" / "kwik" / "link.py").symlink_to(outside)
+    before = snapshot(root)
+
+    result = run_swap("--in-place", cwd=root, check=False)
+
+    assert result.returncode == FAILED
+    assert f"[remove_modules] entry {entry_key!r}" in result.stderr
+    assert snapshot(root) == before
+    assert outside.read_text("utf-8") == "keep me\n"
+
+
+@pytest.mark.parametrize(
+    "tables",
+    [{"removed": '"tests/test_gone.py" = ""'}, {"removed_modules": '"src/kwik/gone.py" = ""'}],
+    ids=["remove", "remove_modules"],
+)
+def test_swap_rejects_a_remove_entry_without_a_reason(tmp_path: Path, tables: dict[str, str]) -> None:
+    """An entry of either removal table needs a non-empty reason."""
+    make_miniature(tmp_path, **tables)
 
     result = run_swap("--in-place", cwd=tmp_path, check=False)
 
