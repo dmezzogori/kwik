@@ -5,6 +5,7 @@ import os
 import random
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import libcst
@@ -320,6 +321,27 @@ def test_what_registers_nothing(tmp_path: Path, source: str) -> None:
     """A function is no root for a name that only looks like a registration, and what is outside is none."""
     roots = source_roots(tmp_path, source)
     assert (roots.async_roots, roots.unfollowed) == ({}, ())
+
+
+ASSIGNMENTS = 10
+ROOT_SECONDS = 2
+
+
+@pytest.mark.parametrize("value", ["{**row}", "row.copy()", "dict(row)", "{**row, **dict(row)}"])
+def test_a_dictionary_that_is_made_of_itself_many_times(tmp_path: Path, value: str) -> None:
+    """The time to tell whether it is that of the overrides does not grow with the orders of its assignments."""
+    lines = "".join(f"    if n == {number}:\n        row = {value}\n" for number in range(ASSIGNMENTS))
+    symbols = project(tmp_path, {"src/app/m.py": f"{HEADER}def e(row, n):\n{lines}    made(row)\n"})
+    start = time.process_time()
+    assert roots_of(tmp_path, symbols).unfollowed == ()
+    assert time.process_time() - start < ROOT_SECONDS
+
+
+def test_overrides_that_are_made_of_themselves(tmp_path: Path) -> None:
+    """They are found after a variable that was read before in the same question."""
+    source = "def e():\n    old = {}\n    old = {**old}\n    old = {**old, **app.dependency_overrides}\n    made(old)\n"
+    roots = source_roots(tmp_path, source)
+    assert problems(roots) == [(kinds.DEPENDENCY, kinds.PASSED_ON)]
 
 
 @pytest.mark.parametrize(

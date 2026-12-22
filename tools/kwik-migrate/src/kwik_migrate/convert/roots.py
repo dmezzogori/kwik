@@ -509,12 +509,17 @@ class _Registrations:
             yield None
 
     def _is_overrides(  # noqa: PLR0911
-        self, node: libcst.BaseExpression, scope: Scope, seen: frozenset[object] = frozenset()
+        self, node: libcst.BaseExpression, scope: Scope, seen: set[object] | None = None
     ) -> bool:
-        """Tell whether an expression is the dictionary of what an application overrides, or was made from it."""
+        """
+        Tell whether an expression is the dictionary of what an application overrides, or was made from it.
+
+        ``seen`` has all that was read for the question: once is enough, whatever way leads there.
+        """
+        seen = set() if seen is None else seen
         if (node, scope) in seen:
             return False
-        seen |= {(node, scope)}
+        seen.add((node, scope))
         match node:
             case libcst.Attribute(attr=libcst.Name(value=name)) if name == OVERRIDES:
                 return True
