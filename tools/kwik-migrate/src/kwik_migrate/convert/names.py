@@ -244,11 +244,28 @@ COROUTINE_DECORATORS = frozenset(
     }
 )
 """The decorators of libraries whose source asks whether the function is a coroutine function, and gives one then."""
+ONLY_WARN = frozenset({"typing_extensions.deprecated", "warnings.deprecated"})
+"""Those of them that do nothing around the call: they are right around a plain function that gives a coroutine too."""
 ASKS_FOR_COROUTINE = frozenset(
     {"inspect.iscoroutinefunction", "asyncio.iscoroutinefunction", "asgiref.sync.iscoroutinefunction"}
 )
 WRAPPER_ARGUMENTS = {"functools.update_wrapper": 0, "typing.cast": 1}
 """The functions that give back one of their arguments, with its position."""
+
+CONTAINERS = frozenset(f"builtins.{name}" for name in ("dict", "list", "set", "tuple"))
+CONTAINER_METHODS = frozenset(
+    {
+        *("append", "copy", "discard", "extend", "get", "insert", "items", "keys", "pop", "remove", "setdefault"),
+        *("update", "values"),
+    }
+)
+PURE_CALLS = CONTAINERS | {
+    *(f"builtins.{name}" for name in ("abs", "bool", "callable", "enumerate", "float", "frozenset", "hasattr", "int")),
+    *(f"builtins.{name}" for name in ("isinstance", "issubclass", "len", "max", "min", "range", "repr", "reversed")),
+    *(f"builtins.{name}" for name in ("sorted", "str", "sum", "type", "zip")),
+    *(PARTIAL, "typing.cast"),
+}
+"""The functions that prepare arguments: calling them touches nothing but what they are given."""
 
 GENERATOR_CONSUMERS = frozenset(
     f"builtins.{name}" for name in ("any", "all", "sum", "sorted", "list", "set", "tuple", "min", "max", "dict")

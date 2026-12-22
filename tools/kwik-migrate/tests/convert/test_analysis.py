@@ -4,16 +4,16 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from textwrap import indent
 
 import pytest
 from kwik_migrate.convert import tasks
-from kwik_migrate.convert.analysis import Analysis, CallSite, extend_with_fixtures
+from kwik_migrate.convert.analysis import Analysis, extend_with_fixtures
 from kwik_migrate.convert.tasks import Task
 
 from tests.conftest import write
 
 from .conftest import FIXTURES, analyse_, analyse_backwards, check_invariants, last_call, project
+from .snippets import HEADER, KWIK, LOAD, READ, ROUTE, awaited, blocked, codes, names, source_analysis, text_at
 
 
 def test_route_and_helpers_async(convert_roots: Path) -> None:
@@ -68,57 +68,6 @@ def test_already_async_entry_seeds_helper(convert_roots: Path) -> None:
 def test_external_override_reported(convert_roots: Path) -> None:
     """A method that a library calls stays sync and is reported."""
     assert any(e.code == "CV031" and "PasswordCheck.check" in e.message for e in analyse_(convert_roots).entries)
-
-
-HEADER = (
-    "import asyncio\nimport functools\nfrom contextlib import contextmanager\nfrom functools import partial\n"
-    "import anyio\nimport sqlalchemy\nfrom fastapi import APIRouter, Depends\n"
-    "from kwik.crud import Context, crud_users\nfrom kwik.database import (\n"
-    "    create_engine, create_session, create_session_factory, session_scope\n)\n"
-    "from kwik.testing.fixtures import rolled_back_session\n"
-    "from pydantic import BaseModel, field_validator\nfrom sqlalchemy import event\n"
-    "from sqlalchemy.orm import Session\nfrom vendor import Hook, made, wrap\n"
-    "router = APIRouter()\neng = sqlalchemy.create_engine('x')\n"
-)
-KWIK = "crud_users.get(entity_id=1, context=None)"
-LOAD = f"def load():\n    return {KWIK}\n"
-READ = "def read(session: Session):\n    return session.scalar(1)\n"
-ROUTE = "@router.get('/')\ndef route(session: Session, ctx: Context):\n    "
-
-
-def source_analysis(tmp_path: Path, source: str, **files: str) -> Analysis:
-    """Analyse a module ``app.m`` with the usual imports before ``source``; ``app.kept`` stays sync."""
-    write(tmp_path / "pyproject.toml", '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n')
-    others = {f"src/app/{name}.py": HEADER + text for name, text in files.items()}
-    a = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": HEADER + source, **others}))
-    check_invariants(a)
-    return a
-
-
-def text_at(analysis: Analysis, site: CallSite) -> str:
-    """Return the code at a place, which is on one line."""
-    code = analysis.facts.symbols.index.modules[site.module].wrapper.module.code
-    return code.splitlines()[site.line - 1][site.column : site.end_column]
-
-
-def awaited(analysis: Analysis) -> list[str]:
-    """Return the code of the calls that get an ``await``."""
-    return [text_at(analysis, site) for site in analysis.await_sites]
-
-
-def blocked(analysis: Analysis) -> list[tuple[str, str | None]]:
-    """Return the code of what is not awaited, each with the code of its finding."""
-    return [(text_at(analysis, item.site), item.code) for item in analysis.blocked]
-
-
-def codes(analysis: Analysis) -> list[str]:
-    """Return the codes of the entries."""
-    return [entry.code for entry in analysis.entries]
-
-
-def names(analysis: Analysis) -> set[str]:
-    """Return the converted functions, without the module they are in."""
-    return {name.split(".", 2)[2] for name in analysis.to_async}
 
 
 # -- where an await can stand ----------------------------------------------------------------------------------
@@ -199,7 +148,7 @@ def test_a_thread_that_runs_a_decorated_function(tmp_path: Path) -> None:
     source = f"@deco\n{LOAD}async def main():\n    await asyncio.to_thread(load)\n"
     a = source_analysis(tmp_path, f"deco = made()\n{source}")
     assert (a.offload_sites, ("asyncio.to_thread(load)", "CV022") in blocked(a)) == ({}, True)
-    a = source_analysis(tmp_path, f"{PASSED}{source}")
+    a = source_analysis(tmp_path, f"def deco(fn):\n    return fn\n{source}")
     assert (len(a.offload_sites), blocked(a)) == (1, [])
 
 
@@ -681,18 +630,6 @@ def test_a_converted_function_that_is_passed_on(tmp_path: Path, source: str, exp
     assert ("app.m.load" in a.uncalled) == (source == LOAD)
 
 
-def test_a_decorator_of_the_project_calls_what_is_converted(tmp_path: Path) -> None:
-    """Its wrapper has to await, unless it has another one for coroutines."""
-    deco = "def deco(fn):\n    def inner(*args):\n        return [fn(*args)]\n    return inner\n"
-    a = source_analysis(tmp_path, f"{deco}@deco\n{LOAD}def f():\n    load()\n")
-    assert (names(a), blocked(a)) == ({"load"}, [("fn(*args)", "CV022"), ("load()", "CV022")])
-    both = deco.replace(
-        "    return inner", "    async def outer(*args):\n        return await fn(*args)\n    return outer or inner"
-    )
-    a = source_analysis(tmp_path, f"{both}@deco\n{LOAD}")
-    assert (names(a), blocked(a)) == ({"load"}, [])
-
-
 def test_contextmanager_needs_a_sync_generator(tmp_path: Path) -> None:
     """A dependency that becomes an async generator cannot be used as a context manager, or be read by hand."""
     dep = "def dep():\n    yield crud_users.get(entity_id=1, context=None)\nx = Depends(dep)\n"
@@ -924,79 +861,7 @@ def test_an_async_session_given_to_a_parameter_without_a_type(
     assert codes(a) == ["CV022"] * (0 if is_property else len(uses))
 
 
-# -- calls under a decorator -----------------------------------------------------------------------------------
-
-
-BOTH = (
-    "def deco(fn):\n    if inspect.iscoroutinefunction(fn):\n        @functools.wraps(fn)\n"
-    "        async def outer(*args):\n            made()\n            return await fn(*args)\n        return outer\n"
-    "    @functools.wraps(fn)\n    def inner(*args):\n        result = fn(*args)\n        return result\n"
-    "    return inner\n"
-)
-ASSIGNED = (
-    "def deco(fn):\n    async def outer(*args):\n        return await fn(*args)\n"
-    "    def inner(*args):\n        return fn(*args)\n"
-    "    wrapper = outer if asyncio.iscoroutinefunction(fn) else inner\n    return functools.wraps(fn)(wrapper)\n"
-)
-PASSED = (
-    "def deco(fn):\n    @functools.wraps(fn)\n    def inner(*args):\n        made()\n        return fn(*args)\n"
-    "    return inner\n"
-)
-WRAPS = "def deco(fn):\n    def inner(*args):\n        {}\n    return inner\n"
-
-
-@pytest.mark.parametrize(
-    ("decorator", "use"),
-    [
-        (f"import inspect\n{BOTH}", "@deco"),
-        (f"import inspect\ndef make(name):\n{indent(BOTH, '    ')}    return deco\n", "@make(1)"),
-        (ASSIGNED, "@deco"),
-        (PASSED, "@deco"),
-        ("def deco(fn):\n    made(fn)\n    fn.tag = 1\n    return fn\n", "@deco"),
-        ("def make(name):\n    def deco(fn):\n        return fn\n    return deco\n", "@make('x')"),
-        (WRAPS.format("x = fn(*args)\n        return x"), "@deco"),
-        ("import tenacity\n", "@tenacity.retry(stop=1)"),
-        ("from tenacity import retry\n", "@retry"),
-        ("import backoff\n", "@backoff.on_exception(1, 2)"),
-        ("from typing_extensions import deprecated\n", "@deprecated('x')"),
-        ("from pydantic import validate_call\n", "@validate_call"),
-    ],
-)
-def test_a_decorator_that_gives_the_coroutine(tmp_path: Path, decorator: str, use: str) -> None:
-    """A call of the function gives its coroutine, so the caller is converted as for any other function."""
-    a = source_analysis(tmp_path, f"{decorator}{use}\n{LOAD}def f():\n    return load()\n")
-    assert names(a) == {"load", "f"}
-    assert awaited(a) == [KWIK, "load()"]
-    assert (blocked(a), a.entries) == ([], ())
-
-
-@pytest.mark.parametrize(
-    ("decorator", "use"),
-    [
-        # What runs is not known, or not that.
-        ("", "@wrap"),
-        (WRAPS.format("x = fn(*args)\n        made(x)\n        return x"), "@deco"),
-        (WRAPS.format("return [fn(*args)]"), "@deco"),
-        (WRAPS.format("if made():\n            return 1\n        return fn(*args)"), "@deco"),
-        (WRAPS.format("if made():\n            return fn(*args)"), "@deco"),
-        (PASSED.replace("made()", "crud_users.get(entity_id=2, context=None)"), "@deco"),
-        (BOTH.replace("inspect.iscoroutinefunction(fn)", "made()"), "@deco"),
-        (BOTH.replace("await fn", "fn"), "@deco"),
-    ],
-)
-def test_a_decorator_that_may_give_something_else(tmp_path: Path, decorator: str, use: str) -> None:
-    """The caller has to be edited: it is one finding, with the function and its decorator."""
-    source = f"import inspect\n{decorator}{use}\n{LOAD}def f():\n    load()\n    return load()\n"
-    a = source_analysis(tmp_path, source)
-    assert "load" in names(a)
-    assert "f" not in names(a)
-    assert [item for item in blocked(a) if item[0] == "load()"] == [("load()", "CV022")] * 2
-    [entry] = [entry for entry in a.entries if "`app.m.f`" in entry.message]
-    assert (entry.code, "`app.m.load`" in entry.message, use.partition("(")[0][1:] in entry.message) == (
-        "CV022",
-        True,
-        True,
-    )
+# -- calls that are not proven ---------------------------------------------------------------------------------
 
 
 def test_an_async_session_that_sync_code_gives_to_an_untyped_parameter(tmp_path: Path) -> None:

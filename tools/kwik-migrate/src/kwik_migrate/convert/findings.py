@@ -48,6 +48,9 @@ UNPROVEN = "it is called in a way that does not prove that its coroutine comes b
 OF_PROTOCOL = "it is a method of the protocol `{}`, which any class may take the place of"
 HIDDEN = "its decorator {} may not give its coroutine"
 DECORATED = "its decorator calls it without awaiting it"
+AROUND = "it {}, and gets the coroutine before it has run"
+IN_WRAPPER = "in the wrapper `{}`, which has to await what it is around as well"
+LIBRARY_AROUND = "`{}` takes the plain wrapper `{}` for a sync function, and is done before the coroutine has run"
 IN_TABLE = "it is named here and not called, and nothing in sight calls it"
 PASSED_ON = "it is named here and not called: what calls it from there must await it"
 UNDER_DECORATOR = "a decorator that is not known calls it, and nothing in sight does"
@@ -78,12 +81,20 @@ FIX_TEST = "make the test async, with the fixtures of kwik, or test a function t
 GIVE_SYNC = "call it through `run_sync`: `await connection.run_sync(...)`, or `await session.run_sync(...)`"
 MANAGE_ASYNC = "make it an `@asynccontextmanager`, or use `kwik.database.async_session_scope`"
 AWAIT_IN_WRAPPER = "add an `async def` wrapper that awaits it, chosen with `inspect.iscoroutinefunction`"
+AWAIT_IT_THERE = "await it in the wrapper"
+AWAIT_BELOW = "make `{}` an `async def` wrapper that awaits it, chosen with `inspect.iscoroutinefunction`"
 UNFIT = "give it another name, or make it a coroutine"
 SPLIT_FACTORY = "make a sync one of its own for the code that stays sync"
 BRIDGE = "run the coroutine through `kwik.bridge`, or keep a sync version of what it needs"
 FOLLOW = "check by hand what it runs, or add that function to `async_roots`"
 MANY = 3
 """How many targets a message names."""
+
+
+def listed(parts: Sequence[str]) -> str:
+    """Return the ends of a sentence as one."""
+    *others, last = parts
+    return f"{', '.join(others)} and {last}" if others else last
 
 
 def describe(stay: Stay) -> str:
@@ -141,6 +152,9 @@ class Findings:
                 message = f"`{first.holder}` uses {targets}: {first.reason}"
                 return self._entry("CV054", *place, message, FIX_TEST)
             case "script":
+                message = f"`{first.target}` becomes a coroutine, and {first.reason}"
+                return self._entry("CV022", *place, message, first.fix or "")
+            case "stack":
                 message = f"`{first.target}` becomes a coroutine, and {first.reason}"
                 return self._entry("CV022", *place, message, first.fix or "")
             case "value":

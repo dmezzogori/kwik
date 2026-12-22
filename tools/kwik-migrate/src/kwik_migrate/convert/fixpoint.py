@@ -6,7 +6,7 @@ What decides which functions are converted, and the two nested fixpoints that do
 
 from __future__ import annotations
 
-from dataclasses import astuple, dataclass, replace
+from dataclasses import astuple, dataclass
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -14,7 +14,9 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.contexts import (
     CALLBACK,
+    VARIANT,
     WITH_SYNC_SESSION,
+    WRAPPER,
     consumer_of,
     find_excluded,
     find_sync_only,
@@ -94,11 +96,19 @@ class Facts:
         self.uses = find_uses(symbols, graph, store_sessions(symbols, self.stores), more)
         self.kept = {name: reason for name, reason in roots.sync_roots.items() if name not in self.forced}
         """The sync roots."""
+        self.wrapped = {
+            name: found
+            for name, others in graph.wrappers.items()
+            if (found := tuple(other for other in others if self.sync_only.get(other) in {WRAPPER, VARIANT}))
+        }
+        """For each function under decorators of the project, the plain wrappers in its place, which stay sync."""
+        self.around: dict[str, list[str]] = {}
+        """For each of those wrappers, the functions it is around."""
+        for name, others in self.wrapped.items():
+            for other in others:
+                self.around.setdefault(other, []).append(name)
         tasks = {name: info for name, info in find_tasks(symbols, graph).items() if name not in self.forced}
         self.reaching = self._reaching()
-        # A wrapper that becomes a coroutine itself no longer returns what the function gives.
-        kept = tuple(use for use in self.uses.uses if use.through.isdisjoint(self.reaching))
-        self.uses = replace(self.uses, uses=kept)
         self.tasks = classify_tasks(tasks, symbols, self.reaching)
         self.split_tasks = frozenset(name for name, task in self.tasks.items() if task.state == "split")
 
@@ -112,16 +122,25 @@ class Facts:
         """The functions that never get an async session, whoever calls them."""
         self.outside = self.apart | self.kept.keys()
         """Those, and the sync roots: none of them counts as run in the event loop."""
+        self.idle = {
+            name: found
+            for name in self.wrapped
+            if name not in self.outside and name not in self.sync_only and name not in self.asynchronous
+            if (found := frozenset(self.uses.decorators.of(symbols.functions[name]).idle))
+        }
+        """For each function that may be converted, the variants of its wrappers that do not run once it is."""
         self.loop_starts = sorted((roots.async_roots.keys() | self.split_tasks) - self.outside)
-        self.leads_to = self.calls_that(self.in_loop)
+        self.leads_to = self.calls_that(self.in_loop, with_idle=False)
         """What each function calls that runs in the event loop, or in a thread it waits for, when it does."""
-        self.leads_directly_to = self.calls_that(lambda _: True, with_threads=False)
+        self.leads_directly_to = self.calls_that(lambda _: True, with_threads=False, with_idle=False)
         """What each function calls in its own thread, whatever it passes."""
         self.called = self.calls_that(lambda edge: edge.caller not in with_sync_session or self.passes_parameter(edge))
         """What each function calls, in whatever way; what SQLAlchemy calls only counts with the session it is given."""
         self.pinned, self.failing, self.shares = self._sync_side(with_sync_session)
 
         self._sort_uses()
+        self.needed_by_idle = frozenset(name for name in self.idle if self._idle_awaits(name))
+        """The functions with a sync variant that would await: they are converted, for the async one to run."""
         self.dependents: dict[CallSite, list[CallSite]] = {}
         for site, factory in self.uses.factories.items():
             for need in factory.needs:
@@ -189,7 +208,7 @@ class Facts:
         return isinstance(edge.node, libcst.Call) and any(_starts_from(node, own) for node in given_to(edge.node))
 
     def calls_that(
-        self, follow: Callable[[CallEdge], bool], *, with_threads: bool = True
+        self, follow: Callable[[CallEdge], bool], *, with_threads: bool = True, with_idle: bool = True
     ) -> dict[str, tuple[str, ...]]:
         """
         Return what each function may run: what it calls, what it gives to a function that calls it, and overrides.
@@ -208,7 +227,19 @@ class Facts:
         for table in (self.graph.overrides, self.graph.wrappers):
             for name, others in table.items():
                 found.setdefault(name, {}).update(dict.fromkeys(others))
+        for name, others in self.idle.items() if not with_idle else ():
+            found[name] = {callee: None for callee in found[name] if callee not in others}
         return {name: tuple(callees) for name, callees in found.items()}
+
+    def _idle_awaits(self, function: str) -> bool:
+        """Tell whether a sync variant around a function uses a session or a coroutine, not counting the function."""
+        uses = {use.holder for use in self.uses.uses if use.kind != "project" and use.place != "run_sync"}
+        reached = nearest({name: name for name in self.idle[function]}, self.called, without={function})
+        return not (uses | self.forced).isdisjoint(reached)
+
+    def awaiting(self, holder: str) -> Sequence[str]:
+        """Return what is converted when code in ``holder`` awaits: for a wrapper, what it is around."""
+        return self.around.get(holder, (holder,))
 
     def _reaching(self) -> frozenset[str]:
         """Return the functions that lead to the use of a coroutine if everything that can be converted is."""
@@ -509,8 +540,14 @@ def _convert(
     def may_convert(name: str) -> bool:
         return name in facts.symbols.functions and name not in facts.asynchronous and name not in stays
 
+    def own(name: str) -> tuple[str, ...]:
+        """Return a function with the wrappers that run around it: what they await converts it."""
+        wrappers = facts.wrapped.get(name, ())
+        return (name, *(wrapper for wrapper in wrappers if wrapper not in facts.idle.get(name, ())))
+
     pending: list[tuple[str, set[str]]] = [(name, running) for name in facts.loop_starts]
-    pending += [(name, converted) for name in (*facts.forced, *facts.await_kwik)]
+    pending += [(name, converted) for name in facts.forced]
+    pending += [(name, converted) for holder in facts.await_kwik for name in facts.awaiting(holder)]
     while pending:
         name, found = pending.pop()
         if name in found or (not may_convert(name) if found is converted else name in outside):
@@ -518,17 +555,20 @@ def _convert(
         found.add(name)
         if found is converted:
             pending += [(member, converted) for member in facts.families.of(name)]
-            pending += [(caller, converted) for caller in facts.callers.get(name, ())]
+            pending += [
+                (caller, converted) for holder in facts.callers.get(name, ()) for caller in facts.awaiting(holder)
+            ]
             pending += [(name, running), (name, inside)]
         elif found is running:
             pending += [(callee, running) for callee in facts.leads_to.get(name, ())]
             if name in facts.asynchronous:
                 pending.append((name, inside))
-            if any(needs.isdisjoint(failed) for needs in facts.session_needs.get(name, ())):
+            needs = [one for holder in own(name) for one in facts.session_needs.get(holder, ())]
+            if name in facts.needed_by_idle or any(one.isdisjoint(failed) for one in needs):
                 pending.append((name, converted))
         else:
             pending += [(callee, inside) for callee in facts.leads_directly_to.get(name, ())]
-            if name in facts.starts_loop:
+            if not facts.starts_loop.isdisjoint(own(name)):
                 pending.append((name, converted))
     return converted, running, inside
 

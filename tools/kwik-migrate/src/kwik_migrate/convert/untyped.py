@@ -14,9 +14,10 @@ from typing import TYPE_CHECKING
 import libcst
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, resolve_call
 from kwik_migrate.convert.uses import CallSite, call_in_thread
-from kwik_migrate.convert.values import PLAIN, State
+from kwik_migrate.convert.values import ASYNC, PLAIN, State
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.origins import Given
     from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
-    from kwik_migrate.convert.symbols import SymbolIndex
+    from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
     from kwik_migrate.convert.uses import Uses
     from kwik_migrate.convert.values import Value
 
@@ -58,6 +59,18 @@ def awaitable_name(method: str, kind: str | None, symbols: SymbolIndex, *, is_en
     return None
 
 
+def given_to_wrapper(wrapper: RawFunction, calls: Iterable[libcst.Call], function: FunctionInfo) -> Given:
+    """Return the parameters of a wrapper that it passes on, in ``calls``, as the async objects of ``function``."""
+    own = {param.name.value for _, param in wrapper.parameters}
+    found: dict[str, Value] = {}
+    for call in calls:
+        for position, parameter in enumerate(function.parameters):
+            passed = argument(call, None if parameter.kind == "keyword_only" else position, parameter.name)
+            if parameter.annotation in CONVERTED_OWNERS and isinstance(passed, libcst.Name) and passed.value in own:
+                found[passed.value] = ASYNC.of_kind(parameter.annotation)
+    return tuple(sorted(found.items()))
+
+
 class UntypedReader:
     """Follows the async objects that calls pass."""
 
@@ -67,6 +80,7 @@ class UntypedReader:
         self._rewritten = rewritten
         self._uses = uses
         self._overrides = graph.overrides
+        self._wrappers = graph.wrappers
         self._callees: dict[libcst.CSTNode, list[str]] = {}
         for edge in graph.edges:
             if edge.kind in {"call", "unproven", "thread"}:
@@ -86,20 +100,24 @@ class UntypedReader:
         self._known = {(use.code.node, use.form) for use in uses.uses}
         self._settled = graph.code.awaited
 
-    def read(self, starts: Iterable[Scope]) -> list[UntypedUse]:
-        """Return what is reached from the calls in the functions ``starts``, which have async objects."""
+    def read(self, starts: Iterable[Scope], given: Iterable[tuple[RawFunction, Given]] = ()) -> list[UntypedUse]:
+        """
+        Return what is reached from the calls in the functions ``starts``, which have async objects.
+
+        ``given`` has functions with async objects that no call in sight gives them.
+        """
         found: dict[tuple[CallSite, str], UntypedUse] = {}
         read: dict[RawFunction, set[Given]] = {}
-        pending = [passed for scope in starts for passed in self._passed(scope, ())]
+        pending = [*given, *(passed for scope in starts for passed in self._passed(scope, ()))]
         while pending:
-            function, given = pending.pop()
+            function, values = pending.pop()
             readings = read.setdefault(function, set())
-            if given in readings or len(readings) == MAX_READINGS:
+            if values in readings or len(readings) == MAX_READINGS:
                 continue
-            readings.add(given)
-            for use in self._uses_in(function.scope, given):
+            readings.add(values)
+            for use in self._uses_in(function.scope, values):
                 found.setdefault((use.site, use.target), use)
-            pending += self._passed(function.scope, given)
+            pending += self._passed(function.scope, values)
         return [found[key] for key in sorted(found)]
 
     def _passed(self, scope: Scope, given: Given) -> Iterator[tuple[RawFunction, Given]]:
@@ -112,8 +130,9 @@ class UntypedReader:
         for site in self._calls.get(scope, ()):
             callees = self._callees.get(site.node, ())
             call = call_in_thread(site.node, scope, self._symbols) or site.node
-            # The object may be of a class that overrides the method.
-            for callee in dict.fromkeys(name for one in callees for name in (one, *self._overrides.get(one, ()))):
+            # The object may be of a class that overrides the method, and a decorator may have a wrapper in its place.
+            behind = [name for one in callees for name in (one, *self._overrides.get(one, ()))]
+            for callee in dict.fromkeys(name for one in behind for name in (one, *self._wrappers.get(one, ()))):
                 for function in self._symbols.definitions_of(callee, rebound=True):
                     values = self._symbols.origins.passed(function, call, scope, given)
                     bare = ((name, self._bare(value)) for name, value in values)

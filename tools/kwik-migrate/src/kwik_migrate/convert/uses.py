@@ -88,8 +88,6 @@ class Use:
     """The call is awaited already, or entered with ``async with``."""
     is_untold: bool = False
     """The object may be a session or another one, so it is not proven that its method is a coroutine."""
-    through: frozenset[str] = frozenset()
-    """The wrappers of the project's decorators that give the coroutine as long as they stay sync."""
     runner: str | None = None
     """The function that is given the coroutine and runs it."""
 
@@ -237,7 +235,6 @@ class _Finder:
         needs: frozenset[CallSite] = frozenset(),
         passes: frozenset[CallSite] = frozenset(),
         is_untold: bool = False,
-        through: frozenset[str] = frozenset(),
     ) -> None:
         place: Place = "annotation" if site.node in self._code.in_annotations else "body"
         within = None
@@ -260,7 +257,6 @@ class _Finder:
                 passes=passes,
                 is_done=site.node in self._code.awaited,
                 is_untold=is_untold,
-                through=through,
                 runner=self.runners.get(site.node),
             )
         )
@@ -289,10 +285,7 @@ class _Finder:
         found = self._resolved(site)
         if found is None:
             if (callee := self._decorated(site)) is not None:
-                passes = self._passed(call, scope)
-                self._add(
-                    site, "await", "project", callee.name, passes=passes, through=self.decorators.wrappers(callee)
-                )
+                self._add(site, "await", "project", callee.name, passes=self._passed(call, scope))
             else:
                 self._read_untold(site)
             return

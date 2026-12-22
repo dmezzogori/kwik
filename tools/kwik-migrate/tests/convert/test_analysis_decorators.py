@@ -1,0 +1,309 @@
+"""Tests for the calls of functions under decorators, and for what the wrappers do around a coroutine."""
+
+from pathlib import Path
+from textwrap import indent
+
+import pytest
+
+from .snippets import KWIK, LOAD, READ, ROUTE, awaited, blocked, codes, names, source_analysis, text_at
+
+BOTH = (
+    "import inspect\ndef deco(fn):\n    if inspect.iscoroutinefunction(fn):\n        @functools.wraps(fn)\n"
+    "        async def outer(*args):\n            made()\n            return await fn(*args)\n        return outer\n"
+    "    @functools.wraps(fn)\n    def inner(*args):\n        result = fn(*args)\n        return result\n"
+    "    return inner\n"
+)
+ASSIGNED = (
+    "def deco(fn):\n    async def outer(*args):\n        return await fn(*args)\n"
+    "    def inner(*args):\n        return fn(*args)\n"
+    "    wrapper = outer if asyncio.iscoroutinefunction(fn) else inner\n    return functools.wraps(fn)(wrapper)\n"
+)
+WRAPS = "def deco(fn):\n    def inner(*args, **kwargs):\n        {}\n    return inner\n"
+PASSED = WRAPS.format("return fn(*args)")
+CALLED = f"@deco\n{LOAD}def f():\n    return load()\n"
+
+
+# -- what a call gives -----------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("decorator", "use"),
+    [
+        (BOTH, "@deco"),
+        (f"def make(name):\n{indent(BOTH, '    ')}    return deco\n", "@make(1)"),
+        (ASSIGNED, "@deco"),
+        (PASSED, "@deco"),
+        ("def deco(fn):\n    made(fn)\n    fn.tag = 1\n    return fn\n", "@deco"),
+        ("def make(name):\n    def deco(fn):\n        return fn\n    return deco\n", "@make('x')"),
+        ("import tenacity\n", "@tenacity.retry(stop=1)"),
+        ("from tenacity import retry\n", "@retry"),
+        ("import backoff\n", "@backoff.on_exception(1, 2)"),
+        ("from typing_extensions import deprecated\n", "@deprecated('x')"),
+        ("from pydantic import validate_call\n", "@validate_call"),
+        # A coroutine of its own that awaits, whatever runs it.
+        (BOTH.replace("await fn(*args)", "await asyncio.wait_for(fn(*args), 1)"), "@deco"),
+        (BOTH.replace("return await fn(*args)", "call = fn(*args)\n            return await call"), "@deco"),
+        ("def deco(fn):\n    async def inner(*args):\n        return await fn(*args)\n    return inner\n", "@deco"),
+        # What it returns is made by another function, or by a call of one.
+        (f"{BOTH}def make(name):\n    return deco\n", "@make(1)"),
+        (
+            f"def _make(kind, name):\n{indent(BOTH, '    ')}    return deco\ndef make(*p):\n    return _make('x', p)\n",
+            "@make(1)",
+        ),
+        (f"def make(name):\n{indent(BOTH, '    ')}    return deco\nok = make(1)\n", "@ok"),
+        (
+            f"def make(name):\n{indent(BOTH, '    ')}    return deco\ndef two():\n    ok = make(1)\n    return ok\n",
+            "@two()",
+        ),
+        (f"{BOTH}def other(fn):\n    return deco(fn)\n", "@other"),
+        (f"{BOTH}def other(fn):\n    result = deco(fn=fn)\n    return result\n", "@other"),
+        (f"def make(name):\n{indent(BOTH, '    ')}    return deco\ndef other(fn):\n    return make(1)(fn)\n", "@other"),
+        ("def deco(fn):\n    return partial(fn, 1)\n", "@deco"),
+    ],
+)
+def test_a_decorator_that_gives_the_coroutine(tmp_path: Path, decorator: str, use: str) -> None:
+    """A call of the function gives its coroutine, so the caller is converted as for any other function."""
+    a = source_analysis(tmp_path, f"{decorator}{use}\n{LOAD}def f():\n    return load()\n")
+    assert {"load", "f"} <= names(a)
+    assert awaited(a) == [KWIK, "load()"]
+    assert (blocked(a), a.entries) == ([], ())
+
+
+@pytest.mark.parametrize(
+    ("decorator", "use"),
+    [
+        # What runs is not known, or not the function.
+        ("", "@wrap"),
+        (WRAPS.format("return 1"), "@deco"),
+        (WRAPS.format("return wrap(fn)(*args)"), "@deco"),
+        (BOTH.replace("inspect.iscoroutinefunction(fn)", "made()"), "@deco"),
+        ("def make(n):\n    return make(n)\n", "@make(1)"),
+        ("def deco(fn):\n    return deco(fn)\n", "@deco"),
+        ("def deco(fn):\n    return wrap(fn)\n", "@deco"),
+    ],
+)
+def test_a_decorator_that_may_give_something_else(tmp_path: Path, decorator: str, use: str) -> None:
+    """The caller has to be edited: it is one finding, with the function and its decorator."""
+    source = f"{decorator}{use}\n{LOAD}def f():\n    load()\n    return load()\n"
+    a = source_analysis(tmp_path, source)
+    assert "load" in names(a)
+    assert "f" not in names(a)
+    assert [item for item in blocked(a) if item[0] == "load()"] == [("load()", "CV022")] * 2
+    [entry] = [entry for entry in a.entries if "`app.m.f`" in entry.message]
+    assert (entry.code, "`app.m.load`" in entry.message, use.partition("(")[0][1:] in entry.message) == (
+        "CV022",
+        True,
+        True,
+    )
+
+
+# -- what a wrapper does around it -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return fn(*args)",
+        "x = fn(*args)\n        return x",
+        "x: int = fn(*args)\n        return x",
+        "'''Text.'''\n        return fn(*args)",
+        "kwargs.setdefault('limit', 10)\n        return fn(*args, **kwargs)",
+        "args = args[1:]\n        kwargs['n'] = len(args)\n        return fn(*args, **kwargs)",
+        "if 'n' not in kwargs:\n            kwargs['n'] = dict(a=1)\n        return fn(*args, **kwargs)",
+        "new = {**kwargs, 'a': 1}\n        new.update(b=2)\n        return fn(*args, **new)",
+    ],
+)
+def test_a_wrapper_that_only_passes_the_coroutine_on(tmp_path: Path, body: str) -> None:
+    """Around a coroutine that nothing awaits it does what it did."""
+    a = source_analysis(tmp_path, WRAPS.format(body) + CALLED)
+    assert (names(a), awaited(a), blocked(a)) == ({"load", "f"}, [KWIK, "load()"], [])
+
+
+@pytest.mark.parametrize(
+    ("body", "text"),
+    [
+        (
+            "try:\n            return fn(*args)\n        except ValueError as e:\n            raise made() from e",
+            "handles",
+        ),
+        ("try:\n            return fn(*args)\n        finally:\n            made()", "`finally`"),
+        ("start = made()\n        result = fn(*args)\n        made(start)\n        return result", "after it"),
+        ("with LOCK:\n            return fn(*args)", "`LOCK`"),
+        ("import contextlib\n        with contextlib.suppress(KeyError):\n            return fn(*args)", "suppress"),
+        (
+            (
+                "for _ in range(3):\n            try:\n                return fn(*args)\n"
+                "            except ValueError:\n                continue\n        raise made()"
+            ),
+            "repeats",
+        ),
+        ("made()\n        return fn(*args)", "before it"),
+        ("print(1)\n        return fn(*args)", "before it"),
+        ("inner.calls += 1\n        return fn(*args)", "before it"),
+        ("return fn(made(), *args)", "before it"),
+        ("x = fn(*args)\n        made(x)\n        return x", "what it gives"),
+        ("return [fn(*args)]", "what it gives"),
+        ("return fn(*args) or 1", "what it gives"),
+        ("if args:\n            return 1\n        return fn(*args)", "something else"),
+        ("if args:\n            return fn(*args)", "something else"),
+        ("crud_users.get(entity_id=2, context=None)\n        return fn(*args)", "AutoCRUD.get"),
+        ("session = args[0]\n        session.get(1)\n        return fn(*args)", "before it"),
+    ],
+)
+def test_a_wrapper_that_does_more(tmp_path: Path, body: str, text: str) -> None:
+    """The callers await, which is right once the wrapper does, and the wrapper is one finding."""
+    a = source_analysis(tmp_path, f"LOCK = made()\n{WRAPS.format(body)}{CALLED}")
+    assert (names(a), awaited(a)) == ({"load", "f"}, [KWIK, "load()"])
+    [entry] = a.entries
+    assert (entry.code, "`app.m.deco.<locals>.inner`" in entry.message) == ("CV022", True)
+    assert text in entry.message
+    assert "`async def` wrapper" in (entry.fix or "")
+    assert [item.cause is None for item in a.blocked].count(True) == 1
+
+
+def test_what_a_wrapper_does_is_said_once(tmp_path: Path) -> None:
+    """The code of a handler is what handles it."""
+    body = (
+        "try:\n            return fn(*args)\n        except KeyError:\n            made()\n            raise\n"
+        "        finally:\n"
+    )
+    a = source_analysis(tmp_path, WRAPS.format(f"{body}            made()") + CALLED)
+    assert ": it handles what it raises and runs `finally` after it, and gets" in a.entries[0].message
+
+
+def test_a_decorator_written_in_the_class_that_uses_it(tmp_path: Path) -> None:
+    """Without an object before its name it has no ``self``."""
+    source = (
+        f"class K:\n{indent(PASSED, '    ')}    @deco\n    def go(self):\n        return {KWIK}\n"
+        "    def make(self, fn):\n        def inner(*args):\n            return fn(*args)\n        return inner\n"
+        f"k = K()\n@k.make\n{LOAD}def f():\n    k.go()\n    load()\n"
+    )
+    a = source_analysis(tmp_path, source)
+    assert (names(a), awaited(a), blocked(a)) == ({"K.go", "load", "f"}, [KWIK, KWIK, "k.go()", "load()"], [])
+
+
+def test_a_wrapper_around_several_functions(tmp_path: Path) -> None:
+    """It is one finding, whatever it is around."""
+    source = (
+        f"{WRAPS.format('return [fn(*args)]')}@deco\n{LOAD}@deco\n{LOAD.replace('load', 'more')}@deco\ndef no(): ...\n"
+    )
+    a = source_analysis(tmp_path, f"{source}def f():\n    load()\n    more()\n    no()\n")
+    assert (names(a), codes(a)) == ({"load", "more", "f"}, ["CV022"])
+    assert all(f"`app.m.{name}`" in a.entries[0].message for name in ("load", "more"))
+
+
+AFTER = (
+    "def deco(fn):\n    def inner({}):\n        r = fn(session, *args)\n"
+    "        session.commit()\n        return r\n    return inner\n"
+)
+BEFORE = AFTER.replace("r = fn(session, *args)", "if not session.scalar(1):\n            raise made()").replace(
+    "session.commit()\n        return r", "return fn(session, *args)"
+)
+
+
+@pytest.mark.parametrize("parameters", ["session, *args", "session: Session, *args"])
+@pytest.mark.parametrize(("wrapper", "use"), [(AFTER, "session.commit()"), (BEFORE, "session.scalar(1)")])
+def test_a_wrapper_that_uses_the_session(tmp_path: Path, wrapper: str, use: str, parameters: str) -> None:
+    """What it does with the session is covered by the finding of the wrapper."""
+    source = wrapper.format(parameters)
+    for body in ("session.flush()", "return session.info"):
+        # Also the function around which it does so is converted: an ``async def`` wrapper needs one.
+        a = source_analysis(tmp_path, f"{source}@deco\ndef load(session: Session):\n    {body}\n{ROUTE}load(session)\n")
+        if parameters.startswith("session:") or "flush" in body:
+            assert names(a) == {"load", "route"}
+            assert ("load(session)" in awaited(a), codes(a)) == (True, ["CV022"])
+            [cause] = [item for item in a.blocked if item.cause is None]
+            assert text_at(a, cause.site) == "fn(session, *args)"
+            others = [item for item in a.blocked if item.cause is not None]
+            assert [(text_at(a, item.site), item.code, item.cause) for item in others] == [(use, "CV022", cause.site)]
+
+
+def test_a_wrapper_of_code_that_stays_sync(tmp_path: Path) -> None:
+    """Nothing is said of it, and a function that shares it is converted all the same."""
+    wrapper = AFTER.format("session: Session, *args")
+    kept = (
+        "from app.m import deco\n@deco\ndef old(session: Session):\n    session.flush()\n"
+        "def run():\n    old(Session(eng))\n"
+    )
+    a = source_analysis(tmp_path, wrapper, kept=kept)
+    assert (a.to_async, a.blocked) == (frozenset(), ())
+    a = source_analysis(tmp_path, f"{wrapper}@deco\n{READ}{ROUTE}read(session)\n", kept=kept)
+    assert (names(a), codes(a), a.split_needed) == ({"read", "route"}, ["CV022"], {})
+
+
+# -- several decorators ----------------------------------------------------------------------------------------
+
+
+TIMED = BOTH.replace(
+    "        result = fn(*args)\n        return result\n",
+    "        result = fn(*args)\n        made()\n        return result\n",
+).replace("deco", "timed")
+
+
+@pytest.mark.parametrize(
+    ("decorators", "expected"),
+    [
+        ("@timed\n", None),
+        ("@timed\n@timed\n", None),
+        ("@audit\n@timed\n", None),
+        ("@timed\n@again\n", None),
+        ("@timed\n@part\n", None),
+        # The pair gets a plain function that returns a coroutine, and takes it for a sync one.
+        ("@timed\n@audit\n", "app.m.timed.<locals>.inner"),
+        ("@again\n@audit\n", "app.m.load"),
+        ("@again\n@timed\n@audit\n@timed\n", "both"),
+        ("@old\n@audit\n", None),
+    ],
+)
+def test_a_stack_of_decorators(tmp_path: Path, decorators: str, expected: str | None) -> None:
+    """Only one that is given a coroutine function runs its async variant."""
+    defined = (
+        "from tenacity import retry as again\nfrom warnings import deprecated\nold = deprecated('x')\n"
+        f"{TIMED}{PASSED.replace('deco', 'audit')}def part(fn):\n    return partial(fn)\n"
+    )
+    if "@old" in decorators:
+        decorators = decorators.replace("@old", "@deprecated('x')")
+    a = source_analysis(tmp_path, f"{defined}{decorators}{LOAD}def f():\n    return load()\n")
+    assert {"load", "f"} <= names(a)
+    assert "load()" in awaited(a)
+    if expected == "both":
+        assert codes(a) == ["CV022", "CV022"]
+    elif expected is None:
+        assert (blocked(a), a.entries) == ([], ())
+    else:
+        [entry] = a.entries
+        assert (entry.code, f"`{expected}`" in entry.message) == ("CV022", True)
+        assert "`app.m.audit.<locals>.inner`" in f"{entry.message} {entry.fix}"
+
+
+def test_the_sync_variant_of_a_pair_does_not_run_around_a_coroutine(tmp_path: Path) -> None:
+    """What it awaits converts the function it is around, whose coroutine then goes to the other variant."""
+    pair = (
+        "import inspect\ndef guard(fn):\n    if inspect.iscoroutinefunction(fn):\n"
+        "        async def outer(session: Session):\n            session.scalar(2)\n"
+        "            return await fn(session)\n        return outer\n"
+        "    def inner(session: Session):\n        session.scalar(1)\n        return fn(session)\n    return inner\n"
+    )
+    a = source_analysis(tmp_path, f"{pair}@guard\ndef load(session: Session):\n    return 1\n{ROUTE}load(session)\n")
+    assert (names(a), awaited(a)) == ({"load", "route"}, ["session.scalar(2)", "load(session)"])
+    assert (blocked(a), a.entries) == ([], ())
+
+
+def test_a_decorator_of_the_project_calls_what_is_converted(tmp_path: Path) -> None:
+    """Its wrapper has to await also when nothing says what the decorator gives."""
+    deco = "def deco(fn):\n    def inner(*args):\n        return [fn(*args)]\n    return made() or inner\n"
+    a = source_analysis(tmp_path, f"{deco}@deco\n{LOAD}def f():\n    load()\n")
+    assert (names(a), blocked(a)) == ({"load"}, [("fn(*args)", "CV022"), ("load()", "CV022")])
+
+
+def test_a_decorator_in_another_module(tmp_path: Path) -> None:
+    """A variable that holds one is followed through its import."""
+    guard = f"def make(name):\n{indent(BOTH, '    ')}    return deco\nok = make(1)\n"
+    a = source_analysis(
+        tmp_path,
+        f"from app.guard import ok\nfrom app import guard\n@ok\n{CALLED.partition(chr(10))[2]}"
+        f"@guard.ok\n{LOAD.replace('load', 'more')}def g():\n    more()\n",
+        guard=guard,
+    )
+    assert {"load", "more", "f", "g"} <= names(a)
+    assert a.entries == ()

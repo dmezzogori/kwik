@@ -60,21 +60,23 @@ from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
 from kwik_migrate.convert.resolve import is_transparent
 from kwik_migrate.convert.roots import ALREADY_ASYNC, EXTERNAL_OVERRIDE, FIXTURE, TEST
 from kwik_migrate.convert.symbols import FunctionInfo
-from kwik_migrate.convert.untyped import UntypedReader
+from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, direct_offload
 from kwik_migrate.convert.values import State
+from kwik_migrate.convert.wrappers import calls_of
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
     from kwik_migrate.convert.calls import CallEdge, ValueReference
     from kwik_migrate.convert.config import Config
+    from kwik_migrate.convert.decorators import Around
     from kwik_migrate.convert.fixpoint import Solution
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.roots import Roots
-    from kwik_migrate.convert.scopes import Scope
+    from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
-    from kwik_migrate.convert.symbols import ClassInfo, SymbolIndex
+    from kwik_migrate.convert.symbols import ClassInfo, Span, SymbolIndex
     from kwik_migrate.convert.tasks import Task
     from kwik_migrate.convert.uses import Factory, Use
     from kwik_migrate.report import Entry
@@ -208,6 +210,7 @@ def _analyse(facts: Facts) -> Analysis:
     outcome.place_factories()
     outcome.place_uses()
     outcome.place_edges()
+    outcome.place_wrappers()
     outcome.place_untyped()
     outcome.place_tests_of_sync_code()
     outcome.place_references()
@@ -587,7 +590,6 @@ class _Outcome:
                     continue  # the function is reported where ``contextmanager`` gets it
                 detail, fix = self._why_hidden(edge.callee)
                 self._block(code, edge.callee, site, detail=detail, fix=fix)
-        self._place_wrappers()
 
     def _place_given(self, edge: CallEdge, code: Site[libcst.Call], site: CallSite) -> None:
         """Record a call of a function that is not converted, when it gets an async session."""
@@ -645,39 +647,79 @@ class _Outcome:
             for edge in facts.graph.edges
             if not facts.uses.passes.get(edge.node, frozenset()).isdisjoint(self.rewritten)
         }
-        infos = (i for i in facts.symbols.function_of.values() if i.name in makers or self._runs_async(i))
-        for use in reader.read(info.scope for info in infos):
+        infos = [i for i in facts.symbols.function_of.values() if i.name in makers or self._runs_async(i)]
+        given = [
+            (around.wrapper, given_to_wrapper(around.wrapper, around.calls, info))
+            for info in infos
+            if info.name in self.converted
+            for around in facts.uses.decorators.of(info).around
+            if around.wrapper is not None
+        ]
+        for use in reader.read((info.scope for info in infos), given):
             self._block(use.code, use.target, use.site, detail=findings.UNTYPED, fix=findings.ANNOTATE)
 
-    def _place_wrappers(self) -> None:
-        """Record the calls that a decorator of the project makes of a converted function it is written on."""
+    def place_wrappers(self) -> None:
+        """Record what the decorators of converted functions do around the coroutine without awaiting it."""
         facts = self.facts
-        code_of: dict[str, list[Site[libcst.Call]]] = {}
-        wrappers = {name for others in facts.graph.wrappers.values() for name in others}
-        for site in facts.graph.code.calls:
-            if site.caller in wrappers:
-                code_of.setdefault(site.caller, []).append(site)
-        for function, others in facts.graph.wrappers.items():
-            if function not in self.converted or any(name in facts.asynchronous for name in others):
-                continue  # the decorator has a wrapper for coroutines
-            if facts.uses.decorators.give_coroutine(facts.symbols.functions[function]) and not (
-                self.converted & set(others)
-            ):
-                continue
-            for name in others:
-                decorator = facts.symbols.functions.get(name.rpartition(".<locals>.")[0])
-                given = set() if decorator is None else {parameter.name for parameter in decorator.parameters}
-                for site in code_of.get(name, ()):
-                    func = site.node.func
-                    is_given = isinstance(func, libcst.Name) and func.value in given - site.scope.bindings.keys()
-                    if is_given and site.node not in facts.graph.code.awaited:
-                        self._block(
-                            site,
-                            function,
-                            _at(facts, site),
-                            detail=findings.DECORATED,
-                            fix=findings.AWAIT_IN_WRAPPER,
-                        )
+        for function in sorted(self.converted):
+            info = facts.symbols.functions[function]
+            for around in facts.uses.decorators.of(info).around:
+                if around.wrapper is None:
+                    self._place_library(function, around)
+                else:
+                    self._place_wrapper(function, around, around.wrapper)
+            if not facts.uses.decorators.give_coroutine(info):
+                self._place_unknown(function)
+
+    def _place_wrapper(self, function: str, around: Around, wrapper: RawFunction) -> None:
+        """Record the calls of a function in a wrapper: the wrapper has one finding, whatever it is around."""
+        is_async = wrapper.node.asynchronous is not None
+        fix = findings.AWAIT_IN_WRAPPER
+        if around.below is not None:
+            fix = findings.AWAIT_BELOW.format(around.below.name)
+        elif is_async:
+            fix = findings.AWAIT_IT_THERE
+        reason = findings.AROUND.format(findings.listed(around.doings))
+        for call in around.calls:
+            self._place_around(
+                CallSite(wrapper.scope.module, *astuple(self._span(wrapper, call))), function, wrapper.name, reason, fix
+            )
+
+    def _span(self, wrapper: RawFunction, call: libcst.Call) -> Span:
+        return self.facts.symbols.span_of(wrapper.scope.module, call)
+
+    def _place_around(self, site: CallSite, function: str, wrapper: str, reason: str, fix: str) -> None:
+        facts = self.facts
+        code = None if wrapper in facts.in_task or wrapper in facts.excluded else "CV022"
+        self._record(Blocked(site, function, wrapper, code, reason, fix=fix), ("wrapper", wrapper))
+
+    def _place_library(self, function: str, around: Around) -> None:
+        """Record a decorator of a library that takes a plain wrapper for a sync function."""
+        decorator, below = around.decorator, around.below
+        if decorator is None:
+            return
+        node = decorator.node.func if isinstance(decorator.node, libcst.Call) else decorator.node
+        name = self.facts.symbols.resolve(node, decorator.scope)
+        hides = "" if below is None else below.name
+        reason, fix = findings.LIBRARY_AROUND.format(name, hides), findings.AWAIT_BELOW.format(hides)
+        self._record(
+            Blocked(_at(self.facts, decorator), function, function, "CV022", reason, fix=fix), ("stack", function)
+        )
+
+    def _place_unknown(self, function: str) -> None:
+        """Record the calls of a function in the wrappers of a decorator of which it is not known what it gives."""
+        facts = self.facts
+        others = facts.graph.wrappers.get(function, ())
+        if any(name in facts.asynchronous for name in others):
+            return  # the decorator has a wrapper for coroutines
+        for name in others:
+            decorator = facts.symbols.functions.get(name.rpartition(".<locals>.")[0])
+            wrapper = facts.symbols.raw_functions[facts.symbols.functions[name].scope]
+            for parameter in () if decorator is None else decorator.parameters:
+                calls = () if parameter.name in wrapper.scope.bindings else calls_of(wrapper, parameter.name)
+                for call in calls:
+                    site = CallSite(wrapper.scope.module, *astuple(self._span(wrapper, call)))
+                    self._place_around(site, function, name, findings.DECORATED, findings.AWAIT_IN_WRAPPER)
 
     def place_references(self) -> None:
         """Record the converted functions that are passed on or kept in a table, where nothing says who calls them."""
@@ -803,9 +845,25 @@ class _Outcome:
             whole = Blocked(managers[holder], holder, holder, "CV030", findings.MANAGES, fix=findings.MANAGE_ASYNC)
             self._record(whole, group)
 
+    def _join_wrappers(self) -> None:
+        """Make one finding of a wrapper and of all that it does with a session."""
+        first: dict[str, CallSite] = {}
+        for blocked, key in self.blocked.values():
+            if key[0] == "wrapper" and blocked.code is not None:
+                first[blocked.holder] = min(blocked.site, first.get(blocked.holder, blocked.site))
+        for key, (item, _) in list(self.blocked.items()):
+            cause = first.get(item.holder)
+            if cause is not None and item.site != cause and item.within is None:
+                reason = findings.IN_WRAPPER.format(item.holder)
+                self.blocked[key] = (
+                    replace(item, code="CV022", cause=cause, reason=reason, fix=None),
+                    ("wrapper", item.holder),
+                )
+
     def findings(self) -> tuple[tuple[Blocked, ...], tuple[Entry, ...]]:
         """Return what is not awaited, each with the entry that covers it, and all entries."""
         self._join_managers()
+        self._join_wrappers()
         report = findings.Findings(self.facts)
         by_key: dict[Key, list[Blocked]] = {}
         for blocked, key in self.blocked.values():

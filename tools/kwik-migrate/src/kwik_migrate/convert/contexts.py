@@ -30,6 +30,7 @@ CACHED = "function whose result a cache keeps"
 GENERATOR = "generator that is neither a dependency nor a fixture"
 DELEGATING = "generator with `yield from` or a returned value, which an async one cannot have"
 VARIANT = "sync variant of a function that is also defined as async"
+WRAPPER = "wrapper of a decorator, which may be around functions that stay sync too"
 CALLBACK = "callback that is called without being awaited"
 RUN_SYNC = "function run by `run_sync`"
 
@@ -55,6 +56,10 @@ def find_sync_only(symbols: SymbolIndex, roots: Roots) -> dict[str, str]:
         reason = consumer_of(reference, symbols)
         if reason is not None and not symbols.functions[reference.function].is_async:
             found.setdefault(reference.function, reason)
+    for name in {name for others in roots.graph.wrappers.values() for name in others}:
+        info = symbols.functions[name]
+        if not info.is_async and symbols.raw_functions[info.scope].enclosing.kind == "function":
+            found.setdefault(name, WRAPPER)
     return dict(sorted(found.items()))
 
 
@@ -142,7 +147,7 @@ def _variants(symbols: SymbolIndex) -> set[str]:
         outer = symbols.raw_functions[scope]
         for value in outer.returned:
             given = inner_functions(value, outer, symbols)
-            found.update(raw.name for raw in given if raw is not None and raw.node.asynchronous is None)
+            found.update(raw.name for raw in given if raw.node.asynchronous is None)
     return found
 
 
