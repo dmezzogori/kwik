@@ -113,9 +113,15 @@ def _check_store_factory(factory: Callable[..., object]) -> None:
 
 
 def _describe_result(result: object, missing: list[str]) -> str:
-    """Describe what a factory returned instead of a store, which lacks the `missing` methods; close a coroutine."""
+    """
+    Describe what a factory returned instead of a store: a class, or an object that lacks the `missing` methods.
+
+    A coroutine is closed.
+    """
     if result is None:
         return _NOTHING
+    if inspect.isclass(result):
+        return f"the class {describe_callable(result)} itself: it forgot to call it"
     if inspect.iscoroutine(result):
         # Closed, so that it is not reported as never awaited.
         result.close()
@@ -138,7 +144,8 @@ def _application_store(
 
     Only an application that configures neither has no store. Whatever a factory returns that lacks a method of
     ``AuthSessionStore`` is refused, None included: taken for the absence of a store, it would let tokens pass without a
-    check of their session, or a password reset leave the user's sessions active.
+    check of their session, or a password reset leave the user's sessions active. So is a class, whose methods need an
+    instance.
 
     Raises:
         TypeError: If the factory returns anything that is no store.
@@ -152,7 +159,7 @@ def _application_store(
         return None
     built = factory(request, session, app.state.settings if settings is None else settings)
     missing = [name for name in _STORE_METHODS if not callable(getattr(built, name, None))]
-    if missing:
+    if missing or inspect.isclass(built):
         raise _factory_error(factory, _describe_result(built, missing))
     return built
 
@@ -168,7 +175,7 @@ def store_for(app: FastAPI, session: AsyncSession) -> AuthSessionStore | None:
 
     Raises:
         TypeError: If the factory returns anything that is no store, None included: it must be a plain function that
-            returns an object with every method of ``AuthSessionStore``.
+            returns an instance with every method of ``AuthSessionStore``.
 
     """
     return _application_store(app, request=None, session=session)

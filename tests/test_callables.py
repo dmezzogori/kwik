@@ -153,3 +153,13 @@ def test_generator_callables(fn: Callable[..., Any], *, generator: bool, async_g
 def test_describe_callable(fn: Callable[..., Any], name: str) -> None:
     """The name is that of a partial's function, an object's class, and a decorator's wrapper with what it wraps."""
     assert describe_callable(fn) == name
+
+
+def test_describe_callable_without_a_module_name() -> None:
+    """A wrapper made with `exec` in a namespace without ``__name__`` is named without a module."""
+    namespace: dict[str, Any] = {}
+    exec("def made(*args): ...", namespace)  # noqa: S102 - how older versions of `decorator` make their wrappers
+
+    assert (
+        describe_callable(wraps(plain_function)(namespace["made"])) == f"made (a wrapper of {__name__}.plain_function)"
+    )

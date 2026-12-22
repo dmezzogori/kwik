@@ -271,6 +271,18 @@ def test_store_for_refuses_what_is_no_store(settings: BaseKwikSettings, result: 
         store_for(app_with_factory(settings, factory), _SENTINEL_SESSION)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("store_class", [_CompleteStore, _ReadOnlyStore])
+def test_store_for_refuses_a_store_class(settings: BaseKwikSettings, store_class: type) -> None:
+    """A class has the methods of its instances, but it is no store: the error says that the factory did not call it."""
+
+    def factory(*_: object) -> object:
+        return store_class
+
+    returned = f"the class {__name__}.{store_class.__name__} itself: it forgot to call it"
+    with pytest.raises(TypeError, match=rf"<locals>\.factory returns {re.escape(returned)}$"):
+        store_for(app_with_factory(settings, factory), _SENTINEL_SESSION)  # type: ignore[arg-type]
+
+
 async def test_store_for_refuses_a_future(settings: BaseKwikSettings) -> None:
     """An awaitable that is not a coroutine has no store methods either."""
     future = asyncio.get_running_loop().create_future()

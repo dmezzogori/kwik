@@ -57,5 +57,7 @@ def describe_callable(fn: object) -> str:
     function = target.__func__ if inspect.ismethod(target) else target
     if not inspect.isfunction(function) or not hasattr(function, "__wrapped__"):
         return name
-    own_name = f"{function.__globals__['__name__']}.{function.__code__.co_qualname}"
+    # A function made with `exec`, as older versions of the `decorator` library make wrappers, may have no module name.
+    own_module = function.__globals__.get("__name__")
+    own_name = ".".join(part for part in (own_module, function.__code__.co_qualname) if part)
     return name if own_name == name else f"{own_name} (a wrapper of {name})"
