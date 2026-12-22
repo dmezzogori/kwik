@@ -102,6 +102,8 @@ class Surroundings:
     """The runner that it names."""
     shared_by: Callable[[FunctionInfo], Iterable[tuple[CallSite, str]]]
     """Gives the places in a function that name an async engine or session factory of a module or class."""
+    left: Mapping[str, Problem]
+    """The tasks that are not split because of what an analysis with them split has shown."""
 
 
 def classify_tasks(tasks: dict[str, FunctionInfo], around: Surroundings) -> dict[str, Task]:
@@ -125,7 +127,8 @@ def classify_tasks(tasks: dict[str, FunctionInfo], around: Surroundings) -> dict
             found[name] = Task(name, "untouched", starts_loop=name in runners)
             continue
         shape = read_task(info, symbols)
-        problem = shape if isinstance(shape, Problem) else _obstacle(info, around, edges, starting)
+        problem = shape if isinstance(shape, Problem) else around.left.get(name)
+        problem = problem or _obstacle(info, around, edges, starting)
         if isinstance(shape, Plain) and problem is None:
             plain[name] = shape
         else:

@@ -75,6 +75,7 @@ import libcst
 from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.aliases import retyped_elsewhere
 from kwik_migrate.convert.annotations import RETYPED, Annotations
+from kwik_migrate.convert.beside_session import tasks_to_leave
 from kwik_migrate.convert.blocking import BlockingCalls
 from kwik_migrate.convert.blocking_reach import Reach
 from kwik_migrate.convert.contexts import CALLBACK, GENERATOR, RUN_SYNC, WRAPPER, consumer_of
@@ -363,6 +364,8 @@ def _analyse(facts: Facts) -> Analysis:
     outcome.place_shared()
     outcome.place_factories()
     outcome.place_calls()
+    if left := tasks_to_leave(facts, outcome.converted, outcome.blocked.keys()):
+        return _analyse(facts.leaving(left))
     outcome.place_untyped()
     outcome.place_tests_of_sync_code()
     outcome.place_entry_points()

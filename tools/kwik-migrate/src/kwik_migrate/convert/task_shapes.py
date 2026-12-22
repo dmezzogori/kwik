@@ -72,6 +72,8 @@ PARTS = (libcst.Arg, libcst.IfExp, libcst.BooleanOperation, libcst.NamedExpr)
 LINK = m.Attribute(attr=m.Name(m.MatchIfTrue(names.LINKS.__contains__)))
 """Gives the engine of a session, or is called for it."""
 SCOPE_ARGUMENTS = frozenset({"session", "commit"})
+LOOK_AT = frozenset(f"builtins.{name}" for name in ("bool", "id", "isinstance", "len", "print", "repr", "str", "type"))
+"""What only asks an object about itself: it neither keeps it nor gives it back."""
 RAISES = m.SimpleStatementLine(body=[m.ZeroOrMore(), m.Raise()])
 
 TRANSACTION = "`runner.transaction(...)`, with the same `commit`, and `commit=False` where the scope has none"
@@ -430,7 +432,8 @@ class _Reader:
         while isinstance(parent := self._parents.get(node), PARTS):
             node = parent
         if isinstance(parent, libcst.Call) and parent.func is not node:
-            return not self._is_known(parent, site.scope)
+            is_looked_at = value.cls is not None and self._called[parent] in LOOK_AT
+            return not is_looked_at and not self._is_known(parent, site.scope)
         if isinstance(parent, libcst.Assign | libcst.AnnAssign):
             targets = [one.target for one in getattr(parent, "targets", [parent])]
             return not all(isinstance(one, libcst.Name) or self._is_typed(one, site.scope) for one in targets)

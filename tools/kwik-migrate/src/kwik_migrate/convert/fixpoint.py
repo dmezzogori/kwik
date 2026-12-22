@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import astuple, dataclass
 from functools import cached_property
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import SymbolIndex
+    from kwik_migrate.convert.task_shapes import Problem
     from kwik_migrate.convert.uses import Factory, Part, Use
 
 StayKind = Literal["external", "context", "sync", "task", "excluded"]
@@ -79,13 +81,24 @@ class Shared:
 class Facts:
     """What is known of a project before it is decided what is converted."""
 
-    def __init__(
-        self, symbols: SymbolIndex, roots: Roots, config: Config, manifest: Manifest, more: Mapping[libcst.Call, str]
+    def __init__(  # noqa: PLR0913
+        self,
+        symbols: SymbolIndex,
+        roots: Roots,
+        config: Config,
+        manifest: Manifest,
+        more: Mapping[libcst.Call, str],
+        *,
+        left: Mapping[str, Problem] = MappingProxyType({}),
     ) -> None:
-        """Read the project; ``more`` has the targets of calls that their own code does not prove."""
+        """
+        Read the project; ``more`` has the targets of calls that their own code does not prove.
+
+        ``left`` has tasks of Celery that are not split although they could be, each with the reason.
+        """
         graph = roots.graph
         self.symbols, self.roots, self.config, self.manifest, self.graph = symbols, roots, config, manifest, graph
-        self.more = more
+        self.more, self.left = more, left
         self.asynchronous = frozenset(
             name
             for name, info in symbols.functions.items()
@@ -172,6 +185,11 @@ class Facts:
                 self.dependents.setdefault(need, []).append(site)
         self.makers = {site for site, factory in self.uses.factories.items() if self._only_makes(factory)}
 
+    def leaving(self, tasks: Mapping[str, Problem]) -> Facts:
+        """Return the same with more tasks of Celery that are not split."""
+        left = {**self.left, **tasks}
+        return Facts(self.symbols, self.roots, self.config, self.manifest, self.more, left=left)
+
     def _sort_tasks(self) -> None:
         """Find the tasks of Celery, and which of them are split."""
         symbols, graph, setting = self.symbols, self.graph, self.config.runner
@@ -186,7 +204,7 @@ class Facts:
         self.reaching = self._reaching()
         shared_by = SharedEngines(symbols).used_by
         around = Surroundings(
-            symbols, graph, self.references, self.reaching, self.kept, setting, self.runner, shared_by
+            symbols, graph, self.references, self.reaching, self.kept, setting, self.runner, shared_by, self.left
         )
         self.tasks = classify_tasks(tasks, around)
         self.split_tasks = frozenset(name for name, task in self.tasks.items() if task.state == "split")

@@ -571,6 +571,19 @@ KEEPS = (
     "    def work(self):\n        return self.run(1)\n"
 )
 """Tables and an object that have the function ``go``, and code that calls it from there."""
+GIVES = (
+    "from sqlalchemy.orm import Session\ndef again(function, session, *args):\n    return function(session, *args)\n"
+    "def put(session: Session, n=0):\n    session.scalar(n)\ndef put_late(session: Session, n):\n    put(session, n)\n"
+    "def untyped(session, n):\n    return session.get(int, n)\ndef untyped_attribute(ctx):\n    ctx.session.flush()\n"
+    "def of_context(ctx: Context):\n    ctx.session.flush()\n"
+    "class Repo:\n    def __init__(self, session: Session):\n        self.session = session\n"
+    "    def put(self):\n        self.session.flush()\n    def each(self, function):\n        function(self.session)\n"
+    "class Now:\n    def __init__(self, function, session: Session):\n        function(session)\n"
+    "class Late(Repo): ...\ndef make(cls, session: Session):\n    return cls(session)\n"
+    "class Step:\n    def __init__(self, function):\n        self.function = function\n"
+    "    def run(self, session: Session):\n        self.function(session)\nSTEPS = [log, put]\nSTEP = Step(put)\n"
+)
+"""Functions and a class that nothing but the task leads to, and what gets one of them with a session."""
 SHARED = "create_engine(make_settings())"
 HUB = (
     "from sqlalchemy.orm import Session\nclass Hub:\n    kept: Session | None\n    def __init__(self):\n"
@@ -1125,6 +1138,52 @@ LEFT = {
             ("a call of dict", "KEPT", f"KEPT = dict(a={SHARED})", "", "create_session(KEPT['a'])"),
             ("a list", "KEPT", f"shared = {SHARED}\nKEPT = [shared]", "", "create_session(KEPT[0])"),
             ("a table of objects", "KEPT", f"{HUB}KEPT = {{'a': Hub()}}", "", "KEPT['a'].load()"),
+        )
+    },
+    **{
+        f"gives its session to what gets a function as well: {use}": (
+            (
+                f"from functools import partial\nfrom kwik.crud import Context\n{GIVES}"
+                f"{TASK}        ctx = Context(session=db, user=None)\n{indent(use, ' ' * 8)}\n"
+            ),
+            "CV042",
+            f"it gives `{callee}` its session and {what} in one call",
+        )
+        for use, callee, what in (
+            ("again(put, db, 1)", "again", "`app.tasks.put`"),
+            ("again(session=db, function=put)", "again", "`app.tasks.put`"),
+            ("again(put, db, 1)\nagain(untyped, db, 1)", "again", "`app.tasks.put`"),
+            ("again([lambda own: own.scalar(1)], db)", "again", "a lambda"),
+            ("again(put_late, db, 1)", "again", "`app.tasks.put_late`"),
+            ("again(untyped, db, 1)", "again", "`app.tasks.untyped`"),
+            ("again(untyped_attribute, ctx)", "again", "`app.tasks.untyped_attribute`"),
+            ("again(of_context, ctx)", "again", "`app.tasks.of_context`"),
+            ("again(Repo.put, Repo(db))", "again", "`app.tasks.Repo.put`"),
+            ("again(partial(put, n=1), db)", "again", "`app.tasks.put`"),
+            ("again(log(put), db)", "again", "`app.tasks.put`"),
+            ("again(lambda own: own.scalar(1), db)", "again", "a lambda"),
+            ("again([log, put], db)", "again", "`app.tasks.put`"),
+            ("steps = [log, put]\nagain(steps, db)", "again", "`app.tasks.put`"),
+            ("again(STEPS, db)", "again", "`app.tasks.put`"),
+            ("step = put\nagain(step, db)", "again", "`app.tasks.put`"),
+            ("Now(put, db)", "Now", "`app.tasks.put`"),
+            ("Step(put).run(db)", "Step(put).run", "`app.tasks.put`"),
+            ("STEP.run(db)", "STEP.run", "`app.tasks.put`"),
+            ("Repo(db).each(put)", "Repo(db).each", "`app.tasks.put`"),
+            ("make(Repo, db).put()", "make", "`app.tasks.Repo`"),
+            ("make(Late, db).put()", "make", "`app.tasks.Late`"),
+            ("def go(own: Session):\n    again(put, own, 1)\ngo(db)", "again", "`app.tasks.put`"),
+            ("def go(own: Context):\n    again(of_context, own)\ngo(ctx)", "again", "`app.tasks.of_context`"),
+            (
+                "def store(own):\n    with own.begin_nested():\n        own.add(1)\nagain(store, db)",
+                "again",
+                "`app.tasks.t.<locals>.store`",
+            ),
+            (
+                "def store(own: Session, n):\n    own.get(int, n)\nagain(store, db, 1)",
+                "again",
+                "`app.tasks.t.<locals>.store`",
+            ),
         )
     },
     "calls a function that makes an object with such a default": (
@@ -1731,6 +1790,26 @@ CALLS = {
         f"import asyncio\ndef go():\n    asyncio.run(log())\ndef name(function):\n    return function.__name__\n"
         f"{TASK}        log(name(go))\n"
     ),
+    "functions that do nothing with the session, given with it": (
+        f"{DATACLASSES}from app.kept import old\n@dataclass\nclass Book:\n    name: str\n"
+        "    def title(self):\n        return self.name.title()\n"
+        "def every(session: Session, function, *args):\n    return [function(one) for one in args]\n"
+        "def name(row):\n    return row.name, row.get('a'), row.get('a', 1)\n"
+        "def typed(row: dict[str, int]):\n    return row.get(1, 2)\ndef keep(session: Session):\n    session.add(1)\n"
+        "def keep_it(session):\n    session.add(1)\n"
+        "async def hand_made(function, session: Session):\n    await function(session)\n"
+        "async def store(session: Session):\n    await session.flush()\n"
+        "def note(session: Session, function):\n    log(function.__name__)\n"
+        f"{TASK}        every(db, name)\n        every(db, typed)\n        every(db, keep)\n        every(db, old)\n"
+        "        every(db, Book, 'a')\n        every(db, lambda session: session.name)\n"
+        "        every(db, keep_it)\n        hand_made(store, db)\n"
+        "        note(db, store)\n"
+    ),
+    "an object with the session where only its class or its text counts": (
+        "class Notes:\n    def __init__(self, session):\n        self.session = session\n"
+        f"{TASK}        notes = Notes(db)\n        assert isinstance(notes, Notes) and bool(notes)\n"
+        "        print(notes, repr(notes), id(notes), len(str(notes)), type(notes).__name__)\n"
+    ),
     "a parameter that has the name of an engine of the module": (
         f"engine = create_engine(make_settings())\nSIZES = {{'a': 1, 'b': [log(engine)]}}\n"
         f"def go(engine, size=SIZES):\n    log(engine)\n{TASK}        go(1)\n"
@@ -1886,6 +1965,42 @@ def test_calls_that_a_split_task_may_have(tmp_path: Path, name: str) -> None:
     converted = convert_files(tmp_path, SUPPORT | files)
     assert converted.files["src/app/kept.py"] == kept
     assert [(entry.code, entry.path.name) for entry in converted.entries] == [("CV021", "kept.py")]
+    assert "return runner.run(_t_body, x)" in converted.files["src/app/tasks.py"]
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "again(put, 1)",
+        "Step(put)\n        Repo(db)",
+        "note(put, db)",
+        "all_of([put], db)",
+        "make(Repo, db)\n        Repo(db).put()",
+        "make(Repo, 1)",
+        "Shelf.of(db).put()",
+        "db.get(Repo, 1)",
+        "isinstance(Repo(db), Repo)",
+        "send(v, db)",
+    ],
+)
+def test_a_function_that_does_not_get_the_session(tmp_path: Path, use: str) -> None:
+    """
+    A call that passes no session, or is none of the project, or only reads the name of the function, is no obstacle.
+
+    Neither is a coroutine function that gets both, a class whose methods other calls convert, or a task, which has a
+    session of its own.
+    """
+    source = (
+        f"from kwik.crud import Context\n{GIVES}def note(function, session: Session):\n    log(function.__name__)\n"
+        "async def all_of(functions, own: Session):\n    for function in functions:\n        await function(own)\n"
+        "class Shelf(Repo):\n    @classmethod\n    def of(cls, own: Session) -> 'Shelf':\n        return cls(own)\n"
+        "    def other(self):\n        self.session.flush()\n"
+        "def send(task, session: Session):\n    log(lambda: task.delay(session.info))\n"
+        "def mark(session: Session):\n    session.flush()\n"
+        f"{TASK}        {use}\n@queue.task\ndef v(x):\n{PLAIN_BODY}        mark(db)\n"
+    )
+    converted = _convert(tmp_path, source)
+    assert set(converted.codes) <= {"CV021"}
     assert "return runner.run(_t_body, x)" in converted.files["src/app/tasks.py"]
 
 

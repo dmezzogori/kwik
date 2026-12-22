@@ -562,6 +562,26 @@ def test_a_function_that_a_split_task_passes_on(tmp_path: Path, name: str, root:
     assert second.files[TASKS] == once.files[TASKS]
 
 
+@pytest.mark.parametrize("is_shared", [False, True])
+def test_a_function_that_is_called_by_its_name(tmp_path: Path, *, is_shared: bool) -> None:
+    """A task that gives one away with its session is left as it is, and split once it does what the entry asks for."""
+    passed, called = (
+        "again(add, db, x)",
+        "try:\n            add(db, x)\n        except KeyError:\n            add(db, x)",
+    )
+    source = f"{HEADER}from app.books import add\n{AGAINST}{OWN}        {passed}\n"
+    files = SUPPORT | {"src/app/books.py": BOOKS, TASKS: source}
+    write_files(tmp_path / "old", files)
+    before = outcome(tmp_path / "old", Stage(is_new=False), [1, 2])
+    entry = next(entry for entry in convert_files(tmp_path / "new", files).entries if entry.path.name == "tasks.py")
+    assert (entry.code, "call the function by its name in the task" in str(entry.fix)) == ("CV042", True)
+    assert outcome(tmp_path / "new", Stage(is_new=True), [1, 2]) == before
+    files |= {TASKS: source.replace(passed, called)} | ({"src/app/api.py": ROUTE} if is_shared else {})
+    second = convert_files(tmp_path / "new", files)
+    assert (second.codes, "return runner.run(_t_body, x)" in second.files[TASKS]) == ([], True)
+    assert outcome(tmp_path / "new", Stage(is_new=True), [1, 2]) == before
+
+
 def test_a_function_that_awaits_what_the_task_passes_on(tmp_path: Path) -> None:
     """It is what the entry asks for: once it is done, there is no entry, and the task does what it did."""
     files = SUPPORT | {
