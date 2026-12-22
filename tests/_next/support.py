@@ -13,7 +13,7 @@ installs the listener on every session, and it acts only on sessions bound to a 
 `count_statements` counts the statements a test sends to the database through the `session` fixture's connection,
 leaving out the refresh statements (see `kwik._next.testing.is_refresh`) and SAVEPOINT control.
 
-`running` runs an application's lifespan around a block.
+`running` runs an application's lifespan around a block. `admin_headers_for` returns the headers of requests as a user.
 
 Known gaps: an object reloaded by `session.refresh(obj)` without attribute names keeps the loaders its mapping
 declares, since a refresh is a column load the listener leaves alone; relationship reads inside `run_sync` are not
@@ -32,6 +32,7 @@ from sqlalchemy import event, select
 from sqlalchemy.exc import UnboundExecutionError
 from sqlalchemy.orm import Session, joinedload, raiseload
 
+from kwik._next.testing import IdentityAwareTestClient
 from kwik._next.testing.fixtures.core_fixtures import _ADMIN_EMAIL, _TEST_DATABASE_PORTS
 from kwik._next.testing.lifespan import LifespanTask
 from kwik._next.testing.query_counting import captured_statements
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import ORMExecuteState
 
+    from kwik._next.testing.client import KwikClient
     from kwik._next.testing.fixtures.factories import UserFactory
     from kwik.database import KwikAsyncSession
 
@@ -68,6 +70,11 @@ async def running(app: FastAPI) -> AsyncGenerator[None, None]:
 async def admin_id(session: AsyncSession) -> int:
     """Return the id of the seeded admin user."""
     return (await session.scalars(select(User.id).where(User.email == _ADMIN_EMAIL))).one()
+
+
+async def admin_headers_for(client: KwikClient, user: User) -> dict[str, str]:
+    """Return the headers with which a request of `client` is made as `user`, usually the seeded admin."""
+    return {"Authorization": f"Bearer {await IdentityAwareTestClient(client).token_for(user)}"}
 
 
 def lazy_raise_listener(orm_execute_state: ORMExecuteState) -> None:
