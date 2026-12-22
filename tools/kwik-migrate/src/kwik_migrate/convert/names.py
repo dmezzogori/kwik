@@ -358,6 +358,24 @@ SAME_ITEMS_METHODS = frozenset({"copy", "values"})
 PAIR_METHOD = "items"
 """The method of a dictionary whose items are tuples with an item of it."""
 
+REPLACING_METHODS = frozenset({"setattr", "object", "patch"})
+"""The methods that put a value in the place of an attribute: those of ``monkeypatch``, and of ``mocker.patch``."""
+REPLACING_FUNCTIONS = frozenset(
+    f"{module}.patch{part}" for module in ("unittest.mock", "mock") for part in ("", ".object")
+)
+SIDE_EFFECT = "side_effect"
+"""The argument of a mock with the function that it calls."""
+ONLY_READ = frozenset(
+    {
+        *(
+            f"builtins.{name}"
+            for name in ("callable", "getattr", "hasattr", "hash", "id", "isinstance", "print", "repr")
+        ),
+        *("builtins.str", "functools.update_wrapper", "functools.wraps", "inspect.getdoc", "inspect.signature"),
+    }
+)
+"""The functions that read something of a function they are given, and do not call it."""
+
 CONTAINERS = frozenset(f"builtins.{name}" for name in ("dict", "list", "set", "tuple"))
 CONTAINER_METHODS = frozenset(
     {

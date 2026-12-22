@@ -854,7 +854,7 @@ class _Outcome:
             if reference.table is not None:
                 seen.add(function)
                 self._place_in_table(reference, reference.table)
-            elif function not in seen:
+            elif not self._place_received(reference) and function not in seen:
                 seen.add(function)
                 self._place_value(reference, is_called=facts.families.of(function)[0] in called)
         for name in sorted(self.converted - seen):
@@ -880,6 +880,33 @@ class _Outcome:
             reason = findings.CALLED_FROM_TABLE.format(places[0].caller, _at(facts, places[0]).line)
         blocked = Blocked(_place_of(reference), reference.function, reference.holder, "CV022", reason)
         self._record(blocked, ("table", site))
+
+    def _place_received(self, reference: ValueReference) -> bool:
+        """
+        Record a function that another one of the project is given, or that takes the place of one in a test.
+
+        Return whether it is known what is done with it, or that this is not known.
+        """
+        facts = self.facts
+        replaced = facts.references.replaces(reference)
+        if replaced:
+            return all(self._is_coroutine(name) for name in replaced)
+        given = facts.references.given_to(reference)
+        if given is None:
+            return False
+        if given.handling != "awaited":
+            is_known = given.handling != "unknown"
+            reason = findings.HANDLED[given.handling].format(given.receiver)
+            fix = findings.AWAIT_GIVEN.format(given.receiver) if is_known else None
+            site, code = _place_of(reference), "CV022" if is_known else "CV011"
+            self._record(Blocked(site, reference.function, reference.holder, code, reason, fix=fix), ("value", site))
+        return True
+
+    def _is_coroutine(self, function: str) -> bool:
+        """Tell whether a function of the project or of kwik is a coroutine once the project is converted."""
+        facts = self.facts
+        is_own = function in self.converted or function in facts.asynchronous
+        return is_own or (function not in facts.symbols.functions and facts.manifest.is_coroutine(function))
 
     def _called_families(self) -> set[str]:
         """Return the families, by their first member, of the functions that something in sight calls."""

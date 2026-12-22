@@ -62,6 +62,11 @@ LIBRARY_AROUND = "`{}` takes the plain wrapper `{}` for a sync function, and is 
 IN_TABLE = "it is named here and not called, and nothing in sight calls it"
 IN_TABLE_ALONE = "nothing in sight calls what is in it"
 CALLED_FROM_TABLE = "`{}` calls what is in it without awaiting, in line {}"
+HANDLED = {
+    "called": "`{}`, which gets it, calls it without awaiting it",
+    "threaded": "`{}`, which gets it, runs it in a thread, where nothing awaits it",
+    "unknown": "`{}` gets it: what it does with it must await it",
+}
 PASSED_ON = "it is named here and not called: what calls it from there must await it"
 UNDER_DECORATOR = "a decorator that is not known calls it, and nothing in sight does"
 SESSION_FOR = "it makes a session that `{}` uses, in a function that stays sync"
@@ -85,6 +90,7 @@ ANNOTATE = "annotate the object with its async class, as in `db: AsyncSession`, 
 AWAIT_PROTOCOL = "await the call, and make the method a coroutine in every class that takes the place of the protocol"
 AWAIT_HIDDEN = "await the call, once what is between it and the function gives the coroutine"
 ADD_ROOT = "add it to `async_roots` when what calls it awaits it"
+AWAIT_GIVEN = "await it in `{}`, or give it a function that stays sync"
 AWAIT_TABLE = "await what is called from the table, and add its functions to `async_roots`"
 AWAIT_CLOSURE = "await what a call of the function that `{}` gives returns"
 SPLIT = "split it by hand: an async version for the first and a sync one for the second"

@@ -3,8 +3,13 @@
 from pathlib import Path
 
 import pytest
+from kwik_migrate.convert.analysis import Analysis
 
-from .snippets import HEADER, LOAD, blocked, codes, names, source_analysis
+from tests.conftest import write
+
+from .conftest import analyse_, check_invariants, project
+from .rewriting import assert_nothing_left
+from .snippets import HEADER, KWIK, LOAD, awaited, blocked, codes, names, source_analysis
 
 MORE = LOAD.replace("load", "more")
 
@@ -101,3 +106,116 @@ def test_a_table_whose_functions_are_awaited(tmp_path: Path, source: str, *, is_
     """There is nothing to change where a coroutine function is asked for and awaited."""
     a = source_analysis(tmp_path, LOAD + source)
     assert (names(a), codes(a)) == ({"load"}, ["CV022"] * is_reported)
+
+
+# -- given to a function of the project ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("receiver", "code", "text"),
+    [
+        ("def use(fn, x=1):\n    return fn(x)\n", "CV022", "calls it without awaiting it"),
+        ("def use(fn):\n    return sorted('ab', key=fn)\n", "CV022", "calls it without awaiting it"),
+        ("def use(fn):\n    pool = made()\n    pool.submit(fn, 1)\n", "CV022", "runs it in a thread"),
+        ("async def use(fn):\n    return await asyncio.to_thread(fn)\n", "CV022", "runs it in a thread"),
+        ("def inner(fn):\n    fn()\ndef use(fn):\n    inner(fn=fn)\n", "CV022", "calls it without awaiting it"),
+        ("def use(fn):\n    return fn.__name__\n", None, ""),
+        ("def use(fn):\n    return fn.__name__ if callable(fn) and fn is not None else str(fn)\n", None, ""),
+        ("def use(fn): ...\n", None, ""),
+        ("async def use(fn):\n    return await fn()\n", None, ""),
+        ("async def use(fn):\n    return await asyncio.gather(fn(), fn())\n", None, ""),
+        (
+            (
+                "import inspect\nasync def use(fn):\n    if inspect.iscoroutinefunction(fn):\n"
+                "        return await fn()\n    return fn()\n"
+            ),
+            None,
+            "",
+        ),
+        ("def use(fn):\n    return fn\n", "CV011", "what it does with it must await it"),
+        ("def use(fn):\n    made(fn)\n", "CV011", "what it does with it must await it"),
+        ("def use(fn):\n    return lambda: fn()\n", "CV011", "what it does with it must await it"),
+        ("def use(fn):\n    fn = made() or fn\n    fn()\n", "CV011", "what it does with it must await it"),
+        ("def use(*fns):\n    made()\n", "CV011", "what it does with it must await it"),
+        ("@made()\ndef use(fn):\n    made()\n", "CV011", "what it does with it must await it"),
+        ("def use(fn):\n    use(fn)\n", None, ""),
+    ],
+)
+@pytest.mark.parametrize("given", ["load", "partial(load, 1)"])
+def test_a_function_that_the_project_gives_to_another(
+    tmp_path: Path, receiver: str, code: str | None, text: str, given: str
+) -> None:
+    """What that one does with it decides, also when the function is called elsewhere."""
+    called = "def f():\n    load()\n"
+    for source in ("", called):
+        a = source_analysis(tmp_path, f"{LOAD}{receiver}{source}def g():\n    use({given})\n")
+        assert "load" in names(a)
+        assert codes(a) == ([] if code is None else [code])
+        assert all("`app.m.use`" in entry.message and text in entry.message for entry in a.entries)
+
+
+def test_a_method_that_is_given_a_function(tmp_path: Path) -> None:
+    """The object comes before the function."""
+    source = f"{LOAD}class K:\n    def use(self, fn, other):\n        other()\n        return fn.__name__\nk = K()\n"
+    assert codes(source_analysis(tmp_path, f"{source}k.use(load, 1)\n")) == []
+    assert codes(source_analysis(tmp_path, f"{source}k.use(1, load)\n")) == ["CV022"]
+
+
+# -- spies -----------------------------------------------------------------------------------------------------
+
+
+APP = f"class Rules:\n    def check(self):\n        return {KWIK}\nrules = Rules()\n{LOAD}def plain(): ...\n"
+SPY = "    def spy(*args):\n        return load()\n"
+IDLE = "    def spy(*args):\n        return 1\n"
+
+
+def with_test(tmp_path: Path, body: str) -> Analysis:
+    """Analyse an application and one test, which has a spy."""
+    imports = (
+        "import mock\nfrom unittest.mock import AsyncMock, Mock, patch\nfrom app import m\n"
+        "from app.m import load, rules\nfrom kwik.crud import crud_users\n"
+    )
+    write(tmp_path / "pyproject.toml", "")
+    files = {"src/app/m.py": HEADER + APP, "tests/test_m.py": f"{imports}def test_a(monkeypatch, mocker):\n{body}\n"}
+    a = analyse_(tmp_path, project(tmp_path, files))
+    check_invariants(a)
+    assert_nothing_left(a)
+    return a
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "monkeypatch.setattr({0}, {1!r}, spy)",
+        "monkeypatch.setattr(target={0}, name={1!r}, value=spy)",
+        "monkeypatch.setattr('{2}', spy)",
+        "patch.object({0}, {1!r}, spy).start()",
+        "patch.object({0}, {1!r}, new=spy).start()",
+        "mocker.patch.object({0}, {1!r}, side_effect=spy)",
+        "mock.patch('{2}', side_effect=spy).start()",
+        "patch.object({0}, {1!r}, Mock(side_effect=spy)).start()",
+        "monkeypatch.setattr({0}, {1!r}, AsyncMock(side_effect=spy))",
+    ],
+)
+def test_a_spy(tmp_path: Path, use: str) -> None:
+    """One that becomes a coroutine is right in the place of one that does as well."""
+    for target in (("m", "load", "app.m.load"), ("rules", "check", "app.m.rules.check")):
+        a = with_test(tmp_path, f"{SPY}    {use.format(*target)}")
+        assert "tests.test_m.test_a.<locals>.spy" in a.to_async
+        assert (a.blocked, a.entries) == ((), ())
+    # What stays sync is called without being awaited, and what is not known may be.
+    for target in (("m", "plain", "app.m.plain"), ("m", "other", "app.m.other"), ("rules", "x", "nowhere.rules.x")):
+        a = with_test(tmp_path, f"{SPY}    {use.format(*target)}")
+        assert blocked(a) == [("spy", "CV022")]
+
+
+def test_a_spy_of_a_coroutine_of_kwik(tmp_path: Path) -> None:
+    """It is awaited too."""
+    a = with_test(tmp_path, f"{SPY}    monkeypatch.setattr(crud_users, 'get', spy)")
+    assert (awaited(a)[-1], a.entries) == ("load()", ())
+
+
+def test_a_spy_that_stays_sync(tmp_path: Path) -> None:
+    """The analysis has no coroutine to report there: a later rule compares the two."""
+    a = with_test(tmp_path, f"{IDLE}    monkeypatch.setattr(m, 'load', spy)")
+    assert ("tests.test_m.test_a.<locals>.spy" in a.to_async, a.entries) == (False, ())
