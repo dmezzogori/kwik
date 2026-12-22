@@ -809,9 +809,9 @@ class Origins:
 
     def _by_kind(self, call: libcst.Call, scope: Scope, given: Given) -> Value | None:
         """Return the session of a session factory, or connection of an engine, that only its origin shows to be one."""
-        func = call.func
+        func, at = self._symbols.callee(call.func, scope)
         if isinstance(func, libcst.Attribute):
-            holder, method = self._value(func.value, scope, given), func.attr.value
+            holder, method = self._value(func.value, at, given if at is scope else ()), func.attr.value
             if holder.item is not None and method in names.ITEM_METHODS:
                 return item_of(holder, _constant(call.args[0].value) if call.args else None)
             if holder.item is not None and method in {*names.SAME_ITEMS_METHODS, names.PAIR_METHOD}:
@@ -1199,10 +1199,11 @@ class Origins:
         maker = self._type(func, scope)
         if maker is not None:
             return self._from_maker(context, maker, scope, given, is_async=is_async)
+        func, at = self._symbols.callee(func, scope)
         if isinstance(func, libcst.Attribute) and callee not in self._symbols.functions:
-            holder = self._value(func.value, scope, given)
+            holder = self._value(func.value, at, given if at is scope else ())
             kind = names.ENTERED_RESULTS.get((holder.kind or "", func.attr.value))  # ``engine.begin()``: a connection
-            if kind is not None or self._type(func.value, scope) is not None:
+            if kind is not None or (func is context.func and self._type(func.value, at) is not None):
                 return holder.of_kind(UNTOLD if kind is None else kind)
         return self._value(context, scope, given)
 

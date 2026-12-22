@@ -78,7 +78,7 @@ class Registries:
         return found
 
     def _given(self, call: libcst.Call, arg: libcst.Arg, scope: Scope) -> Place | None:
-        """Return the place where a call that is a statement keeps its argument, in its own code when that is seen."""
+        """Return the place where a call keeps its argument, in the code of what it calls when that is seen."""
         definitions = self._symbols.definitions_behind(call.func, scope)
         if len(definitions) != 1:
             return Place(scope, arg.value)
@@ -87,6 +87,12 @@ class Registries:
         if parameter is None or self._runs(definitions[0], parameter):
             return Place(scope, arg.value)
         return self._find(definitions[0], parameter)
+
+
+def _has_text(call: libcst.Call) -> bool:
+    """Tell whether a call gets a text before the other arguments, as that of a logger does."""
+    texts = libcst.SimpleString | libcst.FormattedString | libcst.ConcatenatedString
+    return any(isinstance(arg.value, texts) for arg in call.args[:2])
 
 
 def _reads(node: libcst.CSTNode, wanted: Collection[str]) -> bool:
@@ -145,7 +151,11 @@ class _Carries(libcst.CSTVisitor):
 
 
 class _Keeps(libcst.CSTVisitor):
-    """Looks for the first statement of a function that keeps another one, or gives it to a call."""
+    """
+    Looks for the first statement of a function that keeps another one, or gives it to a call.
+
+    What a library gives back for it may be around it, so a call of one counts only when nothing uses its result.
+    """
 
     def __init__(
         self,
@@ -193,12 +203,21 @@ class _Keeps(libcst.CSTVisitor):
     def visit_AugAssign(self, node: libcst.AugAssign) -> None:
         self._assign(node.target, node.value)
 
+    def visit_Call(self, node: libcst.Call) -> None:
+        """Read what a function of the project does with it, whatever is done with what that one gives."""
+        is_own = len(self._symbols.definitions_behind(node.func, self._scope)) == 1
+        for arg in node.args if is_own else ():
+            if self.found is None and self._carries(arg.value):
+                self.found = self._given(node, arg, self._scope)
+
     def visit_Expr(self, node: libcst.Expr) -> None:
         call = node.value
         if self.found is not None or not isinstance(call, libcst.Call):
             return
         name = self._symbols.resolve(call.func, self._scope)
         if name in READS or (name == "builtins.setattr" and call.args and self._is_of_it(call.args[0].value)):
+            return
+        if isinstance(call.func, libcst.Attribute) and call.func.attr.value in names.LOG_METHODS and _has_text(call):
             return
         for arg in call.args:
             if self.found is None and self._carries(arg.value):

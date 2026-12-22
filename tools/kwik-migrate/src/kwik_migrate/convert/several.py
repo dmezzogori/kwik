@@ -1,18 +1,19 @@
 """
 The classes that an object may be of, where code in sight gives it objects of more than one.
 
-A type is what the first class of an object says of an attribute, or nothing for a union. Here each assignment counts:
-also those of the classes that derive from it, and of code that sets the attribute of an object, as ``a.repo = Repo()``.
-What the tests put there says nothing of the application. Values whose class is not known are left out.
+A type is what the first class of an object says of an attribute. Here each assignment counts: also those of the classes
+that derive from it, and of code that sets the attribute of an object, as ``a.repo = Repo()``. What the tests put there
+says nothing of the application. Values whose class is not known are left out, and so is a union in an annotation.
 """
 
 from __future__ import annotations
 
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import libcst
 
-from kwik_migrate.convert.inference import UNIONS, WRAPPERS, is_none, without_subscript
+from kwik_migrate.convert.inference import without_subscript
 from kwik_migrate.convert.scopes import Assigned, Derived, Received
 
 if TYPE_CHECKING:
@@ -78,32 +79,52 @@ class SeveralClasses:
         return set()
 
     def _of_attribute(self, node: libcst.Attribute, scope: Scope) -> Iterator[Binding]:
-        """Yield the assignments to an attribute of an object whose class is known, in all classes it may be of."""
+        """
+        Yield the assignments to an attribute of an object whose class is known, in all classes it may be of.
+
+        In a method, ``self`` is of none that has another one in its place.
+        """
         symbols, name = self._symbols, node.attr.value
         cls = symbols.type_of(node.value, scope)
         if cls is None or cls not in symbols.classes:
             return
         ignored = frozenset() if scope.module in symbols.tests else symbols.tests
         family = [one for one in symbols.family(cls) if symbols.classes[one].module not in ignored]
+        if isinstance(node.value, libcst.Name) and node.value.value == scope.self_name:
+            family = [one for one in family if self._runs(one, scope.name)]
         for one in family:
             yield from (binding for binding, _ in symbols.attribute_bindings(one, name))
         for holder, binding in self._stored.get(name, ()):
             if binding.scope.module not in ignored and symbols.type_of(holder, binding.scope) in family:
                 yield binding
 
+    def _runs(self, cls: str, method: str) -> bool:
+        """Tell whether a method runs for the objects of a class: it has it, or something in it calls that of a base."""
+        name = method.rpartition(".")[2]
+        is_own = self._symbols.find_method(cls, name) in {method, None}
+        return is_own or any((one, name) in self._of_bases for one in self._symbols.order_behind(cls))
+
+    @cached_property
+    def _of_bases(self) -> set[tuple[str, str]]:
+        """The methods that each class calls through ``super()``, or through the name of a class."""
+        found = set()
+        for site in self._code.calls:
+            match site.node.func:
+                case libcst.Attribute(value=holder, attr=libcst.Name(value=name)) if isinstance(
+                    holder, libcst.Name | libcst.Attribute | libcst.Call
+                ):
+                    cls = getattr(site.owner, "class_name", None)
+                    if cls is not None and self._symbols.reads_class(holder, site.scope):
+                        found.add((cls, name))
+        return found
+
     def _given_by(self, bindings: Iterable[Binding]) -> set[str]:
         """Return the classes of what some bindings give, by their annotations or else by their values."""
         found: set[str | None] = set()
         for binding in bindings:
             match binding:
-                case Received(function=function, position=position):
-                    annotation = function.parameters[position][1].annotation
-                    if annotation is not None:
-                        found |= self._members(annotation.annotation, function.outer)
                 case Assigned(annotation=annotation, scope=scope) if annotation is not None:
-                    found |= self._members(annotation, scope)
-                case Assigned(value=libcst.Name() as value, scope=scope) if value.value in scope.bindings:
-                    found |= self._given_by(one for one in scope.bindings[value.value] if isinstance(one, Received))
+                    found.add(self._named(annotation, scope))
                 case Assigned(value=libcst.Subscript() | libcst.Call() as value, scope=scope):
                     found |= {self._symbols.type_of(value, scope), *self.classes(value, scope)}
                 case Assigned(value=value, scope=scope) if value is not None:
@@ -132,22 +153,9 @@ class SeveralClasses:
                 case _:
                     continue
             items = [] if annotation is None else self._symbols.annotated_items(annotation, at)[0]
-            found = found.union(*(self._members(*item) for item in items))
+            found |= {self._named(*item) for item in items}
         return {cls for cls in found if cls is not None and cls in self._symbols.classes}
 
-    def _members(self, annotation: libcst.BaseExpression, scope: Scope) -> set[str | None]:
-        """Return the classes in a union, also in quotes, or the one that an annotation names."""
-        symbols = self._symbols
-        match annotation:
-            case libcst.SimpleString():
-                parsed = symbols.parse(annotation)
-                return set() if parsed is None else self._members(parsed, scope)
-            case libcst.BinaryOperation(left=left, operator=libcst.BitOr(), right=right):
-                return self._members(left, scope) | self._members(right, scope)
-            case libcst.Subscript(value=form, slice=parts):
-                name = symbols.resolve(form, scope) or ""
-                if name in UNIONS or name in WRAPPERS:
-                    inner = [part.slice.value for part in parts if isinstance(part.slice, libcst.Index)]
-                    members = (self._members(one, scope) for one in inner[: None if name in UNIONS else 1])
-                    return set().union(*members)
-        return set() if is_none(annotation) else {symbols.annotated_type(without_subscript(annotation), scope)}
+    def _named(self, annotation: libcst.BaseExpression, scope: Scope) -> str | None:
+        """Return the class that an annotation names, None for a union of several."""
+        return self._symbols.annotated_type(without_subscript(annotation), scope)

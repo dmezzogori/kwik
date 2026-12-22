@@ -65,12 +65,24 @@ def run_by(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> tuple[libcs
         if not isinstance(func, libcst.Attribute) or func.attr.value not in names.COROUTINE_CONSUMER_METHODS:
             return ()
         cls = symbols.type_of(func.value, scope)
-        is_own = cls in symbols.classes or (cls is None and func.attr.value in symbols.method_names)
+        is_named = cls is None and func.attr.value in symbols.method_names
+        is_own = cls in symbols.classes or (is_named and not is_runner(func.value, scope, symbols))
         if is_own or symbols.definitions_behind(func, scope):
             return ()
     first = call.args if name == names.GATHER else call.args[:1]
     others = names.COROUTINE_ARGUMENTS
     return tuple(arg for arg in call.args if (arg in first if arg.keyword is None else arg.keyword.value in others))
+
+
+def is_runner(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> bool:
+    """Tell whether an object is certainly a task group or an event loop, also as the variable of a ``with``."""
+    if isinstance(node, libcst.Name):
+        _, bindings = symbols.possible_bindings(node.value, scope)
+        given = [
+            (getattr(one, "context", getattr(one, "value", None)), getattr(one, "scope", scope)) for one in bindings
+        ]
+        return bool(given) and all(isinstance(one, libcst.Call) and is_runner(one, at, symbols) for one, at in given)
+    return isinstance(node, libcst.Call) and symbols.resolve(node.func, scope) in names.TASK_RUNNERS
 
 
 def without_await(wrapper: RawFunction, function: str, symbols: SymbolIndex) -> tuple[libcst.Call, ...]:

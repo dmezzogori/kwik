@@ -897,6 +897,32 @@ def test_a_seed_that_sync_code_calls_too(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("seed", "given"),
+    [
+        ("def seed(db, settings):\n    db.add(1)\n    db.flush()\n", "seed"),
+        ("def seed(db, settings=None):\n    db.flush()\n", "seed"),
+        ("def seed(db, settings, *, size=1):\n    db.flush()\n", "seed"),
+        ("def seed(size, db, settings):\n    db.flush()\n", "partial(seed, 1)"),
+        ("def make(x):\n    def seed(db, settings):\n        db.flush()\n    return seed\n", "make(1)"),
+        ("class Seeder:\n    def __call__(self, db, settings=None):\n        db.flush()\n", "Seeder()"),
+        ("def fill(db):\n    db.flush()\ndef seed(session, settings):\n    fill(session)\n", "seed"),
+    ],
+)
+def test_a_seed_whose_session_has_no_type(tmp_path: Path, seed: str, given: str) -> None:
+    """Kwik gives it an async one: what is done with it has the finding of an object that nothing in sight types."""
+    a = source_analysis(tmp_path, f"{KWIK_APP}{seed}app = Kwik(settings=1, api_router=router, seed_db={given})\n")
+    assert (blocked(a), len(a.forced)) == ([("db.flush()", "CV022")], 1)
+    assert "annotate the object with its async class" in (a.entries[0].fix or "")
+
+
+def test_a_seed_that_does_nothing_with_its_session(tmp_path: Path) -> None:
+    """What it awaits on another object, or only adds, needs no finding."""
+    seed = "def seed(db, settings):\n    db.add(1)\n    settings.flush()\n    made().flush()\n"
+    a = source_analysis(tmp_path, f"{KWIK_APP}{seed}app = Kwik(settings=1, api_router=router, seed_db=seed)\n")
+    assert (names(a), codes(a)) == ({"seed"}, [])
+
+
+@pytest.mark.parametrize(
     ("seed", "code", "fix"),
     [
         ("def seed(session, settings):\n    yield 1\n", "CV031", "make it an `async def` function"),
@@ -2247,10 +2273,7 @@ def test_a_forced_method_given_as_a_callback(tmp_path: Path) -> None:
 # -- an object that may be of several classes ------------------------------------------------------------------
 
 
-STORES = (
-    "class Memory:\n    def get(self, x): return x\n    def size(self): return 1\n"
-    f"class Repo:\n    def get(self, x): return {KWIK}\n"
-)
+STORES = f"class Memory:\n    def get(self, x): return x\nclass Repo:\n    def get(self, x): return {KWIK}\n"
 IN_CLASS = "class A:\n    {}\n    def go(self): return self.{}.get(1)\nclass B(A):\n    {}\n"
 
 
@@ -2264,13 +2287,6 @@ IN_CLASS = "class A:\n    {}\n    def go(self): return self.{}.get(1)\nclass B(A
         IN_CLASS.format("def __init__(self): self.repo = Memory()", "repo", "def __init__(self): self.repo = Repo()"),
         IN_CLASS.format("def __init__(self): self.repo = Repo()", "repo", "def __init__(self): self.repo = Memory()"),
         f"{IN_CLASS.format('def __init__(self): self.repo = Memory()', 'repo', 'pass')}a = A()\na.repo = Repo()\n",
-        "def go(r: Memory | Repo): return r.get(1)\n",
-        "def go(r: 'Memory | Repo | None'): return r.get(1)\n",
-        "from typing import Optional, Union\ndef go(r: Optional[Union[Memory, Repo]]): return r.get(1)\n",
-        "def go(rs: list[Repo | Memory]):\n    for r in rs: r.get(1)\n",
-        "def go(rs: dict[str, Repo | Memory]):\n    return [r.get(1) for r in rs.values()]\n",
-        "class H:\n    r: Memory | Repo\n    def go(self): return self.r.get(1)\n",
-        "class H:\n    def __init__(self, r: Memory | Repo): self.r = r\n    def go(self): return self.r.get(1)\n",
         "def go(x):\n    r = Memory()\n    if x:\n        r = Repo()\n    return r.get(1)\n",
     ],
 )
@@ -2292,14 +2308,30 @@ def test_an_object_that_may_be_of_two_classes(tmp_path: Path, source: str) -> No
         "class Own(Repo):\n    def get(self, x): return 2\n" + IN_CLASS.format("kind = Repo", "kind()", "kind = Own"),
         IN_CLASS.format("repo = Repo()", "repo", "other = Memory()"),
         "def go(r: Repo | None): return r.get(1)\n",
-        "def go(rs: dict[str, Repo | Memory]): return rs.get('a')\n",
-        "def go(r: Repo | Memory): return r.size()\n",
     ],
 )
 def test_an_object_whose_method_is_certain(tmp_path: Path, source: str) -> None:
     """The other class does not have the method, or has one that is converted with it."""
     a = source_analysis(tmp_path, STORES + source)
     assert (codes(a), len(awaited(a))) == ([], 1 + (".get(1)" in source))
+
+
+OWN_GO = IN_CLASS.format("repo = Memory()", "repo", "repo = Repo()\n    def go(self): return {}")
+
+
+def test_a_method_that_no_object_of_the_other_class_runs(tmp_path: Path) -> None:
+    """A class with a method of its own in the place of the one that is read says nothing of its attributes."""
+    a = source_analysis(tmp_path, STORES + OWN_GO.format("self.repo.get(1)"))
+    assert (names(a), codes(a)) == ({"Repo.get", "A.go", "B.go"}, [])
+    assert awaited(a) == [KWIK, "self.repo.get(1)"]
+
+
+@pytest.mark.parametrize("call", ["super().go()", "A.go(self)", "super(B, self).go()"])
+def test_a_method_that_the_one_in_its_place_calls(tmp_path: Path, call: str) -> None:
+    """Then it runs for the objects of the other class as well."""
+    a = source_analysis(tmp_path, STORES + OWN_GO.format(call))
+    [entry] = a.entries
+    assert (entry.code, "`app.m.A.go` uses `app.m.Repo.get` without" in entry.message) == ("CV022", True)
 
 
 def test_two_classes_whose_methods_both_become_coroutines(tmp_path: Path) -> None:
@@ -2352,6 +2384,30 @@ def test_a_method_of_a_session_or_of_kwik_under_another_name(tmp_path: Path, bod
         for made in ("Session(eng)", "made()"):
             a = source_analysis(tmp_path, f"def script():\n    session = {made}\n    {sync}\n")
             assert (names(a), a.blocked) == (set(), ())
+
+
+@pytest.mark.parametrize(
+    ("body", "calls"),
+    [
+        ("connection = session.connection\n    c = connection()\n    c.execute(1)", ["connection()", "c.execute(1)"]),
+        (
+            "c = getattr(session, 'connection')()\n    c.execute(1)",
+            ["getattr(session, 'connection')()", "c.execute(1)"],
+        ),
+        ("begin = session.begin\n    with begin() as tx: tx.commit()", ["tx.commit()"]),
+        ("begin = session.begin_nested\n    tx = begin()\n    tx.rollback()", ["begin()", "tx.rollback()"]),
+        ("connect = create_engine(1).connect\n    with connect() as c: c.execute(1)", ["c.execute(1)"]),
+        ("begin = create_engine(1).begin\n    with begin() as c: c.execute(1)", ["c.execute(1)"]),
+    ],
+)
+def test_what_a_method_under_another_name_gives(tmp_path: Path, body: str, calls: list[str]) -> None:
+    """A connection or transaction is an async one there too: each call on it is awaited, or has an entry."""
+    a = source_analysis(tmp_path, f"{ROUTE}{body}\n")
+    assert names(a) == {"route"}
+    assert sorted([*awaited(a), *(call for call, _ in blocked(a))]) == sorted(calls)
+    sync = body.replace("create_engine", "sqlalchemy.create_engine")
+    a = source_analysis(tmp_path, f"def script():\n    session = Session(eng)\n    {sync}\n")
+    assert (names(a), a.blocked) == (set(), ())
 
 
 @pytest.mark.parametrize(

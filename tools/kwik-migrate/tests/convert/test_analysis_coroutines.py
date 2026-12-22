@@ -454,6 +454,23 @@ def test_a_method_of_the_project_whose_object_is_not_known(tmp_path: Path, servi
 
 
 @pytest.mark.parametrize(
+    "start",
+    [
+        "async with asyncio.TaskGroup() as tg:\n        tg.create_task({})",
+        "tg = asyncio.TaskGroup()\n    async with tg:\n        tg.create_task({})",
+        "loop = asyncio.get_running_loop()\n    loop.create_task({})",
+        "asyncio.get_running_loop().create_task({})",
+    ],
+)
+def test_a_coroutine_that_a_task_group_runs(tmp_path: Path, start: str) -> None:
+    """What the object comes from says that it is none of the project, also when that has a method of the name."""
+    for call in (KWIK, "session.scalar(1)", "notify(1)"):
+        code = f"async def go(session: Session):\n    {start.format(call)}\n"
+        a = source_analysis(tmp_path, f"{HAS_ONE}{START}{code}")
+        assert (codes(a), call in awaited(a)) == ([], False)
+
+
+@pytest.mark.parametrize(
     ("tasks", "code"),
     [("made()", "CV011"), ("Client()", None), ("asyncio", None)],
 )

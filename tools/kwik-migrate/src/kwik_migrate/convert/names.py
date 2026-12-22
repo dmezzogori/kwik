@@ -358,6 +358,7 @@ COROUTINE_CONSUMERS = frozenset(
     }
 )
 """The functions that take a coroutine and run it: what is given to them is not awaited in its place."""
+CREATE_TASK = "asyncio.create_task"
 GATHER = "asyncio.gather"
 """The one that runs all its arguments; of the others, it is the first one, or one of these names."""
 COROUTINE_ARGUMENTS = frozenset({"arg", "awaitable", "coro", "coro_or_future", "fs", "fut", "future", "main"})
@@ -527,6 +528,10 @@ ASKS_FOR_COROUTINE = frozenset(
     {"inspect.iscoroutinefunction", "asyncio.iscoroutinefunction", "asgiref.sync.iscoroutinefunction"}
 )
 ASKS_FOR_AWAITABLE = frozenset({"inspect.isawaitable", "inspect.iscoroutine", "asyncio.iscoroutine"})
+TASK_RUNNERS = frozenset(
+    f"asyncio.{name}" for name in ("Runner", "TaskGroup", "get_event_loop", "get_running_loop", "new_event_loop")
+)
+"""What gives an object whose methods run the coroutines that they get."""
 UNWRAP = "inspect.unwrap"
 WRAPPER_ARGUMENTS = {"functools.update_wrapper": 0, UNWRAP: 0, CAST: 1}
 """The functions that give back one of their arguments, with its position."""
@@ -586,6 +591,11 @@ ONLY_READ = frozenset(
     }
 )
 """The functions that read something of a function they are given, and do not call it."""
+
+LOG_METHODS = frozenset(
+    {"critical", "debug", "error", "exception", "info", "log", "success", "trace", "warn", "warning"}
+)
+"""The methods of a logger, which put the arguments after a text into it."""
 
 ONLY_LOOKED_AT = (ONLY_READ | ASKS_FOR_COROUTINE | {f"builtins.{name}" for name in ("bool", "len", "type")}) - {
     "builtins.getattr",

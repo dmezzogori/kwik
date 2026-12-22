@@ -391,6 +391,10 @@ def test_a_table_that_is_only_compared_with(tmp_path: Path) -> None:
 # -- kept by a decorator ---------------------------------------------------------------------------------------
 
 
+OPTIONAL = (
+    "ALL = {}\ndef on(function=None, *, key=None):\n    if function is None:\n        return partial(on, key=key)\n"
+    "    ALL[key or function.__name__] = function\n    return function\n"
+)
 KEPT_BY = {
     "in a dictionary": (
         (
@@ -457,6 +461,39 @@ KEPT_BY = {
         "@reg\n",
         "    call(fn)",
     ),
+    "in a method whose result it gives": (
+        (
+            "class Bus:\n    def __init__(self): self.all = {}\n    def add(self, key, fn):\n"
+            "        self.all[key] = fn\n        return fn\n    def on(self, key):\n        def decorate(fn):\n"
+            "            return self.add(key, fn)\n        return decorate\nBUS = Bus()\n"
+        ),
+        "@BUS.on('a')\n",
+        "self.all[key] = fn",
+    ),
+    "with an argument that may be left out": (OPTIONAL, "@on(key='a')\n", "ALL[key or"),
+    "without the argument": (OPTIONAL, "@on\n", "ALL[key or"),
+    "in a decorator of its own": (
+        (
+            "ALL = []\ndef on(function=None):\n    def decorate(fn):\n        ALL.append(fn)\n        return fn\n"
+            "    if function is None:\n        return decorate\n    return decorate(function)\n"
+        ),
+        "@on\n",
+        "ALL.append(fn)",
+    ),
+    "in a function whose result it keeps": (
+        "ALL = []\ndef add(fn):\n    ALL.append(fn)\n    return fn\ndef reg(fn):\n    x = add(fn)\n    return x\n",
+        "@reg\n",
+        "ALL.append(fn)",
+    ),
+    "in a condition": (
+        (
+            "class Bus:\n    def __init__(self): self.all = []\n    def add(self, fn):\n        self.all.append(fn)\n"
+            "        return len(self.all)\nBUS = Bus()\ndef reg(fn):\n    if BUS.add(fn) > 1:\n        made()\n"
+            "    return fn\n"
+        ),
+        "@reg\n",
+        "self.all.append(fn)",
+    ),
 }
 
 
@@ -473,8 +510,10 @@ def test_a_function_that_its_decorator_keeps(tmp_path: Path, kept: str, use: str
     assert (entry.line, entry.severity) == (line, "review")
     assert "`app.m.load` and `app.m.more` become coroutines" in entry.message
     assert "what calls them from there must await them" in entry.message
-    # The name of a function that its decorator does not give back is None.
-    assert codes(a) == (["CV011", "CV022"] if use and "without giving" in kept else ["CV011"])
+    # The name of a function that its decorator does not give back is None. One of several ways to use a decorator does
+    # not show what the others give: the caller has a finding too.
+    is_hidden = "without giving" in kept or "argument" in kept or "of its own" in kept
+    assert codes(a) == (["CV011", "CV022"] if use and is_hidden else ["CV011"])
 
 
 @pytest.mark.parametrize(
@@ -494,12 +533,56 @@ def test_a_function_that_its_decorator_keeps(tmp_path: Path, kept: str, use: str
             "def log(fn):\n    def inner(*args):\n        return fn(*args)\n    return inner\n"
             "def reg(fn):\n    found = log(fn)\n    return found\n"
         ),
+        (
+            "def log(fn):\n    def inner(*args):\n        return fn(*args)\n    return inner\n"
+            "def reg(fn):\n    return log(fn)\n"
+        ),
+        "import logging\nLOG = logging.getLogger('a')\ndef reg(fn):\n    LOG.debug('around %s', fn)\n    return fn\n",
+        "import logging\ndef reg(fn):\n    logging.warning('around %s', fn)\n    return fn\n",
+        "from loguru import logger\ndef reg(fn):\n    logger.info(f'around {{}}', fn)\n    return fn\n",
+        "def name(fn):\n    return fn.__name__\ndef reg(fn):\n    if name(fn) == 'a': made()\n    return fn\n",
     ],
 )
 def test_a_decorator_that_does_not_keep_a_function(tmp_path: Path, decorator: str) -> None:
     """It says something of it, reads it, or puts something around it."""
     a = source_analysis(tmp_path, f"{decorator}@reg\n{LOAD}{ROUTE}load()\n")
     assert (names(a), codes(a)) == ({"load", "route"}, [])
+
+
+@pytest.mark.parametrize(
+    ("decorator", "is_known"),
+    [
+        (OPTIONAL.replace("partial(on, key=key)", "lambda fn: on(fn, key=key)") + "@on(key='a')\n", False),
+        (OPTIONAL.replace("partial(on, key=key)", "made(on, key=key)") + "@on(key='a')\n", False),
+        ("def reg(fn):\n    def inner(*args):\n        return made(*args)\n    return inner\n@reg\n", False),
+        ("def same(fn):\n    return fn\n@same\n@same\n", True),
+        ("import tenacity\n@tenacity.retry\n", True),
+        (
+            (
+                "import inspect\ndef on(fn=None, *, key=1):\n    if fn is None:\n        return partial(on, key=key)\n"
+                "    if inspect.iscoroutinefunction(fn):\n        async def wrapper(*args):\n"
+                "            return await fn(*args)\n        return wrapper\n    def inner(*args):\n"
+                "        return fn(*args)\n    return inner\n@on(key='a')\n"
+            ),
+            True,
+        ),
+    ],
+)
+def test_a_function_that_only_its_decorators_have(tmp_path: Path, decorator: str, *, is_known: bool) -> None:
+    """It has a finding when one of them does something with it that is not known, and none when all are understood."""
+    a = source_analysis(tmp_path, f"{decorator}{LOAD}")
+    assert (names(a), codes(a)) == ({"load"}, [] if is_known else ["CV022"])
+    assert all("a decorator that is not known calls it" in entry.message for entry in a.entries)
+
+
+def test_a_function_whose_wrapper_has_the_finding(tmp_path: Path) -> None:
+    """Nothing more is said of the function itself."""
+    decorator = (
+        "def reg(fn):\n    @functools.lru_cache\n    def inner(*args):\n        return fn(*args)\n    return inner\n"
+    )
+    a = source_analysis(tmp_path, f"{decorator}@reg\n{LOAD}")
+    assert blocked(a) == [("fn(*args)", "CV022")]
+    assert len(a.entries) == 1
 
 
 def test_a_function_that_a_decorator_keeps_and_the_framework_calls(tmp_path: Path) -> None:
@@ -747,6 +830,23 @@ def test_an_object_that_may_be_one_with_a_function(tmp_path: Path, use: str) -> 
     """A parameter without a type may be any, and so may what a function of a library gives."""
     a = source_analysis(tmp_path, f"{LOAD}{SPEC}{OTHERS}def other(text):\n    {use}\n")
     assert (codes(a), "of an object that is not known" in a.entries[0].message) == (["CV011"], True)
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "INFO = {'doc': inspect.getdoc(load)}\n",
+        "INFO = [{'a': (1, inspect.signature(load))}]\n",
+        "def info():\n    return inspect.signature(load), 1\n",
+        "@router.get('/x', description=inspect.getdoc(load))\ndef other(): ...\n",
+        "made(1, doc=str(inspect.getdoc(load)))\n",
+    ],
+)
+def test_what_is_read_of_a_function_in_a_table_or_call(tmp_path: Path, use: str) -> None:
+    """The function is not there, and nothing calls it from there."""
+    assert codes(source_analysis(tmp_path, f"import inspect\n{LOAD}{use}")) == []
+    # One that is there itself has its finding.
+    assert codes(source_analysis(tmp_path, f"import inspect\n{LOAD}{use}OTHER = [load]\n")) == ["CV022"]
 
 
 @pytest.mark.parametrize("read", ["inspect.getsource", "inspect.isfunction", "inspect.getfile", "get_type_hints"])

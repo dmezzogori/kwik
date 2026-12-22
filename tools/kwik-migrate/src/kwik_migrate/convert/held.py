@@ -21,7 +21,7 @@ from kwik_migrate.convert.references import is_stub
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.scopes import ADDING, Assigned, Derived, Received, bound_names
 from kwik_migrate.convert.solver import Solver
-from kwik_migrate.convert.wrappers import run_by
+from kwik_migrate.convert.wrappers import is_runner, run_by
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -129,6 +129,8 @@ class Held:
             func = site.node.func
             for arg in run_by(site.node, site.scope, self._symbols):
                 runner = self._symbols.resolve(func, site.scope) or func.attr.value  # type: ignore[attr-defined]
+                if isinstance(func, libcst.Attribute) and is_runner(func.value, site.scope, self._symbols):
+                    runner = names.CREATE_TASK
                 self._run[arg] = is_many = arg.star == "*" or runner in names.CONSUMERS_OF_MANY
                 for node in coroutines_in(arg.value, is_many=is_many):
                     self.runners[node] = runner

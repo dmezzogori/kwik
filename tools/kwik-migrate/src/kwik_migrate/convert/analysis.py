@@ -89,8 +89,8 @@ from kwik_migrate.convert.listeners import Listeners
 from kwik_migrate.convert.out_of_sight import OutOfSight
 from kwik_migrate.convert.references import RIGHT
 from kwik_migrate.convert.registries import Registries
-from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
-from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, TEST
+from kwik_migrate.convert.resolve import Resolved, resolve_call
+from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, SEED, TEST
 from kwik_migrate.convert.scopes import ADDING, LOCALS
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.sync_objects import listened
@@ -98,7 +98,7 @@ from kwik_migrate.convert.sync_sessions import BEGIN, SyncSessions
 from kwik_migrate.convert.tasks import is_task
 from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, code_of, direct_offload, given_to
-from kwik_migrate.convert.values import SYNC, State
+from kwik_migrate.convert.values import ASYNC, SYNC, State
 from kwik_migrate.convert.wrappers import calls_of
 
 if TYPE_CHECKING:
@@ -1102,7 +1102,11 @@ class _Outcome:
         )
 
     def _untyped_starts(self) -> tuple[list[Scope], list[tuple[RawFunction, Given]]]:
-        """Return the functions that have async objects, and the wrappers that get those of what they are around."""
+        """
+        Return the functions that have async objects, and those that no call in sight gives theirs.
+
+        These are the wrappers, which get the objects of what they are around, and what seeds the database.
+        """
         facts = self.facts
         # Code outside the event loop may make a session that becomes async.
         makers = {
@@ -1119,6 +1123,12 @@ class _Outcome:
             if self._runs_async(info)
             for around in facts.uses.decorators.of(info).wrappers
             if around.wrapper is not None
+        ]
+        seeds = [i for i in infos if SEED in facts.roots.async_reasons.get(i.name, ()) and self._runs_async(i)]
+        given += [
+            (facts.symbols.raw_functions[info.scope], ((session, ASYNC.of_kind(names.SESSION)),))
+            for info in seeds
+            if (session := _session_of_seed(info)) is not None
         ]
         return [*self._modules_with_async(), *(info.scope for info in infos)], given
 
@@ -1353,12 +1363,16 @@ class _Outcome:
             Blocked(_at(self.facts, decorator), function, function, "CV022", reason, fix=fix), ("stack", function)
         )
 
+    def _put_by_unknown(self, info: FunctionInfo) -> list[str]:
+        """Return what the decorators of a function put in its place, of which it is not known what they give."""
+        unknown = self.facts.uses.decorators.of(info).unknown
+        return sorted({name for site in unknown for name in self.facts.graph.made_by.get(site.node, ())})
+
     def _place_unknown(self, function: str) -> None:
         """Record the calls of a function in the wrappers of a decorator of which it is not known what it gives."""
         facts = self.facts
         info = facts.symbols.functions[function]
-        stack = facts.uses.decorators.of(info)
-        others = sorted({name for site in stack.unknown for name in facts.graph.made_by.get(site.node, ())})
+        others = self._put_by_unknown(info)
         fix = findings.ITERATE_IN_WRAPPER if info.is_generator else findings.AWAIT_IN_WRAPPER
         if any(name in facts.asynchronous for name in others):
             return  # the decorator has a wrapper for coroutines
@@ -1410,6 +1424,8 @@ class _Outcome:
                 seen.add(function)
                 self._place_value(reference, is_called=facts.families.of(function)[0] in called)
         kept |= self._place_registered() if with_values else set()
+        # What a wrapper does with one is found there.
+        kept |= {blocked.target for blocked, key in self.blocked.values() if key[0] == "wrapper"}
         for name in sorted(self.converted - seen - kept) if with_values else ():
             self._place_decorated(name, called)
 
@@ -1607,15 +1623,14 @@ class _Outcome:
                 )
 
     def _place_decorated(self, name: str, called: set[str]) -> None:
-        """Record a function that only its decorator may call."""
+        """Record a function that only a decorator may call, unless that has a wrapper for coroutines."""
         facts, info = self.facts, self.facts.symbols.functions[name]
         is_open = facts.families.of(name)[0] in called or facts.uses.decorators.give_coroutine(info)
         # A fixture outside the tests is a registration that was not followed.
         if not self._is_unrooted(name) or is_open or info.pytest_role is not None:
             return
-        unknown = [found for found in info.decorators if not is_transparent(found, facts.symbols)]
-        # What a decorator of the project does with it is known.
-        if len(unknown) > (name in facts.graph.wrappers):
+        is_right = any(other in facts.asynchronous for other in self._put_by_unknown(info))
+        if facts.uses.decorators.of(info).unknown and not is_right:
             site = CallSite(info.module, *astuple(info.span))
             self._record(Blocked(site, name, name, "CV022", findings.UNDER_DECORATOR), ("value", name))
 
@@ -1898,6 +1913,17 @@ def _name_of(decorator: Site[libcst.BaseExpression], symbols: SymbolIndex) -> st
 
 def _takes_session(info: FunctionInfo) -> bool:
     return any(parameter.annotation in RETYPED for parameter in info.parameters)
+
+
+def _session_of_seed(info: FunctionInfo) -> str | None:
+    """
+    Return the parameter of a function that kwik calls with a session and the settings, the last two that it needs.
+
+    Those before them are given by ``partial``. The settings may have a default, though kwik always gives them.
+    """
+    needed = [one.name for one in info.parameters if one.kind.startswith("positional") and not one.has_default]
+    needed = needed[info.scope.self_name is not None :]
+    return next(iter(needed[-2:]), None)
 
 
 def _is_of_self(node: libcst.BaseExpression, method: FunctionInfo) -> bool:

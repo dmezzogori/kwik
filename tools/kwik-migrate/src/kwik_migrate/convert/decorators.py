@@ -117,6 +117,10 @@ class _Reader:
             case libcst.IfExp(body=left, orelse=right):
                 yield from self.functions(left, scope, seen)
                 yield from self.functions(right, scope, seen)
+            case libcst.Call(func=func, args=[libcst.Arg(value=given, keyword=None, star=""), *others]) if (
+                symbols.resolve(func, scope) == names.PARTIAL and all(arg.keyword is not None for arg in others)
+            ):
+                yield from self.functions(given, scope, seen)  # the function is still the first that it gets
             case libcst.Call(func=func):
                 for raw in self.functions(func, scope, seen):
                     if raw is None or raw.is_generator or raw.node.asynchronous is not None or not raw.returned:
