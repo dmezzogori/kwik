@@ -724,11 +724,10 @@ class _Outcome:
         gets one that stays sync, has none of the test.
         """
         facts = self.facts
-        left = {
-            name: name
-            for name in facts.with_sessions
-            if facts.uses_given_session(name) and name in facts.pinned and name not in self.async_labels
-        }
+        users = {name for name in facts.with_sessions if facts.uses_given_session(name)}
+        # What a function is given is used in its closures as well.
+        users |= {name for uses in facts.with_sessions.values() for use in uses if not use.needs for name in use.takes}
+        left = {name: name for name in users if name in facts.pinned and name not in self.async_labels}
         callers: dict[str, set[str]] = {}
         for caller, callees in facts.calls_that(
             lambda edge: (

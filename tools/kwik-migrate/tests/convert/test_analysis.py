@@ -1125,6 +1125,12 @@ def test_a_test_with_a_session_for_code_that_has_a_sync_one_too(tmp_path: Path) 
     }
     a = analyse_(tmp_path, project(tmp_path, files))
     assert (a.to_async, codes(a)) == (frozenset(), ["CV054"])
+    # So does a closure of the function that uses it.
+    inner = "def both(session: Session):\n    def inner():\n        session.flush()\n    return inner\n"
+    files["src/app/m.py"] = HEADER + inner
+    files["tests/test_m.py"] = files["tests/test_m.py"].replace("both(session)\n", "both(session)()\n")
+    a = analyse_(tmp_path, project(tmp_path, files))
+    assert (a.to_async, codes(a)) == (frozenset(), ["CV054"])
 
 
 @pytest.mark.parametrize(
