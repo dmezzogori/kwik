@@ -78,6 +78,15 @@ def _read_section(path: Path) -> dict[str, Any]:
     return section
 
 
+def _below(root: Path, path: str) -> str:
+    """Return ``path``, absolute or relative to ``root``, as a relative path below it: the index names modules so."""
+    top, found = root.resolve(), (root / path).resolve()  # as the index resolves its paths
+    if found.is_relative_to(top):
+        return found.relative_to(top).as_posix()
+    msg = f"tests_path: {path!r} is outside the project at {root}"
+    raise ValueError(msg)
+
+
 def _unique(*groups: Iterable[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(item for group in groups for item in group))
 
@@ -115,10 +124,11 @@ class Config:
 
         ``overrides`` takes the keys of the file; a value of None is ignored. A list extends the file's list, which
         extends the default; a single value replaces it. Overlay paths of the file are relative to ``root``, those of
-        ``overrides`` are used as given.
+        ``overrides`` are used as given. The path of the tests may be absolute; it is kept relative to ``root``.
 
         Raises:
-            ValueError: If the configuration or a manifest overlay cannot be read or is invalid.
+            ValueError: If the configuration or a manifest overlay cannot be read or is invalid, or the tests are
+                outside ``root``.
 
         """
         section = _read_section(root / "pyproject.toml")
@@ -133,6 +143,9 @@ class Config:
         overlays = list(unique.values())
         symbols = Manifest.load(overlays=overlays).symbols
         blocking = sorted(name for name, symbol in symbols.items() if symbol.blocking)
+        single = {key: (section | given)[key] for key in STRING_KEYS if key in section | given}
+        if "tests_path" in single:
+            single["tests_path"] = _below(root, single["tests_path"])
         return cls(
             root=root,
             keep_sync=_unique(lists["keep_sync"]),
@@ -141,7 +154,7 @@ class Config:
             blocking_modules=_unique(DEFAULT_BLOCKING_MODULES, blocking, lists["blocking_modules"]),
             exclude=_unique(DEFAULT_EXCLUDE, lists["exclude"]),
             manifest_overlays=overlays,
-            **{key: (section | given)[key] for key in STRING_KEYS if key in section | given},
+            **single,
         )
 
     def matches_keep_sync(self, qualified_name: str) -> bool:

@@ -2077,6 +2077,7 @@ IN_BASE = "    @pytest.fixture\n    def svc(self, session: Session):\n        se
         (
             {
                 "tests/base.py": f"class Base:\n{USE_IN_CLASS}",
+                "tests/conftest.py": NEW_FIXTURE,
                 DEEP: SYNC_FIXTURE,
                 DEEP_TEST: "from tests.base import Base\nclass TestX(Base): ...\n",
             },

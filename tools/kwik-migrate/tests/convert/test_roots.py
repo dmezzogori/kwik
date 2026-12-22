@@ -1,5 +1,6 @@
 """Tests for the async and sync roots of a project, and for what is reachable from them."""
 
+import inspect
 import os
 import random
 import subprocess
@@ -11,6 +12,7 @@ import pytest
 from kwik_migrate.convert import roots as kinds
 from kwik_migrate.convert.calls import CallEdge, CallGraph
 from kwik_migrate.convert.roots import Roots, reachable_from
+from kwik_migrate.convert.symbols import SymbolIndex
 
 from tests.conftest import write
 
@@ -410,8 +412,10 @@ from kwik_migrate.convert.roots import find_roots
 from kwik_migrate.convert.symbols import SymbolIndex
 from kwik_migrate.index import ProjectIndex
 root = Path(sys.argv[1])
-symbols = SymbolIndex.build(ProjectIndex.build([root / "src"], root=root), Manifest.load())
-roots = find_roots(symbols, Config.load(root), symbols.manifest)
+config = Config.load(root)
+index = ProjectIndex.build([root / "src"], root=root)
+symbols = SymbolIndex.build(index, Manifest.load(), tests_path=config.tests_path)
+roots = find_roots(symbols, config, symbols.manifest)
 print(roots, roots.graph.edges, roots.graph.references, roots.graph.overrides, roots.graph.wrappers)
 """
 
@@ -705,15 +709,23 @@ def test_the_imports_of_a_directory_without_a_package(
     assert (found if found in symbols.classes else None) == (expected and f"{expected}.BaseTest")
 
 
-def test_the_path_of_the_tests_is_a_setting(tmp_path: Path) -> None:
-    """Bare imports are looked up in the directory that the configuration names."""
-    (tmp_path / "pyproject.toml").write_text("[tool.kwik-migrate]\ntests_path = 'src/checks/unit'\n", encoding="utf-8")
+@pytest.mark.parametrize("directory", ["", "{root}/"])
+def test_the_path_of_the_tests_is_a_setting(tmp_path: Path, directory: str) -> None:
+    """Bare imports are looked up in the directory that the configuration names, also by its absolute path."""
+    path = f"{directory.format(root=tmp_path)}src/checks/unit"
+    (tmp_path / "pyproject.toml").write_text(f"[tool.kwik-migrate]\ntests_path = '{path}'\n", encoding="utf-8")
     files = {"checks/unit/base.py": SHARED, "checks/unit/test_m.py": "from base import BaseTest\n"}
     for name, text in files.items():
         write(tmp_path / "src" / name, text)
     symbols = build(tmp_path)
     found = symbols.resolve(libcst.Name("BaseTest"), symbols.module_scopes["checks.unit.test_m"])
     assert found == "checks.unit.base.BaseTest"
+
+
+def test_the_symbols_need_the_path_of_the_tests() -> None:
+    """Without it, the bare imports of a project with another path would be unresolved and nothing would say so."""
+    parameters = inspect.signature(SymbolIndex.build).parameters
+    assert parameters["tests_path"].default is inspect.Parameter.empty
 
 
 def test_a_test_with_a_base_beside_it(tmp_path: Path) -> None:

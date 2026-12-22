@@ -116,6 +116,37 @@ def test_an_entry_that_can_never_match_raises(tmp_path: Path, setting: str, entr
         Config.load(tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        ("{root}/checks/unit", "checks/unit"),
+        ("{root}/src/../checks", "checks"),
+        ("./checks/", "checks"),
+        ("{link}/checks", "checks"),
+        ("{root}", "."),
+        ("checks", "checks"),
+    ],
+)
+def test_the_path_of_the_tests_is_relative_to_the_root(tmp_path: Path, given: str, expected: str) -> None:
+    """However it is written, the rest of the conversion gets it from the root of the project."""
+    root, link = tmp_path / "project", tmp_path / "link"
+    root.mkdir()
+    link.symlink_to(root)
+    path = given.format(root=root, link=link)
+    assert Config.load(root, overrides={"tests_path": path}).tests_path == expected
+    write(root / "pyproject.toml", TABLE + f'tests_path = "{path}"\n')
+    assert Config.load(root).tests_path == expected
+
+
+@pytest.mark.parametrize("given", ["{root}/../checks", "../checks", "/", "{root}-other"])
+def test_tests_outside_the_root_raise(tmp_path: Path, given: str) -> None:
+    """The index names the modules below the root only."""
+    root = tmp_path / "project"
+    root.mkdir()
+    with pytest.raises(ValueError, match=r"tests_path.*outside"):
+        Config.load(root, overrides={"tests_path": given.format(root=root)})
+
+
 def test_unknown_override_raises(tmp_path: Path) -> None:
     """Overrides take the same keys as the file."""
     with pytest.raises(ValueError, match="keep_synk"):
