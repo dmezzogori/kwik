@@ -14,7 +14,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import dis
 import gc
+import inspect
+import itertools
 import os
 import signal
 import sys
@@ -38,7 +41,7 @@ from tests.shared import marker_name
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
-    from types import FrameType
+    from types import CodeType, FrameType
 
     from sqlalchemy.engine import Engine
     from sqlalchemy.ext.asyncio import AsyncEngine
@@ -47,7 +50,7 @@ if TYPE_CHECKING:
     from kwik.models import User
     from kwik.settings import BaseKwikSettings
 
-type SignalHandler = Callable[[int, FrameType | None], object]
+type SignalHandler = Callable[[int, FrameType | None], object] | signal.Handlers
 type SetSignalHandler = Callable[[int, SignalHandler], None]
 
 FIRST = "first"
@@ -69,8 +72,12 @@ SETTINGS_ERROR = "settings failure for the test"
 # How often a signal that found the loop busy is sent again.
 SIGNAL_INTERVAL = 0.01
 SHORT_CLEANUP = 0.05
+SETTABLE_SIGNALS = (signal.SIGALRM, signal.SIGUSR1, signal.SIGUSR2, signal.SIGTERM, signal.SIGHUP)
 # Widens the race between two threads that need the settings at the same time.
 SETTINGS_DELAY = 0.05
+# The instructions between which Python runs signal handlers, and a tool of `sys.monitoring` that no other tool uses.
+SIGNAL_POINTS = frozenset({"RESUME", "JUMP_BACKWARD", "CALL", "CALL_KW", "CALL_FUNCTION_EX"})
+MONITORING_TOOL = 4
 # Limit on waits that end much sooner unless something is broken.
 WAIT_LIMIT = 30.0
 
@@ -96,6 +103,10 @@ def exceed_limit_while_waiting(_signum: int, frame: FrameType | None) -> None:
 def exit_process(_signum: int, _frame: FrameType | None) -> NoReturn:
     """Exit, as the handler of a signal that ends the process does."""
     sys.exit(EXIT_STATUS)
+
+
+def ignore_signal(_signum: int, _frame: FrameType | None) -> None:
+    """Do nothing."""
 
 
 def press_ctrl_c_and_catch_it() -> None:
@@ -126,15 +137,15 @@ def signal_before_the_loop_runs(monkeypatch: pytest.MonkeyPatch, signum: int) ->
 @pytest.fixture
 def set_signal_handler() -> Generator[SetSignalHandler, None, None]:
     """
-    Return a function that sets the handler of SIGALRM or SIGUSR1; afterwards the previous ones are back.
+    Return a function that sets the handler of one of `SETTABLE_SIGNALS`; afterwards the previous ones are back.
 
     During the test SIGINT has Python's default handler, also when the test process was started with SIGINT ignored, as
     a background job of a shell is.
     """
-    previous = {signum: signal.getsignal(signum) for signum in (signal.SIGALRM, signal.SIGUSR1, signal.SIGINT)}
+    previous = {signum: signal.getsignal(signum) for signum in (*SETTABLE_SIGNALS, signal.SIGINT)}
 
     def install(signum: int, handler: SignalHandler) -> None:
-        assert signum in previous
+        assert signum in SETTABLE_SIGNALS
         signal.signal(signum, handler)
 
     try:
@@ -773,6 +784,94 @@ def test_a_signal_while_the_handlers_are_put_back(
     assert len(sent) == 1
     assert [signal.getsignal(signum) for signum in signals] == [exceed_limit, exceed_limit]
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+@pytest.fixture
+def signal_at_point() -> Generator[Callable[[int], list[str]], None, None]:
+    """
+    Return a function that sends SIGALRM when the next run reaches the given one of its points, counted from 1.
+
+    The points are the instructions in the methods of the runner between which Python runs signal handlers. The
+    function returns a list that has the point once it was reached.
+    """
+    members = [member for _, member in inspect.getmembers(kwik.runner._Run, inspect.isfunction)]
+    codes = [inspect.unwrap(member).__code__ for member in (*members, AsyncRunner.run)]
+    points = {
+        (code, instruction.offset): f"{code.co_name}, line {instruction.positions.lineno}: {instruction.opname}"
+        for code in codes
+        for instruction in dis.get_instructions(code)
+        if instruction.opname in SIGNAL_POINTS
+    }
+    waiting = 0
+    reached: list[str] = []
+
+    def on_instruction(code: CodeType, offset: int) -> None:
+        nonlocal waiting
+        if (code, offset) in points and waiting:
+            waiting -= 1
+            if not waiting:
+                reached.append(points[code, offset])
+                signal.raise_signal(signal.SIGALRM)
+
+    def arm(point: int) -> list[str]:
+        nonlocal waiting
+        waiting = point
+        reached.clear()
+        return reached
+
+    monitoring = sys.monitoring
+    monitoring.use_tool_id(MONITORING_TOOL, __name__)
+    try:
+        monitoring.register_callback(MONITORING_TOOL, monitoring.events.INSTRUCTION, on_instruction)
+        for code in codes:
+            monitoring.set_local_events(MONITORING_TOOL, code, monitoring.events.INSTRUCTION)
+        yield arm
+    finally:
+        for code in codes:
+            monitoring.set_local_events(MONITORING_TOOL, code, monitoring.events.NO_EVENTS)
+        monitoring.register_callback(MONITORING_TOOL, monitoring.events.INSTRUCTION, None)
+        monitoring.free_tool_id(MONITORING_TOOL)
+
+
+def test_a_signal_at_any_point_leaves_the_handlers_of_the_caller(
+    set_signal_handler: SetSignalHandler,
+    signal_at_point: Callable[[int], list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Wherever a time limit hits `run`, also while it wraps the handlers or puts them back, `run` raises it.
+
+    Afterwards every handler is back. The five signals are in the order that `run` goes through: the one that raises
+    comes after one without a handler, and before one whose handler the coroutine replaces.
+    """
+    signals = [signal.SIGUSR1, signal.SIGUSR2, signal.SIGALRM, signal.SIGTERM, signal.SIGHUP]
+    monkeypatch.setattr(signal, "valid_signals", lambda: signals)
+    runner = AsyncRunner(refuse_settings)
+    not_back: dict[str, list[object]] = {}
+
+    async def body() -> None:
+        set_signal_handler(signal.SIGTERM, ignore_signal)
+
+    for point in itertools.count(1):
+        set_signal_handler(signal.SIGUSR2, signal.SIG_DFL)
+        set_signal_handler(signal.SIGALRM, exceed_limit)
+        for signum in (signal.SIGUSR1, signal.SIGTERM, signal.SIGHUP):
+            set_signal_handler(signum, exit_process)
+        reached = signal_at_point(point)
+        with contextlib.suppress(TimeLimitError):
+            runner.run(body)
+            assert not reached, f"the time limit is lost at {reached}"
+        if not reached:
+            break
+        handlers = [signal.getsignal(signum) for signum in signals]
+        if handlers not in (
+            [exit_process, signal.SIG_DFL, exceed_limit, exit_process, exit_process],
+            [exit_process, signal.SIG_DFL, exceed_limit, ignore_signal, exit_process],
+        ):
+            not_back[reached[0]] = handlers
+
+    assert point > len(signals)
+    assert not_back == {}
 
 
 @pytest.mark.parametrize(

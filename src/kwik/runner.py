@@ -146,16 +146,7 @@ class _Run:
             return
         wrappers: dict[int, _SignalWrapper] = {}
         try:
-            for signum in signal.valid_signals():
-                handler = installed = signal.getsignal(signum)
-                if isinstance(installed, _SignalWrapper):
-                    handler = installed.handler
-                    if installed.run.is_over:
-                        # Other code took it during that run and has put it back since.
-                        installed = handler
-                if callable(handler):
-                    wrappers[signum] = _SignalWrapper(self, handler, installed)
-                    signal.signal(signum, wrappers[signum])
+            self._wrap_handlers(wrappers)
             yield
         finally:
             try:
@@ -164,16 +155,39 @@ class _Run:
                 # Also when a handler that is back raises just as `_put_back` returns.
                 self.is_over = True
 
+    def _wrap_handlers(self, wrappers: dict[int, _SignalWrapper]) -> None:
+        """
+        Install a wrapper for each signal handler, and add it to ``wrappers``.
+
+        This loop and the one of `_restore_handlers` are called inside a ``try`` instead of being written there. From
+        Python 3.13 on a signal handler can run in the jump back to the top of a loop, which the compiled code can
+        leave out of the ``try`` around the loop: what the handler raises there skips the ``finally``.
+        """
+        for signum in signal.valid_signals():
+            handler = installed = signal.getsignal(signum)
+            if isinstance(installed, _SignalWrapper):
+                handler = installed.handler
+                if installed.run.is_over:
+                    # Other code took it during that run and has put it back since.
+                    installed = handler
+            if callable(handler):
+                wrappers[signum] = _SignalWrapper(self, handler, installed)
+                signal.signal(signum, wrappers[signum])
+
+    @staticmethod
+    def _restore_handlers(wrappers: dict[int, _SignalWrapper]) -> None:
+        """Put back what each wrapper replaced, where the wrapper is still installed."""
+        for signum, wrapper in wrappers.items():
+            if signal.getsignal(signum) is wrapper:
+                signal.signal(signum, wrapper.installed)
+
     def _put_back(self, wrappers: dict[int, _SignalWrapper]) -> None:
-        """Put each handler back where its wrapper is still installed."""
+        """Restore the handlers, going on when one that is back already raises."""
         while True:
             try:
-                for signum, wrapper in wrappers.items():
-                    installed = wrapper.installed
-                    if signal.getsignal(signum) is wrapper:
-                        signal.signal(signum, installed)
+                self._restore_handlers(wrappers)
             except BaseException as error:  # noqa: BLE001 - `run` raises it
-                # From a handler that is already back. Go on with the others.
+                # From a handler that is already back.
                 self.record(error)
             else:
                 return
