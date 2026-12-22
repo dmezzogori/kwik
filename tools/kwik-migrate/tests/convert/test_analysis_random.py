@@ -531,7 +531,17 @@ def run(analysis: Analysis) -> None:
     for name, info in symbols.functions.items():
         is_case = info.node.name.value == "test_case"
         is_helper = info.module in {"app.others", "app.wrap"} and not name.endswith(".get_db")
-        if is_helper or (info.class_name is not None and not is_case) or "<locals>" in name:
+        # A test of code that stays sync is reported as a whole.
+        is_reported = any(item.site.line == info.span.line and item.holder == name for item in analysis.blocked)
+        # What runs in the event loop does so from a route, a test or a coroutine that is run here too.
+        is_reached = name in analysis.in_event_loop and name not in analysis.facts.roots.async_roots
+        if (
+            is_helper
+            or is_reported
+            or is_reached
+            or (info.class_name is not None and not is_case)
+            or "<locals>" in name
+        ):
             continue
         given = namespace()
         for source in sources:

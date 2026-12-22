@@ -194,6 +194,15 @@ def test_a_coroutine_that_something_else_runs(tmp_path: Path, source: str, table
     assert [text_at(a, found) for found in getattr(a, table)] == [site]
 
 
+def test_a_thread_that_runs_a_decorated_function(tmp_path: Path) -> None:
+    """A call in its place has to give the coroutine."""
+    source = f"@deco\n{LOAD}async def main():\n    await asyncio.to_thread(load)\n"
+    a = source_analysis(tmp_path, f"deco = made()\n{source}")
+    assert (a.offload_sites, ("asyncio.to_thread(load)", "CV022") in blocked(a)) == ({}, True)
+    a = source_analysis(tmp_path, f"{PASSED}{source}")
+    assert (len(a.offload_sites), blocked(a)) == (1, [])
+
+
 def test_a_thread_that_gets_a_function_through_a_variable(tmp_path: Path) -> None:
     """The call that starts it cannot be replaced by a call of the function."""
     a = source_analysis(tmp_path, f"{LOAD}async def main():\n    p = partial(load)\n    await asyncio.to_thread(p)\n")
@@ -391,16 +400,58 @@ def test_a_helper_of_both_sides(tmp_path: Path) -> None:
     assert (a.to_async, a.split_needed, a.entries) == (frozenset(), {}, ())
 
 
-def test_a_test_is_no_reason_to_split(tmp_path: Path) -> None:
+@pytest.mark.parametrize("body", ["session.scalar(1)", "with session_scope(session=session) as s:\n        s.flush()"])
+def test_a_test_is_no_reason_to_split(tmp_path: Path, body: str) -> None:
     """A test of code that stays sync has to use a sync session."""
     test = (
         "from app.m import read\nfrom sqlalchemy.orm import Session\ndef test_x(session: Session):\n    read(session)\n"
     )
-    files = {"tests/test_m.py": test, "src/app/m.py": HEADER + READ, "src/app/kept.py": HEADER + KEPT_READ}
+    read = f"def read(session: Session):\n    {body}\n"
+    files = {"tests/test_m.py": test, "src/app/m.py": HEADER + read, "src/app/kept.py": HEADER + KEPT_READ}
     write(tmp_path / "pyproject.toml", '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n')
     a = analyse_(tmp_path, project(tmp_path, files))
     assert (a.to_async, a.split_needed, codes(a)) == (frozenset(), {}, ["CV054"])
     assert a.sync_tests == {"tests.test_m.test_x": ("app.m.read",)}
+
+
+@pytest.mark.parametrize(
+    ("code", "call", "is_reported"),
+    [
+        ("def helper(session: Session):\n    return read(session)\n", "helper(session)", True),
+        (
+            (
+                "class K:\n    def __init__(self, session: Session):\n        self.session = session\n"
+                "    @property\n    def x(self):\n        return read(self.session)\n"
+            ),
+            "K(session).x",
+            True,
+        ),
+        # Code that makes its own session has none of the test.
+        ("from app.kept import report\n", "report()", False),
+        (
+            "from app.kept import new\ndef helper():\n    s = new()\n    return read(s)\n",
+            "helper(), session.info",
+            False,
+        ),
+    ],
+)
+def test_a_test_that_leads_to_code_that_stays_sync(tmp_path: Path, code: str, call: str, *, is_reported: bool) -> None:
+    """What only a test gives an async session to is not split, and the test is reported."""
+    imports = "\n".join(line for line in code.splitlines() if line.startswith("from"))
+    code = "\n".join(line for line in code.splitlines() if not line.startswith("from"))
+    test = (
+        f"from app.m import *\nfrom sqlalchemy.orm import Session\ndef test_x(session: Session):\n    return {call}\n"
+    )
+    kept = f"{KEPT_READ}def new() -> Session:\n    return create_session(1)\n"
+    files = {
+        "tests/test_m.py": test,
+        "src/app/m.py": f"{HEADER}{READ}{imports}\n{code}\n",
+        "src/app/kept.py": HEADER + kept,
+    }
+    write(tmp_path / "pyproject.toml", '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n')
+    a = analyse_(tmp_path, project(tmp_path, files))
+    assert (a.to_async, a.split_needed) == (frozenset(), {})
+    assert a.sync_tests == ({"tests.test_m.test_x": ("app.m.read",)} if is_reported else {})
 
 
 def test_the_code_of_a_module_that_stays_sync(tmp_path: Path) -> None:
@@ -818,6 +869,14 @@ def test_an_object_that_may_be_a_session(tmp_path: Path) -> None:
             {"K.go": ["self.db.get(1, 2)"]},
         ),
         (
+            (
+                "class K:\n    def __init__(self, x):\n        self.db = x\n"
+                "    @property\n    def x(self):\n        self.db.flush()\n"
+            ),
+            "K(session).x",
+            {"K.x": ["self.db.flush()"]},
+        ),
+        (
             "class A:\n    def go(self, db): ...\nclass B(A):\n    def go(self, db):\n        db.flush()\n",
             "a: A = made()\n    a.go(session)",
             {"B.go": ["db.flush()"]},
@@ -836,11 +895,12 @@ def test_an_async_session_given_to_a_parameter_without_a_type(
     """What the function does with it is not proven, so it is reported there, once for each function."""
     a = source_analysis(tmp_path, f"{helpers}{ROUTE}{call}\n    session.flush()\n")
     found: dict[str, list[str]] = {}
+    is_property = call == "K(session).x"
     for item in a.blocked:
-        assert item.code == "CV022"
+        assert item.code == ("CV030" if is_property else "CV022")
         found.setdefault(item.holder.removeprefix("app.m."), []).append(text_at(a, item.site))
     assert found == uses
-    assert codes(a) == ["CV022"] * len(uses)
+    assert codes(a) == ["CV022"] * (0 if is_property else len(uses))
 
 
 # -- calls under a decorator -----------------------------------------------------------------------------------
@@ -916,6 +976,21 @@ def test_a_decorator_that_may_give_something_else(tmp_path: Path, decorator: str
         True,
         True,
     )
+
+
+def test_an_async_session_that_sync_code_gives_to_an_untyped_parameter(tmp_path: Path) -> None:
+    """Neither the function that makes it nor the one that both sides need runs in the event loop as it is."""
+    loose = "def loose(db):\n    db.flush()\ndef between(session: Session):\n    loose(session)\n"
+    source = f"engine = create_engine(1)\n{loose}def script():\n    s = new()\n    between(s)\n"
+    a = source_analysis(
+        tmp_path, f"{source}def new() -> Session:\n    return create_session(engine)\n{ROUTE}new().flush()\n"
+    )
+    assert ("db.flush()", "CV022") in blocked(a)
+    source = f"{loose}def shared(session: Session):\n    session.flush()\n"
+    source += f"    def inner():\n        loose(session)\n    inner()\n{ROUTE}shared(session)\n"
+    a = source_analysis(tmp_path, source, kept="from app.m import shared\ndef f():\n    shared(Session(eng))\n")
+    assert list(a.split_needed) == ["app.m.shared"]
+    assert ("db.flush()", "CV022") in blocked(a)
 
 
 def test_calls_that_are_not_proven_are_callers(tmp_path: Path) -> None:
@@ -1198,6 +1273,10 @@ def test_a_name_with_a_sync_and_an_async_definition(tmp_path: Path) -> None:
     for text in (source, f"if made():\n    def f():\n        {KWIK}\nelse:\n    async def f(): ...\n"):
         a = source_analysis(tmp_path, text)
         assert (a.to_async, blocked(a)) == (frozenset(), [(KWIK, "CV030")])
+    # The sync one is on the side of the code that stays sync and calls it, and so is what it calls.
+    source = f"{READ}if made():\n    async def f(s): ...\nelse:\n    def f(s):\n        read(s)\n"
+    a = source_analysis(tmp_path, source, kept="from app.m import f\ndef report():\n    f(made())\n")
+    assert a.pinned["app.m.read"] == "app.kept.report"
 
 
 def test_the_first_root_by_name_is_reported(tmp_path: Path) -> None:
@@ -1206,6 +1285,11 @@ def test_the_first_root_by_name_is_reported(tmp_path: Path) -> None:
     kept = "".join(f"def {n}():\n    read(Session(eng))\n" for n in ("second", "first"))
     a = source_analysis(tmp_path, READ + routes, kept=f"from app.m import read\n{kept}")
     assert a.split_needed == {"app.m.read": ("app.m.alpha", "app.kept.first")}
+    source = f"{READ}def b(s):\n    read(s)\ndef c(s):\n    read(s)\n"
+    a = source_analysis(
+        tmp_path / "other", f"{source}def zeta():\n    b(Session(eng))\ndef alpha():\n    c(Session(eng))\n"
+    )
+    assert a.pinned == {"app.m.b": "app.m.zeta", "app.m.c": "app.m.alpha", "app.m.read": "app.m.alpha"}
 
 
 def test_a_forced_method_given_as_a_callback(tmp_path: Path) -> None:

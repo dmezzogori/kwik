@@ -13,7 +13,7 @@ depend on what is converted:
   ``keep_sync`` module, at the functions that SQLAlchemy calls with a sync session, and at each function that is given
   a session that is sync for certain. It does not go through forced functions nor through those that are ``async def``
   already, whose body runs in an event loop. Its functions are pinned. It is found before anything is converted, so a
-  pinned function never becomes a coroutine, and a forced one is never pinned.
+  pinned function never becomes a coroutine, and a forced one is never pinned. Tests pin only code of tests.
 - the functions that stay sync because of what they are (``contexts``), the tasks of Celery (``tasks``) and those that
   work on a sync connection.
 
@@ -33,18 +33,18 @@ They only add functions, so they have a least result, the same in whatever order
 
 **The factories.** At first every factory counts as rewritten. One fails when it is not in a function that is converted
 or ``async def`` already, nor in one that only makes the object (it returns or yields it, and has no use of it that must
-be awaited), nor at the level of a module or class; when code on the side of a sync root reads what it makes; or when a
-factory it is given fails. The rules are then applied again from nothing without the failed ones. A factory fails once
-and more conversions never make one fail, so this ends, with the largest set of factories that is consistent. Of
-these, the ones that a session of async code comes from are rewritten, with all they depend on and all that depends on
-them.
+be awaited), nor at the level of a module or class; when it is in a function that a sync root leads to, or in a module
+that stays sync; or when a factory it is given fails. The rules are then applied again from nothing without the failed
+ones. A factory fails once and more conversions never make one fail, so this ends, with the largest set of factories
+that is consistent. Of these, the ones that a session of async code comes from are rewritten, with all they depend on
+and all that depends on them. Code on the sync side that uses what a module makes with one is then reported.
 
 **Twice.** Everything is done once as if the sync side pinned nothing. What is converted then and not with the pins was
 kept sync by them: such a function that an async root leads to, other than a test, has to be split by hand.
 
 Each use of a coroutine that is not awaited is a ``Blocked`` with the code of the finding that covers it. The entries of
-``CV011``, ``CV020``, ``CV022``, ``CV026`` and ``CV031`` are made here; those of the other codes are made later from
-the same data.
+``CV011``, ``CV020``, ``CV022``, ``CV026``, ``CV031`` and ``CV054`` are made here; those of the other codes are made
+later from the same data.
 """
 
 from __future__ import annotations
@@ -209,6 +209,7 @@ def _analyse(facts: Facts) -> Analysis:
     outcome.place_uses()
     outcome.place_edges()
     outcome.place_untyped()
+    outcome.place_tests_of_sync_code()
     outcome.place_references()
     outcome.place_entry_points()
     blocked, entries = outcome.findings()
@@ -338,7 +339,7 @@ class _Outcome:
                 set(facts.roots.async_reasons.get(name, ())) - {ALREADY_ASYNC, TEST, FIXTURE}
             )
             others = [self.async_labels[c] for c in callers.get(name, ()) if c != name and c in self.async_labels]
-            if frozenset() in facts.session_needs.get(name, ()) and (is_registered or others):
+            if facts.uses_given_session(name) and (is_registered or others):
                 found[name] = (name if is_registered else min(others), facts.pinned.get(name, name))
         return found
 
@@ -573,7 +574,9 @@ class _Outcome:
                 continue
             if edge.kind == "thread":
                 is_kept = code.caller in {*facts.kept, *facts.in_task, *facts.excluded}
-                if not is_kept and direct_offload(edge.node, code.scope, facts.symbols) == edge.callee:
+                gives_it = facts.uses.decorators.give_coroutine(facts.symbols.functions[edge.callee])
+                is_direct = direct_offload(edge.node, code.scope, facts.symbols) == edge.callee
+                if gives_it and is_direct and not is_kept:
                     self.offloaded[site] = edge.callee
                 else:
                     self._block(code, edge.callee, site, detail=findings.IN_THREAD)
@@ -588,20 +591,40 @@ class _Outcome:
 
     def _place_given(self, edge: CallEdge, code: Site[libcst.Call], site: CallSite) -> None:
         """Record a call of a function that is not converted, when it gets an async session."""
-        if edge.kind not in {"call", "unproven"}:
-            return
-        if self._passes_async_session(code, edge.callee):
+        if edge.kind in {"call", "unproven"} and self._passes_async_session(code, edge.callee):
             self._block(code, edge.callee, site, detail=findings.PASSES_ASYNC)
-        elif self._tests_sync_code(code, edge.callee):
-            reason = findings.KEPT_SYNC.format(self.facts.pinned[edge.callee])
-            self._record(Blocked(site, edge.callee, edge.caller, "CV054", reason), ("test", edge.caller))
 
-    def _tests_sync_code(self, code: Site[libcst.Call], callee: str) -> bool:
-        """Tell whether a test gives an async session to code that stays sync, and that no other async code uses."""
-        facts = self.facts
-        is_test = code.module in facts.test_modules and facts.symbols.functions[callee].module not in facts.test_modules
-        is_sync = callee in facts.pinned and callee in facts.reaching and callee not in self.async_labels
-        return is_test and is_sync and code.node in facts.uses.async_calls and self._runs_async(code.owner)
+    def place_tests_of_sync_code(self) -> None:
+        """
+        Record the tests that give an async session to code that stays sync, directly or through other functions.
+
+        When other async code does so too, that code is reported instead. A function that makes its own session, or
+        gets one that stays sync, has none of the test.
+        """
+        facts, graph = self.facts, self.facts.graph
+        left = {
+            name: name
+            for name in facts.session_needs
+            if facts.uses_given_session(name) and name in facts.pinned and name not in self.async_labels
+        }
+        callers: dict[str, set[str]] = {}
+        for edge in graph.edges:
+            passed = facts.uses.passes.get(edge.node, frozenset())
+            if facts.in_loop(edge) and passed.isdisjoint(self.final.failed):
+                callers.setdefault(edge.callee, set()).add(edge.caller)
+        for method, others in graph.overrides.items():
+            for other in others:
+                callers.setdefault(other, set()).add(method)
+        own = {name for name in facts.kept if not _takes_session(facts.symbols.functions[name])}
+        reached = nearest(left, {name: sorted(found) for name, found in callers.items()}, without=facts.apart | own)
+        for name, target in reached.items():
+            info = facts.symbols.functions.get(name)
+            is_test = info is not None and info.module in facts.test_modules and info.pytest_role is not None
+            if info is None or not is_test or not self._runs_async(info):
+                continue
+            site = CallSite(info.module, *astuple(info.span))
+            reason = findings.KEPT_SYNC.format(facts.pinned[target])
+            self._record(Blocked(site, target, name, "CV054", reason), ("test", name))
 
     def _why_hidden(self, function: str) -> tuple[str, str]:
         """Return why a call that leads to a function does not prove that it gives its coroutine, and what to do."""
@@ -615,8 +638,15 @@ class _Outcome:
     def place_untyped(self) -> None:
         """Record what functions await on an async object that only the calls of async code show them to have."""
         facts = self.facts
-        reader = UntypedReader(facts.symbols, facts.graph, facts.uses, self.final.failed)
-        infos = (info for info in facts.symbols.function_of.values() if self._runs_async(info))
+        reader = UntypedReader(facts.symbols, facts.graph, facts.uses, self.rewritten)
+        # What is split has an async version, and other sync code may make a session that becomes async.
+        makers = {
+            edge.caller
+            for edge in facts.graph.edges
+            if not facts.uses.passes.get(edge.node, frozenset()).isdisjoint(self.rewritten)
+        }
+        starts = self.split.keys() | makers
+        infos = (i for i in facts.symbols.function_of.values() if i.name in starts or self._runs_async(i))
         for use in reader.read(info.scope for info in infos):
             self._block(use.code, use.target, use.site, detail=findings.UNTYPED, fix=findings.ANNOTATE)
 
@@ -884,6 +914,10 @@ class _Outcome:
         """Tell whether an attribute of the objects of a class is, or may be, given a sync session."""
         value = self.facts.symbols.origins.attribute(cls, attribute)
         return value.state != State.ASYNC or not self.facts.uses.sites_of(value).isdisjoint(self.final.failed)
+
+
+def _takes_session(info: FunctionInfo) -> bool:
+    return any(parameter.annotation in RETYPED for parameter in info.parameters)
 
 
 def _at(facts: Facts, site: Site[libcst.Call]) -> CallSite:

@@ -19,7 +19,8 @@ from kwik_migrate.convert.uses import CallSite
 from kwik_migrate.convert.values import PLAIN, State
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Iterator
+    from collections.abc import Iterable, Iterator
+    from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.calls import CallGraph
     from kwik_migrate.convert.origins import Given
@@ -60,16 +61,21 @@ def awaitable_name(method: str, kind: str | None, symbols: SymbolIndex, *, is_en
 class UntypedReader:
     """Follows the async objects that calls pass."""
 
-    def __init__(self, symbols: SymbolIndex, graph: CallGraph, uses: Uses, failed: Collection[CallSite]) -> None:
-        """Follow the calls of ``graph``; an object of a factory in ``failed`` is not async."""
+    def __init__(self, symbols: SymbolIndex, graph: CallGraph, uses: Uses, rewritten: AbstractSet[CallSite]) -> None:
+        """Follow the calls of ``graph``; an object is async when the factories it comes from are ``rewritten``."""
         self._symbols = symbols
-        self._failed = failed
+        self._rewritten = rewritten
         self._uses = uses
         self._overrides = graph.overrides
         self._callees: dict[libcst.CSTNode, list[str]] = {}
         for edge in graph.edges:
             if edge.kind in {"call", "unproven"}:
                 self._callees.setdefault(edge.node, []).append(edge.callee)
+        properties = {edge.node: edge.callee for edge in graph.edges if edge.kind == "implicit"}
+        self._reads: dict[Scope, list[tuple[Site[libcst.Attribute], str]]] = {}
+        for read in graph.code.reads:
+            if read.node in properties:
+                self._reads.setdefault(read.scope, []).append((read, properties[read.node]))
         self._calls: dict[Scope, list[Site[libcst.Call]]] = {}
         for site in graph.code.calls:
             if not site.is_quoted:
@@ -81,7 +87,7 @@ class UntypedReader:
         self._settled = graph.code.awaited
 
     def read(self, starts: Iterable[Scope]) -> list[UntypedUse]:
-        """Return what is reached from the calls in the functions ``starts``, which run in the event loop."""
+        """Return what is reached from the calls in the functions ``starts``, which have async objects."""
         found: dict[tuple[CallSite, str], UntypedUse] = {}
         read: dict[RawFunction, set[Given]] = {}
         pending = [passed for scope in starts for passed in self._passed(scope, ())]
@@ -98,6 +104,11 @@ class UntypedReader:
 
     def _passed(self, scope: Scope, given: Given) -> Iterator[tuple[RawFunction, Given]]:
         """Yield the functions that the code of a function gives async objects to, with what they are given."""
+        for read, name in self._reads.get(scope, ()):
+            holder = self._bare(self._symbols.origins.value_for(read.node.value, scope, given))
+            for function in self._symbols.definitions_of(name, rebound=True) if holder != PLAIN else ():
+                if function.scope.self_name is not None:
+                    yield function, ((function.scope.self_name, holder),)
         for site in self._calls.get(scope, ()):
             callees = self._callees.get(site.node, ())
             # The object may be of a class that overrides the method.
@@ -106,13 +117,14 @@ class UntypedReader:
                     values = self._symbols.origins.passed(function, site.node, scope, given)
                     bare = ((name, self._bare(value)) for name, value in values)
                     kept = tuple((name, value) for name, value in bare if value != PLAIN)
-                    if kept:
+                    # A function in this one sees its variables, whatever it is given.
+                    if kept or function.enclosing is scope:
                         yield function, kept
 
     def _bare(self, value: Value) -> Value:
         """Return a value without the factories it comes from, and as a plain one when nothing in it is async."""
         if value.state == State.ASYNC:
-            is_async = self._uses.sites_of(value).isdisjoint(self._failed)
+            is_async = self._uses.sites_of(value) <= self._rewritten
             return replace(value, conditions=frozenset(), cls=None, given=None) if is_async else PLAIN
         inner = tuple((name, self._bare(item)) for name, item in value.given or ())
         if all(item == PLAIN for _, item in inner):

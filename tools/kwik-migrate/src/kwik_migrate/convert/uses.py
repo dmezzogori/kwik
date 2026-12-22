@@ -25,7 +25,7 @@ from kwik_migrate.convert.resolve import (
     run_sync_callback,
 )
 from kwik_migrate.convert.values import Site as FactorySite
-from kwik_migrate.convert.values import State, has_async
+from kwik_migrate.convert.values import State
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -121,8 +121,6 @@ class Uses:
     """The calls in a lambda that ``run_sync`` runs."""
     passes: Mapping[libcst.CSTNode, frozenset[CallSite]]
     """The factories of the sessions a call of a function of the project passes, or is made on, when there are any."""
-    async_calls: frozenset[libcst.CSTNode]
-    """The calls of a function of the project that pass an object that is async, whatever that depends on."""
     decorators: Decorators
     run_by: Mapping[libcst.CSTNode, str]
     """What runs the coroutine of a call it is given, by the call."""
@@ -154,7 +152,6 @@ def find_uses(
         frozenset(finder.sync_calls),
         frozenset(finder.in_run_sync),
         finder.passes,
-        frozenset(finder.async_calls),
         finder.decorators,
         finder.runners,
         symbols,
@@ -172,7 +169,6 @@ class _Finder:
         self.uses: list[Use] = []
         self.factories: dict[CallSite, Factory] = {}
         self.sync_calls: set[libcst.CSTNode] = set()
-        self.async_calls: set[libcst.CSTNode] = set()
         self.in_run_sync: set[libcst.CSTNode] = set()
         self.passes: dict[libcst.CSTNode, frozenset[CallSite]] = {}
         self.runners: dict[libcst.CSTNode, str] = {}
@@ -397,10 +393,7 @@ class _Finder:
         """Note what a call passes to a function of the project, with the object whose method it calls."""
         found: set[CallSite] = set()
         for node in given_to(site.node):
-            value = self._symbols.origins.value(node, site.scope)
-            found |= self._sites(value)
-            if has_async(value):
-                self.async_calls.add(site.node)
+            found |= self._sites(self._symbols.origins.value(node, site.scope))
             if self._symbols.origins.holds_sync(node, site.scope):
                 self.sync_calls.add(site.node)
         if found:

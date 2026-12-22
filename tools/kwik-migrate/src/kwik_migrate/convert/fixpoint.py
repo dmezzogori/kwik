@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 import libcst
 
+from kwik_migrate.convert import names
 from kwik_migrate.convert.contexts import (
     CALLBACK,
     WITH_SYNC_SESSION,
@@ -150,6 +151,15 @@ class Facts:
                 self.await_kwik.append(use.holder)
             elif use.kind == "loop":
                 self.starts_loop.add(use.holder)
+
+    def uses_given_session(self, name: str) -> bool:
+        """Tell whether a function awaits something on a session it does not make: a parameter, or an attribute."""
+        factories = self.uses.factories
+        own = (
+            {site for site in needs if site not in factories or factories[site].name not in names.SESSION_SCOPES}
+            for needs in self.session_needs.get(name, ())
+        )
+        return not all(own)
 
     def is_sync_test_call(self, use: Use) -> bool:
         """Tell whether a test gives a sync session to a function of the application."""
@@ -346,10 +356,10 @@ def _around(name: str) -> Iterator[str]:
     yield from (separator.join(parts[:count]) for count in range(1, len(parts) + 1))
 
 
-def _starts_from(node: libcst.BaseExpression, names: Collection[str]) -> bool:
+def _starts_from(node: libcst.BaseExpression, starts: Collection[str]) -> bool:
     while isinstance(node, libcst.Attribute):
         node = node.value
-    return isinstance(node, libcst.Name) and node.value in names
+    return isinstance(node, libcst.Name) and node.value in starts
 
 
 class _OwnCode(libcst.CSTVisitor):
