@@ -960,6 +960,85 @@ def test_a_test_does_not_keep_the_application_sync(tmp_path: Path, test: str, na
     assert (entry.code, entry.family, entry.path.name) == ("CV054", "test", "test_m.py")
 
 
+def in_tests(tmp_path: Path, app: str, test: str) -> Analysis:
+    """Analyse an application with one module of tests."""
+    a = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": HEADER + app, "tests/test_m.py": IN_TESTS + test}))
+    check_invariants(a)
+    return a
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "pool.submit({}, session)",
+        "threading.Thread(target={}, args=[session]).start()",
+        "list(map({}, [session]))",
+        "sorted([session], key={})",
+        "event.listen(session, 'after_commit', {})",
+        "session.run_sync({})",
+        "session.run_sync(partial({}))",
+        "session.run_sync(lambda s: {}(s))",
+    ],
+)
+def test_a_callback_in_a_test_does_not_keep_the_application_sync(tmp_path: Path, use: str) -> None:
+    """What calls it there does not await it: that is a finding of the test."""
+    imports = "import threading\nfrom functools import partial\nfrom sqlalchemy import event\n"
+    a = in_tests(tmp_path, APP, f"{imports}def test_a(session: Session, pool):\n    {use.format('read')}\n")
+    assert {name for name in a.to_async if name.startswith("app.")} == source_analysis(tmp_path / "alone", APP).to_async
+    assert a.sync_tests == {"tests.test_m.test_a": ("app.m.read",)}
+    assert [(entry.code, entry.path.name) for entry in a.entries] == [("CV054", "test_m.py")]
+    assert "await" in (a.entries[0].fix or "")
+    # A function of the tests is a callback as any other.
+    own = f"def own(s: Session):\n    app_load()\ndef test_a(session: Session, pool):\n    {use.format('own')}\n"
+    a = in_tests(tmp_path, APP, imports + own)
+    assert ("tests.test_m.own" in a.sync_only) == ("lambda" not in use)
+
+
+@pytest.mark.parametrize(
+    "fake",
+    [
+        "class Fake(A, Hook):\n    def go(self): ...\n",
+        "class Fake(A):\n    @property\n    def go(self): ...\n",
+        "class Fake(A):\n    def go(self):\n        yield 1\n",
+        "class Fake(A, unittest.TestCase):\n    def go(self): ...\n",
+    ],
+)
+def test_a_fake_in_a_test_does_not_keep_the_application_sync(tmp_path: Path, fake: str) -> None:
+    """The methods of the application are converted, and the fake that cannot be is reported."""
+    app = f"{FAMILY}{CALLS_IT}"
+    test = (
+        f"import unittest\nfrom app.m import A\nfrom vendor import Hook\n{fake}class Plain(A):\n    def go(self): ...\n"
+    )
+    a = in_tests(tmp_path, f"{APP}{app}", test)
+    assert {"app.m.A.go", "app.m.B.go", "app.m.C.go", "app.m.f", "tests.test_m.Plain.go"} <= a.to_async
+    assert a.sync_tests == {"tests.test_m.Fake.go": ("app.m.A.go",)}
+    assert codes(a) == ["CV054"]
+    # It is one more member when the application itself keeps the family sync.
+    a = in_tests(tmp_path, f"{APP}{app}class D(A):\n    def go(self):\n        yield 1\n", test)
+    assert not any(name.endswith(".go") for name in a.to_async)
+    assert codes(a) == ["CV022"]
+
+
+def test_a_fake_of_what_kwik_awaits(tmp_path: Path) -> None:
+    """The method of the application is forced all the same."""
+    app = "from kwik.crud import AutoCRUD\nclass Books(AutoCRUD):\n    def get_multi(self, **_): ...\n"
+    a = in_tests(
+        tmp_path,
+        APP + app,
+        "from app.m import Books\nclass F(Books):\n    def get_multi(self, **_):\n        yield 1\n",
+    )
+    assert a.forced == {"app.m.Books.get_multi"}
+    assert [(entry.code, entry.path.name) for entry in a.entries] == [("CV031", "test_m.py")]
+
+
+def test_a_module_of_tests_that_stays_sync_by_the_setting(tmp_path: Path) -> None:
+    """The setting covers the tests, and not what they call."""
+    write(tmp_path / "pyproject.toml", '[tool.kwik-migrate]\nkeep_sync = ["tests.test_m"]\n')
+    a = in_tests(tmp_path, APP, "read(None)\ndef test_a():\n    app_load()\n")
+    assert {"app.m.read", "app.m.app_load"} <= a.to_async
+    assert set(codes(a)) == {"CV054"}
+
+
 def test_a_test_of_code_that_nothing_converts(tmp_path: Path) -> None:
     """There is nothing to say of a test with a sync session then."""
     files = {

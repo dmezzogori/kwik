@@ -16,6 +16,8 @@ from kwik_migrate.convert.inference import PROPERTIES, is_accessor
 from kwik_migrate.convert.roots import DEPENDENCY, FIXTURE
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from kwik_migrate.convert.calls import ValueReference
     from kwik_migrate.convert.roots import Roots
     from kwik_migrate.convert.scopes import Scope
@@ -41,12 +43,16 @@ WITH_SYNC_SESSION = frozenset({RUN_SYNC, EVENT_HANDLER})
 """The reasons of the functions that SQLAlchemy calls with the sync session inside an async one."""
 
 
-def find_sync_only(symbols: SymbolIndex, roots: Roots) -> dict[str, str]:
-    """Return the functions that stay sync because of what they are, each with the reason."""
+def find_sync_only(symbols: SymbolIndex, roots: Roots, is_ignored: Callable[[str, str], bool]) -> dict[str, str]:
+    """
+    Return the functions that stay sync because of what they are, each with the reason.
+
+    ``is_ignored`` tells whether what a module does with a function says nothing of it.
+    """
     found: dict[str, str] = {}
     variants = _variants(symbols)
     for edge in roots.graph.edges:
-        if edge.kind == "run_sync":
+        if edge.kind == "run_sync" and not is_ignored(edge.module, edge.callee):
             found[edge.callee] = RUN_SYNC
     for info in symbols.function_of.values():
         reason = _by_definition(info, symbols, roots) or (VARIANT if info.name in variants else None)
@@ -54,7 +60,8 @@ def find_sync_only(symbols: SymbolIndex, roots: Roots) -> dict[str, str]:
             found.setdefault(info.name, reason)
     for reference in roots.graph.references:
         reason = consumer_of(reference, symbols)
-        if reason is not None and not symbols.functions[reference.function].is_async:
+        is_async = symbols.functions[reference.function].is_async
+        if reason is not None and not is_async and not is_ignored(reference.module, reference.function):
             found.setdefault(reference.function, reason)
     for name in {name for others in roots.graph.wrappers.values() for name in others}:
         info = symbols.functions[name]

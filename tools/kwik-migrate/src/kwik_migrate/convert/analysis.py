@@ -214,6 +214,7 @@ def _analyse(facts: Facts) -> Analysis:
     outcome.place_untyped()
     outcome.place_tests_of_sync_code()
     outcome.place_references()
+    outcome.place_fakes()
     outcome.place_entry_points()
     blocked, entries = outcome.findings()
     return Analysis(
@@ -524,6 +525,8 @@ class _Outcome:
         """Record a coroutine that is not awaited; without ``use``, the function around it is what counts."""
         within = None if use is None else use.within
         found, reason, key = self._finding(code.owner, code.caller, use, module=code.module)
+        if fix is None and reason == findings.CALLED_BACK:
+            fix = findings.AWAIT_IN_TEST
         self._record(Blocked(site, target, code.caller, found, detail or reason, within=within, fix=fix), key)
 
     def _finding(  # noqa: C901, PLR0911
@@ -537,6 +540,8 @@ class _Outcome:
             return None, findings.TASK, ("", holder)
         if is_function and holder in facts.excluded:
             return None, findings.EXCLUDED, ("", holder)
+        if use is not None and use.place == "run_sync" and self._is_of_test(module, use.target):
+            return "CV054", findings.CALLED_BACK, ("test", holder)
         if use is not None and use.place != "body":
             code = "CV034" if use.consumer is not None else "CV030"
             return code, findings.PLACES[use.place], ("", holder)
@@ -563,6 +568,10 @@ class _Outcome:
             return "CV022", reason, self._family_key("CV022", holder)
         reason = findings.KEPT if holder in facts.kept else findings.PINNED.format(own.detail)
         return "CV022", reason, ("holder", holder)
+
+    def _is_of_test(self, module: str, function: str) -> bool:
+        """Tell whether code of the tests uses a function of the application."""
+        return function in self.facts.symbols.functions and self.facts.is_for_tests(module, function)
 
     def _family_key(self, code: str, function: str) -> Key:
         """Return the key of the finding for a function whose family stays sync: the reason is reported once for all."""
@@ -593,7 +602,7 @@ class _Outcome:
                 else:
                     self._block(code, edge.callee, site, detail=findings.IN_THREAD)
             elif edge.kind == "run_sync":
-                self._record(Blocked(site, edge.callee, edge.caller, "CV030", RUN_SYNC), ("", edge.caller))
+                self._place_callback(site, edge.callee, edge.caller, RUN_SYNC)
             elif edge.kind == "unproven" and edge.node not in settled:
                 if isinstance(edge.node.func, libcst.Call) and self._makes_manager(edge.node.func, code.scope):
                     continue  # the function is reported where ``contextmanager`` gets it
@@ -775,12 +784,38 @@ class _Outcome:
         if holder in facts.in_task or holder in facts.excluded:
             self._record(Blocked(site, function, holder, None, findings.TASK), ("", holder))
         elif consumer_of(reference, facts.symbols) is not None:
-            self._record(Blocked(site, function, holder, "CV030", CALLBACK), ("", holder))
+            self._place_callback(site, function, holder, CALLBACK)
         elif self._is_managed(reference, scope):
             self._record(Blocked(site, function, holder, "CV022", findings.MANAGED), ("holder", holder))
         else:
             return False
         return True
+
+    def _place_callback(self, site: CallSite, function: str, holder: str, reason: str) -> None:
+        """Record a coroutine that is given to what calls it without awaiting it: in a test, it is the test's."""
+        if self._is_of_test(site.module, function):
+            blocked = Blocked(site, function, holder, "CV054", findings.CALLED_BACK, fix=findings.AWAIT_IN_TEST)
+            self._record(blocked, ("test", holder))
+        else:
+            self._record(Blocked(site, function, holder, "CV030", reason), ("", holder))
+
+    def place_fakes(self) -> None:
+        """Record the methods of tests that stay sync in the place of a method that is converted."""
+        facts = self.facts
+        for name in sorted(facts.families.members):
+            info = facts.symbols.functions[name]
+            is_left = (
+                name in self.converted or name in facts.asynchronous or any(name == u.function for u in facts.unfit)
+            )
+            if not facts.is_test_code(name) or is_left:
+                continue
+            others = [m for m in facts.families.of(name) if m in self.converted and not facts.is_test_code(m)]
+            if others:
+                site = CallSite(info.module, *astuple(info.span))
+                target = next((m for m in others if name in facts.graph.overrides.get(m, ())), others[0])
+                self._record(
+                    Blocked(site, target, name, "CV054", findings.FAKED, fix=findings.FAKE_ASYNC), ("test", name)
+                )
 
     def _place_decorated(self, name: str, called: set[str]) -> None:
         """Record a function that only its decorator may call."""

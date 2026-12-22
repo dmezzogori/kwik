@@ -88,9 +88,13 @@ class Facts:
         self.test_modules = frozenset(name for name in symbols.module_scopes if is_in_tests(name, symbols, config))
         self.families = Families.build(graph)
         self.stores = find_stores(symbols, config, graph)
-        self.forced, self.missing, self.unfit = find_forced(symbols, manifest, self.families, self.stores)
+        self.forced, self.missing, self.unfit = find_forced(
+            symbols, manifest, self.families, self.stores, self.test_modules
+        )
         self.sync_only = {
-            name: reason for name, reason in find_sync_only(symbols, roots).items() if name not in self.forced
+            name: reason
+            for name, reason in find_sync_only(symbols, roots, self.is_for_tests).items()
+            if name not in self.forced
         }
         self.excluded = find_excluded(symbols) - self.forced
         self.uses = find_uses(symbols, graph, store_sessions(symbols, self.stores), more, self.excluded)
@@ -171,6 +175,14 @@ class Facts:
             elif use.kind == "loop":
                 self.starts_loop.add(use.holder)
 
+    def is_for_tests(self, module: str, function: str) -> bool:
+        """Tell whether code of ``module`` says nothing of ``function``: the one is of the tests, the other is not."""
+        return module in self.test_modules and self._module_of(function) not in self.test_modules
+
+    def is_test_code(self, function: str) -> bool:
+        """Tell whether a function is in the path of the tests."""
+        return self._module_of(function) in self.test_modules
+
     def uses_given_session(self, name: str) -> bool:
         """Tell whether a function awaits something on a session it does not make: a parameter, or an attribute."""
         factories = self.uses.factories
@@ -182,8 +194,7 @@ class Facts:
 
     def is_sync_test_call(self, use: Use) -> bool:
         """Tell whether a test gives a sync session to a function of the application."""
-        is_test = use.code.module in self.test_modules and use.code.node in self.uses.sync_calls
-        return is_test and self._module_of(use.target) not in self.test_modules
+        return use.code.node in self.uses.sync_calls and self.is_for_tests(use.code.module, use.target)
 
     # -- calls -------------------------------------------------------------------------------------------------
 
@@ -273,13 +284,16 @@ class Facts:
         """
         roots = {name: name for name in self.kept}
         for edge in self.graph.edges:
-            if edge.caller not in self.symbols.functions and self.config.matches_keep_sync(edge.caller):
+            is_function = edge.caller in self.symbols.functions
+            if is_function or self.is_for_tests(edge.module, edge.callee):
+                continue
+            if self.config.matches_keep_sync(edge.caller):
                 roots[edge.callee] = min(edge.caller, roots.get(edge.callee, edge.caller))
         given: dict[str, str] = {name: name for name in with_sync_session}
         for edge in self.graph.edges:
             in_lambda = edge.node in self.uses.in_run_sync and self.passes_parameter(edge)
-            is_of_test = edge.module in self.test_modules and self._module_of(edge.callee) not in self.test_modules
-            if (edge.node in self.uses.sync_calls or in_lambda) and not is_of_test:
+            is_sync = edge.node in self.uses.sync_calls or in_lambda
+            if is_sync and not self.is_for_tests(edge.module, edge.callee):
                 given[edge.callee] = min(edge.caller, given.get(edge.callee, edge.caller))
         self.sync_roots = frozenset(roots.values())
         """The labels of the sync side that stand for code that stays sync; the others give a sync session."""
@@ -509,6 +523,11 @@ def own_stay(facts: Facts, name: str, pinned: Mapping[str, str]) -> Stay | None:
 
 
 def _stays(facts: Facts, pinned: Mapping[str, str]) -> dict[str, Stay]:
+    """
+    Return what keeps each function sync: one method keeps its whole family so, but one in the tests only itself.
+
+    A family that is in the tests as a whole has no other member.
+    """
     found: dict[str, Stay] = {}
     own = {
         name: stay
@@ -521,10 +540,12 @@ def _stays(facts: Facts, pinned: Mapping[str, str]) -> dict[str, Stay]:
         if name in found or len(family) == 1:
             found.setdefault(name, stay)
             continue
-        first = min(
-            (own[member] for member in family if member in own),
-            key=lambda item: (STAY_KINDS.index(item.kind), item.function),
-        )
+        outside = [member for member in family if not facts.is_test_code(member)]
+        counting = [own[member] for member in outside or family if member in own]
+        if not counting:
+            found[name] = stay
+            continue
+        first = min(counting, key=lambda item: (STAY_KINDS.index(item.kind), item.function))
         found |= {member: first for member in family if member not in facts.asynchronous}
     return found
 

@@ -33,6 +33,8 @@ NOT_CONVERTED = "in a function that stays sync"
 OF_TEST = "it becomes async, and the test stays sync"
 KEPT_SYNC = "it stays sync for `{}`, and is given an async session"
 GIVEN_SYNC = "it is given a sync session, and becomes a coroutine that needs an async one"
+CALLED_BACK = "it becomes a coroutine, and what calls it there does not await it"
+FAKED = "it becomes a coroutine, and the method in its place stays sync"
 SHARED = "it is on the side of code that stays sync, and async code uses the same engine or session factory"
 NEEDS_SYNC = "it needs a sync engine, connection or session, and gets an async one"
 MIXED = "the object is a sync one from one of its sources, and an async one from another"
@@ -79,6 +81,8 @@ ADD_ROOT = "add it to `async_roots` when what calls it awaits it"
 SPLIT = "split it by hand: an async version for the first and a sync one for the second"
 OWN_SYNC = "give it a sync engine or session of its own"
 FIX_TEST = "make the test async, with the fixtures of kwik, or test a function that stays sync with `sync_session`"
+AWAIT_IN_TEST = "await it in the test, or give what calls it a function that stays sync"
+FAKE_ASYNC = "make it a coroutine as well: a method that is awaited, without a base that calls it"
 GIVE_SYNC = "call it through `run_sync`: `await connection.run_sync(...)`, or `await session.run_sync(...)`"
 MAKE_ASYNC = (
     "make it with `async_sessionmaker` or `kwik.database.create_async_session_factory`, or give it a sync engine"
@@ -155,7 +159,7 @@ class Findings:
                 return self._entry("CV020", *place, f"`{first.holder}` uses {targets}: {SHARED}", OWN_SYNC)
             case "test":
                 message = f"`{first.holder}` uses {targets}: {first.reason}"
-                return self._entry("CV054", *place, message, FIX_TEST)
+                return self._entry("CV054", *place, message, first.fix or FIX_TEST)
             case "script":
                 message = f"`{first.target}` becomes a coroutine, and {first.reason}"
                 return self._entry("CV022", *place, message, first.fix or "")

@@ -194,7 +194,9 @@ def check_invariants(a: Analysis) -> None:
     # Methods that override each other are converted together.
     for method, others in graph.overrides.items():
         family = [name for name in (method, *others) if not symbols.functions[name].is_async]
-        assert len({name in a.to_async for name in family}) <= 1, family
+        # One in the tests may stay sync, and is reported.
+        left = {name for name in family if a.facts.symbols.functions[name].module.partition(".")[0] == "tests"}
+        assert len({name in a.to_async for name in family if name not in left - a.to_async}) <= 1, family
     # No function that has to be split, or that a library calls, has a second finding for the same reason.
     callers = {item.holder for item in a.blocked if item.code == "CV022" and item.target not in a.split_needed}
     assert not callers & a.split_needed.keys()

@@ -78,15 +78,25 @@ class Families:
 
 
 def find_forced(
-    symbols: SymbolIndex, manifest: Manifest, families: Families, stores: frozenset[str]
+    symbols: SymbolIndex,
+    manifest: Manifest,
+    families: Families,
+    stores: frozenset[str],
+    test_modules: frozenset[str],
 ) -> tuple[frozenset[str], tuple[MissingParameters, ...], tuple[Unfit, ...]]:
     """
     Return the functions that must be coroutines, those that miss a parameter added in 2.0, and those that cannot be.
 
     They are the methods that override a coroutine of kwik, those of a store that kwik calls, the functions of kwik
     itself when it is the project, and their families. A family with a property or a generator is left out: neither
-    can be awaited.
+    can be awaited. One in the tests only leaves itself out.
     """
+
+    def counts(member: str, name: str) -> bool:
+        """Tell whether a member of the family of ``name`` that gives no coroutine leaves ``name`` out."""
+        module, own = symbols.functions[member].module, symbols.functions[name].module
+        return member == name or module not in test_modules or own in test_modules
+
     first: dict[str, str] = {name: name for name in symbols.functions if manifest.is_coroutine(name)}
     missing: list[MissingParameters] = []
     for name, info in symbols.functions.items():
@@ -109,7 +119,7 @@ def find_forced(
             if (found := symbols.find_method(store, method)) in symbols.functions:
                 first.setdefault(found or "", f"{names.STORE_PROTOCOL}.{method}")
     unfit = {
-        name: next((other for other in families.of(name) if _gives_no_coroutine(other, symbols)), None)
+        name: next((m for m in families.of(name) if counts(m, name) and _gives_no_coroutine(m, symbols)), None)
         for name in first
     }
     forced = {
@@ -117,7 +127,7 @@ def find_forced(
         for name in first
         if unfit[name] is None
         for member in families.of(name)
-        if not symbols.functions[member].is_async
+        if not symbols.functions[member].is_async and not _gives_no_coroutine(member, symbols)
     }
     return (
         frozenset(forced),
