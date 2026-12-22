@@ -591,6 +591,19 @@ def test_message_on_a_function_that_stays_sync(tmp_path: Path, source: str, reas
     assert (entry.severity, entry.family) == ("review", "conversion")
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "with app.state.SessionLocal() as session:  # CV036\n            session.scalar(1)",
+        "session = app.state.SessionLocal()  # CV036\n        session.scalar(1)",
+    ],
+)
+def test_function_that_stays_sync_with_a_session_of_the_application(tmp_path: Path, body: str) -> None:
+    """Its factory makes async sessions in 2.0, wherever it is called: such a session is none of the function's own."""
+    entry, _ = check(tmp_path, f"class H(Hook):\n    def emit(self, app):  # CV021\n        {body}\n")
+    assert entry.fix == "give it a sync engine or session of its own: it cannot use one of the async code"
+
+
 # -- relationships that load lazily ----------------------------------------------------------------------------
 
 MODELS = (
@@ -2013,23 +2026,22 @@ def test_messages_on_the_relationships_of_any_object(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("body", "user", "context"),
+    ("body", "user", "context", "code"),
     [
-        ("user = ctx.user", "user", "ctx"),
-        ("user = self.ctx.user", "user", "self.ctx"),
-        ("own = Context(session=given, user=given)", "own.user", "own"),
-        ("made()", "shared.user", "shared"),
-        ("made()", "self.ctx.user", "self.ctx"),
-        # A user of something else.
-        ("made()", "key.user", None),
-        ("made()", "self.user", None),
-        ("made()", "user", None),
-        ("user = ctx.user if flag else key.user", "user", None),
+        ("user = ctx.user", "user", "ctx", "CV045"),
+        ("user = self.ctx.user", "user", "self.ctx", "CV045"),
+        ("own = Context(session=given, user=given)", "own.user", "own", "CV038"),
+        ("made()", "shared.user", "shared", "CV038"),
+        ("made()", "self.ctx.user", "self.ctx", "CV045"),
+        # A user of something else: the context of the function.
+        ("made()", "key.user", "ctx", "CV038"),
+        ("made()", "self.user", "ctx", "CV038"),
+        ("made()", "user", "ctx", "CV038"),
+        ("user = ctx.user if flag else key.user", "user", "ctx", "CV038"),
     ],
 )
-def test_messages_on_the_user_of_a_context(tmp_path: Path, body: str, user: str, context: str | None) -> None:
+def test_messages_on_the_user_of_a_context(tmp_path: Path, body: str, user: str, context: str, code: str) -> None:
     """The calls that load what the user has take the context and its session, whatever name the user has."""
-    code = "CV045" if context and "ctx" in context else "CV038"
     source = (
         f"{KWIK_MODELS}shared = Context(session=made, user=made)\n{SERVICE}"
         f"    async def run(self, ctx: Context, user: User, key: ApiKey, given, flag):\n        {body}\n"
@@ -2037,11 +2049,33 @@ def test_messages_on_the_user_of_a_context(tmp_path: Path, body: str, user: str,
         "        ctx.session.expire_all()\n        made(ctx.user.name)  # CV037\n"
     )
     one, every, expired = check(tmp_path, source)
-    session = f"{context}.session" if context else "session"
-    assert one.fix == f'load it before, by its name: `await {session}.refresh({user}, ["roles"])`'
-    call = f"crud_users.get_permissions(user={user}, context={context or '...'})"
+    assert one.fix == f'load it before, by its name: `await {context}.session.refresh({user}, ["roles"])`'
+    call = f"crud_users.get_permissions(user={user}, context={context})"
     assert every.fix == f"get them with a query: `await {call}`"
     assert '`await ctx.session.refresh(ctx.user, ["name"])`' in expired.fix
+
+
+@pytest.mark.parametrize(
+    ("parameters", "before", "session", "context"),
+    [
+        ("ctx: Context", "", "ctx.session", "ctx"),
+        ("name, own: Context", "ctx = own", "own.session", "own"),
+        ("ctx: Context, db: Session", "", "db", "..."),
+        ("ctx: Context", "db = create_session(eng)", "db", "..."),
+        ("ctx", "", "session", "..."),
+    ],
+)
+def test_session_in_a_message(tmp_path: Path, parameters: str, before: str, session: str, context: str) -> None:
+    """It is one that the function has, under its name there, or else that of its context."""
+    source = (
+        f"{KWIK_MODELS}{GET}async def route({parameters}):\n    {before or 'made()'}\n"
+        "    user = await crud_users.get(entity_id=1, context=ctx)\n    made(user.roles)  # CV045\n"
+        "    made(user.permissions)  # CV045\n"
+    )
+    one, every = check(tmp_path, source)
+    assert one.fix == f'load it before, by its name: `await {session}.refresh(user, ["roles"])`'
+    call = f"crud_users.get_permissions(user=user, context={context})"
+    assert every.fix == f"get them with a query: `await {call}`"
 
 
 def test_messages_on_the_relationships_of_kwik_in_sync_code(tmp_path: Path) -> None:
@@ -2670,6 +2704,12 @@ def test_project_with_every_kind_of_entry(tmp_path: Path) -> None:
     first = check(tmp_path, api, tests, **files)
     assert {entry.code for entry in first} == {"CV021", "CV036", "CV037", "CV038", "CV039", "CV045", "CV080"}
     assert first == sorted(first)
+
+
+def test_a_function_with_the_name_of_a_class(tmp_path: Path) -> None:
+    """It is read like any other, although the name stands for the class."""
+    function = "def read(session: Session):  # CV021\n        return session.query(1)"
+    check(tmp_path, f"if made():\n    {function}\nelse:\n    class read: ...\n")
 
 
 def test_reading_changes_nothing(tmp_path: Path) -> None:

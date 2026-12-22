@@ -22,7 +22,7 @@ from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.loading import dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE
 from kwik_migrate.convert.objects import WITH_QUERY, LazyRead, ObjectReader, StaleRead
-from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE
+from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, OUTSIDE_TESTS
 from kwik_migrate.convert.session_calls import ASYNC_SESSION, SessionCalls, is_inside, shown
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.uses import CallSite
@@ -264,7 +264,7 @@ class _Rules:
         for info in self._symbols.function_of.values():
             if is_inside(info.name, self._analysis.excluded):
                 continue
-            is_test, is_async = self._facts.is_test_code(info.name), self._sessions.runs_in_loop(info.name)
+            is_test, is_async = info.module in self._facts.test_modules, self._sessions.runs_in_loop(info.name)
             for read in reader.read(info):
                 if isinstance(read, StaleRead):
                     yield self._stale_entry(info, read)
@@ -313,12 +313,21 @@ class _Rules:
         return LOAD_BEFORE.format(f"await {call}" if is_async else call)
 
     def _session_to_load(self, info: FunctionInfo, given: set[str]) -> str:
-        """Return the session for an object with one of some names: that of the context when it is the user of one."""
+        """
+        Return the session for an object with one of some names: that of the context when it is the user of one.
+
+        For any other object it is one that the function has a name for, or else that of its context.
+        """
+        symbols = self._symbols
         context, _, attribute = min(given).rpartition(".")
-        if len(given) > 1 or not context or attribute != "user":
-            return "session"
-        cls = self._symbols.type_of(libcst.parse_expression(context), info.scope)
-        return f"{context}.session" if self._symbols.is_subclass(cls or "", names.CONTEXT) else "session"
+        if len(given) == 1 and context and attribute == "user":
+            cls = symbols.type_of(libcst.parse_expression(context), info.scope)
+            if symbols.is_subclass(cls or "", names.CONTEXT):
+                return f"{context}.session"
+        types = {name: symbols.type_of(libcst.Name(name), info.scope) or "" for name in info.scope.bindings}
+        own = [name for name, cls in types.items() if cls in {names.SESSION, names.ASYNC_SESSION}]
+        own += [f"{name}.session" for name, cls in types.items() if symbols.is_subclass(cls, names.CONTEXT)]
+        return own[0] if own else "session"
 
     # -- legacy queries ----------------------------------------------------------------------------------------
 
@@ -367,6 +376,7 @@ class _Rules:
         """
         covered = {item.holder for item in self._analysis.blocked if item.code in OWN_FINDINGS}
         covered |= self._analysis.split_needed.keys() | {site.caller for site in self._reported_queries}
+        covered |= {item.function for item in self._facts.roots.unfollowed if item.problem == OUTSIDE_TESTS}
         # Of a method, the analysis may have an entry for what kwik or a library does with it.
         at = {(item.path, item.line) for item in self._analysis.entries if item.code in OWN_FINDINGS}
         found: dict[FunctionInfo, list[tuple[str, bool]]] = {}
@@ -376,7 +386,7 @@ class _Rules:
                 continue
             if (self._symbols.index.modules[info.module].path, info.span.line) in at:
                 continue
-            if not self._is_right(info.name, is_own=is_own):
+            if not self._is_right(info, is_own=is_own):
                 found.setdefault(info, []).append((what, is_own))
         for info, uses in found.items():
             reason, fix = self._why_sync(info.name, has_own=all(is_own for _, is_own in uses))
@@ -384,17 +394,31 @@ class _Rules:
             yield self._entry("CV021", info.module, info.span.line, message, fix)
 
     def _session_uses(self) -> list[tuple[Site[libcst.BaseExpression], str, bool]]:
-        """Return where a session is used, with the code that does and whether it is certainly a sync one of its own."""
+        """
+        Return where a session is used, with the code that does and whether it is certainly a sync one of its own.
+
+        One that the factory of the application makes is not: in 2.0 it is an async one, wherever it is made.
+        """
+        shared = {
+            place
+            for place, factory in self._facts.uses.factories.items()
+            if isinstance(call := factory.code.node, libcst.Call)
+            and self._symbols.is_app_session_factory(call.func, factory.code.scope)
+        }
+
+        def is_own_one(needs: frozenset[CallSite]) -> bool:
+            return bool(needs) and needs.isdisjoint(shared)
+
         found: list[tuple[Site[libcst.BaseExpression], str, bool]] = []
         for call in self._calls:
             method = self._symbols.manifest.session_methods.get((ASYNC_SESSION, call.method))
             if method is None or method.awaitable or method.context_manager:
-                is_own = call.state == "sync" or (call.state == "unchanged" and bool(call.needs))
+                is_own = call.state == "sync" or (call.state == "unchanged" and is_own_one(call.needs))
                 found.append((call.site, self._shown(call.site.module, call.site.node.func), is_own))
         for site in self._code.entered:
             if self._enters_session(site):
                 value = self._symbols.origins.entered(site.node, site.scope)
-                is_own = value.is_sync or bool(self._facts.uses.sites_of(value))
+                is_own = value.is_sync or is_own_one(self._facts.uses.sites_of(value))
                 found.append((site, f"with {self._shown(site.module, site.node)}", is_own))
         return sorted(found, key=lambda use: (use[0].module, self._line(use[0].module, use[0].node), use[1]))
 
@@ -414,11 +438,11 @@ class _Rules:
         is_plain = not info.is_async and info.name not in analysis.to_async
         return is_plain and not is_inside(info.name, analysis.tasks.keys() | analysis.excluded)
 
-    def _is_right(self, function: str, *, is_own: bool) -> bool:
+    def _is_right(self, info: FunctionInfo, *, is_own: bool) -> bool:
         """Tell whether a function that stays sync has the sync session that a test, or SQLAlchemy, has to give it."""
-        if self._facts.is_test_code(function):
-            return is_own or function in self._facts.pinned
-        return not is_own and function in self._lent
+        if info.module in self._facts.test_modules:
+            return is_own or info.name in self._facts.pinned
+        return not is_own and info.name in self._lent
 
     def _reached_from(self, starts: Iterable[str]) -> frozenset[str]:
         return frozenset(nearest({name: name for name in starts}, self._facts.called))

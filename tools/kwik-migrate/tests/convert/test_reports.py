@@ -81,6 +81,9 @@ MEETINGS = [
             "    @property\n    def size(self):\n        return self.session.query(Book)  # CV039\n"
         ),
     ),
+    Meeting(
+        "CV021", f"import pytest\n@pytest.fixture\ndef db(flag):  # CV011\n    if flag:\n        {OWN}    yield flag\n"
+    ),
     # The session factory of the application: registered in a lambda, called in one, and with a query.
     Meeting("CV036", "def use(app):\n    app.dependency_overrides[made] = lambda: app.state.SessionLocal()  # CV011\n"),
     Meeting("CV036", f"{OF_APP}return lambda: app.state.SessionLocal().scalar(1)  # CV022\n"),
