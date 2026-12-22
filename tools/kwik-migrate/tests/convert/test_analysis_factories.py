@@ -435,3 +435,63 @@ def test_a_model_that_gets_sessions_of_both_kinds(tmp_path: Path, other: str) ->
 def test_a_model_that_is_right(tmp_path: Path, source: str) -> None:
     """It names both classes, gets one kind only, or checks nothing."""
     assert codes(source_analysis(tmp_path, source)) == []
+
+
+# -- the items of a dictionary ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("body", "line"),
+    [
+        ("cap = {'session': session, 'n': 1}\n    cap['session'].flush()\n", "await cap['session'].flush()"),
+        ("cap = {'session': session, 'n': 1}\n    cap.get('session').flush()\n", "await cap.get('session').flush()"),
+        ("cap = {'a': session, 'old': Session(eng)}\n    cap['a'].flush()\n", "await cap['a'].flush()"),
+        ("cap = {'a': session, 'old': Session(eng)}\n    cap['old'].flush()\n", "    cap['old'].flush()"),
+        ("cap = {'a': session, 'n': {'b': 1, 's': session}}\n    cap['n']['s'].flush()\n", "await cap['n']['s']"),
+        ("cap = {'a': session, 'n': 1}\n    take(cap)\n", "await take(cap)"),
+    ],
+)
+def test_an_item_of_a_dictionary_with_a_constant_key(tmp_path: Path, body: str, line: str) -> None:
+    """It is the one that is written there, whatever the others are."""
+    take = "def take(cap: dict[str, Session]):\n    cap['a'].flush()\n"
+    a = source_analysis(tmp_path, f"{take}{ROUTE}{body}    session.scalar(1)\n")
+    assert line in converted(a)
+    assert codes(a) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "cap = {'a': session, 'n': 1}\n    cap[ctx.key].flush()\n",
+        "cap = {'a': 1, 'n': 1}\n    cap['a'] = session\n    cap['a'].flush()\n",
+        "cap = {'a': 1, **{'a': session}}\n    cap['a'].flush()\n",
+        "cap = {'a': session, 'n': 1}\n    cap = {'b': 1}\n    cap['a'].flush()\n",
+    ],
+)
+def test_an_item_of_a_dictionary_that_is_not_certain(tmp_path: Path, body: str) -> None:
+    """Any item may be meant, so the call is reported as before."""
+    a = source_analysis(tmp_path, f"{ROUTE}{body}    session.scalar(1)\n")
+    assert codes(a) == ["CV022"]
+
+
+# -- what the constructor of a class gets ----------------------------------------------------------------------
+
+REPO = (
+    "class Repo:\n    def __init__(self, session: Session):\n        self.session = session\n"
+    "    def all(self):\n        return self.session.scalars(1)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("other", "is_retyped"),
+    [
+        ("class Own(Hook):\n    def fire(self, session: Session):\n        Repo(session)\n", True),
+        ("class Own(Hook):\n    def fire(self):\n        Repo(Session(eng))\n", False),
+        ("def script():\n    Repo(Session(eng))\n", False),
+    ],
+)
+def test_a_constructor_that_a_library_leads_to_as_well(tmp_path: Path, other: str, *, is_retyped: bool) -> None:
+    """Its annotation is that of the methods, which await, unless a call gives it a sync session."""
+    a = source_analysis(tmp_path, f"{REPO}{other}{ROUTE}return Repo(session).all()\n")
+    assert "Repo.all" in names(a)
+    assert ("app.m.Repo.__init__" in a.retyped_functions) == is_retyped

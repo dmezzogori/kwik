@@ -29,6 +29,8 @@ ITEM = "[...]"
 """Stands for any item of a container in the place of a parameter."""
 TUPLE = "builtins.tuple"
 """The class of a container whose items are known by their place: ``given`` has them, as ``[0]`` and so on."""
+DICT = "builtins.dict"
+"""The same for a dictionary that is written out with constant keys, as ``['name']``."""
 
 
 class State(IntEnum):
@@ -203,18 +205,33 @@ def contain(items: Iterable[Value], others: Iterable[Value] = ()) -> Value:
 
 def pack(items: Iterable[Value]) -> Value:
     """Return a tuple of ``items``, each in its place."""
-    kept = [_shallow(value) if value.depth >= MAX_DEPTH else value for value in items]
-    given = tuple((f"[{place}]", value) for place, value in enumerate(kept))
-    return replace(contain(kept), cls=TUPLE, given=given)
+    return _with_places(TUPLE, enumerate(items))
 
 
-def item_of(value: Value, place: int | None = None) -> Value:
+def pack_by_key(items: Iterable[tuple[str, Value]]) -> Value:
+    """Return a dictionary of ``items``, each with its key."""
+    return _with_places(DICT, dict(items).items())
+
+
+def _with_places(cls: str, items: Iterable[tuple[int | str, Value]]) -> Value:
+    kept = [(place, _shallow(value) if value.depth >= MAX_DEPTH else value) for place, value in items]
+    given = tuple((f"[{place!r}]", value) for place, value in kept)
+    return replace(contain(value for _, value in kept), cls=cls, given=given)
+
+
+def without_keys(value: Value) -> Value:
+    """Return a dictionary of which it is not known which item a key has, and any other value as it is."""
+    return replace(value, cls=None, given=None) if value.cls == DICT else value
+
+
+def item_of(value: Value, place: int | str | None = None) -> Value:
     """
-    Return what is known of the item of a value at a place, or of any item.
+    Return what is known of the item of a value at a place, or with a key, or of any item.
 
     A session is no container: when one is read as such, it is what a generator yields.
     """
-    if value.cls == TUPLE and place is not None and (found := dict(value.given or ()).get(f"[{place}]")) is not None:
+    is_placed = value.cls in {TUPLE, DICT} and place is not None
+    if is_placed and (found := dict(value.given or ()).get(f"[{place!r}]")) is not None:
         return found
     if value.item is not None:
         return value.item

@@ -21,6 +21,7 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import without_subscript
 from kwik_migrate.convert.origins import OTHERS
+from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE
 from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.type_names import all_type_names
@@ -75,11 +76,27 @@ class Annotations:
         gives an async object, although the function does nothing with it that would say so.
         """
         self._facts = facts
-        self._running = running - facts.pinned.keys()
+        self._running = running - (facts.pinned.keys() - self._only_led_to())
+        self._shared = running - self._running
+        """The functions that both sides lead to."""
         self._rewritten = rewritten
         self._always = always
         may_await = converted | facts.asynchronous | facts.split_tasks
         self._left = (reported - may_await) | facts.excluded | facts.in_task.keys()
+
+    def _only_led_to(self) -> set[str]:
+        """
+        Return the constructors that a method which a library calls leads to, when no call gives them a sync session.
+
+        They await nothing, and the methods of the same object do, on what they are given.
+        """
+        facts = self._facts
+        given = {edge.callee for edge in facts.edges if edge.node in facts.uses.sync_calls}
+        return {
+            name
+            for name, label in facts.pinned.items()
+            if name.endswith(".__init__") and facts.kept.get(label) == EXTERNAL_OVERRIDE and name not in given
+        }
 
     def functions(self) -> dict[str, tuple[str, ...]]:
         """Return, for each function, the parameters whose annotation changes, and ``RETURN`` when that one does."""

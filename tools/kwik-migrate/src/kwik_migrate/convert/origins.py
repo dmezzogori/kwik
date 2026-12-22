@@ -25,6 +25,7 @@ from kwik_migrate.convert.scopes import Assigned, Defined, Derived, Entered, Imp
 from kwik_migrate.convert.solver import Solver
 from kwik_migrate.convert.values import (
     ASYNC,
+    DICT,
     ITEM,
     LITERAL_NONE,
     MAX_DEPTH,
@@ -44,10 +45,12 @@ from kwik_migrate.convert.values import (
     hold,
     item_of,
     pack,
+    pack_by_key,
     put_back,
     rise,
     set_aside,
     unite,
+    without_keys,
 )
 
 if TYPE_CHECKING:
@@ -270,7 +273,7 @@ class Origins:
         cls = value.cls or type_
         if value.state in {State.ASYNC, State.SYNC} or (value.state == State.DOUBT and value.kind in KINDS):
             yield path, value
-        elif value.cls == TUPLE:
+        elif value.cls in {TUPLE, DICT}:
             for place, inner in value.given or ():
                 yield from self._sessions_in(inner, None, (*path, place), around)
         elif value.item is not None:
@@ -402,8 +405,7 @@ class Origins:
                 value = self._value(holder, scope, given)
                 if value.item is None or isinstance(part, libcst.Slice):
                     return None if value.item is None else replace(value, cls=None, given=None)
-                index = part.value if isinstance(part, libcst.Index) else None
-                return item_of(value, index.evaluated_value if isinstance(index, libcst.Integer) else None)
+                return item_of(value, _constant(part.value) if isinstance(part, libcst.Index) else None)
             case libcst.BinaryOperation(left=left, right=right):
                 containers = [value for value in self._values((left, right), scope, given) if value.item is not None]
                 return unite(containers) if containers else None
@@ -423,6 +425,9 @@ class Origins:
         is_fixed = isinstance(expression, libcst.Tuple) and not any(
             isinstance(element, libcst.StarredElement) for element in expression.elements
         )
+        keys = [_constant(getattr(element, "key", None)) for element in expression.elements]  # type: ignore[attr-defined]
+        if keys and all(isinstance(key, str) for key in keys):
+            return pack_by_key(zip(keys, items, strict=True))  # type: ignore[arg-type]
         return pack(items) if is_fixed else contain(items, others)
 
     def _comprehension(
@@ -477,14 +482,17 @@ class Origins:
             if found.item is None or not added:
                 return found
             more = contain(self._taken(binding, given) for binding in added)
-            return replace(unite([found, more]), cls=found.cls, given=found.given)
+            return without_keys(replace(unite([found, more]), cls=found.cls, given=found.given))
 
         return self._solve(key, compute) if bindings else PLAIN
 
     def _definition(self, name: str) -> Value:
         """Return what is known of a variable, function or class of a module or class."""
         if bindings := self._symbols.variable_bindings(name):
-            return self._solve(("variable", name), lambda: unite(self._binding(binding, ()) for binding in bindings))
+            # Any code may give another item to one of its keys.
+            return self._solve(
+                ("variable", name), lambda: without_keys(unite(self._binding(binding, ()) for binding in bindings))
+            )
         return self._function(name)
 
     def _function(self, name: str) -> Value:
@@ -788,7 +796,7 @@ class Origins:
         if isinstance(func, libcst.Attribute):
             holder, method = self._value(func.value, scope, given), func.attr.value
             if holder.item is not None and method in names.ITEM_METHODS:
-                return holder.item
+                return item_of(holder, _constant(call.args[0].value) if call.args else None)
             if holder.item is not None and method in {*names.SAME_ITEMS_METHODS, names.PAIR_METHOD}:
                 return contain([holder]) if method == names.PAIR_METHOD else holder
             made = names.METHOD_RESULTS.get((holder.kind or "", method))
@@ -1079,6 +1087,7 @@ class Origins:
             found = [self._declared(value, type_) if is_declared else value for value in found]
         for binding in [binding for bindings in members.values() for binding, _ in bindings if is_annotated(binding)]:
             found = [self._with_items(value, binding.annotation, binding.scope) for value in found]
+        found = [without_keys(value) for value in found]
         if instance is not None and (instance.given is None or self._constructor(instance.cls or "") is None):
             # How the object was made is not known: it may have been given anything it is made from.
             found = [value.needing(instance.conditions) for value in found]
@@ -1206,6 +1215,12 @@ def _factory_of(value: Value) -> Value | None:
     if value.kind != names.SESSION:
         return None
     return Value(value.state, conditions=value.conditions).of_kind(names.SESSIONMAKER)
+
+
+def _constant(node: libcst.CSTNode | None) -> int | str | None:
+    """Return the number or string that an expression is, None for any other one."""
+    found = node.evaluated_value if isinstance(node, libcst.Integer | libcst.SimpleString) else None
+    return found if isinstance(found, int | str) else None
 
 
 def _parts(node: libcst.CSTNode) -> Iterator[libcst.BaseExpression]:

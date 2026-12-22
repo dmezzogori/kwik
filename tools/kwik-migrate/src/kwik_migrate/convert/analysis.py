@@ -31,7 +31,8 @@ it only gives the coroutine back.
 1. A forced function is converted.
 2. A function runs in the event loop when an async root, a converted function or an ``async def`` leads to it, not
    counting the calls that go through ``run_sync`` or pass a sync session. One that passes an async session as well
-   counts: it leads to the function from both sides.
+   counts: it leads to the function from both sides. A test does not lead to a function that makes its own engine and
+   that the application calls: whether it runs in the event loop is for the application to say.
 3. A function that may be converted is, when code directly in its body calls a coroutine of kwik or a converted
    function; or awaits or enters a session, provided it runs in the event loop and the factories of the session are
    rewritten; or calls ``asyncio.run``, provided ``async def`` code runs it with no thread between, where that fails.

@@ -34,7 +34,7 @@ from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.tasks import Surroundings, classify_tasks, find_tasks
 from kwik_migrate.convert.untyped import SyncReader, UntypedReader, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, find_uses, given_to
-from kwik_migrate.convert.values import State
+from kwik_migrate.convert.values import Handed, State
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -358,10 +358,19 @@ class Facts:
         """Tell whether a function awaits something on a session it does not make: a parameter, or an attribute."""
         factories = self.uses.factories
         own = (
-            {site for site in use.needs if site not in factories or factories[site].name not in names.SESSION_SCOPES}
+            {site for site in use.needs if site not in factories or not self._is_given(factories[site], name)}
             for use in self.with_sessions.get(name, ())
         )
         return not all(own)
+
+    def _is_given(self, factory: Factory, name: str) -> bool:
+        """Tell whether a session is given to a function, or the factory that it calls for it is."""
+        if factory.name in names.SESSION_SCOPES:
+            return True
+        node = factory.code.node
+        if factory.name != names.SESSIONMAKER or not isinstance(node, libcst.Call):
+            return False
+        return Handed(name) in self.symbols.origins.value(node.func, factory.code.scope).conditions
 
     def is_sync_test_call(self, use: Use) -> bool:
         """Tell whether a test gives a sync session to a function of the application."""
@@ -480,8 +489,34 @@ class Facts:
             leads = self.calls_that(self.in_loop, with_idle=False)
             found = owners & self._reached_by_async(leads) if owners else frozenset()
             if found == self.on_both_sides:
-                return leads
+                return self._without_own_engines(leads)
             self.on_both_sides = frozenset(found)
+
+    def _without_own_engines(self, leads: dict[str, tuple[str, ...]]) -> dict[str, tuple[str, ...]]:
+        """
+        Return ``leads`` without the calls of tests that lead to what makes its own engine, and the application uses.
+
+        Such a function runs in the event loop when async code of the application leads to it. When only sync code does,
+        it works in the test as it did.
+        """
+        edges = (edge for edge in self.graph.edges if edge.module not in self.test_modules)
+        used = {edge.callee for edge in edges if edge.caller != edge.callee}
+        used |= {ref.function for ref in self.graph.references if ref.module not in self.test_modules}
+        own = {name for name in used if not self.is_test_code(name) and self._makes_its_own(name)}
+        if not own:
+            return leads
+        in_tests = {name for name in self.symbols.functions if self.is_test_code(name)}
+        return {
+            name: tuple(callee for callee in found if callee not in own) if name in in_tests else found
+            for name, found in leads.items()
+        }
+
+    def _makes_its_own(self, name: str) -> bool:
+        """Tell whether a function uses sessions and the like, all of which functions make in sight."""
+        factories, uses = self.uses.factories, self.with_sessions.get(name, ())
+        needs = {need for use in uses for need in use.needs}
+        are_local = all(isinstance(factories[need].code.owner, FunctionInfo) for need in needs if need in factories)
+        return bool(uses) and are_local and not self.uses_given_session(name)
 
     def _reached_by_async(self, leads: Mapping[str, Sequence[str]]) -> set[str]:
         """
