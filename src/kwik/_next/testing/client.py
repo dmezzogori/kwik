@@ -71,7 +71,11 @@ class KwikClient(httpx2.AsyncClient):
     The client does not run the application's lifespan; use `LifespanTask` for that. The base URL is
     ``http://testserver``, redirects are followed, and the ``user-agent`` header is ``testclient`` unless given.
     With ``raise_server_exceptions`` set, an exception the application raises propagates out of the request; without
-    it, the request returns the 500 response.
+    it, the request returns the 500 response: ``client.sibling(raise_server_exceptions=False)``.
+
+    A test gets its client from a fixture, or from the `sibling` of that one. A client that is made with this class is
+    bound to no test: next to ``client`` it leaves the objects of the test as they are, and without it the application
+    uses its own sessions, whose commits are real and stay for the next tests.
 
     The ``client`` fixture binds its client to the test's session, `kwik_session`. The application has sessions of its
     own on the same connection, so a bound client keeps them in step around every request:
@@ -129,6 +133,7 @@ class KwikClient(httpx2.AsyncClient):
         """
         self._app = app
         self._raise_server_exceptions = raise_server_exceptions
+        self._client_address = client_address
         self._arguments = dict(kwargs)
         self._session: AsyncSession | None = None
         # Whether the application is on a database of the test's own, where the helpers may commit too.
@@ -176,18 +181,32 @@ class KwikClient(httpx2.AsyncClient):
             raise RuntimeError(msg)
         self._after_request.append(callback)
 
-    def sibling(self, *, client_address: tuple[str, int]) -> KwikClient:
+    def sibling(
+        self, *, client_address: tuple[str, int] | None = None, raise_server_exceptions: bool | None = None
+    ) -> KwikClient:
         """
-        Return another client of the same application and test, whose requests come from `client_address`.
+        Return another client of the same application and test, with another address or treatment of exceptions.
 
-        It is made with the arguments this client was made with, except for a ``transport``. The session, its checks
-        and the callbacks of `after_request` are shared; headers and cookies set later on either client are not.
+        It is made with the arguments this client was made with, except for the ones given here and a ``transport``.
+        The session, its checks and the callbacks of `after_request` are shared; headers and cookies set later on
+        either client are not.
+
+        Parameters
+        ----------
+        client_address : tuple[str, int] | None
+            The client address the application sees; None for that of this client.
+        raise_server_exceptions : bool | None
+            Whether an exception the application raises propagates out of the request, and does not become the 500
+            response; None for what this client does.
+
         """
         arguments = {name: value for name, value in self._arguments.items() if name != "transport"}
         sibling = KwikClient(
             self._app,
-            raise_server_exceptions=self._raise_server_exceptions,
-            client_address=client_address,
+            raise_server_exceptions=(
+                self._raise_server_exceptions if raise_server_exceptions is None else raise_server_exceptions
+            ),
+            client_address=client_address or self._client_address,
             **arguments,
         )
         sibling._session = self._session

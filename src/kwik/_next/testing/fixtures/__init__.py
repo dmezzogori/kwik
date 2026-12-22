@@ -39,8 +39,8 @@ own threads; `client` and `concurrent_client` read it for each test. |
 | `sibling_session` | function | A second session on the test's connection, entered once with `async with`. While it \
 is in a transaction, the test fails at once when it sends a request or uses `session` on the connection. |
 | `task_runner` | function | Puts the transactions of every `AsyncRunner` on the test's connection. |
-| `client.sibling` | method | `client.sibling(client_address=...)`: a second client of the same application and test, \
-with another peer address. |
+| `client.sibling` | method | A second client of the same application and test, with another peer address \
+(`client_address`) or one that returns the 500 response (`raise_server_exceptions=False`). |
 | `concurrent_client` | function | A client whose requests may run at the same time, with real commits, on a clone of \
 the worker's database that is dropped after the test. It is refused with `session` and `sync_session`, and needs the \
 right to create databases. Nobody else may be connected to the worker's database: an engine there that neither kwik \

@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import threading
 from contextlib import asynccontextmanager, suppress
+from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import anyio
@@ -25,6 +26,7 @@ from kwik._next.testing.fixtures.app_client import LifespanRegistry, bound_clien
 from kwik.models import Role
 from tests._next.testing.inner_run import LIMIT_SECONDS
 from tests._next.testing.role_app import (
+    CRASH_PATH,
     HEALTH_PATH,
     HEALTHY,
     ROLES_PATH,
@@ -92,9 +94,14 @@ def bind(session: KwikAsyncSession, lifespans: LifespanRegistry) -> Bind:
     """Return a function that binds a client of an application to the test's session, as the fixture does."""
 
     def bind_client(
-        app: FastAPI, *, allowed_thread_prefixes: tuple[str, ...] = DEFAULT_ALLOWED_THREAD_PREFIXES
+        app: FastAPI,
+        *,
+        allowed_thread_prefixes: tuple[str, ...] = DEFAULT_ALLOWED_THREAD_PREFIXES,
+        **options: bool,
     ) -> AbstractAsyncContextManager[KwikClient]:
-        return bound_client(app, session, lifespans=lifespans, allowed_thread_prefixes=allowed_thread_prefixes)
+        return bound_client(
+            app, session, lifespans=lifespans, allowed_thread_prefixes=allowed_thread_prefixes, **options
+        )
 
     return bind_client
 
@@ -151,6 +158,22 @@ async def test_the_lifespan_starts_before_the_sessions_are_bound(
         assert await count_roles_outside(engine, ROLE_NAME) == NO_ROLE
 
     assert app.state.SessionLocal.kw["bind"] is not session.info["kwik_connection"]
+
+
+async def test_the_client_of_an_application_can_return_the_response_of_a_failure(
+    bind: Bind, settings: BaseKwikSettings, session: KwikAsyncSession, engine: AsyncEngine, admin_user: User
+) -> None:
+    """A fixture of an application asks for it; the client is bound to the test like the other one."""
+    role = Role(name=ROLE_NAME, is_active=True, creator_user_id=admin_user.id)
+    session.add(role)
+    await session.flush()
+
+    async with bind(role_application(settings).app, raise_server_exceptions=False) as client:
+        response = await client.put(f"{CRASH_PATH}/{role.id}", params={"name": SIBLING_ROLE_NAME})
+
+    assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+    assert role.name == SIBLING_ROLE_NAME
+    assert await count_roles_outside(engine, SIBLING_ROLE_NAME) == NO_ROLE
 
 
 async def test_the_lifespan_runs_once_for_all_the_tests_of_a_worker(bind: Bind, lifespans: LifespanRegistry) -> None:

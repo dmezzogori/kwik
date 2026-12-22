@@ -872,6 +872,27 @@ class TestSibling:
         with pytest.raises(pytest.fail.Exception, match=UNFLUSHED):
             await sibling.get(HEALTH_PATH)
 
+    async def test_it_can_return_the_response_of_an_application_that_failed(
+        self, client: KwikClient, session: KwikAsyncSession, role: Role, regular_user: User
+    ) -> None:
+        """The binding is the client's, which still raises; the address stays when none is given."""
+        browser = client.sibling(raise_server_exceptions=False)
+
+        response = await browser.put(f"{CRASH_PATH}/{role.id}", params={"name": NEW})
+
+        assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+        assert role.name == NEW
+        with pytest.raises(RuntimeError, match=CRASH):
+            await client.put(f"{CRASH_PATH}/{role.id}", params={"name": ADDED})
+        elsewhere = browser.sibling(client_address=OTHER_ADDRESS).sibling()
+        assert elsewhere.kwik_session is session
+        caller = await IdentityAwareTestClient(elsewhere).get_as(regular_user, CALLER_PATH)
+        assert caller.json()["peer"] == list(OTHER_ADDRESS)
+        response = await elsewhere.put(f"{CRASH_PATH}/{role.id}", params={"name": OLD})
+        assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+        with pytest.raises(RuntimeError, match=CRASH):
+            await elsewhere.sibling(raise_server_exceptions=True).put(f"{CRASH_PATH}/{role.id}", params={"name": NEW})
+
     async def test_it_has_headers_and_cookies_of_its_own(self, client: KwikClient) -> None:
         """What a test sets on the client does not reach the sibling, nor the other way round."""
         client.headers[HEADER] = "client"

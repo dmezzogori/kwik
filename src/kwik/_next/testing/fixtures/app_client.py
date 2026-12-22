@@ -280,6 +280,7 @@ async def client_with_sessions(
     *,
     lifespans: LifespanRegistry,
     allowed_thread_prefixes: tuple[str, ...],
+    raise_server_exceptions: bool = True,
 ) -> AsyncGenerator[KwikClient, None]:
     """
     Yield a client of `app` for one test, inside the block `sessions`, which sets the application's session factory.
@@ -299,7 +300,7 @@ async def client_with_sessions(
                 app.state.SessionLocal = _SessionsOfATest(own_sessions, app.state.SessionLocal)
             leaks = _LeakCheck(lifespans, allowed_thread_prefixes)
             try:
-                async with aclosing(KwikClient(app)) as client:
+                async with aclosing(KwikClient(app, raise_server_exceptions=raise_server_exceptions)) as client:
                     yield client
             finally:
                 # While the sessions are set: a request that the test left running may open one only now, and with
@@ -317,19 +318,22 @@ async def bound_client(
     *,
     lifespans: LifespanRegistry,
     allowed_thread_prefixes: tuple[str, ...],
+    raise_server_exceptions: bool = True,
 ) -> AsyncGenerator[KwikClient, None]:
     """
     Yield a client of `app` for one test, with the application's sessions on the connection of `session`.
 
     The `client` fixture is this, for `kwik_app`; a test that needs a second application makes a fixture with it.
-    When the block exits, the application is put back to what it was, and the test fails if it left dependency
-    overrides, threads or asyncio tasks behind.
+    Without `raise_server_exceptions` an exception of the application becomes the 500 response. When the block exits,
+    the application is put back to what it was, and the test fails if it left dependency overrides, threads or asyncio
+    tasks behind.
     """
     async with client_with_sessions(
         app,
         bind_app_sessions(app, session),
         lifespans=lifespans,
         allowed_thread_prefixes=allowed_thread_prefixes,
+        raise_server_exceptions=raise_server_exceptions,
     ) as client:
         client._bind(session)  # noqa: SLF001 - the fixture's side of the client
         yield client

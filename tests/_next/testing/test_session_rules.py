@@ -41,7 +41,6 @@ from kwik._next.dependencies import (  # noqa: TC001 - FastAPI resolves endpoint
     NoUserContext,
     Session,
 )
-from kwik._next.testing.client import KwikClient
 from kwik.exceptions import AccessDeniedError, AuthenticationFailedError
 from kwik.models import Base, Role
 from tests._next.testing.role_app import count_roles
@@ -51,6 +50,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from kwik._next.auth import InMemoryAuthSessionStore
+    from kwik._next.testing.client import KwikClient
     from kwik._next.testing.fixtures.factories import PermissionFactory
     from kwik.database import KwikAsyncSession
     from kwik.models import User
@@ -335,8 +335,7 @@ async def test_rule_5_a_forgotten_loader_option_fails(client: KwikClient, role_w
     path = f"{OWN_PATH}/roles/{role_with_permissions.id}/permissions"
     with pytest.raises(InvalidRequestError, match=NOT_LOADED):
         await client.get(path, params={"forget": True})
-    async with KwikClient(client.app, raise_server_exceptions=False) as browser:
-        response = await browser.get(path, params={"forget": True})
+    response = await client.sibling(raise_server_exceptions=False).get(path, params={"forget": True})
     assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
 
     assert (await client.get(path, params={"forget": False})).json() == names
