@@ -56,7 +56,7 @@ class _Object:
 class Annotations:
     """Finds the annotations that change, for one conversion."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         facts: Facts,
         *,
@@ -64,17 +64,20 @@ class Annotations:
         converted: AbstractSet[str],
         rewritten: AbstractSet[CallSite],
         reported: AbstractSet[str],
+        always: AbstractSet[tuple[str, str]],
     ) -> None:
         """
         Take what the conversion does.
 
         ``running`` has the functions that run in the event loop, ``rewritten`` the factories that become async, and
         ``reported`` the functions, classes and modules whose own code a finding asks to change, also one of the run
-        that converted the project.
+        that converted the project. ``always`` has the parameters, each with its function, that every call in sight
+        gives an async object, although the function does nothing with it that would say so.
         """
         self._facts = facts
         self._running = running - facts.pinned.keys()
         self._rewritten = rewritten
+        self._always = always
         may_await = converted | facts.asynchronous | facts.split_tasks
         self._left = (reported - may_await) | facts.excluded | facts.in_task.keys()
 
@@ -124,8 +127,11 @@ class Annotations:
         return {
             name
             for name, annotation in self._annotated(info).items()
-            if (value := self._changing(info, name)) is not None
-            and self._all_async(value, annotation, scope, info.name)
+            if (info.name, name) in self._always
+            or (
+                (value := self._changing(info, name)) is not None
+                and self._all_async(value, annotation, scope, info.name)
+            )
         }
 
     def _changing(self, info: FunctionInfo, name: str) -> Value | None:

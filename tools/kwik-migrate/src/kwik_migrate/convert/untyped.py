@@ -10,6 +10,8 @@ items of containers. What a function is given where it is passed on to something
 from __future__ import annotations
 
 from dataclasses import astuple, dataclass, replace
+from functools import cached_property
+from itertools import islice
 from typing import TYPE_CHECKING
 
 import libcst
@@ -17,13 +19,13 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, method_of, resolve_call
-from kwik_migrate.convert.sync_objects import SyncNeed, sync_need
+from kwik_migrate.convert.sync_objects import SyncNeed, listened, sync_need
 from kwik_migrate.convert.uses import CallSite, call_in_thread, handed_to, is_mixed
-from kwik_migrate.convert.values import ASYNC, PLAIN, State, pack
+from kwik_migrate.convert.values import ASYNC, PLAIN, Handed, State, pack
 from kwik_migrate.convert.values import Site as FactorySite
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Collection, Iterable, Iterator
     from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.calls import CallGraph
@@ -47,7 +49,8 @@ class UntypedUse:
     A method of an async object that is called, or an async object that ``with`` enters, where no type shows it.
 
     With ``is_mixed``, one source of the object is certainly sync, and others become async. ``need`` says what a call
-    of a library needs a sync object for, when it is one that gets the async one.
+    of a library needs a sync object for, when it is one that gets the async one, and ``listened`` is the object that a
+    listener is put on.
     """
 
     site: CallSite
@@ -55,6 +58,7 @@ class UntypedUse:
     target: str
     is_mixed: bool
     need: SyncNeed | None = None
+    listened: libcst.BaseExpression | None = None
 
 
 def awaitable_name(method: str, kind: str | None, symbols: SymbolIndex, *, is_entered: bool) -> str | None:
@@ -147,15 +151,17 @@ class UntypedReader:
             if not site.is_quoted:
                 self._calls.setdefault(site.scope, []).append(site)
         self._handed: dict[Scope, list[Site[libcst.Call]]] = {}
+        handed = {call.reference for call in uses.handed}
         for call in uses.handed:
             self._handed.setdefault(call.site.scope, []).append(call.site)
             self._callees[call.site.node] = [call.edge.callee]
         self._entered: dict[Scope, list[Site[libcst.BaseExpression]]] = {}
         for item in graph.code.entered:
             self._entered.setdefault(item.scope, []).append(item)
-        self._known = {(use.code.node, use.form) for use in uses.uses}
+        self._known = {(use.code.node, use.form) for use in (*uses.uses, *uses.listeners)}
+        self._named = {reference.function for reference in graph.references if reference not in handed}
         self._settled = graph.code.awaited
-        self._statements = graph.code.statements
+        self._code = graph.code
         self._needs: dict[libcst.Call, SyncNeed | None] = {}
         self._factories = {factory.code.node: site for site, factory in uses.factories.items() if site not in rewritten}
         self.stale: set[CallSite] = set()
@@ -267,7 +273,7 @@ class UntypedReader:
             is_entered = any(item.node is site.node for item in self._entered.get(scope, ()))
             if (holder.state == State.ASYNC or is_mixed(holder)) and self._is_unproven(site):
                 target = awaitable_name(func.attr.value, holder.kind, self._symbols, is_entered=is_entered)
-                if target is None and site.node in self._statements:  # a transaction that is begun and dropped
+                if target is None and site.node in self._code.statements:  # a transaction that is begun and dropped
                     target = awaitable_name(func.attr.value, holder.kind, self._symbols, is_entered=True)
                 if target is not None:
                     yield UntypedUse(self._at(site), site, target, is_mixed(holder))
@@ -288,10 +294,63 @@ class UntypedReader:
             self._needs[site.node] = sync_need(site.node, scope, self._symbols)
         # A call of a factory is replaced, so what kwik does in its own is of no matter.
         need = None if scope.name in {**names.FACTORY_RESULTS, **names.SESSION_CONTEXTS} else self._needs[site.node]
-        values = [self._value(node, scope, given) for node in need.given] if need is not None else []
+        nodes = () if need is None else [node for node in need.given if not self._code.is_bound(node)]
+        values = [self._value(node, scope, given) for node in nodes]
         found = [value for value in values if value.state == State.ASYNC or is_mixed(value)]
         if need is not None and found:
             yield UntypedUse(self._at(site), site, need.target, any(map(is_mixed, found)), need)
+        target = listened(site.node, scope, self._symbols)
+        value = PLAIN if target is None or self._code.is_bound(target) else self._value(target, scope, given)
+        if value.state == State.ASYNC or is_mixed(value):
+            cls = CONVERTED_OWNERS.get(value.kind or "", "")
+            yield UntypedUse(self._at(site), site, cls, is_mixed(value), listened=target)
+
+    @cached_property
+    def _callers(self) -> dict[RawFunction, list[tuple[Scope, libcst.Call]]]:
+        """The calls in sight that may run each function, as it gets them, with the scope of their code."""
+        found: dict[RawFunction, list[tuple[Scope, libcst.Call]]] = {}
+        for scope, site in [
+            (s, one) for table in (self._calls, self._handed) for s, sites in table.items() for one in sites
+        ]:
+            call = call_in_thread(site.node, scope, self._symbols) or site.node
+            for function, passing in self._run_by(call, self._callees.get(site.node, ())):
+                found.setdefault(function, []).append((scope, passing))
+        return found
+
+    def is_always_async(self, use: UntypedUse, starts: Collection[Scope], roots: Collection[str]) -> bool:
+        """
+        Tell whether the object of a listener is async whichever call in sight leads to the function around it.
+
+        ``starts`` are the functions that run in the event loop, and other code calls the ``roots``.
+        """
+        function = self._symbols.raw_functions[use.code.scope]
+        given = [*islice(self._given_by_all(function, starts, roots, ()), MAX_READINGS + 1)]
+        values = [self._value(use.listened, function.scope, one) for one in given] if use.listened is not None else []
+        owners = {CONVERTED_OWNERS.get(value.kind or "") if value.state == State.ASYNC else None for value in values}
+        return owners == {use.target} and len(given) <= MAX_READINGS
+
+    def _given_by_all(
+        self, function: RawFunction, starts: Collection[Scope], roots: Collection[str], within: tuple[RawFunction, ...]
+    ) -> Iterator[Given]:
+        """Yield what each call in sight gives a function, and nothing at all for code that is not."""
+        calls = self._callers.get(function, ())
+        if not calls or function.name in self._named or function.name in roots:
+            yield ()
+        for scope, call in calls:
+            outer = self._symbols.raw_functions.get(scope)
+            if outer in within:
+                continue
+            around = [()] if outer is None else self._given_by_all(outer, starts, roots, (*within, function))
+            for given in around:
+                yield tuple(
+                    (name, self._bare(value, scope) if self._is_async_there(value, scope, starts) else PLAIN)
+                    for name, value in self._symbols.origins.passed(function, call, scope, given)
+                )
+
+    @staticmethod
+    def _is_async_there(value: Value, scope: Scope, starts: Collection[Scope]) -> bool:
+        """Tell whether a value may be async in some code: what its callers give is not outside the event loop."""
+        return scope in starts or Handed(scope.name) not in value.conditions
 
     def _value(self, node: libcst.BaseExpression, scope: Scope, given: Given) -> Value:
         return self._bare(self._symbols.origins.value_for(node, scope, given), scope)

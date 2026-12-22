@@ -219,10 +219,12 @@ CLASS_ALIASES = {
 ATTRIBUTE_TYPES = {
     (CONTEXT, "session"): ASYNC_SESSION,
     (CONTEXT, "user"): "kwik.models.user.User",
+    (CONNECTION, "engine"): ENGINE,
+    (ASYNC_CONNECTION, "engine"): ASYNC_ENGINE,
     (KWIK, "app"): FASTAPI,
     (FASTAPI, "router"): API_ROUTER,
 }
-"""The types of attributes of the classes of kwik, in 2.0, and of FastAPI."""
+"""The types of attributes of the classes of kwik, in 2.0, of SQLAlchemy and of FastAPI."""
 
 CRUD_MODELS = {
     "kwik.crud.users._CRUDUsers": "kwik.models.user.User",
@@ -298,6 +300,8 @@ SESSION_SCOPES = frozenset({"kwik.database.session_scope", "kwik.database.async_
 
 LINKS = frozenset({"bind", "get_bind", "engine", "sync_session", "sync_engine", "sync_connection"})
 """Members of a session, engine or connection that lead to another one; what the others give is data."""
+MEMBERS = {(SESSION, "bind"): "", (CONNECTION, "engine"): ENGINE}
+"""Those that are async in an async object, with the sync class; ``bind`` is an engine or a connection."""
 
 CONTEXT_NAMES = frozenset({"ctx", "context"})
 """Names that hold a kwik context by convention, when nothing says what they are."""
@@ -439,6 +443,8 @@ SYNC_OBJECT_FUNCTIONS = frozenset(
 """The functions that need a sync engine, connection or session, whatever they do with other objects."""
 SYNC_OBJECT_METHODS = frozenset({"create_all", "drop_all", "reflect"})
 """The methods of the metadata of SQLAlchemy that do."""
+CONNECTING = frozenset({"begin", "connect"})
+"""The methods of an engine that do, when the engine is the sync one of an async session."""
 TABLES = frozenset({"sqlalchemy.Table", "sqlalchemy.schema.Table", "sqlalchemy.sql.schema.Table"})
 MODEL_TABLE = "__table__"
 """The attribute of a model with its table."""
@@ -481,9 +487,9 @@ AFTER_COMMIT_EVENTS = frozenset({"after_commit", "after_transaction_end"})
 """The events of a session that ``kwik.database.after_commit`` is for."""
 CONTEXT_MANAGER = "contextlib.contextmanager"
 ASYNC_CONTEXT_MANAGER = "contextlib.asynccontextmanager"
+CLOSING = "contextlib.closing"
 ENTER_ASYNC = "enter_async_context"
 """The method of ``contextlib.AsyncExitStack`` that does what ``async with`` does."""
-CLOSING = "contextlib.closing"
 NULL_CONTEXT = "contextlib.nullcontext"
 """A context manager for ``with`` and for ``async with``."""
 GIVE_THEIR_ARGUMENT = frozenset({CLOSING, NULL_CONTEXT})

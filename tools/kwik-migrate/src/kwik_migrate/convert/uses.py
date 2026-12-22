@@ -34,10 +34,10 @@ from kwik_migrate.convert.resolve import (
 )
 from kwik_migrate.convert.scopes import LOCALS, Assigned, Entered, Received
 from kwik_migrate.convert.sites import Site, parts_of
-from kwik_migrate.convert.sync_objects import sync_need
+from kwik_migrate.convert.sync_objects import listened, sync_need
+from kwik_migrate.convert.values import UNTOLD, State
 from kwik_migrate.convert.values import Handed as GivenByCallers
 from kwik_migrate.convert.values import Site as FactorySite
-from kwik_migrate.convert.values import State
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.values import Value
 
 Form = Literal["await", "enter"]
-Target = Literal["kwik", "project", "session", "loop", "consumer", "maker", "started"]
+Target = Literal["kwik", "project", "session", "loop", "consumer", "maker", "started", "listener"]
 Place = Literal["body", "lambda", "generator", "annotation", "run_sync"]
 """
 The innermost code around a call: the ``body`` of its function, where a comprehension counts as well, or something in it
@@ -97,7 +97,8 @@ class Use:
     which fails where an event loop runs already, and has to be an ``await`` there. A ``consumer`` needs a sync engine,
     connection or session: the use fails when the one it is given is async. So does a ``maker``, which makes a sync
     session, or a factory of them, of whatever it is given. What is ``started`` is a connection that ``with`` enters
-    and that ``async with`` cannot, since it is started already when it is async.
+    and that ``async with`` cannot, since it is started already when it is async. A ``listener`` is put on an object
+    that may be async, at ``site``: the ``target`` is its async class, and empty when it may be one or another.
     """
 
     site: CallSite
@@ -184,6 +185,8 @@ class Uses:
     """The uses of a project, module by module, and what its calls pass."""
 
     uses: tuple[Use, ...]
+    listeners: tuple[Use, ...]
+    """The listeners on an object that is or becomes async, or may: they need no ``await``, so they are no uses."""
     factories: Mapping[CallSite, Factory]
     sync_calls: frozenset[libcst.CSTNode]
     """The calls that pass a sync session, or are made on an object that has one."""
@@ -231,6 +234,7 @@ def find_uses(
     uses = tuple(sorted(finder.uses, key=lambda use: (use.site, use.form, use.target)))
     return Uses(
         uses,
+        tuple(finder.listeners),
         finder.factories,
         frozenset(finder.sync_calls),
         finder.both,
@@ -254,6 +258,7 @@ class _Finder:
         excluded: AbstractSet[str],
     ) -> None:
         self.uses: list[Use] = []
+        self.listeners: list[Use] = []
         self.factories: dict[CallSite, Factory] = {}
         self.sync_calls: set[libcst.CSTNode] = set()
         self.both: dict[libcst.CSTNode, tuple[Part, ...]] = {}
@@ -390,6 +395,7 @@ class _Finder:
             self._add(site, "await", "loop", names.ASYNCIO_RUN)
         self._read_sync_object(site)
         self._read_offload(site)
+        self._read_listener(site)
         found = self._resolved(site)
         if found is None:
             if (callee := self._decorated(site)) is not None:
@@ -523,6 +529,17 @@ class _Finder:
 
     # -- sync objects ------------------------------------------------------------------------------------------
 
+    def _read_listener(self, site: Site[libcst.Call]) -> None:
+        """Note the object that a listener is put on, when it may become an async one, which has no events."""
+        target = listened(site.node, site.scope, self._symbols)
+        if target is None or self._code.is_bound(target):
+            return
+        value = self._symbols.origins.value(target, site.scope)
+        cls = CONVERTED_OWNERS.get(value.kind or "", "")
+        if is_mixed(value) or (value.state == State.ASYNC and (cls in names.SYNC_MEMBERS or value.kind == UNTOLD)):
+            self._add(site, "await", "listener", cls, values=[value], is_mixed=is_mixed(value))
+            self.listeners.append(replace(self.uses.pop(), site=self._at(site, target)))
+
     def _read_sync_object(self, site: Site[libcst.Call]) -> None:
         """Add a call of a library that needs a sync engine, connection or session and is given another one."""
         need = sync_need(site.node, site.scope, self._symbols)
@@ -539,6 +556,7 @@ class _Finder:
         fix: str | None = None,
     ) -> None:
         """Add a call that needs a sync object, when one of those it is ``given`` is async, or becomes it."""
+        given = (node for node in given if not self._code.is_bound(node))
         values = {node: self._symbols.origins.value(node, site.scope) for node in given}
         found = [node for node, value in values.items() if value.state == State.ASYNC]
         # What is an async one today fails today, in code that is async already.

@@ -47,17 +47,47 @@ def sync_need(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> SyncNeed
         return SyncNeed("maker", made.rpartition(".")[2], given)
     if name in names.SYNC_OBJECT_FUNCTIONS:
         return SyncNeed("consumer", method or name.rpartition(".")[2], given)
-    if name not in symbols.functions and isinstance(func, libcst.Attribute):
-        is_of_table = method in names.TABLE_METHODS and _is_table(func.value, scope, symbols)
-        if method in names.SYNC_OBJECT_METHODS or is_of_table:
-            return SyncNeed("consumer", method, given)
-        if method == names.CONFIGURE and _makes_sync_sessions(func.value, scope, symbols):
-            return SyncNeed("maker", method, given)
-        if method == names.ENTER_CONTEXT:
-            sessions = tuple(one for one in given if symbols.origins.value(one, scope).kind == names.SESSION)
-            return SyncNeed("consumer", method, sessions, ENTER_ASYNC)
+    is_method = isinstance(func, libcst.Attribute) and name not in symbols.functions
+    found = _need_of_method(func, given, scope, symbols) if is_method else None
     engine = argument(call, None, names.SYNC_OBJECT_KEYWORD)
-    return None if engine is None else SyncNeed("consumer", method or name.rpartition(".")[2], (engine,))
+    if found is not None or engine is None:
+        return found
+    return SyncNeed("consumer", method or name.rpartition(".")[2], (engine,))
+
+
+def listened(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> libcst.BaseExpression | None:
+    """
+    Return the object that a call of a function for listeners is about, None for any other call.
+
+    None also for a variable that some code gives the sync object inside an async one: it knows of both.
+    """
+    if symbols.resolve(call.func, scope) not in names.LISTENER_FUNCTIONS:
+        return None
+    target = argument(call, 0, "target")
+    if isinstance(target, libcst.Name):
+        _, bindings = symbols.possible_bindings(target.value, scope)
+        values = [binding.value for binding in bindings if isinstance(binding, Assigned)]
+        if any(isinstance(one, libcst.Attribute) and one.attr.value in names.SYNC_LINKS for one in values):
+            return None
+    return target
+
+
+def _need_of_method(
+    func: libcst.Attribute, given: tuple[libcst.BaseExpression, ...], scope: Scope, symbols: SymbolIndex
+) -> SyncNeed | None:
+    """Return the same for a call of a method of a library."""
+    method, holder = func.attr.value, func.value
+    is_of_table = method in names.TABLE_METHODS and _is_table(holder, scope, symbols)
+    if method in names.SYNC_OBJECT_METHODS or is_of_table:
+        return SyncNeed("consumer", method, given)
+    if method in names.CONNECTING and (sessions := (*_objects(holder, scope, symbols),)[1:]):
+        return SyncNeed("consumer", method, sessions)
+    if method == names.CONFIGURE and _makes_sync_sessions(holder, scope, symbols):
+        return SyncNeed("maker", method, given)
+    if method == names.ENTER_CONTEXT:
+        sessions = tuple(one for one in given if symbols.origins.value(one, scope).kind == names.SESSION)
+        return SyncNeed("consumer", method, sessions, ENTER_ASYNC)
+    return None
 
 
 def _made(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> str | None:
@@ -98,14 +128,11 @@ def _is_table(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -
 
 def _objects(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> Iterator[libcst.BaseExpression]:
     """
-    Yield an argument, and the session whose engine or connection it is.
+    Yield an expression, and the session whose engine or connection it is.
 
     ``get_bind()`` of an async session gives a sync engine, but one that connects only inside ``run_sync``.
     """
     yield node
     match _assigned(node, scope, symbols):
-        case (
-            libcst.Call(func=libcst.Attribute(value=session, attr=libcst.Name(value="get_bind")))
-            | libcst.Attribute(value=session, attr=libcst.Name(value="bind"))
-        ):
+        case libcst.Call(func=libcst.Attribute(value=session, attr=libcst.Name(value="get_bind"))):
             yield session

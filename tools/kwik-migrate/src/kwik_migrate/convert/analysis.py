@@ -78,7 +78,7 @@ from kwik_migrate.convert.annotations import RETYPED, Annotations
 from kwik_migrate.convert.beside_session import tasks_to_leave
 from kwik_migrate.convert.blocking import BlockingCalls
 from kwik_migrate.convert.blocking_reach import Reach
-from kwik_migrate.convert.contexts import CALLBACK, GENERATOR, RUN_SYNC, WRAPPER, consumer_of
+from kwik_migrate.convert.contexts import CALLBACK, EVENT_HANDLER, GENERATOR, RUN_SYNC, WRAPPER, consumer_of
 from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
 from kwik_migrate.convert.flow import Flow, Transactions
 from kwik_migrate.convert.held_managers import HeldManagers
@@ -88,6 +88,7 @@ from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, TEST
 from kwik_migrate.convert.scopes import LOCALS
 from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.sync_objects import listened
 from kwik_migrate.convert.sync_sessions import BEGIN, SyncSessions
 from kwik_migrate.convert.tasks import is_task
 from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
@@ -179,6 +180,13 @@ class Analysis:
     """The calls of factories of kwik that become calls of their async counterpart, in any function or module."""
     maker_calls: dict[CallSite, str]
     """The calls of a session factory that give an async session once it is rewritten: they need no edit."""
+    listener_targets: dict[CallSite, str]
+    """
+    The objects that listeners of SQLAlchemy are put on and that are async, by their place, with the async class.
+
+    Such an object has no events: the listener belongs on the sync one inside it (``names.SYNC_MEMBERS``). Where only
+    some of the calls in sight give an async one, there is a ``CV030`` at the call of the listener, and no row.
+    """
     split_needed: dict[str, tuple[str, str]]
     """The functions that both sides need: each with an async root and a sync root that lead to it."""
     sync_tests: dict[str, tuple[str, ...]]
@@ -366,12 +374,14 @@ def _analyse(facts: Facts) -> Analysis:
     outcome.place_calls()
     if left := tasks_to_leave(facts, outcome.converted, outcome.blocked.keys()):
         return _analyse(facts.leaving(left))
+    outcome.place_listeners()
     outcome.place_untyped()
     outcome.place_sync_tests_of_factories()
     outcome.place_tests_of_sync_code()
     outcome.place_entry_points()
     annotations = outcome.annotations()
     outcome.place_models(annotations)
+    outcome.place_handlers(annotations)
     blocked, entries = outcome.findings()
     return Analysis(
         to_async=outcome.converted,
@@ -383,6 +393,7 @@ def _analyse(facts: Facts) -> Analysis:
         offload_sites=_in_order(outcome.offloaded),
         factory_sites=outcome.factories(of_maker=False),
         maker_calls=outcome.factories(of_maker=True),
+        listener_targets=_in_order(outcome.listened),
         split_needed=dict(sorted(outcome.split.items())),
         sync_tests=outcome.sync_tests(),
         retyped_functions=annotations.functions(),
@@ -425,6 +436,9 @@ class _Outcome:
         self.run: dict[CallSite, str] = {}
         self.loops: dict[CallSite, str] = {}
         self.offloaded: dict[CallSite, str] = {}
+        self.listened: dict[CallSite, str] = {}
+        self.always: set[tuple[str, str]] = set()
+        """The parameters, each with its function, that a listener is put on and every call gives an async object."""
         self.blocked: dict[tuple[CallSite, str], tuple[Blocked, Key]] = {}
         """With each, what stands for its finding: all that have the same key are covered by one entry."""
         self.covered: set[CallSite] = set()
@@ -613,7 +627,7 @@ class _Outcome:
             elif is_cause:
                 self._block(factory.code, factory.name, site, detail=findings.SESSION_FOR.format(self.demanded[site]))
             elif not factory.needs.isdisjoint(self.rewritten) or (
-                site in self.stale and factory.code.caller not in facts.pinned
+                (site in self.stale or self._gets_async(factory)) and factory.code.caller not in facts.pinned
             ):  # in a pinned function, what gives it the engine is at fault
                 self._block(factory.code, factory.name, site, detail=findings.GIVEN_ASYNC)
         self.causes = {site: item for (site, _), item in self.blocked.items()}
@@ -628,6 +642,12 @@ class _Outcome:
                     known.add(place)
                     blocked = Blocked(place, holder.caller, call.caller, "CV054", findings.MAKES_OF_SYNC)
                     self._record(blocked, ("test", call.caller))
+
+    def _gets_async(self, factory: Factory) -> bool:
+        """Tell whether a factory is given an engine or session that was async before this run."""
+        node, value = factory.code.node, self.facts.symbols.origins.value
+        given = [value(arg.value, factory.code.scope) for arg in node.args] if isinstance(node, libcst.Call) else []
+        return any(one.state == State.ASYNC and not one.conditions for one in given)
 
     def _block_shared(self, factory: Factory, label: str) -> None:
         """Record a factory that a sync root keeps sync."""
@@ -779,6 +799,8 @@ class _Outcome:
             is_awaited = is_method or self.facts.gives_coroutine(use, self.converted)
             is_async = not use.needs.isdisjoint(self.rewritten) if use.needs else self._is_given_async(use)
             return is_awaited and is_async
+        if use.kind in {"consumer", "maker"} and not use.needs and not isinstance(use.code.owner, FunctionInfo):
+            return True  # code of a module gets an object from no caller: one that was async before this run
         return use.needs <= self.rewritten if use.needs else self._is_given_async(use)
 
     def _passes_async_session(self, code: Site[libcst.Call], callee: str) -> bool:
@@ -828,6 +850,8 @@ class _Outcome:
             fix = findings.AWAIT_IN_TEST
         elif fix is None and found == "CV030" and reason == WRAPPER:
             fix = findings.AWAIT_IN_WRAPPER
+        elif fix is None and found == "CV030" and reason == EVENT_HANDLER and use is not None and use.is_of_session:
+            detail, fix = findings.OF_HANDLER, self._use_given(code.caller)
         self._record(Blocked(site, target, code.caller, found, detail or reason, within=within, fix=fix), key)
 
     def _finding(  # noqa: C901, PLR0911, PLR0912
@@ -1005,7 +1029,18 @@ class _Outcome:
 
     def place_untyped(self) -> None:
         """Record what functions await on an async object that only the calls of async code show them to have."""
-        for use in self._reader().read(*self._untyped_starts()):
+        reader, (starts, given) = self._reader(), self._untyped_starts()
+        for use in reader.read(starts, given):
+            if use.listened is not None:
+                is_certain = not use.is_mixed and not self._stays(use.code)
+                if is_certain and reader.is_always_async(use, starts, self.facts.roots.async_roots):
+                    span = self.facts.symbols.span_of(use.code.module, use.listened)
+                    self.listened[CallSite(use.code.module, *astuple(span))] = use.target
+                    if isinstance(use.listened, libcst.Name):
+                        self.always.add((use.code.caller, use.listened.value))
+                else:
+                    self._place_listener(use.code, use.target)
+                continue
             if use.need is not None and not use.is_mixed:
                 self._place_need(use.code, use.site, use.target, use.need.kind, use.need.fix)
                 continue
@@ -1016,6 +1051,66 @@ class _Outcome:
             is_mixed = use.is_mixed or (code == "CV022" and use.code.caller in self.facts.pinned)
             detail, fix = (findings.MIXED, findings.SEPARATE) if is_mixed else (findings.UNTYPED, fix)
             self._block(use.code, use.target, use.site, detail=detail, fix=fix)
+
+    # -- listeners ---------------------------------------------------------------------------------------------
+
+    def place_listeners(self) -> None:
+        """Decide for each listener on what may be an async object whether it belongs on the sync one inside."""
+        shared = self.facts.pinned.keys() & self.async_labels.keys()
+        for use in self.facts.uses.listeners:
+            is_async = self._gives_coroutine(use)
+            if use.needs and self._stays(use.code):
+                continue  # it gets an object of its own, as the finding for what it shares says
+            if is_async and not use.is_mixed and use.target:
+                self.listened[use.site] = use.target
+            elif is_async or (use.holder in shared and not use.needs):  # code that stays sync gives it another one
+                self._place_listener(use.code, use.target)
+
+    def _stays(self, code: Site[libcst.CSTNode]) -> bool:
+        """Tell whether some code is of the sync side, or left as a whole."""
+        facts = self.facts
+        is_kept = not isinstance(code.owner, FunctionInfo) and facts.config.matches_keep_sync(code.caller)
+        return is_kept or code.caller in {*facts.pinned, *facts.in_task, *facts.excluded}
+
+    def _place_listener(self, code: Site[libcst.BaseExpression], cls: str) -> None:
+        """Record a listener on what is an async object in some cases, or may be of several async classes."""
+        target = listened(code.node, code.scope, self.facts.symbols) if isinstance(code.node, libcst.Call) else None
+        found, _, key = self._finding(code.owner, code.caller, None, module=code.module)
+        reason, fix = findings.LISTENED_ASYNC, findings.ON_SYNC
+        if cls and target is not None:
+            reason = findings.LISTENED_BOTH
+            fix = findings.ON_EITHER.format(findings.shown(target), names.SYNC_MEMBERS[cls])
+        name = findings.shortened(code.node).removesuffix("(...)")
+        blocked = Blocked(_at(self.facts, code), name, code.caller, found and "CV030", reason, fix=fix)
+        self._record(blocked, ("", code.caller) if found else key)
+
+    def place_handlers(self, annotations: Annotations) -> None:
+        """Record what event handlers do with an async session that is not the one they are given."""
+        facts, functions = self.facts, self.facts.symbols.functions
+        handlers = {name for name, reason in facts.sync_only.items() if reason == EVENT_HANDLER}
+        known = {site for site, _ in self.blocked}
+
+        def is_async(names_: Iterable[str]) -> bool:
+            return any(self._has_async_session(functions[name]) for name in names_)
+
+        for use in facts.uses.uses:
+            is_open = use.holder in handlers and use.is_of_session and use.place == "body" and use.site not in known
+            if is_open and (is_async(use.takes) or _is_async_attribute(use, annotations)):
+                self._place_in_handler(use.site, use.target, use.holder)
+        for edge in facts.graph.edges:
+            is_open = edge.caller in handlers and edge.callee in facts.reaching and not edge.within
+            if is_open and is_async(facts.uses.taken.get(edge.node, ())):
+                self._place_in_handler(CallSite(edge.module, *astuple(edge.span)), edge.callee, edge.caller)
+
+    def _place_in_handler(self, site: CallSite, target: str, handler: str) -> None:
+        blocked = Blocked(site, target, handler, "CV030", findings.OF_HANDLER, fix=self._use_given(handler))
+        self._record(blocked, ("", handler))
+
+    def _use_given(self, handler: str) -> str:
+        """Return what an event handler has to do instead of using an async session."""
+        info = self.facts.symbols.functions[handler]
+        given = [one.name for one in info.parameters if one.name != info.scope.self_name]
+        return findings.USE_GIVEN.format(given[0] if given else "session")
 
     def place_wrappers(self) -> None:
         """Record what the decorators of converted functions do around the coroutine without awaiting it."""
@@ -1510,6 +1605,7 @@ class _Outcome:
             converted=self.converted,
             rewritten=self.rewritten,
             reported=self._to_edit() | self._to_edit_before(),
+            always=self.always,
         )
 
     def place_models(self, annotations: Annotations) -> None:
@@ -1562,6 +1658,20 @@ def _name_of(decorator: Site[libcst.BaseExpression], symbols: SymbolIndex) -> st
 
 def _takes_session(info: FunctionInfo) -> bool:
     return any(parameter.annotation in RETYPED for parameter in info.parameters)
+
+
+def _is_async_attribute(use: Use, annotations: Annotations) -> bool:
+    """Tell whether a method uses the session of its object, ``self.session``, and it is async in each of them."""
+    owner = use.code.owner
+    match use.code.node:
+        case libcst.Call(
+            func=libcst.Attribute(
+                value=libcst.Attribute(value=libcst.Name(value=name), attr=libcst.Name(value=attribute))
+            )
+        ):
+            is_own = isinstance(owner, FunctionInfo) and owner.class_name is not None and name == owner.scope.self_name
+            return is_own and annotations.has_async(owner.class_name or "", attribute)
+    return False
 
 
 def _at(facts: Facts, site: Site[libcst.CSTNode]) -> CallSite:

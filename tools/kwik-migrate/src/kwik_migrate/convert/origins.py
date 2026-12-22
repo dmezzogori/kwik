@@ -203,11 +203,11 @@ class Origins:
         """
         Return what ``call`` passes to ``function``, by parameter, when its own function was ``given`` values.
 
-        A constructor also gets the object, of which nothing is known before.
+        A constructor also gets the object, with all that it is made from: its own code reads that after it is set.
         """
         is_direct = isinstance(call.func, libcst.Attribute) and call.func.attr.value == function.node.name.value
         if function.node.name.value == "__init__" and not is_direct:
-            return self._passed(call, function, scope, given, receiver=PLAIN)
+            return self._passed(call, function, scope, given, receiver=self._value(call, scope, given))
         return self._passed_to(function, call, scope, given)
 
     def value_for(self, expression: libcst.BaseExpression, scope: Scope, given: Given) -> Value:
@@ -719,7 +719,7 @@ class Origins:
 
     # -- calls -------------------------------------------------------------------------------------------------
 
-    def _call(self, call: libcst.Call, scope: Scope, given: Given) -> Value:  # noqa: C901, PLR0911
+    def _call(self, call: libcst.Call, scope: Scope, given: Given) -> Value:  # noqa: C901, PLR0911, PLR0912
         func = call.func
         callee = self._symbols.resolve(without_subscript(func), scope) or ""
         type_ = self._type(call, scope)
@@ -729,8 +729,9 @@ class Origins:
         if self._is_sync_class(callee, type_):
             return SYNC.of_kind(self._kind(type_))
         if callee in names.FACTORY_RESULTS:
-            is_async = type_ is not None and self._is_async(type_)
-            made = ASYNC if is_async else self._made(call, callee, call.args, scope, given)
+            made = self._made(call, callee, call.args, scope, given)
+            if type_ is not None and self._is_async(type_):  # with a sync engine, it makes nothing that works
+                return UNPROVEN if made.state == State.SYNC else ASYNC.of_kind(self._kind(type_))
             return made.of_kind(self._kind(names.FACTORY_RESULTS[callee]))
         if callee in names.SESSION_CONTEXTS:
             return hold(self._values((arg.value for arg in call.args), scope, given))
@@ -762,7 +763,8 @@ class Origins:
     def _given_back(self, call: libcst.Call, callee: str, scope: Scope, given: Given) -> Value | None:
         """Return what a function of Python gives that gives back what it gets, or a part of it; else None."""
         args = [arg.value for arg in call.args]
-        is_enter = isinstance(call.func, libcst.Attribute) and call.func.attr.value == names.ENTER_CONTEXT
+        method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
+        is_enter = method in {names.ENTER_CONTEXT, names.ENTER_ASYNC}
         match args:
             case [type_, value] if callee == names.CAST:
                 cls = self._followed(self._symbols.annotated_type(type_, scope))
@@ -770,7 +772,7 @@ class Origins:
             case [value] if callee == names.NULL_CONTEXT:
                 return self._value(value, scope, given)
             case [value] if is_enter and callee not in self._symbols.functions:
-                return self._entered(value, scope, given, is_async=False)
+                return self._entered(value, scope, given, is_async=method == names.ENTER_ASYNC)
             case [factory, *_] if callee == names.PARTIAL:
                 name = self._symbols.resolve(factory, scope) or ""
                 kind = names.FACTORY_RESULTS.get(name)
@@ -1018,7 +1020,9 @@ class Origins:
                 return self._definition(definition)
         elif self._followed(cls) is not None:
             return self._member(expression, type_, scope, given)
-        return self._attribute_of(self._value(holder, scope, given), name, type_, cls)
+        value = self._value(holder, scope, given)
+        kind = names.MEMBERS.get((value.kind or "", name)) if cls is None else None
+        return self._attribute_of(value, name, type_, cls) if kind is None else value.of_kind(kind)
 
     def _attribute_of(self, instance: Value, name: str, type_: str | None, cls: str | None) -> Value:
         """Return what is known of an attribute of an object, which is known to be a ``cls`` if nothing else."""
@@ -1042,8 +1046,9 @@ class Origins:
         if expression.attr.value in names.SYNC_LINKS:
             return SYNC.of_kind(self._kind(type_))
         holder = self._value(expression.value, scope, given)
-        if type_ is not None:
-            return holder.of_kind(self._kind(type_))
+        kind = self._kind(type_) or names.MEMBERS.get((holder.kind or "", expression.attr.value))
+        if kind is not None:
+            return holder.of_kind(kind)
         return derive([holder]) if expression.attr.value in names.LINKS else PLAIN
 
     def _read(

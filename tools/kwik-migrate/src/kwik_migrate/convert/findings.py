@@ -101,6 +101,16 @@ DIVIDED = "its `{}` is an async session in `{}` and a sync one in `{}`, and Pyda
 EITHER_KIND = "annotate it as either, as in `session: Session | AsyncSession`, or make a model for each"
 MAKES_OF_SYNC = "it is given a sync engine or session, and makes an async one of what it gets"
 
+LISTENED_BOTH = "it gets an async object, which has no events, from some of the code in sight, and may get another one"
+LISTENED_ASYNC = "it gets an async object, which has no events"
+ON_EITHER = "listen on the sync object inside an async one: `{0}` can be `getattr({0}, '{1}', {0})`"
+ON_SYNC = (
+    "listen on the sync object inside it: its `sync_session`, `sync_engine` or `sync_connection`; in the place of the "
+    "`bind` of a session, `session.get_bind()` gives the sync engine or connection"
+)
+OF_HANDLER = "it runs in an event handler, which cannot await, and the session is the async one around it"
+USE_GIVEN = "use what the handler is given, `{}`: it is, or has, the sync session or connection of the event"
+
 KINDS = {
     "external": "which a library calls",
     "sync": "which stays sync for `{}`",

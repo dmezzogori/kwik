@@ -10,6 +10,7 @@ from .conftest import analyse_, check_invariants, project
 from .snippets import (
     HEADER,
     ROUTE,
+    assert_nothing_left,
     blocked,
     codes,
     converted_sources,
@@ -172,6 +173,19 @@ def test_a_session_that_an_exit_stack_enters(tmp_path: Path) -> None:
     assert "enter_async_context" in item.fix
 
 
+def test_a_session_that_an_async_exit_stack_enters(tmp_path: Path) -> None:
+    """The same once the finding is followed."""
+    body = (
+        "async with AsyncExitStack() as stack:\n        s = await stack.enter_async_context(create_session(engine))\n"
+        "        s.commit()\n"
+    )
+    route = ROUTE.replace("def route", "async def route")
+    a = source_analysis(tmp_path, f"from contextlib import AsyncExitStack\n{IMPORTS}{route}{body}")
+    source = converted(a)
+    assert "await stack.enter_async_context(create_async_session(engine))\n        await s.commit()" in source
+    assert blocked(a) == []
+
+
 # -- context managers and the bridge ---------------------------------------------------------------------------
 
 
@@ -243,6 +257,23 @@ def test_a_helper_that_needs_a_sync_object(tmp_path: Path, helper: str, use: str
     assert a.blocked[0].fix is not None
 
 
+@pytest.mark.parametrize("use", ["reset(engine)", "Base.metadata.create_all(engine)", "partial(sessionmaker, engine)"])
+def test_what_needs_a_sync_object_in_the_next_run(tmp_path: Path, use: str) -> None:
+    """The engine of the module is async before that run, and the finding is the same."""
+    helper = "def reset(e):\n    Base.metadata.create_all(e)\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{BASE}{helper}{use}\n{USED}")
+    again = analyse_(copy_converted(a, tmp_path / "again"))
+    assert blocked(again) == blocked(a)
+    assert [code for _, code in blocked(a)] == ["CV030"]
+
+
+def test_a_factory_that_gets_an_async_engine_in_the_next_run(tmp_path: Path) -> None:
+    """The function that has the call stays sync, and so does the factory, so the finding stays too."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{USED}def script():\n    wrap(create_session(engine))\n")
+    again = analyse_(copy_converted(a, tmp_path / "again"))
+    assert blocked(again) == blocked(a) == [("create_session(engine)", "CV022")]
+
+
 @pytest.mark.parametrize("use", ["reset(eng)", "reset(Session(eng))"])
 def test_a_helper_that_gets_a_sync_object(tmp_path: Path, use: str) -> None:
     """What it needs is what it has."""
@@ -261,6 +292,14 @@ def test_the_engine_of_a_session(tmp_path: Path, given: str) -> None:
     a = source_analysis(tmp_path, f"{IMPORTS}{BASE}{ROUTE}{body}")
     assert (f"Base.metadata.create_all({given})", "CV030") in blocked(a)
     assert "route" in names(a)
+
+
+@pytest.mark.parametrize("method", ["connect", "begin"])
+def test_a_connection_of_the_engine_of_a_session(tmp_path: Path, method: str) -> None:
+    """The sync engine of an async session connects only inside ``run_sync``."""
+    body = f"with session.get_bind().{method}() as c:\n        c.execute(1)\n    session.scalar(1)\n"
+    a = source_analysis(tmp_path, f"{ROUTE}{body}")
+    assert blocked(a) == [(f"session.get_bind().{method}()", "CV030")]
 
 
 def test_a_method_with_the_name_of_one_of_sqlalchemy(tmp_path: Path) -> None:
@@ -354,6 +393,7 @@ def test_a_test_that_gives_a_factory_a_sync_engine(tmp_path: Path) -> None:
     check_invariants(a)
     assert names(a) == {"route"}
     assert a.sync_tests == {"tests.test_m.test_make": ("app.m.make",)}
+    assert_nothing_left(a)
 
 
 # -- models that get sessions of both kinds --------------------------------------------------------------------

@@ -1199,12 +1199,13 @@ def test_where_a_session_comes_from(tmp_path: Path, signature: str, body: str, e
         *((text, True) for text in ("[sync][0]", "(s, sync)[1]", "[sync, eng][q]", "[s, sync][1:]")),
         *((text, False) for text in ("[s, sync][q]", "(s, sync)[0]", "[made(sync)][0]")),
         *((text, True) for text in ("made_svc(sync)", "Context(user=None, session=sync)", "create_session(eng)")),
+        ("sync.bind", True),
         # Data read from a session, and what only may hold one.
         *(
             (text, False)
             for text in ("sync.scalar(q)", "sync.execute(q).all()", "sync.info", "load(sync)", "f'{sync}'")
         ),
-        *((text, False) for text in ("made(sync)", "sync if q else s", "Svc(s, load(sync))", "sync.bind")),
+        *((text, False) for text in ("made(sync)", "sync if q else s", "Svc(s, load(sync))", "s.bind")),
         *((text, False) for text in ("Svc(None, 1) if q else Svc(sync, 1)", "Svc(None, None) if q else [sync]")),
         # Not proven, or async.
         *(
