@@ -235,6 +235,7 @@ async def test_every_lifespan_is_stopped_when_one_fails() -> None:
 async def test_a_lifespan_that_crashed_fails_the_next_client(bind: Bind) -> None:
     """A lifespan that ended after its startup is not running: the crash comes out once, and then it starts anew."""
     events: list[str] = []
+    tasks: list[asyncio.Task[object] | None] = []
     crash = asyncio.Event()
 
     @asynccontextmanager
@@ -244,6 +245,7 @@ async def test_a_lifespan_that_crashed_fails_the_next_client(bind: Bind) -> None
             raise ValueError(FAILURE)
 
         events.append(STARTUP)
+        tasks.append(asyncio.current_task())
         async with anyio.create_task_group() as group:
             group.start_soon(fail_when_told)
             yield
@@ -252,7 +254,7 @@ async def test_a_lifespan_that_crashed_fails_the_next_client(bind: Bind) -> None
     app = FastAPI(lifespan=lifespan)
     async with bind(app):
         crash.set()
-        await asyncio.sleep(0.01)
+        await asyncio.wait(tasks)
 
     with pytest.raises(ExceptionGroup) as raised:
         async with bind(app):
@@ -268,6 +270,7 @@ async def test_a_lifespan_that_crashed_fails_the_next_client(bind: Bind) -> None
 async def test_a_lifespan_that_ended_by_itself_starts_anew(bind: Bind) -> None:
     """A lifespan that swallows its crash has ended all the same, and the next client needs a running one."""
     events: list[str] = []
+    tasks: list[asyncio.Task[object] | None] = []
     crash = asyncio.Event()
 
     @asynccontextmanager
@@ -277,6 +280,7 @@ async def test_a_lifespan_that_ended_by_itself_starts_anew(bind: Bind) -> None:
             raise ValueError(FAILURE)
 
         events.append(STARTUP)
+        tasks.append(asyncio.current_task())
         with suppress(ExceptionGroup):
             async with anyio.create_task_group() as group:
                 group.start_soon(fail_when_told)
@@ -286,7 +290,7 @@ async def test_a_lifespan_that_ended_by_itself_starts_anew(bind: Bind) -> None:
     app = FastAPI(lifespan=lifespan)
     async with bind(app):
         crash.set()
-        await asyncio.sleep(0.01)
+        await asyncio.wait(tasks)
     crash.clear()
 
     async with bind(app):
