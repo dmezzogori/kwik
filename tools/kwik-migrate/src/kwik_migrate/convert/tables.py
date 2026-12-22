@@ -161,7 +161,8 @@ class Tables:
         """Return the first place where it goes to code that is not in sight, but for the functions ``without``."""
         modules = self._modules_with(name) - self._walked
         self._walked |= modules
-        _Uses(self, self._gone).read(modules)
+        if modules:
+            _Uses(self, self._gone).read(modules)
         found = [gone for holder, gone in self._gone.get(name, {}).items() if holder not in without]
         return min(found, key=self._place, default=None)
 

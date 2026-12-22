@@ -147,6 +147,11 @@ class SymbolIndex(Inference):
         infos = (self.function_of.values(), self.classes.values(), *self.redefinitions.values())
         return {info.node: info for found in infos for info in found}
 
+    @cached_property
+    def method_names(self) -> frozenset[str]:
+        """The names of all methods of the classes of the project."""
+        return frozenset(info.node.name.value for info in self.function_of.values() if info.class_name is not None)
+
     def span_of(self, module: str, node: libcst.CSTNode) -> Span:
         """Return where a node of an indexed module is."""
         return self._span(node, self.index.modules[module].wrapper.resolve(PositionProvider))

@@ -57,13 +57,16 @@ def run_by(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> tuple[libcs
     """
     Return the arguments of a call that are coroutines which it runs, or many of them.
 
-    A method counts by its name, as in ``group.create_task(load())``, unless it is one of the project.
+    A method counts by its name, as in ``group.create_task(load())``, unless it is one of the project. It may be one
+    when nothing says what the object is, and a class of the project has a method of that name.
     """
     func, name = call.func, symbols.resolve(call.func, scope)
     if name not in names.COROUTINE_CONSUMERS:
         if not isinstance(func, libcst.Attribute) or func.attr.value not in names.COROUTINE_CONSUMER_METHODS:
             return ()
-        if symbols.definitions_behind(func, scope) or symbols.type_of(func.value, scope) in symbols.classes:
+        cls = symbols.type_of(func.value, scope)
+        is_own = cls in symbols.classes or (cls is None and func.attr.value in symbols.method_names)
+        if is_own or symbols.definitions_behind(func, scope):
             return ()
     first = call.args if name == names.GATHER else call.args[:1]
     others = names.COROUTINE_ARGUMENTS

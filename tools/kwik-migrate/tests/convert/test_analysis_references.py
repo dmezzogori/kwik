@@ -750,6 +750,19 @@ def test_many_functions_in_tables(tmp_path: Path, tables: int) -> None:
     assert codes(a) == ["CV022"] * tables
 
 
+def test_many_objects_and_reads_of_unknown_ones(tmp_path: Path) -> None:
+    """The functions of the project are listed once, and not for each object with one."""
+    source = "class Spec:\n    def __init__(self, handler): self.handler = handler\nSPECS = []\n"
+    source += "".join(LOAD.replace("load", f"load{n}") + f"SPECS.append(Spec(load{n}))\n" for n in range(2 * MANY))
+    source += "".join(f"async def run{n}(x, s):\n    await x.handler(s)\n" for n in range(2 * MANY))
+    symbols = project(tmp_path, {"src/app/m.py": HEADER + source, "pyproject.toml": ""})
+    roots = roots_of(tmp_path, symbols)
+    start = time.process_time()
+    a = analyse(symbols, roots, Config.load(tmp_path), symbols.manifest)
+    assert time.process_time() - start < SECONDS
+    assert codes(a) == ["CV011"] * 2 * MANY
+
+
 # -- given to a function of the project ------------------------------------------------------------------------
 
 

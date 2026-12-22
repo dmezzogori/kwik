@@ -16,6 +16,7 @@ from kwik_migrate.convert.config import Config
 from .conftest import analyse_, check_invariants, project, roots_of
 from .snippets import (
     HEADER,
+    KWIK,
     ROUTE,
     assert_nothing_left,
     awaited,
@@ -368,20 +369,76 @@ def test_a_method_that_has_the_name_of_one_that_runs_a_coroutine(tmp_path: Path,
         assert_runs_as_before(a, "go")
 
 
+SERVICE = """class Service:
+    def __init__(self, repo): self.repo = repo
+    def add(self, session: Session):
+        owner = session.scalar(1)
+        self.repo.create_task(owner)
+"""
+HAS_ONE = "class Repo:\n    def create_task(self, owner):\n        return owner.name\n"
+
+
 @pytest.mark.parametrize(
     ("use", "is_awaited"),
     [
         ("tasks.create_task(owner)", False),
         ("tasks.create_task(coro=owner)", False),
+        ("tasks.start_soon(owner)", False),
         ("tasks.create_task(title='a', owner=owner)", True),
         ("tasks.create_task(made(), owner)", True),
         ("tasks.create_task(owner)\n    made(owner.name)", True),
     ],
 )
-def test_a_method_of_an_object_that_is_not_known(tmp_path: Path, use: str, *, is_awaited: bool) -> None:
-    """Its name says that it runs its first argument, unless that is read as a result."""
-    a = prepared(tmp_path, "", f"tasks = made()\n    owner = session.scalar(1)\n    {use}")
-    assert ("session.scalar(1)" in awaited(a), a.entries) == (is_awaited, ())
+@pytest.mark.parametrize("made", ["made()", "vendor.Client()"])
+def test_a_method_of_an_object_that_is_not_known(tmp_path: Path, use: str, made: str, *, is_awaited: bool) -> None:
+    """
+    Its name says that it may run its first argument, unless that is read as a result.
+
+    What a session gave was a result before the conversion, so this one is not certain.
+    """
+    a = prepared(tmp_path, "import vendor\n", f"tasks = {made}\n    owner = session.scalar(1)\n    {use}")
+    assert ("session.scalar(1)" in awaited(a), codes(a)) == (is_awaited, [] if is_awaited else ["CV011"])
+    if not is_awaited:
+        assert (
+            "calls the coroutine `AsyncSession.scalar` without awaiting it: it goes to `tasks." in a.entries[0].message
+        )
+
+
+def test_a_result_of_kwik_that_a_method_with_such_a_name_gets(tmp_path: Path) -> None:
+    """It is the same for a coroutine of kwik, also in the second run; one that was a coroutine before is run."""
+    body = f"owner = {KWIK}\n    made().create_task(owner)\n    made().create_task(notify(1))"
+    a = source_analysis(tmp_path / "one", f"{START}{ROUTE}{body}\n")
+    assert (names(a), blocked(a)) == ({"route"}, [(KWIK, "CV011")])
+    assert list(a.run_sites.values()) == ["app.m.notify"]
+    again = analyse_(copy_converted(a, tmp_path / "two"))
+    assert [entry.message for entry in again.entries] == [entry.message for entry in a.entries]
+
+
+@pytest.mark.parametrize(
+    "service",
+    [
+        f"{SERVICE}{ROUTE}Service(Repo()).add(session)\n",
+        f"def run(repo, session: Session):\n    repo.create_task(session.scalar(1))\n{ROUTE}run(made(), session)\n",
+        f"{ROUTE}repo = made()\n    repo.create_task(owner=1, coro=session.scalar(1))\n",
+    ],
+)
+def test_a_method_of_the_project_whose_object_is_not_known(tmp_path: Path, service: str) -> None:
+    """When a class of the project has a method of that name, it is no more likely to be that of a library."""
+    a = source_analysis(tmp_path, HAS_ONE + service)
+    assert ("session.scalar(1)" in awaited(a), a.entries, a.run_sites) == (True, (), {})
+
+
+@pytest.mark.parametrize(
+    ("tasks", "code"),
+    [("made()", "CV011"), ("Client()", None), ("asyncio", None)],
+)
+def test_a_coroutine_that_a_method_of_the_project_may_get(tmp_path: Path, tasks: str, code: str | None) -> None:
+    """There, a coroutine has its question, but for an object whose class is known."""
+    helpers = f"{HAS_ONE}from vendor import Client\ndef tasks_of(x) -> Client: ...\n"
+    tasks = "tasks_of(1)" if tasks == "Client()" else tasks
+    a = prepared(tmp_path, helpers, f"tasks = {tasks}\n    tasks.create_task(notify(1))")
+    assert codes(a) == ([] if code is None else [code])
+    assert ("notify(1)" in {text_at(a, site) for site in a.run_sites}) == (code is None)
 
 
 @pytest.mark.parametrize(

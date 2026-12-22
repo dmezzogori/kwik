@@ -34,7 +34,7 @@ from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.sync_objects import value_behind
 from kwik_migrate.convert.tasks import Surroundings, classify_tasks, find_tasks
 from kwik_migrate.convert.untyped import SyncReader, UntypedReader, given_to_wrapper
-from kwik_migrate.convert.uses import CallSite, find_uses, given_to
+from kwik_migrate.convert.uses import AWAITED_LATER, CallSite, find_uses, given_to
 from kwik_migrate.convert.values import Handed, State
 
 if TYPE_CHECKING:
@@ -402,11 +402,14 @@ class Facts:
         Tell what is to be done where a call gives a coroutine.
 
         ``run``: something in sight awaits or runs it. ``unknown``: it gave one before this run too, and nothing in
-        sight shows whether what gets it needs the result. ``converted`` has the functions that this run converts, None
-        stands for all.
+        sight shows whether what gets it needs the result. What kwik or a session gave was a result, so it is not known
+        either when only the name of a method says that it runs a coroutine. ``converted`` has the functions that this
+        run converts, None stands for all.
         """
         is_new = use.kind == "project" and use.target not in self.asynchronous
         if use.runner is not None:
+            if use.kind != "project" and use.runner not in {AWAITED_LATER, *names.COROUTINE_CONSUMERS}:
+                return "unknown"
             return "run" if not is_new or self.gives_the_same(use.target, converted) else "await"
         if use.kind != "project" or use.place != "body" or not isinstance(use.code.owner, FunctionInfo):
             return "await"
