@@ -54,6 +54,9 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.auth.store.AuthSession` | class | unchanged | Also importable as `kwik.auth.AuthSession`. |
 | `kwik.auth.store.AuthSessionStore` | class | unchanged | Every method is a coroutine; the protocol table lists them. Also importable as `kwik.auth.AuthSessionStore`. |
 | `kwik.auth.store.store_for` | function | new | The app's store instance, else one its auth_session_store_factory builds for a database session; None without either. Also importable as `kwik.auth.store_for`. |
+| `kwik.bridge.call_sync` | function | new | Awaited; runs a sync function, such as a library that calls hooks, whose code can then use session and wait. |
+| `kwik.bridge.session` | function | new | Not awaited; the sync view of the session given to call_sync. |
+| `kwik.bridge.wait` | function | new | Not awaited; runs a coroutine to its end from the sync code that call_sync runs. |
 | `kwik.core.password_policy.configure_password_policy` | function | unchanged | Also importable as `kwik.security.configure_password_policy`. |
 | `kwik.core.password_policy.password_min_length` | function | unchanged | Also importable as `kwik.security.password_min_length`. |
 | `kwik.crud.autocrud.AutoCRUD` | class | unchanged | Also importable as `kwik.crud.AutoCRUD`. |

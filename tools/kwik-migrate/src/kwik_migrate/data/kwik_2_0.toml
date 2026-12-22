@@ -304,6 +304,45 @@ blocking = false
 note = "The app's store instance, else one its auth_session_store_factory builds for a database session; None without either"
 
 [[symbol]]
+name = "kwik.bridge.call_sync"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; runs a sync function, such as a library that calls hooks, whose code can then use session and wait"
+
+[[symbol]]
+name = "kwik.bridge.session"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Not awaited; the sync view of the session given to call_sync"
+
+[[symbol]]
+name = "kwik.bridge.wait"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Not awaited; runs a coroutine to its end from the sync code that call_sync runs"
+
+[[symbol]]
 name = "kwik.core.password_policy.configure_password_policy"
 kind = "function"
 fate = "unchanged"
