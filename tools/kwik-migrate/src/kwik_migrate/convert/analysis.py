@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Protocol
 import libcst
 
 from kwik_migrate.convert import findings, names
+from kwik_migrate.convert.annotations import RETYPED, Annotations
 from kwik_migrate.convert.contexts import CALLBACK, GENERATOR, RUN_SYNC, consumer_of
 from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
 from kwik_migrate.convert.resolve import is_transparent
@@ -63,7 +64,6 @@ from kwik_migrate.convert.scopes import LOCALS
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, direct_offload
-from kwik_migrate.convert.values import State
 from kwik_migrate.convert.wrappers import calls_of
 
 if TYPE_CHECKING:
@@ -141,10 +141,9 @@ class Analysis:
     """The tests, or modules of tests, that stay sync in some place, with what they use there that becomes async."""
     retyped_functions: dict[str, tuple[str, ...]]
     """
-    The functions that are not converted and whose annotations change, because what they have is async.
+    The parameters whose annotation changes, by function, with ``return`` for what it returns or yields.
 
-    Constructors, functions that only make a session, and those that pass one on. The names are those of parameters,
-    and ``return``.
+    These are all of them, in converted functions and in the others: what is not here keeps its annotation.
     """
     retyped_attributes: dict[str, tuple[str, ...]]
     """The attributes in the body of a class that are annotated as a session or the like and hold an async one."""
@@ -218,6 +217,7 @@ def _analyse(facts: Facts) -> Analysis:
     outcome.place_fakes()
     outcome.place_entry_points()
     blocked, entries = outcome.findings()
+    annotations = outcome.annotations()
     return Analysis(
         to_async=outcome.converted,
         forced=facts.forced,
@@ -230,8 +230,8 @@ def _analyse(facts: Facts) -> Analysis:
         maker_calls=outcome.factories(of_maker=True),
         split_needed=dict(sorted(outcome.split.items())),
         sync_tests=outcome.sync_tests(),
-        retyped_functions=outcome.retyped_functions(),
-        retyped_attributes=outcome.retyped_attributes(),
+        retyped_functions=annotations.functions(),
+        retyped_attributes=annotations.attributes(),
         sync_only=facts.sync_only,
         pinned=dict(sorted(facts.pinned.items())),
         in_event_loop=outcome.final.running - facts.pinned.keys(),
@@ -251,8 +251,6 @@ def _in_order(sites: Mapping[CallSite, str]) -> dict[CallSite, str]:
 
 
 Key = tuple[str, object]
-RETYPED = frozenset({names.SESSION, names.SESSIONMAKER, names.ENGINE, names.CONNECTION})
-"""The classes whose annotations change when the object becomes async."""
 
 
 class _Outcome:
@@ -986,42 +984,15 @@ class _Outcome:
 
     # -- annotations -------------------------------------------------------------------------------------------
 
-    def retyped_functions(self) -> dict[str, tuple[str, ...]]:
-        """Return the functions that are not converted and have an async object, with the annotations that name it."""
-        facts, symbols = self.facts, self.facts.symbols
-        found: dict[str, set[str]] = {}
-        in_loop = self.final.running - facts.pinned.keys() - self.converted - facts.asynchronous
-        for name in in_loop:
-            for parameter in symbols.functions[name].parameters:
-                if parameter.annotation in RETYPED:
-                    found.setdefault(name, set()).add(parameter.name)
-        for site in facts.makers & self.rewritten:
-            owner = facts.uses.factories[site].code.owner
-            if isinstance(owner, FunctionInfo) and owner.name not in self.converted and owner.node.returns is not None:
-                found.setdefault(owner.name, set()).add("return")
-        return {name: tuple(sorted(own)) for name, own in sorted(found.items()) if name not in facts.asynchronous}
-
-    def retyped_attributes(self) -> dict[str, tuple[str, ...]]:
-        """Return the annotated attributes that hold an async object, for the classes that code in the loop uses."""
-        facts, symbols = self.facts, self.facts.symbols
-        in_loop = [symbols.functions[name] for name in self.final.running - facts.pinned.keys()]
-        used = {
-            cls for info in in_loop for cls in (info.class_name, *info.local_types.values()) if cls in symbols.classes
-        }
-        used |= {base for cls in used for base in symbols.order_behind(cls or "") if base in symbols.classes}
-        found = {}
-        for cls in sorted(filter(None, used)):
-            info = symbols.classes[cls]
-            attributes = [name for name, type_ in info.annotations.items() if type_ in RETYPED]
-            kept = tuple(name for name in sorted(attributes) if not self._holds_sync(cls, name))
-            if kept:
-                found[cls] = kept
-        return found
-
-    def _holds_sync(self, cls: str, attribute: str) -> bool:
-        """Tell whether an attribute of the objects of a class is, or may be, given a sync session."""
-        value = self.facts.symbols.origins.attribute(cls, attribute)
-        return value.state != State.ASYNC or not self.facts.uses.sites_of(value).isdisjoint(self.final.failed)
+    def annotations(self) -> Annotations:
+        """Return what finds the annotations that change."""
+        return Annotations(
+            self.facts,
+            running=self.final.running,
+            converted=self.converted,
+            rewritten=self.rewritten,
+            reported={blocked.holder for blocked, _ in self.blocked.values()},
+        )
 
 
 def _takes_session(info: FunctionInfo) -> bool:

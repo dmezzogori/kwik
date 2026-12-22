@@ -191,6 +191,10 @@ class Origins:
         """Return what is known of the value of ``expression`` when a call has ``given`` the function these values."""
         return self._value(expression, scope, given)
 
+    def result(self, function: RawFunction) -> Value:
+        """Return what is known of the values a function returns, or of the items it yields, whoever calls it."""
+        return self._result(function, ())
+
     def attribute(self, cls: str, name: str) -> Value:
         """Return what is known of an attribute of an object that is known to be a ``cls``."""
         type_ = self._followed(self._symbols.attribute_type(cls, name))

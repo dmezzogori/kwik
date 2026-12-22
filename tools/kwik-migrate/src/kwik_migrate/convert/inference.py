@@ -380,6 +380,15 @@ class Inference:
         """Return the class an annotation names."""
         return self._annotated(annotation, scope) or None
 
+    def annotated_result(self, function: RawFunction) -> str | None:
+        """Return the class in the return annotation of a function, or in the iterator that a generator gives."""
+        if function.node.returns is None:
+            return None
+        annotation = function.node.returns.annotation
+        if function.is_generator:
+            return self._yielded(annotation, function, ITEM_TYPES) or None
+        return self._annotated(annotation, function.outer) or None
+
     def attribute_type(self, cls: str, name: str) -> str | None:
         """Return the class of the attribute ``name`` of the instances of ``cls``."""
         return self._attribute_type(cls, name) or None

@@ -1350,26 +1350,83 @@ def source_line(analysis: Analysis, text: str) -> int:
 # -- what else the rewrite needs -------------------------------------------------------------------------------
 
 
-def test_annotations_outside_converted_functions(tmp_path: Path) -> None:
-    """Functions that only hold or pass on an async session are not converted, but their annotations change."""
+def test_the_annotations_that_change(tmp_path: Path) -> None:
+    """Each parameter, result and attribute that has an async object, whether or not the function is converted."""
     source = (
         f"{ENGINE}class Repo:\n    session: Session\n    other: int\n"
         "    def __init__(self, session: Session, name: str):\n        self.session = session\n"
-        "    def load(self):\n        return self.session.scalar(1)\n"
+        "    def load(self, more: Session | None = None):\n        return self.session.scalar(1)\n"
         "class Archive:\n    session: Session\n    def __init__(self):\n        self.session = Session(eng)\n"
         "def new() -> Session:\n    return Local()\n"
+        "def old() -> Session:\n    return Session(eng)\n"
         "def make_repo(session: Session = Depends(new)) -> Repo:\n    return Repo(session, '')\n"
         "def idle(session: Session): ...\n"
-        "@router.get('/')\ndef route(repo: Repo = Depends(make_repo)):\n    Archive()\n    return repo.load()\n"
+        "@router.get('/')\ndef route(repo: Repo = Depends(make_repo)):\n"
+        "    Archive()\n    old()\n    return repo.load()\n"
     )
     a = source_analysis(tmp_path, source)
     assert names(a) == {"Repo.load", "route"}
     assert a.retyped_functions == {
         "app.m.Repo.__init__": ("session",),
+        "app.m.Repo.load": ("more",),
         "app.m.make_repo": ("session",),
         "app.m.new": ("return",),
     }
     assert a.retyped_attributes == {"app.m.Repo": ("session",)}
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # One function with a session of either kind.
+        (
+            (
+                "def new() -> Iterator[Session]:\n    s = Local()\n    yield s\n    s.close()\n"
+                "def old() -> Iterator[Session]:\n    yield Session(eng)\n@router.get('/')\n"
+                "def route(a: Annotated[Session, Depends(new)], b: Session = Depends(old)):\n"
+                "    a.flush()\n    b.flush()\n"
+            ),
+            {"new": ("return",), "route": ("a",)},
+        ),
+        ("async def f(s: Session, maker: sessionmaker):\n    s.flush()\n", {"f": ("maker", "s")}),
+        (
+            "def new():\n    return engine\n@router.get('/')\ndef route(e: Engine = Depends(new)):\n    e.dispose()\n",
+            {"route": ("e",)},
+        ),
+        ("def get() -> Engine:\n    return engine\ndef old() -> Engine:\n    return eng\n", {"get": ("return",)}),
+        # What keeps it as it is is not known, or is reported.
+        (
+            "def check(e: Engine):\n    with e.connect() as c:\n        c.execute(1)\nROUTE check(engine)\n",
+            {"route": ("session",)},
+        ),
+        (
+            "def make(e: Engine):\n    def inner():\n        e.dispose()\n    inner()\nROUTE make(engine)\n",
+            {"route": ("session",)},
+        ),
+        ("def both(s: Session):\n    s.flush()\nROUTE both(session), both(Session(eng))\n", {"route": ("session",)}),
+        (
+            (
+                "class K:\n    s: Session\n    def __init__(self, s: Session):\n        self.s = s\n"
+                "ROUTE K(session), K(Session(eng))\n"
+            ),
+            {"route": ("session",)},
+        ),
+        ("def up(c: sqlalchemy.Connection, s: Session): ...\nROUTE up(made(), session)\n", {"route": ("session",)}),
+    ],
+)
+def test_the_origin_of_each_parameter_decides(
+    tmp_path: Path, source: str, expected: dict[str, tuple[str, ...]]
+) -> None:
+    """One that is sync for certain, or not proven to be async, keeps its annotation, and so does what is reported."""
+    imports = (
+        "from collections.abc import Iterator\nfrom typing import Annotated\nfrom sqlalchemy import Engine\n"
+        "from sqlalchemy.orm import sessionmaker\n"
+    )
+    used = f"{ENGINE}async def start():\n    create_session(engine).flush()\n    Local().flush()\n"
+    source = source.replace("ROUTE ", f"{ROUTE}session.flush()\n    ")
+    a = source_analysis(tmp_path, f"{imports}{used}{source}")
+    assert {name.removeprefix("app.m."): found for name, found in a.retyped_functions.items()} == expected
+    assert a.retyped_attributes == {}
 
 
 # -- conditions that only some tests would notice ----------------------------------------------------------------
