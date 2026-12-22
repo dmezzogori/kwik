@@ -423,7 +423,7 @@ def sibling_session(session: KwikAsyncSession) -> AbstractAsyncContextManager[Kw
     connection that `session.connection()` returned before, and other sessions that the test itself takes from the
     application.
 
-    Before a request, `other` may have no changes that are not flushed, and after it the objects `other` holds are read
-    again, both like `session`.
+    Before a request, `other` may have no changes that are not flushed; while the request runs, only its own code can
+    use `other`; and after it the objects `other` holds are read again. All of this is as for `session`.
     """
     return _SiblingBlock(session)

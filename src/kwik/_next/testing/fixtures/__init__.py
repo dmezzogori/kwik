@@ -39,6 +39,14 @@ is in a transaction, the test fails at once when it sends a request or uses `ses
 | `task_runner` | function | Puts the transactions of every `AsyncRunner` on the test's connection. |
 | `client.sibling` | method | `client.sibling(client_address=...)`: a second client of the same application and test, \
 with another peer address. |
+
+Three rules concern the time while a request runs:
+
+- Only the code of the request uses `session` or a sibling of it then; any other use fails the test at once.
+- A relationship that an endpoint reads without its loader option raises as in production, also when the test has it
+  loaded.
+- A session that the application opens besides that of the request shares its transaction: what it commits is lost when
+  the request is rolled back, and it must end before the session of the request commits.
 """
 
 from __future__ import annotations

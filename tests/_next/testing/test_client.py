@@ -22,6 +22,7 @@ from kwik._next.testing import IdentityAwareTestClient
 from kwik._next.testing.client import CLIENT_ADDRESS, KwikClient
 from kwik.database import after_commit
 from kwik.models import Role
+from kwik.runner import AsyncRunner
 from tests._next.testing.role_app import (
     ACT_PATH,
     ASLEEP_PATH,
@@ -39,6 +40,7 @@ from tests._next.testing.role_app import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator
+    from contextlib import AbstractAsyncContextManager
 
     from fastapi import BackgroundTasks, Request, Response
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -55,6 +57,7 @@ NEW = "kwik-test-client-new"
 ADDED = "kwik-test-client-added"
 UNFLUSHED = "not flushed"
 OVERLAPPING = "concurrent_client"
+STILL_RUNNING = "is still running"
 CALLBACK_FAILURE = "the callback failed"
 LONG_ENOUGH_SECONDS = 60
 # A refusal comes at once; past this many seconds a request was sent that should have been refused.
@@ -510,18 +513,25 @@ class TestOverlappingRequests:
     async def test_a_second_request_is_refused_while_one_runs(
         self, client: KwikClient, session: KwikAsyncSession, role: Role, regular_user: User
     ) -> None:
-        """Also from a sibling and as a user; the first one is not disturbed, and those before and after it are sent."""
+        """
+        Also from a sibling, from another client of the session and as a user.
+
+        The first one is not disturbed, and those before and after it are sent.
+        """
         await client.get(HEALTH_PATH)
         reached = asyncio.Event()
         client.app.state.reached = reached.set
         client.app.state.release = asyncio.Event()
         sibling = client.sibling(client_address=OTHER_ADDRESS)
+        other = KwikClient(client.app)
+        other._bind(session)
         running = asyncio.create_task(client.put(f"{HELD_PATH}/{role.id}", params={"name": NEW}))
         await reached.wait()
 
         for send in (
             lambda: client.get(HEALTH_PATH),
             lambda: sibling.get(HEALTH_PATH),
+            lambda: other.get(HEALTH_PATH),
             lambda: IdentityAwareTestClient(client).get_as(regular_user, CALLER_PATH),
         ):
             with pytest.raises(pytest.fail.Exception, match=rf"(?s)PUT {HELD_PATH}.*{OVERLAPPING}"):
@@ -685,6 +695,64 @@ class TestOverlappingRequests:
             responses = await asyncio.wait_for(requests, REFUSED_WITHIN_SECONDS)
 
         assert [response.status_code for response in responses] == [HTTPStatus.OK] * 2
+
+
+@pytest.fixture
+def uses(
+    session: KwikAsyncSession,
+    sibling_session: AbstractAsyncContextManager[KwikAsyncSession],
+    task_runner: None,  # noqa: ARG001 - puts the runner's transactions on the connection
+) -> list[Callable[[], Awaitable[int]]]:
+    """Return what uses the connection of the test: its session, a sibling, and a task."""
+    runner = AsyncRunner(pytest.fail)
+
+    async def count_in_sibling() -> int:
+        async with sibling_session as sibling:
+            return await count_roles(sibling, NEW)
+
+    async def count_in_task() -> int:
+        async with runner.transaction() as task_session:
+            return await count_roles(task_session, NEW)
+
+    return [lambda: count_roles(session, NEW), count_in_sibling, count_in_task]
+
+
+class TestTheConnectionDuringARequest:
+    """While a request runs, the connection of the test is for the code of that request."""
+
+    @pytest.mark.parametrize("use", range(3))
+    async def test_code_outside_the_request_is_refused(
+        self, client: KwikClient, role: Role, uses: list[Callable[[], Awaitable[int]]], use: int
+    ) -> None:
+        """Also when the request is in no transaction; it is not disturbed."""
+        reached = asyncio.Event()
+        client.app.state.reached = reached.set
+        client.app.state.release = asyncio.Event()
+        running = asyncio.create_task(client.put(f"{HELD_PATH}/{role.id}", params={"name": NEW}))
+        await reached.wait()
+
+        with pytest.raises(pytest.fail.Exception, match=rf"PUT {HELD_PATH}/{role.id} {STILL_RUNNING}"):
+            await uses[use]()
+
+        client.app.state.release.set()
+        assert (await running).status_code == HTTPStatus.OK
+        assert role.name == NEW
+
+    @pytest.mark.parametrize("use", range(3))
+    async def test_the_code_of_the_request_is_let_through(
+        self, client: KwikClient, role: Role, uses: list[Callable[[], Awaitable[int]]], use: int
+    ) -> None:
+        """So an application that is given the test's session works, also in the tasks that its endpoints start."""
+        counts: list[int] = []
+
+        async def act(_background: BackgroundTasks) -> None:
+            await client.put(f"{ROLES_PATH}/{role.id}", params={"name": NEW})
+            counts.append(await asyncio.create_task(uses[use]()))
+
+        client.app.state.act = act
+        await client.post(ACT_PATH)
+
+        assert counts == [ONE_ROLE]
 
 
 class TestSibling:

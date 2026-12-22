@@ -20,8 +20,6 @@ from __future__ import annotations
 
 import inspect
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from contextvars import ContextVar
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -33,7 +31,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from kwik._next.auth import open_session, store_for
 from kwik._next.security import create_token
 from kwik._next.testing.refresh import refresh_held_objects
-from kwik._next.testing.siblings import siblings_of
+from kwik._next.testing.siblings import (
+    RunningRequest,
+    current_request,
+    request_in_the_way,
+    requests_of,
+    siblings_of,
+)
 from kwik.settings import BaseKwikSettings
 
 if TYPE_CHECKING:
@@ -47,17 +51,6 @@ if TYPE_CHECKING:
 BASE_URL = "http://testserver"
 USER_AGENT = "testclient"
 CLIENT_ADDRESS = ("testclient", 50000)
-
-
-@dataclass(eq=False)
-class _Request:
-    """A request that is running, compared by identity."""
-
-    description: str
-
-
-# The request that this code runs in, also in the tasks it starts, which may outlast the request.
-_current_request: ContextVar[_Request | None] = ContextVar("kwik_current_request", default=None)
 
 
 class KwikClient(httpx2.AsyncClient):
@@ -80,9 +73,10 @@ class KwikClient(httpx2.AsyncClient):
       When it fails then, the held objects are expired, the first exception comes out, and the other one is a note on
       it.
     - A second request while one is running fails the test, also from a `sibling`: both would use the one connection.
-      One that is made inside the running request, by an endpoint, a background task or a callback of `after_request`,
-      is a part of that, and is sent without these steps. Two of those cannot overlap either, and each must have ended
-      when the request around it ends.
+      So does code outside the request that uses it through the test's session, a sibling session or ``task_runner``.
+      A request that is made inside the running one, by an endpoint, a background task or a callback of
+      `after_request`, is a part of that, and is sent without these steps. Two of those cannot overlap either, and each
+      must have ended when the request around it ends.
 
     A cancellation that hits the application while a statement runs closes the connection. The test's session cannot be
     used after that, and the objects it holds cannot be read. The server may go on with the statement, and keep the
@@ -123,9 +117,6 @@ class KwikClient(httpx2.AsyncClient):
         self._before_request: list[Callable[[httpx2.Request], object]] = []
         self._after_response: list[Callable[[httpx2.Response], object]] = []
         self._after_request: list[Callable[[AsyncSession], Awaitable[None]]] = []
-        # The request that is running and those made inside it, the innermost last. Like the lists above it is shared
-        # with the siblings.
-        self._running: list[_Request] = []
         kwargs.setdefault("base_url", BASE_URL)
         kwargs.setdefault("follow_redirects", True)
         kwargs.setdefault(
@@ -184,7 +175,6 @@ class KwikClient(httpx2.AsyncClient):
         sibling._before_request = self._before_request
         sibling._after_response = self._after_response
         sibling._after_request = self._after_request
-        sibling._running = self._running
         return sibling
 
     def _bind(self, session: AsyncSession) -> None:
@@ -225,28 +215,29 @@ class KwikClient(httpx2.AsyncClient):
     @contextmanager
     def _only_request(self, description: str) -> Generator[bool, None, None]:
         """
-        Count as a request of this client and its siblings that runs, or fail the test when it would overlap another.
+        Count as a request of the test's session that runs, or fail the test when it would overlap another one.
 
         It overlaps when one is running, unless the code runs in the innermost of those. Yields whether it does.
         """
         if self._session is None:
             yield False
             return
-        inside = bool(self._running) and self._running[-1] is _current_request.get()
-        if self._running and not inside:
+        overlapped = request_in_the_way(self._session)
+        if overlapped is not None:
             pytest.fail(
-                f"{description} overlaps with {self._running[-1].description}, which is still running: the requests of "
-                "a test share one connection. Await one before the next, or test concurrency with the "
-                "concurrent_client fixture"
+                f"{description} overlaps with {overlapped.description}, which is still running: the requests of a test "
+                "share one connection. Await one before the next, or test concurrency with the concurrent_client "
+                "fixture"
             )
-        request = _Request(description)
-        self._running.append(request)
-        token = _current_request.set(request)
+        running = requests_of(self._session)
+        request = RunningRequest(description)
+        running.append(request)
+        token = current_request.set(request)
         try:
-            yield inside
+            yield len(running) > 1
         finally:
-            self._running.remove(request)
-            _current_request.reset(token)
+            running.remove(request)
+            current_request.reset(token)
 
     async def send(
         self,

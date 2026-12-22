@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from kwik._next.testing.fixtures.transactions import joined_session_factory
+from kwik._next.testing.siblings import guard_joined
 from kwik.runner import _override_transactions
 
 if TYPE_CHECKING:
@@ -36,9 +37,19 @@ def task_runner(session: KwikAsyncSession) -> Generator[None, None, None]:
 
     - Blocks that overlap in several tasks, as under ``asyncio.gather``, fail: their savepoints get in each other's way.
     - A block inside another one sees the rows that the outer one has not committed yet.
+    - A block fails the test when it uses the connection while a sibling session is in a transaction, or while a
+      request runs that it is not part of. The reverse is not checked: what a request commits while a block is open is
+      discarded when the block is rolled back.
     - A statement that is cancelled takes the connection with it, and `session` cannot be used afterwards.
     - A thread that the test starts without its context, as ``threading.Thread`` does, does not see the fixture. There
       `transaction` raises ``RuntimeError``, since it would commit for real.
     """
-    with _override_transactions(joined_session_factory(session, needed_by="task_runner")):
+    make_session = joined_session_factory(session, needed_by="task_runner")
+
+    def make_guarded_session() -> KwikAsyncSession:
+        task_session = make_session()
+        guard_joined(session, task_session)
+        return task_session
+
+    with _override_transactions(make_guarded_session):
         yield

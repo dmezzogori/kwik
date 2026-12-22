@@ -9,10 +9,12 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, OperationalError
 
-from kwik._next.testing.fixtures.transactions import rolled_back_session
+from kwik._next.testing.fixtures.transactions import joined_session, rolled_back_session
 from kwik.models import Permission
 
 if TYPE_CHECKING:
+    from contextlib import AbstractAsyncContextManager
+
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
     from kwik.models import User
@@ -143,4 +145,25 @@ class TestRolledBackSession:
                     await younger.commit()
 
         assert not session.in_transaction()
+        assert not await _exists_outside(engine, name)
+
+    async def test_the_block_ends_while_a_sibling_is_in_a_transaction(
+        self, engine: AsyncEngine, admin_user: User
+    ) -> None:
+        """What fails the test is the only error: after the rollback of everything the sibling has nothing to lose."""
+        name = _unique_name()
+
+        async def fail_with_an_open_sibling(sibling_block: list[AbstractAsyncContextManager[AsyncSession]]) -> None:
+            async with rolled_back_session(engine) as session:
+                session.add(_permission(admin_user, name))
+                await session.flush()
+                sibling_block.append(joined_session(session))
+                assert await _exists(await sibling_block[0].__aenter__(), name)
+                raise ZeroDivisionError
+
+        opened: list[AbstractAsyncContextManager[AsyncSession]] = []
+        with pytest.raises(ZeroDivisionError):
+            await fail_with_an_open_sibling(opened)
+
+        await opened[0].__aexit__(None, None, None)
         assert not await _exists_outside(engine, name)

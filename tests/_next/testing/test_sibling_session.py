@@ -18,6 +18,7 @@ from sqlalchemy.orm.exc import DetachedInstanceError
 from kwik._next.testing import IdentityAwareTestClient, KwikClient
 from kwik._next.testing.fixtures.transactions import bind_app_sessions, joined_session, rolled_back_session
 from kwik.models import Role
+from kwik.runner import AsyncRunner
 from tests._next.testing.role_app import CALLER_PATH, HEALTH_PATH, HEALTHY, ROLES_PATH, count_roles
 
 if TYPE_CHECKING:
@@ -253,6 +254,28 @@ class TestTheSessionOfTheTest:
 
         await session.refresh(held)
         assert (held.name, held.is_active) == (NEW, False)
+
+
+@pytest.mark.usefixtures("task_runner")
+async def test_a_task_is_refused_while_the_sibling_is_in_a_transaction(
+    session: KwikAsyncSession, sibling_session: Sibling, role: Role
+) -> None:
+    """What it commits would be discarded with the sibling's transaction; after that one it is kept."""
+    runner = AsyncRunner(pytest.fail)
+
+    async def add_a_role() -> None:
+        async with runner.transaction() as task_session:
+            task_session.add(another(role))
+
+    async with sibling_session as sibling:
+        await read(sibling, role)
+        with pytest.raises(pytest.fail.Exception, match=IN_TRANSACTION):
+            await add_a_role()
+
+        await sibling.rollback()
+        await add_a_role()
+
+    assert await count_roles(session, ADDED) == ONE_ROLE
 
 
 async def test_a_second_entry_states_the_rule(sibling_session: Sibling) -> None:

@@ -7,7 +7,8 @@ each is a savepoint. From that follow the rules:
 1. What the test adds or changes must be flushed before a request.
 2. After a request the columns of the objects the test holds are current. A relationship the test had loaded must be
    loaded again, what the application created is read with a query, and an object whose row is gone raises when read.
-3. The test's session is not used while a request runs.
+3. While a request runs, only the code of that request uses the connection: the test's session and its sibling fail at
+   the line that would use it.
 4. ``await session.rollback()`` also discards what the requests before it committed, unless the test committed before
    them.
 5. A loader option that an endpoint forgot fails in a test as in production.
@@ -66,6 +67,7 @@ NO_ROLE = 0
 ONE_ROLE = 1
 UNFLUSHED = "not flushed"
 NOT_LOADED = "'Role.permissions' is not available due to lazy='raise'"
+STILL_RUNNING = r"PUT {path} is still running.*await the request first"
 # How PostgreSQL refuses to end a savepoint that went away with an older one.
 SAVEPOINT_IS_GONE = (
     r"(?s)InvalidSavepointSpecification\) savepoint \"(sa_savepoint_\d+)\" does not exist.*RELEASE SAVEPOINT \1\]"
@@ -243,37 +245,38 @@ class TestRule2:
         assert await session.get(Role, role.id) is None
 
 
-@pytest.mark.filterwarnings(IGNORE_WARNING)
 class TestRule3:
-    """A session that is used while a request runs ends the savepoint of the other one with its own."""
+    """A session that is used while a request runs would end the savepoint of the other one with its own."""
 
-    async def test_a_commit_during_a_request_fails_the_request(
+    async def test_a_write_during_a_request_is_refused(
         self, client: KwikClient, session: KwikAsyncSession, role: Role
     ) -> None:
-        """The transaction of the test is the older one: its end takes that of the request away."""
+        """The transaction of the test is the older one, and its end would take that of the request away."""
         request = await start_renaming(client, role)
 
         session.add(another_role(role))
-        await session.commit()
-
-        client.app.state.release.set()
-        with pytest.raises(OperationalError, match=SAVEPOINT_IS_GONE):
-            await request
-
-    async def test_a_transaction_begun_during_a_request_ends_with_it(
-        self, client: KwikClient, session: KwikAsyncSession, role: Role
-    ) -> None:
-        """The transaction of the request is the older one: the request succeeds, and the test fails later."""
-        await session.commit()
-        request = await start_renaming(client, role)
-
-        session.add(another_role(role))
-        await session.flush()
+        with pytest.raises(pytest.fail.Exception, match=STILL_RUNNING.format(path=f"{OWN_PATH}/roles/{role.id}")):
+            await session.commit()
 
         client.app.state.release.set()
         assert (await request).status_code == HTTPStatus.OK
-        with pytest.raises(OperationalError, match=SAVEPOINT_IS_GONE):
-            await session.commit()
+        await session.commit()
+        assert await count_roles(session, OTHER_NAME) == ONE_ROLE
+
+    async def test_a_read_during_a_request_is_refused(
+        self, client: KwikClient, session: KwikAsyncSession, role: Role
+    ) -> None:
+        """The transaction of the request is the older one, and its end would take the one of the read away."""
+        await session.commit()
+        request = await start_renaming(client, role)
+
+        with pytest.raises(pytest.fail.Exception, match=STILL_RUNNING.format(path=f"{OWN_PATH}/roles/{role.id}")):
+            await count_roles(session, NEW_NAME)
+
+        client.app.state.release.set()
+        assert (await request).status_code == HTTPStatus.OK
+        assert await count_roles(session, NEW_NAME) == ONE_ROLE
+        await session.commit()
 
     async def test_the_same_write_after_the_request_is_kept(
         self, client: KwikClient, session: KwikAsyncSession, role: Role
