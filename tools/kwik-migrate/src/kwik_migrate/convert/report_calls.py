@@ -88,7 +88,7 @@ certain that the code stays sync. A state that a variable holds has one entry, h
 - a method that is called on its class with the object as an argument, and one whose decorator changes its parameters;
 - ``object_session`` that is given to another function, as in ``map(object_session, books)``, and the state of an
   object in ``obj._sa_instance_state``;
-- the methods of a transaction that is held in a variable, as ``commit`` of ``session.begin()``.
+- what a ``with`` enters, as in ``with x.begun()`` around the transaction that a method of the project returns.
 """
 
 from __future__ import annotations

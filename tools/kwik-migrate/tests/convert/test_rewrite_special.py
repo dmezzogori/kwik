@@ -551,16 +551,6 @@ RETURNS = ("CV032", "return s.begin()")
         ("return s.begin()", "begun(session).rollback()", [RETURNS]),
         ("return s.begin()", "session.flush()", []),
         ("yield s.begin()", "begun(session)", []),
-        (
-            "return s.begin()",
-            "async with begun(session):\n        pass\n    with begun(session):\n        pass",
-            [RETURNS],
-        ),
-        (
-            "return s.begin() if s else s.begin_nested()",
-            "async with begun(session):\n        pass\n    with begun(session):\n        pass",
-            [("CV032", "return s.begin() if s else s.begin_nested()")],
-        ),
         ("return s.begin()", "async with begun(session):\n        pass\n    made(begun(session))", []),
     ],
 )
@@ -690,72 +680,29 @@ def test_a_transaction_of_a_fixture(tmp_path: Path, fixture: str) -> None:
 UNIT = (
     "from sqlalchemy.ext.asyncio import AsyncSession\nclass Base:\n    def begun(self):\n        raise TypeError\n"
     "class Unit(Base):\n    def __init__(self, s: AsyncSession):\n        self.s = s\n"
-    "    def begun(self):\n        {}\n"
+    "    def begun(self):\n        return self.s.begin()\n"
 )
-BY_NAME = [
-    ("with x.begun():\n        pass", "x.begun()"),
-    ("t = x.begun()\n    t.commit()", "x.begun()"),
-    ("t = x.begun()\n    made(t)\n    t.commit()", "x.begun()"),
-    ("with begun():\n        pass", "begun()"),
-    ("with base.begun():\n        pass", "base.begun()"),
-    ("with protocol.begun():\n        pass", "protocol.begun()"),
-    ("async with x.begun():\n        pass\n    with x.unit.begun():\n        pass", "x.unit.begun()"),
-    # it is started, or may be, or there is no call of that name
-    ("async with x.begun():\n        pass", None),
-    ("await x.begun()", None),
-    ("t = x.begun()\n    async with t:\n        await t.rollback()", None),
-    ("made(x.begun())", None),
-    ("with x.begin():\n        pass", None),
-    # a call that is certainly one of it says more than those by its name
-    ("async with Unit(x).begun():\n        pass\n    with x.begun():\n        pass", None),
-    # another function of that name
-    ("with made.begun():\n        pass", None),
-    ("with other.begun():\n        pass", None),
-    ("def run(one):\n        with one.begun():\n            pass\n    run(other)", None),
-    ("with others.begun():\n        pass", None),
+WITHOUT_A_TYPE = [
+    # what ends the transaction says that it is one, whatever gives it
+    ("t = x.begun()\n    t.commit()", ["CV010"]),
+    ("t = x.begun()\n    made(t)\n    t.rollback()", ["CV010"]),
+    ("x.l.append(x.s.begin())\n    x.l[0].commit()", ["CV010"]),
+    # and nothing does so of what a ``with`` enters
+    ("with x.begun():\n        pass", []),
+    ("with base.begun():\n        pass", []),
+    ("async with x.begun():\n        pass", []),
+    ("t = x.begun()\n    async with t:\n        await t.rollback()", []),
 ]
 
 
-@pytest.mark.parametrize(("body", "call"), BY_NAME)
-@pytest.mark.parametrize("gives", ["return self.s.begin()", "t = self.s.begin()\n        return t"])
-def test_a_transaction_of_a_function_without_a_known_caller(
-    tmp_path: Path, gives: str, body: str, call: str | None
-) -> None:
-    """A call by its name that does not start the transaction is the one entry, at the function."""
-    others = (
-        "from typing import Protocol\nfrom vendor import made\nclass Has(Protocol):\n    def begun(self): ...\n"
-        "class Other:\n    def begun(self):\n        return made()\ndef begun(): ...\n"
-    )
-    source = (
-        "from vendor import made\nfrom app import others\nfrom app.others import Has, Other\n"
-        "from app.unit import Base, Unit\n"
-        f"async def h(x, begun, base: Base, protocol: Has, other: Other):\n    {body}\n    {body}\n"
-    )
-    files = {"src/app/m.py": source, "src/app/unit.py": UNIT.format(gives), "src/app/others.py": others}
-    project = convert_files(tmp_path, files)
-    message = "`app.unit.Unit.begun` has `self.s.begin()`, an async context manager, and `app.m.h` calls "
-    message += f"`{call}` and does not enter the result with `async with`"
-    fix = START_RESULT.format("commit") if "commit" in body else RESULT
-    entries = [(entry.path.name, entry.message, entry.fix) for entry in project.entries if entry.code == "CV032"]
-    assert entries == ([] if call is None else [("unit.py", message, fix)])
-
-
-def test_calls_by_that_name_in_code_that_stays_sync(tmp_path: Path) -> None:
-    """A script, a task, a migration and what is given a sync session have a sync transaction, or something else."""
-    call = "    with x.begun():\n        pass\n"
-    files = {
-        "pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.m"]\nkeep_sync = ["app.script"]\n',
-        "src/app/m.py": "from app.jobs import given\nasync def h(session):\n    await session.run_sync(given)\n",
-        "src/app/unit.py": UNIT.format("return self.s.begin()"),
-        "src/app/script.py": f"from vendor import x\ndef main(x):\n{call}with x.begun():\n    pass\n",
-        "src/app/jobs.py": (
-            f"from celery import shared_task\nfrom sqlalchemy import Connection\n@shared_task\ndef run(x):\n{call}"
-            f"def moved(x: Connection):\n{call}def given(x):\n{call}"
-        ),
-    }
-    assert convert_files(tmp_path / "sync", files).entries == []
-    files["src/app/jobs.py"] += f"def other(x):\n{call}"
-    assert convert_files(tmp_path / "other", files).codes == ["CV032"]
+@pytest.mark.parametrize(("body", "codes"), WITHOUT_A_TYPE)
+def test_a_transaction_of_an_object_without_a_type(tmp_path: Path, body: str, codes: list[str]) -> None:
+    """No function is looked for by its name: only ``commit()`` and ``rollback()`` are reported, in the next run too."""
+    source = f"from vendor import made\nfrom app.unit import Base\nasync def h(x, base: Base):\n    {body}\n"
+    files = {"src/app/m.py": source, "src/app/unit.py": UNIT}
+    first = convert_files(tmp_path / "first", files)
+    assert [(entry.code, entry.path.name) for entry in first.entries] == [(code, "m.py") for code in codes]
+    assert convert_files(tmp_path / "again", files | first.files).codes == codes
 
 
 KEEPER = (
@@ -1196,11 +1143,6 @@ ADVICE = [
     (BEGUN.format("return s.begin()"), "begun(session).__enter__()", RESULT),
     # what ends it by hand is awaited, and what does not start it, starts it
     (BEGUN.format("return s.begin()"), "begun(session).rollback()", START_RESULT.format("rollback")),
-    (
-        BEGUN.format("return s.begin()"),
-        "async with begun(session):\n        pass\n    t = begun(session)\n    t.commit()",
-        START_RESULT.format("commit"),
-    ),
     (BEGUN.format("t = s.begin()\n    t.commit()\n    return t"), "print()", BEGINS.format("s.begin()")),
     ("", "ctx.t = await session.begin()\n    ctx.t.commit()", AWAITS.format("ctx.t.commit()")),
     (BEGUN_IN, CALLED, RESULT),

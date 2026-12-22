@@ -17,13 +17,15 @@ they are right as they are. The async classes and session factories have no even
 - ``CV025``: a call of a method that the async class lacks. ``query`` has a finding of its own;
 - ``CV032``: an async context manager that is neither entered where it is made nor, as far as ``flow`` shows, started
   later: a transaction is not begun then, and its methods raise. One that is started, or may be, has an entry too when
-  it is ended without ``await``, or when a call of the function that returns it does not start it. What the analysis
-  awaits or reports has none for that. But a connection that ``await`` opens where it is made, and a transaction that it
-  begins there, raise in a ``with`` that enters them later; and ``closing`` does not await what closes a session;
+  it is ended without ``await``; what ends it has none of its own. What the analysis awaits or reports has none for
+  that. But a connection that ``await`` opens where it is made, and a transaction that it begins there, raise in a
+  ``with`` that enters them later; and ``closing`` does not await what closes a session;
 - ``CV033``: code that asks whether it has a coroutine function, and gets one that becomes one; or, but in tests,
   nothing tells which functions it gets. In a project where nothing is converted, no function becomes one.
 
-**What is not seen**: a listener on an object that nothing shows to be an async one, such as the parameter of a helper.
+**What is not seen**: a listener on an object that nothing shows to be an async one, such as the parameter of a helper;
+and ``with x.begun()`` around a transaction that a function returns, when nothing shows what ``x`` is, or when another
+caller enters it with ``async with``. It raises at the first call.
 """
 
 from __future__ import annotations
@@ -158,8 +160,6 @@ class SpecialRewrites(Hook):
         self._makers = analysis.held_managers.makers
         self._held: dict[libcst.Call, tuple[FunctionInfo | ClassInfo | None, str]] = {}
         """The async context managers that no ``with`` enters where they are made, each with the code and what to do."""
-        self._used: set[str] = set()
-        """The functions with an entry for a call of them: each has one."""
         self._started: dict[libcst.Call, tuple[FunctionInfo | ClassInfo | None, str]] = {}
         """What ``await`` starts, each with the code and what to do when a ``with`` enters it later."""
         self._reported: set[libcst.CSTNode] = set()
@@ -311,8 +311,7 @@ class SpecialRewrites(Hook):
     def _report_held(self, call: libcst.Call, owner: FunctionInfo | ClassInfo | None, fix: str) -> None:
         """Report an async context manager that is not started, or may not be, or that is ended without ``await``."""
         found, caller = self._transactions, self.context.module.name if owner is None else owner.name
-        used = found.called.get(call)
-        ended = found.ended.get(call) or (None if used is None else found.ended.get(used.node))
+        ended = found.ended.get(call)
         if found.is_left(call):
             why = "does not enter it with `async with`"
             if call in self._entered_with(call)[1:]:
@@ -323,9 +322,6 @@ class SpecialRewrites(Hook):
             if self._analysis.settles(ended):
                 holder = "" if ended.owner is owner else f"`{ended.caller}` calls "
                 why = f"nothing in sight starts it before {holder}`{self._shown(ended.node)}`"
-        elif used is not None and caller not in self._used:
-            self._used.add(caller)
-            why = f"`{used.caller}` calls `{self._shown(used.node)}` and does not enter the result with `async with`"
         else:
             return
         method = PLAIN_ENTER if ended is None else ended.node.func.attr.value

@@ -225,7 +225,7 @@ class Analysis:
     @cached_property
     def transactions(self) -> Transactions:
         """What becomes of the transactions of the project; to find it, all its code is read, and so once for all."""
-        return Transactions(Flow(self.facts.symbols, self.facts.graph, self.to_async), self.stays, self.settles)
+        return Transactions(Flow(self.facts.symbols, self.facts.graph, self.to_async), self.settles)
 
     @cached_property
     def listeners(self) -> Listeners:

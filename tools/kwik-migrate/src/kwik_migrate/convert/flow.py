@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.calls import CallGraph
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.sites import Site
-    from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo, SymbolIndex
+    from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
 
     Placed = tuple[libcst.BaseExpression, Scope]
     """An expression with the scope that evaluates it."""
@@ -242,23 +242,18 @@ class Transactions:
 
     One is started when it is awaited, entered with ``async with`` or started by hand. What code out of sight gets may
     be started there: what is passed to it, what a generator yields, and what a function without a caller in sight
-    returns.
+    returns. A call by the name of such a function, on an object that nothing shows to have it, is no caller. When it
+    ends the transaction without ``await``, that ``commit()`` is a call that ``report_calls`` has; ``with x.begun()``
+    has no entry.
     """
 
-    def __init__(
-        self,
-        flow: Flow,
-        stays: Callable[[FunctionInfo | ClassInfo | None, str], bool],
-        settles: Callable[[Site[libcst.Call]], bool],
-    ) -> None:
+    def __init__(self, flow: Flow, settles: Callable[[Site[libcst.Call]], bool]) -> None:
         """
         Answer for the project whose values ``flow`` follows.
 
-        ``stays`` tells whether the code of a function, class or module has sync transactions, as it had before, and
-        ``settles`` whether the conversion awaits a call, or reports it.
+        ``settles`` tells whether the conversion awaits a call, or reports it.
         """
-        self.flow = flow
-        self._stays, self._settles = stays, settles
+        self.flow, self._settles = flow, settles
         self._symbols, self._code = flow.symbols, flow.code
 
     def is_left(self, node: libcst.BaseExpression) -> bool:
@@ -310,43 +305,6 @@ class Transactions:
         """Tell whether something ends what an expression gives without ``await``, or before anything starts it."""
         call = self.ended.get(node)
         return call is not None and not (node in self.started and self._settles(call))
-
-    @cached_property
-    def called(self) -> dict[libcst.CSTNode, Site[libcst.Call]]:
-        """
-        What functions return, with a call that does not start it.
-
-        For a function without a caller in sight, that is any call by its name that may be one of it, but in code that
-        stays sync.
-        """
-        unknown: dict[str, list[RawFunction]] = {}
-        for raw in self._symbols.raw_functions.values():
-            if raw not in self.flow.callers:
-                unknown.setdefault(raw.node.name.value, []).append(raw)
-        starts: dict[Placed, Site[libcst.Call]] = {}
-        for site in self._code.calls:
-            if self._stays(site.owner, site.module):
-                continue
-            match site.node.func:
-                case libcst.Name(value=name) | libcst.Attribute(attr=libcst.Name(value=name)):
-                    functions = [raw for raw in unknown.get(name, ()) if self._may_run(site, raw)]
-                case _:
-                    functions = []
-            functions += self._known.get(site.node, ())
-            if functions and (self.is_left(site.node) or self.ends_in_vain(site.node)):
-                for value, scope in ((value, raw.scope) for raw in functions for value in raw.returned):
-                    starts.setdefault((value, scope), site)
-        return {node: starts[start] for (node, _), start in self.flow.behind(*starts).items()}
-
-    def _may_run(self, site: Site[libcst.Call], function: RawFunction) -> bool:
-        """Tell whether a call may be one of a function of the same name, for all that is known of it."""
-        symbols, func = self._symbols, site.node.func
-        holders = self.flow.behind((func.value, site.scope)) if isinstance(func, libcst.Attribute) else ()
-        if classes := [cls for placed in holders if (cls := symbols.type_of(*placed)) is not None]:
-            owner = function.enclosing.name
-            return any(symbols.is_protocol(cls) or owner in symbols.family(cls) for cls in classes)
-        top = (symbols.resolve(func, site.scope) or function.name).partition(".")[0]
-        return site.node not in self._known and any(top == name.partition(".")[0] for name in symbols.module_scopes)
 
     @cached_property
     def _known(self) -> dict[libcst.Call, list[RawFunction]]:
