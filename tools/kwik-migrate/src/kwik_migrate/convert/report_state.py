@@ -7,7 +7,7 @@ what it does not see. No rule reports anything of a function that works on a syn
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import astuple, replace
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -25,6 +25,7 @@ from kwik_migrate.convert.objects import WITH_QUERY, LazyRead, ObjectReader, Sta
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE
 from kwik_migrate.convert.session_calls import ASYNC_SESSION, SessionCalls, is_inside, shown
 from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
@@ -135,20 +136,31 @@ class _Rules:
         """
         Yield ``CV036`` for each read of ``app.state.SessionLocal``, also where it is called.
 
-        One whose session ``async with`` enters, also through ``begin()``, is as 2.0 has it already. The application is
-        an object known to be a FastAPI one, or a name or attribute ``app``.
+        One whose session ``async with`` enters, also through ``begin()``, is as 2.0 has it already. One that is in a
+        registered lambda, or whose call has a finding, or gives the session of a ``query``, has the entry of that. The
+        application is an object known to be a FastAPI one, or a name or attribute ``app``.
 
         Not seen: the state under a name of its own (``state = app.state``), ``getattr``, and an application of another
         name whose class nothing says.
         """
         entered = {site.node.func for site in self._code.calls if site.node in self._code.awaited}
         entered |= {func.value for func in entered if isinstance(func, libcst.Attribute) and func.attr.value == BEGIN}
+        calls = {site.node.func: site.node for site in self._code.calls}
+        reported = {item.site for item in self._analysis.blocked if item.code is not None}
+        reported |= {CallSite(item.module, *astuple(item.span)) for item in self._facts.roots.unfollowed}
+        reported |= {self._place(site.module, site.node.value) for site in self._reported_queries}
         for site in self._attributes():
             if site.node in entered or is_inside(site.caller, self._analysis.excluded):
                 continue
             if self._symbols.is_app_session_factory(site.node, site.scope) and self._is_read(site):
+                around = (calls.get(site.node, site.node), *site.within)
+                if any(self._place(site.module, node) in reported for node in around):
+                    continue
                 message = FACTORY.format(self._shown(site.module, site.node))
                 yield self._entry("CV036", site.module, self._line(site.module, site.node.attr), message, CHECK_FACTORY)
+
+    def _place(self, module: str, node: libcst.CSTNode) -> CallSite:
+        return CallSite(module, *astuple(self._symbols.span_of(module, node)))
 
     def _is_read(self, site: Site[libcst.Attribute]) -> bool:
         contexts = self._symbols.index.modules[site.module].wrapper.resolve(ExpressionContextProvider)
@@ -316,13 +328,14 @@ class _Rules:
         works. Not seen: ``session.query`` that is passed on, and a session that nothing in the function shows to be
         one, as a parameter without annotation or the variable of a comprehension.
         """
-        for call in self._calls:
-            if call.method == QUERY and self._becomes_async(call):
-                func = libcst.ensure_type(call.site.node.func, libcst.Attribute)
-                message = LEFT_QUERY.format(self._shown(call.site.module, func), call.site.caller)
-                yield self._entry(
-                    "CV039", call.site.module, self._line(call.site.module, func.attr), message, TRANSLATE
-                )
+        for site in self._reported_queries:
+            message = LEFT_QUERY.format(self._shown(site.module, site.node), site.caller)
+            yield self._entry("CV039", site.module, self._line(site.module, site.node.attr), message, TRANSLATE)
+
+    @cached_property
+    def _reported_queries(self) -> list[Site[libcst.Attribute]]:
+        calls = [call.site for call in self._calls if call.method == QUERY and self._becomes_async(call)]
+        return [_at(site, libcst.ensure_type(site.node.func, libcst.Attribute)) for site in calls]
 
     def _becomes_async(self, call: SessionCall) -> bool:
         holder, facts = call.site.caller, self._facts
@@ -350,11 +363,15 @@ class _Rules:
         function shows to be one. A function that is ``async def`` already is not one that stays sync.
         """
         covered = {item.holder for item in self._analysis.blocked if item.code in OWN_FINDINGS}
-        covered |= {call.site.caller for call in self._calls if call.method == QUERY and self._becomes_async(call)}
+        covered |= self._analysis.split_needed.keys() | {site.caller for site in self._reported_queries}
+        # Of a method, the analysis may have an entry for what kwik or a library does with it.
+        at = {(item.path, item.line) for item in self._analysis.entries if item.code in OWN_FINDINGS}
         found: dict[FunctionInfo, list[tuple[str, bool]]] = {}
         for site, what, is_own in self._session_uses():
             info = site.owner
             if not isinstance(info, FunctionInfo) or info.name in covered or not self._stays_sync(info):
+                continue
+            if (self._symbols.index.modules[info.module].path, info.span.line) in at:
                 continue
             if not self._is_right(info.name, is_own=is_own):
                 found.setdefault(info, []).append((what, is_own))

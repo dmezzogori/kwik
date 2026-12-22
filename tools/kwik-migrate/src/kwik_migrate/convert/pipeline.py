@@ -6,7 +6,7 @@ import warnings
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from kwik_migrate.convert import purity, rewrite_core
+from kwik_migrate.convert import purity, report_state, rewrite_core
 from kwik_migrate.convert.analysis import analyse
 from kwik_migrate.convert.roots import find_roots
 from kwik_migrate.convert.symbols import SymbolIndex
@@ -27,7 +27,10 @@ if TYPE_CHECKING:
 HOOKS: tuple[Callable[[ModuleContext], Hook], ...] = (rewrite_core.CoreRewrites,)
 """What edits each module, in this order: core, special rewrites, tasks of Celery, tests. See ``transform.Hook``."""
 
-REPORTS: tuple[Callable[[Analysis, Config], list[Entry]], ...] = (rewrite_core.report,)
+REPORTS: tuple[Callable[[Analysis, Config], list[Entry]], ...] = (
+    rewrite_core.report,
+    report_state.report,
+)
 """What adds entries without an edit: each reads the original source, and returns its entries in the order of it."""
 
 CORRECT_IT = (
