@@ -57,6 +57,9 @@ MAX_KINDS = 64
 """
 How many sets of values a function is read for. Functions that wrap what they are given and call each other have no
 useful end of them; past the limit, what such a function gives is not proven.
+
+The sets that come first count, so past the limit an answer may depend on the questions asked before it: it is the right
+one or "not proven", and ``holds_sync`` may miss a sync object. Ask in a fixed order to get the same answers each time.
 """
 
 OTHERS = "*"

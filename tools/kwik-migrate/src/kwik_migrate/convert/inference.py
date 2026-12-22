@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Literal
 import libcst
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.imports import CONFTEST, is_test_module
 from kwik_migrate.convert.scopes import (
     Assigned,
     Defined,
@@ -104,7 +105,6 @@ LOCAL = "<local>"
 ANY_FIXTURE = "*"
 """Stands for a fixture whose name is not a literal: it may have any name."""
 KWIK = "kwik."
-CONFTEST = "conftest"
 PYTEST_PLUGINS = "pytest_plugins"
 PARAMETRIZE = "pytest.mark.parametrize"
 PATCHES = {"unittest.mock.patch": 1, "unittest.mock.patch.object": 2}
@@ -174,12 +174,12 @@ def _strings(node: libcst.BaseExpression | None) -> list[str] | None:
     return None if None in texts else [text for text in texts if text is not None]
 
 
-def _argument(call: libcst.Call, position: int | None, keyword: str) -> libcst.BaseExpression | None:
+def argument(call: libcst.Call, position: int | None, *keywords: str) -> libcst.BaseExpression | None:
+    """Return the argument of a call at ``position`` or with one of ``keywords``, if it is certain which one it is."""
     for index, arg in enumerate(call.args):
-        if arg.keyword is None:
-            if index == position:
-                return arg.value
-        elif arg.keyword.value == keyword:
+        if arg.star == "*":
+            position = None  # what follows may be anywhere
+        elif not arg.star and (index == position if arg.keyword is None else arg.keyword.value in keywords):
             return arg.value
     return None
 
@@ -240,11 +240,6 @@ def is_declaration(binding: Binding) -> bool:
 
 def _binds_none(binding: Binding) -> bool:
     return isinstance(binding, Assigned) and binding.annotation is None and is_none(binding.value)
-
-
-def _is_test_module(module: str, *, or_conftest: bool = False) -> bool:
-    last = module.rpartition(".")[2]
-    return last.startswith("test_") or last.endswith("_test") or (or_conftest and last == CONFTEST)
 
 
 class Inference:
@@ -1394,7 +1389,7 @@ class Inference:
 
     def _session_factory(self, call: libcst.Call, scope: Scope) -> str | None:
         """Return the class of ``sessionmaker(...)`` by the sessions it makes: ``class_`` may name an async one."""
-        made = _argument(call, None, "class_")
+        made = argument(call, None, "class_")
         if made is None:
             unpacked = any(arg.star == "**" for arg in call.args)
             return None if unpacked else names.SESSIONMAKER
@@ -1558,7 +1553,7 @@ class Inference:
             case TypeParameter(bound=bound) if bound is not None:
                 bounds = [bound]
             case Assigned(value=libcst.Call() as call):
-                bound = _argument(call, None, "bound")
+                bound = argument(call, None, "bound")
                 constraints = [arg.value for arg in call.args[1:] if arg.keyword is None and not arg.star]
                 bounds = constraints if bound is None else [bound]
         if not bounds:
@@ -1683,7 +1678,7 @@ class Inference:
             self._raw_classes[cls].scope
             for place in places
             if place.kind == "class"
-            for cls in self._subclasses(place.name)
+            for cls in self.subclasses(place.name)
         ]
         if is_beyond:
             # The fixture of a class takes the place of the one of its base, which then never asks for the next.
@@ -1710,7 +1705,7 @@ class Inference:
             found.append(self._from_place[key])
         return found
 
-    def _subclasses(self, cls: str) -> Sequence[str]:
+    def subclasses(self, cls: str) -> Sequence[str]:
         """Return the classes known to derive from a class, by the names of their bases alone."""
         if self._named_subclasses is None:
             self._named_subclasses = {}
@@ -1764,7 +1759,7 @@ class Inference:
                     return 0, depth, order.index(place.name)
                 enclosing, depth = enclosing.parent, depth + 1
             return None
-        if not _is_test_module(place.module, or_conftest=True):
+        if not is_test_module(place.module, or_conftest=True):
             return PLUGIN
         if place.module == other.module:
             return 1, 0, 0
@@ -1806,10 +1801,10 @@ class Inference:
         imported = self._imported_fixtures({f.function.name: f.function for f in found if f.function is not None})
         # A module that is no plugin is only seen where something is imported from it.
         plugins = self._registered_plugins()
-        local = {f.function for f in imported if f.function and _is_test_module(f.place.module, or_conftest=True)}
+        local = {f.function for f in imported if f.function and is_test_module(f.place.module, or_conftest=True)}
         seen: list[_Fixture] = []
         for fixture in (*found, *imported):
-            if _is_test_module(fixture.place.module, or_conftest=True) or fixture.place.module in (plugins or ()):
+            if is_test_module(fixture.place.module, or_conftest=True) or fixture.place.module in (plugins or ()):
                 seen.append(fixture)
             elif plugins is None or fixture.function not in local:
                 seen.append(replace(fixture, is_certain=False))
@@ -1859,7 +1854,7 @@ class Inference:
         ``marker`` is a decorator, or the value of an assignment: ``fixture(make)`` or ``fixture(...)(make)``.
         """
         while isinstance(marker, libcst.Call):
-            given = _argument(marker, None, "name")
+            given = argument(marker, None, "name")
             if given is not None:
                 name = _string(given) or ANY_FIXTURE
             marker = marker.func
@@ -1874,14 +1869,31 @@ class Inference:
     def _pytest_role(self, raw: RawFunction) -> PytestRole | None:
         if FIXTURE_DECORATORS & set(self._at(TYPES, lambda: self._decorators(raw))):
             return "fixture"
-        if not raw.node.name.value.startswith("test") or not _is_test_module(raw.scope.module):
+        name, enclosing = raw.node.name.value, raw.enclosing
+        if not name.startswith("test"):
             return None
-        enclosing = raw.enclosing
-        while enclosing.kind == "class" and enclosing.parent is not None:
-            if not enclosing.name.rpartition(".")[2].startswith("Test"):
-                return None
-            enclosing = enclosing.parent
-        return "test" if enclosing.kind == "module" else None
+        if enclosing.kind != "class":
+            return "test" if enclosing.kind == "module" and is_test_module(raw.scope.module) else None
+        if self._is_collected(enclosing) or any(
+            self._is_collected(self._raw_classes[cls].scope) and self._definer(cls, name) == enclosing.name
+            for cls in self.subclasses(enclosing.name)
+        ):
+            return "test"
+        return None
+
+    @staticmethod
+    def _is_collected(scope: Scope) -> bool:
+        """Tell whether pytest makes objects of a class, by its name and the names of what it is in."""
+        while scope.kind == "class" and scope.parent is not None:
+            if not scope.name.rpartition(".")[2].startswith("Test"):
+                return False
+            scope = scope.parent
+        return scope.kind == "module" and is_test_module(scope.module)
+
+    def _definer(self, cls: str, name: str) -> str | None:
+        """Return the first class of the project, in the order of ``cls``, whose body binds ``name``."""
+        raws = (self._raw_classes.get(current) for current in self._order(cls))
+        return next((raw.name for raw in raws if raw is not None and name in raw.scope.bindings), None)
 
     def _fixture_parameters(self, raw: RawFunction) -> frozenset[str]:
         """Return the parameters of a test or fixture that pytest fills with fixtures."""
@@ -1910,13 +1922,13 @@ class Inference:
                     continue
                 callee = self.resolve(call.func, item.enclosing)
                 if callee == PARAMETRIZE:
-                    argnames = _argument(call, 0, "argnames")
+                    argnames = argument(call, 0, "argnames")
                     text = None if argnames is None else _string(argnames)
                     listed = _strings(argnames) if text is None else [name.strip() for name in text.split(",")]
                     if listed is None:
                         return set()  # any parameter may be a value of the test
                     given.update(listed)
-                elif callee in PATCHES and _argument(call, PATCHES[callee], "new") is None:
+                elif callee in PATCHES and argument(call, PATCHES[callee], "new") is None:
                     mocks += 1
         return set(requested[mocks:]) - given
 

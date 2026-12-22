@@ -14,7 +14,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import CallableReader, Passing, Thing
-from kwik_migrate.convert.inference import PROPERTIES, without_subscript
+from kwik_migrate.convert.inference import PROPERTIES, argument, without_subscript
 from kwik_migrate.convert.resolve import Resolved, resolve_call, run_sync_callback
 from kwik_migrate.convert.sites import collect_code
 
@@ -22,8 +22,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
     from kwik_migrate.convert.scopes import RawFunction
-    from kwik_migrate.convert.sites import Code, Site
-    from kwik_migrate.convert.symbols import Span, SymbolIndex
+    from kwik_migrate.convert.sites import Code, Site, Use
+    from kwik_migrate.convert.symbols import FunctionInfo, Span, SymbolIndex
 
 EdgeKind = Literal["call", "unproven", "thread", "run_sync", "implicit"]
 """
@@ -45,7 +45,8 @@ class CallEdge:
 
     ``caller`` is the innermost function around the place, which a lambda or comprehension is a part of; for code
     outside functions, it is the class or the module. ``node`` is the call, or the expression that makes the call
-    without being one.
+    without being one. ``within`` has the lambdas and comprehensions around it, as in ``Site``: when there is any, the
+    last one is the innermost code that runs it, and not the caller itself.
     """
 
     caller: str
@@ -54,6 +55,26 @@ class CallEdge:
     span: Span
     kind: EdgeKind
     node: libcst.CSTNode = field(repr=False, compare=False)
+    within: tuple[libcst.BaseExpression, ...] = field(default=(), repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class ValueReference:
+    """
+    A place in the body of ``holder`` that names a function without calling it.
+
+    ``call`` is the call it is given to, for an ``argument``. Decorators, annotations in quotes and properties, which
+    are read and not named, are no references. The functions that are registered or run in a thread have one too.
+    """
+
+    function: str
+    holder: str
+    module: str
+    span: Span
+    use: Use
+    node: libcst.BaseExpression = field(repr=False, compare=False)
+    call: libcst.Call | None = field(default=None, repr=False, compare=False)
+    within: tuple[libcst.BaseExpression, ...] = field(default=(), repr=False, compare=False)
 
 
 @dataclass(frozen=True, eq=False)
@@ -62,6 +83,8 @@ class CallGraph:
 
     edges: tuple[CallEdge, ...]
     """In the order of the source, module by module."""
+    references: tuple[ValueReference, ...]
+    """In the same order."""
     overrides: Mapping[str, tuple[str, ...]]
     """For each method, those that a class of the project has in its place."""
     wrappers: Mapping[str, tuple[str, ...]]
@@ -73,7 +96,13 @@ class CallGraph:
 
     @classmethod
     def build(cls, symbols: SymbolIndex) -> CallGraph:
-        """Find the calls of the project ``symbols`` describes."""
+        """Find the calls of the project ``symbols`` describes; they are found once and kept with it."""
+        if symbols.call_graph is None:
+            symbols.call_graph = cls._build(symbols)
+        return symbols.call_graph
+
+    @classmethod
+    def _build(cls, symbols: SymbolIndex) -> CallGraph:
         builder = _Builder(symbols)
         edges = tuple(sorted(builder.edges, key=lambda edge: (edge.module, astuple(edge.span), edge.callee, edge.kind)))
         outgoing: dict[str, list[CallEdge]] = {}
@@ -81,6 +110,7 @@ class CallGraph:
             outgoing.setdefault(edge.caller, []).append(edge)
         return cls(
             edges,
+            tuple(sorted(builder.references, key=lambda ref: (ref.module, astuple(ref.span), ref.function, ref.use))),
             _overrides(symbols),
             {name: tuple(sorted(found)) for name, found in sorted(builder.wrappers.items())},
             builder.callers,
@@ -119,6 +149,7 @@ class _Builder:
         self.edges: set[CallEdge] = set()
         self.callers: dict[RawFunction, list[Passing]] = {}
         self.wrappers: dict[str, set[str]] = {}
+        self.references: list[ValueReference] = []
         self._reader = CallableReader(symbols)
         for site in self.code.calls:
             if not site.is_quoted:
@@ -127,20 +158,33 @@ class _Builder:
             self._add_read(site)
         for site in self.code.entered:
             self._add_methods(site, symbols.type_of(site.node, site.scope), MANAGERS)
+        for site, use, call in self.code.named:
+            self._add_reference(site, use, call)
         for site, info in self.code.decorators:
-            passing = Passing(site.scope, decorated=info.name)
-            for thing in self._reader.read(site.node, site.scope):
-                if thing.kind != "function":
-                    continue
-                self._add_caller(thing.name, passing)
-                for given in self._reader.returned(thing.name):
-                    if given.kind == "function" and given.name != info.name:
-                        self.wrappers.setdefault(info.name, set()).add(given.name)
+            self._add_decorator(site, info)
+
+    def _add_decorator(self, site: Site[libcst.BaseExpression], info: FunctionInfo) -> None:
+        passing = Passing(site.scope, decorated=info.name)
+        for thing in self._reader.read(site.node, site.scope):
+            if thing.kind != "function":
+                continue
+            self._add_caller(thing.name, passing)
+            for given in self._reader.returned(thing.name):
+                if given.kind == "function" and given.name != info.name:
+                    self.wrappers.setdefault(info.name, set()).add(given.name)
 
     def _add(self, site: Site[libcst.CSTNode], callee: str | None, kind: EdgeKind) -> None:
         if callee is not None and callee in self.symbols.functions:
             span = self.symbols.span_of(site.module, site.anchor)
-            self.edges.add(CallEdge(site.caller, callee, site.module, span, kind, site.node))
+            self.edges.add(CallEdge(site.caller, callee, site.module, span, kind, site.node, site.within))
+
+    def _add_reference(self, site: Site[libcst.BaseExpression], use: Use, call: libcst.Call | None) -> None:
+        for info in self.symbols.functions_behind(site.node, site.scope):
+            if PROPERTIES.isdisjoint(info.decorators):
+                span = self.symbols.span_of(site.module, site.node)
+                self.references.append(
+                    ValueReference(info.name, site.caller, site.module, span, use, site.node, call, site.within)
+                )
 
     def _add_methods(self, site: Site[libcst.CSTNode], cls: str | None, methods: Sequence[str]) -> None:
         if cls is not None and cls in self.symbols.classes:
@@ -198,9 +242,9 @@ class _Builder:
             self._add(site, callback.callback, "run_sync")
         if self.symbols.resolve(call.func, site.scope) not in names.THREAD_OFFLOADS:
             return
-        given = next((arg for arg in call.args if arg.keyword is None or arg.keyword.value == "func"), None)
-        if given is not None and not given.star:
-            for callee in self._runs(self._reader.read(given.value, site.scope)):
+        given = argument(call, 0, "func")
+        if given is not None:
+            for callee in self._runs(self._reader.read(given, site.scope)):
                 self._add(site, callee, "thread")
 
     def _runs(self, things: Sequence[Thing]) -> Iterator[str]:

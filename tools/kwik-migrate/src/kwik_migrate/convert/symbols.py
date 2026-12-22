@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 import libcst
 from libcst.metadata import PositionProvider
 
+from kwik_migrate.convert.imports import ImportRoots
 from kwik_migrate.convert.inference import (
     NAMES,
     SELF_TYPES,
@@ -32,6 +33,7 @@ from kwik_migrate.convert.solver import NOTHING, join
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from kwik_migrate.convert.calls import CallGraph
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.scopes import Binding, ModuleScopes, RawClass, RawFunction, Scope
     from kwik_migrate.index import ProjectIndex
@@ -96,7 +98,8 @@ class SymbolIndex(Inference):
 
     def __init__(self, index: ProjectIndex, manifest: Manifest) -> None:
         """Index the modules of ``index``."""
-        collected = {module.name: collect(module) for module in index.iter_modules()}
+        imports = ImportRoots(index.modules)
+        collected = {module.name: collect(module, imports) for module in index.iter_modules()}
         super().__init__(collected, manifest)
         self.index = index
         self.functions: dict[str, FunctionInfo] = {}
@@ -112,6 +115,8 @@ class SymbolIndex(Inference):
         self.function_of: dict[Scope, FunctionInfo] = {}
         """The function of each function scope: every definition, also of a name defined more than once."""
         self.origins = Origins(self)
+        self.call_graph: CallGraph | None = None
+        """The calls of the project, once ``CallGraph.build`` has found them."""
 
         self._fill(collected)
 

@@ -1,13 +1,18 @@
 """Tests for the async and sync roots of a project, and for what is reachable from them."""
 
+import os
 import random
-import time
+import subprocess
+import sys
 from pathlib import Path
 
+import libcst
 import pytest
 from kwik_migrate.convert import roots as kinds
-from kwik_migrate.convert.calls import CallGraph
+from kwik_migrate.convert.calls import CallEdge, CallGraph
 from kwik_migrate.convert.roots import Roots, reachable_from
+
+from tests.conftest import write
 
 from .conftest import build, project, roots_of
 
@@ -156,6 +161,17 @@ def test_the_roots_of_a_project(convert_roots: Path) -> None:
                 "app.dependency_overrides[f] = h\n",
                 "app.dependency_overrides = {f: h}\n",
                 "app.dependency_overrides.update({f: h})\n",
+                "app.dependency_overrides |= {f: h}\n",
+                "app.dependency_overrides.setdefault(f, h)\n",
+                "from unittest.mock import patch\nwith patch.dict(app.dependency_overrides, {f: h}): ...\n",
+                "from unittest import mock\n@mock.patch.dict(app.dependency_overrides, values={f: h})\ndef e(): ...\n",
+                "def e(mocker):\n    mocker.patch.dict(app.dependency_overrides, {f: h}, clear=True)\n",
+                "def e(monkeypatch):\n    monkeypatch.setattr(app, 'dependency_overrides', {f: h})\n",
+                "o = app.dependency_overrides\no[f] = h\n",
+                "def e():\n    o = app.dependency_overrides\n    o.update({f: h})\n",
+                "def e():\n    o = app.dependency_overrides\n    o |= {f: h}\n",
+                "o = {**app.dependency_overrides, f: h}\napp.dependency_overrides = o\n",
+                "o = app.dependency_overrides.copy()\no[f] = h\napp.dependency_overrides = o\n",
                 "def e(monkeypatch):\n    monkeypatch.setitem(app.dependency_overrides, f, h)\n",
             )
         ),
@@ -272,12 +288,18 @@ def test_registered_classes(tmp_path: Path, source: str, expected: set[str]) -> 
         "class Cache:\n    def get(self, k): ...\n    def add_task(self, fn): ...\nc = Cache()\n",
         "class Cache:\n    def get(self, k): ...\nc = Cache()\n@c.get('/')\ndef h(): ...\n",
         "class Pool:\n    def add_task(self, fn): ...\nPool().add_task(f)\n",
+        "import queue, collections\nclass Q(queue.Queue): ...\nQ().add_task(f)\nqueue.Queue().add_task(f)\n",
+        "import vendor\nc = vendor.Cache()\n@c.get('key')\ndef h(): ...\n",
         "app.state.get('/')\n",
         "router.url_path_for(f)\n",
         "TABLE = {'f': f}\ndef e(name):\n    TABLE.get(name)(1)\n    made.get('f')(1)\n",
         "TABLE = {'f': f}\n",
         "x = Depends(made)\ny = Depends(made(1))\nz = Depends(router)\n",
         "a = FastAPI(lifespan=None, on_startup=None)\n",
+        "old = dict(app.dependency_overrides)\napp.dependency_overrides.clear()\napp.dependency_overrides = old\n",
+        "old = app.dependency_overrides.copy()\napp.dependency_overrides.update(old)\nlen(app.dependency_overrides)\n",
+        "def e(monkeypatch):\n    monkeypatch.delitem(app.dependency_overrides, f)\n",
+        "TABLE = {}\nTABLE[f] = g\nTABLE.update({f: g})\n",
         "a = FastAPI(lifespan=made)\n",
     ],
 )
@@ -293,6 +315,16 @@ def test_what_registers_nothing(tmp_path: Path, source: str) -> None:
         ("@made.get('/')\ndef h(): ...\n", kinds.ROUTE, kinds.UNKNOWN_RECEIVER),
         ("r = made()\n@r.websocket('/')\ndef h(): ...\n", kinds.WEBSOCKET, kinds.UNKNOWN_RECEIVER),
         ("def setup(r):\n    r.add_api_route('/', f)\n", kinds.ROUTE, kinds.UNKNOWN_RECEIVER),
+        *(
+            (f"import vendor\n{source}", kinds.ROUTE, kinds.UNKNOWN_RECEIVER)
+            for source in (
+                "r = vendor.InferringRouter()\n@r.get('/')\ndef h(): ...\n",
+                "r = vendor.InferringRouter()\nr.add_api_route('/', f)\n",
+                "r = vendor.InferringRouter()\nr.get('/')(f)\n",
+                "def setup(r: vendor.InferringRouter):\n    r.add_api_route('/', f)\n",
+                "class Mine(vendor.InferringRouter): ...\nr = Mine()\n@r.get('/')\ndef h(): ...\n",
+            )
+        ),
         ("def setup(r):\n    r.exception_handler(ValueError)(f)\n", kinds.EXCEPTION_HANDLER, kinds.UNKNOWN_RECEIVER),
         ("def e(b):\n    b.add_task(f)\n", kinds.BACKGROUND_TASK, kinds.UNKNOWN_RECEIVER),
         ("@made.on_event('startup')\ndef h(): ...\n", kinds.EVENT_HANDLER, kinds.UNKNOWN_RECEIVER),
@@ -309,6 +341,14 @@ def test_what_registers_nothing(tmp_path: Path, source: str) -> None:
         ("a = FastAPI(on_startup=[f] + [g])\n", kinds.EVENT_HANDLER, kinds.UNKNOWN_TARGET),
         ("def e(b: BackgroundTasks):\n    add = b.add_task\n    add(f)\n", kinds.BACKGROUND_TASK, kinds.PASSED_ON),
         ("app.dependency_overrides.update(made())\n", kinds.DEPENDENCY, kinds.UNKNOWN_TARGET),
+        ("app.dependency_overrides |= made()\n", kinds.DEPENDENCY, kinds.UNKNOWN_TARGET),
+        (
+            "def e(mocker):\n    mocker.patch.dict(app.dependency_overrides, made())\n",
+            kinds.DEPENDENCY,
+            kinds.UNKNOWN_TARGET,
+        ),
+        ("made(app.dependency_overrides)\n", kinds.DEPENDENCY, kinds.PASSED_ON),
+        ("def e(o):\n    o[f] = g\ne(app.dependency_overrides)\n", kinds.DEPENDENCY, kinds.PASSED_ON),
         ("def m(app): ...\napp.add_middleware(m)\n", kinds.MIDDLEWARE, kinds.UNKNOWN_TARGET),
         ("def e(o):\n    return Depends(**o)\n", kinds.DEPENDENCY, kinds.UNKNOWN_TARGET),
         ("made.get('/')(f)\n", kinds.ROUTE, kinds.UNKNOWN_RECEIVER),
@@ -341,6 +381,40 @@ def test_an_unfollowed_registration_says_where_it_is(tmp_path: Path) -> None:
         ("app.m", "app.m.e", "b.add_task(f)"),
         ("app.m", None, "'Annotated[int, Depends(wrap(f))]'"),
     ]
+
+
+ORDER = """
+import sys
+from pathlib import Path
+from kwik_migrate.convert.config import Config
+from kwik_migrate.convert.manifest import Manifest
+from kwik_migrate.convert.roots import find_roots
+from kwik_migrate.convert.symbols import SymbolIndex
+from kwik_migrate.index import ProjectIndex
+root = Path(sys.argv[1])
+symbols = SymbolIndex.build(ProjectIndex.build([root / "src"], root=root), Manifest.load())
+roots = find_roots(symbols, Config.load(root), symbols.manifest)
+print(roots, roots.graph.edges, roots.graph.references, roots.graph.overrides, roots.graph.wrappers)
+"""
+
+
+def test_the_order_does_not_depend_on_hashes(tmp_path: Path) -> None:
+    """Two problems of one registration come in the same order in every run."""
+    given = "(lambda: f()) if made else wrap(g)"
+    source = "".join(f"router.add_api_route('/{n}', {given})\nrouter.add_api_route('/', f)\n" for n in range(9))
+    project(tmp_path, {"src/app/m.py": HEADER + source})
+    found = {
+        subprocess.run(  # noqa: S603
+            [sys.executable, "-c", ORDER, str(tmp_path)],
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for seed in ("1", "2", "3")
+    }
+    assert len(found) == 1
+    assert kinds.LAMBDA in found.pop()
 
 
 def test_a_part_that_is_known_is_a_root(tmp_path: Path) -> None:
@@ -408,6 +482,169 @@ def test_tests_and_fixtures(tmp_path: Path) -> None:
     assert [(u.module, u.kind, u.problem) for u in roots.unfollowed] == [
         ("app.plugin", kinds.FIXTURE, kinds.OUTSIDE_TESTS)
     ]
+
+
+@pytest.mark.parametrize(
+    ("base", "is_awaited"),
+    [
+        *(
+            (base, True)
+            for base in ("vendor.TestBase", "vendor.make()", "Unknown", "Mid", "Plain", "pydantic.BaseModel")
+        ),
+        *((f"unittest.{name}", False) for name in ("TestCase", "IsolatedAsyncioTestCase", "case.TestCase")),
+        *((base, False) for base in ("django.test.TestCase", "TransactionTestCase", "Case", "Plain, Case")),
+    ],
+)
+def test_the_base_of_a_class_of_tests(tmp_path: Path, base: str, *, is_awaited: bool) -> None:
+    """Only the classes of ``unittest`` call their tests without awaiting them; any other unknown base is reported."""
+    source = (
+        "import unittest, vendor, pydantic, django.test, pytest\nfrom django.test import TransactionTestCase\n"
+        "Unknown = vendor.make()\nclass Plain: ...\nclass Mid(vendor.TestBase): ...\n"
+        "class Case(unittest.TestCase): ...\n"
+        f"class TestX({base}):\n    def test_a(self): ...\n    def test_b(self): ...\n"
+        "    @pytest.fixture\n    def own(self): ...\n"
+    )
+    roots = roots_of(tmp_path, project(tmp_path, {"src/app/__init__.py": "", "tests/test_m.py": source}))
+    names = [f"tests.test_m.TestX.{name}" for name in ("own", "test_a", "test_b")]
+    if is_awaited:
+        assert roots.async_roots == dict(zip(names, (kinds.FIXTURE, kinds.TEST, kinds.TEST), strict=True))
+        assert roots.sync_roots == {}
+    else:
+        assert roots.async_roots == {}
+        assert roots.sync_roots == dict.fromkeys(names, kinds.EXTERNAL_OVERRIDE)
+    is_reported = is_awaited and base not in {"Plain", "pydantic.BaseModel"}
+    line = next(n for n, text in enumerate(source.splitlines(), 1) if text.startswith("class TestX"))
+    expected = [("tests.test_m", None, line, kinds.TEST, kinds.UNKNOWN_BASE)] if is_reported else []
+    assert [(u.module, u.function, u.span.line, u.kind, u.problem) for u in roots.unfollowed] == expected
+
+
+@pytest.mark.parametrize(
+    ("subclass", "expected"),
+    [
+        ("class TestD(Base): ...\n", {"test_shared": True, "fixed": True}),
+        ("class Mid(Base): ...\nclass TestD(Mid): ...\n", {"test_shared": True, "fixed": True}),
+        ("class TestO:\n    class TestD(Base): ...\n", {"test_shared": True, "fixed": True}),
+        ("class TestD(Base):\n    def test_shared(self): ...\n", {"fixed": True}),
+        ("class D(Base): ...\n", {"fixed": True}),
+        ("class O:\n    class TestD(Base): ...\n", {"fixed": True}),
+        ("class TestD(Base, unittest.TestCase): ...\n", {"test_shared": False, "fixed": False}),
+        ("class TestD(Base): ...\nclass TestE(Base, unittest.TestCase): ...\n", {"test_shared": False, "fixed": False}),
+    ],
+)
+def test_tests_that_a_subclass_inherits(tmp_path: Path, subclass: str, expected: dict[str, bool]) -> None:
+    """The tests of a base class run in the subclasses that pytest collects, as their own tests do."""
+    base = "import pytest\nclass Base:\n    def test_shared(self): ...\n    @pytest.fixture\n    def fixed(self): ...\n"
+    files = {
+        "src/app/__init__.py": "",
+        "tests/base.py": base,
+        "tests/test_m.py": f"import unittest\nfrom tests.base import Base\n{subclass}",
+    }
+    roots = roots_of(tmp_path, project(tmp_path, files))
+    inherited = {name.removeprefix("tests.base.Base."): True for name in roots.async_roots if ".Base." in name}
+    inherited |= {name.removeprefix("tests.base.Base."): False for name in roots.sync_roots if ".Base." in name}
+    assert inherited == expected
+
+
+SHARED = "class BaseTest:\n    def helper(self): ...\n"
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ({"tests/base.py": SHARED, "tests/test_m.py": "from base import BaseTest\n"}, "tests.base"),
+        ({"tests/base.py": SHARED, "tests/test_m.py": "import base\nBaseTest = base.BaseTest\n"}, "tests.base"),
+        ({"tests/base.py": SHARED, "tests/test_m.py": "from base import *\n"}, "tests.base"),
+        ({"tests/conftest.py": SHARED, "tests/test_m.py": "from conftest import BaseTest\n"}, "tests.conftest"),
+        (
+            {"tests/support/base.py": SHARED, "tests/test_m.py": "from support.base import BaseTest\n"},
+            "tests.support.base",
+        ),
+        (
+            {
+                "tests/support/base.py": SHARED,
+                "tests/test_m.py": "from support import base\nBaseTest = base.BaseTest\n",
+            },
+            "tests.support.base",
+        ),
+        (
+            {
+                "tests/support/base.py": SHARED,
+                "tests/test_m.py": "import support.base\nBaseTest = support.base.BaseTest\n",
+            },
+            "tests.support.base",
+        ),
+        (
+            {"tests/support/__init__.py": SHARED, "tests/test_m.py": "from support import BaseTest\n"},
+            "tests.support",
+        ),
+        # The nearest directory first, then those above with a conftest.
+        (
+            {
+                "tests/base.py": SHARED,
+                "tests/api/base.py": SHARED,
+                "tests/api/test_m.py": "from base import BaseTest\n",
+            },
+            "tests.api.base",
+        ),
+        (
+            {"tests/base.py": SHARED, "tests/conftest.py": "", "tests/api/test_m.py": "from base import BaseTest\n"},
+            "tests.base",
+        ),
+        ({"tests/base.py": SHARED, "tests/api/test_m.py": "from base import BaseTest\n"}, None),
+        # In a package, names start at the directory above it.
+        (
+            {
+                "tests/base.py": SHARED,
+                "tests/api/__init__.py": "",
+                "tests/api/test_m.py": "from base import BaseTest\n",
+            },
+            "tests.base",
+        ),
+        (
+            {
+                "tests/api/base.py": SHARED,
+                "tests/api/__init__.py": "",
+                "tests/api/test_m.py": "from api.base import BaseTest\n",
+            },
+            "tests.api.base",
+        ),
+        ({"tests/__init__.py": "", "tests/base.py": SHARED, "tests/test_m.py": "from base import BaseTest\n"}, None),
+        # A module of the project under that name wins, and a directory is not a library.
+        (
+            {"src/base/__init__.py": SHARED, "tests/base.py": "", "tests/test_m.py": "from base import BaseTest\n"},
+            "base",
+        ),
+        ({"tests/redis/test_m.py": "from redis import BaseTest\n", "tests/conftest.py": ""}, None),
+        ({"src/app/base.py": SHARED, "src/app/other.py": "from base import BaseTest\n"}, None),
+    ],
+)
+def test_the_imports_of_a_directory_without_a_package(
+    tmp_path: Path, files: dict[str, str], expected: str | None
+) -> None:
+    """Pytest puts the directory of a test on the path, so a bare name is the file beside it."""
+    for name, text in files.items():
+        write(tmp_path / name, text)
+    write(tmp_path / "src/app/__init__.py", "")
+    symbols = build(tmp_path)
+    importer = next(name for name, text in files.items() if text not in {"", SHARED})
+    module = importer.removesuffix(".py").replace("/", ".")
+    scope = symbols.module_scopes[module.removeprefix("src.")]
+    found = symbols.resolve(libcst.Name("BaseTest"), scope)
+    assert (found if found in symbols.classes else None) == (expected and f"{expected}.BaseTest")
+
+
+def test_a_test_with_a_base_beside_it(tmp_path: Path) -> None:
+    """Its helpers are its own, and nothing is reported."""
+    test = "from base import BaseTest\nclass TestX(BaseTest):\n    def test_a(self):\n        self.helper()\n"
+    files = {"src/app/__init__.py": "", "tests/base.py": SHARED, "tests/test_m.py": test}
+    symbols = project(tmp_path, files)
+    roots = roots_of(tmp_path, symbols)
+    assert (roots.async_roots, roots.sync_roots, roots.unfollowed) == (
+        {"tests.test_m.TestX.test_a": kinds.TEST},
+        {},
+        (),
+    )
+    assert "tests.base.BaseTest.helper" in reachable_from(roots, symbols)
 
 
 BASES = (
@@ -615,20 +852,114 @@ def test_edges_can_be_left_out(tmp_path: Path) -> None:
     assert set(found) == {"app.m.e", "app.m.Repo.load"}
 
 
-COUNT = 3000
-SECONDS = 1.0
+SIZES = (200, 400)
 
 
 def test_reachability_is_linear_and_has_no_order(tmp_path: Path) -> None:
-    """A long chain with many roots takes no more than its calls, and the order of the roots is of no account."""
-    chain = "".join(f"def f{n}():\n    f{n + 1}()\n    f{n // 2}()\n" for n in range(COUNT))
-    symbols = project(tmp_path, {"src/app/m.py": f"{chain}def f{COUNT}(): ...\n"})
+    """Each call is looked at once, however many roots there are, and the order of the roots is of no account."""
+    looked_at = []
+    for size in SIZES:
+        chain = "".join(f"def f{n}():\n    f{n + 1}()\n    f{n // 2}()\n" for n in range(size))
+        symbols = project(tmp_path / str(size), {"src/app/m.py": f"{chain}def f{size}(): ...\n"})
+        names = [f"app.m.f{n}" for n in range(size)]
+        edges: list[CallEdge] = []
+        found = reachable_from(names, symbols, follow=lambda edge, seen=edges: seen.append(edge) is None)
+        assert len(found) == size + 1
+        assert len(edges) == len(set(edges)) == len(CallGraph.build(symbols).edges)
+        looked_at.append(len(edges))
+        shuffled = random.Random(0).sample(names, len(names))
+        assert list(reachable_from(shuffled, symbols).items()) == list(found.items())
+    assert looked_at[1] / looked_at[0] == SIZES[1] / SIZES[0]
+
+
+def test_the_graph_is_built_once(tmp_path: Path) -> None:
+    """Everything that asks for the calls of one index gets the same graph."""
+    symbols = project(tmp_path, {"src/app/m.py": "def f(): ...\n"})
+    assert CallGraph.build(symbols) is CallGraph.build(symbols)
+    assert roots_of(tmp_path, symbols).graph is CallGraph.build(symbols)
+    assert CallGraph.build(build(tmp_path)) is not CallGraph.build(symbols)
+
+
+# -- contexts and references -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("h()", []),
+        ("lambda: h()", ["Lambda"]),
+        ("lambda a=h(): a", []),
+        ("[h() for a in x]", ["ListComp"]),
+        ("{h() for a in x}", ["SetComp"]),
+        ("{a: h() for a in x}", ["DictComp"]),
+        ("list(a for a in x if h())", ["GeneratorExp"]),
+        # The first iterable is evaluated outside.
+        ("list(a for a in h())", []),
+        ("list(b for a in x for b in h())", ["GeneratorExp"]),
+        ("[a for a in (b for b in x if h())]", ["GeneratorExp"]),
+        ("[lambda: h() for a in x]", ["ListComp", "Lambda"]),
+        ("sorted(x, key=lambda a: [h() for b in a])", ["Lambda", "ListComp"]),
+    ],
+)
+def test_the_expressions_around_a_call(tmp_path: Path, code: str, expected: list[str]) -> None:
+    """An edge has the lambdas and comprehensions between the call and its function, the outermost first."""
+    symbols = project(tmp_path, {"src/app/m.py": f"def h(): ...\ndef e(x):\n    {code}\n"})
     graph = CallGraph.build(symbols)
-    names = [f"app.m.f{n}" for n in range(COUNT)]
-    start = time.perf_counter()
-    found = reachable_from(names, symbols, graph=graph)
-    assert time.perf_counter() - start < SECONDS
-    assert len(found) == COUNT + 1
-    shuffled = random.Random(0).sample(names, len(names))
-    again = reachable_from(shuffled, symbols, graph=graph)
-    assert list(again.items()) == list(found.items())
+    (edge,) = graph.edges
+    assert (edge.caller, [type(node).__name__ for node in edge.within]) == ("app.m.e", expected)
+    assert [site.within for site in graph.code.calls if site.node is edge.node] == [edge.within]
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("made(h)", ("h", "argument", "made(h)")),
+        ("made(key=h)", ("h", "argument", "made(key=h)")),
+        ("made(*[h])", ("h", "item", None)),
+        ("made(partial(h, 1))", ("h", "argument", "partial(h, 1)")),
+        ("asyncio.to_thread(h)", ("h", "argument", "asyncio.to_thread(h)")),
+        ("[h]", ("h", "item", None)),
+        ("(1, h)", ("h", "item", None)),
+        ("{h}", ("h", "item", None)),
+        ("{'a': h}", ("h", "item", None)),
+        ("made({'a': [h]})", ("h", "item", None)),
+        ("made(h if x else None)", ("h", "argument", "made(h if x else None)")),
+        ("y = h", ("h", "value", None)),
+        ("y: object = h", ("h", "value", None)),
+        ("return h", ("h", "value", None)),
+        ("yield h", ("h", "value", None)),
+        ("def g(a=h): ...", ("h", "value", None)),
+        ("lambda: h", ("h", "value", None)),
+        ("made(r.load)", ("Repo.load", "argument", "made(r.load)")),
+        ("made(again)", ("again", "argument", "made(again)")),
+        # These are calls, properties, and names of something else.
+        *(
+            (code, None)
+            for code in ("h()", "made(h())", "made(r.size)", "made(x)", "h.name", "made(h.name)", "made(Repo)")
+        ),
+        *((code, None) for code in ("h, y = x", "@h\n    def g(): ...", "del h")),
+    ],
+)
+def test_functions_that_are_values(tmp_path: Path, code: str, expected: tuple[str, str, str | None] | None) -> None:
+    """A function that is named without being called is a reference, with its place and the call it is given to."""
+    source = f"{CALLS}def e(x, r: Repo):\n    {code}\n"
+    symbols = project(tmp_path, {"src/app/m.py": source})
+    found = [ref for ref in CallGraph.build(symbols).references if ref.holder == "app.m.e"]
+    text = libcst.Module([]).code_for_node
+    assert [
+        (ref.function.removeprefix("app.m."), ref.use, None if ref.call is None else text(ref.call)) for ref in found
+    ] == ([] if expected is None else [expected])
+    for ref in found:
+        line = source.splitlines()[ref.span.line - 1]
+        assert line[ref.span.column : ref.span.end_column] == text(ref.node)
+
+
+def test_references_outside_functions(tmp_path: Path) -> None:
+    """A table of a module or class and a quoted annotation: the first two are references."""
+    source = (
+        "from vendor import made\ndef h(): ...\nTABLE = {'h': h}\n"
+        "class C:\n    run = [lambda: made(h)]\n    x: 'made(h)'\n"
+    )
+    references = CallGraph.build(project(tmp_path, {"src/app/m.py": source})).references
+    found = [(ref.holder, ref.module, ref.use, [type(node).__name__ for node in ref.within]) for ref in references]
+    assert found == [("app.m", "app.m", "item", []), ("app.m.C", "app.m", "argument", ["Lambda"])]

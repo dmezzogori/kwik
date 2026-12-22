@@ -15,6 +15,7 @@ from libcst.helpers import get_absolute_module_from_package_for_import, get_full
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
+    from kwik_migrate.convert.imports import ImportRoots
     from kwik_migrate.index import ModuleInfo
 
 ScopeCategory = Literal["module", "class", "function", "type_parameters"]
@@ -187,9 +188,9 @@ class ModuleScopes:
     classes: list[RawClass]
 
 
-def collect(info: ModuleInfo) -> ModuleScopes:
-    """Collect the scopes of a module."""
-    collector = _Collector(info)
+def collect(info: ModuleInfo, imports: ImportRoots | None = None) -> ModuleScopes:
+    """Collect the scopes of a module; ``imports`` locates what tests import from the directories of tests."""
+    collector = _Collector(info, imports)
     info.wrapper.module.visit(collector)
     # A nonlocal name is the one an enclosing function binds anywhere in its body, also after the inner function.
     for scope in collector.scopes:  # outer scopes first
@@ -241,8 +242,9 @@ def _is_static(node: libcst.FunctionDef) -> bool:
 class _Collector(libcst.CSTVisitor):
     """Record every binding of a module in the scope Python gives it."""
 
-    def __init__(self, info: ModuleInfo) -> None:
+    def __init__(self, info: ModuleInfo, imports: ImportRoots | None) -> None:
         super().__init__()
+        self.imports = imports
         self.package = info.name if info.path.name == "__init__.py" else info.name.rpartition(".")[0]
         self.module = Scope("module", info.name, info.name)
         self.functions: list[RawFunction] = []
@@ -416,6 +418,9 @@ class _Collector(libcst.CSTVisitor):
     def visit_MatchMapping(self, node: libcst.MatchMapping) -> None:
         self._bind_pattern(node.rest)
 
+    def _prefix(self, path: str, names: Sequence[str] = ()) -> str:
+        return "" if self.imports is None else self.imports.prefix(self.module.name, path, names)
+
     def _load(self, path: str) -> None:
         parts = path.split(".")
         self.module.loaded.update(".".join(parts[: count + 1]) for count in range(len(parts)))
@@ -428,15 +433,21 @@ class _Collector(libcst.CSTVisitor):
     def visit_Import(self, node: libcst.Import) -> None:
         for alias in node.names:
             path = get_full_name_for_node(alias.name) or ""
+            prefix = self._prefix(path)
+            path = f"{prefix}{path}"
             self._load(path)
             if alias.asname is None:
-                top = path.partition(".")[0]
-                self.scope.bind(top, Imported(top))
+                top = path.removeprefix(prefix).partition(".")[0]
+                self.scope.bind(top, Imported(f"{prefix}{top}"))
             else:
                 self._bind_target(alias.asname.name, Imported(path))
 
     def visit_ImportFrom(self, node: libcst.ImportFrom) -> None:
         path = get_absolute_module_from_package_for_import(self.package, node)
+        if path is not None and not node.relative:
+            aliases = () if isinstance(node.names, libcst.ImportStar) else node.names
+            taken = [get_full_name_for_node(alias.name) or "" for alias in aliases]
+            path = f"{self._prefix(path, taken)}{path}"
         self._load(path or "")
         if isinstance(node.names, libcst.ImportStar):
             self.scope.stars.append((path, self.scope.tick()))
