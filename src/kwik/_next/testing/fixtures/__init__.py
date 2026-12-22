@@ -21,6 +21,7 @@ from kwik._next.testing.fixtures.core_fixtures import (
     settings,
 )
 from kwik._next.testing.fixtures.factories import permission_factory, role_factory, user_factory
+from kwik._next.testing.fixtures.runner_fixture import task_runner
 from kwik._next.testing.fixtures.transactions import bind_app_sessions, rolled_back_session
 from kwik._next.testing.plugin import pytest_collection_modifyitems, pytest_configure  # noqa: F401
 from kwik._next.testing.seed import seed_admin_user
@@ -41,5 +42,6 @@ __all__ = [
     "seed_admin_user",
     "session",
     "settings",
+    "task_runner",
     "user_factory",
 ]

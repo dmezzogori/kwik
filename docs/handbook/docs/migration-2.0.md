@@ -58,6 +58,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.bridge.call_sync` | function | new | Awaited; runs a sync function, such as a library that calls hooks, whose code can then use session and wait. |
 | `kwik.bridge.session` | function | new | Not awaited; the sync view of the session given to call_sync. |
 | `kwik.bridge.wait` | function | new | Not awaited; runs a coroutine to its end from the sync code that call_sync runs. |
+| `kwik.concurrency.run_blocking` | function | new | Coroutine; runs a blocking callable in a worker thread and returns its result. |
 | `kwik.core.password_policy.configure_password_policy` | function | unchanged | Also importable as `kwik.security.configure_password_policy`. |
 | `kwik.core.password_policy.password_min_length` | function | unchanged | Also importable as `kwik.security.password_min_length`. |
 | `kwik.crud.autocrud.AutoCRUD` | class | unchanged | Also importable as `kwik.crud.AutoCRUD`. |
@@ -182,6 +183,10 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.models.user.UserRole` | class | unchanged | Bases: `kwik.models.base.Base`, `kwik.models.mixins.RecordInfoMixin`. Also importable as `kwik.models.UserRole`. |
 | `kwik.routers.ApiKeyRouter` | class | unchanged | Bases: `fastapi.routing.APIRouter`. |
 | `kwik.routers.AuthenticatedRouter` | class | unchanged | Bases: `fastapi.routing.APIRouter`. |
+| `kwik.runner.AsyncRunner` | class | new | Runs coroutine functions from code that is not async, such as tasks of a task queue and scripts; takes a callable that returns the settings. |
+| `kwik.runner.AsyncRunner.run` | method | new | Sync; runs a coroutine function on a new event loop and returns its result; raises RuntimeError where an event loop is running. |
+| `kwik.runner.AsyncRunner.script` | method | new | Sync; runs a coroutine function and exits the process with the status it returns. |
+| `kwik.runner.AsyncRunner.transaction` | method | new | Gives the coroutine that run drives a KwikAsyncSession, committed when the block completes unless commit is false. Used with `async with`. |
 | `kwik.schemas.auth.RefreshRequest` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.RefreshRequest`. |
 | `kwik.schemas.mixins.ORMMixin` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.ORMMixin`. |
 | `kwik.schemas.mixins.RecordInfoMixin` | class | unchanged | Bases: `kwik.schemas.mixins.ORMMixin`. Also importable as `kwik.schemas.RecordInfoMixin`. |
@@ -250,6 +255,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.testing.fixtures.sibling_session` | fixture | new | A second session on the test's connection. |
 | `kwik.testing.fixtures.sync_engine` | fixture | new | Sync engine for code that stays sync. |
 | `kwik.testing.fixtures.sync_session` | fixture | new | Sync session on its own rolled-back connection. |
+| `kwik.testing.fixtures.task_runner` | fixture | new | Puts the transactions of every AsyncRunner on the test's connection. |
 | `kwik.testing.fixtures.transactions.rolled_back_session` | function | retyped | An async context manager over an AsyncConnection: async with rolled_back_session(engine) as session. Used with `async with`. Also importable as `kwik.testing.fixtures.rolled_back_session`. |
 | `kwik.testing.fixtures.worker_client.DEFAULT_ALLOWED_THREAD_PREFIXES` | attribute | unchanged | Thread-name prefixes the leak check allows. Also importable as `kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES`. |
 | `kwik.testing.fixtures.worker_client.WorkerClient` | class | removed | Replaced by the checks the client fixture runs. Also importable as `kwik.testing.fixtures.WorkerClient`. |
@@ -297,6 +303,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `sibling_session` | function | no | `contextlib.AbstractAsyncContextManager[kwik.database.KwikAsyncSession]` | new | A second session on the test's connection |
 | `sync_engine` | session | no | `sqlalchemy.engine.Engine` | new | Sync engine for code that stays sync |
 | `sync_session` | function | no | `sqlalchemy.orm.Session` | new | Sync session on its own rolled-back connection |
+| `task_runner` | function | no | `None` | new | Puts the transactions of every AsyncRunner on the test's connection |
 | `user_factory` | function | no | `collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.User]]` | retyped | The factory is an async callable |
 
 ### Methods of `AsyncSession`, `AsyncEngine` and `AsyncConnection`

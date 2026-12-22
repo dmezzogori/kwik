@@ -356,6 +356,19 @@ blocking = false
 note = "Not awaited; runs a coroutine to its end from the sync code that call_sync runs"
 
 [[symbol]]
+name = "kwik.concurrency.run_blocking"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Coroutine; runs a blocking callable in a worker thread and returns its result"
+
+[[symbol]]
 name = "kwik.core.password_policy.configure_password_policy"
 kind = "function"
 fate = "unchanged"
@@ -1968,6 +1981,58 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.runner.AsyncRunner"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Runs coroutine functions from code that is not async, such as tasks of a task queue and scripts; takes a callable that returns the settings"
+
+[[symbol]]
+name = "kwik.runner.AsyncRunner.run"
+kind = "method"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Sync; runs a coroutine function on a new event loop and returns its result; raises RuntimeError where an event loop is running"
+
+[[symbol]]
+name = "kwik.runner.AsyncRunner.script"
+kind = "method"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Sync; runs a coroutine function and exits the process with the status it returns"
+
+[[symbol]]
+name = "kwik.runner.AsyncRunner.transaction"
+kind = "method"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = true
+blocking = false
+note = "Gives the coroutine that run drives a KwikAsyncSession, committed when the block completes unless commit is false"
+
+[[symbol]]
 name = "kwik.schemas.auth.RefreshRequest"
 kind = "class"
 fate = "unchanged"
@@ -2852,6 +2917,19 @@ blocking = false
 note = "Sync session on its own rolled-back connection"
 
 [[symbol]]
+name = "kwik.testing.fixtures.task_runner"
+kind = "fixture"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Puts the transactions of every AsyncRunner on the test's connection"
+
+[[symbol]]
 name = "kwik.testing.fixtures.transactions.rolled_back_session"
 kind = "function"
 fate = "retyped"
@@ -3212,6 +3290,14 @@ async = false
 type = "sqlalchemy.orm.Session"
 fate = "new"
 note = "Sync session on its own rolled-back connection"
+
+[[fixture]]
+name = "task_runner"
+scope = "function"
+async = false
+type = "None"
+fate = "new"
+note = "Puts the transactions of every AsyncRunner on the test's connection"
 
 [[fixture]]
 name = "user_factory"
