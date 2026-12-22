@@ -5,9 +5,9 @@ What gets both may give one the other, as ``with_retry(put, db, name)`` does. No
 converts ``put`` because of it. When nothing else does either, it stays sync and gets the async session of the split
 task: nothing awaits what it does with it, and what it writes is lost without an error. Such a task is left after all.
 
-A function that is converted has a finding where it is passed on, and a call of an ``async def`` function is taken as
-it is. Which functions are converted is only known at the end, so the analysis starts again when it finds such a task.
-Each time leaves at least one more, so it ends.
+A function that is converted has a finding where it is passed on. An ``async def`` function may get both when it awaits
+what it calls; one that an earlier run made so does not. Which functions are converted is only known at the end, so the
+analysis starts again when it finds such a task. Each time leaves at least one more, so it ends.
 """
 
 from __future__ import annotations
@@ -26,11 +26,11 @@ from kwik_migrate.convert.uses import CallSite, given_to
 from kwik_migrate.convert.values import State
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Iterator
+    from collections.abc import Collection, Iterable, Iterator, Sequence
     from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.fixpoint import Facts
-    from kwik_migrate.convert.scopes import Scope
+    from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import SymbolIndex
 
@@ -56,10 +56,10 @@ def tasks_to_leave(
         if task not in facts.split_tasks or task in found or not _has_session(site, facts):
             continue
         callees = facts.symbols.definitions_behind(site.node.func, site.scope)
-        is_plain = any(raw.node.asynchronous is None for raw in callees)
-        if not is_plain and not facts.symbols.classes_named(site.node.func, site.scope):
+        if not callees and not facts.symbols.classes_named(site.node.func, site.scope):
             continue  # what is not of the project gives a function no session, or the task is left already
-        what = next(_beside(site, facts, converted, reported), None)
+        given = _beside(site, facts, converted, reported)
+        what = next((one for one, is_certain in given if is_certain or not _await_what_they_have(callees, facts)), None)
         if what is not None:
             callee = libcst.Module([]).code_for_node(site.node.func)
             place = site_of(site.node, site.module, facts.symbols)
@@ -77,13 +77,36 @@ def _has_session(call: Site[libcst.Call], facts: Facts) -> bool:
     )
 
 
+def _await_what_they_have(callees: Sequence[RawFunction], facts: Facts) -> bool:
+    """
+    Tell whether ``async def`` functions, with all that they call, await the calls of what they do not know by name.
+
+    That is what a parameter or another variable has, an item, or an attribute of the object of a method.
+    """
+    if not callees or any(raw.node.asynchronous is None for raw in callees):
+        return False
+    symbols, reached = facts.symbols, nearest({raw.name: raw.name for raw in callees}, facts.called)
+    functions = [raw for name in reached for raw in symbols.definitions_of(name, rebound=True)]
+    for call, scope in ((call, raw.scope) for raw in functions for call in raw.calls):
+        func = call.func
+        if isinstance(func, libcst.Attribute):
+            is_own = isinstance(func.value, libcst.Name) and func.value.value == scope.self_name
+            is_held = is_own and not symbols.definitions_behind(func, scope)
+        else:
+            is_held = symbols.resolve(func, scope) is None
+        if is_held and call not in facts.graph.code.awaited and call not in facts.uses.run_by:
+            return False
+    return True
+
+
 def _beside(
     call: Site[libcst.Call], facts: Facts, converted: AbstractSet[str], reported: Collection[tuple[CallSite, str]]
-) -> Iterator[str]:
+) -> Iterator[tuple[str, bool]]:
     """
     Yield what a call is given that may use a session and has no finding: functions, lambdas and classes.
 
-    They may also be in a list, or in the object whose method it calls. A task has a session of its own.
+    They may also be in a list, or in the object whose method it calls. A task has a session of its own. Each comes with
+    whether it is certain that nothing awaits it there, as when the source shows what is done with one function.
     """
     symbols = facts.symbols
     passed = _with_items([arg.value for arg in call.node.args], call.scope, symbols)
@@ -94,18 +117,19 @@ def _beside(
         if name in facts.tasks or (place, name) in reported or not any(one.has(place) for one in places):
             continue
         known = facts.references.given_to(reference)
-        if (known is None or known.handling != "awaited") and _may_use_session(name, facts):
-            yield f"`{name}`"
+        handling = "unknown" if known is None else known.handling
+        if handling != "awaited" and _may_use_session(name, facts):
+            yield f"`{name}`", handling != "unknown"
     for node, scope in passed:
         if isinstance(node, libcst.Lambda):
             own = {param.name.value for _, param in parameters_of(node.params)}
             if any(_is_of_session(one.node, own, facts) for one in facts.graph.code.calls if node in one.within):
-                yield "a lambda"
+                yield "a lambda", False
         for cls in symbols.classes_named(node, scope) if isinstance(node, libcst.Name | libcst.Attribute) else ():
             bases = [symbols.classes[one] for one in symbols.order_behind(cls) if one in symbols.classes]
             methods = {f"{base.name}.{name}" for base in bases for name in base.scope.bindings} - converted
             if any(_may_use_session(name, facts) for name in sorted(methods & symbols.functions.keys())):
-                yield f"`{cls}`"
+                yield f"`{cls}`", False
 
 
 def _with_items(
@@ -135,10 +159,13 @@ def _is_of_session(call: libcst.Call, parameters: Collection[str], facts: Facts)
     """
     Tell whether a call is that of a method that a session makes a coroutine, on a parameter or an attribute of one.
 
-    Only the name of the method says so. A dictionary has a ``get`` too, but no session gets anything by a text.
+    Only the name of the method says so. A dictionary has a ``get`` too, but that of a session has two arguments, the
+    first of them no text. ``close`` may be that of anything, and stores nothing.
     """
     node = call.func
     if not isinstance(node, libcst.Attribute) or (call.args and isinstance(call.args[0].value, libcst.SimpleString)):
+        return False
+    if node.attr.value == "close" or (node.attr.value == "get" and len(call.args) == 1):
         return False
     method = facts.symbols.manifest.session_methods.get(("AsyncSession", node.attr.value))
     while isinstance(node, libcst.Attribute):

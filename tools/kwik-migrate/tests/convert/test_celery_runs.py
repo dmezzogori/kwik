@@ -598,6 +598,159 @@ def test_a_function_that_awaits_what_the_task_passes_on(tmp_path: Path) -> None:
     assert outcome(tmp_path / "new", Stage(is_new=True), [1, 2]) == before
 
 
+GIVEN = (
+    "def put(session: Session, n):\n    session.delete(n)\nclass Keep:\n    def __init__(self, session: Session):\n"
+    "        self.session = session\n    def put(self, n):\n        self.session.delete(n)\n"
+)
+GETS_BOTH = {
+    "a function": ("def load(session: Session, keep):\n    add(session)\n    keep(session, 1)\n", "load(db, put)"),
+    "a function under another name": (
+        "def load(session: Session, keep):\n    add(session)\n    other = keep\n    other(session, 1)\n",
+        "load(db, put)",
+    ),
+    "a function that one of its own calls": (
+        "def load(session: Session, keep):\n    add(session)\n    def one():\n        keep(session, 1)\n    one()\n",
+        "load(db, put)",
+    ),
+    "a function that it passes on": (
+        (
+            "def inner(session: Session, keep):\n    add(session)\n    keep(session, 1)\n"
+            "def load(session: Session, function):\n    inner(session, function)\n"
+        ),
+        "load(db, put)",
+    ),
+    "a list": (
+        "def load(session: Session, steps):\n    add(session)\n    for step in steps:\n        step(session, 1)\n",
+        "load(db, [put])",
+    ),
+    "a function that something else calls": (
+        "def load(session: Session, keep):\n    add(session)\n    list(map(keep, [session], [1]))\n",
+        "load(db, put)",
+    ),
+    "a list that it passes on": (
+        (
+            "def inner(session: Session, steps):\n    add(session)\n    for step in steps:\n        step(session, 1)\n"
+            "def load(session: Session, steps):\n    inner(session, steps)\n"
+        ),
+        "load(db, [put])",
+    ),
+    "a dictionary": (
+        "def load(session: Session, steps):\n    add(session)\n    steps['a'](session, 1)\n",
+        "load(db, {'a': put})",
+    ),
+    "a lambda": (
+        "def load(session: Session, keep):\n    add(session)\n    keep(session)\n",
+        "load(db, lambda own: own.delete(1))",
+    ),
+    "a class": ("def load(session: Session, cls):\n    add(session)\n    cls(session).put(1)\n", "load(db, Keep)"),
+    "an object with the function": (
+        (
+            "class Step:\n    def __init__(self, function):\n        self.function = function\n"
+            "    def run(self, session: Session):\n        add(session)\n        self.function(session, 1)\n"
+        ),
+        "Step(put).run(db)",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", GETS_BOTH)
+def test_a_coroutine_function_that_an_earlier_run_made(tmp_path: Path, name: str) -> None:
+    """
+    What gets the session and a function is ``async def`` after a first run, and does not await the function.
+
+    So the task is left with the same entry in each run, also when nothing has changed in between.
+    """
+    source, use = GETS_BOTH[name]
+    imports = "from sqlalchemy.orm import Session\nfrom app.books import add\n"
+    tasks = f"{HEADER}{imports}{GIVEN}{source}{OWN}        {use}\n"
+    files = SUPPORT | {"src/app/books.py": BOOKS, "src/app/api.py": ROUTE, TASKS: tasks}
+    [once] = [entry for entry in convert_files(tmp_path / "once", files).entries if entry.code != "CV021"]
+    assert once.code == "CV042"
+    first = convert_files(tmp_path / "twice", files | {JOBS: "", "pyproject.toml": ""})
+    assert "async def " in first.files[TASKS]
+    second = convert_files(tmp_path / "twice", files | first.files | {JOBS: SUPPORT[JOBS]})
+    assert _said(entry for entry in second.entries if entry.code != "CV021") == _said([once])
+
+
+@pytest.mark.parametrize(
+    ("name", "call"),
+    [
+        ("a function", "keep(session, 1)"),
+        ("a list that it passes on", "step(session, 1)"),
+        ("an object with the function", "self.function(session, 1)"),
+    ],
+)
+def test_a_coroutine_function_that_is_corrected(tmp_path: Path, name: str, call: str) -> None:
+    """Once it awaits the function, and this one is a coroutine function too, the task is split and does what it did."""
+    source, use = GETS_BOTH[name]
+    imports = "from sqlalchemy.orm import Session\nfrom app.books import add\n"
+    tasks = f"{HEADER}{imports}{GIVEN}{source}{OWN}        {use}\n"
+    files = SUPPORT | {"src/app/books.py": BOOKS, "src/app/api.py": ROUTE, TASKS: tasks}
+    write_files(tmp_path / "old", files)
+    changed = convert_files(tmp_path / "new", files).files
+    for old, new in (
+        (f"  {call}", f"  await {call}"),
+        ("\ndef put(session: Session, n):\n    session", "\nasync def put(session, n):\n    await session"),
+    ):
+        assert changed[TASKS].count(old) == 1
+        changed[TASKS] = changed[TASKS].replace(old, new)
+    second = convert_files(tmp_path / "new", files | changed)
+    assert (set(second.codes) <= {"CV021"}, "return runner.run(_t_body, x)" in second.files[TASKS]) == (True, True)
+    before = outcome(tmp_path / "old", Stage(is_new=False), [1, 2])
+    assert outcome(tmp_path / "new", Stage(is_new=True), [1, 2]) == before
+
+
+RESULTS = (
+    "store(db, 1)",
+    "return store(db, 1)",
+    "return [store(db, n) for n in x]",
+    "return [Rows(db).store(n) for n in x]",
+    "return {'total': store(db, 1)}",
+    "return {n: store(db, n) for n in x}",
+    "return {'all': [store(db, n) for n in x], 'one': store(db, 3)}",
+    "ids = [store(db, n) for n in x]\nreturn ids",
+    "ids = [store(db, n) for n in x]\nreturn ids, Rows(db).store(3)",
+    "ids = []\nfor n in x:\n    ids.append(store(db, n))\nreturn ids",
+    "found = {}\nfor n in x:\n    found[n] = store(db, n)\nreturn found",
+    "found = []\ndef go(n):\n    found.append(store(db, n))\nfor n in x:\n    go(n)\nreturn found",
+    "def go(n):\n    return [store(db, n)]\nreturn [go(n) for n in x]",
+    "total = store(db, 1)\nlog('then')\nreturn total",
+    "total = store(db, 1)\nreturn total, 'x'",
+    "return store(db, 1) if x else store(db, 2)",
+    "return store(db, 1) + store(db, 2)",
+    "return f'{store(db, 1)} rows'",
+    "return len([store(db, n) for n in x])",
+    "return sorted([store(db, n) for n in x], reverse=True)",
+    "return list([store(db, n) for n in x])",
+    "return sum([store(db, n) for n in x])",
+    "return max(store(db, 1), 0)",
+    "if store(db, 1):\n    log('yes')",
+    "first, *rest = [store(db, n) for n in [1, 2]]\nreturn first",
+    "return store(db, store(db, 1) + 1)",
+)
+"""What a task may do with what a function gives that has a session."""
+
+
+@pytest.mark.parametrize("use", RESULTS)
+def test_the_results_of_a_task_that_is_converted_twice(tmp_path: Path, use: str) -> None:
+    """The task awaits each call where it needs the result, also in what it returns, as in one conversion."""
+    books = (
+        "from sqlalchemy.orm import Session\ndef store(session: Session, n):\n    session.flush()\n"
+        "    session.delete(n)\n    return n\nclass Rows:\n    def __init__(self, session: Session):\n"
+        "        self.session = session\n    def store(self, n):\n        return store(self.session, n)\n"
+    )
+    route = ROUTE.replace("import add", "import Rows, store").replace("add(session)", "Rows(session).store(1)")
+    tasks = f"{HEADER}from app.books import Rows, store\n{OWN}{indent(use, ' ' * 8)}\n"
+    files = SUPPORT | {"src/app/books.py": books, "src/app/api.py": route, TASKS: tasks}
+    write_files(tmp_path / "old", files)
+    once = convert_files(tmp_path / "once", files)
+    first = convert_files(tmp_path / "twice", files | {JOBS: "", "pyproject.toml": ""})
+    second = convert_files(tmp_path / "twice", files | first.files | {JOBS: SUPPORT[JOBS]})
+    assert (second.codes, second.files[TASKS]) == ([], once.files[TASKS])
+    before = outcome(tmp_path / "old", Stage(is_new=False), [1, 2])
+    assert outcome(tmp_path / "twice", Stage(is_new=True), [1, 2]) == before
+
+
 def test_the_arguments_of_a_split_task(tmp_path: Path) -> None:
     """The body gets each one under the name that it has in the task."""
     source = (

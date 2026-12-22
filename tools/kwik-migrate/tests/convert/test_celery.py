@@ -581,7 +581,8 @@ GIVES = (
     "class Now:\n    def __init__(self, function, session: Session):\n        function(session)\n"
     "class Late(Repo): ...\ndef make(cls, session: Session):\n    return cls(session)\n"
     "class Step:\n    def __init__(self, function):\n        self.function = function\n"
-    "    def run(self, session: Session):\n        self.function(session)\nSTEPS = [log, put]\nSTEP = Step(put)\n"
+    "    def run(self, session: Session):\n        self.function(session)\ndef give(functions, session: Session):\n"
+    "    log(functions, session)\nSTEPS = [log, put]\nSTEP = Step(put)\n"
 )
 """Functions and a class that nothing but the task leads to, and what gets one of them with a session."""
 SHARED = "create_engine(make_settings())"
@@ -1169,6 +1170,7 @@ LEFT = {
             ("Now(put, db)", "Now", "`app.tasks.put`"),
             ("Step(put).run(db)", "Step(put).run", "`app.tasks.put`"),
             ("STEP.run(db)", "STEP.run", "`app.tasks.put`"),
+            ("give(STEPS, db)", "give", "`app.tasks.put`"),
             ("Repo(db).each(put)", "Repo(db).each", "`app.tasks.put`"),
             ("make(Repo, db).put()", "make", "`app.tasks.Repo`"),
             ("make(Late, db).put()", "make", "`app.tasks.Late`"),
@@ -1794,7 +1796,7 @@ CALLS = {
         f"{DATACLASSES}from app.kept import old\n@dataclass\nclass Book:\n    name: str\n"
         "    def title(self):\n        return self.name.title()\n"
         "def every(session: Session, function, *args):\n    return [function(one) for one in args]\n"
-        "def name(row):\n    return row.name, row.get('a'), row.get('a', 1)\n"
+        "def name(row):\n    return row.name, row.get('a'), row.get('a', 1), row.get(log), row.close()\n"
         "def typed(row: dict[str, int]):\n    return row.get(1, 2)\ndef keep(session: Session):\n    session.add(1)\n"
         "def keep_it(session):\n    session.add(1)\n"
         "async def hand_made(function, session: Session):\n    await function(session)\n"
@@ -1975,6 +1977,9 @@ def test_calls_that_a_split_task_may_have(tmp_path: Path, name: str) -> None:
         "Step(put)\n        Repo(db)",
         "note(put, db)",
         "all_of([put], db)",
+        "at_once([put], db)",
+        "Own([put]).run(db)",
+        "made(Repo, db)",
         "make(Repo, db)\n        Repo(db).put()",
         "make(Repo, 1)",
         "Shelf.of(db).put()",
@@ -1991,8 +1996,14 @@ def test_a_function_that_does_not_get_the_session(tmp_path: Path, use: str) -> N
     session of its own.
     """
     source = (
-        f"from kwik.crud import Context\n{GIVES}def note(function, session: Session):\n    log(function.__name__)\n"
+        f"import asyncio\nfrom kwik.crud import Context\n{GIVES}"
+        "def note(function, session: Session):\n    log(function.__name__)\n"
         "async def all_of(functions, own: Session):\n    for function in functions:\n        await function(own)\n"
+        "async def at_once(functions, own: Session):\n    count = len(functions)\n    own.add(count)\n"
+        "    await asyncio.gather(*[function(own) for function in functions])\n"
+        "class Own:\n    def __init__(self, functions):\n        self.first = functions[0]\n    def note(self):\n"
+        "        log(1)\n    async def run(self, own: Session):\n        self.note()\n        await self.first(own)\n"
+        "async def made(make, own: Session):\n    def note():\n        log(1)\n    note()\n    await make(own)\n"
         "class Shelf(Repo):\n    @classmethod\n    def of(cls, own: Session) -> 'Shelf':\n        return cls(own)\n"
         "    def other(self):\n        self.session.flush()\n"
         "def send(task, session: Session):\n    log(lambda: task.delay(session.info))\n"
@@ -2002,6 +2013,14 @@ def test_a_function_that_does_not_get_the_session(tmp_path: Path, use: str) -> N
     converted = _convert(tmp_path, source)
     assert set(converted.codes) <= {"CV021"}
     assert "return runner.run(_t_body, x)" in converted.files["src/app/tasks.py"]
+
+
+def test_a_coroutine_that_a_task_keeps(tmp_path: Path) -> None:
+    """The function was ``async def`` before: its coroutine may be meant in an attribute, and cannot be in a result."""
+    source = f"async def tell(n):\n    return n\n{TASK}        log.later = tell(1)\n        return [tell(2)]\n"
+    converted = _convert(tmp_path, source)
+    assert converted.codes == ["CV011"]
+    assert "        log.later = tell(1)\n        return [await tell(2)]\n" in converted.files["src/app/tasks.py"]
 
 
 def test_an_engine_that_a_task_shares_with_a_route(tmp_path: Path) -> None:

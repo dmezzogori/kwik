@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.calls import CallEdge
     from kwik_migrate.convert.config import Config
+    from kwik_migrate.convert.held import Fate
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.roots import Roots
     from kwik_migrate.convert.scopes import Scope
@@ -401,8 +402,16 @@ class Facts:
             return "await"
         if is_new and not self.gives_the_same(use.target, converted, was_coroutine=True):
             return "await"
-        kinds = {fate.kind for fate in self.uses.held.fates(use.code)}
+        kinds = {fate.kind for fate in self.uses.held.fates(use.code) if not self._is_result_of_task(fate)}
         return "await" if kinds <= {"needed"} else "run" if kinds == {"run"} else "unknown"
+
+    def _is_result_of_task(self, fate: Fate) -> bool:
+        """
+        Tell whether a task that is split, or a function in it, returns a value: a coroutine cannot be meant there.
+
+        A worker stores what the task gives, and an earlier run has left all of the task as it was.
+        """
+        return isinstance(fate.node, libcst.Return) and self.is_in_split_task(fate.scope.name)
 
     def gives_the_same(
         self, function: str, converted: Collection[str] | None = None, *, was_coroutine: bool = False
