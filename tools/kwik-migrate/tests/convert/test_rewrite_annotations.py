@@ -65,6 +65,22 @@ def test_a_parameter_with_sessions_in_it(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        r'"Annotated[Session, Depends(get_db), \"the session\"]"',
+        r'"Annotated[\"Session\", Depends(get_db)]"',
+        r"'Annotated[Session, Depends(get_db), \'\\n\']'",
+        r"'\x53ession'",
+    ],
+)
+def test_an_annotation_with_an_escape(tmp_path: Path, annotation: str) -> None:
+    """What stands in quotes is not what the source has there, so the text stays, with the import that it names."""
+    source = f"def f(s: {annotation} = Depends(get_db)):\n    s.commit()\n"
+    changed = f"async def f(s: {annotation} = Depends(get_db)):\n    await s.commit()\n"
+    assert converted(tmp_path, source) == changed
+
+
 def test_every_kind_of_parameter(tmp_path: Path) -> None:
     """Also those by position or by name alone, and what is unpacked."""
     source = (

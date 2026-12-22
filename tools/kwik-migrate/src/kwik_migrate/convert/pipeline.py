@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -11,6 +12,7 @@ from kwik_migrate.convert.roots import find_roots
 from kwik_migrate.convert.symbols import SymbolIndex
 from kwik_migrate.convert.transform import ModuleTransformer
 from kwik_migrate.index import SRC_DIR, ProjectIndex
+from kwik_migrate.report import Entry
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -20,7 +22,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.transform import FileStats, Hook, ModuleContext
-    from kwik_migrate.report import Entry
+    from kwik_migrate.index import ModuleInfo
 
 HOOKS: tuple[Callable[[ModuleContext], Hook], ...] = (rewrite_core.CoreRewrites,)
 """What edits each module, in this order: core, special rewrites, tasks of Celery, tests. See ``transform.Hook``."""
@@ -48,7 +50,8 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
     Convert the project at ``root``: its ``src`` directory, or all of it without one, and its tests.
 
     The analysis decides for the whole project at once, and then each module is rewritten in one pass. When ``root``
-    was converted before, nothing changes.
+    was converted before, nothing changes. A file that cannot be rewritten stays as it is and has a ``PARSE`` entry
+    that says why; the others are converted.
     """
     sources = root / SRC_DIR
     paths = [sources if sources.is_dir() else root, root / config.tests_path]
@@ -63,8 +66,15 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
     ]
     result = ConvertResult({}, entries, {}, {})
     for module in index.iter_modules():
-        transformer = ModuleTransformer(analysis, manifest, config, module, HOOKS)
-        source = transformer.rewrite()
+        try:
+            transformer = ModuleTransformer(analysis, manifest, config, module, HOOKS)
+            source = transformer.rewrite()
+            if source != module.code:
+                _check(module, source)
+        except Exception as exc:  # noqa: BLE001 - whatever fails here is about this file alone
+            reason = " ".join(f"{type(exc).__name__}: {exc}".split())
+            entries.append(Entry("PARSE", module.path, 1, f"the file was not converted: {reason}"))
+            continue
         entries += transformer.context.entries
         if source != module.code:
             result.sources[module.path] = source
@@ -72,3 +82,13 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
             result.encodings[module.path] = module.wrapper.module.encoding
     entries.sort()
     return result
+
+
+def _check(module: ModuleInfo, source: str) -> None:
+    """Raise an error when the new source of a module is no Python, or would lose a part of the file."""
+    if module.wrapper.module.bytes != module.path.read_bytes():
+        msg = "LibCST gives back another text than the file has"
+        raise ValueError(msg)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # what the source has of them, it had before
+        compile(source, "the new source", "exec", dont_inherit=True)

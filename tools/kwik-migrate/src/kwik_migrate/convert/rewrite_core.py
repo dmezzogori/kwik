@@ -123,11 +123,11 @@ class CoreRewrites(Hook):
         Return the edits of an annotation.
 
         With ``retypes`` it names the async class of a session or the like, and ``of_generator`` says that it is what
-        an async generator gives.
+        an async generator gives. One in quotes that has an escape gets none: its text is not that of an expression.
         """
         symbols = self.context.symbols
         if isinstance(annotation, libcst.SimpleString):
-            parsed = symbols.parse(annotation)
+            parsed = symbols.parse(annotation) if annotation.raw_value == annotation.evaluated_value else None
             edits = {} if parsed is None else self._annotated(parsed, scope, retypes=retypes, of_generator=of_generator)
             return {annotation: _in_quotes(annotation, parsed, edits)} if parsed is not None and edits else {}
         edits = {}

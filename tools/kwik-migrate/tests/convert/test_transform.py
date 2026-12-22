@@ -13,7 +13,7 @@ from kwik_migrate.convert.rewrite_core import CoreRewrites
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.transform import FileStats, Hook, ModuleTransformer
 
-from .conftest import analyse_, project, symbol_row
+from .conftest import analyse_, project, symbol_row, write_files
 from .snippets import convert_files, convert_module
 
 USERS = "from kwik.crud import crud_users\n"
@@ -277,6 +277,69 @@ def test_bytes(tmp_path: Path, encoding: str, header: str, mark: bytes, newline:
     )
     done = result.sources[path].encode(result.encodings[path])
     assert done == mark + changed.replace("\n", newline).encode(encoding)
+
+
+class _Breaks(Hook):
+    """Gives what LibCST or Python cannot read, or fails, in the module that says so."""
+
+    def leave_Name(self, original: libcst.Name, updated: libcst.Name) -> libcst.BaseExpression:  # noqa: N802
+        """Break a name."""
+        match original.value:
+            case "invalid":
+                return libcst.BinaryOperation(updated, libcst.In(), updated, lpar=[libcst.LeftParen()])
+            case "unreadable":
+                return libcst.SimpleString("'a'b'")
+            case "misplaced":
+                return libcst.Await(updated)
+            case "failing":
+                message = "no such\nname"
+                raise LookupError(message)
+        return updated
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("invalid", "CSTValidationError: Cannot have left paren without right paren"),
+        ("unreadable", "SyntaxError: unterminated string literal"),
+        ("misplaced", "SyntaxError: 'await' outside function"),
+        ("failing", "LookupError: no such name"),
+    ],
+)
+def test_a_file_that_cannot_be_converted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, reason: str
+) -> None:
+    """It stays as it is and has one entry, also when it had others from the hooks; the other files are converted."""
+    monkeypatch.setattr(pipeline, "HOOKS", (CoreRewrites, _Sleeps, _Breaks))
+    broken = f"{USERS}from vendor import pause\npause()\n{LOAD}{name}\n"
+    files = {"src/app/m.py": f"{USERS}{LOAD}", "src/app/a.py": broken, "src/app/z.py": f"{USERS}{LOAD}"}
+    write_files(tmp_path, files | {"pyproject.toml": ROOTS})
+    result = convert(tmp_path, Config.load(tmp_path), Manifest.load())
+    assert [path.name for path in result.sources] == [path.name for path in result.stats] == ["m.py", "z.py"]
+    [entry] = [entry for entry in result.entries if entry.path.name == "a.py"]
+    assert (entry.code, entry.line) == ("PARSE", 1)
+    assert entry.message.startswith("the file was not converted: ")
+    assert reason in entry.message
+    assert "\n" not in entry.message
+
+
+@pytest.mark.parametrize(
+    "lost", [b"def g():\n    pass\n   # odd\n\x0cy = 1\n", b"y = 1\r"], ids=["a comment", "the last end of a line"]
+)
+@pytest.mark.parametrize("newline", [b"\n", b"\r"])
+def test_a_file_that_does_not_come_back_whole(tmp_path: Path, lost: bytes, newline: bytes) -> None:
+    """LibCST drops some text: such a file is not written, and has an entry when the conversion would change it."""
+    lost = lost.replace(b"\n", newline)
+    sources = {"m.py": f"{USERS}{LOAD}".encode().replace(b"\n", newline) + lost, "plain.py": lost}
+    project(tmp_path, dict.fromkeys((f"src/app/{name}" for name in sources), "") | {"pyproject.toml": ROOTS})
+    for name, source in sources.items():
+        (tmp_path / "src/app" / name).write_bytes(source)
+    is_whole = {name: libcst.parse_module(source).bytes == source for name, source in sources.items()}
+    result = convert(tmp_path, Config.load(tmp_path), Manifest.load())
+    assert [path.name for path in result.sources] == ["m.py"] * is_whole["m.py"]
+    found = [(entry.code, entry.path.name) for entry in result.entries]
+    assert found == [("PARSE", "m.py")] * (not is_whole["m.py"])
+    assert is_whole["m.py"] or "gives back" in result.entries[0].message
 
 
 # -- new names of kwik -----------------------------------------------------------------------------------------
