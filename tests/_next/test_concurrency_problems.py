@@ -37,6 +37,7 @@ from kwik._next.testing import IdentityAwareTestClient
 from kwik.database import async_session_scope
 from kwik.exceptions import AccessDeniedError
 from kwik.models import Base, Role
+from tests._next.support import admin_headers_for
 from tests._next.testing.role_app import count_roles, count_roles_outside
 from tests.shared import marker_name
 
@@ -216,11 +217,6 @@ def kwik_app(settings: BaseKwikSettings) -> Kwik:
 def engine_of(session_factory: Callable[[], AsyncSession]) -> AsyncEngine:
     """Return the engine of the sessions that `session_factory` makes."""
     return session_factory().bind
-
-
-async def admin_headers_for(client: KwikClient, user: User) -> dict[str, str]:
-    """Return the headers with which `user` is authenticated in a request of `client`."""
-    return {"Authorization": f"Bearer {await IdentityAwareTestClient(client).token_for(user)}"}
 
 
 async def test_more_requests_at_once_than_connections_all_succeed(

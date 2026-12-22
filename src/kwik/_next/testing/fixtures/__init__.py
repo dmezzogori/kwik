@@ -20,9 +20,10 @@ override has to keep, and what it can rely on:
 application gets sessions of its own on the same connection, so `session.rollback()` after a request also undoes what \
 the application committed there, when `session` had sent a statement in its transaction before the request. A \
 statement of either fails when it waits more than five seconds for a lock. |
-| `kwik_app` | session | Any `Kwik`. Its lifespan starts once per worker, for the first test whose `client` uses it, \
-and stops at the end of the test session, where it must leave no thread or task running. When directories have a \
-`kwik_app` each, what the later ones request may be torn down before that: a shutdown must not need it. |
+| `kwik_app` | session | Any `Kwik`. Its lifespan starts once per worker, for the first test whose `client` or \
+`concurrent_client` uses it, and stops at the end of the test session, where it must leave no thread or task running. \
+When directories have a `kwik_app` each, what the later ones request may be torn down before that: a shutdown must not \
+need it. |
 | `auth_store` | session | The store of the default `kwik_app`, which alone requests it; an application that overrides \
 `kwik_app` with a store of its own, or one it builds per request, ignores it. |
 | `client` | function | Binds the application's sessions to the test, fails the test for changes that are not flushed \
@@ -30,7 +31,7 @@ before a request, reads the held objects again after it, and checks for what the
 request at a time, besides those that the running request makes itself; `concurrent_client` is for tests of \
 concurrency. An override extends it by requesting `client`. |
 | `kwik_allowed_thread_prefixes` | session | `DEFAULT_ALLOWED_THREAD_PREFIXES` plus the prefixes of the application's \
-own threads; `client` reads it for each test. |
+own threads; `client` and `concurrent_client` read it for each test. |
 | `sync_engine` | session | A sync engine on the worker's database, for code that stays sync. |
 | `sync_session` | function | A sync session on its own rolled-back connection of `sync_engine`; it does not see what \
 `session` flushed. |
@@ -44,7 +45,7 @@ the worker's database that is dropped after the test. It is refused with `sessio
 engine on the database to be in `engine_registry` and the right to create databases. An override extends it by \
 requesting `concurrent_client`. |
 
-Three rules concern the time while a request runs:
+Three rules concern the time while a request of `client` runs:
 
 - Only the code of the request uses `session` or a sibling of it then; any other use fails the test at once.
 - A relationship that an endpoint reads without its loader option raises as in production, also when the test has it

@@ -7,6 +7,8 @@ The behaviour of requests that run at the same time is pinned in `tests/_next/te
 from __future__ import annotations
 
 import asyncio
+import threading
+from contextlib import contextmanager, nullcontext
 from http import HTTPStatus
 from typing import TYPE_CHECKING, NoReturn
 from uuid import UUID, uuid4
@@ -19,20 +21,32 @@ from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.pool import NullPool
 
 from kwik._next.applications import Kwik
+from kwik._next.testing import IdentityAwareTestClient
 from kwik._next.testing.fixtures import DEFAULT_ALLOWED_THREAD_PREFIXES, app_client, concurrent, rolled_back_session
 from kwik._next.testing.fixtures.app_client import LifespanRegistry, bound_client
 from kwik._next.testing.fixtures.concurrent import client_on_a_clone
 from kwik.database import create_async_engine, on_engine_created
 from kwik.models import User
 from tests._next.testing.inner_run import INI
-from tests._next.testing.role_app import ROLES_PATH, count_roles_outside, role_application
+from tests._next.testing.role_app import (
+    ACT_PATH,
+    CALLER_PATH,
+    HELD_PATH,
+    ROLES_PATH,
+    count_roles,
+    count_roles_outside,
+    database_store,
+    role_application,
+)
 from tests.shared import marker_name
 
 if TYPE_CHECKING:
     import weakref
-    from collections.abc import AsyncGenerator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
     from contextlib import AbstractAsyncContextManager
 
+    import httpx2
+    from fastapi import BackgroundTasks
     from sqlalchemy.engine import Engine
     from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -49,6 +63,8 @@ NO_ROLE = 0
 FAILURE = "failed on purpose"
 APPLICATION_NAME = "kwik-test-holder"
 LEFT_TASK = "left-by-the-test"
+OWN_THREAD = "kwik-test-own"
+OTHER_ADDRESS = ("sibling", 1)
 SHORT_GRACE = 0.1
 SHORT_WAIT = 0.02
 POOL_SIZE = 3
@@ -110,13 +126,15 @@ def on_a_clone(  # noqa: PLR0913, PLR0917 - fixtures
 ) -> OnAClone:
     """Return a function that makes the client of the fixture, of `kwik_app` or another application."""
 
-    def make(kwik: Kwik = kwik_app) -> AbstractAsyncContextManager[KwikClient]:
+    def make(
+        kwik: Kwik = kwik_app, *, allowed_thread_prefixes: tuple[str, ...] = DEFAULT_ALLOWED_THREAD_PREFIXES
+    ) -> AbstractAsyncContextManager[KwikClient]:
         return client_on_a_clone(
             kwik,
             settings=settings,
             engines=engine_registry,
             lifespans=worker_lifespans if kwik is kwik_app else lifespans,
-            allowed_thread_prefixes=DEFAULT_ALLOWED_THREAD_PREFIXES,
+            allowed_thread_prefixes=allowed_thread_prefixes,
         )
 
     return make
@@ -160,6 +178,23 @@ async def clones_of(maintenance: AsyncEngine, database: str) -> list[str]:
 def database_of(client: KwikClient) -> str:
     """Return the name of the database the application's sessions are on."""
     return client.app.state.SessionLocal().bind.url.database
+
+
+@contextmanager
+def listening_to_statements_on_databases(
+    maintenance: AsyncEngine, moment: str, listener: Callable[..., None]
+) -> Generator[None, None, None]:
+    """Call `listener` at the event `moment` of every engine that is created in the block for the server's database."""
+
+    def listen(engine: Engine | AsyncEngine) -> None:
+        if engine.url.database == maintenance.url.database:
+            event.listen(engine.sync_engine, moment, listener)
+
+    unregister = on_engine_created(listen)
+    try:
+        yield
+    finally:
+        unregister()
 
 
 async def test_the_application_commits_on_a_clone_with_the_data_of_the_worker(
@@ -295,16 +330,9 @@ async def test_a_cancellation_while_the_clone_is_made_or_dropped_leaves_none(
             cancelled.cancel()
             asyncio.get_running_loop().call_later(SHORT_WAIT, cancelled.cancel)
 
-    def listen(engine: Engine | AsyncEngine) -> None:
-        if engine.url.database == maintenance.url.database:
-            event.listen(engine.sync_engine, "before_cursor_execute", cancel_twice)
-
-    unregister = on_engine_created(listen)
-    try:
+    with listening_to_statements_on_databases(maintenance, "before_cursor_execute", cancel_twice):
         using = asyncio.create_task(use())
         await asyncio.wait({using})
-    finally:
-        unregister()
 
     assert using.cancelled() is (cancel == "task")
     async with maintenance.connect() as connection:
@@ -313,11 +341,76 @@ async def test_a_cancellation_while_the_clone_is_made_or_dropped_leaves_none(
     assert await clones_of(maintenance, settings.POSTGRES_DB) == []
 
 
-@pytest.mark.parametrize("fails", [False, True])
-async def test_a_request_left_running_stays_on_the_clone(
-    on_a_clone: OnAClone, settings: BaseKwikSettings, monkeypatch: pytest.MonkeyPatch, *, fails: bool
+async def test_an_error_that_is_not_the_answer_of_the_server_leaves_no_clone(
+    on_a_clone: OnAClone, maintenance: AsyncEngine, settings: BaseKwikSettings
 ) -> None:
-    """A session that the application opens after the test ended or failed is not on the database of the worker."""
+    """The server may have made the clone before a listener, for example, raises."""
+
+    def fail(_connection: object, _cursor: object, sent: str, *_: object) -> None:
+        if sent.startswith(CREATE_DATABASE):
+            raise RuntimeError(FAILURE)
+
+    with (
+        listening_to_statements_on_databases(maintenance, "after_cursor_execute", fail),
+        pytest.raises(RuntimeError, match=FAILURE),
+    ):
+        async with on_a_clone():
+            pytest.fail("the error did not come out")
+
+    assert await clones_of(maintenance, settings.POSTGRES_DB) == []
+
+
+async def test_what_client_refuses_while_a_request_runs_is_allowed(
+    concurrent_client: KwikClient, admin_user: User, regular_user: User
+) -> None:
+    """Requests of the client, of a sibling and as a user are sent, and the test uses sessions of the application."""
+    before, after = marker_name(), marker_name()
+    state = concurrent_client.app.state
+    role = (await concurrent_client.post(ROLES_PATH, params={"name": before, "creator_id": admin_user.id})).json()
+    arrived, state.release = asyncio.Event(), asyncio.Event()
+    state.reached = arrived.set
+    running = asyncio.create_task(concurrent_client.put(f"{HELD_PATH}/{role['id']}", params={"name": after}))
+    async with asyncio.timeout(LONG_GRACE):
+        await arrived.wait()
+
+    sibling = concurrent_client.sibling(client_address=OTHER_ADDRESS)
+    for client in (concurrent_client, sibling):
+        assert (await client.get(ROLES_PATH, params={"name": after})).json() == {"count": ONE_ROLE}
+        caller = await IdentityAwareTestClient(client).get_as(regular_user, CALLER_PATH)
+        assert caller.json()["user_id"] == regular_user.id
+    async with state.SessionLocal.begin() as session:
+        assert await count_roles(session, after) == ONE_ROLE
+
+    assert not running.done()
+    state.release.set()
+    assert (await running).status_code == HTTPStatus.OK
+
+
+async def test_an_endpoint_can_send_overlapping_requests_with_new_tokens(
+    on_a_clone: OnAClone, settings: BaseKwikSettings, admin_user: User, regular_user: User
+) -> None:
+    """Also with a store on a database session: the token is not written in the transaction of the running request."""
+    ids = [admin_user.id, regular_user.id]
+    responses: list[httpx2.Response] = []
+
+    async with on_a_clone(role_application(settings, auth_session_store_factory=database_store)) as client:
+        users = IdentityAwareTestClient(client)
+
+        async def act(_background: BackgroundTasks) -> None:
+            requests = (users.get_as(user, CALLER_PATH) for user in (admin_user, regular_user))
+            responses.extend(await asyncio.gather(*requests))
+
+        client.app.state.act = act
+        await client.post(ACT_PATH)
+
+    assert [response.json()["user_id"] for response in responses] == ids
+
+
+@pytest.mark.parametrize("ending", ["passed", "failed", "cancelled"])
+async def test_a_request_left_running_stays_on_the_clone(
+    on_a_clone: OnAClone, settings: BaseKwikSettings, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """A session that the application opens after the test is not on the database of the worker."""
     monkeypatch.setattr(app_client, "_LEAK_GRACE", LONG_GRACE)
     databases: list[str] = []
     arrived = asyncio.Event()
@@ -330,15 +423,17 @@ async def test_a_request_left_running_stays_on_the_clone(
         async with request.app.state.SessionLocal() as session:
             databases.append(await session.scalar(text("SELECT CAST(current_database() AS text)")))
 
-    try:
+    failure = pytest.raises(RuntimeError, match=FAILURE) if ending == "failed" else nullcontext()
+    with failure, anyio.CancelScope() as scope:
         async with on_a_clone(Kwik(settings=settings, api_router=router)) as client:
             clone = database_of(client)
             left = asyncio.create_task(client.get(LATE_PATH))
             await arrived.wait()
-            if fails:
-                raise RuntimeError(FAILURE)  # noqa: TRY301 - the failure of a test
-    except RuntimeError:
-        assert fails
+            if ending == "failed":
+                raise RuntimeError(FAILURE)
+            if ending == "cancelled":
+                scope.cancel()
+                await anyio.sleep_forever()
 
     await asyncio.wait({left})
     assert databases == [clone]
@@ -449,6 +544,27 @@ async def test_an_application_that_does_not_start_leaves_no_clone(
             pytest.fail("the application started")
 
     assert await clones_of(maintenance, settings.POSTGRES_DB) == []
+
+
+async def test_the_lifespan_may_leave_the_threads_that_the_test_allows(
+    on_a_clone: OnAClone, lifespans: LifespanRegistry, settings: BaseKwikSettings
+) -> None:
+    """The prefixes hold for the end of the lifespan too, when only this fixture uses the application."""
+    release = threading.Event()
+    thread = threading.Thread(name=OWN_THREAD, target=release.wait)
+
+    async def seed(_session: KwikAsyncSession, _settings: BaseKwikSettings) -> None:
+        thread.start()
+
+    kwik = role_application(settings, seed_db=seed)
+    try:
+        async with on_a_clone(kwik, allowed_thread_prefixes=(*DEFAULT_ALLOWED_THREAD_PREFIXES, OWN_THREAD)):
+            pass
+
+        await lifespans.stop_all()
+    finally:
+        release.set()
+        thread.join()
 
 
 async def test_the_pool_has_the_settings_of_the_application(on_a_clone: OnAClone, settings: BaseKwikSettings) -> None:

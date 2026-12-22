@@ -8,9 +8,9 @@ The application and client fixtures of the kwik testing plugin, and the sync and
 - `sync_engine`/`sync_session`: a sync engine on the test database, and a rolled-back session on it.
 - `sibling_session`: a second async session on the test's connection.
 
-An application's lifespan runs once per worker: `LifespanRegistry` starts it for the first test whose `client` uses the
-application, and stops it at the end of the test session, while the tables still exist. A thread or task of the
-lifespan that still runs then is an error.
+An application's lifespan runs once per worker: `LifespanRegistry` starts it for the first test whose `client` or
+`concurrent_client` uses the application, and stops it at the end of the test session, while the tables still exist. A
+thread or task of the lifespan that still runs then is an error.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import anyio
 import pytest
 
 from kwik._next.api.api import api_router
@@ -254,6 +255,39 @@ def _restored(app: FastAPI, problems: list[str]) -> Generator[None, None, None]:
 
 
 @asynccontextmanager
+async def client_with_sessions(
+    app: FastAPI,
+    sessions: AbstractAsyncContextManager[object],
+    *,
+    lifespans: LifespanRegistry,
+    allowed_thread_prefixes: tuple[str, ...],
+) -> AsyncGenerator[KwikClient, None]:
+    """
+    Yield a client of `app` for one test, inside the block `sessions`, which sets the application's session factory.
+
+    `bound_client` and `client_on_a_clone` share it. When the block exits, the application is put back to what it was,
+    and the test fails if it left dependency overrides, threads or asyncio tasks behind.
+    """
+    # Before the sessions are set: the startup sets a session factory of its own, and with that one in place the
+    # commits of the application would be on the worker's database. A clone of that has what the startup writes.
+    await lifespans.start(app, allowed_thread_prefixes=allowed_thread_prefixes)
+    problems: list[str] = []
+    with _restored(app, problems):
+        async with sessions:
+            leaks = _LeakCheck(lifespans, allowed_thread_prefixes)
+            try:
+                async with aclosing(KwikClient(app)) as client:
+                    yield client
+            finally:
+                # While the sessions are set: a request that the test left running may open one only now, and with
+                # the application's own factory its commit would be on the worker's database.
+                with anyio.CancelScope(shield=True):
+                    problems += await leaks.problems()
+    if problems:
+        pytest.fail("\n".join(problems), pytrace=False)
+
+
+@asynccontextmanager
 async def bound_client(
     app: FastAPI,
     session: KwikAsyncSession,
@@ -268,23 +302,14 @@ async def bound_client(
     When the block exits, the application is put back to what it was, and the test fails if it left dependency
     overrides, threads or asyncio tasks behind.
     """
-    # Before the sessions are bound: the startup sets a session factory of its own, and with that one in place the
-    # commits of the application would be real.
-    await lifespans.start(app, allowed_thread_prefixes=allowed_thread_prefixes)
-    problems: list[str] = []
-    leaks = _LeakCheck(lifespans, allowed_thread_prefixes)
-    with _restored(app, problems):
-        async with bind_app_sessions(app, session):
-            try:
-                async with aclosing(KwikClient(app)) as client:
-                    client._bind(session)  # noqa: SLF001 - the fixture's side of the client
-                    yield client
-            finally:
-                # While the sessions are bound: a request that the test left running may open one only now, and with
-                # the application's own factory its commit would be real.
-                problems += await leaks.problems()
-    if problems:
-        pytest.fail("\n".join(problems), pytrace=False)
+    async with client_with_sessions(
+        app,
+        bind_app_sessions(app, session),
+        lifespans=lifespans,
+        allowed_thread_prefixes=allowed_thread_prefixes,
+    ) as client:
+        client._bind(session)  # noqa: SLF001 - the fixture's side of the client
+        yield client
 
 
 @pytest.fixture(scope="session")

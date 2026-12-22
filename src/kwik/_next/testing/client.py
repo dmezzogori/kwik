@@ -95,6 +95,8 @@ class KwikClient(httpx2.AsyncClient):
     used after that, and the objects it holds cannot be read. The server may go on with the statement, and keep the
     locks of the test, until it ends.
 
+    The client of ``concurrent_client`` is bound to no session. It takes no such steps, and its requests may overlap.
+
     Hooks that the test helpers register run around every `send`: each in ``_before_request`` receives the request
     before it is sent, and each in ``_after_response`` receives the response once it arrived. A hook may be a
     function or a coroutine function.
@@ -459,7 +461,7 @@ class IdentityAwareTestClient:
 
         Raises:
             RuntimeError: If there are no settings, or the application's store needs a database
-                session and the client is bound to none
+                session and the client is that of neither fixture
 
         """
         if user.id in self._token_cache:

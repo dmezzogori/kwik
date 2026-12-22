@@ -13,7 +13,7 @@ engines first, which connect again when they are next used, and fails when anoth
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing, asynccontextmanager
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -24,8 +24,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.pool import NullPool
 
-from kwik._next.testing.client import KwikClient
-from kwik._next.testing.fixtures.app_client import _LeakCheck, _restored
+from kwik._next.testing.fixtures.app_client import client_with_sessions
 from kwik.concurrency import run_blocking
 from kwik.database import create_async_engine, create_async_session_factory
 
@@ -37,6 +36,7 @@ if TYPE_CHECKING:
     from sqlalchemy.pool import ConnectionPoolEntry
 
     from kwik._next.applications import Kwik
+    from kwik._next.testing.client import KwikClient
     from kwik._next.testing.fixtures.app_client import LifespanRegistry
     from kwik.models import User
     from kwik.settings import BaseKwikSettings
@@ -137,6 +137,7 @@ async def _finish(statement: asyncio.Task[None]) -> None:
     Wait until `statement` is done, also when the caller is cancelled, which is raised only then.
 
     The server goes on with a statement whose client is gone, and a second cancellation would not even wait for that.
+    A second Ctrl-C during the ``CREATE`` is a forced stop, and can leave the clone.
     """
     cancellation: asyncio.CancelledError | None = None
     with anyio.CancelScope(shield=True):
@@ -156,7 +157,7 @@ def _may_have_made(creation: asyncio.Task[None]) -> bool:
     if creation.cancelled():
         return True
     error = creation.exception()
-    return error is None or (isinstance(error, DBAPIError) and error.connection_invalidated)
+    return not isinstance(error, DBAPIError) or error.connection_invalidated
 
 
 @asynccontextmanager
@@ -188,6 +189,25 @@ async def _cloned_database(
 
 
 @asynccontextmanager
+async def _sessions_on_a_clone(
+    kwik_app: Kwik, settings: BaseKwikSettings, engines: Iterable[Engine | AsyncEngine]
+) -> AsyncGenerator[None, None]:
+    """
+    Make the application's sessions connect to a clone of the database of `settings`, dropped when the block exits.
+
+    The caller puts the session factory of the application back.
+    """
+    async with _cloned_database(settings, engines) as clone:
+        engine = create_async_engine(kwik_app.settings, database=clone)
+        kwik_app.app.state.SessionLocal = create_async_session_factory(engine)
+        try:
+            yield
+        finally:
+            with anyio.CancelScope(shield=True):
+                await engine.dispose()
+
+
+@asynccontextmanager
 async def client_on_a_clone(
     kwik_app: Kwik,
     *,
@@ -204,29 +224,14 @@ async def client_on_a_clone(
     back to what it was and the clone is dropped, and the test fails if it left dependency overrides, threads or
     asyncio tasks behind.
     """
-    app = kwik_app.app
-    # Before the database is cloned, so that the clone has what the start-up writes.
-    await lifespans.start(app)
-    async with _cloned_database(settings, engines) as clone:
-        engine = create_async_engine(kwik_app.settings, database=clone)
-        problems: list[str] = []
-        leaks = _LeakCheck(lifespans, allowed_thread_prefixes)
-        try:
-            with _restored(app, problems):
-                app.state.SessionLocal = create_async_session_factory(engine)
-                try:
-                    async with aclosing(KwikClient(app)) as client:
-                        client._commits = True  # noqa: SLF001 - the fixture's side of the client
-                        yield client
-                finally:
-                    # Before the application is put back: a request that still runs may open another session.
-                    with anyio.CancelScope(shield=True):
-                        problems += await leaks.problems()
-        finally:
-            with anyio.CancelScope(shield=True):
-                await engine.dispose()
-    if problems:
-        pytest.fail("\n".join(problems), pytrace=False)
+    async with client_with_sessions(
+        kwik_app.app,
+        _sessions_on_a_clone(kwik_app, settings, engines),
+        lifespans=lifespans,
+        allowed_thread_prefixes=allowed_thread_prefixes,
+    ) as client:
+        client._commits = True  # noqa: SLF001 - the fixture's side of the client
+        yield client
 
 
 def _refuse_sessions(request: pytest.FixtureRequest) -> None:
@@ -271,8 +276,8 @@ async def concurrent_client(  # noqa: PLR0913, PLR0917 - fixtures
             assert [response.status_code for response in responses] == [200, 200]
 
     The test adds and reads data with sessions of the application, as above; the factories write to `session`, and
-    cannot be used. `IdentityAwareTestClient` sends requests as a user. `engine`, and an engine that the application
-    made itself, stay on the worker's database.
+    cannot be used. `IdentityAwareTestClient` sends requests as a user. `engine`, the engine of an `AsyncRunner` and any
+    that the application made itself stay on the worker's database.
 
     A test with `session` or `sync_session` is refused, also when another fixture requests it: `client`, a factory, an
     autouse fixture. One that is requested only while the test runs fails it at its end.
