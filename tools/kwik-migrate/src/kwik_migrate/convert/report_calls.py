@@ -14,9 +14,9 @@ to be another one that has the method, or when everything that gets the coroutin
   inside it, the call is one of a method of a sync session that becomes a coroutine of ``AsyncSession``, on a name or an
   attribute or item of one, with arguments that SQLAlchemy takes: ``x.get(key, 0)`` is no call of a session, and
   ``x.get(Book, 0)`` is one. What a method of a session gives is not taken for another session. Files, clients and
-  many other objects have ``close`` and ``flush``: these, also of a session class of the project, only count on an
-  object whose name ends in ``session``, ``sess`` or ``db``, or on which the same function makes another call of a
-  session, as ``x.add(book)``;
+  many other objects have ``close`` and ``flush``: these only count on an object whose name ends in ``session``,
+  ``sess`` or ``db``, or on which the same function makes another call of a session, as ``x.add(book)``. Those of a
+  class of the project count in the same way, by the name of the class and its other methods, or with arguments;
 - the function is ``async def`` already because of an earlier conversion, or because somebody corrected it by hand as an
   entry says, and its coroutine is lost: no conversion adds the ``await`` any more. Such a function names or awaits what
   only 2.0 has, or it awaits a call that may be one of these coroutines, also through a variable or ``partial``, or
@@ -61,8 +61,6 @@ certain that the code stays sync. A state that a variable holds has one entry, h
 - a function that is ``async def`` because of a conversion and does not show it: a dependency that became one without
   any ``await``, and one that was corrected by hand and only awaits a task, what a ``def`` gives back, or the
   transaction of an object that is not known;
-- a wrapper that only does something else before it gives the coroutine back, as ``x = f(); log(); return x``: it may be
-  written for coroutines. The run that makes ``f`` one has an entry for the wrapper;
 - a caller that drops what a function gives back, when another one awaits it and this one is ``getattr(a, "f")(x)``,
   reads a property of an object that is not known, or calls an object whose ``__call__`` is converted;
 - an attribute that a class below the one that is known gives another object, or code outside the class, as with
@@ -72,7 +70,8 @@ certain that the code stays sync. A state that a variable holds has one entry, h
   nothing says that it is one;
 - ``s.close()`` and ``s.flush()`` on a session whose name does not say so, when the function does nothing else with it
   that only a session does: it is opened elsewhere and only closed there, or one method has ``self.s.add(book)`` and
-  another one ``self.s.flush()``. The connection is not given back, or the rows are written later than the code expects;
+  another one ``self.s.flush()``. The connection is not given back, or the rows are written later than the code expects.
+  The same goes for an object of the project, as in ``uow.close()`` with a class ``UnitOfWork``;
 - the methods of ``AsyncSession`` that a sync session does not have, such as ``stream``;
 - an object that is called itself, as in ``check(x)``, when only its class would show that ``__call__`` is converted;
 - a store of auth sessions under a name that does not say so;

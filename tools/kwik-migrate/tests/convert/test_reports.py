@@ -319,6 +319,22 @@ def test_functions_that_get_a_shared_engine(tmp_path: Path) -> None:
     assert [entry.code for entry in entries_of(tmp_path / "c", corrected)] == ["CV022"]
 
 
+@pytest.mark.parametrize(
+    ("body", "fixes"),
+    [
+        ("s.execute(made(engine))", {findings.OWN_SYNC, "await"}),
+        ("engine\n        s.execute(made(engine.url))", {findings.OWN_SYNC, "await"}),
+        ("engine\n        s.execute(1)", {findings.OWN_SYNC, "await"}),
+    ],
+)
+def test_session_of_a_caller_beside_a_shared_engine(tmp_path: Path, body: str, fixes: set[str]) -> None:
+    """It is no use of the engine, also where the engine is in its arguments: another engine changes nothing."""
+    before = SHARED.replace("(self)", "(self, s: Session)").replace("s.execute(1)", "Holder(s)")
+    entries = entries_of(tmp_path, f"{before}{body}\n")
+    own = advice.FIXES[contexts.SPECIAL_METHOD]
+    assert sorted(entry.fix or "" for entry in entries) == sorted(own if fix == "await" else fix for fix in fixes)
+
+
 def test_object_of_both_sides_with_a_shared_engine(tmp_path: Path) -> None:
     """The factory whose session both use has an entry that says so, and what else is done with the engine has one."""
     made = f"{SHARED}create_session(engine)\n        engine.dispose()\n"

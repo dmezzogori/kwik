@@ -1302,27 +1302,30 @@ class _Outcome:
             if is_covered:
                 del self.blocked[shared.site, shared.target]
             if is_alone:
-                joined = {item.site for item, _ in around if not self._is_coroutine(item.target)}
-                self._join_uses_of_shared(shared, set() if is_covered else joined)
+                self._join_uses_of_shared(shared, set() if is_covered else {item.site for item, _ in around})
 
     def _join_uses_of_shared(self, shared: Blocked, around: set[CallSite]) -> None:
         """
         Say of what code that cannot await does with a shared engine what is said of the engine.
 
         What is ``around`` it has the same finding, and each further use one of its own. A coroutine stays one whatever
-        engine it is given.
+        engine it is given, and so does a call of a session that the caller gives.
         """
         facts, places = self.facts, self.facts.shares[shared.holder]
+        uses = facts.by_holder.get(shared.holder, ())
+        others = {use.site for use in uses if use.kind == "session" and not use.needs}
         engines = frozenset().union(*(place.factories for place in places))
         given = {site for site, factory in facts.uses.factories.items() if not engines.isdisjoint(factory.needs)}
-        given |= {use.site for use in facts.by_holder.get(shared.holder, ()) if not engines.isdisjoint(use.needs)}
+        given |= {use.site for use in uses if not engines.isdisjoint(use.needs)}
         for key, (item, group) in list(self.blocked.items()):
+            if item is shared or item.site in others or self._is_coroutine(item.target):
+                continue
             if item.site in around:
                 self.blocked[key] = replace(item, cause=shared.site), group
-            elif (item.code, item.holder, item.cause) == ("CV030", shared.holder, None) and item is not shared:
-                is_use = item.site in given or any(item.site.has(place.site) for place in places)
-                if is_use and not self._is_coroutine(item.target):
-                    self.blocked[key] = replace(item, fix=findings.OWN_SYNC), group
+            elif (item.code, item.holder, item.cause) == ("CV030", shared.holder, None) and (
+                item.site in given or any(item.site.has(place.site) for place in places)
+            ):
+                self.blocked[key] = replace(item, fix=findings.OWN_SYNC), group
 
     def findings(self) -> tuple[tuple[Blocked, ...], tuple[Entry, ...]]:
         """Return what is not awaited, each with the entry that covers it, and all entries."""

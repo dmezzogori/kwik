@@ -1569,8 +1569,7 @@ def check_nothing_is_forgotten(first: Analysis, second: Analysis, last: ConvertR
     - an engine that became async in ``Session(engine)`` or ``create_all(engine)``;
     - an engine or a session that is given to a factory, or that both sides share;
     - an async generator that something reads as a sync one, a fake in the tests, or an entry point in
-      ``pyproject.toml``;
-    - the call in a wrapper that only does something else before it gives the coroutine back.
+      ``pyproject.toml``.
     """
     callers: dict[str, list[str]] = {}
     for caller, callees in second.facts.calls_that(lambda _: True).items():

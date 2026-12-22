@@ -1098,15 +1098,15 @@ def test_wrappers_of_functions_that_are_async_already(
             ["function"],
         ),
         ("return inspect.isawaitable(function(*args))", ["function"]),
-        # Whoever calls the function awaits what it gives back, with something else done in between.
-        ("x = function(*args)\n        made()\n        return x", []),
+        # What comes after the call is done before the coroutine has run, whoever awaits that.
+        ("x = function(*args)\n        made()\n        return x", ["function"]),
         ("x = function(*args)\n        made(x)\n        return x", ["function"]),
         ("x = function(*args)\n        made()\n        return 1", ["function"]),
         ("with made():\n            x = function(*args)\n        return x", ["function"]),
     ],
 )
 def test_wrappers_that_are_right_with_coroutines(tmp_path: Path, body: str, expected: list[str]) -> None:
-    """A wrapper that gives the coroutine to its caller, or that knows that it may get one, loses none."""
+    """A wrapper that asks whether it got a coroutine knows what to do with one."""
     source = (
         f"import inspect\nasync def later(x):\n    return await x\ndef deco(function):\n    def wrapper(*args):\n"
         f"        {body}\n    return wrapper\n@deco\nasync def load(key):\n    return await {KWIK}\n"
@@ -1870,6 +1870,47 @@ def test_methods_of_sessions_that_other_objects_have(tmp_path: Path, body: str, 
     """To close or to flush something is a call of a session when its name or the code around it says so."""
     shelf = SHELF.replace("fetch", "close")
     assert subjects(entries_of(tmp_path, f"{shelf}async def f(x):\n    {body}\n")) == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # The name says which class it is.
+        ("x.close()", []),
+        ("x.flush()", []),
+        ("x.works.close()", []),
+        ("x.db.close()", []),
+        ("x.unit_of_work.close()", ["x.unit_of_work.close"]),
+        ("x._unit_of_work.flush()", ["x._unit_of_work.flush"]),
+        ("x['my_unitofwork'].close()", ["x['my_unitofwork'].close"]),
+        # So does another method of the class, with arguments that it takes.
+        ("x.track(1)\n    x.close()", ["x.close"]),
+        ("x.a.track(1)\n    x.a.flush()", ["x.a.flush"]),
+        ("x.track()\n    x.close()", []),
+        ("x.a.track(1)\n    x.close()", []),
+        ("x.write(1)\n    x.close()", []),
+        ("x.flush()\n    x.close()", []),
+        ("def g():\n        x.track(1)\n    x.close()", []),
+        # And arguments, which the methods of files and clients do not take.
+        ("x.flush([x])", ["x.flush"]),
+        ("x.flush(1, 2)", []),
+        ("close = x.close\n    close()", []),
+    ],
+)
+def test_objects_of_the_project_that_are_closed(tmp_path: Path, body: str, expected: list[str]) -> None:
+    """A class whose ``close`` becomes a coroutine says nothing of the files and clients that others close."""
+    unit = (
+        f"class UnitOfWork:\n    def close(self):\n        {KWIK}\n    def flush(self, objects=()):\n        {KWIK}\n"
+        "    def track(self, one): ...\n"
+    )
+    assert subjects(entries_of(tmp_path, f"{unit}def f(x):\n    {body}\n")) == expected
+
+
+def test_function_of_a_module_that_closes(tmp_path: Path) -> None:
+    """It is called by its name, or on what has the name of the module."""
+    source = "from vendor import *\ndef f(x):\n    close()\n    x.close()\n    x.other.close()\n"
+    entries = entries_of(tmp_path, source, other=f"def close():\n    return {KWIK}\n")
+    assert subjects(entries) == ["close", "x.other.close"]
 
 
 def test_sessions_of_the_project_that_are_closed(tmp_path: Path) -> None:

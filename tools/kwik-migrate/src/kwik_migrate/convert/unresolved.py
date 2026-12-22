@@ -20,7 +20,6 @@ from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.scopes import LOCALS, Defined, Imported
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.uses import CallSite
-from kwik_migrate.convert.wrappers import RUNS_AFTER
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
@@ -41,6 +40,8 @@ STORE_METHODS = frozenset({"create", "get", "update", "rotate", "revoke"})
 """The methods that every store has."""
 STORE_NAMES = ("store", "sessions")
 """How the names of what holds a store of auth sessions end."""
+SESSION = "AsyncSession"
+"""The class of a session in the API table, and in the names of the coroutines that a call may give."""
 CLOSING = frozenset({"close", "flush"})
 """The methods of a session that files, clients and many other objects have as well."""
 SESSION_NAMES = ("session", "sess", "db")
@@ -122,8 +123,7 @@ class UnresolvedCalls:
         self._coroutines = self._find_coroutines(filter(self._is_already, self._before))
         for name in sorted(filter(self._is_already, self._before)):
             for around in self._facts.uses.decorators.of(self._symbols.functions[name]).around:
-                # One that only does something else before it gives the coroutine back may be written for coroutines.
-                for call in around.calls if around.doings != (RUNS_AFTER,) else ():
+                for call in around.calls:
                     self._wrapped.setdefault(call, []).append(name)
 
     def find(self) -> Iterator[Found]:
@@ -278,9 +278,7 @@ class UnresolvedCalls:
     def _possible(self, called: Called) -> list[str]:
         """Return the coroutines that a call may give by its name and arguments."""
         found = [*self._functions(called), *self._session_methods(called)]
-        if not found or called.method not in CLOSING or self._is_like_session(called):
-            return found
-        return [name for name in found if not self._is_of_session(name)]
+        return [name for name in found if called.method not in CLOSING or self._may_close(called, name)]
 
     def _functions(self, called: Called) -> list[str]:
         """Return those of the functions with the name of a call that it may be."""
@@ -338,32 +336,39 @@ class UnresolvedCalls:
             return []
         holders = self._reader.read(func.value, site.scope)
         is_open = not holders or any(self._reader.may_be_session(thing, method) for thing in holders)
-        return [f"AsyncSession.{method}"] if is_open else []
+        return [f"{SESSION}.{method}"] if is_open else []
 
-    def _is_of_session(self, name: str) -> bool:
-        """Tell whether a method is one of ``AsyncSession``, or of a session of the project."""
-        owner = name.rpartition(".")[0]
-        sessions = (names.SESSION, names.ASYNC_SESSION)
-        return owner == "AsyncSession" or any(self._symbols.is_subclass(owner, session) for session in sessions)
+    def _may_close(self, called: Called, name: str) -> bool:
+        """
+        Tell whether a call of one of ``CLOSING`` may be one of the coroutine ``name``: other objects have both too.
 
-    def _is_like_session(self, called: Called) -> bool:
-        """Tell whether the object of a call has the name of a session, or gets another call of one in the function."""
+        Its object has the name of a session, or of the class of the project, or it gets another call of that class in
+        the same function. Arguments show a class of the project as well: files and clients take none.
+        """
+        owner, info = name.rpartition(".")[0], self._symbols.functions.get(name)
         if not isinstance(called.func, libcst.Attribute):
-            return False
-        holder, caller = called.func.value, called.site.caller
-        if _last_name(holder).lower().endswith(SESSION_NAMES):
+            return info is not None and info.class_name is None
+        ends: tuple[str, ...] = (_plain(owner.rpartition(".")[2]),)
+        if any(self._symbols.is_subclass(owner, one) for one in (SESSION, names.SESSION, names.ASYNC_SESSION)):
+            owner, ends = SESSION, SESSION_NAMES
+        elif called.call.args:
             return True
-        return any(
+        holder, caller = called.func.value, called.site.caller
+        return _plain(_last_name(holder)).endswith(ends) or any(
             isinstance(func := site.node.func, libcst.Attribute)
             and site.caller == caller
-            and self._is_other_call_of_session(site, func.attr.value)
+            and func.attr.value not in CLOSING
+            and self._is_call_of(owner, site, func.attr.value)
             and func.value.deep_equals(holder)
             for site in self._code.calls
         )
 
-    def _is_other_call_of_session(self, site: Site[libcst.Call], method: str) -> bool:
-        """Tell whether a call may be one of a method of a session that is not in ``CLOSING``."""
-        if method in CLOSING or ("AsyncSession", method) not in self._symbols.manifest.session_methods:
+    def _is_call_of(self, owner: str, site: Site[libcst.Call], method: str) -> bool:
+        """Tell whether a call may be one of a method of a class, or of a session, by its name and arguments."""
+        if owner != SESSION:
+            info = self._symbols.functions.get(self._symbols.find_method(owner, method) or "")
+            return info is not None and signatures.fits(site.node, signatures.of_function(info))
+        if (owner, method) not in self._symbols.manifest.session_methods:
             return False
         return signatures.of_session(method) is None or self._reader.is_call_of_session(site.node, method, site.scope)
 
@@ -391,6 +396,11 @@ def _is_chain(node: libcst.BaseExpression) -> bool:
     while isinstance(node, libcst.Attribute | libcst.Subscript):
         node = node.value
     return isinstance(node, libcst.Name)
+
+
+def _plain(name: str) -> str:
+    """Return a name without its underscores and capitals, which a class and a variable write differently."""
+    return name.replace("_", "").lower()
 
 
 def _last_name(node: libcst.BaseExpression) -> str:
