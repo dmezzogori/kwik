@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from sqlalchemy.engine import Engine
-    from sqlalchemy.ext.asyncio import AsyncEngine
+    from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
     from sqlalchemy.pool import Pool
 
     from kwik.settings import BaseKwikSettings
@@ -49,7 +49,9 @@ if TYPE_CHECKING:
 _POOL_RECYCLE_SECONDS = 3600
 _PENDING_KEY = "kwik_after_commit"
 _READY_KEY = "kwik_after_commit_ready"
-_OVER_KEY = "kwik_after_commit_over"
+_END_KEY = "kwik_after_commit_end"
+_COMMITTED = "committed"
+_ROLLED_BACK = "rolled back"
 
 # Keyed by a token per registration, so registering the same callback twice gives two registrations.
 _engine_created_callbacks: dict[object, Callable[[Engine | AsyncEngine], object]] = {}
@@ -254,6 +256,52 @@ def session_scope(*, session: Session, commit: bool = False) -> Generator[Sessio
         session.close()
 
 
+class _KwikSession(Session):
+    """
+    The sync session of a ``KwikAsyncSession``, whose events move the queue of ``after_commit``.
+
+    The handlers are on this class, not on the sessions ``after_commit`` is called for: a handler cannot be added to a
+    session while its handlers run, and one of those may be the first to call ``after_commit``. ``insert`` puts them
+    before those that the application registered on ``Session``.
+    """
+
+
+def _make_ready(session: Session) -> None:
+    """Move the queue of ``session`` to the callbacks that the next drain runs."""
+    if pending := session.info.pop(_PENDING_KEY, None):
+        session.info.setdefault(_READY_KEY, []).extend(pending)
+
+
+@event.listens_for(_KwikSession, "after_commit", insert=True)
+def _queue_at_commit(session: Session) -> None:
+    """Make the queue ready when the outermost transaction has committed; the release of a savepoint does not count."""
+    if not session.in_nested_transaction():
+        _make_ready(session)
+        session.info[_END_KEY] = _COMMITTED
+
+
+@event.listens_for(_KwikSession, "after_rollback", insert=True)
+def _queue_at_rollback(session: Session) -> None:
+    """Drop the queue when the outermost transaction has rolled back; what later handlers queue stays."""
+    if not session.in_nested_transaction():
+        session.info.pop(_PENDING_KEY, None)
+        session.info[_END_KEY] = _ROLLED_BACK
+
+
+@event.listens_for(_KwikSession, "after_transaction_end", insert=True)
+def _queue_at_end(session: Session, transaction: SessionTransaction) -> None:
+    """Settle what was queued since the outermost transaction committed or rolled back."""
+    end = session.info.pop(_END_KEY, None)
+    if transaction.parent is not None:
+        return
+    if end == _COMMITTED:
+        # Queued by the handlers of the commit.
+        _make_ready(session)
+    elif end is None:
+        # The transaction was closed, or a failed flush had rolled it back before.
+        session.info.pop(_PENDING_KEY, None)
+
+
 class KwikAsyncSessionTransaction(AsyncSessionTransaction):
     """
     The transaction ``KwikAsyncSession.begin()`` returns; an outermost commit runs the after-commit callbacks.
@@ -293,7 +341,26 @@ class KwikAsyncSession(AsyncSession):
     returned by ``session.get_transaction()`` for a transaction the session began on its own is
     SQLAlchemy's type: its ``commit()`` leaves the callbacks queued until the next drain, and a
     close drops them.
+
+    A ``sync_session_class`` of your own derives from ``KwikAsyncSession.sync_session_class``; any other
+    raises ``TypeError``, since its commits would run no callbacks.
     """
+
+    sync_session_class = _KwikSession
+
+    def __init__(
+        self,
+        bind: AsyncConnection | AsyncEngine | None = None,
+        **kwargs: Any,  # noqa: ANN401 - forwarded to `AsyncSession`, whose arguments they are
+    ) -> None:
+        """Create the session as ``AsyncSession`` does, and check the class of its sync session."""
+        super().__init__(bind, **kwargs)
+        if not isinstance(self.sync_session, _KwikSession):
+            msg = (
+                "the sync_session_class of a KwikAsyncSession must derive from KwikAsyncSession.sync_session_class, "
+                f"which runs the after-commit callbacks, not {type(self.sync_session).__name__}"
+            )
+            raise TypeError(msg)
 
     async def commit(self) -> None:
         """Commit the current transaction, then run the after-commit callbacks."""
@@ -341,41 +408,8 @@ class KwikAsyncSession(AsyncSession):
 
 def _drop_after_commit_queue(session: Session) -> None:
     """Forget the callbacks queued on ``session``, ready or not."""
-    for key in (_PENDING_KEY, _READY_KEY, _OVER_KEY):
+    for key in (_PENDING_KEY, _READY_KEY, _END_KEY):
         session.info.pop(key, None)
-
-
-# The three listeners below are on the class `Session`, not on the sessions `after_commit` is called for: a listener
-# cannot be added to a session while its handlers run, and one of those may be the first to call `after_commit`. They
-# come before the handlers of the application, so what those queue is not taken for work of the transaction that ended.
-
-
-@event.listens_for(Session, "after_commit", insert=True)
-def _take_queue(session: Session) -> None:
-    """When the outermost transaction has committed, make the queue ready; what is queued from here on waits."""
-    if session.in_nested_transaction():
-        # A released savepoint: only the outermost commit counts.
-        return
-    if pending := session.info.pop(_PENDING_KEY, None):
-        session.info.setdefault(_READY_KEY, []).extend(pending)
-    session.info[_OVER_KEY] = True
-
-
-@event.listens_for(Session, "after_rollback", insert=True)
-def _drop_queue(session: Session) -> None:
-    """When the outermost transaction has rolled back, drop the queue; what is queued from here on waits."""
-    if session.in_nested_transaction():
-        return
-    session.info.pop(_PENDING_KEY, None)
-    session.info[_OVER_KEY] = True
-
-
-@event.listens_for(Session, "after_transaction_end", insert=True)
-def _end_queue(session: Session, transaction: SessionTransaction) -> None:
-    """Drop the queue of an outermost transaction that was closed, or that a failed flush had rolled back before."""
-    over = session.info.pop(_OVER_KEY, False)
-    if transaction.parent is None and not over:
-        session.info.pop(_PENDING_KEY, None)
 
 
 def after_commit[**P](
@@ -399,9 +433,14 @@ def after_commit[**P](
     its callbacks run to completion even if an AnyIO cancel scope (``move_on_after``, a task group)
     cancels the caller meanwhile; the cancellation is delivered afterwards. A native asyncio
     ``task.cancel()`` or ``asyncio.timeout`` is not held back and can still interrupt the callbacks.
-    A callback registered while the callbacks run waits for the next commit. So does one that a handler of
-    SQLAlchemy's ``after_commit`` or ``after_rollback`` event registers when the outermost transaction ends, since
-    that transaction is over by then.
+    A callback registered while the callbacks run waits for the next commit.
+
+    A handler of a SQLAlchemy event can register callbacks too. What an ``after_commit`` handler registers when the
+    outermost transaction has committed runs with that commit; what an ``after_rollback`` handler registers waits for
+    the next commit. kwik's own handlers run before those of the application, except for a handler on the class
+    ``Session`` that was registered with ``insert=True``: what that one registers at a rollback is dropped with the
+    queue.
+
     Callbacks should close over plain data: ORM objects may be detached by then.
 
     Parameters

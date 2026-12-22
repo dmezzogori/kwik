@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import itertools
 import threading
 import time
@@ -19,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, AsyncSessionTransa
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
-from kwik import bridge
+from kwik import bridge, database
 from kwik.database import (
     KwikAsyncSession,
     after_commit,
@@ -758,14 +759,16 @@ async def test_dropped_on_reset_and_invalidate(settings: BaseKwikSettings, admin
 
 
 @contextmanager
-def _event_handler(target: Session | type[Session], name: str, calls: list[int]) -> Generator[None, None, None]:
+def _event_handler(
+    target: Session | type[Session], name: str, calls: list[int], *, insert: bool = False
+) -> Generator[None, None, None]:
     """Each time the SQLAlchemy event `name` fires, queue a callback that appends the number of the event to `calls`."""
     numbers = itertools.count(1)
 
     def handler(session: Session, *_: object) -> None:
         after_commit(session, calls.append, next(numbers))
 
-    event.listen(target, name, handler)
+    event.listen(target, name, handler, insert=insert)
     try:
         yield
     finally:
@@ -807,22 +810,20 @@ def target(request: pytest.FixtureRequest, kwik_session: KwikAsyncSession) -> Se
 class TestAfterCommitInEventHandlers:
     """A handler of a SQLAlchemy event, of one session or of the `Session` class, can call `after_commit`."""
 
-    async def test_after_commit_handler_waits_for_the_next_commit(
+    async def test_after_commit_handler_runs_with_the_commit_that_fired_it(
         self,
         kwik_session: KwikAsyncSession,
         target: Session | type[Session],
         call: Callable[[KwikAsyncSession, str], Awaitable[None]],
     ) -> None:
-        """The commit that fires the handler has happened: the callback waits, as one queued by a callback does."""
+        """The work that the handler speaks of is committed, and there may be no next commit."""
         calls: list[int] = []
 
         with _event_handler(target, "after_commit", calls):
             await call(kwik_session, "commit")
-            assert calls == []
-            await call(kwik_session, "commit")
             assert calls == [1]
-        await call(kwik_session, "commit")
-        assert calls == [1, 2]
+            await call(kwik_session, "commit")
+            assert calls == [1, 2]
         await call(kwik_session, "commit")
         assert calls == [1, 2]
 
@@ -868,6 +869,106 @@ class TestAfterCommitInEventHandlers:
                 assert calls == [1]
         finally:
             await _cleanup(create_async_engine(settings, poolclass=NullPool), names)
+
+
+async def test_after_commit_handler_runs_in_a_session_scope(kwik_session: KwikAsyncSession) -> None:
+    """The scope closes the session after its commit, which would drop a callback that waits for another one."""
+    calls: list[int] = []
+
+    with _event_handler(kwik_session.sync_session, "after_commit", calls):
+        async with async_session_scope(session=kwik_session, commit=True):
+            after_commit(kwik_session, calls.append, 0)
+
+    assert calls == [0, 1]
+
+
+async def test_what_was_queued_runs_when_a_commit_handler_raises(kwik_session: KwikAsyncSession) -> None:
+    """The commit has happened: as after any error in `run_sync`, its callbacks run."""
+    calls: list[int] = []
+
+    def fail(_: Session) -> None:
+        raise ValueError(CALLBACK_ERROR)
+
+    event.listen(kwik_session.sync_session, "after_commit", fail)
+    after_commit(kwik_session, calls.append, 0)
+    with pytest.raises(ValueError, match=CALLBACK_ERROR):
+        await kwik_session.run_sync(Session.commit)
+
+    assert calls == [0]
+
+
+@pytest.mark.parametrize(("name", "ran"), [("after_commit", [1]), ("after_rollback", [])])
+async def test_handler_that_was_inserted_runs_before_kwiks(
+    kwik_session: KwikAsyncSession, name: str, ran: list[int]
+) -> None:
+    """What a class handler with ``insert=True`` queues at a rollback is dropped with the queue; at a commit it runs."""
+    calls: list[int] = []
+    await kwik_session.execute(select(1))
+
+    with _event_handler(Session, name, calls, insert=True):
+        await getattr(kwik_session, name.removeprefix("after_"))()
+    await kwik_session.commit()
+
+    assert calls == ran
+
+
+async def test_sessions_of_others_are_left_alone() -> None:
+    """A session that is not kwik's gets no entry in its `info`, not even while its handlers run."""
+    seen: list[dict[object, object]] = []
+
+    def record(session: Session, *_: object) -> None:
+        seen.append(dict(session.info))
+
+    async with AsyncSession() as other:
+        for name in ("after_commit", "after_rollback", "after_transaction_end"):
+            event.listen(other.sync_session, name, record)
+        await other.commit()
+        await other.begin()
+        await other.rollback()
+
+    assert seen
+    assert not any(seen)
+
+
+async def test_a_second_copy_of_the_module_does_not_disturb_the_queue(kwik_session: KwikAsyncSession) -> None:
+    """A reload gives the module new classes and handlers; the sessions of the first copy keep their own."""
+    spec = importlib.util.spec_from_file_location("kwik_database_copy", database.__file__)
+    assert spec is not None
+    assert spec.loader is not None
+    spec.loader.exec_module(importlib.util.module_from_spec(spec))
+    calls: list[int] = []
+
+    await kwik_session.execute(select(1))
+    with _event_handler(kwik_session.sync_session, "after_rollback", calls):
+        await kwik_session.rollback()
+    await kwik_session.commit()
+
+    assert calls == [1]
+
+
+async def test_the_sync_session_class_must_derive_from_kwiks() -> None:
+    """A session of another class would never run its callbacks; one derived from kwik's does."""
+
+    class DerivedSession(KwikAsyncSession.sync_session_class):
+        """A sync session of an application."""
+
+    class OtherAsyncSession(KwikAsyncSession):
+        """An async session of an application, with a sync session that is not derived from kwik's."""
+
+        sync_session_class = Session
+
+    match = r"sync_session_class .*KwikAsyncSession\.sync_session_class.* Session$"
+    with pytest.raises(TypeError, match=match):
+        KwikAsyncSession(sync_session_class=Session)
+    with pytest.raises(TypeError, match=match):
+        OtherAsyncSession()
+
+    calls: list[int] = []
+    async with KwikAsyncSession(sync_session_class=DerivedSession) as session:
+        after_commit(session, calls.append, 0)
+        await session.commit()
+        assert isinstance(session.sync_session, DerivedSession)
+    assert calls == [0]
 
 
 @pytest.mark.parametrize("end", ["commit", "rollback"])
