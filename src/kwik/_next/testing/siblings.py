@@ -7,8 +7,10 @@ after it. So they must end in the reverse order of their start, and only the inn
 - A sibling's transaction can begin inside that of the test's session, which from then on must leave the connection
   alone until the sibling's ends.
 - The application has sessions of its own. While a request runs, only the code of that request uses the connection.
+- A request does not start inside the transaction of a sibling or of a task, which could discard what it commits.
 
-`guard_connection` fails the test at once when a session does not keep to them.
+`guard_connection` fails the test at once when a session does not keep to them, and `fail_inside_a_transaction` when a
+request does not.
 """
 
 from __future__ import annotations
@@ -18,9 +20,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 from typing import TYPE_CHECKING
+from weakref import WeakSet
 
 import pytest
 from sqlalchemy import event
+from sqlalchemy.orm.session import SessionTransactionState
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
@@ -32,6 +36,8 @@ if TYPE_CHECKING:
 # The other sessions that are guarded have the same two lists.
 _SIBLINGS_KEY = "kwik_siblings"
 _REQUESTS_KEY = "kwik_requests"
+# The key under which a test's session keeps the sessions of the tasks that `task_runner` puts on its connection.
+_TASKS_KEY = "kwik_tasks"
 # The methods with which a `SessionTransaction` uses the connection: a flush or a nested transaction begins with the
 # first, and a statement or `Session.connection` gets the connection from the second. Then those with which it ends.
 _USES = ("_begin", "_connection_for_bind")
@@ -93,13 +99,20 @@ def guard_joined(session: AsyncSession, joined: AsyncSession) -> None:
     guard_connection(joined)
 
 
+def guard_task(session: AsyncSession, task_session: AsyncSession) -> None:
+    """Guard `task_session`, that of a task's block, and refuse requests while it is in a transaction."""
+    guard_joined(session, task_session)
+    session.info.setdefault(_TASKS_KEY, WeakSet()).add(task_session)
+
+
 def guard_connection(session: AsyncSession) -> None:
     """
     Fail the test when `session` uses the connection, or ends its transaction, while it is not its turn.
 
     That is while a request runs, for code outside of it, and while a sibling is in a transaction. Every use and every
-    end is a call of a method of the session's transaction, so those methods are made to check first. Nothing has
-    happened yet when the check fails: changes that are not flushed stay as they are.
+    end is a call of a method of the session's transaction, so those methods are made to check first. When the check
+    fails, nothing was sent, and changes that are not flushed stay as they are. Only `close()`, `reset()` and
+    `invalidate()` of the session have let go of its objects by then.
     """
 
     def checked[**P, T](method: Callable[P, T]) -> Callable[P, T]:
@@ -126,7 +139,8 @@ def _fail_out_of_turn(session: AsyncSession) -> None:
     if request is not None:
         pytest.fail(
             f"{request.description} is still running, and only its own code can use the connection of the test: "
-            "await the request first, then use the test's session, its sibling or a task of task_runner"
+            "await the request first, then use the test's session, its sibling or a task of task_runner; what the "
+            "application starts has to end before its request"
         )
     fail_in_transaction_of_sibling(session)
 
@@ -140,17 +154,34 @@ def fail_in_transaction_of_sibling(session: AsyncSession) -> None:
         )
 
 
+def fail_inside_a_transaction(session: AsyncSession) -> None:
+    """Fail the test when a request would be inside the transaction of a sibling or of a task of `session`."""
+    fail_in_transaction_of_sibling(session)
+    if any(task_session.in_transaction() for task_session in session.info.get(_TASKS_KEY, ())):
+        pytest.fail(
+            "a transaction block of task_runner is open, and what the application commits would be discarded with it "
+            "if it failed: send the request after the block"
+        )
+
+
 def has_savepoint(session: AsyncSession) -> bool:
-    """Return whether the transaction of `session` has reached the database; unflushed changes alone begin one too."""
+    """
+    Return whether the transaction of `session` has reached the database; unflushed changes alone begin one too.
+
+    It has as soon as its first statement is on its way: what is sent from then on is inside its savepoint.
+    """
     transaction = session.sync_session.get_transaction()
-    return transaction is not None and bool(transaction._connections)  # noqa: SLF001 - `connections` is new in 2.1.7
+    return transaction is not None and (
+        bool(transaction._connections)  # noqa: SLF001 - `connections` is new in 2.1.7
+        or transaction._state is SessionTransactionState.PROVISIONING_CONNECTION  # noqa: SLF001
+    )
 
 
 def release_savepoints(session: Session) -> None:
     """Release the savepoints of the transactions of `session`, which go on as if they had sent nothing yet."""
     transaction = session.get_nested_transaction() or session.get_transaction()
     while transaction is not None:
-        for _, savepoint, _, _ in set(transaction._connections.values()):  # noqa: SLF001 - as above
+        for _, savepoint, _, _ in set(transaction._connections.values()):  # noqa: SLF001 - the public one has no savepoints
             savepoint.commit()
         transaction._connections.clear()  # noqa: SLF001
         transaction = transaction.parent
@@ -159,9 +190,9 @@ def release_savepoints(session: Session) -> None:
 __all__ = [
     "RunningRequest",
     "current_request",
-    "fail_in_transaction_of_sibling",
+    "fail_inside_a_transaction",
     "guard_connection",
-    "guard_joined",
+    "guard_task",
     "has_savepoint",
     "is_in_application",
     "open_sibling",

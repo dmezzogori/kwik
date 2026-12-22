@@ -40,7 +40,7 @@ from kwik._next.testing.refresh import refresh_held_objects
 from kwik._next.testing.siblings import (
     RunningRequest,
     current_request,
-    fail_in_transaction_of_sibling,
+    fail_inside_a_transaction,
     has_savepoint,
     is_in_application,
     release_savepoints,
@@ -77,7 +77,8 @@ class KwikClient(httpx2.AsyncClient):
     own on the same connection, so a bound client keeps them in step around every request:
 
     - Before it, the test fails when its session has changes that are not flushed, which the application would not see
-      (`fail_on_pending_changes` says what counts), or when a sibling session is in a transaction.
+      (`fail_on_pending_changes` says what counts), or when a sibling session or a block of ``task_runner`` is in a
+      transaction.
     - After it, the callbacks registered with `after_request` run, the session is flushed, and the objects it and its
       open siblings hold are read again (see `kwik._next.testing.refresh.refresh_held_objects`). A session that was in
       no transaction is in none afterwards, and one that had sent no statement in its transaction has no savepoint,
@@ -86,10 +87,11 @@ class KwikClient(httpx2.AsyncClient):
     - A second request while one is running fails the test, also from a `sibling`: both would use the one connection.
       So does code outside the request that uses it through the test's session, a sibling session or ``task_runner``.
       A request that is made inside the running one, by an endpoint, a background task or a callback of
-      `after_request`, is a part of that, and is sent without these steps, but not while a sibling session is in a
-      transaction. Two of those cannot overlap either, and each must have ended when the request around it ends. One
-      that is still running then fails the request around it. One that begins only then, while the held objects are read
-      again, is refused, but the request around it succeeds: the test learns of it only if something awaits that task.
+      `after_request`, is a part of that, and is sent without these steps, but not inside such a transaction either.
+      Two of those cannot overlap, and each must have ended when the request around it ends. One that is still running
+      then fails the request around it. One that begins only then, while the held objects are read again, is refused,
+      but the request around it succeeds: the test learns of it only if something awaits that task. The same holds for a
+      task that the application starts and that uses one of the sessions above.
 
     A cancellation that hits the application while a statement runs closes the connection. The test's session cannot be
     used after that, and the objects it holds cannot be read. The server may go on with the statement, and keep the
@@ -267,7 +269,7 @@ class KwikClient(httpx2.AsyncClient):
         """Send `request`, running the hooks before it and after the response."""
         with self._only_request(f"{request.method} {request.url.path}", in_application=True) as inside:
             if inside:
-                fail_in_transaction_of_sibling(self._session)
+                fail_inside_a_transaction(self._session)
                 return await super().send(request, **kwargs)
             for before in self._before_request:
                 await _call(before, request)
@@ -308,29 +310,26 @@ async def _call(hook: Callable[[Any], object], argument: object) -> None:
 
 def fail_on_pending_changes(session: AsyncSession) -> None:
     """
-    Fail the test when `session` has changes that are not flushed, or an open sibling of it is in a transaction.
+    Fail the test when a request would miss changes that are not flushed, or be inside another transaction.
 
     An object that was added, deleted or modified is a change. An assignment of the value an attribute has already is
     none, except where SQLAlchemy cannot tell: on an attribute that is expired or a deferred column that is not
     loaded, and in place on a value the mapping tracks, such as a ``MutableDict``. A change inside a plain JSON value
     is not seen; the refresh after the request overwrites it.
 
-    A sibling's transaction is a savepoint, which what the application commits would be inside of, and discarded with.
+    The transaction of a sibling or of a task's block is a savepoint. What the application commits inside of it would
+    be discarded with it.
     """
-    pending = _pending_changes(session)
-    if pending:
-        lines = "\n".join(f"  {line}" for line in pending)
-        pytest.fail(
-            "the test's session has changes that are not flushed, which the application does not see: "
-            f"await session.flush() before the request\n{lines}"
-        )
-    for sibling in siblings_of(session):
-        pending = _pending_changes(sibling)
-        if pending or has_savepoint(sibling):
-            lines = "".join(f"\n  not flushed: {line}" for line in pending)
+    fail_inside_a_transaction(session)
+    checked = [("the test's session", "await session.flush()", session)]
+    checked += [("the sibling session", "commit or roll back the sibling", sibling) for sibling in siblings_of(session)]
+    for name, remedy, held_by in checked:
+        pending = _pending_changes(held_by)
+        if pending:
+            lines = "\n".join(f"  {line}" for line in pending)
             pytest.fail(
-                "the sibling session is in a transaction, and what the application commits would be discarded with it: "
-                f"commit or roll back the sibling before the request{lines}"
+                f"{name} has changes that are not flushed, which the application does not see: "
+                f"{remedy} before the request\n{lines}"
             )
 
 
@@ -473,7 +472,7 @@ class IdentityAwareTestClient:
             is_shared = store is self._app_state_attribute("auth_session_store")
             if not is_shared and self._session is not None and is_in_application():
                 pytest.fail(
-                    "a new token would be written through the test's session, inside the transaction of the running "
+                    "a new token may be written through the test's session, inside the transaction of the running "
                     "request: make the token with token_for before the request"
                 )
             if store is None:

@@ -7,6 +7,7 @@ is in a transaction, the test's session and the client are refused what would us
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from itertools import product
 from typing import TYPE_CHECKING
@@ -19,7 +20,7 @@ from kwik._next.testing import IdentityAwareTestClient, KwikClient
 from kwik._next.testing.fixtures.transactions import bind_app_sessions, joined_session, rolled_back_session
 from kwik.models import Role
 from kwik.runner import AsyncRunner
-from tests._next.testing.role_app import CALLER_PATH, HEALTH_PATH, HEALTHY, ROLES_PATH, count_roles
+from tests._next.testing.role_app import ACT_PATH, CALLER_PATH, HEALTH_PATH, HEALTHY, ROLES_PATH, count_roles
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -125,6 +126,23 @@ class TestRequestsInsideTheBlock:
 
             await sibling.rollback()
             assert (await client.get(ROLES_PATH, params={"name": ADDED})).json() == {"count": 0}
+
+    async def test_a_first_statement_on_its_way_refuses_the_request(
+        self, client: KwikClient, sibling_session: Sibling, session: KwikAsyncSession, role: Role
+    ) -> None:
+        """The savepoint of the sibling is the older one from then on, although the server has not answered yet."""
+        async with sibling_session as sibling:
+            reading = asyncio.create_task(read(sibling, role))
+            await asyncio.sleep(0)
+            for use in (client.put(f"{ROLES_PATH}/{role.id}", params={"name": NEW}), read(session, role)):
+                with pytest.raises(pytest.fail.Exception, match=IN_TRANSACTION):
+                    await use
+
+            await reading
+            await sibling.rollback()
+            await client.put(f"{ROLES_PATH}/{role.id}", params={"name": NEW})
+
+        assert await count_roles(session, NEW) == ONE_ROLE
 
     async def test_a_sibling_in_a_transaction_refuses_the_request_of_a_callback(
         self, client: KwikClient, sibling_session: Sibling, session: KwikAsyncSession, role: Role
@@ -310,6 +328,34 @@ async def test_a_task_is_refused_while_the_sibling_is_in_a_transaction(
         await add_a_role()
 
     assert await count_roles(session, ADDED) == ONE_ROLE
+
+
+@pytest.mark.usefixtures("task_runner")
+@pytest.mark.parametrize("in_endpoint", [False, True])
+async def test_a_request_is_refused_while_the_block_of_a_task_is_open(
+    client: KwikClient, session: KwikAsyncSession, role: Role, regular_user: User, *, in_endpoint: bool
+) -> None:
+    """What it commits would be discarded with a block that fails, whose own error comes out; after it all is well."""
+    path, renamed = f"{ROLES_PATH}/{role.id}", {"name": NEW}
+
+    async def fail_in_a_block(_background: object = None) -> None:
+        async with AsyncRunner(pytest.fail).transaction() as task_session:
+            await read(task_session, role)
+            for send in (
+                client.put(path, params=renamed),
+                IdentityAwareTestClient(client).put_as(regular_user, path, params=renamed),
+            ):
+                with pytest.raises(pytest.fail.Exception, match=r"block of task_runner is open.*after the block"):
+                    await send
+            raise ZeroDivisionError
+
+    client.app.state.act = fail_in_a_block
+    with pytest.raises(ZeroDivisionError):
+        await (client.post(ACT_PATH) if in_endpoint else fail_in_a_block())
+
+    await client.put(path, params=renamed)
+    await session.rollback()
+    assert await count_roles(session, NEW) == ONE_ROLE
 
 
 async def test_a_second_entry_states_the_rule(sibling_session: Sibling) -> None:
