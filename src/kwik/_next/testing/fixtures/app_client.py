@@ -20,10 +20,11 @@ import threading
 from contextlib import aclosing, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import anyio
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from kwik._next.api.api import api_router
 from kwik._next.applications import Kwik
@@ -73,6 +74,24 @@ class _RunningLifespan:
 # The lifespan that a `LifespanRegistry` started and that this code is part of: set in the context of the lifespan's
 # task, and so in that of every task the lifespan starts, at any time.
 _lifespan: ContextVar[_RunningLifespan | None] = ContextVar("kwik_lifespan", default=None)
+
+
+class _SessionsOfATest(async_sessionmaker[AsyncSession]):
+    """
+    The session factory of an application during a test, which gives the code of the lifespan sessions of its own.
+
+    A task of the lifespan uses the database at moments that no test chooses. On the connection of the test its
+    savepoints would get between those of a request, and its rollback would discard what the request committed.
+    """
+
+    def __init__(self, own: Callable[..., AsyncSession], of_the_test: async_sessionmaker[AsyncSession]) -> None:
+        """Make the sessions of the lifespan with `own`, the factory the application had, and all others as given."""
+        super().__init__(class_=of_the_test.class_, **of_the_test.kw)
+        self._own = own
+
+    def __call__(self, **local_kw: Any) -> AsyncSession:  # noqa: ANN401 - the arguments of the session
+        """Return a session for the code that calls."""
+        return self._own(**local_kw) if _lifespan.get() is not None else super().__call__(**local_kw)
 
 
 class LifespanRegistry:
@@ -265,15 +284,19 @@ async def client_with_sessions(
     """
     Yield a client of `app` for one test, inside the block `sessions`, which sets the application's session factory.
 
-    `bound_client` and `client_on_a_clone` share it. When the block exits, the application is put back to what it was,
-    and the test fails if it left dependency overrides, threads or asyncio tasks behind.
+    `bound_client` and `client_on_a_clone` share it. The code of the application's lifespan keeps the factory that was
+    there before. When the block exits, the application is put back to what it was, and the test fails if it left
+    dependency overrides, threads or asyncio tasks behind.
     """
     # Before the sessions are set: the startup sets a session factory of its own, and with that one in place the
     # commits of the application would be on the worker's database. A clone of that has what the startup writes.
     await lifespans.start(app, allowed_thread_prefixes=allowed_thread_prefixes)
     problems: list[str] = []
+    own_sessions = getattr(app.state, "SessionLocal", None)
     with _restored(app, problems):
         async with sessions:
+            if own_sessions is not None:
+                app.state.SessionLocal = _SessionsOfATest(own_sessions, app.state.SessionLocal)
             leaks = _LeakCheck(lifespans, allowed_thread_prefixes)
             try:
                 async with aclosing(KwikClient(app)) as client:

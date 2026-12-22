@@ -511,9 +511,8 @@ async def test_engines_are_known_by_the_name_of_their_database() -> None:
     for engine in (*engines, *others):
         event.listen(engine, "engine_disposed", disposed.append)
 
-    await concurrent._dispose_engines([*engines, *others], LONGER_NAME[:NAME_BYTES])
-
-    assert disposed == engines
+    async with concurrent._no_idle_connections([*engines, *others], LONGER_NAME[:NAME_BYTES]):
+        assert disposed == engines
 
 
 async def test_a_connection_of_the_test_does_not_keep_the_clone(
@@ -606,10 +605,12 @@ async def test_the_worker_goes_on_with_its_own_database(  # noqa: PLR0913, PLR09
     assert (engine.pool.checkedin(), sync_engine.pool.checkedin()) == (1, 1)
 
 
-# A project of its own whose first test uses the fixture: nothing but the fixture creates the tables and the users.
+# A project of its own whose first test uses the fixture: nothing but the fixture creates the tables and the users. Its
+# engine is one that kwik makes before `engine_registry` listens.
 INNER_CONFTEST = """
 import pytest
 
+from kwik.database import create_async_engine
 from kwik.settings import BaseKwikSettings
 
 pytest_plugins = ("kwik._next.testing.fixtures",)
@@ -618,6 +619,13 @@ pytest_plugins = ("kwik._next.testing.fixtures",)
 @pytest.fixture(scope="session")
 def settings() -> BaseKwikSettings:
     return BaseKwikSettings()
+
+
+@pytest.fixture(scope="session")
+async def engine(settings):
+    engine = create_async_engine(settings)
+    yield engine
+    await engine.dispose()
 """
 IN_ORDER = """
 import asyncio

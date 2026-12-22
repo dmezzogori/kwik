@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable
 
     from sqlalchemy.engine import Engine
-    from sqlalchemy.pool import ConnectionPoolEntry
+    from sqlalchemy.pool import ConnectionPoolEntry, Pool
 
     from kwik._next.applications import Kwik
     from kwik._next.testing.client import KwikClient
@@ -53,6 +53,8 @@ _OPEN_CONNECTIONS = text(
 )
 # The longest name PostgreSQL gives a database, in bytes; it cuts a longer one, also in a statement or a URL.
 _NAME_BYTES = 63
+# The event of a pool that gets a connection back.
+_CHECKIN = "checkin"
 # The fixtures that hold a connection to the worker's database, where the application is not during the test.
 _SESSION_FIXTURES = ("session", "sync_session")
 
@@ -85,23 +87,33 @@ def _clone_name(source: str) -> str:
     return clone
 
 
-async def _dispose_engines(engines: Iterable[Engine | AsyncEngine], source: str) -> None:
+@asynccontextmanager
+async def _no_idle_connections(engines: Iterable[Engine | AsyncEngine], source: str) -> AsyncGenerator[None, None]:
     """
     Close the idle connections of the engines on the database `source`, whatever host and port their URLs have.
 
-    A connection that is in use now is closed when it comes back.
+    A connection that is in use now is closed when it comes back, and so is one that is opened inside the block, where
+    a task of a lifespan may go on using the database.
     """
-    for engine in list(engines):
-        if _cut(engine.url.database or "", _NAME_BYTES) != source:
-            continue
-        replaced = engine.pool
-        if isinstance(engine, AsyncEngine):
-            await engine.dispose()
-        else:
-            await run_blocking(engine.dispose)
-        # `dispose` gives the engine a new pool. Without this a connection in use would come back to the old one, where
-        # nothing closes it, and the next test could not clone the database either.
-        event.listen(replaced, "checkin", _close_on_return)
+    pools: list[Pool] = []
+    try:
+        for engine in list(engines):
+            if _cut(engine.url.database or "", _NAME_BYTES) != source:
+                continue
+            replaced = engine.pool
+            if isinstance(engine, AsyncEngine):
+                await engine.dispose()
+            else:
+                await run_blocking(engine.dispose)
+            # `dispose` gives the engine a new pool. A connection in use comes back to the old one, where nothing would
+            # close it, and the next test could not clone the database either.
+            event.listen(replaced, _CHECKIN, _close_on_return)
+            event.listen(engine.pool, _CHECKIN, _close_on_return)
+            pools.append(engine.pool)
+        yield
+    finally:
+        for pool in pools:
+            event.remove(pool, _CHECKIN, _close_on_return)
 
 
 async def _fail_on_open_connections(maintenance: AsyncEngine, database: str) -> None:
@@ -120,8 +132,9 @@ async def _fail_on_open_connections(maintenance: AsyncEngine, database: str) -> 
         )
         pytest.fail(
             f"concurrent_client cannot clone the database {database!r} while connections to it are open:\n{lines}\n"
-            "Close what a fixture or another test holds, and add an engine that kwik did not create to the "
-            "engine_registry fixture",
+            "Close what a fixture, another test or a task of the lifespan holds, and add an engine whose connections "
+            "these are to the engine_registry fixture. It has the one of the engine fixture and those that kwik's "
+            "factories made since it was set up",
             pytrace=False,
         )
 
@@ -175,15 +188,18 @@ async def _cloned_database(
         isolation_level="AUTOCOMMIT"
     )
     quoted = maintenance.dialect.identifier_preparer.quote_identifier
-    await _dispose_engines(engines, source)
-    await _fail_on_open_connections(maintenance, source)
-    creation = asyncio.create_task(_execute(maintenance, f"CREATE DATABASE {quoted(clone)} TEMPLATE {quoted(source)}"))
+    create = f"CREATE DATABASE {quoted(clone)} TEMPLATE {quoted(source)}"
+    creation: asyncio.Task[None] | None = None
     try:
-        await _finish(creation)
+        async with _no_idle_connections(engines, source):
+            await _fail_on_open_connections(maintenance, source)
+            # From here on the server lets nobody connect to the source until the clone is made.
+            creation = asyncio.create_task(_execute(maintenance, create))
+            await _finish(creation)
         yield clone
     finally:
         # A clone that the server refused to make may be the database of somebody else.
-        if _may_have_made(creation):
+        if creation is not None and _may_have_made(creation):
             drop = f"DROP DATABASE IF EXISTS {quoted(clone)} WITH (FORCE)"
             await _finish(asyncio.create_task(_execute(maintenance, drop)))
 
@@ -252,6 +268,7 @@ async def concurrent_client(  # noqa: PLR0913, PLR0917 - fixtures
     request: pytest.FixtureRequest,
     kwik_app: Kwik,
     settings: BaseKwikSettings,
+    engine: AsyncEngine,
     kwik_schema: None,  # noqa: ARG001 - the tables
     admin_user: User,  # noqa: ARG001 - the baseline
     regular_user: User,  # noqa: ARG001 - the baseline
@@ -285,13 +302,17 @@ async def concurrent_client(  # noqa: PLR0913, PLR0917 - fixtures
     `task_runner` a test cannot await a task that uses `runner.transaction()`.
 
     PostgreSQL clones a database only while nobody is connected to it. The fixture closes the idle connections of the
-    engines in `engine_registry`. When others are still open after five seconds, the test fails and lists them. The
-    database user of `settings` needs the right to create databases and to connect to the database `postgres`.
+    engines in `engine_registry`. When others are still open after five seconds, the test fails and lists them. A task
+    of the application's lifespan goes on using the worker's database, which is allowed while it opens a session now and
+    then; one that holds a connection makes the test fail. The database user of `settings` needs the right to create
+    databases and to connect to the database `postgres`.
 
     As with `client`, what the test changes on the application is put back afterwards, and the test fails if it leaves
     dependency overrides, threads or asyncio tasks behind.
     """
     _refuse_sessions(request)
+    # An override may have made it before the registry was there.
+    engine_registry.add(engine)
     async with client_on_a_clone(
         kwik_app,
         settings=settings,

@@ -12,8 +12,7 @@ override has to keep, and what it can rely on:
 |---|---|---|
 | `postgres` | session | Needs `get_container_host_ip()` and `get_exposed_port(5432)`, which `settings` reads. |
 | `settings` | session | Settings of the test database. An override without `postgres` starts no container. |
-| `engine` | session | A pooled `AsyncEngine` on the worker's database. An override adds its engine to the \
-`engine_registry` fixture, the set of the engines on that database. |
+| `engine` | session | A pooled `AsyncEngine` on the worker's database. |
 | `kwik_schema` | session | Creates the tables on `engine`; an override may do nothing when they exist. |
 | `admin_user`, `regular_user` | session | Seeded once, idempotently; an override may return any committed user. |
 | `session` | function | Rolled back after the test; an override makes it with `rolled_back_session(engine)`. The \
@@ -23,7 +22,9 @@ statement of either fails when it waits more than five seconds for a lock. |
 | `kwik_app` | session | Any `Kwik`. Its lifespan starts once per worker, for the first test whose `client` or \
 `concurrent_client` uses it, and stops at the end of the test session, where it must leave no thread or task running. \
 When directories have a `kwik_app` each, what the later ones request may be torn down before that: a shutdown must not \
-need it. |
+need it. The code of the lifespan, its tasks included, keeps the application's own session factory during a test: it \
+does not see what the requests of the test commit, and what it commits is committed for real, on the worker's \
+database. |
 | `auth_store` | session | The store of the default `kwik_app`, which alone requests it; an application that overrides \
 `kwik_app` with a store of its own, or one it builds per request, ignores it. |
 | `client` | function | Binds the application's sessions to the test, fails the test for changes that are not flushed \
@@ -41,9 +42,10 @@ is in a transaction, the test fails at once when it sends a request or uses `ses
 | `client.sibling` | method | `client.sibling(client_address=...)`: a second client of the same application and test, \
 with another peer address. |
 | `concurrent_client` | function | A client whose requests may run at the same time, with real commits, on a clone of \
-the worker's database that is dropped after the test. It is refused with `session` and `sync_session`, and needs every \
-engine on the database to be in `engine_registry` and the right to create databases. An override extends it by \
-requesting `concurrent_client`. |
+the worker's database that is dropped after the test. It is refused with `session` and `sync_session`, and needs the \
+right to create databases. Nobody else may be connected to the worker's database: an engine there that neither kwik \
+nor the `engine` fixture made is added to the `engine_registry` fixture, and a task of the lifespan that holds a \
+connection makes it fail. An override extends it by requesting `concurrent_client`. |
 
 Three rules concern the time while a request of `client` runs:
 

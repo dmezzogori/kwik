@@ -79,7 +79,7 @@ def settings(postgres: PostgresContainer) -> BaseKwikSettings:
 
 @pytest.fixture(scope="session")
 def engine_registry() -> Generator[weakref.WeakSet[Engine | AsyncEngine], None, None]:
-    """Hold, weakly, every engine kwik creates on this worker from now on, and the `engine` fixture's value."""
+    """Hold, weakly, every engine that kwik creates on this worker from now on, and what a fixture adds."""
     engines: weakref.WeakSet[Engine | AsyncEngine] = weakref.WeakSet()
     unregister = on_engine_created(engines.add)
     try:
@@ -91,12 +91,10 @@ def engine_registry() -> Generator[weakref.WeakSet[Engine | AsyncEngine], None, 
 @pytest.fixture(scope="session")
 async def engine(
     settings: BaseKwikSettings,
-    engine_registry: weakref.WeakSet[Engine | AsyncEngine],
+    engine_registry: weakref.WeakSet[Engine | AsyncEngine],  # noqa: ARG001 - kwik's factory adds the engine to it
 ) -> AsyncGenerator[AsyncEngine, None]:
     """Return a pooled async engine for the test database, disposed at the end of the test session."""
     engine = create_async_engine(settings)
-    # Added explicitly as well as through kwik's factory; a project that overrides `engine` must add its engine itself.
-    engine_registry.add(engine)
     try:
         yield engine
     finally:

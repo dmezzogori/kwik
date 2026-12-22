@@ -103,8 +103,9 @@ async def bind_app_sessions(app: FastAPI, session: AsyncSession) -> AsyncGenerat
     Make the application's sessions join the connection of `session`, a session from `rolled_back_session`.
 
     Inside the block ``app.state.SessionLocal`` makes sessions on that connection in ``create_savepoint`` mode, so the
-    application sees the test's data, and what it commits is rolled back with the test. The previous factory, or its
-    absence, comes back when the block exits. No dependency is overridden.
+    application sees the test's data, and what it commits is rolled back with the test. That is for all code, a task of
+    the application's lifespan included; only the ``client`` fixture leaves the lifespan its own sessions. The previous
+    factory, or its absence, comes back when the block exits. No dependency is overridden.
 
     Raises
     ------
