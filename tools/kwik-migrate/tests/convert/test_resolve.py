@@ -2073,6 +2073,16 @@ IN_BASE = "    @pytest.fixture\n    def svc(self, session: Session):\n        se
             "unresolved",
         ),
         ({TOP: f"{USE}class TestX:\n{IN_CLASS}"}, "tests.test_top.test_x", "session_awaitable"),
+        # An inherited test sees what each class that inherits it sees.
+        (
+            {
+                "tests/base.py": f"class Base:\n{USE_IN_CLASS}",
+                DEEP: SYNC_FIXTURE,
+                DEEP_TEST: "from tests.base import Base\nclass TestX(Base): ...\n",
+            },
+            "tests.base.Base.test_x",
+            "unresolved",
+        ),
         # The next one out of a base class is that of the module of the subclass.
         (
             {

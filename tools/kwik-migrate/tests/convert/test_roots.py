@@ -168,6 +168,9 @@ def test_the_roots_of_a_project(convert_roots: Path) -> None:
                 "def e(mocker):\n    mocker.patch.dict(app.dependency_overrides, {f: h}, clear=True)\n",
                 "def e(monkeypatch):\n    monkeypatch.setattr(app, 'dependency_overrides', {f: h})\n",
                 "o = app.dependency_overrides\no[f] = h\n",
+                "from unittest.mock import patch\nwith patch.dict('app.m.app.dependency_overrides', {f: h}): ...\n",
+                "from unittest.mock import patch\n@patch('app.m.app.dependency_overrides', new={f: h})\ndef e(): ...\n",
+                "def e(monkeypatch):\n    monkeypatch.setattr('app.m.app.dependency_overrides', {f: h})\n",
                 "def e():\n    o = app.dependency_overrides\n    o.update({f: h})\n",
                 "def e():\n    o = app.dependency_overrides\n    o |= {f: h}\n",
                 "o = {**app.dependency_overrides, f: h}\napp.dependency_overrides = o\n",
@@ -290,6 +293,10 @@ def test_registered_classes(tmp_path: Path, source: str, expected: set[str]) -> 
         "class Pool:\n    def add_task(self, fn): ...\nPool().add_task(f)\n",
         "import queue, collections\nclass Q(queue.Queue): ...\nQ().add_task(f)\nqueue.Queue().add_task(f)\n",
         "import vendor\nc = vendor.Cache()\n@c.get('key')\ndef h(): ...\n",
+        "import vendor\np = vendor.Progress()\np.add_task(f)\np.add_task('Downloading', total=3)\n",
+        "import vendor\ndef e(p: vendor.Progress):\n    p.add_task(f)\n",
+        "def e(p, text):\n    p.add_task('Downloading', total=3)\n    p.add_task(text)\n",
+        "def e(text):\n    made().add_task(f'{text}')\n",
         "app.state.get('/')\n",
         "router.url_path_for(f)\n",
         "TABLE = {'f': f}\ndef e(name):\n    TABLE.get(name)(1)\n    made.get('f')(1)\n",
@@ -300,6 +307,10 @@ def test_registered_classes(tmp_path: Path, source: str, expected: set[str]) -> 
         "old = app.dependency_overrides.copy()\napp.dependency_overrides.update(old)\nlen(app.dependency_overrides)\n",
         "def e(monkeypatch):\n    monkeypatch.delitem(app.dependency_overrides, f)\n",
         "TABLE = {}\nTABLE[f] = g\nTABLE.update({f: g})\n",
+        "class T:\n    def t(self):\n        self.assertEqual(app.dependency_overrides, {})\n",
+        "from vendor import assert_empty\nassert_empty(app.dependency_overrides)\n",
+        "assert app.dependency_overrides == {f: g}\n",
+        "print('m.app.dependency_overrides', {f: g})\n",
         "a = FastAPI(lifespan=made)\n",
     ],
 )
@@ -327,6 +338,8 @@ def test_what_registers_nothing(tmp_path: Path, source: str) -> None:
         ),
         ("def setup(r):\n    r.exception_handler(ValueError)(f)\n", kinds.EXCEPTION_HANDLER, kinds.UNKNOWN_RECEIVER),
         ("def e(b):\n    b.add_task(f)\n", kinds.BACKGROUND_TASK, kinds.UNKNOWN_RECEIVER),
+        ("made().add_task(partial(f, 1))\n", kinds.BACKGROUND_TASK, kinds.UNKNOWN_RECEIVER),
+        ("def e(b):\n    b.add_task(lambda: f())\n", kinds.BACKGROUND_TASK, kinds.UNKNOWN_RECEIVER),
         ("@made.on_event('startup')\ndef h(): ...\n", kinds.EVENT_HANDLER, kinds.UNKNOWN_RECEIVER),
         ("def e(x=Depends(wrap(f))): ...\n", kinds.DEPENDENCY, kinds.UNKNOWN_TARGET),
         ("def needs(fn):\n    return Depends(fn)\n", kinds.DEPENDENCY, kinds.UNKNOWN_TARGET),
@@ -348,6 +361,11 @@ def test_what_registers_nothing(tmp_path: Path, source: str) -> None:
             kinds.UNKNOWN_TARGET,
         ),
         ("made(app.dependency_overrides)\n", kinds.DEPENDENCY, kinds.PASSED_ON),
+        (
+            "def e(mocker):\n    mocker.patch.dict('m.app.dependency_overrides', made())\n",
+            kinds.DEPENDENCY,
+            kinds.UNKNOWN_TARGET,
+        ),
         ("def e(o):\n    o[f] = g\ne(app.dependency_overrides)\n", kinds.DEPENDENCY, kinds.PASSED_ON),
         ("def m(app): ...\napp.add_middleware(m)\n", kinds.MIDDLEWARE, kinds.UNKNOWN_TARGET),
         ("def e(o):\n    return Depends(**o)\n", kinds.DEPENDENCY, kinds.UNKNOWN_TARGET),
@@ -545,6 +563,50 @@ def test_tests_that_a_subclass_inherits(tmp_path: Path, subclass: str, expected:
     assert inherited == expected
 
 
+@pytest.mark.parametrize(
+    ("classes", "reported"),
+    [
+        ("class TestD(Base, vendor.Mixin): ...\n", ["TestD"]),
+        ("class TestD(Base, vendor.Mixin): ...\nclass TestE(TestD): ...\nclass TestF(Base): ...\n", ["TestD"]),
+        ("class TestD(Base, vendor.Mixin): ...\nclass TestE(Base, vendor.Other): ...\n", ["TestD", "TestE"]),
+        ("class D(Base, vendor.Mixin): ...\nclass TestD(Base): ...\n", []),
+        ("class TestD(Base): ...\n", []),
+    ],
+)
+def test_the_unknown_base_of_a_subclass_that_inherits_tests(tmp_path: Path, classes: str, reported: list[str]) -> None:
+    """The class that brings the unknown base in is reported, once, although the tests are in another."""
+    test = f"import vendor\nclass Base:\n    def test_shared(self): ...\n{classes}"
+    roots = roots_of(tmp_path, project(tmp_path, {"src/app/__init__.py": "", "tests/test_m.py": test}))
+    assert roots.async_roots == {"tests.test_m.Base.test_shared": kinds.TEST}
+    lines = [test.splitlines()[found.span.line - 1] for found in roots.unfollowed]
+    assert [line.removeprefix("class ").partition("(")[0] for line in lines] == reported
+    assert {found.problem for found in roots.unfollowed} <= {kinds.UNKNOWN_BASE}
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("class TestX(vendor.Base):\n    def helper(self): ...\n", set()),
+        ("class Base(vendor.Base):\n    def helper(self): ...\nclass TestX(Base): ...\n", set()),
+        ("class Fake(vendor.Base):\n    def helper(self): ...\n", {"Fake.helper"}),
+        ("class TestX(unittest.TestCase):\n    def helper(self): ...\n", {"TestX.helper"}),
+        (
+            "class Base(vendor.Base):\n    def helper(self): ...\nclass TestX(Base, unittest.TestCase): ...\n",
+            {"Base.helper"},
+        ),
+    ],
+)
+def test_the_helpers_of_a_class_of_tests(tmp_path: Path, source: str, expected: set[str]) -> None:
+    """They are the project's own, whatever base the class has, unless ``unittest`` runs it."""
+    files = {
+        "tests/test_m.py": f"import unittest, vendor\n{source}",
+        "src/app/m.py": "import vendor\nclass TestRun(vendor.Base):\n    def helper(self): ...\n",
+    }
+    roots = roots_of(tmp_path, project(tmp_path, files))
+    # Outside the path of the tests, the name of a class says nothing.
+    assert set(roots.sync_roots) == {"app.m.TestRun.helper", *(f"tests.test_m.{name}" for name in expected)}
+
+
 SHARED = "class BaseTest:\n    def helper(self): ...\n"
 
 
@@ -616,6 +678,16 @@ SHARED = "class BaseTest:\n    def helper(self): ...\n"
         ),
         ({"tests/redis/test_m.py": "from redis import BaseTest\n", "tests/conftest.py": ""}, None),
         ({"src/app/base.py": SHARED, "src/app/other.py": "from base import BaseTest\n"}, None),
+        # Only the path of the tests has such directories, and the standard library is never hidden.
+        (
+            {
+                "src/app/services/base.py": SHARED,
+                "src/app/services/load_test.py": "",
+                "src/app/services/other.py": "from base import BaseTest\n",
+            },
+            None,
+        ),
+        ({"tests/queue.py": SHARED, "tests/test_m.py": "from queue import BaseTest\n"}, None),
     ],
 )
 def test_the_imports_of_a_directory_without_a_package(
@@ -631,6 +703,17 @@ def test_the_imports_of_a_directory_without_a_package(
     scope = symbols.module_scopes[module.removeprefix("src.")]
     found = symbols.resolve(libcst.Name("BaseTest"), scope)
     assert (found if found in symbols.classes else None) == (expected and f"{expected}.BaseTest")
+
+
+def test_the_path_of_the_tests_is_a_setting(tmp_path: Path) -> None:
+    """Bare imports are looked up in the directory that the configuration names."""
+    (tmp_path / "pyproject.toml").write_text("[tool.kwik-migrate]\ntests_path = 'src/checks/unit'\n", encoding="utf-8")
+    files = {"checks/unit/base.py": SHARED, "checks/unit/test_m.py": "from base import BaseTest\n"}
+    for name, text in files.items():
+        write(tmp_path / "src" / name, text)
+    symbols = build(tmp_path)
+    found = symbols.resolve(libcst.Name("BaseTest"), symbols.module_scopes["checks.unit.test_m"])
+    assert found == "checks.unit.base.BaseTest"
 
 
 def test_a_test_with_a_base_beside_it(tmp_path: Path) -> None:
@@ -930,8 +1013,26 @@ def test_the_expressions_around_a_call(tmp_path: Path, code: str, expected: list
         ("yield h", ("h", "value", None)),
         ("def g(a=h): ...", ("h", "value", None)),
         ("lambda: h", ("h", "value", None)),
+        ("lambda f=h: f()", ("h", "value", None)),
+        ("[h for a in x]", ("h", "value", None)),
+        ("{a: h for a in x}", ("h", "value", None)),
+        ("[made(h) for a in x]", ("h", "argument", "made(h)")),
+        ("made([a for a in x], h)", ("h", "argument", "made([a for a in x], h)")),
+        # The first iterable and the defaults do not see the names of the expression.
+        ("[1 for h in made(h)]", ("h", "argument", "made(h)")),
+        ("lambda h=h: h", ("h", "value", None)),
         ("made(r.load)", ("Repo.load", "argument", "made(r.load)")),
         ("made(again)", ("again", "argument", "made(again)")),
+        # A name that a lambda or comprehension binds is not the function.
+        *(
+            (code, None)
+            for code in (
+                *("[a for h in x]", "[h for h in x]", "[h.id for h in x]", "[made(h) for h in x]", "{h: 1 for a in x}"),
+                *("map(lambda h: made(h), x)", "lambda *h: h", "[a for a in x if h]", "[h for a, (h, b) in x]"),
+                *("[[h for a in b] for b, h in x]", "[made(h) for a in x for h in a]", "[lambda: h for h in x]"),
+                "[made(r.load) for r in x]",
+            )
+        ),
         # These are calls, properties, and names of something else.
         *(
             (code, None)
@@ -952,6 +1053,57 @@ def test_functions_that_are_values(tmp_path: Path, code: str, expected: tuple[st
     for ref in found:
         line = source.splitlines()[ref.span.line - 1]
         assert line[ref.span.column : ref.span.end_column] == text(ref.node)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "[h() for h in x]",
+        "[r.load() for r in x]",
+        "[r().load() for r in x]",
+        "[Repo() for Repo in x]",
+        "[again() for again in x]",
+        "[asyncio.to_thread(h) for h in x]",
+        "[session.run_sync(h) for h in x]",
+        "lambda h, r: h(r.load())",
+        "[r.size for r in x]",
+        "[repo.load() for repo in x]",
+        "[router.add_api_route('/', h) for h in x]",
+        "[o.update({1: h}) for o in x]",
+    ],
+)
+def test_a_name_bound_by_an_expression_hides_the_one_outside(tmp_path: Path, code: str) -> None:
+    """Inside a lambda or comprehension, its own names are not the functions and objects of the module."""
+    header = "from fastapi import APIRouter\nrouter = APIRouter()\n"
+    names = "repo = Repo()\no = router.dependency_overrides\n"
+    source = f"{header}{CALLS}{names}def e(x, r: Repo, session: AsyncSession):\n    {code}\n"
+    symbols = project(tmp_path, {"src/app/m.py": source})
+    assert CallGraph.build(symbols).edges_from("app.m.e") == ()
+    assert roots_of(tmp_path, symbols).async_roots == {}
+
+
+@pytest.mark.parametrize(
+    ("code", "kind"),
+    [
+        ("asyncio.to_thread(h)", "thread"),
+        ("run_in_threadpool(partial(h, 1))", "thread"),
+        ("run_in_threadpool(partial(partial(h), 1))", "thread"),
+        ("session.run_sync(h)", "run_sync"),
+        ("session.run_sync(partial(h))", "run_sync"),
+        ("made(partial(h))", None),
+        ("made(run_in_threadpool, h)", None),
+        ("run_in_threadpool(made(h))", None),
+        ("run_in_threadpool(partial(made, h))", None),
+        ("y = partial(h)", None),
+    ],
+)
+def test_a_reference_leads_to_the_edge_that_runs_it(tmp_path: Path, code: str, kind: str | None) -> None:
+    """``receiver`` is the call that gets the function, whatever ``partial`` puts around it."""
+    symbols = project(tmp_path, {"src/app/m.py": f"{CALLS}def e(x, session: AsyncSession):\n    {code}\n"})
+    graph = CallGraph.build(symbols)
+    (reference,) = [ref for ref in graph.references if ref.holder == "app.m.e"]
+    found = [edge.kind for edge in graph.edges_from("app.m.e") if edge.node is reference.receiver]
+    assert found == ([] if kind is None else [kind])
 
 
 def test_references_outside_functions(tmp_path: Path) -> None:

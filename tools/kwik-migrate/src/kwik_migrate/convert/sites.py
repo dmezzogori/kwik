@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 import libcst
 
+from kwik_migrate.convert.scopes import bound_names, parameters_of
 from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
 
 if TYPE_CHECKING:
@@ -56,7 +57,7 @@ class Site[Node: libcst.CSTNode]:
 
 @dataclass
 class Code:
-    """The sites of a project, by module name and then in the order of the source."""
+    """The sites of a project, by module name; those of a comprehension do not come in the order of the source."""
 
     calls: list[Site[libcst.Call]] = field(default_factory=list)
     reads: list[Site[libcst.Attribute]] = field(default_factory=list)
@@ -69,12 +70,26 @@ class Code:
     """The targets ``x[key]`` and ``x.name`` of assignments, and those of ``x |= y``, each with its value."""
     named: list[tuple[Site[libcst.BaseExpression], Use, libcst.Call | None]] = field(default_factory=list)
     """The names and dotted names used as values, each with the call that it is an argument of."""
+    receivers: dict[libcst.Call, libcst.Call] = field(default_factory=dict)
+    """For each call that is an argument of another one, that other call."""
+    bound: set[libcst.CSTNode] = field(default_factory=set)
+    """The names in a lambda or comprehension that it binds itself, whatever the scope around it binds them to."""
     annotations: dict[tuple[libcst.Call, Scope], tuple[libcst.BaseExpression, Scope]] = field(default_factory=dict)
     """
     For a call in ``Annotated`` or in the value of a parameter or field, the type that it annotates.
 
     A call and a type come each with its scope: equal quoted annotations are one node.
     """
+
+    def is_bound(self, node: libcst.CSTNode) -> bool:
+        """Tell whether an expression starts from a name that the lambda or comprehension around it binds."""
+        while not isinstance(node, libcst.Name):
+            match node:
+                case libcst.Attribute(value=inner) | libcst.Subscript(value=inner) | libcst.Call(func=inner):
+                    node = inner
+                case _:
+                    return False
+        return node in self.bound
 
 
 def collect_code(symbols: SymbolIndex) -> Code:
@@ -108,6 +123,7 @@ class _Collector(libcst.CSTVisitor):
         self.anchor: libcst.CSTNode | None = None
         self.called: set[libcst.CSTNode] = set()
         self.within: tuple[libcst.BaseExpression, ...] = ()
+        self.bound: frozenset[str] = frozenset()
         self.is_target = False
 
     def _site[Node: libcst.CSTNode](self, node: Node) -> Site[Node]:
@@ -227,6 +243,8 @@ class _Collector(libcst.CSTVisitor):
                 self._refer(right, use, call)
             case libcst.NamedExpr(value=value):
                 self._refer(value, use, call)
+            case libcst.Call() if call is not None:
+                self.code.receivers[node] = call
 
     def visit_Element(self, node: libcst.Element) -> None:
         self._refer(node.value, "item")
@@ -242,33 +260,56 @@ class _Collector(libcst.CSTVisitor):
 
     # -- lambdas and comprehensions ----------------------------------------------------------------------------
 
+    def visit_Name(self, node: libcst.Name) -> None:
+        if node.value in self.bound:
+            self.code.bound.add(node)
+
     def visit_Lambda(self, node: libcst.Lambda) -> bool:
-        node.params.visit(self)
-        self._visit_within(node, node.body)
+        parameters = [param for _, param in parameters_of(node.params)]
+        for param in parameters:
+            if param.default is not None:
+                self._refer(param.default)
+                param.default.visit(self)
+        self._visit_within(node, {param.name.value for param in parameters}, [node.body])
         return False
 
     def visit_GeneratorExp(self, node: libcst.GeneratorExp) -> bool:
-        return self._visit_comprehension(node, node.elt)
+        return self._visit_comprehension(node, [node.elt])
 
     def visit_ListComp(self, node: libcst.ListComp) -> bool:
-        return self._visit_comprehension(node, node.elt)
+        return self._visit_comprehension(node, [node.elt])
 
     def visit_SetComp(self, node: libcst.SetComp) -> bool:
-        return self._visit_comprehension(node, node.elt)
+        return self._visit_comprehension(node, [node.elt])
 
     def visit_DictComp(self, node: libcst.DictComp) -> bool:
-        return self._visit_comprehension(node, node.key, node.value)
+        return self._visit_comprehension(node, [node.value], node.key)
 
-    def _visit_comprehension(self, node: libcst.BaseComp, *results: libcst.BaseExpression) -> bool:
-        loop = node.for_in
-        loop.iter.visit(self)
-        inner = () if loop.inner_for_in is None else (loop.inner_for_in,)
-        self._visit_within(node, *results, loop.target, *loop.ifs, *inner)
+    def _visit_comprehension(
+        self, node: libcst.BaseComp, values: list[libcst.BaseExpression], *others: libcst.CSTNode
+    ) -> bool:
+        """Visit a comprehension that gives ``values``: its loops, and ``others``, are inside it too."""
+        loops = [node.for_in]
+        while (inner := loops[-1].inner_for_in) is not None:
+            loops.append(inner)
+        loops[0].iter.visit(self)
+        rest = [part for loop in loops for part in (loop.target, *loop.ifs)]
+        names = {name.value for loop in loops for name in bound_names(loop.target)}
+        self._visit_within(node, names, values, *others, *rest, *(loop.iter for loop in loops[1:]))
         return False
 
-    def _visit_within(self, node: libcst.BaseExpression, *parts: libcst.CSTNode) -> None:
-        outer, self.within = self.within, (*self.within, node)
-        for part in parts:
-            self._refer(part)
+    def _visit_within(
+        self,
+        node: libcst.BaseExpression,
+        names: set[str],
+        values: list[libcst.BaseExpression],
+        *others: libcst.CSTNode,
+    ) -> None:
+        """Visit what is inside a lambda or comprehension, which binds ``names`` and gives ``values``."""
+        outer = self.within, self.bound
+        self.within, self.bound = (*self.within, node), self.bound | names
+        for value in values:
+            self._refer(value)
+        for part in (*values, *others):
             part.visit(self)
-        self.within = outer
+        self.within, self.bound = outer

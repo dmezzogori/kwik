@@ -214,7 +214,8 @@ def _enclosing_binder(scope: Scope, name: str) -> Scope | None:
     return None
 
 
-def _parameters(node: libcst.Parameters) -> Iterator[tuple[ParameterKind, libcst.Param]]:
+def parameters_of(node: libcst.Parameters) -> Iterator[tuple[ParameterKind, libcst.Param]]:
+    """Yield the parameters of a function or lambda, each with its kind."""
     yield from (("positional_only", p) for p in node.posonly_params)
     yield from (("positional", p) for p in node.params)
     if isinstance(node.star_arg, libcst.Param):
@@ -277,7 +278,7 @@ class _Collector(libcst.CSTVisitor):
 
         outer = self._outer(name, node.type_parameters)
         scope = Scope("function", self.module.name, name, outer)
-        function = RawFunction(name, node, enclosing, outer, scope, list(_parameters(node.params)))
+        function = RawFunction(name, node, enclosing, outer, scope, list(parameters_of(node.params)))
         self.functions.append(function)
         self.scopes.append(scope)
         for position, (kind, param) in enumerate(function.parameters):
@@ -309,10 +310,10 @@ class _Collector(libcst.CSTVisitor):
         return False
 
     def visit_Lambda(self, node: libcst.Lambda) -> None:
-        self.scope.inner_names.update(param.name.value for _, param in _parameters(node.params))
+        self.scope.inner_names.update(param.name.value for _, param in parameters_of(node.params))
 
     def visit_CompFor(self, node: libcst.CompFor) -> None:
-        for name in _names(node.target):
+        for name in bound_names(node.target):
             self.scope.inner_names.add(name.value)
             self.scope.inner_bindings.setdefault(name.value, []).append(Derived(node.iter, self.scope))
 
@@ -458,10 +459,11 @@ class _Collector(libcst.CSTVisitor):
             self._bind_target(target, Imported(path, name))
 
 
-def _names(target: libcst.BaseExpression) -> Iterator[libcst.Name]:
+def bound_names(target: libcst.BaseExpression) -> Iterator[libcst.Name]:
+    """Yield the names an assignment to ``target`` binds."""
     if isinstance(target, libcst.Name):
         yield target
     elif isinstance(target, libcst.Tuple | libcst.List):
         elements: Sequence[libcst.BaseElement] = target.elements
         for element in elements:
-            yield from _names(element.value)
+            yield from bound_names(element.value)

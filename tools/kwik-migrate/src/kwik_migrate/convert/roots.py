@@ -189,25 +189,20 @@ def find_roots(symbols: SymbolIndex, config: Config, manifest: Manifest) -> Root
     graph = CallGraph.build(symbols)
     bases = _Bases(symbols, manifest)
     found = _Registrations(symbols, graph, bases)
-    tests = (config.root / config.tests_path).resolve()
-    sync_roots: dict[str, str] = {}
     for info in symbols.function_of.values():
         if config.matches_async_root(info.name):
             found.add(info.name, CONFIGURED)
-        if _is_run_by_unittest(info, bases):
-            sync_roots[info.name] = EXTERNAL_OVERRIDE
-        elif info.pytest_role is not None:
-            _add_test(info, found, is_inside=symbols.index.modules[info.module].path.is_relative_to(tests))
+        if info.pytest_role is not None and not _is_run_by_unittest(info, bases):
+            _add_test(info, found, is_inside=_is_in_tests(info, symbols, config))
         if info.is_async:
             found.add(info.name, ALREADY_ASYNC)
     found.unfollowed.update(_tests_with_an_unknown_base(symbols, found, bases))
+    sync_roots: dict[str, str] = {}
     for info in symbols.function_of.values():
-        if info.name not in found.reasons and info.class_name is not None and bases.has_foreign_base(info.class_name):
-            sync_roots[info.name] = EXTERNAL_OVERRIDE
-        elif info.name in found.reasons:
-            sync_roots.pop(info.name, None)
         if config.matches_keep_sync(info.name):
             sync_roots[info.name] = KEEP_SYNC
+        elif info.name not in found.reasons and _is_run_from_outside(info, symbols, config, bases):
+            sync_roots[info.name] = EXTERNAL_OVERRIDE
     reasons = {name: tuple(filter(found.reasons[name].__contains__, REASONS)) for name in sorted(found.reasons)}
     return Roots(
         async_roots={name: first for name, (first, *_) in reasons.items()},
@@ -220,11 +215,27 @@ def find_roots(symbols: SymbolIndex, config: Config, manifest: Manifest) -> Root
     )
 
 
+def _is_in_tests(info: FunctionInfo, symbols: SymbolIndex, config: Config) -> bool:
+    tests = (config.root / config.tests_path).resolve()
+    return symbols.index.modules[info.module].path.is_relative_to(tests)
+
+
 def _is_run_by_unittest(info: FunctionInfo, bases: _Bases) -> bool:
     """Tell whether a class of ``unittest`` runs a test or fixture, also of a base class: it does not await it."""
-    if info.class_name is None or not (info.pytest_role or info.node.name.value.startswith("test")):
-        return False
-    return bases.is_unittest(info.class_name)
+    is_test = info.pytest_role is not None or info.node.name.value.startswith("test")
+    return is_test and info.class_name is not None and bases.is_unittest(info.class_name)
+
+
+def _is_run_from_outside(info: FunctionInfo, symbols: SymbolIndex, config: Config, bases: _Bases) -> bool:
+    """
+    Tell whether code that is not of the project may call a method, which then has to stay sync.
+
+    The other methods of a class of tests are helpers of the project, whatever base it has, but for ``unittest``.
+    """
+    cls = info.class_name
+    if cls is None or not bases.has_foreign_base(cls):
+        return _is_run_by_unittest(info, bases)
+    return bases.is_unittest(cls) or not (_is_of_tests(cls, symbols) and _is_in_tests(info, symbols, config))
 
 
 def _add_test(info: FunctionInfo, found: _Registrations, *, is_inside: bool) -> None:
@@ -235,16 +246,26 @@ def _add_test(info: FunctionInfo, found: _Registrations, *, is_inside: bool) -> 
         found.unfollowed.add(Unfollowed(kind, OUTSIDE_TESTS, info.module, info.name, info.span))
 
 
+def _is_of_tests(cls: str, symbols: SymbolIndex) -> bool:
+    """Tell whether a class has the name of a class of tests, or one that derives from it does."""
+    return any(name.rpartition(".")[2].startswith("Test") for name in (cls, *symbols.subclasses(cls)))
+
+
 def _tests_with_an_unknown_base(symbols: SymbolIndex, found: _Registrations, bases: _Bases) -> Iterator[Unfollowed]:
     """Yield the classes whose tests or fixtures are roots although nothing is known of one of their bases."""
     kinds: dict[str, set[str]] = {}
     for info in symbols.function_of.values():
         if info.class_name is not None:
             kinds.setdefault(info.class_name, set()).update(found.reasons.get(info.name, set()) & {TEST, FIXTURE})
-    for name, reasons in kinds.items():
-        if reasons and bases.has_foreign_base(name):
+    # The tests of a class also run in the classes that inherit them, which may bring the base in.
+    for name in [name for name, reasons in kinds.items() if reasons]:
+        for subclass in filter(symbols.is_collected, symbols.subclasses(name)):
+            kinds.setdefault(subclass, set()).update(kinds[name])
+    foreign = {name for name, reasons in kinds.items() if reasons and bases.has_foreign_base(name)}
+    for name in foreign:
+        if foreign.isdisjoint(set(symbols.order_behind(name)) - {name}):
             cls = symbols.classes[name]
-            yield Unfollowed(TEST if TEST in reasons else FIXTURE, UNKNOWN_BASE, cls.module, None, cls.span)
+            yield Unfollowed(TEST if TEST in kinds[name] else FIXTURE, UNKNOWN_BASE, cls.module, None, cls.span)
 
 
 def reachable_from(
@@ -355,7 +376,8 @@ class _Registrations:
         self._symbols = symbols
         self._bases = bases
         self._annotations = graph.code.annotations
-        self._reader = CallableReader(symbols, graph.callers)
+        self._code = graph.code
+        self._reader = CallableReader(symbols, graph.code, graph.callers)
         for info in symbols.functions.values():
             is_dispatch = info.class_name is not None and info.node.name.value == "dispatch"
             if is_dispatch and symbols.is_subclass(info.class_name or "", HTTP_MIDDLEWARE):
@@ -466,6 +488,8 @@ class _Registrations:
 
     def _assigned(self, node: libcst.BaseExpression, scope: Scope) -> list[tuple[libcst.BaseExpression, Scope]]:
         """Return the values that are assigned to a variable, each with its scope."""
+        if self._code.is_bound(node):
+            return []
         bindings = self._symbols.variable_bindings(self._symbols.resolve(node, scope))
         if not bindings and isinstance(node, libcst.Name):
             _, bindings = self._symbols.possible_bindings(node.value, scope)
@@ -572,7 +596,7 @@ class _Registrations:
             is_known = self._is_one_of(TASK_LISTS if kind == BACKGROUND_TASK else APPLICATIONS, func.value, scope)
             if is_known:
                 self._register_argument(kind, position, *keywords, site=site)
-            elif is_known is None:
+            elif is_known is None and (kind != BACKGROUND_TASK or self._may_be_a_task(site, func.value)):
                 self._report(kind, UNKNOWN_RECEIVER, site)
             return
         if self._read_override(site):
@@ -586,6 +610,20 @@ class _Registrations:
         else:
             self._read_options(site, func)
 
+    def _may_be_a_task(self, site: Site[libcst.Call], receiver: libcst.BaseExpression) -> bool:
+        """
+        Tell whether ``add_task`` of an object that is not known may be that of background tasks.
+
+        Other libraries have a method of that name: the object must not be of a class that is known by its name, and
+        what it is given must be a function.
+        """
+        objects = self._reader.read(receiver, site.scope)
+        if any(thing.kind == "instance" or thing.name.rpartition(".")[2][:1].isupper() for thing in objects):
+            return False
+        value = argument(site.node, 0, "func")
+        given = [] if value is None else self._reader.read(value, site.scope)
+        return any(thing.kind in {"function", "lambda"} for thing in given)
+
     def _read_adder(self, site: Site[libcst.Attribute]) -> None:
         """Report a method that registers functions where it is not called, but passed on or given another name."""
         if site.node.attr.value in ADDERS:
@@ -598,11 +636,21 @@ class _Registrations:
         Read a call that has the dictionary of what an application overrides.
 
         That is one of its methods, or it is given to ``setitem`` or ``setattr`` of ``monkeypatch`` or to ``patch.dict``
-        or ``patch.object`` of ``mock``. Any other function it is given to may register what it likes.
+        or ``patch.object`` of ``mock``, also by its dotted name in a string. A function that asserts something only
+        reads it. Any other function it is given to may register what it likes.
         """
         call, scope = site.node, site.scope
         method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
         name = argument(call, 1, "name", "attribute")
+        target = argument(call, 0, "target", "in_dict")
+        is_patch = method in {"dict", "setattr"} or self._last_name(call.func) == "patch"
+        if (
+            is_patch
+            and isinstance(target, libcst.SimpleString)
+            and str(target.evaluated_value).endswith(f".{OVERRIDES}")
+        ):
+            self._register_all(argument(call, 1, "values", "value", "new"), site)
+            return True
         if (
             method in {"setattr", "object"}
             and isinstance(name, libcst.SimpleString)
@@ -622,11 +670,20 @@ class _Registrations:
             self._register_all(argument(call, 1, "values"), site)
         elif method == "setitem":
             self._register_argument(DEPENDENCY, *SETTERS[method], site=site)
-        elif method != "delitem" and not (self._symbols.resolve(call.func, scope) or "").startswith(
-            ("builtins.", "copy.")
-        ):
+        elif not self._only_reads(call.func, scope):
             self._report(DEPENDENCY, PASSED_ON, site)
         return True
+
+    @staticmethod
+    def _last_name(func: libcst.BaseExpression) -> str:
+        last = func.attr if isinstance(func, libcst.Attribute) else func
+        return last.value if isinstance(last, libcst.Name) else ""
+
+    def _only_reads(self, func: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether a function that is given a dictionary puts no function in it."""
+        name = self._last_name(func)
+        is_builtin = (self._symbols.resolve(func, scope) or "").startswith(("builtins.", "copy."))
+        return is_builtin or name == "delitem" or name.startswith("assert")
 
     def _register_all(self, values: libcst.BaseExpression | None, site: Site[libcst.Call]) -> None:
         if values is not None:

@@ -53,7 +53,8 @@ def build(path: Path) -> SymbolIndex:
     paths = [sources, *(p for p in [path / config.tests_path] if p.is_dir())]
     index = ProjectIndex.build(paths, root=path, exclude=config.exclude)
     assert index.parse_errors == []
-    return SymbolIndex.build(index, Manifest.load(overlays=config.manifest_overlays))
+    manifest = Manifest.load(overlays=config.manifest_overlays)
+    return SymbolIndex.build(index, manifest, tests_path=config.tests_path)
 
 
 def project(tmp_path: Path, files: dict[str, str]) -> SymbolIndex:

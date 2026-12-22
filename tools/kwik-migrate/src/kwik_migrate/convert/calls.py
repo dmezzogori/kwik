@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.callables import CallableReader, Passing, Thing
+from kwik_migrate.convert.callables import GIVEN_BACK, CallableReader, Passing, Thing
 from kwik_migrate.convert.inference import PROPERTIES, argument, without_subscript
 from kwik_migrate.convert.resolve import Resolved, resolve_call, run_sync_callback
 from kwik_migrate.convert.sites import collect_code
@@ -63,8 +63,10 @@ class ValueReference:
     """
     A place in the body of ``holder`` that names a function without calling it.
 
-    ``call`` is the call it is given to, for an ``argument``. Decorators, annotations in quotes and properties, which
-    are read and not named, are no references. The functions that are registered or run in a thread have one too.
+    ``call`` is the call it is given to, for an ``argument``, and ``receiver`` the one that gets it once the calls of
+    ``partial`` around it are left out: the ``node`` of the edge, when a thread or ``run_sync`` runs it. Decorators,
+    annotations in quotes and properties, which are read and not named, are no references. The functions that are
+    registered or run in a thread have one too.
     """
 
     function: str
@@ -74,6 +76,7 @@ class ValueReference:
     use: Use
     node: libcst.BaseExpression = field(repr=False, compare=False)
     call: libcst.Call | None = field(default=None, repr=False, compare=False)
+    receiver: libcst.Call | None = field(default=None, repr=False, compare=False)
     within: tuple[libcst.BaseExpression, ...] = field(default=(), repr=False, compare=False)
 
 
@@ -150,7 +153,7 @@ class _Builder:
         self.callers: dict[RawFunction, list[Passing]] = {}
         self.wrappers: dict[str, set[str]] = {}
         self.references: list[ValueReference] = []
-        self._reader = CallableReader(symbols)
+        self._reader = CallableReader(symbols, self.code)
         for site in self.code.calls:
             if not site.is_quoted:
                 self._add_call(site)
@@ -179,12 +182,34 @@ class _Builder:
             self.edges.add(CallEdge(site.caller, callee, site.module, span, kind, site.node, site.within))
 
     def _add_reference(self, site: Site[libcst.BaseExpression], use: Use, call: libcst.Call | None) -> None:
+        if self.code.is_bound(site.node):
+            return
         for info in self.symbols.functions_behind(site.node, site.scope):
             if PROPERTIES.isdisjoint(info.decorators):
-                span = self.symbols.span_of(site.module, site.node)
                 self.references.append(
-                    ValueReference(info.name, site.caller, site.module, span, use, site.node, call, site.within)
+                    ValueReference(
+                        function=info.name,
+                        holder=site.caller,
+                        module=site.module,
+                        span=self.symbols.span_of(site.module, site.node),
+                        use=use,
+                        node=site.node,
+                        call=call,
+                        receiver=self._receiver(site, call),
+                        within=site.within,
+                    )
                 )
+
+    def _receiver(self, site: Site[libcst.BaseExpression], call: libcst.Call | None) -> libcst.Call | None:
+        """Return the call that gets a function given to ``call``, which may only wrap it."""
+        given: libcst.CSTNode = site.node
+        while (
+            call in self.code.receivers
+            and argument(call, 0) is given
+            and self.symbols.resolve(call.func, site.scope) in GIVEN_BACK
+        ):
+            given, call = call, self.code.receivers[call]
+        return call
 
     def _add_methods(self, site: Site[libcst.CSTNode], cls: str | None, methods: Sequence[str]) -> None:
         if cls is not None and cls in self.symbols.classes:
@@ -205,11 +230,14 @@ class _Builder:
         if isinstance(found, Resolved):
             callees, kind = [found.target] if found.kind == "project" else [], "call"
         else:
-            callees, kind = list(dict.fromkeys(self._behind(site))), "unproven"
+            is_bound = self.code.is_bound(call.func)
+            callees, kind = [] if is_bound else list(dict.fromkeys(self._behind(site))), "unproven"
         for callee in callees:
             self._add(site, callee, kind)
             self._add_caller(callee, Passing(scope, call))
-        for cls in self.symbols.classes_named(without_subscript(call.func), scope):
+        for cls in (
+            () if self.code.is_bound(call.func) else self.symbols.classes_named(without_subscript(call.func), scope)
+        ):
             self._add_methods(site, cls, CONSTRUCTORS[1:])
         self._add_passed(site)
 

@@ -96,9 +96,9 @@ class SymbolIndex(Inference):
     expression, given the scope that evaluates it: ``module_scopes[module]``, or the ``scope`` of a function or class.
     """
 
-    def __init__(self, index: ProjectIndex, manifest: Manifest) -> None:
-        """Index the modules of ``index``."""
-        imports = ImportRoots(index.modules)
+    def __init__(self, index: ProjectIndex, manifest: Manifest, *, tests_path: str = "tests") -> None:
+        """Index the modules of ``index``; ``tests_path`` is that of the configuration."""
+        imports = ImportRoots(index.modules, tests_path)
         collected = {module.name: collect(module, imports) for module in index.iter_modules()}
         super().__init__(collected, manifest)
         self.index = index
@@ -121,9 +121,9 @@ class SymbolIndex(Inference):
         self._fill(collected)
 
     @classmethod
-    def build(cls, index: ProjectIndex, manifest: Manifest) -> SymbolIndex:
-        """Index the symbols of the modules of ``index``."""
-        return cls(index, manifest)
+    def build(cls, index: ProjectIndex, manifest: Manifest, *, tests_path: str = "tests") -> SymbolIndex:
+        """Index the symbols of the modules of ``index``; ``tests_path`` is that of the configuration."""
+        return cls(index, manifest, tests_path=tests_path)
 
     def functions_behind(self, expression: libcst.BaseExpression, scope: Scope) -> tuple[FunctionInfo, ...]:
         """

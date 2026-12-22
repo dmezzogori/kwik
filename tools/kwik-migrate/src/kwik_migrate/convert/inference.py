@@ -1881,6 +1881,10 @@ class Inference:
             return "test"
         return None
 
+    def is_collected(self, cls: str) -> bool:
+        """Tell whether pytest makes objects of a class of the project, to run its tests."""
+        return self._is_collected(self._raw_classes[cls].scope)
+
     @staticmethod
     def _is_collected(scope: Scope) -> bool:
         """Tell whether pytest makes objects of a class, by its name and the names of what it is in."""

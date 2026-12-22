@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
+    from kwik_migrate.convert.sites import Code
     from kwik_migrate.convert.symbols import SymbolIndex
 
 ThingKind = Literal["function", "class", "instance", "outside", "made", "lambda", "unknown"]
@@ -78,9 +79,12 @@ class _Frame:
 class CallableReader:
     """Finds what expressions stand for; without ``callers``, a parameter is unknown."""
 
-    def __init__(self, symbols: SymbolIndex, callers: Mapping[RawFunction, Sequence[Passing]] | None = None) -> None:
-        """Answer for the expressions of a project, given the known callers of its functions."""
+    def __init__(
+        self, symbols: SymbolIndex, code: Code, callers: Mapping[RawFunction, Sequence[Passing]] | None = None
+    ) -> None:
+        """Answer for the expressions in the code of a project, given the known callers of its functions."""
         self._symbols = symbols
+        self._code = code
         self._callers = callers
         self._packages = {name.partition(".")[0] for name in symbols.module_scopes}
 
@@ -134,6 +138,8 @@ class CallableReader:
         frames: tuple[_Frame, ...],
         seen: set[object],
     ) -> list[Thing]:
+        if self._code.is_bound(expression):
+            return [UNKNOWN]
         if type_ := self._type(expression, scope):
             return [Thing("instance", type_)]
         name = self._symbols.resolve(expression, scope) or ""
