@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from itertools import chain, count, takewhile
+from itertools import chain, count, pairwise, takewhile
 from typing import TYPE_CHECKING, cast
 
 import libcst
@@ -167,9 +167,9 @@ class ImportEdits:
         """
         Return the imports that may give a scope the first word of ``old``, those of the longest path first.
 
-        The second value tells whether nothing else may: ``name = None``, for an import that fails, gives nothing. In a
-        class body, a name of the module may take the place of one that the class does not have yet. Code that runs sees
-        no import for a type checker.
+        The second value tells whether nothing else may. ``name = None``, for an import that fails, gives nothing that
+        code could use, but an annotation that is evaluated may well be None. In a class body, a name of the module may
+        take the place of one that the class does not have yet. Code that runs sees no import for a type checker.
         """
         local = old.partition(".")[0]
         binder, bindings = self._symbols.possible_bindings(local, scope)
@@ -179,19 +179,28 @@ class ImportEdits:
             # All that is known of a library is that it has what this module imports from it.
             local in self._symbols.names_from_stars(binder) or any(path in modules for path, _ in binder.stars)
         )
-        others = [binding for binding in bindings if local in self._bindings.none or not binds_none(binding)]
-        is_seen = self._is_only_read() or not all(item.is_typing for item in found)
+        is_only_read = self._is_only_read(scope)
+        is_evaluated = not is_only_read and any(isinstance(node, libcst.Annotation) for node in self._parents)
+        has_none = is_evaluated or local in self._bindings.none
+        others = [binding for binding in bindings if has_none or not binds_none(binding)]
+        is_seen = is_only_read or not all(item.is_typing for item in found)
         is_only = len(found) == len(others) and not is_offered
         are_all = bool(found) and is_seen and is_only and binder.kind != "class"
         return sorted(found, key=lambda item: -len(item.path) * f"{old}.".startswith(f"{item.path}.")), are_all
 
-    def _is_only_read(self) -> bool:
-        """Tell whether the code here is an annotation that Python does not evaluate when it defines a function."""
+    def _is_only_read(self, scope: Scope) -> bool:
+        """
+        Tell whether the code here, in ``scope``, is an annotation that Python does not evaluate.
+
+        That is one in quotes, that of a variable or attribute in a function, and any with the import of ``__future__``.
+        """
         if isinstance(self.here, libcst.SimpleString):
             return True
-        is_annotation = any(isinstance(node, libcst.Annotation) for node in self._parents)
+        annotated = [outer for outer, node in pairwise(self._parents) if isinstance(node, libcst.Annotation)]
+        if scope.kind == "function" and any(isinstance(outer, libcst.AnnAssign) for outer in annotated):
+            return True
         origins = {self._path_of(item) for item in self._bindings.imports if item.path == "annotations"}
-        return is_annotation and "__future__" in origins
+        return bool(annotated) and "__future__" in origins
 
     def _known(self, new: str, scope: Scope, here: Place, homes: Sequence[ImportedName]) -> str | None:
         """Return the name that ``new`` has already at a place, or wherever one of ``homes`` gives the old name."""

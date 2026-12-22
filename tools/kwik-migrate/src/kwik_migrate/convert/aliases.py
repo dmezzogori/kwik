@@ -74,13 +74,15 @@ class _Elsewhere:
         """
         Yield the aliases that modules define, by name, each with its value and the scope of it.
 
+        Its value names one of the classes, for the object itself or for what is in it, as in ``list[Session]``.
         ``DbSession = Session`` never changes: its name stands for the class itself, and is replaced where it is used.
         """
         for module, scope in self._symbols.module_scopes.items():
             for name, bindings in scope.bindings.items():
                 match bindings:
                     case [Assigned(value=value) | TypeAliased(value=value) as binding] if value is not None:
-                        if self._symbols.annotated_type(libcst.Name(name), scope) in RETYPED:
+                        is_one = self._symbols.annotated_type(libcst.Name(name), scope) in RETYPED
+                        if is_one or self._annotations.retyped_in(value, binding.scope):
                             yield f"{module}.{name}", (value, binding.scope)
 
     def _changed_aliases(self) -> set[str]:

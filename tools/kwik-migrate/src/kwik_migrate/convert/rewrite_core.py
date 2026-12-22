@@ -332,8 +332,16 @@ def _with_options_first(updated: libcst.Call) -> libcst.Call:
     options = cast("libcst.Attribute", updated.func)
     connect = cast("libcst.Call", options.value)
     engine = cast("libcst.Attribute", connect.func)
-    inner = connect.with_changes(func=engine.with_changes(attr=options.attr), args=updated.args)
-    return updated.with_changes(func=options.with_changes(value=inner, attr=engine.attr), args=connect.args)
+    inner = connect.with_changes(
+        func=engine.with_changes(attr=options.attr),
+        args=updated.args,
+        whitespace_before_args=updated.whitespace_before_args,
+    )
+    return updated.with_changes(
+        func=options.with_changes(value=inner, attr=engine.attr),
+        args=connect.args,
+        whitespace_before_args=connect.whitespace_before_args,
+    )
 
 
 def _comments_in(node: libcst.CSTNode) -> list[libcst.Comment]:

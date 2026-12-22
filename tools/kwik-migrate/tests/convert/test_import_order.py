@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 import sqlalchemy
+from kwik_migrate.convert import places
+from kwik_migrate.convert.symbols import SymbolIndex
 
 from .conftest import write_files
 from .snippets import AsyncStandIn, SyncStandIn, convert_module, imported
@@ -35,12 +37,14 @@ OFFERED = {
     "listed": f"{ASYNC_SESSION}{MAKE_ASYNC}__all__ = ['Path']\n__all__ += ['Query']\nPath = Query = 1\n",
     "branch": f"import sys\nif sys.version_info < (3, 0):\n{indented(ASYNC_SESSION + MAKE_ASYNC)}",
     "nested": "from app.typed import *\n",
+    "inner": "import sys\nif sys.version_info < (3, 0):\n    from app.live import *\n",
     "circle": "from app.round import *\n",
     "round": "from app.circle import *\n",
 }
 """
 The modules of the project that a star import may read. They give no name, those of 1.x, those of 2.0, or none of 2.0
-although they have them: for a type checker, in no list, in a branch that does not run, or in a module behind them.
+although they have them: for a type checker, in no list, in a branch that does not run, or in a module behind them that
+does the same or is itself read in such a branch.
 """
 
 
@@ -99,7 +103,10 @@ ANNOTATED = [
     f"from app.live import *\n{SESSION}{READ}",
     f"{SESSION}{READ}from app.live import *\n",
     # one that may give the new name, or gives it to a type checker alone
-    *(f"from app.{name} import *\n{SESSION}{READ}" for name in ("typed", "listed", "branch", "nested", "circle")),
+    *(
+        f"from app.{name} import *\n{SESSION}{READ}"
+        for name in ("typed", "listed", "branch", "nested", "inner", "circle")
+    ),
     # a type checker alone has the old name, and the run has None, or what a library gives
     f"{TYPED}if TYPE_CHECKING:\n    {SESSION}else:\n    Session = None\n{READ}",
     f"{TYPED}Session = None\nif TYPE_CHECKING:\n    {SESSION}{READ}",
@@ -107,6 +114,13 @@ ANNOTATED = [
     # the run has None until the import below the function, or after one that does not run
     f"Session = None\n{READ}{SESSION}",
     f"try:\n    import sys\nexcept ImportError:\n    {SESSION}Session = None\n{READ}",
+    # it has None because an import failed, that of the old name or another one
+    f"try:\n    import nothing\n    {SESSION}except ImportError:\n    Session = None\n{READ}",
+    f"if 0:\n    {SESSION}try:\n    import nothing\nexcept ImportError:\n    Session = None\n{READ}",
+    (  # a parameter of a function in a function
+        f"try:\n    import nothing\n    {SESSION}except ImportError:\n    Session = None\n"
+        f"def make():\n{indented(READ)}    return f\nf = make()\n"
+    ),
     # a class that has the name, or gets it for itself
     f"{SESSION}class A:\n    AsyncSession = 1\n    def f(self, s: Session):\n        s.commit()\nf = A().f\n",
     (  # it sees the name of the module when its own import does not run
@@ -126,6 +140,21 @@ def test_a_name_that_an_annotation_needs(tmp_path: Path, source: str) -> None:
     with imported(tmp_path) as module:
         assert [cls.__name__ for cls in module.f.__annotations__.values()] == ["AsyncSession"]
         asyncio.run(module.f(AsyncStandIn()))
+
+
+def test_a_star_import_that_many_annotations_need(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The module behind it is read once."""
+    read = []
+
+    class Counted(places.Bindings):
+        def __init__(self, symbols: SymbolIndex, module: str) -> None:
+            super().__init__(symbols, module)
+            read.append(module)
+
+    monkeypatch.setattr(places, "Bindings", Counted)
+    functions = "".join(READ.replace("f(", f"{name}(") for name in "fgh")
+    convert_module(tmp_path, f"from app.live import *\n{SESSION}{functions}", live=ASYNC_SESSION)
+    assert read == ["app.live"]
 
 
 BODY = "    with create_session(1) as s:\n        s.commit()\n    return s\n"
@@ -161,6 +190,12 @@ MADE = [
     ),
     f"{JOB}{MAKE}",
     f"{JOB}if 1:\n    {MAKE}",
+    # a class in the function evaluates the annotation of its attribute, which is None when the import failed
+    (
+        f"{MAKE}try:\n    import nothing\n    {SESSION}except ImportError:\n    Session = None\n"
+        "def f(x):\n    class A:\n        s: Session\n        def __init__(self, s):\n            self.s = s\n"
+        f"{BODY.replace('create_session(1)', 'A(create_session(1)).s')}"
+    ),
 ]
 
 

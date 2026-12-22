@@ -95,6 +95,8 @@ class Bindings(libcst.CSTVisitor):
         """The names that a ``del`` or ``= None`` takes away, in any scope."""
         self.none: set[str] = set()
         """The names that are None in some scope for another reason than an import that failed."""
+        self._offered: dict[tuple[str | None, str], bool] = {}
+        """Whether ``import *`` of a module gives a name: finding out reads the whole of that module."""
         self._symbols = symbols
         self._top = symbols.module_scopes[module]
         self._chain: list[libcst.CSTNode] = []
@@ -104,7 +106,12 @@ class Bindings(libcst.CSTVisitor):
         if name in scope.bindings:
             return [item.place for item in self.imports if (item.scope, item.local) == (scope, name)]
         is_given = name in self._symbols.names_from_stars(scope) and self._symbols.lookup(name, scope) is not None
-        return self.stars if is_given and len(self.stars) == 1 and self._is_offered(scope.stars[0][0], name) else []
+        if not is_given or len(self.stars) != 1:
+            return []
+        key = (scope.stars[0][0], name)
+        if key not in self._offered:
+            self._offered[key] = self._is_offered(*key)
+        return self.stars if self._offered[key] else []
 
     def _is_offered(self, module: str | None, name: str) -> bool:
         """

@@ -240,6 +240,12 @@ IMPORTS = [
         )
         for star in ("", "from app.models import *\n")
     ),
+    (
+        f"try:\n    {SESSION}except ImportError:\n    Session = None\n",
+        "def f(s: 'Session'):\n    x: Session = s\n    x.commit()\n",
+        f"try:\n    {ASYNC_SESSION}    {SESSION}except ImportError:\n    Session = None\n",
+        "async def f(s: 'AsyncSession'):\n    x: AsyncSession = s\n    await x.commit()\n",
+    ),
     # one name of a statement, and a class that imports for itself
     (
         "import asyncio, os\nfrom app.tools import load\n",
@@ -367,6 +373,19 @@ IMPORTS = [
         READ,
         f"{TYPED}from app.tools import *\n{ASYNC_SESSION}if TYPE_CHECKING:\n    pass\n",
         READ_AFTER,
+    ),
+    # Python never evaluates the annotation of a variable or attribute in a function
+    (
+        f"{TYPED}if TYPE_CHECKING:\n    {SESSION}",
+        (
+            "class A:\n    def __init__(self, s: 'Session'):\n        self.s: Session | None = s\n"
+            "    def f(self):\n        s: Session = self.s\n        s.commit()\n"
+        ),
+        f"{TYPED}if TYPE_CHECKING:\n    {ASYNC_SESSION}",
+        (
+            "class A:\n    def __init__(self, s: 'AsyncSession'):\n        self.s: AsyncSession | None = s\n"
+            "    async def f(self):\n        s: AsyncSession = self.s\n        await s.commit()\n"
+        ),
     ),
     # the session of kwik keeps its name
     (

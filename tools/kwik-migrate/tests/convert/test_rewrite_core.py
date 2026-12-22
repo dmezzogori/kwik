@@ -310,6 +310,16 @@ WITHS = [
         "with maker.begin() as b:\n        db.scalar(b.scalar(1))",
         "with maker.begin() as b:\n        await db.scalar(b.scalar(1))",
     ),
+    (
+        (
+            "with engine.connect().execution_options(  # each on its own\n"
+            "        isolation_level='AUTOCOMMIT',\n    ) as c:\n        c.scalar(1)"
+        ),
+        (
+            "async with engine.execution_options(  # each on its own\n"
+            "        isolation_level='AUTOCOMMIT',\n    ).connect() as c:\n        await c.scalar(1)"
+        ),
+    ),
 ]
 
 

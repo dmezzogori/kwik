@@ -1882,6 +1882,27 @@ USE = "@router.get('/')\ndef route(s: Dep):\n    s.flush()\n"
         (f"Dep = {DEP}\n{USE}def f(x: 'list[Dep]'): ...\n", []),
         (f"Dep = {DEP}\n{USE}    x: list[Dep] = [s]\n", [DEP]),
         (f"Dep = {DEP}\n{USE}    x: tuple[Session, Dep] = s, Session(eng)\n", ["tuple[Session, Dep]"]),
+        # of a container
+        (
+            (
+                "Many = list[Session]\nclass Args(BaseModel):\n    sessions: Many\n"
+                f"def load(args: Args):\n    args.sessions[0].flush()\n{ROUTE}load(Args(sessions=[session]))\n"
+            ),
+            ["list[Session]"],
+        ),
+        (
+            f"type By = dict[str, Session]\n{ROUTE}x: By = {{'a': session}}\n    x['a'].flush()\n",
+            ["dict[str, Session]"],
+        ),
+        (f"Pair = tuple[Session, int]\n{ROUTE}x: Pair = session, 1\n    x[0].flush()\n", ["tuple[Session, int]"]),
+        (f"Many = list[Session]\n{ROUTE}x: Many = [session, Session(eng)]\n    session.flush()\n", []),
+        (
+            (
+                f"Many = list[Session]\n{ROUTE}x: Many = [session]\n    x[0].flush()\n"
+                "def old(x: Many): ...\nold([Session(eng)])\n"
+            ),
+            [],
+        ),
         (f"Dep = {DEP}\n", []),
         (f"Dep = {DEP}\nDep = {DEP}\n{USE}", []),
         # of the class itself: it is replaced where it is used
