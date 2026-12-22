@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import threading
 import time
+from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING
 
 import anyio
 import anyio.lowlevel
 import pytest
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, event, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, AsyncSessionTransaction
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
+from kwik import bridge
 from kwik.database import (
     KwikAsyncSession,
     after_commit,
@@ -32,6 +35,8 @@ from kwik.models import Role
 from tests.shared import marker_name
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+
     from sqlalchemy.engine import Engine
 
     from kwik.models import User
@@ -750,6 +755,146 @@ async def test_dropped_on_reset_and_invalidate(settings: BaseKwikSettings, admin
         await session.close()
     finally:
         await _cleanup(engine, names)
+
+
+@contextmanager
+def _event_handler(target: Session | type[Session], name: str, calls: list[int]) -> Generator[None, None, None]:
+    """Each time the SQLAlchemy event `name` fires, queue a callback that appends the number of the event to `calls`."""
+    numbers = itertools.count(1)
+
+    def handler(session: Session, *_: object) -> None:
+        after_commit(session, calls.append, next(numbers))
+
+    event.listen(target, name, handler)
+    try:
+        yield
+    finally:
+        event.remove(target, name, handler)
+
+
+async def _call_directly(session: KwikAsyncSession, method: str) -> None:
+    """Await a method of the session."""
+    await getattr(session, method)()
+
+
+async def _call_in_the_bridge(session: KwikAsyncSession, method: str) -> None:
+    """Call the method on the sync view of the session, as a callback of a library does."""
+
+    def callback() -> None:
+        getattr(bridge.session(), method)()
+
+    await bridge.call_sync(session, callback)
+
+
+@pytest.fixture
+async def kwik_session(settings: BaseKwikSettings) -> AsyncGenerator[KwikAsyncSession, None]:
+    """Return a session with an engine of its own, on which `after_commit` was not called yet."""
+    engine = create_async_engine(settings, poolclass=NullPool)
+    try:
+        async with create_async_session(engine) as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture(params=["one session", "every session"])
+def target(request: pytest.FixtureRequest, kwik_session: KwikAsyncSession) -> Session | type[Session]:
+    """Return what a handler listens to: the sync view of `kwik_session`, or the class `Session`."""
+    return Session if request.param == "every session" else kwik_session.sync_session
+
+
+@pytest.mark.parametrize("call", [_call_directly, _call_in_the_bridge])
+class TestAfterCommitInEventHandlers:
+    """A handler of a SQLAlchemy event, of one session or of the `Session` class, can call `after_commit`."""
+
+    async def test_after_commit_handler_waits_for_the_next_commit(
+        self,
+        kwik_session: KwikAsyncSession,
+        target: Session | type[Session],
+        call: Callable[[KwikAsyncSession, str], Awaitable[None]],
+    ) -> None:
+        """The commit that fires the handler has happened: the callback waits, as one queued by a callback does."""
+        calls: list[int] = []
+
+        with _event_handler(target, "after_commit", calls):
+            await call(kwik_session, "commit")
+            assert calls == []
+            await call(kwik_session, "commit")
+            assert calls == [1]
+        await call(kwik_session, "commit")
+        assert calls == [1, 2]
+        await call(kwik_session, "commit")
+        assert calls == [1, 2]
+
+    async def test_after_rollback_handler_waits_for_the_next_commit(
+        self,
+        kwik_session: KwikAsyncSession,
+        target: Session | type[Session],
+        call: Callable[[KwikAsyncSession, str], Awaitable[None]],
+    ) -> None:
+        """What was queued before the rollback is dropped; what its handler queues is not."""
+        calls: list[int] = []
+        dropped = 0
+        await kwik_session.execute(select(1))
+
+        with _event_handler(target, "after_rollback", calls):
+            await call(kwik_session, "rollback")
+            await kwik_session.execute(select(1))
+            after_commit(kwik_session, calls.append, dropped)
+            await call(kwik_session, "rollback")
+        await call(kwik_session, "commit")
+        assert calls == [2]
+
+    async def test_after_flush_handler_runs_with_the_commit_that_flushes(
+        self,
+        settings: BaseKwikSettings,
+        kwik_session: KwikAsyncSession,
+        target: Session | type[Session],
+        admin_user: User,
+        call: Callable[[KwikAsyncSession, str], Awaitable[None]],
+    ) -> None:
+        """The flush belongs to the transaction, also one that the commit makes itself; a rollback drops the call."""
+        names: list[str] = []
+        calls: list[int] = []
+        try:
+            with _event_handler(target, "after_flush", calls):
+                _add_marker(kwik_session, admin_user, names)
+                await call(kwik_session, "commit")
+                assert calls == [1]
+                _add_marker(kwik_session, admin_user, names)
+                await call(kwik_session, "flush")
+                await call(kwik_session, "rollback")
+                await call(kwik_session, "commit")
+                assert calls == [1]
+        finally:
+            await _cleanup(create_async_engine(settings, poolclass=NullPool), names)
+
+
+@pytest.mark.parametrize("end", ["commit", "rollback"])
+async def test_handler_of_a_savepoint_waits_for_the_outer_commit(kwik_session: KwikAsyncSession, end: str) -> None:
+    """The end of a savepoint fires the same events, inside the outermost transaction: its commit runs the callback."""
+    calls: list[int] = []
+
+    with _event_handler(kwik_session.sync_session, f"after_{end}", calls):
+        nested = await kwik_session.begin_nested()
+        await getattr(nested, end)()
+        assert calls == []
+    await kwik_session.commit()
+    assert calls == [1]
+
+
+async def test_rollback_after_a_failed_flush_drops_the_queue(kwik_session: KwikAsyncSession) -> None:
+    """A failed flush fires `after_rollback` too, but the transaction ends with the `rollback()` that must follow."""
+    calls: list[int] = []
+
+    with _event_handler(kwik_session.sync_session, "after_rollback", calls):
+        kwik_session.add(Role(name=None))
+        with pytest.raises(IntegrityError):
+            await kwik_session.flush()
+    after_commit(kwik_session, calls.append, 0)
+    await kwik_session.rollback()
+    await kwik_session.commit()
+    assert calls == []
 
 
 def test_on_engine_created_refuses_coroutine_functions() -> None:

@@ -49,7 +49,7 @@ if TYPE_CHECKING:
 _POOL_RECYCLE_SECONDS = 3600
 _PENDING_KEY = "kwik_after_commit"
 _READY_KEY = "kwik_after_commit_ready"
-_FLAG_KEY = "kwik_after_commit_flag"
+_OVER_KEY = "kwik_after_commit_over"
 
 # Keyed by a token per registration, so registering the same callback twice gives two registrations.
 _engine_created_callbacks: dict[object, Callable[[Engine | AsyncEngine], object]] = {}
@@ -341,24 +341,41 @@ class KwikAsyncSession(AsyncSession):
 
 def _drop_after_commit_queue(session: Session) -> None:
     """Forget the callbacks queued on ``session``, ready or not."""
-    for key in (_PENDING_KEY, _READY_KEY, _FLAG_KEY):
+    for key in (_PENDING_KEY, _READY_KEY, _OVER_KEY):
         session.info.pop(key, None)
 
 
-def _flag_commit(session: Session) -> None:
-    """Record that a transaction of ``session`` committed; its end decides what that means."""
-    session.info[_FLAG_KEY] = True
+# The three listeners below are on the class `Session`, not on the sessions `after_commit` is called for: a listener
+# cannot be added to a session while its handlers run, and one of those may be the first to call `after_commit`. They
+# come before the handlers of the application, so what those queue is not taken for work of the transaction that ended.
 
 
-def _settle_queue(session: Session, transaction: SessionTransaction) -> None:
-    """At the end of the outermost transaction, make the queue ready if it committed, else drop it."""
-    committed = session.info.pop(_FLAG_KEY, False)
-    if transaction.parent is not None:
-        # A released savepoint or a flush: only the outermost commit counts.
+@event.listens_for(Session, "after_commit", insert=True)
+def _take_queue(session: Session) -> None:
+    """When the outermost transaction has committed, make the queue ready; what is queued from here on waits."""
+    if session.in_nested_transaction():
+        # A released savepoint: only the outermost commit counts.
         return
-    pending = session.info.pop(_PENDING_KEY, None)
-    if committed and pending:
+    if pending := session.info.pop(_PENDING_KEY, None):
         session.info.setdefault(_READY_KEY, []).extend(pending)
+    session.info[_OVER_KEY] = True
+
+
+@event.listens_for(Session, "after_rollback", insert=True)
+def _drop_queue(session: Session) -> None:
+    """When the outermost transaction has rolled back, drop the queue; what is queued from here on waits."""
+    if session.in_nested_transaction():
+        return
+    session.info.pop(_PENDING_KEY, None)
+    session.info[_OVER_KEY] = True
+
+
+@event.listens_for(Session, "after_transaction_end", insert=True)
+def _end_queue(session: Session, transaction: SessionTransaction) -> None:
+    """Drop the queue of an outermost transaction that was closed, or that a failed flush had rolled back before."""
+    over = session.info.pop(_OVER_KEY, False)
+    if transaction.parent is None and not over:
+        session.info.pop(_PENDING_KEY, None)
 
 
 def after_commit[**P](
@@ -382,7 +399,9 @@ def after_commit[**P](
     its callbacks run to completion even if an AnyIO cancel scope (``move_on_after``, a task group)
     cancels the caller meanwhile; the cancellation is delivered afterwards. A native asyncio
     ``task.cancel()`` or ``asyncio.timeout`` is not held back and can still interrupt the callbacks.
-    A callback registered while the callbacks run waits for the next commit.
+    A callback registered while the callbacks run waits for the next commit. So does one that a handler of
+    SQLAlchemy's ``after_commit`` or ``after_rollback`` event registers when the outermost transaction ends, since
+    that transaction is over by then.
     Callbacks should close over plain data: ORM objects may be detached by then.
 
     Parameters
@@ -410,9 +429,6 @@ def after_commit[**P](
     if not isinstance(proxy, KwikAsyncSession):
         msg = f"after_commit needs a KwikAsyncSession or its sync session, not {type(session).__name__}"
         raise TypeError(msg)
-    if not event.contains(sync_session, "after_commit", _flag_commit):
-        event.listen(sync_session, "after_commit", _flag_commit)
-        event.listen(sync_session, "after_transaction_end", _settle_queue)
     sync_session.info.setdefault(_PENDING_KEY, []).append((fn, args, kwargs))
 
 
