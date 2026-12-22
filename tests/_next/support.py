@@ -11,7 +11,7 @@ installs the listener on every session, and it acts only on sessions bound to a 
 `inactive_user` is a deactivated user, added to the test's session by `user_factory`.
 
 `count_statements` counts the statements a test sends to the database through the `session` fixture's connection,
-leaving out the refresh statements (see `is_refresh`) and SAVEPOINT control.
+leaving out the refresh statements (see `kwik._next.testing.is_refresh`) and SAVEPOINT control.
 
 `running` runs an application's lifespan around a block.
 
@@ -32,6 +32,7 @@ from sqlalchemy import event, select
 from sqlalchemy.exc import UnboundExecutionError
 from sqlalchemy.orm import Session, joinedload, raiseload
 
+from kwik._next.testing import is_refresh
 from kwik._next.testing.fixtures.core_fixtures import _ADMIN_EMAIL, _TEST_DATABASE_PORTS
 from kwik._next.testing.lifespan import LifespanTask
 from kwik.models import ApiKey, User
@@ -51,8 +52,6 @@ __all__ = ["count_statements", "inactive_user", "kwik_lazy_raise"]
 
 _ORM_EXECUTE = "do_orm_execute"
 _BEFORE_CURSOR_EXECUTE = "before_cursor_execute"
-# The execution option that marks the statements reloading the objects a test holds after a request.
-REFRESH_OPTION = "kwik_refresh"
 # Transaction control the rolled-back `session` emits on its own, lazily and around each commit; not counted.
 _TRANSACTION_CONTROL_PREFIXES = ("SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT")
 INACTIVE_EMAIL = "inactive-user@example.com"
@@ -117,11 +116,6 @@ def kwik_lazy_raise() -> Generator[None, None, None]:
         yield
     finally:
         event.remove(Session, _ORM_EXECUTE, _lazy_raise_on_test_databases)
-
-
-def is_refresh(context: ExecutionContext | None) -> bool:
-    """Return whether the statement of `context` is a refresh statement, run with the `kwik_refresh` option."""
-    return context is not None and bool(context.execution_options.get(REFRESH_OPTION, False))
 
 
 @pytest.fixture

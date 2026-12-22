@@ -1,0 +1,44 @@
+"""The configuration of the pytest runs that tests start in a process of their own."""
+
+from __future__ import annotations
+
+# The environment variables that tell an inner run where the outer run's PostgreSQL is.
+HOST_VARIABLE = "KWIK_TEST_OUTER_POSTGRES_HOST"
+PORT_VARIABLE = "KWIK_TEST_OUTER_POSTGRES_PORT"
+
+INI = """
+[pytest]
+asyncio_mode = auto
+asyncio_default_fixture_loop_scope = session
+asyncio_default_test_loop_scope = session
+"""
+
+# Puts an inner run on the database of the outer one, whose tables it neither creates nor drops.
+CONFTEST = f'''
+import os
+
+import pytest
+
+pytest_plugins = ("kwik._next.testing.fixtures",)
+
+
+class OuterContainer:
+    """The outer run's PostgreSQL."""
+
+    def get_container_host_ip(self) -> str:
+        return os.environ["{HOST_VARIABLE}"]
+
+    def get_exposed_port(self, port: int) -> int:
+        assert port == 5432
+        return int(os.environ["{PORT_VARIABLE}"])
+
+
+@pytest.fixture(scope="session")
+def postgres() -> OuterContainer:
+    return OuterContainer()
+
+
+@pytest.fixture(scope="session")
+def kwik_schema() -> None:
+    """The tables exist already."""
+'''

@@ -1,0 +1,155 @@
+"""
+An application for the tests of the test client: endpoints that read and write roles on the request's session.
+
+`role_application` builds it. `DatabaseAuthSessionStore` keeps auth sessions in a table, through the database session it
+is given, as an application's own store does; it has only the methods these tests reach.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime  # noqa: TC003 - SQLAlchemy resolves the mapped annotations at runtime
+from typing import TYPE_CHECKING
+
+from fastapi import APIRouter, Request
+from sqlalchemy import DateTime, String, delete, func, select, update
+from sqlalchemy.orm import Mapped, mapped_column
+
+from kwik._next.applications import Kwik
+from kwik._next.auth import AuthSession
+from kwik._next.dependencies import (  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
+    Session,
+    current_user,
+)
+from kwik.models import Base, Role
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+    from kwik.settings import BaseKwikSettings
+
+API = "/api/v1"
+HEALTH_PATH = f"{API}/health"
+ROLES_PATH = f"{API}/roles"
+CRASH_PATH = f"{API}/crash"
+CALLER_PATH = f"{API}/caller"
+CRASH = "the endpoint failed after its commit"
+HEALTHY = {"status": "ok"}
+ID_LENGTH = 100
+
+router = APIRouter()
+
+
+class SavedAuthSession(Base):
+    """An auth session in the database."""
+
+    __tablename__ = "kwik_test_next_auth_session"
+
+    id: Mapped[str] = mapped_column(String(ID_LENGTH), primary_key=True)
+    user_id: Mapped[int]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    refresh_token_id: Mapped[str] = mapped_column(String(ID_LENGTH))
+
+
+class DatabaseAuthSessionStore:
+    """An auth session store that writes through the database session it is given, and leaves the flush to it."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        """Keep the records in `SavedAuthSession` rows of `session`."""
+        self._session = session
+
+    async def create(self, session: AuthSession) -> None:
+        """Add the record's row, without a flush."""
+        self._session.add(
+            SavedAuthSession(
+                id=session.id,
+                user_id=session.user_id,
+                created_at=session.created_at,
+                expires_at=session.expires_at,
+                refresh_token_id=session.refresh_token_id,
+            )
+        )
+
+    async def get(self, session_id: str) -> AuthSession | None:
+        """Read the record's row."""
+        row = await self._session.get(SavedAuthSession, session_id)
+        if row is None:
+            return None
+        return AuthSession(
+            id=row.id,
+            user_id=row.user_id,
+            created_at=row.created_at,
+            expires_at=row.expires_at,
+            refresh_token_id=row.refresh_token_id,
+        )
+
+
+def database_store(
+    _request: Request | None, session: AsyncSession, _settings: BaseKwikSettings
+) -> DatabaseAuthSessionStore:
+    """Build the store of a request, or of a caller outside a request, on its database session."""
+    return DatabaseAuthSessionStore(session)
+
+
+@router.get("/health")
+async def health() -> dict[str, str]:
+    """Answer without the database."""
+    return HEALTHY
+
+
+@router.get("/roles")
+async def read_role_count(name: str, session: Session) -> dict[str, int]:
+    """Count the roles named `name` that the request's session sees."""
+    return {"count": await count_roles(session, name)}
+
+
+@router.post("/roles")
+async def create_role(name: str, creator_id: int, session: Session) -> dict[str, int]:
+    """Add a role."""
+    role = Role(name=name, is_active=True, creator_user_id=creator_id)
+    session.add(role)
+    await session.flush()
+    return {"id": role.id}
+
+
+@router.put("/roles/{role_id}")
+async def rename_role(role_id: int, name: str, session: Session) -> None:
+    """Give the role another name."""
+    await session.execute(update(Role).where(Role.id == role_id).values(name=name))
+
+
+@router.delete("/roles/{role_id}")
+async def delete_role(role_id: int, session: Session) -> None:
+    """Delete the role."""
+    await session.execute(delete(Role).where(Role.id == role_id))
+
+
+@router.put("/crash/{role_id}")
+async def rename_role_and_crash(role_id: int, name: str, session: Session) -> None:
+    """Give the role another name, commit, and fail."""
+    await session.execute(update(Role).where(Role.id == role_id).values(name=name))
+    await session.commit()
+    raise RuntimeError(CRASH)
+
+
+@router.api_route("/caller", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def describe_caller(request: Request, user: current_user) -> dict[str, object]:
+    """Say who sent the request, from where and with which method."""
+    assert request.client is not None
+    return {"method": request.method, "user_id": user.id, "peer": [request.client.host, request.client.port]}
+
+
+def role_application(settings: BaseKwikSettings, **stores: object) -> Kwik:
+    """Return a new application with the endpoints of this module; `stores` are the store arguments of `Kwik`."""
+    return Kwik(settings=settings, api_router=router, **stores)
+
+
+async def count_roles(session: AsyncSession, name: str) -> int:
+    """Return how many roles named `name` the session sees."""
+    return await session.scalar(select(func.count()).select_from(Role).where(Role.name == name)) or 0
+
+
+async def count_roles_outside(engine: AsyncEngine, name: str) -> int:
+    """Return how many roles named `name` another connection sees: only committed ones."""
+    async with engine.connect() as connection:
+        return await connection.scalar(select(func.count()).select_from(Role).where(Role.name == name)) or 0

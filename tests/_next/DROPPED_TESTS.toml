@@ -8,7 +8,16 @@
 "tests/crud/test_autocrud_validation.py::TestAutoCRUDValidation::test_private_sort_query_alias_warns_and_delegates" = "the deprecated _sort_query alias is removed in 2.0; test_private_sort_query_alias_is_removed checks it is gone"
 "tests/crud/test_rbac_query_loading.py::TestBatchedRelationshipLoading::test_listing_users_reads_roles_in_constant_queries" = "pins lazy=selectin loading removed in 2.0; test_listing_users_loads_roles_explicitly_in_constant_statements counts the explicit load"
 "tests/crud/test_rbac_query_loading.py::TestBatchedRelationshipLoading::test_listing_roles_reads_permissions_in_constant_queries" = "pins lazy=selectin loading removed in 2.0; test_listing_roles_loads_permissions_explicitly_in_constant_statements counts the explicit load"
+"tests/testing/test_client.py::TestIdentityAwareClientErrorHandling::test_authentication_failure_http_error" = "the password-form login of IdentityAwareTestClient is removed in 2.0, and with it the errors of its responses"
+"tests/testing/test_client.py::TestIdentityAwareClientErrorHandling::test_authentication_invalid_json_response" = "the password-form login of IdentityAwareTestClient is removed in 2.0, and with it the errors of its responses"
+"tests/testing/test_client.py::TestIdentityAwareClientErrorHandling::test_authentication_json_decode_error" = "the password-form login of IdentityAwareTestClient is removed in 2.0, and with it the errors of its responses"
+"tests/testing/test_client.py::TestIdentityAwareClientAuth::test_unrecognized_user_fallback_password" = "the password-form login of IdentityAwareTestClient is removed in 2.0, and with it the guessed passwords"
+"tests/testing/test_client.py::TestIdentityAwareClientAuth::test_regular_user_password_pattern" = "the password-form login of IdentityAwareTestClient is removed in 2.0, and with it the guessed passwords"
+"tests/testing/test_client_auth.py::TestPasswordFormFallback::test_fallback_posts_form_with_deprecation" = "the password-form login of IdentityAwareTestClient is removed in 2.0; test_without_settings_the_error_says_how_to_give_them checks the error without settings"
+"tests/testing/test_client_auth.py::TestPasswordFormFallback::test_unrecognized_user_fallback_password" = "the password-form login of IdentityAwareTestClient is removed in 2.0, and with it the guessed passwords"
+"tests/testing/test_client_auth.py::TestPasswordFormFallback::test_regular_user_specific_password" = "the password-form login of IdentityAwareTestClient is removed in 2.0, and with it the guessed passwords"
 
 [remove]
+"tests/testing/test_worker_client.py" = "WorkerClient is removed in 2.0; test_app_client.py checks what the client fixture does in its place"
 
 [keep]

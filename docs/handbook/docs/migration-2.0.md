@@ -235,6 +235,8 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.testing.client.IdentityAwareTestClient.post_as` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.post_as`. |
 | `kwik.testing.client.IdentityAwareTestClient.put_as` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.put_as`. |
 | `kwik.testing.client.IdentityAwareTestClient.token_for` | method | coroutine | Also importable as `kwik.testing.IdentityAwareTestClient.token_for`. |
+| `kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES` | attribute | unchanged | Thread-name prefixes the leak check allows. |
+| `kwik.testing.fixtures._kwik_lifespans` | fixture | new | Internal; the running lifespan of each application the tests of a worker used. |
 | `kwik.testing.fixtures.bcrypt_memo._kwik_bcrypt_memo` | fixture | unchanged | Autouse; memoizes bcrypt for the session. Also importable as `kwik.testing.fixtures._kwik_bcrypt_memo`. |
 | `kwik.testing.fixtures.bcrypt_memo._kwik_bcrypt_memo_scope` | fixture | unchanged | Autouse; scopes the memo to each test. Also importable as `kwik.testing.fixtures._kwik_bcrypt_memo_scope`. |
 | `kwik.testing.fixtures.bind_app_sessions` | function | new | Points app.state.SessionLocal at sessions on the connection of a rolled_back_session session until the block exits. Used with `async with`. |
@@ -257,7 +259,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.testing.fixtures.sync_session` | fixture | new | Sync session on its own rolled-back connection. |
 | `kwik.testing.fixtures.task_runner` | fixture | new | Puts the transactions of every AsyncRunner on the test's connection. |
 | `kwik.testing.fixtures.transactions.rolled_back_session` | function | retyped | An async context manager over an AsyncConnection: async with rolled_back_session(engine) as session. Used with `async with`. Also importable as `kwik.testing.fixtures.rolled_back_session`. |
-| `kwik.testing.fixtures.worker_client.DEFAULT_ALLOWED_THREAD_PREFIXES` | attribute | unchanged | Thread-name prefixes the leak check allows. Also importable as `kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES`. |
+| `kwik.testing.fixtures.worker_client.DEFAULT_ALLOWED_THREAD_PREFIXES` | attribute | removed | Removed with the module; the name stays in the fixtures package. Replaced by `kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES`. |
 | `kwik.testing.fixtures.worker_client.WorkerClient` | class | removed | Replaced by the checks the client fixture runs. Also importable as `kwik.testing.fixtures.WorkerClient`. |
 | `kwik.testing.fixtures.worker_client.WorkerClientRegistry` | class | removed | Replaced by the checks the client fixture runs. |
 | `kwik.testing.fixtures.worker_client._kwik_worker_clients` | fixture | removed | Internal; removed with WorkerClient. Also importable as `kwik.testing.fixtures._kwik_worker_clients`. |
@@ -265,6 +267,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.testing.fixtures.worker_client.client` | fixture | retyped | An async client whose requests run on sessions bound to the test's connection. Also importable as `kwik.testing.fixtures.client`. |
 | `kwik.testing.fixtures.worker_client.kwik_allowed_thread_prefixes` | fixture | unchanged | Thread-name prefixes the leak check allows; override to add your own. Also importable as `kwik.testing.fixtures.kwik_allowed_thread_prefixes`. |
 | `kwik.testing.fixtures.worker_client.kwik_app` | fixture | unchanged | Builds the application; its lifespan starts the first time client uses it. Also importable as `kwik.testing.fixtures.kwik_app`. |
+| `kwik.testing.is_refresh` | function | new | True for a statement with which the client reads the objects a test holds again; for a before_cursor_execute listener. |
 | `kwik.testing.query_counting.assert_max_queries` | function | retyped | Takes an AsyncSession or an AsyncEngine. Also importable as `kwik.testing.assert_max_queries`. |
 | `kwik.testing.scenario.Scenario` | class | unchanged | Also importable as `kwik.testing.Scenario`. |
 | `kwik.testing.scenario.Scenario.build` | method | coroutine | Also importable as `kwik.testing.Scenario.build`. |
@@ -283,6 +286,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 |---|---|---|---|---|---|
 | `_kwik_bcrypt_memo` | session | no | `kwik.testing.fixtures.bcrypt_memo.BcryptMemo` | unchanged | Autouse; memoizes bcrypt for the session |
 | `_kwik_bcrypt_memo_scope` | function | no | `None` | unchanged | Autouse; scopes the memo to each test |
+| `_kwik_lifespans` | session | yes | `kwik.testing.fixtures.app_client.LifespanRegistry` | new | Internal; the running lifespan of each application the tests of a worker used |
 | `_kwik_worker_clients` | session | no | `kwik.testing.fixtures.worker_client.WorkerClientRegistry` | removed | Internal; removed with WorkerClient |
 | `admin_context` | function | no | `kwik.crud.context.Context` | unchanged | Context over the test's AsyncSession with the admin user |
 | `admin_user` | session | yes | `kwik.models.user.User` | unchanged | Seeded once; returned detached with its roles and permissions loaded |

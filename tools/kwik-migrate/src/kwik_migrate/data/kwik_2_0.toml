@@ -2657,6 +2657,32 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES"
+kind = "attribute"
+fate = "unchanged"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Thread-name prefixes the leak check allows"
+
+[[symbol]]
+name = "kwik.testing.fixtures._kwik_lifespans"
+kind = "fixture"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Internal; the running lifespan of each application the tests of a worker used"
+
+[[symbol]]
 name = "kwik.testing.fixtures.bcrypt_memo._kwik_bcrypt_memo"
 kind = "fixture"
 fate = "unchanged"
@@ -2945,15 +2971,15 @@ note = "An async context manager over an AsyncConnection: async with rolled_back
 [[symbol]]
 name = "kwik.testing.fixtures.worker_client.DEFAULT_ALLOWED_THREAD_PREFIXES"
 kind = "attribute"
-fate = "unchanged"
-aliases = ["kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES"]
+fate = "removed"
+aliases = []
 instance_of = ""
 bases = []
 added_params = []
-replacement = ""
+replacement = "kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES"
 context_manager = false
 blocking = false
-note = "Thread-name prefixes the leak check allows"
+note = "Removed with the module; the name stays in the fixtures package"
 
 [[symbol]]
 name = "kwik.testing.fixtures.worker_client.WorkerClient"
@@ -3047,6 +3073,19 @@ blocking = false
 note = "Builds the application; its lifespan starts the first time client uses it"
 
 [[symbol]]
+name = "kwik.testing.is_refresh"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "True for a statement with which the client reads the objects a test holds again; for a before_cursor_execute listener"
+
+[[symbol]]
 name = "kwik.testing.query_counting.assert_max_queries"
 kind = "function"
 fate = "retyped"
@@ -3130,6 +3169,14 @@ async = false
 type = "None"
 fate = "unchanged"
 note = "Autouse; scopes the memo to each test"
+
+[[fixture]]
+name = "_kwik_lifespans"
+scope = "session"
+async = true
+type = "kwik.testing.fixtures.app_client.LifespanRegistry"
+fate = "new"
+note = "Internal; the running lifespan of each application the tests of a worker used"
 
 [[fixture]]
 name = "_kwik_worker_clients"

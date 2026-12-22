@@ -1,34 +1,12 @@
 """
 Wire the 2.0 suite into the run while it is built next to the 1.x suite; the swap drops this file.
 
-The 1.x plugin, loaded by the 1.x root conftest, provides sync fixtures under the names the 2.0 plugin will provide.
-Each name the 2.0 plugin does not provide yet is guarded here, so a 2.0 test cannot run against its 1.x fixture.
+The 1.x plugin, loaded by the 1.x root conftest, provides sync fixtures under the names of the 2.0 plugin's. The
+imports below replace them for the 2.0 suite.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, NoReturn
-
-import pytest
-
 from kwik._next.testing.fixtures import *  # noqa: F403
-from kwik._next.testing.fixtures import engine_registry  # noqa: F401
+from kwik._next.testing.fixtures import _kwik_lifespans, engine_registry  # noqa: F401
 from tests._next.support import *  # noqa: F403
-
-if TYPE_CHECKING:
-    from _pytest.fixtures import FixtureFunctionDefinition
-
-
-def _not_ported(name: str) -> FixtureFunctionDefinition:
-    """Return a fixture named `name` that fails the test requesting it."""
-
-    @pytest.fixture(name=name)
-    def guard() -> NoReturn:
-        pytest.fail(f"{name} is not ported to kwik._next yet")
-
-    return guard
-
-
-kwik_app = _not_ported("kwik_app")
-auth_store = _not_ported("auth_store")
-client = _not_ported("client")
