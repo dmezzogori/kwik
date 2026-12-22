@@ -109,6 +109,20 @@ def send_alarm_soon() -> None:
     signal.setitimer(signal.ITIMER_REAL, SIGNAL_INTERVAL)
 
 
+def signal_before_the_loop_runs(monkeypatch: pytest.MonkeyPatch, signum: int) -> list[int]:
+    """Send the signal once, after the next run wrapped the handlers and before its loop runs; return what is unsent."""
+    copy_context = contextvars.copy_context
+    signals = [signum]
+
+    def signal_and_copy_context() -> contextvars.Context:
+        if signals:
+            signal.raise_signal(signals.pop())
+        return copy_context()
+
+    monkeypatch.setattr(contextvars, "copy_context", signal_and_copy_context)
+    return signals
+
+
 @pytest.fixture
 def set_signal_handler() -> Generator[SetSignalHandler, None, None]:
     """
@@ -533,16 +547,8 @@ def test_a_signal_before_the_coroutine_starts(
 ) -> None:
     """When the time limit comes while `run` still prepares the loop, the coroutine function is not called."""
     set_signal_handler(signal.SIGALRM, exceed_limit)
-    copy_context = contextvars.copy_context
-    signals = [signal.SIGALRM]
+    signals = signal_before_the_loop_runs(monkeypatch, signal.SIGALRM)
     calls: list[str] = []
-
-    def signal_and_copy_context() -> contextvars.Context:
-        if signals:
-            signal.raise_signal(signals.pop())
-        return copy_context()
-
-    monkeypatch.setattr(contextvars, "copy_context", signal_and_copy_context)
 
     async def body() -> None:
         calls.append(FIRST)
@@ -590,6 +596,95 @@ def test_a_wrapper_that_outlives_the_run_lets_the_exception_through(
     if is_restored_late:
         # The next run does not wrap the wrapper again, which would add a call for each run.
         assert signal.getsignal(signal.SIGUSR1) is exit_process
+
+
+def test_a_signal_as_soon_as_the_handlers_are_back_ends_the_run(
+    set_signal_handler: SetSignalHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A handler that raises just when all of them are back does not keep a wrapper that outlives the run at work."""
+    set_signal_handler(signal.SIGALRM, exceed_limit)
+    set_signal_handler(signal.SIGUSR1, exit_process)
+    put_back = kwik.runner._Run._put_back
+    kept: list[Any] = []
+
+    def put_back_and_signal(run: Any, wrappers: Any) -> None:  # noqa: ANN401 - as `_Run._put_back`
+        put_back(run, wrappers)
+        signal.raise_signal(signal.SIGALRM)
+
+    monkeypatch.setattr(kwik.runner._Run, "_put_back", put_back_and_signal)
+
+    async def body() -> None:
+        kept.append(signal.getsignal(signal.SIGUSR1))
+
+    with pytest.raises(TimeLimitError):
+        AsyncRunner(refuse_settings).run(body)
+
+    with pytest.raises(SystemExit):
+        kept[0](signal.SIGUSR1, None)
+
+
+def test_a_run_in_a_signal_handler_leaves_the_outer_one_as_it_was(
+    runner: AsyncRunner, set_signal_handler: SetSignalHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a signal handler has called `run` itself, the run it came in has its transactions and its wrappers."""
+    steps: list[str] = []
+
+    async def inner() -> None:
+        steps.append(FIRST)
+
+    async def outer() -> None:
+        async with runner.transaction(commit=False):
+            steps.append(SECOND)
+        signal.raise_signal(signal.SIGUSR1)
+        steps.append(INTERRUPTED)
+        try:
+            await asyncio.sleep(WAIT_LIMIT)
+        finally:
+            await asyncio.sleep(0)
+            steps.append(CLEANED)
+
+    def run_inner(_signum: int, _frame: FrameType | None) -> None:
+        runner.run(inner)
+
+    set_signal_handler(signal.SIGALRM, run_inner)
+    set_signal_handler(signal.SIGUSR1, exit_process)
+    signal_before_the_loop_runs(monkeypatch, signal.SIGALRM)
+
+    with pytest.raises(SystemExit):
+        runner.run(outer)
+
+    assert steps == [FIRST, SECOND, INTERRUPTED, CLEANED]
+    assert signal.getsignal(signal.SIGALRM) is run_inner
+    assert signal.getsignal(signal.SIGUSR1) is exit_process
+
+
+def test_a_time_limit_interrupts_a_run_in_a_signal_handler(
+    set_signal_handler: SetSignalHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A signal during a run that a signal handler called interrupts that run, and then the one the handler came in."""
+    runner = AsyncRunner(refuse_settings)
+    steps: list[str] = []
+
+    async def inner() -> None:
+        signal.raise_signal(signal.SIGUSR1)
+        try:
+            await asyncio.sleep(WAIT_LIMIT)
+        except asyncio.CancelledError:
+            steps.append(CANCELLED)
+            raise
+        steps.append(RESUMED)
+
+    async def outer() -> None:
+        steps.append(SECOND)
+
+    set_signal_handler(signal.SIGALRM, lambda _signum, _frame: runner.run(inner))
+    set_signal_handler(signal.SIGUSR1, exceed_limit)
+    signal_before_the_loop_runs(monkeypatch, signal.SIGALRM)
+
+    with pytest.raises(TimeLimitError):
+        runner.run(outer)
+
+    assert steps == [CANCELLED]
 
 
 # Other threads of the test process hold no lock that the child needs: it only sends itself a signal.

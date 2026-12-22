@@ -105,13 +105,15 @@ def _in_anyio_worker_thread() -> bool:
 class _SignalWrapper:
     """What a run installs in place of a signal handler."""
 
-    def __init__(self, run: _Run, handler: _SignalHandler) -> None:
-        self._run = run
+    def __init__(self, run: _Run, handler: _SignalHandler, installed: _SignalHandler) -> None:
+        self.run = run
         self.handler = handler
+        # What the run found, and puts back: the handler, or the wrapper of the run that a handler made this one in.
+        self.installed = installed
 
     def __call__(self, signum: int, frame: FrameType | None) -> None:
         """Call the handler; what it raises interrupts the run."""
-        self._run.on_signal(self.handler, signum, frame)
+        self.run.on_signal(self.handler, signum, frame)
 
 
 class _Run:
@@ -123,7 +125,7 @@ class _Run:
         self._task: asyncio.Task[Any] | None = None
         self._process = os.getpid()
         # The signal handlers are back; a wrapper that is still called was kept by other code.
-        self._is_over = False
+        self.is_over = False
         # The loop has ended the main task and runs only to be closed.
         self._is_closing = False
         self._has_limit = False
@@ -145,25 +147,31 @@ class _Run:
         wrappers: dict[int, _SignalWrapper] = {}
         try:
             for signum in signal.valid_signals():
-                installed = signal.getsignal(signum)
-                # A wrapper here is of an earlier run: other code took it then and has put it back since.
-                handler = installed.handler if isinstance(installed, _SignalWrapper) else installed
+                handler = installed = signal.getsignal(signum)
+                if isinstance(installed, _SignalWrapper):
+                    handler = installed.handler
+                    if installed.run.is_over:
+                        # Other code took it during that run and has put it back since.
+                        installed = handler
                 if callable(handler):
-                    wrappers[signum] = _SignalWrapper(self, handler)
+                    wrappers[signum] = _SignalWrapper(self, handler, installed)
                     signal.signal(signum, wrappers[signum])
             yield
         finally:
-            self._put_back(wrappers)
-            self._is_over = True
+            try:
+                self._put_back(wrappers)
+            finally:
+                # Also when a handler that is back raises just as `_put_back` returns.
+                self.is_over = True
 
     def _put_back(self, wrappers: dict[int, _SignalWrapper]) -> None:
         """Put each handler back where its wrapper is still installed."""
         while True:
             try:
                 for signum, wrapper in wrappers.items():
-                    handler = wrapper.handler
+                    installed = wrapper.installed
                     if signal.getsignal(signum) is wrapper:
-                        signal.signal(signum, handler)
+                        signal.signal(signum, installed)
             except BaseException as error:  # noqa: BLE001 - `run` raises it
                 # From a handler that is already back. Go on with the others.
                 self.record(error)
@@ -175,7 +183,7 @@ class _Run:
         try:
             handler(signum, frame)
         except BaseException as error:
-            if self._is_over or os.getpid() != self._process:
+            if self.is_over or os.getpid() != self._process:
                 # Nothing is left to interrupt, or it is in the parent of this process.
                 raise
             is_cleaning_up = self.interruption is not None
@@ -344,7 +352,7 @@ class AsyncRunner:
         self._settings_factory = settings_factory
         self._settings: BaseKwikSettings | None = None
         self._settings_lock = threading.Lock()
-        # Its attribute `run` is the `_Run` that is active in the thread that reads it.
+        # Its attribute `run` is the `_Run` that is active in the thread that reads it, or None after the first one.
         self._active = threading.local()
 
     def _get_settings(self) -> BaseKwikSettings:
@@ -403,11 +411,13 @@ class AsyncRunner:
         current = _Run()
         try:
             with current.signal_handlers():
+                # Not None when a signal handler called `run` during another run of this thread.
+                outer = getattr(self._active, "run", None)
                 self._active.run = current
                 try:
                     return current.drive(coro_fn, *args, **kwargs)
                 finally:
-                    del self._active.run
+                    self._active.run = outer
         except BaseException as error:
             if current.interruption is not None:
                 current.record(error)
