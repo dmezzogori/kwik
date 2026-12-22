@@ -2,7 +2,9 @@
 The sync dependencies that only compute, which become ``async def`` although they await nothing.
 
 FastAPI runs a sync dependency in a thread, which costs more than what such a function does. In the event loop it must
-not block, so everything it runs has to be known. One that is not pure stays ``def``, and is right as it is.
+not block, so everything it runs has to be known. One that is not pure stays ``def``, and is right as it is: so only the
+plainest code is read here, and whatever is not listed is not pure. An operator, a test or an f-string may run a method
+of a class: it takes plain values only, which are constants, parameters of ``PLAIN_TYPES``, and what is made of these.
 """
 
 from __future__ import annotations
@@ -12,59 +14,47 @@ from collections import Counter
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import libcst
+
 from kwik_migrate.convert import names
 from kwik_migrate.convert.calls import CallGraph
 from kwik_migrate.convert.codes import entry
-from kwik_migrate.convert.inference import argument, without_subscript
+from kwik_migrate.convert.inference import UNIONS, argument, is_none
 from kwik_migrate.convert.mentions import count_mentions
-from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.roots import CONFIGURED, DEPENDENCY
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
-
-    import libcst
+    from collections.abc import Collection, Iterator, Sequence
 
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.manifest import Manifest
-    from kwik_migrate.convert.sites import Site
+    from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
     from kwik_migrate.report import Entry
 
+PLAIN_TYPES = frozenset(f"builtins.{name}" for name in ("bool", "bytes", "float", "int", "str"))
+PURE_BUILTINS = names.PURE_CALLS | {
+    *(f"builtins.{name}" for name in ("all", "any", "bytes", "chr", "divmod", "format", "hash", "ord", "pow", "round")),
+    *("datetime.date", "datetime.datetime", "datetime.timedelta", "decimal.Decimal", "uuid.UUID", "uuid.uuid4"),
+}
+"""The functions and classes outside the project that make a plain value of plain ones, and wait for nothing."""
 ERRORS = frozenset(
     f"builtins.{name}"
     for name, value in vars(builtins).items()
     if isinstance(value, type) and issubclass(value, BaseException)
+) | {"fastapi.HTTPException", "fastapi.exceptions.HTTPException", "starlette.exceptions.HTTPException"}
+OF_PLAIN = (
+    *(libcst.BaseNumber, libcst.SimpleString, libcst.ConcatenatedString, libcst.FormattedString, libcst.Ellipsis),
+    *(libcst.UnaryOperation, libcst.BinaryOperation, libcst.Comparison, libcst.Subscript, libcst.Set),
 )
-PURE_BUILTINS = (
-    names.PURE_CALLS
-    | ERRORS
-    | {
-        *(f"builtins.{name}" for name in ("all", "any", "bytearray", "bytes", "chr", "complex", "divmod", "filter")),
-        *(f"builtins.{name}" for name in ("format", "getattr", "hash", "id", "iter", "map", "next", "object", "ord")),
-        *(f"builtins.{name}" for name in ("pow", "round", "slice")),
-        *("fastapi.HTTPException", "fastapi.exceptions.HTTPException", "starlette.exceptions.HTTPException"),
-        *("datetime.date", "datetime.datetime", "datetime.datetime.now", "datetime.timedelta", "decimal.Decimal"),
-        *("uuid.UUID", "uuid.uuid4"),
-    }
-)
-"""The functions and classes outside the project that compute, and wait for nothing."""
-PURE_TYPES = tuple(
-    f"builtins.{name}." for name in ("bytes", "dict", "float", "frozenset", "int", "list", "set", "str", "tuple")
-)
-"""The types whose methods are of the same kind."""
+"""The expressions that are pure, and give a plain value, when all that they are made of is plain."""
 
 MADE_ASYNC = "`{}` only computes: it becomes `async def`, and no longer takes a thread for each request"
 
 
 def is_pure(function: FunctionInfo, symbols: SymbolIndex, manifest: Manifest, config: Config) -> bool:
-    """
-    Tell whether a function, with all it runs, is known to compute and nothing more.
-
-    Each call in it is one of another such function of the project or of ``PURE_BUILTINS``, and none is named by the
-    ``blocking_modules`` setting or blocks by the API table. A ``with`` may wait, so there is none either.
-    """
+    """Tell whether a function, with all it runs, is known to compute and nothing more."""
     return _Purity(symbols, manifest, config).is_pure(function)
 
 
@@ -77,8 +67,8 @@ def with_pure_dependencies(analysis: Analysis, config: Config) -> tuple[Analysis
     """
     facts = analysis.facts
     symbols, reasons = facts.symbols, facts.roots.async_reasons
-    kept = analysis.to_async | facts.asynchronous | facts.kept.keys() | facts.in_task.keys() | analysis.excluded
-    kept |= analysis.pinned.keys() | analysis.sync_only.keys() | symbols.redefinitions.keys()
+    kept = analysis.to_async | facts.kept.keys() | facts.in_task.keys() | analysis.excluded
+    kept |= analysis.pinned.keys() | analysis.sync_only.keys()
     kept |= {name.replace(":", ".") for name in config.entry_points}
     found = [
         symbols.functions[name]
@@ -111,61 +101,120 @@ def _registrations(symbols: SymbolIndex, functions: Collection[str]) -> Counter[
 
 
 class _Purity:
-    """Follows what functions run."""
+    """Reads functions, each of them once."""
 
     def __init__(self, symbols: SymbolIndex, manifest: Manifest, config: Config) -> None:
-        self._symbols = symbols
-        self._manifest = manifest
+        self.symbols, self._manifest = symbols, manifest
         self._blocking = tuple(config.blocking_modules)
-        graph = CallGraph.build(symbols)
-        self._graph = graph
-        self._calls: dict[str, list[Site[libcst.Call]]] = {}
-        for site in graph.code.calls:
-            if not site.is_quoted:
-                self._calls.setdefault(site.caller, []).append(site)
-        self._named: dict[str, list[str]] = {}
-        for reference in graph.references:
-            self._named.setdefault(reference.holder, []).append(reference.function)
-        self._enters = {site.caller for site in graph.code.entered}
+        self._known: dict[str, bool] = {}
 
     def is_pure(self, function: FunctionInfo) -> bool:
-        """Tell whether a function and all that it leads to are pure; one that leads back to itself may be."""
-        seen: set[str] = set()
-        pending = [function.name]
-        while pending:
-            name = pending.pop()
-            if name in seen:
-                continue
-            seen.add(name)
-            if self._blocks(name) or name in self._enters or self._is_open(name):
-                return False
-            for site in self._calls.get(name, ()):
-                callee = self._callee(site)
-                if callee is None:
-                    return False
-                pending += [callee] if callee in self._symbols.functions else []
-            # What it gives to a function such as ``sorted`` runs too, and so does a property that it reads.
-            pending += self._named.get(name, ())
-            pending += [edge.callee for edge in self._graph.edges_from(name)]
-        return True
+        """Tell whether a function and all that it leads to are pure; one that leads back to itself is not."""
+        name = function.name
+        if name not in self._known:
+            self._known[name] = False
+            is_itself = not (function.is_async or function.decorators or name in self.symbols.redefinitions)
+            if is_itself and not self.blocks(name):
+                self._known[name] = _Code(self, function).is_pure(function.node.body)
+        return self._known[name]
 
-    def _is_open(self, name: str) -> bool:
-        """Tell whether it is not certain what a function runs: it is a coroutine, or there are several of its name."""
-        return self._symbols.functions[name].is_async or name in self._symbols.redefinitions
-
-    def _callee(self, site: Site[libcst.Call]) -> str | None:
-        """Return what a call runs, a function of the project or a pure one from outside; None for any other."""
-        symbols = self._symbols
-        found = resolve_call(
-            site.node, module=site.module, function=site.owner, symbols=symbols, manifest=self._manifest
-        )
-        if isinstance(found, Resolved):
-            return found.target if found.kind == "project" else None
-        name = symbols.resolve(without_subscript(site.node.func), site.scope) or ""
-        is_known = name in PURE_BUILTINS or name.startswith(PURE_TYPES)
-        return name if is_known and not self._blocks(name) else None
-
-    def _blocks(self, name: str) -> bool:
+    def blocks(self, name: str) -> bool:
+        """Tell whether the settings or the API table say that a function blocks."""
         return self._manifest.is_blocking(name) or any(
             name == prefix or name.startswith(f"{prefix}.") for prefix in self._blocking
         )
+
+
+class _Code:
+    """Reads the statements of a function in their order, which is the one they run in: there is no loop."""
+
+    def __init__(self, purity: _Purity, function: FunctionInfo) -> None:
+        self._purity, self._symbols, self._scope = purity, purity.symbols, function.scope
+        self._plain = {"False": True, "None": True, "True": True}
+        """The constants, parameters and local variables so far, with whether all the values of each are plain."""
+        raw = self._symbols.raw_functions[function.scope]
+        for _, param in raw.parameters:
+            note = param.annotation
+            self._plain[param.name.value] = note is not None and self._is_plain_type(note.annotation, raw.outer)
+
+    def _is_plain_type(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        match node:
+            case libcst.BinaryOperation(left=left, operator=libcst.BitOr(), right=right):
+                parts = [left, right]
+            case libcst.Subscript(value=form) if self._symbols.resolve(form, scope) in UNIONS:
+                parts = [part for part in _parts(node) if part is not form]
+            case _:
+                return is_none(node) or self._symbols.annotated_type(node, scope) in PLAIN_TYPES
+        return all(self._is_plain_type(part, scope) for part in parts)
+
+    def is_pure(self, node: libcst.CSTNode | None) -> bool:  # noqa: PLR0911
+        """Tell whether a statement is pure."""
+        match node:
+            case None | libcst.Pass() | libcst.Expr(value=libcst.SimpleString()) | libcst.Return(value=None):
+                return True
+            case libcst.IndentedBlock() | libcst.SimpleStatementLine() | libcst.SimpleStatementSuite():
+                return all(map(self.is_pure, node.body))
+            case libcst.If(test=test, body=body, orelse=orelse):
+                return self._reads(test, plain=True) and self.is_pure(body) and self.is_pure(orelse)
+            case libcst.Else(body=body):
+                return self.is_pure(body)
+            case libcst.Return(value=value):
+                return self._reads(value)
+            case libcst.Assign(targets=targets, value=value):
+                return self._reads(value) and all(self._binds(target.target, value) for target in targets)
+            case libcst.AnnAssign(target=target, value=value) if value is not None:
+                return self._reads(value) and self._binds(target, value)
+            case libcst.Raise(exc=error, cause=None | libcst.From(item=libcst.Name(value="None"))):
+                func, args = (error.func, error.args) if isinstance(error, libcst.Call) else (error, ())
+                is_error = isinstance(func, libcst.Name) and self._symbols.lookup(func.value, self._scope) in ERRORS
+                return is_error and self._takes(args, plain=True)
+        return False
+
+    def _binds(self, target: libcst.BaseExpression, value: libcst.BaseExpression) -> bool:
+        """Note what a variable gets; False when ``target`` is something else."""
+        if isinstance(target, libcst.Name):
+            self._plain[target.value] = self._plain.get(target.value, True) and self._reads(value, plain=True)
+        return isinstance(target, libcst.Name)
+
+    def _reads(self, node: libcst.BaseExpression, *, plain: bool = False) -> bool:  # noqa: PLR0911
+        """Tell whether an expression is pure, and with ``plain``, whether it gives a plain value too."""
+        match node:
+            case libcst.Name(value=name) if name in self._plain:
+                return self._plain[name] or not plain
+            case libcst.Name(value=name):  # a variable of the module, which has no path when it has several values
+                path = self._symbols.lookup(name, self._scope)
+                return not plain and (path is None or bool(self._symbols.variable_bindings(path)))
+            case libcst.Tuple() | libcst.List():
+                return all(self._reads(part, plain=plain) for part in _parts(node))
+            case libcst.Dict(elements=items) if all(isinstance(item, libcst.DictElement) for item in items):
+                return all(self._reads(item.key, plain=True) and self._reads(item.value, plain=plain) for item in items)
+            case libcst.BooleanOperation(left=left, right=right):
+                return self._reads(left, plain=True) and self._reads(right, plain=plain)
+            case libcst.IfExp(test=test, body=body, orelse=orelse):
+                return self._reads(test, plain=True) and all(self._reads(part, plain=plain) for part in (body, orelse))
+            case libcst.Comparison(comparisons=[libcst.ComparisonTarget(operator=libcst.Is() | libcst.IsNot())]):
+                return all(map(self._reads, _parts(node)))
+            case libcst.Call(func=libcst.Name(value=name), args=args):
+                return self._calls(self._symbols.lookup(name, self._scope) or "", args, plain=plain)
+        return isinstance(node, OF_PLAIN) and all(self._reads(part, plain=True) for part in _parts(node))
+
+    def _calls(self, path: str, args: Sequence[libcst.Arg], *, plain: bool) -> bool:
+        if path in PURE_BUILTINS:
+            return self._takes(args, plain=True) and not self._purity.blocks(path)
+        function = self._symbols.functions.get(path)
+        # What it gives is not known. One that is bound again may be anything, and a method that of another class.
+        if plain or function is None or self._symbols.variable_bindings(path) or function.class_name is not None:
+            return False
+        return self._purity.is_pure(function) and self._takes(args)
+
+    def _takes(self, args: Sequence[libcst.Arg], *, plain: bool = False) -> bool:
+        return all(not arg.star and self._reads(arg.value, plain=plain) for arg in args)
+
+
+def _parts(node: libcst.CSTNode) -> Iterator[libcst.BaseExpression]:
+    """Yield the expressions that one is directly made of."""
+    for child in node.children:
+        if isinstance(child, libcst.BaseExpression):
+            yield child
+        else:
+            yield from _parts(child)
