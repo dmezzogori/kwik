@@ -165,7 +165,11 @@ async def start_renaming(client: KwikClient, role: Role) -> asyncio.Task[httpx2.
     state = client.app.state
     state.reached, state.release = asyncio.Event(), asyncio.Event()
     request = asyncio.create_task(client.put(f"{OWN_PATH}/roles/{role.id}", params={"name": NEW_NAME}))
-    await state.reached.wait()
+    waiting = asyncio.create_task(state.reached.wait())
+    await asyncio.wait({request, waiting}, return_when=asyncio.FIRST_COMPLETED)
+    if not waiting.done():
+        waiting.cancel()
+        pytest.fail(f"the request ended without waiting, with status {(await request).status_code}")
     return request
 
 
