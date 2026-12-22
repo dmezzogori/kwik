@@ -7,9 +7,10 @@ result or exception.
 
 import asyncio
 import importlib
+import re
 import sys
 import warnings
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ from unittest.mock import patch
 import pytest
 from kwik_migrate.convert.analysis import Analysis
 from kwik_migrate.convert.tasks import Task
+from kwik_migrate.report import Entry
 
 from . import test_analysis_random as projects
 from .conftest import write_files
@@ -498,6 +500,80 @@ def test_a_task_that_is_split_by_a_second_conversion(tmp_path: Path, name: str, 
             changed[path] = changed[path].replace(old, new)
     second = convert_files(tmp_path / "new", changed)
     assert (second.codes, "return runner.run(_t_body, x)" in second.files[TASKS]) == ([], True)
+    before = outcome(tmp_path / "old", Stage(is_new=False), [1, 2])
+    assert outcome(tmp_path / "new", Stage(is_new=True), [1, 2]) == before
+
+
+AGAINST = (
+    "def again(function, *args):\n    try:\n        return function(*args)\n    except KeyError:\n"
+    "        return function(*args)\n"
+)
+PASSED_ON = {
+    "to a function that calls it": (AGAINST, "again(add, db, x)"),
+    "after another argument": (
+        "def timed(label, function, *args):\n    log(label)\n    return function(*args)\n",
+        "timed('add', add, db, x)",
+    ),
+    "to a function that calls it for each item": (
+        "def each(items, function):\n    for item in items:\n        function(item)\n",
+        "each(x, send)",
+    ),
+    "in a loop over functions": ("", "for step in (send,):\n            step(x)"),
+    "in a table of the task": ("", "steps = {'a': send}\n        steps['a'](x)"),
+    "in a function of the task": (AGAINST, "def go():\n            again(add, db, x)\n        go()"),
+    "to a library": ("", "log(send)"),
+}
+SENDS = (
+    f"{HEADER.partition('queue')[0]}{BOOKS}"
+    "def send(n):\n    with create_session(create_engine(make_settings())) as own:\n        own.flush()\n"
+)
+
+
+def _said(entries: Iterable[Entry]) -> list[tuple[str, str]]:
+    """Return the code and the text of the entries, without the numbers of lines, which the first conversion moves."""
+    return [(entry.code, re.sub(r"\d+", "", entry.message)) for entry in entries]
+
+
+@pytest.mark.parametrize("root", ["add(session)\n    send(1)", "get(session)"])
+@pytest.mark.parametrize("name", PASSED_ON)
+def test_a_function_that_a_split_task_passes_on(tmp_path: Path, name: str, root: str) -> None:
+    """
+    It has an entry when nothing awaits it, also when an earlier conversion has made it a coroutine function.
+
+    The same goes for one that a route depends on: in a task, this is no registration.
+    """
+    source, use = PASSED_ON[name]
+    route = ROUTE.replace("import add\n", "import add, send\n").replace("add(session)", root)
+    if root == "get(session)":
+        route = route.replace("(session: Session)", "(one=Depends(add), two=Depends(send))").replace(root, "return one")
+        route = route.replace("import APIRouter", "import APIRouter, Depends")
+    files = SUPPORT | {
+        "src/app/books.py": SENDS,
+        "src/app/api.py": route,
+        TASKS: f"{HEADER}from app.books import add, send\n{source}{OWN}        {use}\n",
+    }
+    once = convert_files(tmp_path / "once", files)
+    [entry] = once.entries
+    assert (entry.code in {"CV011", "CV022"}, "_t_body" in once.files[TASKS]) == (True, True), entry
+    first = convert_files(tmp_path / "twice", files | {JOBS: "", "pyproject.toml": ""})
+    assert first.codes == ["CV043"]
+    second = convert_files(tmp_path / "twice", files | first.files | {JOBS: SUPPORT[JOBS]})
+    assert _said(second.entries) == _said(once.entries)
+    assert second.files[TASKS] == once.files[TASKS]
+
+
+def test_a_function_that_awaits_what_the_task_passes_on(tmp_path: Path) -> None:
+    """It is what the entry asks for: once it is done, there is no entry, and the task does what it did."""
+    files = SUPPORT | {
+        "src/app/books.py": BOOKS,
+        "src/app/api.py": ROUTE,
+        TASKS: f"{HEADER}from app.books import add\n{AGAINST}{OWN}        again(add, db, x)\n",
+    }
+    write_files(tmp_path / "old", files)
+    first = convert_files(tmp_path / "new", files | {JOBS: "", "pyproject.toml": ""})
+    source = first.files[TASKS].replace("def again", "async def again").replace("return f", "return await f")
+    second = convert_files(tmp_path / "new", files | first.files | {JOBS: SUPPORT[JOBS], TASKS: source})
+    assert (second.codes, "await again(add, db, x)" in second.files[TASKS]) == ([], True)
     before = outcome(tmp_path / "old", Stage(is_new=False), [1, 2])
     assert outcome(tmp_path / "new", Stage(is_new=True), [1, 2]) == before
 

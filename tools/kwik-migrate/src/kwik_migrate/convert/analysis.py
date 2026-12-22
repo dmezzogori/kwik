@@ -1048,7 +1048,11 @@ class _Outcome:
                     self._place_around(site, function, name, reason, fix)
 
     def place_references(self, *, with_values: bool) -> None:
-        """Record the converted functions that are passed on or kept in a table, where nothing says who calls them."""
+        """
+        Record the converted functions that are passed on or kept in a table, where nothing says who calls them.
+
+        In a task of Celery that is split, those that are ``async def`` already count as well: see ``gives_coroutine``.
+        """
         facts = self.facts
         in_threads = {(edge.node, edge.callee) for edge in facts.graph.edges if edge.kind in {"thread", "run_sync"}}
         called = self._called_families()
@@ -1059,14 +1063,17 @@ class _Outcome:
         self.covered = {*self.awaited, *self.run, *(site for site, _ in self.blocked)}
         for reference in facts.graph.references:
             function = reference.function
-            if function not in self.converted or (reference.receiver, function) in in_threads:
+            # No registration, and maybe of a function that an earlier run converted: that one has left the task whole.
+            is_in_task = facts.is_in_split_task(reference.holder)
+            is_coroutine = function in self.converted or (is_in_task and function in facts.asynchronous)
+            if not is_coroutine or (reference.receiver, function) in in_threads:
                 continue
             if self._is_looked_at(reference):
                 continue
             # A fixture gives its closure to the calls that are known.
             if (function in given and reference.use == "value") or self._place_passed(reference):
                 continue
-            if not with_values or not self._is_unrooted(function):
+            if not with_values or not (is_in_task or self._is_unrooted(function)):
                 continue
             # What a function of the project makes of another one is in the table, and not that one.
             table = None if facts.references.given_to(reference) is not None else reference.table
