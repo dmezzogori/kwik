@@ -132,6 +132,16 @@ def has_savepoint(session: AsyncSession) -> bool:
     return transaction is not None and bool(transaction._connections)  # noqa: SLF001 - `connections` is new in 2.1.7
 
 
+def release_savepoints(session: Session) -> None:
+    """Release the savepoints of the transactions of `session`, which go on as if they had sent nothing yet."""
+    transaction = session.get_nested_transaction() or session.get_transaction()
+    while transaction is not None:
+        for _, savepoint, _, _ in set(transaction._connections.values()):  # noqa: SLF001 - as above
+            savepoint.commit()
+        transaction._connections.clear()  # noqa: SLF001
+        transaction = transaction.parent
+
+
 __all__ = [
     "RunningRequest",
     "current_request",
@@ -139,6 +149,7 @@ __all__ = [
     "guard_joined",
     "has_savepoint",
     "open_sibling",
+    "release_savepoints",
     "request_in_the_way",
     "requests_of",
     "siblings_of",

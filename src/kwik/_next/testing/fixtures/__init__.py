@@ -18,8 +18,8 @@ override has to keep, and what it can rely on:
 | `admin_user`, `regular_user` | session | Seeded once, idempotently; an override may return any committed user. |
 | `session` | function | Rolled back after the test; an override makes it with `rolled_back_session(engine)`. The \
 application gets sessions of its own on the same connection, so `session.rollback()` after a request also undoes what \
-the application committed there, when `session` was in a transaction before the request. A statement of either fails \
-when it waits more than five seconds for a lock. |
+the application committed there, when `session` had sent a statement in its transaction before the request. A \
+statement of either fails when it waits more than five seconds for a lock. |
 | `kwik_app` | session | Any `Kwik`. Its lifespan starts once per worker, for the first test whose `client` uses it, \
 and stops at the end of the test session, where it must leave no thread or task running. When directories have a \
 `kwik_app` each, what the later ones request may be torn down before that: a shutdown must not need it. |

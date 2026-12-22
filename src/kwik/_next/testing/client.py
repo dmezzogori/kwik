@@ -34,10 +34,13 @@ from kwik._next.testing.refresh import refresh_held_objects
 from kwik._next.testing.siblings import (
     RunningRequest,
     current_request,
+    has_savepoint,
+    release_savepoints,
     request_in_the_way,
     requests_of,
     siblings_of,
 )
+from kwik.database import _after_commit_queue_kept
 from kwik.settings import BaseKwikSettings
 
 if TYPE_CHECKING:
@@ -69,9 +72,9 @@ class KwikClient(httpx2.AsyncClient):
       (`fail_on_pending_changes` says what counts), or when a sibling session is in a transaction.
     - After it, the callbacks registered with `after_request` run, the session is flushed, and the objects it and its
       open siblings hold are read again (see `kwik._next.testing.refresh.refresh_held_objects`). A session that was in
-      no transaction is in none afterwards. This also happens when the application raises or the request is cancelled.
-      When it fails then, the held objects are expired, the first exception comes out, and the other one is a note on
-      it.
+      no transaction is in none afterwards, and one that had sent no statement in its transaction has no savepoint,
+      unless a callback used it. This also happens when the application raises or the request is cancelled. When it
+      fails then, the held objects are expired, the first exception comes out, and the other one is a note on it.
     - A second request while one is running fails the test, also from a `sibling`: both would use the one connection.
       So does code outside the request that uses it through the test's session, a sibling session or ``task_runner``.
       A request that is made inside the running one, by an endpoint, a background task or a callback of
@@ -265,13 +268,17 @@ class KwikClient(httpx2.AsyncClient):
 
 
 async def _refresh(session: AsyncSession) -> None:
-    """Read the objects `session` holds again, without leaving it in a transaction when it was in none."""
-    if session.in_transaction():
+    """Read the objects `session` holds again, and leave its transaction and `after_commit` queue as they were."""
+    if has_savepoint(session) or _pending_changes(session):
         await refresh_held_objects(session)
-        return
-    # Not `KwikAsyncSession.begin()`, whose commit runs what `after_commit` keeps for the next commit of the test.
-    async with AsyncSession.begin(session):
+    elif session.in_transaction():
         await refresh_held_objects(session)
+        await session.run_sync(release_savepoints)
+    else:
+        # Not `KwikAsyncSession.begin()`, which would run what a handler of the application queues at this commit.
+        with _after_commit_queue_kept(session.sync_session):
+            async with AsyncSession.begin(session):
+                await refresh_held_objects(session)
 
 
 async def _call(hook: Callable[[Any], object], argument: object) -> None:
@@ -301,7 +308,7 @@ def fail_on_pending_changes(session: AsyncSession) -> None:
         )
     for sibling in siblings_of(session):
         pending = _pending_changes(sibling)
-        if pending or sibling.in_transaction():
+        if pending or has_savepoint(sibling):
             lines = "".join(f"\n  not flushed: {line}" for line in pending)
             pytest.fail(
                 "the sibling session is in a transaction, and what the application commits would be discarded with it: "

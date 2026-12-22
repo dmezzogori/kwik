@@ -52,6 +52,7 @@ _READY_KEY = "kwik_after_commit_ready"
 _END_KEY = "kwik_after_commit_end"
 _COMMITTED = "committed"
 _ROLLED_BACK = "rolled back"
+_QUEUE_KEYS = (_PENDING_KEY, _READY_KEY, _END_KEY)
 
 # Keyed by a token per registration, so registering the same callback twice gives two registrations.
 _engine_created_callbacks: dict[object, Callable[[Engine | AsyncEngine], object]] = {}
@@ -408,8 +409,23 @@ class KwikAsyncSession(AsyncSession):
 
 def _drop_after_commit_queue(session: Session) -> None:
     """Forget the callbacks queued on ``session``, ready or not."""
-    for key in (_PENDING_KEY, _READY_KEY, _END_KEY):
+    for key in _QUEUE_KEYS:
         session.info.pop(key, None)
+
+
+@contextmanager
+def _after_commit_queue_kept(session: Session) -> Generator[None, None, None]:
+    """
+    Leave the queue of ``session`` as it is, whatever commits or rolls back in the block; what is queued there is lost.
+
+    For the test client, which reads the objects of a test again in a transaction that is not the test's.
+    """
+    queue = {key: session.info.pop(key) for key in _QUEUE_KEYS if key in session.info}
+    try:
+        yield
+    finally:
+        _drop_after_commit_queue(session)
+        session.info.update(queue)
 
 
 def after_commit[**P](

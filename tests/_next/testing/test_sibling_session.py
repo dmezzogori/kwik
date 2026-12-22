@@ -160,6 +160,18 @@ class TestRequestsInsideTheBlock:
             with pytest.raises(DetachedInstanceError):
                 _ = held.name
 
+    async def test_a_sibling_that_sent_nothing_does_not_matter(
+        self, client: KwikClient, sibling_session: Sibling, session: KwikAsyncSession, role: Role
+    ) -> None:
+        """Its savepoint begins with its first statement, after the request, and a rollback leaves the request alone."""
+        async with sibling_session as sibling:
+            transaction = await sibling.begin()
+            await client.put(f"{ROLES_PATH}/{role.id}", params={"name": NEW})
+            await add_and_flush(sibling, role)
+            await transaction.rollback()
+
+        assert await count_roles(session, NEW) == ONE_ROLE
+
     async def test_a_sibling_whose_block_ended_does_not_matter(
         self, client: KwikClient, sibling_session: Sibling, role: Role
     ) -> None:

@@ -882,6 +882,24 @@ async def test_after_commit_handler_runs_in_a_session_scope(kwik_session: KwikAs
     assert calls == [0, 1]
 
 
+@pytest.mark.parametrize("end", ["commit", ROLLBACK])
+async def test_the_queue_is_kept_around_a_block(kwik_session: KwikAsyncSession, end: str) -> None:
+    """A transaction in the block neither runs nor drops what was queued before; what is queued in it is lost."""
+    ran: list[str] = []
+    after_commit(kwik_session, ran.append, FIRST)
+
+    with database._after_commit_queue_kept(kwik_session.sync_session):
+        transaction = await AsyncSession.begin(kwik_session)
+        after_commit(kwik_session, ran.append, SECOND)
+        await getattr(transaction, end)()
+
+    await kwik_session.run_sync(lambda _session: None)
+    assert ran == []
+    await kwik_session.begin()
+    await kwik_session.commit()
+    assert ran == [FIRST]
+
+
 async def test_what_was_queued_runs_when_a_commit_handler_raises(kwik_session: KwikAsyncSession) -> None:
     """The commit has happened: as after any error in `run_sync`, its callbacks run."""
     calls: list[int] = []

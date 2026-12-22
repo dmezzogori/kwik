@@ -415,6 +415,66 @@ class TestRefreshAfterRequests:
         await session.commit()
         assert committed == [True]
 
+    @pytest.mark.parametrize("rolls_back", [False, True])
+    async def test_what_waits_for_a_commit_goes_on_waiting(
+        self, client: KwikClient, session: KwikAsyncSession, role: Role, *, rolls_back: bool
+    ) -> None:
+        """The refresh is no commit of the test: only its next one runs the callback, and its rollback drops it."""
+        committed: list[bool] = []
+        await session.commit()
+        after_commit(session, committed.append, True)  # noqa: FBT003 - the argument of `append`
+
+        await client.put(f"{ROLES_PATH}/{role.id}", params={"name": NEW})
+        assert await session.run_sync(lambda sync_session: sync_session.scalar(select(Role.name))) is not None
+        assert committed == []
+        if rolls_back:
+            await session.rollback()
+
+        await session.commit()
+        assert committed == ([] if rolls_back else [True])
+
+    async def test_a_handler_of_commits_queues_nothing_at_the_refresh(
+        self, client: KwikClient, session: KwikAsyncSession, role: Role
+    ) -> None:
+        """A callback that an application's handler registers runs for the commits of the test, not for this one."""
+        committed: list[str] = []
+        await session.commit()
+        event.listen(session.sync_session, "after_commit", lambda on: after_commit(on, committed.append, role.name))
+
+        await client.get(HEALTH_PATH)
+        assert committed == []
+
+        await session.commit()
+        assert committed == [OLD]
+
+    @pytest.mark.parametrize("begin", ["begin", "begin nested", "add and expunge", "assign the same"])
+    async def test_a_transaction_that_sent_nothing_is_left_like_that(
+        self, client: KwikClient, session: KwikAsyncSession, role: Role, begin: str
+    ) -> None:
+        """No savepoint is around the requests, so a rollback discards none of them, and the transaction goes on."""
+        await session.commit()
+        if begin == "begin":
+            await session.begin()
+        elif begin == "begin nested":
+            await session.begin_nested()
+        elif begin == "add and expunge":
+            added = Role(name=ADDED, is_active=True, creator_user_id=role.creator_user_id)
+            session.add(added)
+            session.expunge(added)
+        else:
+            role.name = OLD
+        transaction = session.get_transaction()
+        assert transaction is not None
+
+        await client.put(f"{ROLES_PATH}/{role.id}", params={"name": NEW})
+        await client.post(ROLES_PATH, params={"name": ADDED, "creator_id": role.creator_user_id})
+        assert role.name == NEW
+        assert transaction.is_active
+        await transaction.rollback()
+
+        assert await count_roles(session, NEW) == ONE_ROLE
+        assert await count_roles(session, ADDED) == ONE_ROLE
+
     async def test_a_streamed_response_refreshes_too(self, client: KwikClient, role: Role) -> None:
         """`stream` goes the same way: the application has finished when the block is entered."""
         async with client.stream("PUT", f"{ROLES_PATH}/{role.id}", params={"name": NEW}) as response:
@@ -452,6 +512,22 @@ class TestAfterRequest:
         assert not session.new
         await client.get(HEALTH_PATH)
         assert [name for name, _ in seen] == ["add", "rename", "add", "rename"]
+
+    async def test_what_a_callback_adds_is_not_committed(
+        self, client: KwikClient, session: KwikAsyncSession, role: Role
+    ) -> None:
+        """The flush is in a transaction that stays open, so a rollback of the test discards it."""
+
+        async def add_role(on: AsyncSession) -> None:
+            on.add(Role(name=ADDED, is_active=True, creator_user_id=role.creator_user_id))
+
+        await session.commit()
+        client.after_request(add_role)
+        await client.get(HEALTH_PATH)
+        assert await count_roles(session, ADDED) == ONE_ROLE
+
+        await session.rollback()
+        assert await count_roles(session, ADDED) == 0
 
     async def test_callbacks_run_when_the_application_fails(self, client: KwikClient, role: Role) -> None:
         """A writer that buffers during the request can still write after one that failed."""
