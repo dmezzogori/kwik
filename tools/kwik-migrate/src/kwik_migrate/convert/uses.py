@@ -411,7 +411,7 @@ class _Finder:
             self._add(site, "enter", "session", target, values=values)
         elif self._gives_started(call, owner, method):
             self._add_started(site, target, values)
-        elif known.awaitable or (known.context_manager and self._is_kept(site)):
+        elif known.awaitable or (owner != "AsyncEngine" and known.context_manager and self._is_kept(site)):
             self._add(site, "await", "session", target, values=values)
 
     def _find_entered_later(self) -> Iterable[libcst.BaseExpression]:
@@ -445,15 +445,16 @@ class _Finder:
         """
         Tell whether a transaction is begun and dropped, or kept in a variable that ``with`` does not enter.
 
-        An async one begins when it is awaited or entered.
+        An async one begins when it is awaited or entered. Code whose session is an async one already may do so in
+        another place.
         """
         if site.node in self._code.statements:
             return True
-        entered = {
-            item.node.value
-            for item in self._code.entered
-            if isinstance(item.node, libcst.Name) and item.scope is site.scope
-        }
+        if isinstance(site.node.func, libcst.Attribute) and self._is_async_today(site.node.func.value, site.scope):
+            return False
+        items = [item.node for item in self._code.entered if item.scope is site.scope]
+        items = [item.target if isinstance(item, libcst.NamedExpr) else item for item in items]
+        entered = {item.value for item in items if isinstance(item, libcst.Name)}
         return any(
             isinstance(binding, Assigned) and binding.value is site.node and name not in entered
             for name, bindings in site.scope.bindings.items()
@@ -565,7 +566,9 @@ class _Finder:
 
     def _names_async(self, annotation: libcst.BaseExpression, scope: Scope) -> bool:
         named = self._symbols.annotated_type(annotation, scope)
-        return named is not None and any(self._symbols.is_subclass(named, cls) for cls in OWNERS)
+        if named is None or named in names.CLASS_ALIASES:
+            return False  # one of kwik that is a sync one in 1.x
+        return any(self._symbols.is_subclass(named, cls) for cls in OWNERS)
 
     def _decorated(self, site: Site[libcst.Call]) -> FunctionInfo | None:
         """Return the function a call leads to when only its decorators, which give its coroutine, hide it."""

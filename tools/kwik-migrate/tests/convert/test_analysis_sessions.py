@@ -983,3 +983,43 @@ def test_the_attributes_that_change(tmp_path: Path, source: str, expected: dict[
     a = source_analysis(tmp_path, source)
     assert a.retyped_attributes == expected
     assert a.blocked == ()
+
+
+STARTED_ELSEWHERE = [
+    # ``await`` or ``async with`` gets one of several, or gives it a name
+    ("t = await session.begin()\n    await (t.commit() if session else t.rollback())", 0),
+    ("await (session and session.commit())", 0),
+    ("async with (t := session.begin()):\n        await t.rollback()", 0),
+    ("async with (c := engine.connect()):\n        await c.scalar(1)", 0),
+    # what the code of an async session keeps may be started in another place; what it drops cannot be
+    ("t = session.begin()\n    await t.start()", 0),
+    ("t = session.begin()\n    await made(t)", 0),
+    ("session.begin_nested()", 1),
+    # what this one gives cannot be awaited
+    ("t = engine.begin()\n    async with t as c:\n        await c.scalar(1)", 0),
+    ("t = engine.begin()\n    made(t)", 0),
+]
+
+
+@pytest.mark.parametrize(("body", "count"), STARTED_ELSEWHERE)
+def test_a_transaction_that_is_started_elsewhere(tmp_path: Path, body: str, count: int) -> None:
+    """Code of 2.0 gets no second ``await`` for what it awaits or enters in another way than at once."""
+    header = "from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession\n"
+    a = source_analysis(tmp_path, f"{header}async def f(session: AsyncSession, engine: AsyncEngine):\n    {body}\n")
+    assert (len(a.await_sites), a.enter_sites, a.entries) == (count, {}, ())
+
+
+@pytest.mark.parametrize("with_", ["with (t := session.begin()):", "with (t := session.begin()), lock:"])
+def test_a_transaction_that_with_enters_and_names(tmp_path: Path, with_: str) -> None:
+    """An ``await`` would give what no plain ``with`` enters: the transaction is left as it is."""
+    a = source_analysis(tmp_path, f"{ROUTE}session.flush()\n    {with_}\n        t.rollback()\n")
+    assert awaited(a) == ["session.flush()", "t.rollback()"]
+
+
+def test_a_transaction_of_the_session_of_kwik(tmp_path: Path) -> None:
+    """The dependency of kwik has the same name in both versions, and gives a sync session in 1.x."""
+    body = "t = db.begin()\n    t.rollback()\n"
+    header = "from kwik.dependencies import Session as Db\n"
+    for word in ("", "async "):
+        a = source_analysis(tmp_path, f"{header}@router.get('/')\n{word}def f(db: Db):\n    {body}")
+        assert awaited(a) == ["db.begin()", "t.rollback()"]

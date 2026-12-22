@@ -258,13 +258,24 @@ class _Collector(libcst.CSTVisitor):
         self.code.compared.update(side for side in sides if isinstance(side, TABLES))
 
     def visit_Await(self, node: libcst.Await) -> None:
-        self.code.awaited.add(node.expression)
+        self._note_awaited(node.expression)
         if isinstance(node.expression, libcst.Name):
             self.code.awaited_names.append((node.expression, self.scope))
 
     def visit_With(self, node: libcst.With) -> None:
         if node.asynchronous is not None:
-            self.code.awaited.update(item.item for item in node.items)
+            for item in node.items:
+                self._note_awaited(item.item)
+
+    def _note_awaited(self, node: libcst.BaseExpression) -> None:
+        """Note what is awaited or entered, with each part of it that may give the value."""
+        self.code.awaited.add(node)
+        match node:
+            case libcst.IfExp(body=left, orelse=right) | libcst.BooleanOperation(left=left, right=right):
+                self._note_awaited(left)
+                self._note_awaited(right)
+            case libcst.NamedExpr(value=value):
+                self._note_awaited(value)
 
     def visit_WithItem(self, node: libcst.WithItem) -> None:
         self.code.entered.append(self._site(node.item))
