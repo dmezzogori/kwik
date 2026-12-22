@@ -431,8 +431,9 @@ class _Finder:
                     given = [receiver]
                 case _:
                     continue
-            yield from given
-            starts += [(node, site.scope) for node in given]
+            parts = [part for node in given for part in parts_of(node)]
+            yield from parts
+            starts += [(part, site.scope) for part in parts]
         for node, scope in starts:
             if isinstance(node, libcst.Name):
                 _, bindings = self._symbols.possible_bindings(node.value, scope)

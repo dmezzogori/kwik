@@ -117,11 +117,20 @@ class Code:
 
 
 def parts_of(node: libcst.BaseExpression) -> Iterator[libcst.BaseExpression]:
-    """Yield an expression, and each part of it that may give its value."""
+    """
+    Yield an expression, and each part of it that may give a coroutine or a context manager as its value.
+
+    The left part of ``and`` gives its own only when it is false, and none of these is.
+    """
     yield node
     match node:
-        case libcst.IfExp(body=left, orelse=right) | libcst.BooleanOperation(left=left, right=right):
+        case (
+            libcst.IfExp(body=left, orelse=right)
+            | libcst.BooleanOperation(left=left, operator=libcst.Or(), right=right)
+        ):
             yield from parts_of(left)
+            yield from parts_of(right)
+        case libcst.BooleanOperation(right=right):
             yield from parts_of(right)
         case libcst.NamedExpr(value=value):
             yield from parts_of(value)
