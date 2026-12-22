@@ -23,7 +23,9 @@ The body then runs in an event loop. Where a function or lambda of the task uses
 it, so it may only be called by its name: given to a thread, it would lose what it writes without an error. The same
 goes for a method of the session or of an object that has it. The session itself, such an object, or the engine of the
 session may not be in a list, and only what is of the project, of kwik or of SQLAlchemy may be given it: a function, an
-object that keeps it, or the method of an object that has it. Two things are not looked for:
+object that keeps it, or the method of an object that has it. An object made with data of such a one, as in
+``Out(name=notes.names[0])`` for ``notes = Notes(db)``, counts as one that has the session too, and may be refused
+without need: what the attributes of a dataclass get is not always known. Two things are not looked for:
 
 - What a function of the project does with the session that it is given, such as starting a thread, or returning a list
   that has it.

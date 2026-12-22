@@ -562,6 +562,7 @@ def test_the_table_of_split_tasks(convert_celery: Path) -> None:
 
 
 MADE = f"    {ENGINE}\n    s = create_session(engine)\n"
+DATACLASSES = "from dataclasses import dataclass, field\nfrom sqlalchemy.orm import Session\n"
 LEFT = {
     "bound": (f"@queue.task(bind=True)\ndef t(self):\n{PLAIN_BODY}", "CV040", "is a bound task"),
     "bound in a way that is not known": (f"@shared_task(bind=log)\ndef t(x):\n{PLAIN_BODY}", "CV040", "bound"),
@@ -1023,6 +1024,92 @@ LEFT = {
             ),
         )
     },
+    **{
+        f"makes an object whose default is a session on an engine of the module: {default}, {used}": (
+            (
+                f"{DATACLASSES}shared = create_engine(make_settings())\ndef new():\n    return create_session(shared)\n"
+                f"@dataclass\nclass Repo:\n    session: Session = field(default_factory={default})\n    size: int = 0\n"
+                "    def load(self):\n        return self.session.scalar(1)\n@dataclass\nclass More(Repo): ...\n"
+                "@dataclass\nclass Shelf:\n    repo: Repo = field(default_factory=Repo)\n"
+                "@dataclass\nclass Case:\n    repo: Repo = field(default_factory=lambda: Repo())\n"
+                f"{TASK}        {used}\n"
+            ),
+            "CV042",
+            f"it {why}",
+        )
+        for default, used, why in (
+            ("new", "Repo().load()", "calls `app.tasks.new`, which uses `app.tasks.shared`"),
+            ("new", "Repo(size=1).load()", "calls `app.tasks.new`, which uses `app.tasks.shared`"),
+            ("new", "More().load()", "calls `app.tasks.new`, which uses `app.tasks.shared`"),
+            ("new", "Shelf().repo.load()", "calls `app.tasks.new`, which uses `app.tasks.shared`"),
+            ("new", "Case().repo.load()", "calls `app.tasks.new`, which uses `app.tasks.shared`"),
+            ("new, init=False", "Repo(1).load()", "calls `app.tasks.new`, which uses `app.tasks.shared`"),
+            ("new", "Repo(**x).load()", "calls `app.tasks.new`, which uses `app.tasks.shared`"),
+            ("lambda: new()", "Repo().load()", "calls `app.tasks.new`, which uses `app.tasks.shared`"),
+            ("lambda: create_session(shared)", "Repo().load()", "uses `app.tasks.shared`"),
+        )
+    },
+    "calls a function that makes an object with such a default": (
+        (
+            f"{DATACLASSES}shared = create_engine(make_settings())\n@dataclass\nclass Repo:\n"
+            "    session: Session = field(default_factory=lambda: create_session(shared))\n"
+            f"{TASK}        go()\ndef go():\n    Repo().session.flush()\n"
+        ),
+        "CV042",
+        "it calls `app.tasks.go`, which uses `app.tasks.shared`",
+    ),
+    **{
+        f"uses an object of the module that gives a session to another one: {made}": (
+            (
+                f"{DATACLASSES}from functools import cache\n@dataclass\nclass Notes:\n    {session}\n"
+                "    def store(self, n):\n        self.session.add(n)\n        self.session.flush()\n"
+                f"def new():\n    return create_session(create_engine(make_settings()))\n{made}\n"
+                f"{TASK}        {used}.store(1)\n@queue.task\ndef u(x):\n{PLAIN_BODY}        Notes(db).store(1)\n"
+            ),
+            "CV042",
+            "it uses `app.tasks.kept`",
+        )
+        for session, made, used in (
+            (
+                "session: Session",
+                "class Hub:\n    def __init__(self):\n        self.notes = Notes(new())\nkept = Hub()",
+                "kept.notes",
+            ),
+            (
+                "session: Session",
+                (
+                    "class Hub:\n    def __init__(self):\n        notes = Notes(session=new())\n"
+                    "        self.notes = notes\nclass More(Hub): ...\nkept = More()"
+                ),
+                "kept.notes",
+            ),
+            (
+                "session: Session",
+                (
+                    "class Hub:\n    def __init__(self):\n        self.notes = Notes(new())\n"
+                    "@cache\ndef kept():\n    return Hub()"
+                ),
+                "kept().notes",
+            ),
+            ("session: Session = field(default_factory=new)", "kept = Notes()", "kept"),
+            ("session: Session = field(default_factory=lambda: new())", "kept = Notes()", "kept"),
+        )
+    },
+    **{
+        f"uses an object of the module that makes its session later: {made}": (
+            (
+                "from sqlalchemy.orm import Session\nclass Hub:\n    def __init__(self):\n        self.kept = None\n"
+                f"    def load(self):\n        if self.kept is None:\n            {made}\n        {used}\n"
+                f"kept = Hub()\n{TASK}        kept.load()\n"
+            ),
+            "CV042",
+            "it uses `app.tasks.kept`",
+        )
+        for made, used in (
+            ("self.kept = create_session(create_engine(make_settings()))", "return self.kept.scalar(1)"),
+            ("made = create_engine(make_settings()); self.kept = made", "return create_session(self.kept).scalar(1)"),
+        )
+    },
     "uses an engine that the module only declares": (
         (
             f"from sqlalchemy.ext.asyncio import AsyncEngine\nshared: AsyncEngine\n@queue.task\ndef t(x):\n{PLAIN_BODY}"
@@ -1358,6 +1445,18 @@ def test_tasks_of_other_shapes(tmp_path: Path, name: str) -> None:
     assert _task_in(converted.files["src/app/tasks.py"]) == _task_in(source)
 
 
+def test_a_default_in_another_module(tmp_path: Path) -> None:
+    """It is read where the class is, and the entry is at the call in the task."""
+    repo = (
+        f"{HEADER}{DATACLASSES}shared = create_engine(make_settings())\n@dataclass\nclass Repo:\n"
+        "    session: Session = field(default_factory=lambda: create_session(shared))\n"
+    )
+    source = f"from app.repo import Repo\n{TASK}        Repo().session.flush()\n"
+    [entry] = _convert(tmp_path, source, repo=repo).entries
+    assert (entry.code, entry.line) == ("CV042", (HEADER + source).count("\n"))
+    assert "it uses `app.repo.shared`" in entry.message
+
+
 def test_a_task_that_the_configuration_keeps_sync(tmp_path: Path) -> None:
     """It is a function like any other that stays sync: only what it cannot await is reported."""
     config = f'{SUPPORT["pyproject.toml"]}keep_sync = ["app.tasks"]\n'
@@ -1516,6 +1615,36 @@ CALLS = {
             "session: Session = field(repr=False)",
         )
     },
+    **{
+        f"an object that gets the session in the place of a default: {given}": (
+            f"{DATACLASSES}shared = create_engine(make_settings())\ndef new():\n    return create_session(shared)\n"
+            f"@dataclass\nclass Notes:\n    session: Session = field(default_factory={default})\n"
+            "    names: list[str] = field(default_factory=list)\n"
+            f"    def load(self, n):\n        return self.session.get(int, n)\n{TASK}        Notes({given}).load(1)\n"
+        )
+        for default, given in (("new", "db"), ("new", "session=db"), ("lambda: create_session(shared)", "db, []"))
+    },
+    "an object whose default is another one of its class": (
+        f"{DATACLASSES}@dataclass\nclass Book:\n    size: int\n"
+        "    next: object = field(default_factory=lambda: Book(1) if log(1) else None)\n"
+        f"{TASK}        log(Book(1).size)\n"
+    ),
+    "an object of the task that makes its session later": (
+        "from sqlalchemy.orm import Session\nclass Hub:\n    def __init__(self):\n"
+        "        self.kept: Session | None = None\n    def load(self):\n        if self.kept is None:\n"
+        "            self.kept = create_session(create_engine(make_settings()))\n        return self.kept.scalar(1)\n"
+        f"{TASK}        Hub().load()\n"
+    ),
+    "an object of the module that gets the session of the task": (
+        "from sqlalchemy.orm import Session\nclass Hub:\n    session: Session\n    def use(self, session: Session):\n"
+        "        self.session = session\n    def load(self):\n        return self.session.scalar(1)\nkept = Hub()\n"
+        f"{TASK}        kept.use(db)\n        kept.load()\n"
+    ),
+    "an object of the module that makes a session for itself": (
+        "class Hub:\n    def __init__(self):\n        self.session = create_session(create_engine(make_settings()))\n"
+        "    def load(self):\n        with lock(1) as self.key:\n            return self.session.scalar(1)\n"
+        f"kept = Hub()\n{TASK}        kept.load()\n"
+    ),
     "an object that gets the session later": (
         "from sqlalchemy.orm import Session\nclass Loader:\n    session: Session\n    def load(self, n):\n"
         "        return self.session.get(int, n)\nclass Shelf:\n    loader: Loader\n"

@@ -30,7 +30,7 @@ from kwik_migrate.convert.roots import BACKGROUND_TASK, EXTERNAL_OVERRIDE, is_in
 from kwik_migrate.convert.runners import find_runner, values_behind
 from kwik_migrate.convert.scopes import LOCALS, Assigned, parameters_of
 from kwik_migrate.convert.symbols import FunctionInfo
-from kwik_migrate.convert.tasks import Surroundings, classify_tasks, find_tasks
+from kwik_migrate.convert.tasks import Surroundings, classify_tasks, default_factories, find_tasks
 from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, find_uses, given_to
 from kwik_migrate.convert.values import State
@@ -695,27 +695,34 @@ class Facts:
         Yield the places in a function that name an async engine or the like of a module, or an object with one.
 
         What a function gives under a cache is kept for all as well, as if it were in a variable. An attribute that a
-        class only declares is kept by each of its objects.
+        class only declares is kept by each of its objects. What makes the defaults of a new object is a part of the
+        function that makes it.
         """
-        symbols = self.symbols
-        for expression, name in self._names_in(info.node.body, info.scope):
+        symbols, scope = self.symbols, info.scope
+        code = [(one, name, scope, one) for one, name in self._names_in(info.node.body, scope)]
+        for call in symbols.raw_functions[scope].calls:
+            for factory, at in default_factories(call, scope, symbols):
+                code += [(one, name, at, call) for one, name in self._names_in(factory, at)]
+        for expression, name, at, place in code:
             function, bindings = symbols.functions.get(name), symbols.variable_bindings(name)
             if name.rpartition(".")[0] in symbols.classes:
                 bindings = [one for one in bindings if _has_value(one, symbols)]
             if bindings:
-                made = [(expression, info.scope)]
+                made = [(expression, at)]
             elif function is not None and not names.CACHES.isdisjoint(function.decorators):
                 made = [(node, function.scope) for node in symbols.raw_functions[function.scope].returned]
             else:
                 continue
             if self._is_made_with_async(made):
-                yield CallSite(info.module, *astuple(symbols.span_of(info.module, expression))), name
+                yield CallSite(info.module, *astuple(symbols.span_of(info.module, place))), name
 
     def _is_made_with_async(self, pending: list[tuple[libcst.BaseExpression, Scope]]) -> bool:
         """
         Tell whether one of some values is an async session, engine or the like in the converted project, or has one.
 
-        The value of a dataclass does not say what it got by position, so the calls that make an object are read too.
+        The value of a dataclass does not always say what it got by position, so the calls that make an object are read
+        too. An object that gives a session to another one counts, since the class of that one may be converted for the
+        objects of others.
         """
         symbols, seen = self.symbols, set()
         while pending:
@@ -727,11 +734,33 @@ class Facts:
                 continue
             seen.add(node)
             pending += values_behind(node, scope, symbols)
+            pending += self._kept_in(value.cls)
             if isinstance(node, libcst.Call):
                 pending += [(arg.value, scope) for arg in node.args]
+                for factory, at in default_factories(node, scope, symbols):
+                    is_lambda = isinstance(factory, libcst.Lambda)
+                    pending.append((factory.body if is_lambda else libcst.Call(factory), at))
                 made = symbols.definitions_behind(node.func, scope)
                 pending += [(one, function.scope) for function in made for one in function.returned]
         return False
+
+    def _kept_in(self, cls: str) -> Iterator[tuple[libcst.BaseExpression, Scope]]:
+        """
+        Yield what the methods of a class make for the attributes of an object, without what they are given.
+
+        A session or engine that ``__init__`` makes is left out: it stays sync.
+        """
+        symbols = self.symbols
+        written = (one for name in symbols.written_attributes(cls) for one, _ in symbols.attribute_bindings(cls, name))
+        for binding in written:
+            if not isinstance(binding, Assigned) or binding.value is None:
+                continue
+            made = [(binding.value, binding.scope)]
+            if isinstance(binding.value, libcst.Name):
+                made = [*values_behind(*made[0], symbols)]
+            for value, scope in made:
+                if not scope.name.endswith(".__init__") or symbols.origins.value(value, scope).cls is not None:
+                    yield value, scope
 
     # -- factories ---------------------------------------------------------------------------------------------
 

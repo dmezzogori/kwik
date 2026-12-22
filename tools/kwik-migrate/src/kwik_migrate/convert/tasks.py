@@ -18,6 +18,7 @@ import libcst.matchers as m
 from kwik_migrate.convert import names
 from kwik_migrate.convert.calls import CallEdge
 from kwik_migrate.convert.contexts import CALLBACK, consumer_of, is_run_in_thread
+from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.runners import settings_of, values_behind
 from kwik_migrate.convert.scopes import LOCALS
 from kwik_migrate.convert.task_shapes import BY_HAND, Plain, Problem, read_task, site_of, starts_loop
@@ -134,19 +135,60 @@ def runs_in_place(symbols: SymbolIndex, graph: CallGraph, tasks: Collection[str]
     """
     Yield the places where a function runs another one in its own thread, one that starts another not included.
 
-    Besides the calls, these are the functions that are given to what calls them, as in ``map(load, books)``, and the
-    tasks that are run without a worker: with ``task.apply()``, or by a signature that is called or applied.
+    Besides the calls, these are the functions that are given to what calls them, as in ``map(load, books)``, those that
+    make the defaults of a new object, and the tasks that are run without a worker: with ``task.apply()``, or by a
+    signature that is called or applied.
     """
     yield from (edge for edge in graph.edges if edge.kind != "thread")
     for reference in graph.references:
         if consumer_of(reference, symbols) == CALLBACK and not is_run_in_thread(reference, symbols):
             holder, module, span = reference.holder, reference.module, reference.span
             yield CallEdge(holder, reference.function, module, span, "unproven", reference.node, reference.within)
+    in_lambdas: dict[libcst.BaseExpression, list[str]] = {}
+    for edge in graph.edges:
+        for node in edge.within:
+            in_lambdas.setdefault(node, []).append(edge.callee)
     for site in graph.code.calls:
-        for name in _run_by(site.node.func, site.scope, symbols):
-            if name in tasks:
-                span = symbols.span_of(site.module, site.node)
-                yield CallEdge(site.caller, name, site.module, span, "call", site.node, site.within)
+        found = [name for name in _run_by(site.node.func, site.scope, symbols) if name in tasks]
+        for factory, scope in default_factories(site.node, site.scope, symbols):
+            found += in_lambdas.get(factory, ())
+            found += [info.name for info in symbols.functions_behind(factory, scope)]
+        for name in found:
+            span = symbols.span_of(site.module, site.node)
+            yield CallEdge(site.caller, name, site.module, span, "call", site.node, site.within)
+
+
+def default_factories(
+    call: libcst.Call, scope: Scope, symbols: SymbolIndex
+) -> Iterator[tuple[libcst.BaseExpression, Scope]]:
+    """
+    Yield what makes the defaults of an object that ``call`` makes: ``new`` of ``field(default_factory=new)``.
+
+    Each comes with the scope that evaluates it. A field that the call gives a value needs none, and a default may be an
+    object that has some itself.
+    """
+    pending, seen = [(call, scope)], set()
+    while pending:
+        call, scope = pending.pop()
+        cls = symbols.resolve(call.func, scope) or ""
+        fields = () if cls in seen else symbols.declared_fields(cls)
+        seen.add(cls)
+        named = _keywords_of(call)
+        count = sum(arg.keyword is None and not arg.star for arg in call.args)
+        for place, name in enumerate(fields):
+            binding, _ = symbols.attribute_bindings(cls, name)[0]
+            value = getattr(binding, "value", None)
+            factory = argument(value, None, "default_factory") if isinstance(value, libcst.Call) else None
+            if factory is None or name in named:
+                continue
+            if place >= count or not _keywords_of(value).isdisjoint({"init", "kw_only"}):
+                yield factory, binding.scope
+                inner = m.findall(factory, m.Call()) if isinstance(factory, libcst.Lambda) else [libcst.Call(factory)]
+                pending += [(one, binding.scope) for one in inner]
+
+
+def _keywords_of(call: libcst.Call) -> set[str]:
+    return {arg.keyword.value for arg in call.args if arg.keyword is not None}
 
 
 def _run_by(func: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> Iterator[str | None]:
