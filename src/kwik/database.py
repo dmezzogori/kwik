@@ -452,10 +452,10 @@ def after_commit[**P](
     A callback registered while the callbacks run waits for the next commit.
 
     A handler of a SQLAlchemy event can register callbacks too. What an ``after_commit`` handler registers when the
-    outermost transaction has committed runs with that commit; what an ``after_rollback`` handler registers waits for
-    the next commit. kwik's own handlers run before those of the application, except for a handler on the class
-    ``Session`` that was registered with ``insert=True``: what that one registers at a rollback is dropped with the
-    queue.
+    outermost transaction has committed runs with that commit; what an ``after_rollback`` or an
+    ``after_transaction_end`` handler registers when it has ended waits for the next commit. kwik's own handlers run
+    before those of the application, except for a handler on the class ``Session`` that was registered with
+    ``insert=True``: what that one registers at a rollback is dropped with the queue.
 
     Callbacks should close over plain data: ORM objects may be detached by then.
 

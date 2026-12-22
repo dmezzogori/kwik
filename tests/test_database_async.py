@@ -883,6 +883,20 @@ async def test_after_commit_handler_runs_in_a_session_scope(kwik_session: KwikAs
 
 
 @pytest.mark.parametrize("end", ["commit", ROLLBACK])
+async def test_handler_of_the_end_waits_for_the_next_commit(kwik_session: KwikAsyncSession, end: str) -> None:
+    """The commit or rollback is over when it registers its callback."""
+    calls: list[int] = []
+    await kwik_session.execute(select(1))
+
+    with _event_handler(kwik_session.sync_session, "after_transaction_end", calls):
+        await getattr(kwik_session, end)()
+    assert calls == []
+
+    await kwik_session.commit()
+    assert calls == [1]
+
+
+@pytest.mark.parametrize("end", ["commit", ROLLBACK])
 async def test_the_queue_is_kept_around_a_block(kwik_session: KwikAsyncSession, end: str) -> None:
     """A transaction in the block neither runs nor drops what was queued before; what is queued in it is lost."""
     ran: list[str] = []
