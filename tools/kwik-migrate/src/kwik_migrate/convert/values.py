@@ -106,9 +106,12 @@ class Value:
 
 
 NONE = Value(State.NONE, Holds.NONE)
+LITERAL_NONE = Value(State.NONE)
+"""The literal None: it is no session, and an object made with it holds none because of it."""
 PLAIN = Value(State.PLAIN)
 ASYNC = Value(State.ASYNC)
 SYNC = Value(State.SYNC, Holds.YES)
+UNPROVEN = Value(State.DOUBT)
 
 
 def _conditions(values: Iterable[Value]) -> frozenset[Need]:
@@ -117,9 +120,10 @@ def _conditions(values: Iterable[Value]) -> frozenset[Need]:
 
 def unite(values: Iterable[Value]) -> Value:
     """Return what is known of a value that is one of ``values``."""
+    values = set(values)
     known = {value for value in values if value.state != State.NONE}
     if not known:
-        return NONE
+        return LITERAL_NONE if values and all(value.holds == Holds.NO for value in values) else NONE
     if len(known) == 1:
         return known.pop()
     states = {value.state for value in known}
@@ -130,6 +134,14 @@ def unite(values: Iterable[Value]) -> Value:
         given = tuple((name, unite(dict(value.given or ())[name] for value in known)) for name in _names(first))
     cls = None if given is None else first.cls
     return Value(state, max(value.holds for value in known), _conditions(known), cls, given)
+
+
+def rise(values: Iterable[Value]) -> Value:
+    """Return the least value above ``values``: the answers to one question while more of its sources are found."""
+    values = list(values)
+    if all(value.state == State.NONE for value in values):
+        return max(values, key=lambda value: value.holds)
+    return unite(values)
 
 
 def _names(value: Value) -> list[str]:

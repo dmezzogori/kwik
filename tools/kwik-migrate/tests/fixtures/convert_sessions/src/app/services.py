@@ -52,6 +52,9 @@ class Job:
     def __init__(self, session: Session):
         self.session = session
 
+    def close(self):
+        self.session.close()
+
 
 class ArchiveJob(Job):
     def __init__(self):
@@ -67,6 +70,23 @@ class ImportJob(Job):
 
     def run(self, stmt):
         self.session.execute(stmt)
+
+
+class Report:
+    session: Session
+
+    def rows(self, stmt):
+        return self.session.execute(stmt)
+
+
+class LoanReport(Report):
+    def __init__(self):
+        self.session = create_session(db.engine)
+
+
+class Counter[Ctx: Context]:
+    def count(self, stmt, context: Ctx):
+        return context.session.scalar(stmt)
 
 
 def get_repository(session: Session = Depends(db.get_db)) -> BookRepository:

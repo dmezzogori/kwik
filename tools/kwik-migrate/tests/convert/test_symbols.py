@@ -1119,12 +1119,6 @@ TEST = "def test_f(session):\n    found = session.get(1)\n"
             "tests/conftest.py": f"{MOCKED}@pytest.fixture\ndef session():\n    return MagicMock()\n",
             "tests/test_m.py": TEST,
         },
-        {
-            "tests/test_m.py": (
-                f"{MOCKED}class TestApi:\n    @pytest.fixture\n    def session(self):\n"
-                f"        return MagicMock()\n{TEST}"
-            )
-        },
         {"tests/conftest.py": f"{MOCKED}session = pytest.fixture(MagicMock)\n", "tests/test_m.py": TEST},
         {
             "tests/conftest.py": f"{MOCKED}session = pytest.fixture(scope='session')(MagicMock)\n",
@@ -1138,7 +1132,7 @@ TEST = "def test_f(session):\n    found = session.get(1)\n"
     ],
 )
 def test_a_project_fixture_hides_the_kwik_fixture_type(tmp_path: Path, files: dict[str, str]) -> None:
-    """When the project defines a fixture of the name, which one a test gets is decided later: the type is unknown."""
+    """When a fixture of the project fills the parameter, its type is what that fixture gives: here, unknown."""
     s = project(tmp_path, files)
     (session,) = s.functions["tests.test_m.test_f"].parameters
     assert (session.type, session.fixture) == (None, "session")

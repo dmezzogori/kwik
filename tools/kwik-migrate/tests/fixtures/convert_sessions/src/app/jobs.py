@@ -2,7 +2,7 @@ import asyncio
 
 from kwik.database import create_session, session_scope
 
-from app.db import engine, get_db, new_session, unit_of_work
+from app.db import engine, get_db, new_session, reports, unit_of_work
 from app.services import ArchiveJob, Catalogue, ImportJob
 
 
@@ -28,3 +28,10 @@ def once(stmt):
     Catalogue().session.execute(stmt)
     ImportJob().run(stmt)
     ArchiveJob().session.execute(stmt)
+    ArchiveJob().close()
+
+
+async def report(stmt):
+    async with reports.connect() as connection:
+        await connection.execute(stmt)
+    await reports.dispose()

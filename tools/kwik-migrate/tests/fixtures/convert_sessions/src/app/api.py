@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import Depends
@@ -6,7 +7,7 @@ from kwik.routers import AuthenticatedRouter
 from sqlalchemy.orm import Session
 
 from app import db
-from app.db import get_archive, get_db
+from app.db import get_archive, get_archive_by_provider, get_db
 from app.models import Book, User
 from app.services import BookRepository, LoanService, get_context, get_repository
 
@@ -17,6 +18,12 @@ ArchiveSession = Annotated[Session, Depends(get_archive)]
 
 def load_user(session: DbSession):
     return session.get(User, 1)
+
+
+@dataclass
+class Sessions:
+    main: DbSession
+    archive: ArchiveSession
 
 
 @router.get("/")
@@ -59,3 +66,14 @@ def lend(book, session: DbSession, user: Annotated[User, Depends(load_user)]):
     service = LoanService(session, user)
     service.lend(book)
     service._session.commit()
+
+
+@router.get("/provided")
+def list_provided(stmt, session: Session = Depends(get_archive_by_provider)):
+    return session.scalars(stmt).all()
+
+
+@router.post("/copy")
+def copy(stmt, sessions: Annotated[Sessions, Depends()]):
+    sessions.main.execute(stmt)
+    sessions.archive.execute(stmt)

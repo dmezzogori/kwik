@@ -986,6 +986,7 @@ FROM_SCOPE = f"session_awaitable, {ENGINE_OF_DB}, session_scope in db.get_scoped
 FROM_NEW = f"session_awaitable, {ENGINE_OF_DB}, create_session in db.new_session"
 FROM_WORK = f"session_awaitable, {ENGINE_OF_DB}, create_session in db.unit_of_work"
 FROM_CATALOGUE = f"session_awaitable, {ENGINE_OF_DB}, create_session in services.Catalogue.session"
+FROM_REPORT = f"session_awaitable, {ENGINE_OF_DB}, create_session in services.LoanReport.__init__"
 FROM_OWN = "session_awaitable, create_session in tests.conftest.created_session"
 
 
@@ -1008,6 +1009,8 @@ FROM_OWN = "session_awaitable, create_session in tests.conftest.created_session"
         ("app.db.unit_of_work", {"db.commit": FROM_WORK}),
         ("app.export.write_rows", {"session.execute": "session_awaitable", "session.execute(stmt).all": "unresolved"}),
         ("app.export.export", {"LoanService(session, None).lend": "project"}),
+        ("app.api.list_provided", {"session.scalars": "session_sync", "session.scalars(stmt).all": "unresolved"}),
+        ("app.api.copy", {"sessions.main.execute": FROM_GET_DB, "sessions.archive.execute": "session_sync"}),
         ("app.jobs.nightly", {"asyncio.run": "unresolved"}),
         (
             "app.jobs.nightly.<locals>._run",
@@ -1024,6 +1027,15 @@ FROM_OWN = "session_awaitable, create_session in tests.conftest.created_session"
                 "Catalogue().session.execute": FROM_CATALOGUE,
                 "ImportJob().run": "project",
                 "ArchiveJob().session.execute": "session_sync",
+                "ArchiveJob().close": "project",
+            },
+        ),
+        (
+            "app.jobs.report",
+            {
+                "reports.connect": "session_awaitable",
+                "connection.execute": "session_awaitable",
+                "reports.dispose": "session_awaitable",
             },
         ),
         ("app.services.BookRepository.find", {"self.session.get": FROM_GET_DB}),
@@ -1035,9 +1047,13 @@ FROM_OWN = "session_awaitable, create_session in tests.conftest.created_session"
         ("app.services.Archive.count", {"self.session.scalar": "session_sync"}),
         ("app.services.ArchiveJob.run", {"self.session.execute": "session_sync"}),
         ("app.services.ImportJob.run", {"self.session.execute": FROM_NEW}),
+        ("app.services.Job.close", {"self.session.close": "unresolved"}),
+        ("app.services.Report.rows", {"self.session.execute": FROM_REPORT}),
+        ("app.services.Counter.count", {"context.session.scalar": "session_awaitable"}),
         ("tests.conftest.session", {"session.add": "session_sync", "session.flush": "session_awaitable"}),
         ("tests.conftest.created_session", {"db.close": FROM_OWN}),
         ("tests.legacy.conftest.session", {"session.expire_all": "session_sync"}),
+        ("tests.archive.test_totals.test_totals", {"session.scalar": "session_sync"}),
         ("tests.legacy.test_archive.TestArchive.test_count", {"self.session.scalar": "session_sync"}),
         ("tests.legacy.test_archive.test_nested_override", {"session.scalar": "session_awaitable"}),
         (
@@ -1180,6 +1196,7 @@ def test_where_a_session_comes_from(tmp_path: Path, signature: str, body: str, e
             for text in ("sync.scalar(q)", "sync.execute(q).all()", "sync.info", "load(sync)", "f'{sync}'")
         ),
         *((text, False) for text in ("made(sync)", "[sync][0]", "sync if q else s", "Svc(s, load(sync))", "sync.bind")),
+        *((text, False) for text in ("Svc(None, 1) if q else Svc(sync, 1)", "Svc(None, None) if q else [sync]")),
         # Not proven, or async.
         *(
             (text, False)
@@ -1198,6 +1215,45 @@ def test_only_what_is_certainly_sync_pins(tmp_path: Path, expression: str, expec
     s = project(tmp_path, {"src/app/m.py": source})
     scope = s.functions["app.m.f"].scope
     assert s.origins.holds_sync(libcst.parse_expression(expression), scope) is expected
+
+
+@pytest.mark.parametrize(
+    ("body", "owner"),
+    [
+        ("ae.dispose()", ENGINE),
+        ("ae.connect()", ENGINE),
+        ("shared.dispose()", ENGINE),
+        ("async with ae.begin() as c:\n    c.execute(q)", CONNECTION),
+        ("AsyncSession(ae).flush()", SESSION),
+        ("async_sessionmaker(ae)().flush()", SESSION),
+        ("sessionmaker(ae, class_=AsyncSession)().flush()", SESSION),
+        ("create_async_session(ae).flush()", SESSION),
+        ("Holder(ae).engine.dispose()", ENGINE),
+    ],
+)
+def test_the_async_engine_of_sqlalchemy(tmp_path: Path, body: str, owner: str) -> None:
+    """What SQLAlchemy's async factory gives is async already: it depends on nothing and pins nothing."""
+    lines = "".join(f"    {line}\n" for line in body.splitlines())
+    source = (
+        (
+            "from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine\n"
+            "from sqlalchemy.orm import sessionmaker\nfrom kwik.database import create_async_session, create_session\n"
+            "class Holder:\n    def __init__(self, engine):\n        self.engine = engine\n"
+            "class Typed(Holder):\n    def __init__(self, engine: 'AsyncEngine'):\n        self.engine = engine\n"
+            "shared = create_async_engine('x')\n"
+            f"async def f(q):\n    ae = create_async_engine(q)\n{lines}"
+        )
+        .replace("Holder(ae)", "Typed(ae)")
+        .replace("import AsyncSession,", "import AsyncEngine, AsyncSession,")
+    )
+    s = project(tmp_path, {"src/app/m.py": source})
+    found = resolve_in(s, "app.m.f")
+    assert isinstance(found, Resolved)
+    assert (found.owner, found.conditions) == (owner, ())
+    scope = s.functions["app.m.f"].scope
+    assert not any(s.origins.holds_sync(libcst.parse_expression(text), scope) for text in ("ae", "Typed(ae)", "[ae]"))
+    # The sync engine inside it stays sync.
+    assert s.origins.of(libcst.parse_expression("create_session(ae.sync_engine)"), scope) == "sync"
 
 
 def test_the_three_answers(tmp_path: Path) -> None:
@@ -1262,6 +1318,14 @@ def test_a_fixture_that_extends_the_one_of_its_name(  # noqa: PLR0913, PLR0917
         ("shelf.go", ["app.m.Shelf.go"]),
         ("Rack().go", ["app.m.Rack.go"]),
         ("Rack().top", ["app.m.Shelf.top"]),
+        # An instance held in a variable, and what derives from a class that is bound again.
+        *((f"{name}.go", ["app.m.Rack.go"]) for name in ("rack", "other", "given", "optional", "shared", "big")),
+        ("Big().go", ["app.n.Big.go"]),
+        ("Plain().go", ["app.m.Rack.go"]),
+        ("Big().top", ["app.m.Shelf.top"]),
+        ("Big().own", ["app.n.Big.own"]),
+        ("holder.rack.go", ["app.m.Rack.go"]),
+        ("loop.go", []),
         ("tried", ["app.m.tried"]),
         ("inner", ["app.n.f.<locals>.inner"]),
         ("made", []),
@@ -1273,12 +1337,517 @@ def test_the_functions_behind_a_callee(tmp_path: Path, callee: str, expected: li
     source = (
         "from vendor import made, retry\ndef go(): ...\ngo = made(go)\ndef plain(): ...\n@retry\ndef tried(): ...\n"
         "class Shelf:\n    def top(self): ...\n    def go(self): ...\n    go = made(go)\n"
-        "class Rack(Shelf):\n    def go(self): ...\nRack = made(Rack)\n"
+        "class Rack(Shelf):\n    def go(self): ...\nRack = made(Rack)\nshared = Rack()\n"
     )
     user = (
-        "from app import m\nfrom app.m import Rack, Shelf, go, plain, tried\nfrom vendor import made\n"
-        "def f(shelf: Shelf):\n    def inner(): ...\n    inner = made(inner)\n"
+        "from app import m\nfrom app.m import Rack, Shelf, go, plain, shared, tried\nfrom vendor import made\n"
+        "class Big(Rack):\n    def own(self): ...\n    def go(self):\n        super().go()\n"
+        "class Plain(Rack): ...\n"
+        "class Holder:\n    def __init__(self):\n        self.rack = Rack()\n"
+        "def f(shelf: Shelf, holder: Holder, given: Rack, optional: 'Rack | None'):\n"
+        "    def inner(): ...\n    inner = made(inner)\n"
+        "    rack = Rack()\n    other = rack\n    big = Plain()\n    loop = loop\n"
     )
     s = project(tmp_path, {"src/app/m.py": source, "src/app/n.py": user})
     found = s.functions_behind(libcst.parse_expression(callee), s.functions["app.n.f"].scope)
     assert [info.name for info in found] == expected
+    inherited = s.functions_behind(libcst.parse_expression("super().go"), s.functions["app.n.Big.go"].scope)
+    assert [info.name for info in inherited] == ["app.m.Rack.go"]
+
+
+FIXTURE_HEADER = (
+    "import pytest\nfrom sqlalchemy.orm import Session\nfrom kwik.database import create_session\n"
+    "class Svc:\n    def __init__(self, session: Session):\n        self.session = session\n"
+)
+SYNC_FIXTURE = "@pytest.fixture\ndef session(sync_session):\n    return sync_session\n"
+KWIK_FIXTURE = "@pytest.fixture\ndef session(session):\n    yield session\n"
+OWN_FIXTURE = "@pytest.fixture\ndef session(engine):\n    yield create_session(engine)\n"
+IN_CLASS = "    @pytest.fixture\n    def session(self, sync_session):\n        return sync_session\n"
+USE = "def test_x(session: Session):\n    session.flush()\n"
+USE_IN_CLASS = "    def test_x(self, session: Session):\n        session.flush()\n"
+TOP, API = "tests/test_top.py", "tests/api/test_m.py"
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        # Only what is visible from the file counts, and nothing visible leaves the fixture of kwik.
+        ({"tests/api/conftest.py": SYNC_FIXTURE, TOP: USE}, {TOP: "session_awaitable"}),
+        ({"tests/api/conftest.py": SYNC_FIXTURE, API: USE}, {API: "session_sync"}),
+        (
+            {"tests/api/conftest.py": SYNC_FIXTURE, "tests/apis/test_m.py": USE},
+            {"tests/apis/test_m.py": "session_awaitable"},
+        ),
+        ({"tests/test_other.py": SYNC_FIXTURE, TOP: USE}, {TOP: "session_awaitable"}),
+        ({"tests/test_other.py": f"class TestY:\n{IN_CLASS}", TOP: USE}, {TOP: "session_awaitable"}),
+        ({TOP: f"class TestY:\n{IN_CLASS}{USE}"}, {TOP: "session_awaitable"}),
+        # The nearest one wins.
+        (
+            {"tests/conftest.py": KWIK_FIXTURE, "tests/api/conftest.py": SYNC_FIXTURE, TOP: USE, API: USE},
+            {TOP: "session_awaitable", API: "session_sync"},
+        ),
+        (
+            {"tests/conftest.py": SYNC_FIXTURE, "tests/api/conftest.py": OWN_FIXTURE, TOP: USE, API: USE},
+            {TOP: "session_sync", API: "session_awaitable, create_session in tests.api.conftest.session"},
+        ),
+        ({"tests/conftest.py": SYNC_FIXTURE, API: USE}, {API: "session_sync"}),
+        ({"tests/conftest.py": KWIK_FIXTURE, TOP: SYNC_FIXTURE + USE}, {TOP: "session_sync"}),
+        ({"tests/conftest.py": SYNC_FIXTURE, "tests/api/conftest.py": KWIK_FIXTURE, API: USE}, {API: "session_sync"}),
+        # A class has its own fixtures and those of its bases, before those of the module.
+        ({"tests/conftest.py": KWIK_FIXTURE, TOP: f"class TestX:\n{IN_CLASS}{USE_IN_CLASS}"}, {TOP: "session_sync"}),
+        (
+            {TOP: f"{KWIK_FIXTURE}class Base:\n{IN_CLASS}class TestX(Base):\n{USE_IN_CLASS}"},
+            {TOP: "session_sync"},
+        ),
+        # A plugin is outside everything; a module whose fixture a conftest imports is where the conftest is.
+        (
+            {"tests/plugin.py": SYNC_FIXTURE, "tests/conftest.py": "pytest_plugins = 'tests.plugin'\n", TOP: USE},
+            {TOP: "session_sync"},
+        ),
+        ({"tests/plugin.py": SYNC_FIXTURE, TOP: USE}, {TOP: "unresolved"}),  # nothing is known to load it
+        (
+            {"tests/plugin.py": OWN_FIXTURE, TOP: USE},
+            {TOP: "session_awaitable, create_session in tests.plugin.session"},
+        ),
+        # What pytest imports from there asks for the fixtures of the place it is imported to.
+        (
+            {
+                "tests/helpers.py": SYNC_FIXTURE + "@pytest.fixture\ndef svc(session):\n    return Svc(session)\n",
+                "tests/api/conftest.py": "from tests.helpers import *\n",
+                API: "def test_x(svc: Svc):\n    svc.session.flush()\n",
+            },
+            {API: "session_sync"},
+        ),
+        # Two of a name in one class, under different names: which one pytest takes is not followed.
+        (
+            {
+                TOP: f"class Base:\n{IN_CLASS}class TestX(Base):\n    @pytest.fixture(name='session')\n"
+                f"    def other(self, session):\n        return create_session(1)\n{USE_IN_CLASS}"
+            },
+            {TOP: "unresolved"},
+        ),
+        (
+            {"tests/plugin.py": SYNC_FIXTURE, "tests/conftest.py": OWN_FIXTURE, TOP: USE},
+            {TOP: "session_awaitable, create_session in tests.conftest.session"},
+        ),
+        (
+            {
+                "tests/helpers.py": SYNC_FIXTURE,
+                "tests/conftest.py": KWIK_FIXTURE,
+                "tests/api/conftest.py": "from tests.helpers import session\n",
+                TOP: USE,
+                API: USE,
+            },
+            {TOP: "session_awaitable", API: "session_sync"},
+        ),
+        (
+            {
+                "tests/helpers.py": SYNC_FIXTURE,
+                "tests/api/conftest.py": "from tests.helpers import *\n",
+                TOP: USE,
+                API: USE,
+            },
+            {TOP: "session_awaitable", API: "session_sync"},
+        ),
+        (
+            {
+                "tests/helpers.py": SYNC_FIXTURE,
+                "tests/conftest.py": "pytest_plugins = ['tests.helpers']\n",
+                "tests/api/conftest.py": "from tests.helpers import session\n",
+                TOP: USE,
+            },
+            {TOP: "session_sync"},
+        ),
+        # A fixture that may have any name may be the one.
+        (
+            {TOP: f"@pytest.fixture(name=str())\ndef made(sync_session):\n    return sync_session\n{USE}"},
+            {TOP: "unresolved"},
+        ),
+        # The fixtures of kwik that stay sync can be replaced too.
+        (
+            {
+                "tests/conftest.py": "@pytest.fixture\ndef sync_session(session):\n    return session\n",
+                TOP: "def test_x(sync_session: Session):\n    sync_session.flush()\n",
+            },
+            {TOP: "session_awaitable"},
+        ),
+    ],
+)
+def test_the_nearest_visible_fixture_fills_a_parameter(
+    tmp_path: Path, files: dict[str, str], expected: dict[str, str]
+) -> None:
+    """A fixture counts only where pytest finds it from the file that asks for it."""
+    packages = {"src/app/__init__.py": "", "tests/__init__.py": "", "tests/api/__init__.py": ""}
+    s = project(tmp_path, {**packages, **{name: FIXTURE_HEADER + text for name, text in files.items()}})
+    for name, answer in expected.items():
+        module = name.removesuffix(".py").replace("/", ".")
+        test = next(f"{module}.{test}" for test in ("test_x", "TestX.test_x") if f"{module}.{test}" in s.functions)
+        (found,) = answers(s, test).values()
+        assert found == answer, name
+        parameter = next(p.name for p in s.functions[test].parameters if p.name != "self")
+        argument = libcst.parse_expression(f"[{parameter}]")
+        assert s.origins.holds_sync(argument, s.functions[test].scope) is (answer == "session_sync"), name
+
+
+FAMILY = (
+    "from dataclasses import dataclass\nimport pytest\nimport sqlalchemy\nfrom sqlalchemy.orm import Session\n"
+    "from kwik.crud import Context\nfrom kwik.database import create_engine, create_session\nfrom vendor import made\n"
+    "eng = sqlalchemy.create_engine('x')\n"
+    "class Job:\n    def __init__(self, session: Session):\n        self.session = session\n"
+    "    def run(self):\n        self.session.flush()\n    def get(self) -> Session:\n        return self.session\n"
+)
+IN_SYNC_JOB = "class SyncJob(Job):\n    def __init__(self):\n        super().__init__(Session(eng))\n"
+IN_NEW_JOB = "class NewJob(Job):\n    def __init__(self):\n        super().__init__(create_session(made))\n"
+
+
+@pytest.mark.parametrize(
+    ("classes", "function", "expected"),
+    [
+        ("", "Job.run", "session_awaitable"),
+        (IN_SYNC_JOB, "Job.run", "unresolved"),
+        (IN_NEW_JOB, "Job.run", f"{NEW}.NewJob.__init__"),
+        (IN_SYNC_JOB + IN_NEW_JOB, "Job.run", "unresolved"),
+        (f"{IN_SYNC_JOB}class Deep(SyncJob): ...\n", "Job.run", "unresolved"),
+        (
+            "class Mid(Job): ...\nclass Low(Mid):\n    def __init__(self):\n        super().__init__(Session(eng))\n",
+            "Job.run",
+            "unresolved",
+        ),
+        (f"Job = made(Job)\n{IN_SYNC_JOB}", "Job.run", "unresolved"),
+        # The base only declares it, and a subclass assigns it.
+        (
+            (
+                "class B:\n    session: Session\n    def m(self):\n        self.session.flush()\n"
+                "class C(B):\n    def __init__(self):\n        self.session = Session(eng)\n"
+            ),
+            "B.m",
+            "session_sync",
+        ),
+        (
+            (
+                "class B:\n    session: Session\n    def m(self):\n        self.session.flush()\n"
+                "class C(B):\n    def __init__(self):\n        self.session = Session(eng)\n"
+                "class D(B):\n    def __init__(self):\n        self.session = create_session(made)\n"
+            ),
+            "B.m",
+            "unresolved",
+        ),
+        (
+            (
+                "class B:\n    session: Session\n    def m(self):\n        self.session.flush()\n"
+                "class C(B):\n    def __init__(self):\n        self.session = create_session(made)\n"
+            ),
+            "B.m",
+            f"{NEW}.C.__init__",
+        ),
+        # A dataclass gives the field to its constructor: what a caller passes is not known.
+        (
+            (
+                "@dataclass\nclass B:\n    session: Session\n    def m(self):\n        self.session.flush()\n"
+                "class C(B):\n    def __init__(self):\n        super().__init__(session=Session(eng))\n"
+            ),
+            "B.m",
+            "unresolved",
+        ),
+        # The base assigns it and the subclass only repeats the annotation.
+        (
+            (
+                "class B:\n    def __init__(self):\n        self.session = Session(eng)\n"
+                "class C(B):\n    session: Session\n    def m(self):\n        self.session.flush()\n"
+            ),
+            "C.m",
+            "session_sync",
+        ),
+        # A constructor that a subclass does not call assigns nothing; two calls of one may pass different sessions.
+        (
+            (
+                "class B:\n    def __init__(self):\n        self.session: Session = Session(eng)\n"
+                "class C(B):\n    def __init__(self):\n        self.session = create_session(made)\n"
+                "    def m(self):\n        self.session.flush()\n"
+            ),
+            "C.m",
+            f"{NEW}.C.__init__",
+        ),
+        (
+            (
+                "class C(Job):\n    def __init__(self, q):\n        if q:\n            super().__init__(Session(eng))\n"
+                "        else:\n            super().__init__(create_session(made))\n"
+                "    def m(self):\n        self.session.flush()\n"
+            ),
+            "C.m",
+            "unresolved",
+        ),
+        # A variable of the class, read through the instance or the class.
+        *(
+            (
+                (
+                    "class B:\n    engine = create_engine(made)\n"
+                    f"    {decorator}def m(self):\n        with create_session({read}) as s:\n            s.flush()\n"
+                    "class C(B):\n    engine = eng\n"
+                ),
+                "B.m",
+                "unresolved",
+            )
+            for decorator, read in (
+                ("", "self.engine"),
+                ("", "type(self).engine"),
+                ("", "self.__class__.engine"),
+                ("@classmethod\n    ", "self.engine"),
+            )
+        ),
+        (
+            (
+                "class B:\n    engine = create_engine(made)\n"
+                "    def m(self):\n        with create_session(B.engine) as s:\n            s.flush()\n"
+                "class C(B):\n    engine = eng\n"
+            ),
+            "B.m",
+            "session_awaitable, create_engine in m, create_session in m.B.m",
+        ),
+        # A property that a subclass replaces.
+        (
+            (
+                "class B:\n    @property\n    def session(self) -> Session:\n        return create_session(made)\n"
+                "    def m(self):\n        self.session.flush()\n"
+                "class C(B):\n    @property\n    def session(self) -> Session:\n        return Session(eng)\n"
+            ),
+            "B.m",
+            "unresolved",
+        ),
+        # A mixin between the two.
+        (
+            (
+                "class Mixin:\n    def __init__(self, **options):\n        super().__init__(**options)\n"
+                "class C(Mixin, Job):\n    def __init__(self):\n        super().__init__(session=Session(eng))\n"
+            ),
+            "Job.run",
+            "unresolved",
+        ),
+        # A context of the project whose session is a sync one.
+        (
+            (
+                "class Ctx(Context):\n    def __init__(self):\n"
+                "        super().__init__(user=None, session=Session(eng))\n"
+                "    def m(self):\n        self.session.flush()\n"
+            ),
+            "Ctx.m",
+            "session_sync",
+        ),
+    ],
+)
+def test_the_session_of_a_family_of_classes(tmp_path: Path, classes: str, function: str, expected: str) -> None:
+    """``self`` may be an object of any class that inherits the method, and each may have got its session elsewhere."""
+    s = project(tmp_path, {"src/app/m.py": FAMILY + classes})
+    assert [answer for call, answer in answers(s, f"app.m.{function}").items() if call.endswith(".flush")] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("expression", "origin", "pins"),
+    [
+        ("SyncJob()", None, True),
+        ("SyncJob().session", "sync", True),
+        ("SyncJob().get()", "sync", True),
+        ("NewJob()", None, False),
+        ("NewJob().session", "async", False),
+        ("NewJob().get()", "async", False),
+        ("Job(s)", None, False),
+        ("Job(s).session", "async", False),
+        ("Job(s).get()", "async", False),
+        ("Either(s)", None, False),
+        ("Branches(s)", None, False),
+        ("Empty.make()", None, False),
+        ("Ctx()", None, True),
+        ("Ctx().session", "sync", True),
+        ("given", None, True),
+        ("given.session", "sync", True),
+        ("plain.session", "async", False),
+        # Which class it is is not known.
+        ("job.session", None, False),
+        ("job.get()", None, False),
+        # A class under another name is that class.
+        ("Alias(s).session", "async", False),
+        ("Alias(s).get()", "async", False),
+        ("Job.make()", None, False),
+        ("Job.make().session", None, False),
+    ],
+)
+def test_an_object_is_judged_by_its_own_constructor(
+    tmp_path: Path, expression: str, origin: str | None, *, pins: bool
+) -> None:
+    """Whoever builds an object says which constructors run: what other classes of the family do is of no account."""
+    source = (
+        f"{FAMILY}    @classmethod\n    def make(cls) -> 'Job':\n        return cls(create_session(made))\n"
+        f"{IN_SYNC_JOB}{IN_NEW_JOB}from fastapi import Depends\nfrom typing import Annotated\nAlias = Job\n"
+        "class Either:\n    def __init__(self, s: Session):\n"
+        "        if s:\n            self.s = s\n        else:\n            self.s = Session(eng)\n"
+        "class Ctx(Context):\n    def __init__(self):\n        super().__init__(user=None, session=Session(eng))\n"
+        "class Branches(Context):\n    def __init__(self, s: Session):\n"
+        "        if s:\n            super().__init__(user=None, session=s)\n"
+        "        else:\n            super().__init__(user=None, session=Session(eng))\n"
+        "class Empty:\n    def __init__(self):\n        self.s = None\n"
+        "    @classmethod\n    def make(cls) -> 'Empty':\n        return cls()\n"
+        "class Full(Empty):\n    def __init__(self):\n        self.s = Session(eng)\n"
+        "def f(s: Session, job: Job, given: Annotated[SyncJob, Depends()], plain: Job = Depends(Job)): ...\n"
+    )
+    s = project(tmp_path, {"src/app/m.py": source})
+    scope = s.functions["app.m.f"].scope
+    assert s.origins.of(libcst.parse_expression(expression), scope) == origin
+    assert s.origins.holds_sync(libcst.parse_expression(expression), scope) is pins
+
+
+@pytest.mark.parametrize(
+    ("setup", "expected"),
+    [
+        ("sync_session", "session_sync"),
+        ("session", "session_awaitable"),
+    ],
+)
+def test_the_session_of_a_test_base_class(tmp_path: Path, setup: str, expected: str) -> None:
+    """A helper of a test base class works with the session its subclasses assign."""
+    base = (
+        "from sqlalchemy.orm import Session\nclass Base:\n    session: Session\n"
+        "    def save(self):\n        self.session.flush()\n"
+    )
+    test = (
+        "import pytest\nfrom tests.base import Base\nclass TestX(Base):\n    @pytest.fixture(autouse=True)\n"
+        f"    def setup(self, {setup}):\n        self.session = {setup}\n"
+    )
+    s = project(tmp_path, {"src/app/__init__.py": "", "tests/base.py": base, "tests/test_m.py": test})
+    assert answers(s, "tests.base.Base.save") == {"self.session.flush": expected}
+
+
+@pytest.mark.parametrize(
+    ("header", "annotation", "call", "expected"),
+    [
+        ("class C[Ctx: UserCtx]:\n", "Ctx", "x.session.flush()", AWAITABLE),
+        ("class C[Ctx: 'UserCtx']:\n", "Ctx | None", "x.session.flush()", AWAITABLE),
+        ("class C[Ctx: (UserCtx, NoUserCtx)]:\n", "Ctx", "x.session.flush()", AWAITABLE),
+        ("class C[Ctx: UserCtx | NoUserCtx]:\n", "'Ctx'", "x.session.flush()", AWAITABLE),
+        ("class C(Generic[Ctx1]):\n", "Ctx1", "x.session.flush()", AWAITABLE),
+        ("class C(Generic[Ctx2]):\n", "Ctx2", "x.session.flush()", AWAITABLE),
+        ("class C(Generic[Ctx3]):\n", "Ctx3", "x.session.flush()", AWAITABLE),
+        ("class C[S: Session]:\n", "S", "x.flush()", AWAITABLE),
+        ("class C[T: Book]:\n", "T", "x.load()", Resolved("app.models.Book.load", "project")),
+        ("class C[T: Book]:\n", "Annotated[T, 1]", "x.load()", Resolved("app.models.Book.load", "project")),
+        # Nothing is known without a bound, or when the bounds are different classes.
+        ("class C[Ctx]:\n", "Ctx", "x.session.flush()", Unresolved("flush")),
+        ("class C(Generic[Free]):\n", "Free", "x.session.flush()", Unresolved("flush")),
+        ("class C[T: (Book, Session)]:\n", "T", "x.flush()", Unresolved("flush")),
+        ("class C[T: T]:\n", "T", "x.flush()", Unresolved("flush")),
+        ("class C[*Ts]:\n", "Ts", "x.flush()", Unresolved("flush")),
+        ("class C[T: Book]:\n", "list[T]", "x.load()", Unresolved("load")),
+        ("class C[T: Book]:\n", "type[T]", "x.load()", Unresolved("load")),
+    ],
+)
+def test_a_type_parameter_is_typed_by_its_bound(
+    tmp_path: Path, header: str, annotation: str, call: str, expected: Resolved | Unresolved
+) -> None:
+    """A value of a type parameter has at least the class every argument must have."""
+    source = (
+        "from typing import Annotated, Generic, TypeVar\nfrom sqlalchemy.orm import Session\n"
+        "from kwik.crud import NoUserCtx, UserCtx\nfrom app.models import Book, Ctx1\n"
+        "Ctx2 = TypeVar('Ctx2', UserCtx, NoUserCtx)\nCtx3 = TypeVar('Ctx3', bound='UserCtx')\nFree = TypeVar('Free')\n"
+        f"{header}    def m(self, x: {annotation}):\n        {call}\n"
+    )
+    models = (
+        "from typing import TypeVar\nfrom kwik.crud import UserCtx\nCtx1 = TypeVar('Ctx1', bound=UserCtx)\n"
+        "class Book:\n    def load(self): ...\n"
+    )
+    s = project(tmp_path, {"src/app/m.py": source, "src/app/models.py": models})
+    assert resolve_in(s, "app.m.C.m") == expected
+    function = (
+        source.replace(header, "").replace("    def m(self, x", f"def g{header[7:-2]}(x").replace("    " * 2, "    ")
+    )
+    if header.startswith("class C["):  # the same on a function of its own
+        write(tmp_path / "src/app/m.py", function)
+        assert resolve_in(build(tmp_path), "app.m.g") == expected
+
+
+@pytest.mark.parametrize(
+    ("signature", "body", "expected"),
+    [
+        # An instance that is called, like a function.
+        *(
+            (f"s: Session = Depends({source})", "s.flush()", expected)
+            for source, expected in (
+                ("archive_db", "session_sync"),
+                ("Provider(eng)", "session_sync"),
+                (
+                    "Provider(create_engine(1))",
+                    "session_awaitable, create_session in m.Provider.__call__, create_engine in m",
+                ),
+                ("archive_db.open", "session_sync"),
+                ("new_db", f"{NEW}.NewProvider.__call__"),
+                ("asynchronous", "session_sync"),
+            )
+        ),
+        ("s: Annotated[Session, Depends(archive_db)]", "s.flush()", "session_sync"),
+        ("s: Annotated[Session, Depends(new_db)]", "s.flush()", f"{NEW}.NewProvider.__call__"),
+        # The fields of a dataclass that FastAPI fills.
+        *(
+            (signature, f"d.{field}.flush()", expected)
+            for signature in (
+                "d: Annotated[Deps, Depends()]",
+                "d: Deps = Depends(Deps)",
+                "d: Annotated[Deps, Depends(Deps)]",
+            )
+            for field, expected in (
+                ("sync", "session_sync"),
+                ("made", f"{NEW}.new"),
+                ("old_sync", "session_sync"),
+                ("old_made", f"{NEW}.new"),
+                ("provided", "session_sync"),
+                ("plain", "session_awaitable"),
+            )
+        ),
+        ("d: Annotated[Child, Depends()]", "d.sync.flush()", "session_sync"),
+        # Built by hand, it has what it is given.
+        ("s: Session", "Deps(sync=s).sync.flush()", "session_awaitable"),
+    ],
+)
+def test_dependencies_that_are_objects(tmp_path: Path, signature: str, body: str, expected: str) -> None:
+    """``Depends`` of an instance calls it, and one on a field of a class fills the field."""
+    source = (
+        f"{CONDITIONAL}from dataclasses import dataclass\n"
+        "class Provider:\n    def __init__(self, engine):\n        self.engine = engine\n"
+        "    def open(self) -> Session:\n        return create_session(self.engine)\n"
+        "    def __call__(self):\n        with create_session(self.engine) as s:\n            yield s\n"
+        "class NewProvider:\n    def __call__(self) -> Session:\n        return create_session(made)\n"
+        "class AsyncProvider:\n    async def __call__(self) -> Session:\n        return Session(eng)\n"
+        "archive_db = Provider(eng)\nnew_db = NewProvider()\nasynchronous = AsyncProvider()\n"
+        "@dataclass\nclass Deps:\n    sync: Annotated[Session, Depends(sync_db)]\n"
+        "    made: Annotated[Session, Depends(new)]\n    plain: Session\n"
+        "    provided: Annotated[Session, Depends(archive_db)]\n"
+        "    old_sync: Session = Depends(sync_db)\n    old_made: Session = Depends(new)\n"
+        "@dataclass\nclass Child(Deps):\n    more: int = 1\n"
+        f"def f({signature}):\n    {body}\n"
+    )
+    s = project(tmp_path, {"src/app/m.py": source})
+    assert answers(s, "app.m.f")[body.removesuffix("()")] == expected
+
+
+MANY = 15
+MANY_SECONDS = 5.0  # without a limit, ten of them take more than half a minute
+
+
+@pytest.mark.parametrize("count", [RING, MANY])
+def test_functions_that_wrap_their_arguments_and_call_each_other(tmp_path: Path, count: int) -> None:
+    """The kinds of objects such functions are given have no useful end: past a limit, the answer is not proven."""
+    made = ("Session(1)", "create_session(1)", "a.s", "None", "made(a)")
+    functions = "".join(
+        f"def g{n}(a: H, b: H) -> H:\n"
+        f"    return g{(n + 1) % count}(H({made[n % len(made)]}, b), a) or g{(n * 3 + 2) % count}(b, H(a.s, a)) or a\n"
+        for n in range(count)
+    )
+    source = (
+        "from sqlalchemy.orm import Session\nfrom kwik.database import create_session\nfrom vendor import made\n"
+        "class H:\n    def __init__(self, s: Session, h: 'H | None'):\n        self.s = s\n        self.h = h\n"
+        f"{functions}def plain(h: H) -> H:\n    return h\ndef f(s: Session): ...\n"
+    )
+    start = time.perf_counter()
+    s = project(tmp_path, {"src/app/m.py": source})
+    assert resolve_in(s, "app.m.f", "g0(H(s, None), H(s, None)).s.flush()") == Unresolved("flush")
+    assert not s.origins.holds_sync(libcst.parse_expression("g0(H(s, None), H(s, None))"), s.functions["app.m.f"].scope)
+    assert time.perf_counter() - start < MANY_SECONDS
+    # Other functions are not affected.
+    assert resolve_in(s, "app.m.f", "plain(H(s, None)).s.flush()") == AWAITABLE

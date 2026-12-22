@@ -143,6 +143,9 @@ LINKS = frozenset({"bind", "get_bind", "engine", "sync_session", "sync_engine", 
 CONTEXT_NAMES = frozenset({"ctx", "context"})
 """Names that hold a kwik context by convention, when nothing says what they are."""
 
+SYNC_LINKS = frozenset({"sync_session", "sync_engine", "sync_connection"})
+"""The members of an async session, engine or connection that are the sync one inside it."""
+
 SYNC_FIXTURES = frozenset({"sync_session", "sync_engine"})
 """The fixtures of kwik that stay sync in 2.0."""
 

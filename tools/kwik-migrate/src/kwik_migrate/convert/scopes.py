@@ -87,11 +87,19 @@ class Derived:
 
 
 @dataclass(frozen=True, eq=False)
+class TypeParameter:
+    """The type parameter ``name: bound`` of a function, class or alias; the bound is evaluated in ``scope``."""
+
+    bound: libcst.BaseExpression | None
+    scope: Scope
+
+
+@dataclass(frozen=True, eq=False)
 class Opaque:
     """A name bound in a way that says nothing about its value."""
 
 
-Binding = Imported | Defined | Assigned | TypeAliased | Entered | Received | Derived | Opaque
+Binding = Imported | Defined | Assigned | TypeAliased | Entered | Received | Derived | TypeParameter | Opaque
 OPAQUE = Opaque()
 
 
@@ -252,7 +260,9 @@ class _Collector(libcst.CSTVisitor):
             return self.scope
         outer = Scope("type_parameters", self.module.name, name, self.scope)
         for item in parameters.params:
-            outer.bind(item.param.name.value, OPAQUE)
+            param = item.param
+            bound = TypeParameter(param.bound, outer) if isinstance(param, libcst.TypeVar) else OPAQUE
+            outer.bind(param.name.value, bound)
         return outer
 
     def visit_FunctionDef(self, node: libcst.FunctionDef) -> bool:
