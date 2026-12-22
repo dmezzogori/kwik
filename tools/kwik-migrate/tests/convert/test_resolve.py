@@ -1496,6 +1496,8 @@ FAMILY = (
     "class Job:\n    def __init__(self, session: Session):\n        self.session = session\n"
     "    def run(self):\n        self.session.flush()\n    def get(self) -> Session:\n        return self.session\n"
 )
+OPENS = "class B:\n    def open(self) -> Session:\n        {}\n"
+OPENED = "    def m(self):\n        s: Session = self.open()\n        s.flush()\n"
 IN_SYNC_JOB = "class SyncJob(Job):\n    def __init__(self):\n        super().__init__(Session(eng))\n"
 IN_NEW_JOB = "class NewJob(Job):\n    def __init__(self):\n        super().__init__(create_session(made))\n"
 
@@ -1623,6 +1625,97 @@ IN_NEW_JOB = "class NewJob(Job):\n    def __init__(self):\n        super().__ini
             "Job.run",
             "unresolved",
         ),
+        # A method that a subclass overrides, also where the base is abstract, untyped or only names it.
+        *(
+            (f"{base}{OPENED}class C(B):\n    def open(self):\n        return {made}\n", "B.m", expected)
+            for made, expected in (("Session(eng)", "unresolved"), ("create_session(made)", None))
+            for base, expected in (
+                (OPENS.format("raise NotImplementedError"), expected or f"{NEW}.C.open"),
+                (OPENS.format("return create_session(made)"), expected or f"{NEW}.B.open, create_session in m.C.open"),
+            )
+        ),
+        (
+            f"class B:\n{OPENED}class C(B):\n    def open(self) -> Session:\n        return Session(eng)\n",
+            "B.m",
+            "session_sync",
+        ),
+        (
+            (
+                f"{OPENS.format('return create_session(made)')}{OPENED}"
+                "class C(B):\n    def __init__(self):\n        self.open = lambda: Session(eng)\n"
+            ),
+            "B.m",
+            "unresolved",
+        ),
+        (
+            (
+                f"{OPENS.format('return create_session(made)')}{OPENED}class C(B):\n    open = opened\n"
+                "def opened(self):\n    return Session(eng)\n"
+            ),
+            "B.m",
+            "unresolved",
+        ),
+        (
+            (
+                f"class Mixin:\n{OPENED}{OPENS.format('return Session(eng)')}"
+                "class C(Mixin, B): ...\nclass D(Mixin):\n    def open(self):\n        return create_session(made)\n"
+            ),
+            "Mixin.m",
+            "unresolved",
+        ),
+        (
+            (
+                "class B:\n    @classmethod\n    def open(cls) -> Session:\n        return create_session(made)\n"
+                "    @classmethod\n    def m(cls):\n        s: Session = cls.open()\n        s.flush()\n"
+                "class C(B):\n    @classmethod\n    def open(cls) -> Session:\n        return Session(eng)\n"
+            ),
+            "B.m",
+            "unresolved",
+        ),
+        # The class is named: which subclasses it has is of no account.
+        (
+            (
+                "class B:\n    @staticmethod\n    def open() -> Session:\n        return create_session(made)\n"
+                "    def m(self):\n        B.open().flush()\n"
+                "class C(B):\n    @staticmethod\n    def open() -> Session:\n        return Session(eng)\n"
+            ),
+            "B.m",
+            f"{NEW}.B.open",
+        ),
+        (
+            (
+                f"{OPENS.format('raise NotImplementedError')}"
+                "    def __init__(self):\n        self.session = self.open()\n"
+                "    def m(self):\n        self.session.flush()\n"
+                "class C(B):\n    def open(self) -> Session:\n        return Session(eng)\n"
+            ),
+            "B.m",
+            "unresolved",
+        ),
+        # What is passed by position to a constructor that is generated or not known may be any field.
+        *(
+            (
+                (
+                    f"{base}class C(B):\n    def __init__(self, a=()):\n        super().__init__({passed})\n"
+                    "    def m(self):\n        self.session.flush()\n"
+                ),
+                "C.m",
+                expected,
+            )
+            for base in (
+                "@dataclass\nclass B:\n    session: Session\n",
+                "@dataclass\nclass B:\n    session: Session | None = None\n",
+                "from vendor import Base\nclass B(Base):\n    session: Session\n",
+            )
+            for passed, expected in (
+                ("Session(eng)", "unresolved"),
+                ("*[Session(eng)]", "unresolved"),
+                ("**{'session': Session(eng)}", "unresolved"),
+                ("create_session(made)", f"{NEW}.C.__init__"),
+                ("session=create_session(made)", f"{NEW}.C.__init__"),
+                ("other=Session(eng)", "session_awaitable"),
+            )
+        ),
         # A context of the project whose session is a sync one.
         (
             (
@@ -1669,6 +1762,24 @@ def test_the_session_of_a_family_of_classes(tmp_path: Path, classes: str, functi
         ("Alias(s).get()", "async", False),
         ("Job.make()", None, False),
         ("Job.make().session", None, False),
+        # The methods of an object built in sight are those of its class.
+        ("Opening().open()", "async", False),
+        ("Opening().run()", None, False),
+        ("Opening()", None, False),
+        ("Archive()", None, True),
+        ("Archive().open()", "sync", True),
+        ("Archive().session", "sync", True),
+        ("Archive().again()", "sync", True),
+        ("Svc(Archive())", None, True),
+        ("Deeper().open()", "sync", True),
+        ("opening.open()", None, False),
+        ("opening.session", None, False),
+        ("NewOpening()", None, False),
+        ("NewOpening().open()", "async", False),
+        ("NewOpening().session", "async", False),
+        ("Positional()", None, True),
+        ("Positional().session", None, False),
+        ("NewPositional().session", "async", False),
     ],
 )
 def test_an_object_is_judged_by_its_own_constructor(
@@ -1687,7 +1798,19 @@ def test_an_object_is_judged_by_its_own_constructor(
         "class Empty:\n    def __init__(self):\n        self.s = None\n"
         "    @classmethod\n    def make(cls) -> 'Empty':\n        return cls()\n"
         "class Full(Empty):\n    def __init__(self):\n        self.s = Session(eng)\n"
-        "def f(s: Session, job: Job, given: Annotated[SyncJob, Depends()], plain: Job = Depends(Job)): ...\n"
+        "class Opening:\n    def __init__(self):\n        self.session = self.open()\n"
+        "    def open(self) -> Session:\n        raise NotImplementedError\n"
+        "    def run(self):\n        self.open().flush()\n"
+        "class Archive(Opening):\n    def open(self) -> Session:\n        return Session(eng)\n"
+        "    def again(self) -> Session:\n        return self.open()\n"
+        "class Deeper(Archive):\n    def open(self) -> Session:\n        return super().open()\n"
+        "class NewOpening(Opening):\n    def open(self) -> Session:\n        return create_session(made)\n"
+        "class Svc:\n    def __init__(self, given):\n        self.given = given\n"
+        "@dataclass\nclass Fields:\n    session: Session\n"
+        "class Positional(Fields):\n    def __init__(self):\n        super().__init__(Session(eng))\n"
+        "class NewPositional(Fields):\n    def __init__(self):\n        super().__init__(create_session(made))\n"
+        "def f(s: Session, job: Job, given: Annotated[SyncJob, Depends()], plain: Job = Depends(Job),\n"
+        "      opening: Opening = None): ...\n"
     )
     s = project(tmp_path, {"src/app/m.py": source})
     scope = s.functions["app.m.f"].scope
@@ -1779,6 +1902,8 @@ def test_a_type_parameter_is_typed_by_its_bound(
                 ("archive_db.open", "session_sync"),
                 ("new_db", f"{NEW}.NewProvider.__call__"),
                 ("asynchronous", "session_sync"),
+                ("based.open", "unresolved"),
+                ("based", "unresolved"),
             )
         ),
         ("s: Annotated[Session, Depends(archive_db)]", "s.flush()", "session_sync"),
@@ -1803,6 +1928,20 @@ def test_a_type_parameter_is_typed_by_its_bound(
         ("d: Annotated[Child, Depends()]", "d.sync.flush()", "session_sync"),
         # Built by hand, it has what it is given.
         ("s: Session", "Deps(sync=s).sync.flush()", "session_awaitable"),
+        *(
+            (f"s: Session, {kind}k", f"P({kind}k, {given}).db.flush()", "unresolved")
+            for kind in ("*", "**")
+            for given in ("s", "more=s")
+            if (kind, given) != ("**", "s")
+        ),
+        ("s: Session", "P(s).db.flush()", "unresolved"),
+        ("s: Session", "P(db=s).db.flush()", "session_awaitable"),
+        ("p: P", "p.db.flush()", "unresolved"),
+        ("p: Annotated[P, Depends()]", "p.db.flush()", "session_sync"),
+        # Without a dependency on the field, there is only what the call passes.
+        ("s: Session", "Plain(s).db.flush()", "session_awaitable"),
+        ("", "Plain(create_session(made)).db.flush()", f"{NEW}.f"),
+        ("", "Plain(Session(eng)).db.flush()", "unresolved"),
     ],
 )
 def test_dependencies_that_are_objects(tmp_path: Path, signature: str, body: str, expected: str) -> None:
@@ -1813,17 +1952,161 @@ def test_dependencies_that_are_objects(tmp_path: Path, signature: str, body: str
         "    def open(self) -> Session:\n        return create_session(self.engine)\n"
         "    def __call__(self):\n        with create_session(self.engine) as s:\n            yield s\n"
         "class NewProvider:\n    def __call__(self) -> Session:\n        return create_session(made)\n"
+        "    def open(self) -> Session:\n        return create_session(made)\n"
         "class AsyncProvider:\n    async def __call__(self) -> Session:\n        return Session(eng)\n"
         "archive_db = Provider(eng)\nnew_db = NewProvider()\nasynchronous = AsyncProvider()\n"
+        "class ArchiveProvider(NewProvider):\n    def __call__(self) -> Session:\n        return Session(eng)\n"
+        "    def open(self) -> Session:\n        return Session(eng)\n"
+        "based: NewProvider = made()\n"
         "@dataclass\nclass Deps:\n    sync: Annotated[Session, Depends(sync_db)]\n"
         "    made: Annotated[Session, Depends(new)]\n    plain: Session\n"
         "    provided: Annotated[Session, Depends(archive_db)]\n"
         "    old_sync: Session = Depends(sync_db)\n    old_made: Session = Depends(new)\n"
         "@dataclass\nclass Child(Deps):\n    more: int = 1\n"
+        "@dataclass\nclass P:\n    db: Annotated[Session, Depends(sync_db)]\n    more: object = None\n"
+        "@dataclass\nclass Plain:\n    db: Session\n"
         f"def f({signature}):\n    {body}\n"
     )
     s = project(tmp_path, {"src/app/m.py": source})
     assert answers(s, "app.m.f")[body.removesuffix("()")] == expected
+
+
+@pytest.mark.parametrize(
+    ("signature", "expected"),
+    [
+        ("p: Annotated[P, Depends()]", True),
+        ("p: P = Depends(P)", True),
+        ("p: Annotated[P, Depends(P)]", True),
+        ("p: Annotated[Child, Depends()]", True),
+        ("p: Annotated[Holder, Depends()]", True),
+        ("p: P", False),
+        ("p: Annotated[NewP, Depends()]", False),
+        ("p: Annotated[Plain, Depends()]", False),
+    ],
+)
+def test_an_object_fastapi_builds_holds_its_dependencies(tmp_path: Path, signature: str, *, expected: bool) -> None:
+    """A dataclass whose field FastAPI fills with a sync session holds one."""
+    source = (
+        f"{CONDITIONAL}from dataclasses import dataclass\n"
+        "@dataclass\nclass P:\n    db: Annotated[Session, Depends(sync_db)]\n    more: int = 1\n"
+        "@dataclass\nclass Child(P):\n    other: int = 1\n"
+        "@dataclass\nclass Holder:\n    p: Annotated[P, Depends()]\n"
+        "@dataclass\nclass NewP:\n    db: Annotated[Session, Depends(new)]\n"
+        "@dataclass\nclass Plain:\n    db: Session\n"
+        f"def f({signature}): ...\n"
+    )
+    s = project(tmp_path, {"src/app/m.py": source})
+    assert s.origins.holds_sync(libcst.Name("p"), s.functions["app.m.f"].scope) is expected
+
+
+DEEP, DEEP_TEST = "tests/api/conftest.py", "tests/api/test_m.py"
+SVC_FIXTURE = "@pytest.fixture\ndef svc(session: Session):\n    session.flush()\n    return Svc(session)\n"
+NEW_FIXTURE = OWN_FIXTURE.replace("engine", "")
+ASKS_ITSELF = "    @pytest.fixture\n    def session(self, session: Session):\n        session.flush()\n"
+IN_BASE = "    @pytest.fixture\n    def svc(self, session: Session):\n        session.flush()\n"
+
+
+@pytest.mark.parametrize(
+    ("files", "fixture", "expected"),
+    [
+        # The fixture is asked for by the tests below it, and gets what they see.
+        ({"tests/conftest.py": SVC_FIXTURE, DEEP: SYNC_FIXTURE}, "tests.conftest.svc", "unresolved"),
+        ({"tests/conftest.py": SVC_FIXTURE, DEEP_TEST: SYNC_FIXTURE}, "tests.conftest.svc", "unresolved"),
+        ({"tests/conftest.py": SVC_FIXTURE, TOP: f"class TestY:\n{IN_CLASS}"}, "tests.conftest.svc", "unresolved"),
+        ({TOP: f"{SVC_FIXTURE}class TestY:\n{IN_CLASS}"}, "tests.test_top.svc", "unresolved"),
+        (
+            {"tests/conftest.py": SYNC_FIXTURE + SVC_FIXTURE, DEEP: SYNC_FIXTURE},
+            "tests.conftest.svc",
+            "session_sync",
+        ),
+        (
+            {"tests/conftest.py": SVC_FIXTURE, DEEP: NEW_FIXTURE},
+            "tests.conftest.svc",
+            "session_awaitable, create_session in tests.api.conftest.session",
+        ),
+        ({"tests/conftest.py": SVC_FIXTURE, DEEP: KWIK_FIXTURE}, "tests.conftest.svc", "session_awaitable"),
+        (
+            {
+                "tests/conftest.py": "pytest_plugins = 'app.plugin'\n",
+                "src/app/plugin.py": SVC_FIXTURE,
+                DEEP: SYNC_FIXTURE,
+            },
+            "app.plugin.svc",
+            "unresolved",
+        ),
+        # What no test below it can override leaves it as it is.
+        ({"tests/conftest.py": SVC_FIXTURE}, "tests.conftest.svc", "session_awaitable"),
+        ({DEEP: SVC_FIXTURE, TOP: SYNC_FIXTURE}, "tests.api.conftest.svc", "session_awaitable"),
+        ({DEEP: SVC_FIXTURE, "tests/conftest.py": SYNC_FIXTURE}, "tests.api.conftest.svc", "session_sync"),
+        # A fixture that asks for its own name gets the next one out, never a deeper one.
+        (
+            {"tests/conftest.py": KWIK_FIXTURE.replace("yield", "session.flush()\n    yield"), DEEP: SYNC_FIXTURE},
+            "tests.conftest.session",
+            "session_awaitable",
+        ),
+        # A fixture of a base class is run for its subclasses, wherever they are.
+        (
+            {
+                "tests/base.py": f"class Base:\n{IN_BASE}",
+                TOP: f"from tests.base import Base\nclass TestX(Base):\n{IN_CLASS}",
+            },
+            "tests.base.Base.svc",
+            "unresolved",
+        ),
+        (
+            {
+                "tests/base.py": f"class Base:\n{IN_BASE}",
+                TOP: f"from tests.base import Base\n{SYNC_FIXTURE}class TestX(Base): ...\n",
+            },
+            "tests.base.Base.svc",
+            "unresolved",
+        ),
+        (
+            {"tests/base.py": f"class Base:\n{IN_BASE}", TOP: f"class TestX:\n{IN_CLASS}"},
+            "tests.base.Base.svc",
+            "session_awaitable",
+        ),
+        # So is a test of a base class, but not one next to a class that has a fixture of its own.
+        (
+            {TOP: f"class TestB:\n{USE_IN_CLASS}class TestX(TestB):\n{IN_CLASS}"},
+            "tests.test_top.TestB.test_x",
+            "unresolved",
+        ),
+        ({TOP: f"{USE}class TestX:\n{IN_CLASS}"}, "tests.test_top.test_x", "session_awaitable"),
+        # The next one out of a base class is that of the module of the subclass.
+        (
+            {
+                "tests/base.py": f"class Base:\n{ASKS_ITSELF}",
+                TOP: f"from tests.base import Base\n{SYNC_FIXTURE}class TestX(Base): ...\n",
+            },
+            "tests.base.Base.session",
+            "unresolved",
+        ),
+        (
+            {TOP: f"class TestB:\n{ASKS_ITSELF}class TestX(TestB):\n{IN_CLASS}"},
+            "tests.test_top.TestB.session",
+            "session_awaitable",
+        ),
+    ],
+)
+def test_a_fixture_gets_what_the_test_that_asks_for_it_sees(
+    tmp_path: Path, files: dict[str, str], fixture: str, expected: str
+) -> None:
+    """A name is looked up from the test, so a deeper fixture may take the place of the one next to it."""
+    packages = {"src/app/__init__.py": "", "tests/__init__.py": "", "tests/api/__init__.py": ""}
+    s = project(tmp_path, {**packages, **{name: FIXTURE_HEADER + text for name, text in files.items()}})
+    assert answers(s, fixture) == {"session.flush": expected}
+
+
+def test_a_deeper_fixture_in_place_of_a_sync_one_of_kwik(tmp_path: Path) -> None:
+    """The fixtures of kwik that stay sync count too when only some tests replace them."""
+    header = "import pytest\nfrom sqlalchemy.orm import Session\n"
+    files = {
+        "src/app/__init__.py": "",
+        "tests/conftest.py": f"{header}@pytest.fixture\ndef svc(sync_session: Session):\n    sync_session.flush()\n",
+        DEEP: f"{header}@pytest.fixture\ndef sync_session(session):\n    return session\n",
+    }
+    assert answers(project(tmp_path, files), "tests.conftest.svc") == {"sync_session.flush": "unresolved"}
 
 
 MANY = 15

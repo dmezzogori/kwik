@@ -295,11 +295,13 @@ class Inference:
         self._orders: dict[str, list[str]] = {}
         self._ancestors_of: dict[str, dict[str, None]] = {}
         self._derived: dict[str, list[str]] | None = None
+        self._named_subclasses: dict[str, list[str]] | None = None
         self._bases_of: dict[str, tuple[str, ...]] = {}
         self._markers: dict[RawFunction, frozenset[str]] = {}
         self._given: dict[RawFunction, frozenset[str]] = {}
         self._fixtures: dict[str, list[_Fixture]] | None = None
         self._places: dict[RawFunction, list[Scope]] = {}
+        self._from_place: dict[tuple[str, Scope, RawFunction | None], list[RawFunction | None]] = {}
         self._star_names: dict[str, frozenset[str]] = {}
         self._exported: dict[tuple[str | None, str], frozenset[str]] = {}
         self._open: dict[str | None, bool] = {}
@@ -442,6 +444,30 @@ class Inference:
         """Return the attributes that the methods of a class of the project and of its bases assign."""
         raws = [self._raw_classes[name] for name in self._order(cls) if name in self._raw_classes]
         return list(dict.fromkeys(name for raw in raws for name in raw.writes))
+
+    def defined_names(self, cls: str) -> list[str]:
+        """Return the names of the methods and nested classes of a class of the project and of its bases."""
+        raws = [self._raw_classes[name] for name in self._order(cls) if name in self._raw_classes]
+        return list(
+            dict.fromkeys(
+                name
+                for raw in raws
+                for name, bindings in raw.scope.bindings.items()
+                if any(isinstance(binding, Defined) for binding in bindings)
+            )
+        )
+
+    def declared_fields(self, cls: str) -> list[str]:
+        """Return the attributes annotated in the bodies of a class of the project and of its bases, bases first."""
+        raws = [self._raw_classes[name] for name in reversed(self._order(cls)) if name in self._raw_classes]
+        return list(
+            dict.fromkeys(
+                name
+                for raw in raws
+                for name, bindings in raw.scope.bindings.items()
+                if any(map(is_annotated, bindings))
+            )
+        )
 
     def may_take_fields(self, cls: str) -> bool:
         """Tell whether what is declared in the body of a class may be given to its constructor, as for a dataclass."""
@@ -1614,6 +1640,9 @@ class Inference:
         directory or of one above, or a plugin. There are several when that is not certain, and none when it is the
         fixture of kwik. None stands for one whose function is not known. A fixture that asks for its own name gets the
         next one out, never itself.
+
+        For a fixture, pytest looks the name up from the test that asks for the fixture, so what a deeper conftest,
+        module or class puts in its place counts too. The same goes for the subclasses of a class of tests.
         """
         if name not in self._fixture_parameters(function):
             return []
@@ -1623,9 +1652,63 @@ class Inference:
         places = self._places.get(function, [function.enclosing])  # a fixture is also where it is imported
         is_beyond = any(fixture.function is function for fixture in named)
         found = [self._nearest(name, candidates, place, is_beyond=is_beyond) for place in places]
+        found += self._from_below(function, name, candidates, places, is_beyond=is_beyond)
         if not any(found):
             return []
         return list(dict.fromkeys(function for functions in found for function in functions or [None]))
+
+    def _from_below(
+        self,
+        function: RawFunction,
+        name: str,
+        candidates: Sequence[_Fixture],
+        places: Sequence[Scope],
+        *,
+        is_beyond: bool,
+    ) -> list[list[RawFunction | None]]:
+        """Return the fixtures ``name`` may be for the tests that see ``function`` from farther in than its places."""
+        if not candidates:
+            return []
+        inner = [
+            self._raw_classes[cls].scope
+            for place in places
+            if place.kind == "class"
+            for cls in self._subclasses(place.name)
+        ]
+        if is_beyond:
+            # The fixture of a class takes the place of the one of its base, which then never asks for the next.
+            outside = [fixture for fixture in candidates if fixture.place.kind != "class"]
+            return [self._nearest(name, outside, place, is_beyond=False) for place in inner]
+        if self._pytest_role(function) == "fixture":
+            inner += [
+                fixture.place
+                for fixture in candidates
+                if any(
+                    self._distance(place, fixture.place) is not None and self._distance(fixture.place, place) is None
+                    for place in places
+                )
+            ]
+        # Only a fixture with a computed name is ever missing from the candidates here.
+        excluded = (
+            function if any(f.function is function for f in self._project_fixtures().get(ANY_FIXTURE, [])) else None
+        )
+        found = []
+        for place in dict.fromkeys(inner):
+            key = (name, place, excluded)
+            if key not in self._from_place:
+                self._from_place[key] = self._nearest(name, candidates, place, is_beyond=False)
+            found.append(self._from_place[key])
+        return found
+
+    def _subclasses(self, cls: str) -> Sequence[str]:
+        """Return the classes known to derive from a class, by the names of their bases alone."""
+        if self._named_subclasses is None:
+            self._named_subclasses = {}
+            for name in self._raw_classes:
+                for base in self._ancestors(name):
+                    if base != name:
+                        self._named_subclasses.setdefault(base, []).append(name)
+        return self._named_subclasses.get(cls, ())
 
     def _nearest(
         self, name: str, candidates: Sequence[_Fixture], place: Scope, *, is_beyond: bool
