@@ -547,6 +547,19 @@ def test_loops(tmp_path: Path, call: str, expected: str) -> None:
     assert changed.partition("async def f(ctx):\n    ")[2].startswith(f"{comment}y = {expected}\n    return y\n")
 
 
+@pytest.mark.parametrize("given", ["*[load(ctx)]", "**{'main': load(ctx)}", "*ctx"])
+def test_a_loop_whose_coroutine_is_not_in_sight(tmp_path: Path, given: str) -> None:
+    """The call stays, with one entry, and the rest of the file is converted."""
+    source = (
+        f"import asyncio\n{USERS}async def load(ctx):\n    return await {GET}\n"
+        f"def f(ctx):\n    {GET}\n    return asyncio.run({given})\n"
+    )
+    project = convert_files(tmp_path, {"src/app/m.py": source})
+    changed = source.replace(f"def f(ctx):\n    {GET}", f"async def f(ctx):\n    await {GET}")
+    assert project.files["src/app/m.py"] == changed
+    assert [(entry.code, entry.line) for entry in project.entries] == [("CV022", len(source.splitlines()))]
+
+
 HELD = [
     # what runs the coroutine is in sight
     ("y = schedule(notify(1))", "y = schedule(notify(1))", []),

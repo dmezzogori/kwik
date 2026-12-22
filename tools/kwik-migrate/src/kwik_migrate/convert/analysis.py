@@ -68,7 +68,7 @@ from __future__ import annotations
 from copy import copy
 from dataclasses import astuple, dataclass, field, replace
 from functools import cached_property
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
 import libcst
 
@@ -78,6 +78,7 @@ from kwik_migrate.convert.annotations import RETYPED, Annotations
 from kwik_migrate.convert.contexts import CALLBACK, GENERATOR, RUN_SYNC, WRAPPER, consumer_of
 from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
 from kwik_migrate.convert.flow import Flow, Transactions
+from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, TEST
 from kwik_migrate.convert.scopes import LOCALS
@@ -658,6 +659,10 @@ class _Outcome:
         elif handling == "unknown" and (self._awaits(use.code.owner) or use.holder not in self.final.stays):
             self._place_lost(use)
         elif use.place == "body" and self._awaits(use.code.owner):
+            if use.kind == "loop" and argument(cast("libcst.Call", use.code.node), 0, "main") is None:
+                reason, fix = findings.NOT_IN_SIGHT, findings.AWAIT_MAIN
+                self._record(Blocked(use.site, use.target, use.holder, "CV022", reason, fix=fix), ("loop", use.site))
+                return
             sites = self.loops if use.kind == "loop" else self.awaited if use.form == "await" else self.entered
             sites[use.site] = use.target
         else:

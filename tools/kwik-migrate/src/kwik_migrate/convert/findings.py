@@ -44,6 +44,7 @@ MIXED = "the object is a sync one from one of its sources, and an async one from
 STARTED = (
     "an async connection that a coroutine gives is started already, so neither `with` nor `async with` can enter it"
 )
+NOT_IN_SIGHT = "it fails where an event loop runs already, and which argument is the coroutine is not certain"
 MANAGES = "it is a context manager that makes a sync session, which async code would have to be able to await"
 ENTRY_POINT = "`pyproject.toml` names it as a script or entry point, which calls it without awaiting it"
 KEPT = "in a function that the `keep_sync` setting keeps sync"
@@ -120,6 +121,7 @@ MAKE_ASYNC = (
     "make it with `async_sessionmaker` or `kwik.database.create_async_session_factory`, or give it a sync engine"
 )
 SEPARATE = "make both async, or keep the code of the sync one apart"
+AWAIT_MAIN = "await the coroutine in the place of the call"
 MANAGE_ASYNC = "make it an `@asynccontextmanager`, or use `kwik.database.async_session_scope`"
 AWAIT_IN_WRAPPER = "add an `async def` wrapper that awaits it, chosen with `inspect.iscoroutinefunction`"
 ITERATE_IN_WRAPPER = "make the wrapper an `async def` one that reads it with `async for`"
@@ -213,6 +215,9 @@ class Findings:
                 return self._entry("CV054", *place, message, first.fix or FIX_TEST)
             case "started":
                 message = f"`{first.holder}` enters what `{first.target}` gives: {first.reason}"
+                return self._entry("CV022", *place, message, first.fix or "")
+            case "loop":
+                message = f"`{first.holder}` calls `{first.target}`: {first.reason}"
                 return self._entry("CV022", *place, message, first.fix or "")
             case "script" | "stack":
                 message = f"`{first.target}` becomes a coroutine, and {first.reason}"
