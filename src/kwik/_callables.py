@@ -18,9 +18,14 @@ def _unwrap_partial(fn: object) -> object:
 
 
 def _target_or_call_matches(fn: object, predicate: Callable[[object], bool]) -> bool:
-    """Return whether `predicate` holds for what `fn` calls in the end, or for the ``__call__`` of that object."""
+    """
+    Return whether `predicate` holds for what `fn` calls in the end, or for the ``__call__`` of that object.
+
+    A mock with the spec of a function may have a mock for its code, which `inspect` misreads: such code tells nothing.
+    """
     target = _unwrap_partial(fn)
-    return predicate(target) or predicate(type(target).__call__)
+    flags = getattr(getattr(target, "__code__", None), "co_flags", 0)
+    return (isinstance(flags, int) and predicate(target)) or predicate(type(target).__call__)
 
 
 def is_coroutine_callable(fn: object) -> bool:

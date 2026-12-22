@@ -120,7 +120,8 @@ def _store_problem(candidate: object) -> str | None:
     Describe what keeps `candidate` from being a store, or return None when nothing does.
 
     A class needs to be called first, and every method that kwik awaits must be a coroutine function: a sync one would
-    fail only when its result is awaited, at the first login.
+    fail only when its result is awaited, at the first login. The wrapper that a decorator makes of a coroutine function
+    with ``functools.wraps`` counts as one.
     """
     if inspect.isclass(candidate):
         return f"the class {describe_callable(candidate)} itself"
@@ -131,7 +132,8 @@ def _store_problem(candidate: object) -> str | None:
     sync = [
         method
         for method in _AWAITED_METHODS
-        if getattr(candidate, method, None) is not None and not is_coroutine_callable(getattr(candidate, method))
+        if (found := getattr(candidate, method, None)) is not None
+        and not (is_coroutine_callable(found) or is_coroutine_callable(inspect.unwrap(found)))
     ]
     if sync:
         return f"{name}, whose methods {', '.join(sync)} are not coroutine functions"

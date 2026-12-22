@@ -33,9 +33,11 @@ async def _get_session(request: HTTPConnection) -> AsyncGenerator[AsyncSession, 
 
     A streaming response must itself commit what it has to keep: a client that leaves
     ends the body at any point without an error. If that interrupts a statement, or if
-    the body or a background task ignored a failed one, the transaction is lost and that
-    last commit cannot succeed. The session is then rolled back with a warning in the log.
-    ``_commit_session`` has reported a transaction that was lost before the response.
+    the body or a background task ignored the error of a flush, that last commit fails.
+    The session is then rolled back with a warning in the log. After any other error of a
+    statement that is caught, before the response too, the code must roll back the session,
+    or a savepoint that it put around the statement: PostgreSQL otherwise answers the commit
+    with a rollback, which is no error, and the writes are lost without a word.
 
     A WebSocket has one session for as long as it is open. Its route commits what it has
     to keep, and commits or rolls back before it waits for the client, since the session
@@ -56,8 +58,8 @@ async def _get_session(request: HTTPConnection) -> AsyncGenerator[AsyncSession, 
             raise
         # Without the error, whose text may hold statement parameters.
         logger.warning(
-            "Nothing was committed after the response to {}: the client left during a statement, "
-            "or the error of a statement was ignored",
+            "The last commit after the response to {} failed: what was not committed before may be lost; "
+            "the client left during a statement, or the error of a statement was ignored",
             request.url.path,
         )
 

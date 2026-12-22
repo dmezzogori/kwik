@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import partial, wraps
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock, create_autospec
 
 import pytest
 
@@ -96,6 +96,12 @@ class PlainCallable:
         (generator_function, False),
         (async_generator_function, False),
         (MagicMock(), False),
+        (MagicMock(spec=plain_function), False),
+        (Mock(spec=plain_function), False),
+        (create_autospec(AsyncCallable, instance=True).plain_method, False),
+        (MagicMock(spec=coroutine_function), True),
+        (AsyncMock(spec=plain_function), True),
+        (create_autospec(AsyncCallable, instance=True).coroutine_method, True),
     ],
 )
 def test_is_coroutine_callable(fn: Callable[..., Any], *, expected: bool) -> None:
@@ -115,6 +121,8 @@ def test_is_coroutine_callable(fn: Callable[..., Any], *, expected: bool) -> Non
         (plain_function, False, False),
         (coroutine_function, False, False),
         (MagicMock(), False, False),
+        (MagicMock(spec=plain_function), False, False),
+        (Mock(spec=plain_function), False, False),
     ],
 )
 def test_generator_callables(fn: Callable[..., Any], *, generator: bool, async_generator: bool) -> None:

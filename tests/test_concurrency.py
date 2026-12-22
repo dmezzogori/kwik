@@ -7,6 +7,7 @@ import contextvars
 import threading
 import time
 from functools import partial
+from unittest.mock import MagicMock, Mock, create_autospec, patch
 
 import anyio
 import pytest
@@ -71,6 +72,21 @@ async def test_a_coroutine_function_is_refused() -> None:
     ):
         with pytest.raises(TypeError, match=rf"^run_blocking needs a blocking callable.*{name} is .*: await it"):
             _ = await run_blocking(fn)
+
+
+async def test_a_mock_with_the_spec_of_a_function_is_called() -> None:
+    """Such a mock has a mock for its code, which must not pass for that of a coroutine function."""
+
+    class Mailer:
+        """A client with a blocking method."""
+
+        def send(self, address: str) -> None:
+            """Do nothing."""
+
+    mocks = [create_autospec(Mailer, instance=True).send, MagicMock(spec=Mailer.send), Mock(spec=Mailer.send)]
+    with patch.object(Mailer, "send", spec=True) as patched:
+        for mock in (*mocks, patched):
+            assert await run_blocking(mock, CONTEXT_VALUE) is mock.return_value
 
 
 async def test_passes_arguments_and_returns_the_result() -> None:

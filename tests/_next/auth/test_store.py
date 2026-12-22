@@ -7,6 +7,7 @@ import inspect
 import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 from typing import TYPE_CHECKING
 
 import pytest
@@ -330,6 +331,35 @@ def test_application_refuses_what_is_no_store(settings: BaseKwikSettings, store:
 def test_application_accepts_a_store_without_the_optional_method(settings: BaseKwikSettings) -> None:
     """A store may leave out `revoke_user`."""
     store = _CompleteStore()
+
+    app = Kwik(settings=settings, api_router=APIRouter(), auth_session_store=store).app  # type: ignore[arg-type]
+
+    assert app.state.auth_session_store is store
+
+
+def _logged[**P, T](method: Callable[P, Awaitable[T]]) -> Callable[P, Awaitable[T]]:
+    """Wrap `method` in a sync function that returns what it returns, as many decorators do."""
+
+    @wraps(method)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> Awaitable[T]:
+        return method(*args, **kwargs)
+
+    return wrapper
+
+
+class _LoggedStore(_CompleteStore):
+    """A store with decorated coroutine methods."""
+
+    get = _logged(_CompleteStore.get)
+
+    @_logged
+    async def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
+        """Revoke nothing."""
+
+
+def test_a_store_method_may_be_decorated(settings: BaseKwikSettings) -> None:
+    """The sync wrapper of a coroutine method, made with `functools.wraps`, gives a coroutine that kwik awaits."""
+    store = _LoggedStore()
 
     app = Kwik(settings=settings, api_router=APIRouter(), auth_session_store=store).app  # type: ignore[arg-type]
 

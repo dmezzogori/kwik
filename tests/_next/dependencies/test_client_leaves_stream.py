@@ -38,7 +38,7 @@ END_SLOW_STATEMENT = text(
     "SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity "
     "WHERE datname = current_database() AND query = :statement"
 ).bindparams(statement=SLOW_STATEMENT)
-LEFT_LINE = "Nothing was committed after the response"
+LEFT_LINE = "what was not committed before may be lost"
 
 
 def pool_connections(app: FastAPI) -> int:
