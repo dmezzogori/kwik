@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 import libcst
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.inference import without_subscript
 from kwik_migrate.convert.origins import OTHERS
 from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.symbols import FunctionInfo
@@ -218,8 +219,10 @@ class Annotations:
         facts, symbols = self._facts, self._facts.symbols
         found = []
         for site in facts.graph.code.calls:
+            if site.is_quoted or not self._may_make(site.node, site.scope):
+                continue
             value = symbols.origins.value(site.node, site.scope)
-            if site.is_quoted or value.cls not in symbols.classes or value.given is None:
+            if value.cls not in symbols.classes or value.given is None:
                 continue
             is_pinned = site.caller in facts.pinned
             sync = frozenset(
@@ -235,6 +238,14 @@ class Annotations:
             place = CallSite(site.module, *astuple(symbols.span_of(site.module, site.node)))
             found.append(_Object(place, value.cls, site.caller, sync, is_of_test=is_of_test))
         return found
+
+    def _may_make(self, call: libcst.Call, scope: Scope) -> bool:
+        """Tell whether a call is one of a class of the project, or of a function that gives an object of one."""
+        symbols = self._facts.symbols
+        if symbols.classes_named(without_subscript(call.func), scope):
+            return True
+        found = symbols.definitions_behind(call.func, scope)
+        return any(symbols.origins.result(raw).cls in symbols.classes for raw in found)
 
     def _annotations_of(self, cls: str, attribute: str) -> list[libcst.BaseExpression]:
         """Return the annotations of an attribute that have the name of one of the classes, and not of an alias."""

@@ -3,20 +3,25 @@
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 from kwik_migrate.convert import tasks
-from kwik_migrate.convert.analysis import Analysis, extend_with_fixtures
+from kwik_migrate.convert.analysis import Analysis, analyse, extend_with_fixtures
+from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.contexts import EVENT_HANDLER
 from kwik_migrate.convert.names import SESSION
 from kwik_migrate.convert.tasks import Task
 
 from tests.conftest import write
 
-from .conftest import FIXTURES, analyse_, analyse_backwards, check_invariants, last_call, project
+from .conftest import FIXTURES, analyse_, analyse_backwards, check_invariants, last_call, project, roots_of
 from .rewriting import assert_nothing_left, converted_sources, copy_converted
 from .snippets import HEADER, KWIK, LOAD, READ, ROUTE, awaited, blocked, codes, names, source_analysis, text_at
+
+MANY = 300
+SECONDS = 3.5
 
 
 def test_route_and_helpers_async(convert_roots: Path) -> None:
@@ -1267,6 +1272,28 @@ def test_the_objects_that_tests_make_of_a_class(
     plain = source.replace("class Box(BaseModel)", "@dataclass\nclass Box")
     a = in_tests(tmp_path, f"from dataclasses import dataclass\n{plain}", body)
     assert (a.retyped_attributes.get("app.m.Box"), a.blocked) == (expected, ())
+
+
+def test_an_object_that_a_function_of_the_application_makes_for_a_test(tmp_path: Path) -> None:
+    """The model checks the sync session of the test there as well, though no code of the application is in the way."""
+    source = f"{APP}class Box(BaseModel):\n    session: Session\n"
+    source += "def box(session: Session):\n    return Box(session=session)\n"
+    source += f"{ROUTE}box(session).session.flush()\n"
+    a = in_tests(tmp_path, source, "from app.m import box\ndef test_a():\n    box(Session(eng))\n")
+    assert (a.retyped_attributes, codes(a)) == ({"app.m.Box": ("session",)}, ["CV054"])
+
+
+def test_many_calls_of_a_method_with_many_in_its_place(tmp_path: Path) -> None:
+    """What makes no object is not read for the annotations, or each call would be read for each of the methods."""
+    source = "class Base:\n    def run(self, x):\n        return x\n"
+    for n in range(MANY):
+        source += f"class K{n}(Base):\n    def run(self, x):\n        return str(x)\n"
+        source += f"def use{n}(b: Base):\n    b.run({n})\n"
+    symbols = project(tmp_path, {"src/app/m.py": HEADER + source, "pyproject.toml": ""})
+    roots = roots_of(tmp_path, symbols)
+    start = time.process_time()
+    analyse(symbols, roots, Config.load(tmp_path), symbols.manifest)
+    assert time.process_time() - start < SECONDS
 
 
 def test_a_module_of_tests_that_stays_sync_by_the_setting(tmp_path: Path) -> None:

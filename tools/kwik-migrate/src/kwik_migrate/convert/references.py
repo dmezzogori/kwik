@@ -225,8 +225,10 @@ class References:
             return "threaded"
         if name in names.SYNC_CONSUMERS or method in names.SYNC_CONSUMER_METHODS:
             return "called"
-        given = None if name in names.ONLY_READ else self._given(call, node, scope)
-        return "awaited" if name in names.ONLY_READ else "unknown" if given is None else given.handling
+        if name in names.ONLY_READ:
+            return "awaited"
+        given = self._given(call, node, scope)
+        return "unknown" if given is None else given.handling
 
     def _is_stub(self, function: RawFunction) -> bool:
         """Tell whether a method is only there for others to take its place."""

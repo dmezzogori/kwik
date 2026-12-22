@@ -327,7 +327,7 @@ class _Finder:
                 continue
             values = [(b.value, is_many) for b in bindings if isinstance(b, Assigned) and b.value is not None]
             values += [(b.source, True) for b in bindings if isinstance(b, Derived)]
-            values += [(b.source, False) for b in binder.added.get(node.value, ()) if is_many]
+            values += [(b.source, False) for b in binder.added.get(node.value, ())]
             for value, holds_many in values:
                 for one in _coroutines(value, is_many=holds_many):
                     if isinstance(one, libcst.Name) and one not in self._given:
