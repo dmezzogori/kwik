@@ -28,7 +28,7 @@ from kwik_migrate.convert.scopes import Received
 from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Iterator, Sequence
+    from collections.abc import Collection, Iterator, Sequence
 
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.blocking_reach import Blocker, Chain, Reach
@@ -52,7 +52,8 @@ SESSION_IN = (
     "`await run_blocking(...)` that in `{}`, and give `{}` what it returns"
 )
 SQLITE = (
-    f"a connection of `sqlite3` works only in the thread that made it: move all that uses it to one function, {THAT}"
+    "a connection of `sqlite3` works only in the thread that made it: move all that uses it to one function, or one "
+    f"for each side of an `await`, with a connection of its own that it commits, {THAT}"
 )
 LAZY = "the values are made one by one, as they are read, and the thread has to read them"
 GENERATOR = f"a generator expression cannot await: give the thread a function that reads all of it, {THAT}"
@@ -244,7 +245,7 @@ class Fixes:
         text = None
         if place.how in APART:
             text = APART[place.how]
-        elif self._needs_connection(others or [first], blocker):
+        elif self._needs_connection(others, blocker):
             text = SQLITE
         elif callee is not None and not self._with_session.isdisjoint(self._run_with(callee)):
             return None, SESSION_IN.format(callee, first, callee.rpartition(".")[2])
@@ -263,7 +264,7 @@ class Fixes:
         return min(steps, key=lambda step: HOW.index(step.place.how))
 
     def _needs_connection(self, functions: Sequence[str], blocker: Blocker) -> bool:
-        """Tell whether the ``functions`` do not both make and use the connection of ``sqlite3`` of a call."""
+        """Tell whether ``functions``, what a thread can run, do not both make and use the ``sqlite3`` connection."""
         if not is_below(canonical(blocker.target), SQLITE_CONNECT.partition(".")[0]):
             return False
         made = {canonical(other.target) for name in functions for other in self._reach.all_blockers(name).values()}
@@ -279,12 +280,17 @@ class Fixes:
 class _Shape:
     """Knows the order in which a function does its work, where it waits meanwhile, and what it does repeatedly."""
 
-    def __init__(self, bodies: Iterable[libcst.CSTNode], waits: Collection[libcst.CSTNode]) -> None:
+    def __init__(self, bodies: Collection[libcst.CSTNode], waits: Collection[libcst.CSTNode]) -> None:
+        """Read the definitions of the function, of which only one runs: the end of each counts as a wait."""
         self._order = {node: now for now, node in enumerate(node for body in bodies for node in _finished(body))}
         self._waited = [
             now
             for node, now in self._order.items()
-            if node in waits or isinstance(node, libcst.Yield) or getattr(node, "asynchronous", None) is not None
+            if node in waits
+            or node in bodies
+            or isinstance(node, libcst.Yield)
+            or getattr(node, "asynchronous", None) is not None
+            or (isinstance(node, libcst.With) and any(item.item in waits for item in node.items))
         ]
         self._loops = {node: self._time_of(node) for node in self._order if isinstance(node, LOOPS)}
         """When each loop runs, the inner ones first."""

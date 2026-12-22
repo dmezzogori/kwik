@@ -30,6 +30,7 @@ PROPERTY = (
     "    @p.setter\n    def p(self, v):\n        time.sleep(1)\n"
 )
 ROWS = "def rows():\n    yield open('f')\n"
+REPORT = "class Report:\n    def __init__(self, given):\n        self.lines = [*given]\n"
 CACHE = "class C:\n    r = None\n    def __init__(self):\n        self.r = redis.Redis()\n"
 
 
@@ -357,6 +358,14 @@ def test_modules_of_the_configuration(tmp_path: Path, body: str, expected: list[
         (ROWS + A + "return StreamingResponse(list(rows()))\n", ["a -> rows"]),
         (ROWS + A + "return StreamingResponse(','.join(rows()))\n", ["a -> rows"]),
         (ROWS + "def each(r):\n    return [*r]\n" + A + "return StreamingResponse(each(rows()))\n", ["a -> rows"]),
+        # What is read before a thread gets the result is read in the event loop.
+        (ROWS + A + "await run_blocking(print, next(rows()))\n", ["a -> rows"]),
+        (ROWS + A + "await run_blocking(print, bytes(rows()))\n", ["a -> rows"]),
+        (ROWS + A + "await run_blocking(print, frozenset(rows()))\n", ["a -> rows"]),
+        (ROWS + "import collections\n" + A + "x.add_task(print, collections.deque(rows()))\n", ["a -> rows"]),
+        (SLOW + A + "await run_blocking(print, next(map(slow, x)))\n", ["a -> slow"]),
+        (ROWS + REPORT + A + "x.add_task(print, Report(rows()))\n", ["a -> rows"]),
+        (ROWS + REPORT + A + "await run_blocking(Report, rows())\n", []),
         # One of two definitions.
         ("if made():\n    async def a():\n        time.sleep(1)\nelse:\n    def a():\n        time.sleep(1)\n", ["a"]),
         # ``run_sync`` runs its function in the event loop.
@@ -393,7 +402,10 @@ def test_what_runs_in_the_event_loop(tmp_path: Path, source: str, expected: list
         *("re.sub(x, vendor.f, x)", "itertools.groupby(x, vendor.f)", "itertools.accumulate(x, func=vendor.f)"),
         *("x.call_soon(vendor.f)", "x.call_later(1, vendor.f)", "signal.signal(1, vendor.f)"),
         *("collections.defaultdict(vendor.f)", "dataclasses.field(default_factory=vendor.f)"),
-        "event.listen(x, 'x', fn=vendor.f)",
+        *("json.loads(x, object_hook=vendor.f)", "json.loads(x, object_pairs_hook=vendor.f)"),
+        *("json.load(x, object_hook=dict, parse_float=vendor.f)", "json.loads(x, parse_int=vendor.f)"),
+        *("json.loads(x, parse_constant=vendor.f)", "x.call_soon(callback=vendor.f)"),
+        *("sqlalchemy.Column(vendor.TYPE, default=vendor.f)", "event.listen(x, 'x', fn=vendor.f)"),
     ],
 )
 def test_function_and_data_that_a_call_gets(tmp_path: Path, call: str) -> None:
@@ -707,7 +719,10 @@ def test_every_way_in_is_named(tmp_path: Path) -> None:
 
 
 MOVE = "move the code that needs it to a function of its own, and `await run_blocking(...)` that"
-SQLITE = "a connection of `sqlite3` works only in the thread that made it: move all that uses it to one function"
+SQLITE = (
+    "a connection of `sqlite3` works only in the thread that made it: move all that uses it to one function, or one "
+    "for each side of an `await`, with a connection of its own that it commits, and `await run_blocking(...)` that"
+)
 ONE_THREAD = (
     "to one function without the session, so that one thread does all of it, and `await run_blocking(...)` that"
 )
@@ -763,6 +778,7 @@ TIMES = "class C:\n    def __init__(self):\n        time.sleep(1)\n    def go(se
         (A + "any(requests.get(u) for u in x)\n", "`await run_blocking(any, ...)`, with"),
         (SLOW + A + "any(slow(u) for u in x)\n", "`await run_blocking(any, ...)` in `app.m.a`"),
         (A + "','.join(open(u) for u in x)\n", "`await run_blocking(','.join, ...)`"),
+        (A + "next(requests.get(u) for u in x)\n", "`await run_blocking(next, ...)`, with"),
         (A + "return (requests.get(u) for u in x)\n", GENERATOR),
         (SLOW + A + "sorted(x, key=slow)\n", "`await run_blocking(sorted, ...)` in `app.m.a`"),
         (SLOW + A + "x.sort(key=slow)\n", "`await run_blocking(x.sort, ...)` in `app.m.a`"),
@@ -866,6 +882,9 @@ def test_fix_of_several_calls(tmp_path: Path) -> None:
         ("async with x:\n        requests.post(x)", False),
         ("async for y in x:\n        pass", False),
         ("with rolled_back_session(made()):\n        pass", False),
+        ("with s.begin():\n        requests.post(x)", False),
+        ("with rolled_back_session(made()):\n        requests.post(x)", False),
+        ("with made(x):\n        requests.post(x)", True),
         ("made(x)", True),
         ("async def b():\n        await x", True),
     ],
@@ -875,6 +894,31 @@ def test_calls_with_an_await_between_them(tmp_path: Path, between: str, *, is_on
     source = f"{LOAD}async def a(s: Session, x):\n    requests.post(x)\n    {between}\n    requests.post(x)\n"
     fix = STRETCH if is_one_stretch else "`await run_blocking(requests.post, ...)`"
     assert {(entry.fix or "").partition(", with `")[0] for entry in entries_of(tmp_path, source)} == {fix}
+
+
+def test_calls_of_two_definitions(tmp_path: Path) -> None:
+    """Only one of several definitions of a function runs, so that their calls have no stretch in common."""
+    call = "        requests.post(x)\n"
+    source = f"if made():\n    async def a(x):\n{call}else:\n    async def a(x):\n{call}{call}"
+    fixes = [(entry.fix or "").partition(", with `")[0] for entry in entries_of(tmp_path, source)]
+    assert fixes == ["`await run_blocking(requests.post, ...)`", STRETCH, STRETCH]
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "c.execute(x)",
+        "await x\n    c.execute(x)",
+        "for u in x:\n        c.execute(u)",
+        "for u in x:\n        c.execute(u)\n        await u",
+        "sqlite3.connect(x).execute(x)",
+    ],
+)
+def test_connection_that_the_function_makes(tmp_path: Path, use: str) -> None:
+    """No thread but the one that made a connection of ``sqlite3`` may use it, whatever is between the calls."""
+    source = f"{A}c = sqlite3.connect(x)\n    rows = c.execute(x).fetchall()\n    {use}\n"
+    fixes = {(entry.fix or "").partition(", with `")[0] for entry in entries_of(tmp_path, source)}
+    assert fixes == {SQLITE}
 
 
 def test_calls_around_a_loop_that_awaits(tmp_path: Path) -> None:

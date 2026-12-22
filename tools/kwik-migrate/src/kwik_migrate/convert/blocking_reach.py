@@ -53,10 +53,13 @@ sync session. A lambda in a variable is ``called``, and nothing says what reads 
 three are no steps: an event runs it, another thread, or nothing in the event loop.
 """
 
-CONSUMERS: dict[str, tuple[str, int | None, str]] = {
+CONSUMERS: dict[str, tuple[str, int | None, *tuple[str, ...]]] = {
     **dict.fromkeys(("builtins.max", "builtins.min", "builtins.sorted", "sort"), ("finishes", None, "key")),
     **dict.fromkeys(("json.dump", "json.dumps"), ("finishes", None, "default")),
-    **dict.fromkeys(("json.load", "json.loads"), ("finishes", None, "object_hook")),
+    **dict.fromkeys(
+        ("json.load", "json.loads"),
+        ("finishes", None, "object_hook", "object_pairs_hook", "parse_float", "parse_int", "parse_constant"),
+    ),
     **dict.fromkeys(("re.sub", "re.subn"), ("finishes", 1, "repl")),
     "functools.reduce": ("finishes", 0, "function"),
     **dict.fromkeys(("builtins.filter", "builtins.iter", "builtins.map"), ("lazy", 0, "")),
@@ -64,13 +67,17 @@ CONSUMERS: dict[str, tuple[str, int | None, str]] = {
     "itertools.accumulate": ("lazy", 1, "func"),
     "itertools.groupby": ("lazy", 1, "key"),
     **dict.fromkeys(("functools.cmp_to_key", "collections.defaultdict"), ("kept", 0, "")),
-    **dict.fromkeys(("add_done_callback", "call_soon", "call_soon_threadsafe"), ("callback", 0, "")),
+    "sqlalchemy.Column": ("kept", None, "default"),
+    **dict.fromkeys(("add_done_callback", "call_soon", "call_soon_threadsafe"), ("callback", 0, "callback")),
     **dict.fromkeys(("call_at", "call_later"), ("callback", 1, "callback")),
     "signal.signal": ("signal", 1, "handler"),
     names.EVENT_LISTEN: (LISTEN, 2, "fn"),
     **dict.fromkeys(("atexit.register", "weakref.finalize"), (EXIT, None, "")),
 }
 """How a function, or a method of any object, runs a function that it is given, and as which argument it takes it."""
+
+READERS = names.GENERATOR_CONSUMERS | {"builtins.bytes", "builtins.frozenset", "builtins.next", "collections.deque"}
+"""The functions that read a generator before they return; ``str.join`` is another."""
 
 KNOWN_DECORATORS = names.CACHES | names.COROUTINE_DECORATORS | PROPERTIES | {names.CONTEXT_MANAGER}
 """The decorators of libraries that run the function where they are called."""
@@ -218,7 +225,7 @@ class Reach:
             case _ if isinstance(node, INLINE):
                 yield node
 
-    def _consumer(self, call: libcst.Call, scope: Scope) -> tuple[str | None, int | None, str]:
+    def _consumer(self, call: libcst.Call, scope: Scope) -> tuple[str | None, int | None, *tuple[str, ...]]:
         """Return how a call runs a function that it is given, None when that is not known, and which argument it is."""
         name = self._symbols.resolve(call.func, scope) or ""
         method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
@@ -242,19 +249,21 @@ class Reach:
         if how not in {None, "lazy"} or outer is None or self._reads_all(call, scope):
             return how
         is_for_thread = self.how_given(outer, scope) == THREAD
-        is_read_here = any(not info.is_generator for info in self._symbols.functions_behind(call.func, scope))
+        readers = [info for info in self._symbols.functions_behind(call.func, scope) if not info.is_generator]
+        is_read_here = readers or self._symbols.classes_named(call.func, scope)
         return THREAD if is_for_thread and not is_read_here else how
 
     def given(self, site: Site[libcst.Call]) -> str | None:
         """Return the name of the function of a library that blocks and that a call is given to run."""
-        _, position, keyword = self._consumer(site.node, site.scope)
-        function = argument(site.node, position, keyword)
-        return None if function is None else self._blocking.named(function, site.scope)
+        _, position, *keywords = self._consumer(site.node, site.scope)
+        given = [argument(site.node, position, keyword) for keyword in keywords]
+        found = (self._blocking.named(function, site.scope) for function in given if function is not None)
+        return next(filter(None, found), None)
 
     def _reads_all(self, call: libcst.Call, scope: Scope) -> bool:
-        """Tell whether a call reads a generator to its end before it returns."""
+        """Tell whether a call reads a generator before it returns."""
         is_join = isinstance(call.func, libcst.Attribute) and call.func.attr.value == "join"
-        return is_join or self._symbols.resolve(call.func, scope) in names.GENERATOR_CONSUMERS
+        return is_join or self._symbols.resolve(call.func, scope) in READERS
 
     def _name_of(self, node: libcst.CSTNode) -> str:
         """Return a name for a lambda that handles an event, which no function has."""

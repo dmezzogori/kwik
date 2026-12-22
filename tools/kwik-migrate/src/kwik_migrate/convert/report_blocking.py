@@ -30,8 +30,10 @@ calls have no ``CV070``, and the entry says when other async code gets to them.
   of ``await run_blocking(open, x)``;
 - a function or lambda that is given to another function of the project, or to one of a library that is not known to
   call it at once, ``kwik.bridge.call_sync`` included; one that is a default argument, is kept in a table, or is
-  started by a scheduler; a lambda in a variable of a module; ``partial(f)()``, and ``(f if x else g)()`` for functions
-  of a library;
+  started by a scheduler; the ``default`` of a column in the class of a model; a lambda in a variable of a module;
+  ``partial(f)()``, and ``(f if x else g)()`` for functions of a library;
+- a generator that something of a library reads before a thread gets the result, as in
+  ``await run_blocking(save, x.write_all(rows()))``;
 - an object in a list, a dictionary or a ``ContextVar``, one that a method of a client gives, one of an unpacked tuple,
   one of which an attribute was set from outside its class, and what a library does with an object;
 - what ``async with`` gives, unless a type says it or it enters a function under ``asynccontextmanager``;
