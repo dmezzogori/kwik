@@ -3228,7 +3228,7 @@ note = "The store kwik_app is configured with"
 name = "client"
 scope = "function"
 async = true
-type = "httpx2.AsyncClient"
+type = "kwik.testing.KwikClient"
 fate = "retyped"
 note = "An async client whose requests run on sessions bound to the test's connection"
 

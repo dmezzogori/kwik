@@ -292,7 +292,7 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `admin_context` | function | no | `kwik.crud.context.Context` | unchanged | Context over the test's AsyncSession with the admin user |
 | `admin_user` | session | yes | `kwik.models.user.User` | unchanged | Seeded once; returned detached with its roles and permissions loaded |
 | `auth_store` | session | no | `kwik.auth.memory.InMemoryAuthSessionStore` | unchanged | The store kwik_app is configured with |
-| `client` | function | yes | `httpx2.AsyncClient` | retyped | An async client whose requests run on sessions bound to the test's connection |
+| `client` | function | yes | `kwik.testing.KwikClient` | retyped | An async client whose requests run on sessions bound to the test's connection |
 | `engine` | session | yes | `sqlalchemy.ext.asyncio.AsyncEngine` | retyped | AsyncEngine; schema creation moved to kwik_schema |
 | `engine_registry` | session | no | `weakref.WeakSet[sqlalchemy.engine.Engine \| sqlalchemy.ext.asyncio.AsyncEngine]` | new | Internal; the engines kwik creates on the worker, held weakly |
 | `kwik_allowed_thread_prefixes` | session | no | `tuple[str, ...]` | unchanged | Thread-name prefixes the leak check allows; override to add your own |
