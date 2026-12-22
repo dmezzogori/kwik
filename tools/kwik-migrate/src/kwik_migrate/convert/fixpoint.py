@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.roots import Roots
     from kwik_migrate.convert.scopes import Scope
+    from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import SymbolIndex
     from kwik_migrate.convert.uses import Factory, Part, Use
 
@@ -203,8 +204,79 @@ class Facts:
         """The functions that one call gives a sync session and an async one, with its function and what it passes."""
         found: dict[str, tuple[str, tuple[Part, ...]]] = {}
         for edge in self.edges:
-            if edge.node in self.uses.both:
+            if self.gives_both(edge):
                 found.setdefault(edge.callee, (edge.caller, self.uses.both[edge.node]))
+        return found
+
+    def gives_both(self, edge: CallEdge) -> bool:
+        """
+        Tell whether a call gives its function a sync session and an async one, and that may use both.
+
+        One that the call passes itself counts always. One that an object has does when the function, or something that
+        it calls, takes a session out of an object, or gives an object with one to a coroutine of kwik.
+        """
+        parts = self.uses.both.get(edge.node, ())
+        wanted = frozenset(part.attribute for part in parts if part.kind != "sync")
+        others = frozenset(part.attribute for part in parts if part.kind == "sync") - wanted
+        return "" in wanted or (bool(wanted) and self._takes_session(edge.callee, wanted, others))
+
+    def _takes_session(self, function: str, wanted: frozenset[str], others: frozenset[str]) -> bool:
+        """
+        Tell whether a function, or one that it calls, reads an attribute with an async session.
+
+        That is one of those ``wanted``, or another one that is a session, but for ``others``, which are sync there.
+        """
+        key = (function, wanted, others)
+        if key not in self._answers:
+            reached = nearest({function: function}, self._called_with_closures)
+            reads = [site for name in reached for site in self._reads.get(name, ())]
+            self._answers[key] = any(
+                site.node.attr.value in wanted or (site.node.attr.value not in others and self._is_session(site))
+                for site in reads
+            ) or any(self._gives_context(name) for name in reached)
+        return self._answers[key]
+
+    def _is_session(self, read: Site[libcst.Attribute]) -> bool:
+        """Tell whether an attribute is a session or the like that may be async, and not of another session."""
+        origins = self.symbols.origins
+        value, holder = origins.value(read.node, read.scope), origins.value(read.node.value, read.scope)
+        return value.state in {State.ASYNC, State.DOUBT} and value.kind is not None and holder.kind is None
+
+    def _gives_context(self, function: str) -> bool:
+        """Tell whether a function gives a coroutine of kwik an object that has a session."""
+        origins, type_of = self.symbols.origins, self.symbols.type_of
+        return any(
+            path
+            for use in self._awaiting_kwik.get(function, ())
+            for node in given_to(use.code.node)  # type: ignore[arg-type]
+            for path, _ in origins.sessions_in(origins.value(node, use.code.scope), type_of(node, use.code.scope))
+        )
+
+    @cached_property
+    def _reads(self) -> dict[str, list[Site[libcst.Attribute]]]:
+        """The attributes that are read in each function, without those that are called."""
+        found: dict[str, list[Site[libcst.Attribute]]] = {}
+        for site in self.graph.code.reads:
+            found.setdefault(site.caller, []).append(site)
+        return found
+
+    @cached_property
+    def _awaiting_kwik(self) -> dict[str, list[Use]]:
+        """The calls of coroutines of kwik in each function."""
+        found: dict[str, list[Use]] = {}
+        for use in self.uses.uses:
+            if use.kind == "kwik":
+                found.setdefault(use.holder, []).append(use)
+        return found
+
+    @cached_property
+    def _called_with_closures(self) -> dict[str, tuple[str, ...]]:
+        """What each function calls, with the functions that are defined in it."""
+        found = dict(self.called)
+        for name in self.symbols.functions:
+            outer = name.rpartition(f".{LOCALS}.")[0]
+            if outer:
+                found[outer] = (*found.get(outer, ()), name)
         return found
 
     @property
@@ -310,7 +382,7 @@ class Facts:
         """Tell whether what is called runs in the event loop, with an async session, when the caller does."""
         if edge.kind == "run_sync" or edge.node in self.uses.in_run_sync:
             return False
-        is_mixed = edge.node in self.uses.both or not self.on_both_sides.isdisjoint(self.uses.taken.get(edge.node, ()))
+        is_mixed = self.gives_both(edge) or not self.on_both_sides.isdisjoint(self.uses.taken.get(edge.node, ()))
         return is_mixed or not self.passes_sync(edge.node)
 
     def passes_sync(self, call: libcst.CSTNode) -> bool:
@@ -321,7 +393,7 @@ class Facts:
         """Return the background tasks that are given a sync session wherever they are added."""
         added: dict[str, bool] = {}
         for edge in self.edges:
-            is_sync = self.passes_sync(edge.node) and edge.node not in self.uses.both
+            is_sync = self.passes_sync(edge.node) and not self.gives_both(edge)
             added[edge.callee] = added.get(edge.callee, True) and is_sync
         reasons = self.roots.async_reasons
         return {name for name, is_sync in added.items() if is_sync and set(reasons.get(name, ())) == {BACKGROUND_TASK}}

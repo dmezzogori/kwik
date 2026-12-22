@@ -296,11 +296,15 @@ def _with_async_sessions(
         args = _passed(symbols, edge.node, scope) if isinstance(edge.node, libcst.Call) else []
         is_sync = any(symbols.origins.holds_sync(arg, scope) for arg in args)
         found = [
-            value
+            ".".join(name for name in path if not name.startswith("["))
             for arg in args
-            for _, value in symbols.origins.sessions_in(symbols.origins.value(arg, scope), symbols.type_of(arg, scope))
+            for path, value in symbols.origins.sessions_in(
+                symbols.origins.value(arg, scope), symbols.type_of(arg, scope)
+            )
+            if value.state == State.ASYNC and _factories_of(symbols, value) <= rewritten
         ]
-        is_async = any(value.state == State.ASYNC and _factories_of(symbols, value) <= rewritten for value in found)
+        # What only an object has is of no matter next to a sync one, unless the function takes it out of that.
+        is_async = any(not path or not is_sync or _takes_out(a, edge.callee, path) for path in found)
         if edge.kind != "run_sync" and in_run_sync.isdisjoint(edge.within) and (is_async or not is_sync):
             givers = {_binder(symbols, arg, scope) for arg in args} if is_async else set()
             calls.append((edge.caller, edge.callee, {giver for giver in givers if giver is not None}))
@@ -329,6 +333,22 @@ def _with_async_sessions(
     while more := {callee for caller, callee, givers in calls if {caller, *givers} <= running} - running - left:
         running |= more
     return running
+
+
+def _takes_out(a: Analysis, function: str, path: str) -> bool:
+    """Tell whether the code of a function, or of what it leads to, names the last attribute on the way to a session."""
+    symbols, graph = a.facts.symbols, a.facts.graph
+    calls = [(edge.caller, edge.callee) for edge in graph.edges]
+    calls += [(name, other) for name, others in graph.overrides.items() for other in others]
+    reached = {function}
+    while more := {callee for caller, callee in calls if caller in reached} - reached:
+        reached |= more
+    sources = (symbols.index.modules[symbols.functions[name].module].wrapper.module for name in sorted(reached))
+    codes = [
+        source.code_for_node(symbols.functions[name].node)
+        for name, source in zip(sorted(reached), sources, strict=True)
+    ]
+    return any(f".{path.rpartition('.')[2]}" in code or "context=" in code for code in codes)
 
 
 def _binder(symbols: SymbolIndex, node: libcst.BaseExpression, scope: Scope) -> str | None:

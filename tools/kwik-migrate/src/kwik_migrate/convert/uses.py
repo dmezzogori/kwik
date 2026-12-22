@@ -144,7 +144,8 @@ class Part:
     A session, engine or connection that a call passes, or that an object it passes has.
 
     ``text`` is what gives it in the source, ``made`` the code that makes it, when that is in sight, and ``place`` the
-    function or module with that code. It is of ``either`` kind when it has sources of both.
+    function or module with that code. It is of ``either`` kind when it has sources of both. ``attribute`` is the one
+    of the object that has it, and empty when the call passes it itself, also in a container.
     """
 
     text: str
@@ -152,6 +153,7 @@ class Part:
     needs: frozenset[CallSite] = frozenset()
     made: str = ""
     place: str = ""
+    attribute: str = ""
 
 
 @dataclass(frozen=True, eq=False)
@@ -659,7 +661,10 @@ class _Finder:
             self.taken[site.node] = taken
         if site.node in self.sync_calls:
             parts = [part for node, value in values.items() for part in self._parts_of(node, value, types[node], site)]
-            if not all(part.kind == "sync" for part in parts):
+            has_one = any(value.is_sync for value in values.values())
+            if not has_one and parts and all(part.kind == "async" for part in parts):
+                self.sync_calls.remove(site.node)  # only a method makes a sync one, for what calls that
+            elif not all(part.kind == "sync" for part in parts):
                 self.both[site.node] = tuple(parts)
         for callee in callees:
             self._add_mixed(site, call, callee)
@@ -680,7 +685,8 @@ class _Finder:
         for path, part in self._symbols.origins.sessions_in(value, type_):
             text = code_of(node) + "".join(name if name.startswith("[") else f".{name}" for name in path)
             made, place = self._source_of(value.cls or type_, path) if path else self._source(node, site.scope)
-            yield Part(text, KINDS_OF_PARTS[part.state], self._sites(part), made, place)
+            attribute = next((name for name in reversed(path) if not name.startswith("[")), "")
+            yield Part(text, KINDS_OF_PARTS[part.state], self._sites(part), made, place, attribute)
 
     def _source(self, node: libcst.BaseExpression, scope: Scope) -> tuple[str, str]:
         """Return the call that makes the object of a variable, with the function or module it is in."""

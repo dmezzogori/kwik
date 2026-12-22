@@ -824,7 +824,9 @@ class _Outcome:
             # In a function that cannot await, a type would not help.
             code, _, _ = self._finding(use.code.owner, use.code.caller, None, module=use.code.module)
             fix = findings.ANNOTATE if code == "CV022" else None
-            detail, fix = (findings.MIXED, findings.SEPARATE) if use.is_mixed else (findings.UNTYPED, fix)
+            # On the sync side, another call gives it a sync one.
+            is_mixed = use.is_mixed or (code == "CV022" and use.code.caller in self.facts.pinned)
+            detail, fix = (findings.MIXED, findings.SEPARATE) if is_mixed else (findings.UNTYPED, fix)
             self._block(use.code, use.target, use.site, detail=detail, fix=fix)
 
     def place_wrappers(self) -> None:

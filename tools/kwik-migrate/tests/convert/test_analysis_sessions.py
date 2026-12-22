@@ -166,6 +166,85 @@ def test_an_object_whose_class_has_no_async_session(tmp_path: Path, init: str) -
     assert (a.blocked, a.entries) == ((), ())
 
 
+UNIT = (
+    "class Unit:\n    def __init__(self, session: Session):\n        self.session = session\n"
+    "    def run(self):\n        self.session.flush()\n        self.copy(Session(eng))\n"
+)
+
+
+COPY_OLD = "def copy(self, old: Session):\n        "
+
+
+@pytest.mark.parametrize(
+    "methods",
+    [
+        [f"{COPY_OLD}return old.scalar(1)\n"],
+        [
+            f"{COPY_OLD}self.rows = old.scalar(1)\n        return self.name, self.other(old)\n",
+            "def other(self, old: Session):\n        old.flush()\n",
+        ],
+        ["@staticmethod\n", "def copy(old: Session):\n        return old.scalar(1)\n"],
+        ["@classmethod\n", "def copy(cls, old: Session):\n        return old.scalar(1)\n"],
+        [
+            f"{COPY_OLD}with self.archive() as s:\n            self.write(s)\n",
+            "def archive(self):\n        return Session(eng)\n",
+            "def write(self, s: Session):\n        s.flush()\n",
+        ],
+    ],
+)
+def test_a_sync_session_that_a_method_uses_alone(tmp_path: Path, methods: list[str]) -> None:
+    """That its object has an async one as well is no matter: the method stays sync, and is right."""
+    copy = "".join(f"    {method}" for method in methods)
+    a = source_analysis(tmp_path, f"{UNIT}{copy}{ROUTE}Unit(session).run()\n")
+    assert (names(a), a.entries, a.split_needed) == ({"Unit.run", "route"}, (), {})
+    assert awaited(a) == ["self.session.flush()", "Unit(session).run()"]
+    # So is the sync session of an object with one of each.
+    both = "class Both:\n    def __init__(self, session: Session, old: Session):\n        self.session = session\n"
+    both += "        self.old = old\n    def go(self):\n        self.old.flush()\n"
+    a = source_analysis(tmp_path, f"{both}{ROUTE}session.flush()\n    Both(session, Session(eng)).go()\n")
+    assert (names(a), a.entries) == ({"route"}, ())
+    # And a function that gets a context for something else.
+    count = "def count(ctx: Context, old: Session):\n    return old.scalar(ctx.user)\n"
+    a = source_analysis(tmp_path, f"{count}{ROUTE}session.flush()\n    count(ctx, Session(eng))\n")
+    assert (names(a), a.entries) == ({"route"}, ())
+
+
+@pytest.mark.parametrize(
+    "methods",
+    [
+        [f"{COPY_OLD}self.session.add(old.scalar(1))\n        self.session.commit()\n"],
+        [f"{COPY_OLD}db = self.session\n        db.scalar(old.scalar(1))\n"],
+        [
+            f"{COPY_OLD}self.save(old.scalar(1))\n",
+            "def save(self, row):\n        self.keep(row)\n",
+            "def keep(self, row):\n        self.session.scalar(row)\n",
+        ],
+        [
+            f"{COPY_OLD}self.db.scalar(old.scalar(1))\n",
+            "@property\n",
+            "def db(self) -> Session:\n        return self.session\n",
+        ],
+        [
+            f"{COPY_OLD}self.get().scalar(old.scalar(1))\n",
+            "def get(self) -> Session:\n        return self.session\n",
+        ],
+        [f"{COPY_OLD}def save(row):\n            self.session.scalar(row)\n        save(old.scalar(1))\n"],
+        [f"{COPY_OLD}old.flush()\n        keep(self)\n"],
+    ],
+)
+def test_a_sync_session_next_to_the_one_of_the_object(tmp_path: Path, methods: list[str]) -> None:
+    """The method, or something it calls, takes the async one out of the object: it needs one of each."""
+    copy = "".join(f"    {method}" for method in methods)
+    keep = "def keep(unit: Unit):\n    unit.session.flush()\n"
+    a = source_analysis(tmp_path, f"{UNIT}{copy}{keep}{ROUTE}Unit(session).run()\n")
+    assert "CV020" in codes(a)
+    assert "`Session(eng)` is sync, and `self.session` is async" in a.entries[0].message
+    # A context is one that a coroutine of kwik takes its session from.
+    get = "def get(ctx: Context, old: Session):\n    old.flush()\n    return crud_users.get(entity_id=1, context=ctx)\n"
+    a = source_analysis(tmp_path, f"{get}{ROUTE}get(ctx, Session(eng))\n")
+    assert codes(a) == ["CV020"]
+
+
 def test_classes_that_have_each_other(tmp_path: Path) -> None:
     """The session of one of them is found from the other."""
     source = f"{KNOWN}    def pair(self):\n        self.unit = Unit(self)\n"
@@ -531,6 +610,25 @@ def test_an_untyped_function_that_gets_a_session_factory(
     assert (blocked(a), codes(a)) == (left, ["CV022"])
     # Of one that stays sync there is nothing to say.
     assert source_analysis(tmp_path, f"{start}    {use.format('old')}\n").blocked == ()
+
+
+@pytest.mark.parametrize(
+    ("source", "use"),
+    [
+        (COUNT.format("make"), "count(Local) + count(old)"),
+        (COUNT.format("make"), "count(old)\n    count(request.app.state.SessionLocal)"),
+        (f"{COUNT.format('make')}{OUTER}", "outer(old)\n    outer(Local)"),
+        ("def count(s):\n    s.scalar(1)\n    s.close()\n", "count(Local()) + count(old())"),
+        ("def count(s):\n    s.scalar(1)\n    s.close()\n", "count(Session(eng))\n    count(Local())"),
+    ],
+)
+def test_an_untyped_function_that_gets_one_of_each_kind(tmp_path: Path, source: str, use: str) -> None:
+    """The class of neither is right for it: its finding is that of an object of either kind."""
+    start = f"{MAKERS}{source}@router.get('/')\nasync def route(request: Request):\n    await Local().flush()\n"
+    a = source_analysis(tmp_path, f"{start}    {use}\n")
+    assert (blocked(a), codes(a)) == (USES_OF_MADE, ["CV022"])
+    assert "a sync one from one of its sources, and an async one from another" in a.entries[0].message
+    assert "keep the code of the sync one apart" in (a.entries[0].fix or "")
 
 
 def test_an_untyped_function_that_gets_a_session_factory_and_is_converted(tmp_path: Path) -> None:
