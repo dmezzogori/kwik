@@ -496,14 +496,20 @@ def test_function_with_a_finding_of_the_analysis(tmp_path: Path, source: str, co
 
 
 def test_tasks_of_celery(tmp_path: Path) -> None:
-    """A task is reported by its own rules, and what only a task leads to stays sync with it."""
+    """A task is reported by its own rules, which say what to do with all that only this task leads to."""
     source = (
         "from celery import shared_task\n@shared_task\ndef task(i):\n"
         "    with create_session(create_engine()) as session:\n"
-        "        helper(session)\n        session.commit()\ndef helper(session: Session):  # CV021\n"
+        "        helper(session)\n        session.commit()\ndef helper(session: Session):\n"
         "    session.scalar(1)\n"
     )
-    [entry] = check(tmp_path, source)
+    check(tmp_path / "reported", source)
+    # One that needs nothing has no entry, but for what uses a sync session there.
+    source = (
+        "from celery import shared_task\n@shared_task\ndef task(i):\n    helper()\n"
+        "def helper():  # CV021\n    with Session(eng) as session:\n        session.scalar(1)\n"
+    )
+    [entry] = check(tmp_path / "untouched", source)
     assert entry.message.endswith("only tasks of Celery that stay sync lead to it")
 
 

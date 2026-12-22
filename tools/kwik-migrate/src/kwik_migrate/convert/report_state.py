@@ -53,6 +53,7 @@ TRANSLATE = "write it with `select(...)`, as `kwik-migrate prepare query` does, 
 OWN_SESSION = "give it a sync engine or session of its own: it cannot use one of the async code"
 NOTHING_TO_DO = "its session needs no change while it stays sync"
 ADD_ROOT = "add it to `async_roots` when async code runs it"
+ONLY_TASKS = "only tasks of Celery that stay sync lead to it"
 REMOVE = "remove it, with what uses it"
 
 LAZY = "loads lazily, which an async session cannot do"
@@ -444,7 +445,7 @@ class _Rules:
         session that blocks the event loop has a finding of the special rewrites, and so has a method that is missing.
         A function that SQLAlchemy, or the bridge of kwik, gives the sync session inside an async one is as it has to
         be, and so is one of the tests that has a sync session. A task of Celery that is not split has rules of its own,
-        with the functions in it; one that is split is a coroutine function here.
+        with the functions in it and those that only it leads to; one that is split is a coroutine function here.
 
         Not seen: a function that only makes a session, or passes one on, to code that is reported itself or that is
         not in the project; code of a module or class; engines and connections; a session that nothing in the function
@@ -461,7 +462,10 @@ class _Rules:
         }
         for info, uses in self._kept.items():
             has_own, is_async = all(use.is_own for use in uses), any(use.shared for use in uses)
-            reason, fix = self._why_sync(info.name, has_own=has_own, is_async=is_async or info.name in on_async_engine)
+            is_async = is_async or info.name in on_async_engine
+            reason, fix = self._why_sync(info.name, has_own=has_own, is_async=is_async)
+            if reason == ONLY_TASKS and info.name in self._from_left_tasks and not is_async:
+                continue
             message = f"`{info.name}` stays sync and uses a session, as in `{uses[0].text}`: {reason}"
             yield self._entry("CV021", info.module, info.span.line, message, fix)
 
@@ -592,6 +596,12 @@ class _Rules:
         """The functions that tasks of Celery lead to."""
         return self._reached_from(self._facts.tasks)
 
+    @cached_property
+    def _from_left_tasks(self) -> frozenset[str]:
+        """Those that only tasks lead to which are left as they are: the entry of the task is about them too."""
+        tasks = self._facts.tasks
+        return self._from_tasks - self._reached_from(name for name in tasks if not self._analysis.is_in_left_task(name))
+
     def _why_sync(self, function: str, *, has_own: bool, is_async: bool) -> tuple[str, str]:  # noqa: PLR0911
         """
         Return why a function stays sync, and what to do: nothing when its sessions are sync ones of its own.
@@ -613,7 +623,7 @@ class _Rules:
         if function in self._analysis.in_event_loop:
             return "its session is a sync one", fix
         if function in self._from_tasks:
-            return "only tasks of Celery that stay sync lead to it", fix
+            return ONLY_TASKS, fix
         root = f"{ADD_ROOT}: {NOTHING_TO_DO}" if has_own else f"{ADD_ROOT}, or {OWN_SESSION.partition(':')[0]}"
         return "nothing in sight runs it in the event loop", root
 
