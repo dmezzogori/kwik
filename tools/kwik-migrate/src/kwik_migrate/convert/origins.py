@@ -829,7 +829,30 @@ class Origins:
             return self._built(cls, constructor, passed[1:])
         named = [(arg.keyword.value, self._value(arg.value, scope, given)) for arg in call.args if arg.keyword]
         others = self._values((arg.value for arg in call.args if not arg.keyword), scope, given)
+        fields = [] if any(arg.star for arg in call.args) else self._fields_by_place(cls)
+        if len(others) <= len(fields):
+            return build(cls, [*zip(fields, others, strict=False), *named])
         return build(cls, [*named, *([(OTHERS, derive(others))] if others else [])], others)
+
+    def _fields_by_place(self, cls: str) -> list[str]:
+        """Return the fields of a dataclass in the order of its generated constructor, none when that is not certain."""
+        infos = [self._symbols.classes[one] for one in self._symbols.mro(cls) if one in self._symbols.classes]
+        fields = self._symbols.declared_fields(cls)
+        for info in infos:
+            options = [d.decorator for d in info.node.decorators if isinstance(d.decorator, libcst.Call)]
+            if info.decorators != (names.DATACLASS,) or any(arg.keyword for call in options for arg in call.args):
+                return []
+        bindings = [binding for info in infos for name in fields for binding in info.scope.bindings.get(name, [])]
+        for binding in bindings:
+            if (
+                not isinstance(binding, Assigned)
+                or binding.annotation is None
+                or isinstance(binding.value, libcst.Call)
+            ):
+                return []
+            if not names.NO_FIELDS.isdisjoint(self._symbols.classes_in(binding.annotation, binding.scope)):
+                return []
+        return fields
 
     def _built(self, cls: str, constructor: RawFunction, passed: Given) -> Value:
         """Return an object from what its constructor is given: it also holds what the constructors that run assign."""

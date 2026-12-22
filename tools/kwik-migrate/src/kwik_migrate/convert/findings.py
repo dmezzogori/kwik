@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.analysis import Blocked
     from kwik_migrate.convert.fixpoint import Facts, Stay
+    from kwik_migrate.convert.symbols import SymbolIndex
     from kwik_migrate.convert.uses import CallSite, Part
     from kwik_migrate.report import Entry
 
@@ -54,6 +55,7 @@ UNPROVEN = "it is called in a way that does not prove that its coroutine comes b
 OF_PROTOCOL = "it is a method of the protocol `{}`, which any class may take the place of"
 HIDDEN = "its decorator {} may not give its coroutine"
 DECORATED = "its decorator calls it without awaiting it"
+READ_BY_WRAPPER = "it becomes an async generator, which the wrapper reads as a sync one"
 AROUND = "it {}, and gets the coroutine before it has run"
 IN_WRAPPER = "in the wrapper `{}`, which has to await what it is around as well"
 LIBRARY_AROUND = "`{}` takes the plain wrapper `{}` for a sync function, and is done before the coroutine has run"
@@ -95,6 +97,7 @@ MAKE_ASYNC = (
 SEPARATE = "make both async, or keep the code of the sync one apart"
 MANAGE_ASYNC = "make it an `@asynccontextmanager`, or use `kwik.database.async_session_scope`"
 AWAIT_IN_WRAPPER = "add an `async def` wrapper that awaits it, chosen with `inspect.iscoroutinefunction`"
+ITERATE_IN_WRAPPER = "make the wrapper an `async def` one that reads it with `async for`"
 AWAIT_IT_THERE = "await it in the wrapper"
 AWAIT_BELOW = "make `{}` an `async def` wrapper that awaits it, chosen with `inspect.iscoroutinefunction`"
 UNFIT = "give it another name, or make it a coroutine"
@@ -179,10 +182,7 @@ class Findings:
             case "started":
                 message = f"`{first.holder}` enters what `{first.target}` gives: {first.reason}"
                 return self._entry("CV022", *place, message, first.fix or "")
-            case "script":
-                message = f"`{first.target}` becomes a coroutine, and {first.reason}"
-                return self._entry("CV022", *place, message, first.fix or "")
-            case "stack":
+            case "script" | "stack":
                 message = f"`{first.target}` becomes a coroutine, and {first.reason}"
                 return self._entry("CV022", *place, message, first.fix or "")
             case "value":
@@ -222,20 +222,10 @@ class Findings:
         if others:
             message += f"; also {_names(others)}"
         fix = first.fix or AWAIT_IT
-        if first.fix is None and self._is_in_main(first.site):
+        if first.fix is None and is_in_main(first.site, self._facts.symbols):
             started = next((item.target for item in items if item.target in self._facts.symbols.functions), "main")
             fix = RUN.format(started.rpartition(".")[2])
         return self._entry("CV022", first.site.module, first.site.line, message, fix)
-
-    def _is_in_main(self, site: CallSite) -> bool:
-        """Tell whether a place is in the ``if __name__ == "__main__":`` block of its module."""
-        info = self._facts.symbols.index.modules[site.module]
-        for statement in info.wrapper.module.body:
-            if isinstance(statement, libcst.If) and _is_main_test(statement.test):
-                span = info.wrapper.resolve(PositionProvider)[statement]
-                if span.start.line <= site.line <= span.end.line:
-                    return True
-        return False
 
     def missing_parameters(self) -> Iterator[Entry]:
         """Yield an entry for each method in the place of one of kwik that lacks a parameter added in 2.0."""
@@ -257,6 +247,17 @@ class Findings:
             where = f" in `{item.function}`" if item.function is not None else ""
             message = f"{item.kind}{where}: {item.problem}"
             yield self._entry("CV011", item.module, item.span.line, message, FOLLOW)
+
+
+def is_in_main(site: CallSite, symbols: SymbolIndex) -> bool:
+    """Tell whether a place is in the ``if __name__ == "__main__":`` block of its module."""
+    info = symbols.index.modules[site.module]
+    for statement in info.wrapper.module.body:
+        if isinstance(statement, libcst.If) and _is_main_test(statement.test):
+            span = info.wrapper.resolve(PositionProvider)[statement]
+            if span.start.line <= site.line <= span.end.line:
+                return True
+    return False
 
 
 def _is_main_test(test: libcst.BaseExpression) -> bool:

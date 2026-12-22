@@ -352,14 +352,36 @@ def _check_decorated(a: Analysis, known: set[CallSite]) -> None:
 
 
 def _gives_back(source: str) -> bool:
-    """Tell whether a function ends in ``return f(...)``, or ``x = f(...)`` and ``return x``, after plain statements."""
+    """Tell whether each way through a function ends in ``return f(...)``, or ``x = f(...)`` and ``return x``."""
     [function] = ast.parse(source).body
     assert isinstance(function, ast.FunctionDef)
-    *before, last = function.body
+    return all(map(_ends_in_a_call, _ways(function.body)))
+
+
+def _ways(body: list[ast.stmt]) -> list[list[ast.stmt]]:
+    """Return the statements on each way through a block, up to a ``return``."""
+    ways: list[list[ast.stmt]] = [[]]
+    for statement in body:
+        inner = [[statement]]
+        if isinstance(statement, ast.If):
+            inner = [*_ways(statement.body), *_ways(statement.orelse)]
+        elif isinstance(statement, ast.Match):
+            inner = [way for case in statement.cases for way in _ways(case.body)]
+        ways = [
+            combined
+            for way in ways
+            for combined in ([way] if way and isinstance(way[-1], ast.Return) else [[*way, *more] for more in inner])
+        ]
+    return ways
+
+
+def _ends_in_a_call(way: list[ast.stmt]) -> bool:
+    *before, last = way
     if isinstance(last, ast.Return) and isinstance(last.value, ast.Name) and before:
         *before, last = before
-    is_call = isinstance(getattr(last, "value", None), ast.Call)
-    blocks = (ast.With, ast.Try, ast.For, ast.While, ast.Raise, ast.Return)
-    calls = {ast.unparse(node.func) for one in before for node in ast.walk(one) if isinstance(node, ast.Call)}
-    is_plain = not any(isinstance(node, blocks) for one in before for node in ast.walk(one))
-    return is_call and is_plain and calls <= {"kwargs.setdefault", "new.update", "len", "dict"}
+    call = getattr(last, "value", None)
+    if not isinstance(call, ast.Call):
+        return False
+    others = [node for one in before for node in ast.walk(one)]
+    called = {ast.unparse(node.func) for node in others if isinstance(node, ast.Call)}
+    return not any(isinstance(node, ast.Return) for node in others) and ast.unparse(call.func) not in called

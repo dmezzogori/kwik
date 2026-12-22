@@ -2,8 +2,8 @@
 What the wrapper of a decorator does with the function it is around.
 
 Once the function is a coroutine, a wrapper that does not await gets the coroutine and not its result, before any of it
-has run. Only a wrapper that gives it back at once is still right: what it catches, times, locks or repeats is over by
-then. So everything else that it does counts, but for the preparation of the arguments.
+has run. What it catches, times, locks or repeats is over by then, and so is what it does after the call. What it does
+before is right as it is, since the caller awaits at once: the order stays.
 """
 
 from __future__ import annotations
@@ -15,16 +15,16 @@ import libcst
 from kwik_migrate.convert import names
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Sequence
+    from collections.abc import Collection, Sequence
 
-    from kwik_migrate.convert.scopes import RawFunction, Scope
+    from kwik_migrate.convert.scopes import RawFunction
     from kwik_migrate.convert.symbols import SymbolIndex
 
 HANDLES = "handles what it raises"
 FINISHES = "runs `finally` after it"
 REPEATS = "repeats it"
 HOLDS = "keeps `{}` open around it"
-RUNS_BEFORE = "runs code before it"
+CALLS_INSIDE = "calls it in a function of its own"
 RUNS_AFTER = "runs code after it"
 READS = "works on what it gives"
 RETURNS = "may return something else"
@@ -53,30 +53,18 @@ def without_await(wrapper: RawFunction, function: str, symbols: SymbolIndex) -> 
     return tuple(call for call in code.calls if call not in settled)
 
 
-def doings(wrapper: RawFunction, function: str, symbols: SymbolIndex) -> tuple[str, ...]:
+def doings(wrapper: RawFunction, function: str, *, of_generator: bool = False) -> tuple[str, ...]:
     """
     Return what a plain wrapper does besides giving back what ``function`` returns, as ends of a sentence.
 
-    That is nothing when it ends in ``return function(...)``, or in ``return x`` right after ``x = function(...)``, and
-    all before it only prepares the arguments.
+    That is nothing when each way through it ends in ``return function(...)``, or in ``return x`` after
+    ``x = function(...)`` with nothing in between, and none of that is inside a ``with``, a ``try`` or a loop. A call of
+    a generator function runs nothing of it, so for one only the use of what it gives counts.
     """
-    statements = _flat(wrapper.node.body)
-    preparation = _Preparation(wrapper, function, symbols)
-    match statements:
-        case [*before, libcst.Return(value=libcst.Call() as call)]:
-            pass
-        case [*before, first, libcst.Return(value=libcst.Name(value=name))] if name == _assigned_name(first):
-            call = first.value  # type: ignore[union-attr]
-        case _:
-            before, call = [], None
-    if isinstance(call, libcst.Call) and _is_name(call.func, function):
-        is_pure = all(preparation.is_pure(arg.value) for arg in call.args)
-        if is_pure and all(map(preparation.accepts, before)):
-            return ()
-    reader = _Around(function, preparation)
-    wrapper.node.body.visit(reader)
-    found = tuple(dict.fromkeys(reader.found))
-    return found or (() if _always_returns(statements) else (RETURNS,))
+    reader = _Around(function)
+    is_open = reader.read(_flat(wrapper.node.body), is_called=False) is not None
+    found = [*reader.found, *([RETURNS] if is_open else [])]
+    return tuple(dict.fromkeys(doing for doing in found if doing == READS or not of_generator))
 
 
 def _is_name(node: libcst.CSTNode | None, name: str) -> bool:
@@ -89,17 +77,6 @@ def _flat(block: libcst.BaseSuite) -> list[libcst.CSTNode]:
     for statement in block.body:
         found += statement.body if isinstance(statement, libcst.SimpleStatementLine) else [statement]
     return found
-
-
-def _always_returns(statements: Sequence[libcst.CSTNode]) -> bool:
-    match statements:
-        case [*_, libcst.Return()]:
-            return True
-        case [*_, libcst.If(body=body, orelse=libcst.If() as orelse)]:
-            return _always_returns(_flat(body)) and _always_returns([orelse])
-        case [*_, libcst.If(body=body, orelse=libcst.Else(body=orelse))]:
-            return _always_returns(_flat(body)) and _always_returns(_flat(orelse))
-    return False
 
 
 def _assigned_name(statement: libcst.CSTNode) -> str | None:
@@ -135,198 +112,120 @@ class _Calls(libcst.CSTVisitor):
             self.assigned.append((name, node.value))
 
 
-class _Preparation:
-    """Tells the code that only prepares arguments: it reads names and changes the wrapper's own containers."""
+class _Around:
+    """
+    Reads the code around the calls of a function, one way through it after the other.
 
-    def __init__(self, wrapper: RawFunction, function: str, symbols: SymbolIndex) -> None:
-        self._scope: Scope = wrapper.scope
-        self._function = function
-        self._symbols = symbols
-        self._containers = {param.name.value for kind, param in wrapper.parameters if kind.startswith("var_")}
+    Each method that reads tells whether the function was called once the code has run, given whether it was before, or
+    gives None when the code ends the wrapper.
+    """
 
-    def accepts(self, statement: libcst.CSTNode) -> bool:
-        """Tell whether a statement is of that kind; a container that it makes is one from there on."""
-        match statement:
-            case libcst.Pass() | libcst.Continue() | libcst.Break():
-                return True
-            case libcst.Expr(value=value):
-                return self.is_pure(value)
-            case libcst.If(test=test, body=body, orelse=orelse):
-                blocks = [
-                    body,
-                    *([] if orelse is None else [orelse.body if isinstance(orelse, libcst.Else) else orelse]),
-                ]
-                return self.is_pure(test) and all(self._accepts_all(block) for block in blocks)
-            case libcst.Assign(targets=targets, value=value):
-                is_own = all(self._is_target(target.target) for target in targets)
-            case libcst.AnnAssign(target=target, value=value) | libcst.AugAssign(target=target, value=value):
-                is_own = self._is_target(target)
-            case _:
-                return False
-        if (name := _assigned_name(statement)) is not None and self._makes_container(value):
-            self._containers.add(name)
-        elif name is not None:
-            self._containers.discard(name)
-        return is_own and (value is None or self.is_pure(value))
-
-    def _accepts_all(self, block: libcst.CSTNode) -> bool:
-        return self.accepts(block) if isinstance(block, libcst.If) else all(map(self.accepts, _flat(block)))
-
-    def _is_target(self, target: libcst.BaseExpression) -> bool:
-        match target:
-            case libcst.Name(value=name):
-                return name != self._function and name not in self._scope.redirects
-            case libcst.Tuple(elements=elements) | libcst.List(elements=elements):
-                return all(self._is_target(element.value) for element in elements)
-            case libcst.Subscript(value=libcst.Name(value=name)):
-                return name in self._containers
-        return False
-
-    def _makes_container(self, value: libcst.BaseExpression | None) -> bool:
-        match value:
-            case libcst.Dict() | libcst.List() | libcst.Tuple() | libcst.Set():
-                return True
-            case libcst.Subscript(value=libcst.Name(value=name)):
-                return name in self._containers and isinstance(value.slice[0].slice, libcst.Slice)
-            case libcst.Call(func=func):
-                return self._symbols.resolve(func, self._scope) in names.CONTAINERS
-        return False
-
-    def is_pure(self, expression: libcst.BaseExpression) -> bool:
-        """Tell whether evaluating an expression runs no code of the project or of a library that is not known."""
-        reader = _Impure(self)
-        expression.visit(reader)
-        return not reader.found
-
-    def is_pure_call(self, call: libcst.Call) -> bool:
-        """Tell whether a call is one of a plain function of Python, or of a method of one of the containers."""
-        match call.func:
-            case libcst.Attribute(value=libcst.Name(value=name), attr=libcst.Name(value=method)):
-                if name in self._containers:
-                    return method in names.CONTAINER_METHODS
-        return self._symbols.resolve(call.func, self._scope) in names.PURE_CALLS
-
-
-class _Impure(libcst.CSTVisitor):
-    def __init__(self, preparation: _Preparation) -> None:
-        super().__init__()
-        self.found = False
-        self._preparation = preparation
-
-    def visit_Call(self, node: libcst.Call) -> None:
-        self.found = self.found or not self._preparation.is_pure_call(node)
-
-    def visit_Await(self, node: libcst.Await) -> None:  # noqa: ARG002
-        self.found = True
-
-    def visit_Yield(self, node: libcst.Yield) -> None:  # noqa: ARG002
-        self.found = True
-
-
-class _Around(libcst.CSTVisitor):
-    """Collects what the code around the calls of a function does."""
-
-    def __init__(self, function: str, preparation: _Preparation) -> None:
-        super().__init__()
+    def __init__(self, function: str) -> None:
         self.found: list[str] = []
         self._function = function
-        self._preparation = preparation
-        self._around: list[str] = []
+        self._around: tuple[str, ...] = ()
+        """What the code is inside, that does something to a call in it."""
         self._results: set[str] = set()
-        self._is_called = False
-        self._is_covered = False
-        """The code is that of a handler, or of ``finally``, of a call."""
+        """The variables with what the function gave."""
 
-    def _enter(self, *doings: str) -> None:
-        self._around += doings
+    def read(self, statements: Sequence[libcst.CSTNode], *, is_called: bool, is_covered: bool = False) -> bool | None:
+        """Read the statements of a block; what a handler does is ``is_covered`` by what it handles."""
+        state: bool | None = is_called
+        for statement in statements:
+            if state is None:
+                break
+            state = self._read(statement, is_called=state, is_covered=is_covered)
+        return state
 
-    def _leave(self, count: int = 1) -> None:
-        del self._around[len(self._around) - count :]
+    def _inside(self, block: libcst.BaseSuite, doings: Sequence[str], *, is_called: bool) -> bool | None:
+        outer = self._around
+        self._around = (*outer, *doings)
+        state = self.read(_flat(block), is_called=is_called)
+        self._around = outer
+        return state
 
-    # -- what a call is inside ---------------------------------------------------------------------------------
+    def _read(self, statement: libcst.CSTNode, *, is_called: bool, is_covered: bool) -> bool | None:
+        state: bool | None
+        match statement:
+            case libcst.If(test=test, body=body, orelse=orelse):
+                is_called = self._evaluate(test, is_called=is_called, is_covered=is_covered)
+                ways = [self.read(_flat(body), is_called=is_called, is_covered=is_covered)]
+                other = [orelse] if isinstance(orelse, libcst.If) else [] if orelse is None else _flat(orelse.body)
+                ways.append(self.read(other, is_called=is_called, is_covered=is_covered))
+                state = _joined(ways)
+            case libcst.For(iter=head, body=body, orelse=orelse) | libcst.While(test=head, body=body, orelse=orelse):
+                is_called = self._evaluate(head, is_called=is_called, is_covered=is_covered)
+                inner = self._inside(body, [REPEATS], is_called=is_called)
+                state = is_called or bool(inner) or (inner is None and bool(self._calls_in(body)))
+                state = state if orelse is None else self.read(_flat(orelse.body), is_called=state)
+            case libcst.With(items=items, body=body):
+                for item in items:
+                    is_called = self._evaluate(item.item, is_called=is_called, is_covered=is_covered)
+                state = self._inside(body, [HOLDS.format(_code(item.item)) for item in items], is_called=is_called)
+            case libcst.Try() | libcst.TryStar():
+                state = self._read_try(statement, is_called=is_called)
+            case libcst.Match(subject=subject, cases=cases):
+                is_called = self._evaluate(subject, is_called=is_called, is_covered=is_covered)
+                state = _joined([is_called, *(self.read(_flat(one.body), is_called=is_called) for one in cases)])
+            case libcst.FunctionDef() | libcst.ClassDef():
+                self.found += [CALLS_INSIDE] if self._calls_in(statement) else []
+                state = is_called
+            case _:
+                state = self._read_simple(statement, is_called=is_called, is_covered=is_covered)
+        return state
 
-    def visit_For_body(self, node: libcst.For) -> None:  # noqa: ARG002
-        self._enter(REPEATS)
+    def _read_try(self, statement: libcst.Try | libcst.TryStar, *, is_called: bool) -> bool | None:
+        doings = [*([HANDLES] if statement.handlers else []), *([FINISHES] if statement.finalbody is not None else [])]
+        state = self._inside(statement.body, doings, is_called=is_called)
+        is_covered = bool(self._calls_in(statement.body))
+        if statement.orelse is not None and state is not None:
+            state = self.read(_flat(statement.orelse.body), is_called=state)
+        started = is_called or is_covered
+        ways = [self.read(_flat(h.body), is_called=started, is_covered=is_covered) for h in statement.handlers]
+        if statement.finalbody is not None:
+            self.read(_flat(statement.finalbody.body), is_called=started, is_covered=is_covered)
+        return _joined([state, *ways])
 
-    def leave_For_body(self, node: libcst.For) -> None:  # noqa: ARG002
-        self._leave()
-
-    def visit_While_body(self, node: libcst.While) -> None:  # noqa: ARG002
-        self._enter(REPEATS)
-
-    def leave_While_body(self, node: libcst.While) -> None:  # noqa: ARG002
-        self._leave()
-
-    def visit_Try_body(self, node: libcst.Try) -> None:
-        self._enter(*_of_try(node))
-
-    def leave_Try_body(self, node: libcst.Try) -> None:
-        self._leave(len(_of_try(node)))
-        self._is_covered = bool(self._calls_in(node.body))
-
-    def leave_Try(self, original_node: libcst.Try) -> None:  # noqa: ARG002
-        self._is_covered = False
-
-    def visit_With_body(self, node: libcst.With) -> None:
-        self._enter(*(HOLDS.format(_code(item.item)) for item in node.items))
-
-    def leave_With_body(self, node: libcst.With) -> None:
-        self._leave(len(node.items))
-
-    # -- statements --------------------------------------------------------------------------------------------
-
-    def visit_If(self, node: libcst.If) -> None:
-        if not self._preparation.is_pure(node.test):
-            self._add([RUNS_AFTER if self._is_called else RUNS_BEFORE])
-
-    def visit_SimpleStatementLine(self, node: libcst.SimpleStatementLine) -> bool:
-        for statement in node.body:
-            self._read(statement)
-        return False
-
-    def visit_SimpleStatementSuite(self, node: libcst.SimpleStatementSuite) -> bool:
-        for statement in node.body:
-            self._read(statement)
-        return False
-
-    def visit_FunctionDef(self, node: libcst.FunctionDef) -> bool:
+    def _evaluate(self, node: libcst.CSTNode, *, is_called: bool, is_covered: bool) -> bool:
+        """Read an expression that a statement starts with."""
         if self._calls_in(node):
-            self._add([RUNS_BEFORE])
-        return False
+            self.found += [*self._around, READS]
+            return True
+        if _reads(node, self._results):
+            self.found.append(READS)
+        elif is_called and not is_covered:
+            self.found.append(RUNS_AFTER)
+        return is_called
+
+    def _read_simple(self, statement: libcst.CSTNode, *, is_called: bool, is_covered: bool) -> bool | None:
+        value, name = getattr(statement, "value", None), _assigned_name(statement)
+        is_end = isinstance(statement, libcst.Return | libcst.Raise)
+        calls = self._calls_in(statement)
+        if calls:
+            is_kept = name is not None or isinstance(statement, libcst.Return)
+            is_whole = is_kept and value is calls[0]
+            self.found += [*self._around, *([] if is_whole else [READS])]
+            self._results |= {name} if name is not None else set()
+            return None if is_end else True
+        is_result = isinstance(value, libcst.Name) and value.value in self._results
+        if isinstance(statement, libcst.Return):
+            self.found += [] if is_result else [READS if _reads(statement, self._results) else RETURNS]
+        elif _reads(statement, self._results):
+            self.found.append(READS)
+        elif is_called and not is_covered and not isinstance(statement, libcst.Pass | libcst.Continue | libcst.Break):
+            self.found.append(RUNS_AFTER)
+        return None if is_end else is_called
 
     def _calls_in(self, node: libcst.CSTNode) -> list[libcst.Call]:
         code = _Calls(self._function)
         node.visit(code)
         return code.calls
 
-    def _add(self, doings: Iterable[str]) -> None:
-        self.found += doings
 
-    def _read(self, statement: libcst.CSTNode) -> None:
-        calls = self._calls_in(statement)
-        value = getattr(statement, "value", None)
-        if calls:
-            self._is_called = True
-            self._add(self._around)
-            is_whole = len(calls) == 1 and value is calls[0]
-            name = _assigned_name(statement)
-            if is_whole and not all(self._preparation.is_pure(arg.value) for arg in calls[0].args):
-                self._add([RUNS_BEFORE])
-            if name is not None:
-                self._results.add(name)
-            if not is_whole or (name is None and not isinstance(statement, libcst.Return)):
-                self._add([READS])
-        elif isinstance(statement, libcst.Return):
-            if not (isinstance(value, libcst.Name) and value.value in self._results):
-                self._add([READS if _reads(statement, self._results) else RETURNS])
-        elif _reads(statement, self._results):
-            self._add([READS])
-        elif not self._is_covered and not self._preparation.accepts(statement):
-            self._add([RUNS_AFTER if self._is_called else RUNS_BEFORE])
-
-
-def _of_try(node: libcst.Try) -> Sequence[str]:
-    return [*([HANDLES] if node.handlers else []), *([FINISHES] if node.finalbody is not None else [])]
+def _joined(ways: Sequence[bool | None]) -> bool | None:
+    """Return whether the function was called after one of several ways, None when all of them end the wrapper."""
+    going = [way for way in ways if way is not None]
+    return any(going) if going else None
 
 
 def _code(node: libcst.BaseExpression) -> str:

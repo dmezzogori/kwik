@@ -64,14 +64,21 @@ class Stack:
     gives_coroutine: bool = True
     """Whether a call certainly gives the coroutine, or one that awaits it, once what is ``around`` it is corrected."""
     around: list[Around] = field(default_factory=list)
+    """What has to change."""
+    wrappers: list[Around] = field(default_factory=list)
+    """The wrappers of the project that run, with all calls of the function in them; they may be right as they are."""
     running: set[str] = field(default_factory=set)
     """The wrappers that run."""
     others: set[str] = field(default_factory=set)
     """The sync variants that a decorator does not choose; one that is there twice may still choose it once."""
+    unknown: list[Site[libcst.BaseExpression]] = field(default_factory=list)
+    """The decorators of which it is not known what they give."""
     kinds: frozenset[bool] = frozenset({True})
     """Whether what the decorators read so far give is a coroutine function; it may be both."""
+    of_generator: bool = False
+    """The function gives an async generator: a call of it runs nothing yet, and it is no coroutine function."""
     plain: RawFunction | None = None
-    """The last plain wrapper."""
+    """The plain wrapper that hides the coroutine function from the decorators above it."""
 
     @property
     def idle(self) -> set[str]:
@@ -228,11 +235,13 @@ class Decorators:
     def of(self, info: FunctionInfo) -> Stack:
         """Return what the decorators of a function do when it is a coroutine function."""
         if info.scope not in self._known:
-            stack = self._known[info.scope] = Stack()
+            kinds = frozenset({not info.is_generator})
+            stack = self._known[info.scope] = Stack(kinds=kinds, of_generator=info.is_generator)
             for site in reversed(self._of.get(info.scope, ())):
                 if not self._add(site, stack):
                     # Each call is reported then, so nothing more is said of the decorators above it.
-                    stack.gives_coroutine, stack.kinds = False, frozenset({True})
+                    stack.gives_coroutine, stack.kinds = False, kinds
+                    stack.unknown.append(site)
         return self._known[info.scope]
 
     def give_coroutine(self, info: FunctionInfo) -> bool:
@@ -246,7 +255,7 @@ class Decorators:
         if is_transparent(name, symbols):
             return True
         if name in names.COROUTINE_DECORATORS:
-            if False in stack.kinds and name not in names.ONLY_WARN:
+            if False in stack.kinds and name not in names.ONLY_WARN and not stack.of_generator:
                 stack.around.append(Around(None, decorator=site, doings=(NOT_AWAITED,), below=stack.plain))
             return True
         decorators = list(self._reader.functions(node, site.scope, set()))
@@ -290,11 +299,16 @@ class Decorators:
             calls = without_await(raw, one.name, self._symbols) if is_async[one] else calls_of(raw, one.name)
             if not calls_of(raw, one.name):
                 return False  # what it gives is not of the function
-            does = () if not calls else (NOT_AWAITED,) if is_async[one] else doings(raw, one.name, self._symbols)
+            if is_async[one]:
+                does = (NOT_AWAITED,) if calls else ()
+            else:
+                does = doings(raw, one.name, of_generator=stack.of_generator)
+            stack.wrappers.append(Around(raw, calls_of(raw, one.name)))
             below = stack.plain if any(is_async.values()) and not kind else None
             if does:
                 stack.around.append(Around(raw, calls, doings=does, below=below))
-            plain = plain if is_async[one] else raw
+            # A sync variant that was chosen because of the one below goes when that one does.
+            plain = plain if is_async[one] or below is not None else raw
         idle = [one.wrapper for one in wrappers if not is_async[one] and one not in running]
         stack.others |= {raw.name for raw in idle if raw is not None}
         stack.running |= {one.wrapper.name for one in running if one.wrapper is not None}

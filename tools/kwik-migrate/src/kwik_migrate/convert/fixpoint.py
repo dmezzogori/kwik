@@ -7,6 +7,7 @@ What decides which functions are converted, and the two nested fixpoints that do
 from __future__ import annotations
 
 from dataclasses import astuple, dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -162,11 +163,6 @@ class Facts:
 
     def _sort_uses(self) -> None:
         """Fill the tables that say what each function awaits."""
-        self.given_both: dict[str, tuple[str, tuple[Part, ...]]] = {}
-        """The functions that one call gives a sync session and an async one, with its function and what it passes."""
-        for edge in self.edges:
-            if edge.node in self.uses.both:
-                self.given_both.setdefault(edge.callee, (edge.caller, self.uses.both[edge.node]))
         self.by_holder: dict[str, list[Use]] = {}
         self.callers: dict[str, list[str]] = {}
         self.await_kwik: list[str] = []
@@ -175,20 +171,34 @@ class Facts:
         """The functions that call ``asyncio.run`` directly in their body."""
         self.session_uses: dict[str, list[Use]] = {}
         """What each function awaits or enters on sessions directly in its body."""
+        self.with_sessions: dict[str, list[Use]] = {}
+        """The same with what is not proven to be async, or is so for some sources of the session only."""
         for use in self.uses.uses:
             self.by_holder.setdefault(use.holder, []).append(use)
-            if use.place != "body" or use.is_done or use.is_untold or use.is_mixed or use.runner is not None:
+            if use.place != "body" or use.is_done or use.runner is not None:
                 continue
-            if use.kind in {"session", "started"}:
+            if use.is_of_session:
+                self.with_sessions.setdefault(use.holder, []).append(use)
+            if use.is_untold or use.is_mixed:
+                continue
+            if use.is_of_session:
                 self.session_uses.setdefault(use.holder, []).append(use)
-            elif use.kind == "project" and self.is_sync_test_call(use):
-                continue
-            elif use.kind == "project" and not self.symbols.functions[use.target].is_generator:
-                self.callers.setdefault(use.target, []).append(use.holder)
+            elif use.kind == "project":
+                if not self.is_sync_test_call(use) and not self.symbols.functions[use.target].is_generator:
+                    self.callers.setdefault(use.target, []).append(use.holder)
             elif use.kind == "kwik":
                 self.await_kwik.append(use.holder)
             elif use.kind == "loop":
                 self.starts_loop.add(use.holder)
+
+    @cached_property
+    def given_both(self) -> dict[str, tuple[str, tuple[Part, ...]]]:
+        """The functions that one call gives a sync session and an async one, with its function and what it passes."""
+        found: dict[str, tuple[str, tuple[Part, ...]]] = {}
+        for edge in self.edges:
+            if edge.node in self.uses.both:
+                found.setdefault(edge.callee, (edge.caller, self.uses.both[edge.node]))
+        return found
 
     @property
     def edges(self) -> tuple[CallEdge, ...]:
@@ -208,7 +218,7 @@ class Facts:
         factories = self.uses.factories
         own = (
             {site for site in use.needs if site not in factories or factories[site].name not in names.SESSION_SCOPES}
-            for use in self.session_uses.get(name, ())
+            for use in self.with_sessions.get(name, ())
         )
         return not all(own)
 
@@ -306,8 +316,9 @@ class Facts:
         reader = UntypedReader(self.symbols, self.graph, self.uses, frozenset(), frozenset())
         return any(
             use.code.caller == around.wrapper.name
-            for around in self.uses.decorators.of(info).around
+            for around in self.uses.decorators.of(info).wrappers
             if around.wrapper is not None
+            and around.wrapper.node.asynchronous is None
             and (given := given_to_wrapper(around.wrapper, around.calls, info, self.symbols))
             for use in reader.read((), [(around.wrapper, given)])
         )

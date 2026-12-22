@@ -1936,14 +1936,14 @@ def test_a_type_parameter_is_typed_by_its_bound(
             for given in ("s", "more=s")
             if (kind, given) != ("**", "s")
         ),
-        ("s: Session", "P(s).db.flush()", "unresolved"),
+        ("s: Session", "P(s).db.flush()", "session_awaitable"),
         ("s: Session", "P(db=s).db.flush()", "session_awaitable"),
         ("p: P", "p.db.flush()", "unresolved"),
         ("p: Annotated[P, Depends()]", "p.db.flush()", "session_sync"),
         # Without a dependency on the field, there is only what the call passes.
         ("s: Session", "Plain(s).db.flush()", "session_awaitable"),
         ("", "Plain(create_session(made)).db.flush()", f"{NEW}.f"),
-        ("", "Plain(Session(eng)).db.flush()", "unresolved"),
+        ("", "Plain(Session(eng)).db.flush()", "session_sync"),
     ],
 )
 def test_dependencies_that_are_objects(tmp_path: Path, signature: str, body: str, expected: str) -> None:

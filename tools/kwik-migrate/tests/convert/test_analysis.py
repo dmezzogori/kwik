@@ -1074,6 +1074,31 @@ def test_a_fake_in_a_test_does_not_keep_the_application_sync(tmp_path: Path, fak
     assert codes(a) == ["CV022"]
 
 
+def test_a_fake_that_uses_its_session(tmp_path: Path) -> None:
+    """That is a part of the same finding: once it is a coroutine, it can await."""
+    app = (
+        "class Repo:\n    def __init__(self, session: Session):\n        self.session = session\n"
+        f"    def go(self):\n        self.session.flush()\n{ROUTE}Repo(session).go()\n"
+    )
+    fake = "class Fake(Repo, Hook):\n    def go(self):\n        self.session.flush()\n"
+    test = f"{fake}def test_a(session: Session):\n    Fake(session).go()\n"
+    a = in_tests(tmp_path, f"{APP}{app}", f"from app.m import Repo\nfrom vendor import Hook\n{test}")
+    assert codes(a) == ["CV054"]
+    assert a.split_needed == {}
+    assert a.sync_tests == {"tests.test_m.Fake.go": ("app.m.Repo.go",)}
+
+
+def test_a_script_among_the_tests(tmp_path: Path) -> None:
+    """It is started as any other script, and is no test to make async."""
+    script = "def main():\n    app_load()\nif __name__ == '__main__':\n    main()\n"
+    a = in_tests(tmp_path, APP, script)
+    [entry] = a.entries
+    assert (entry.code, entry.fix) == ("CV022", "start it with `runner.script(main)`")
+    assert a.sync_tests == {}
+    # Other code of the module is that of the tests.
+    assert codes(in_tests(tmp_path, APP, script.replace("if __name__ == '__main__':", "if made():"))) == ["CV054"]
+
+
 def test_a_fake_of_what_kwik_awaits(tmp_path: Path) -> None:
     """The method of the application is forced all the same."""
     app = "from kwik.crud import AutoCRUD\nclass Books(AutoCRUD):\n    def get_multi(self, **_): ...\n"
@@ -1084,6 +1109,41 @@ def test_a_fake_of_what_kwik_awaits(tmp_path: Path) -> None:
     )
     assert a.forced == {"app.m.Books.get_multi"}
     assert [(entry.code, entry.path.name) for entry in a.entries] == [("CV031", "test_m.py")]
+
+
+def test_a_test_with_a_session_for_code_that_has_a_sync_one_too(tmp_path: Path) -> None:
+    """That one of the sessions there is sync for certain does not make the other one right."""
+    app = f"{READ}def both(session: Session):\n    for s in [session, Session(eng)]:\n        s.flush()\n"
+    write(tmp_path / "pyproject.toml", '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n')
+    files = {
+        "src/app/m.py": HEADER + app,
+        "src/app/kept.py": "from app.m import both\ndef report(session):\n    both(session)\n",
+        "tests/test_m.py": "from app.m import both\nfrom sqlalchemy.orm import Session\n"
+        "async def test_a(session: Session):\n    both(session)\n",
+    }
+    a = analyse_(tmp_path, project(tmp_path, files))
+    assert (a.to_async, codes(a)) == (frozenset(), ["CV054"])
+
+
+@pytest.mark.parametrize(
+    ("app", "test", "expected"),
+    [
+        ("Box(session=session)", "Box(session=Session(eng))", ("session",)),
+        ("Box(session=Session(eng))", "Box(session=session)", None),
+        # Only the tests say what the application does with it.
+        ("made()", "Box(session=session)", ("session",)),
+        ("made()", "Box(session=Session(eng))", None),
+        ("made()", "made()", None),
+    ],
+)
+def test_the_objects_that_tests_make_of_a_class(
+    tmp_path: Path, app: str, test: str, expected: tuple[str, ...] | None
+) -> None:
+    """They do not decide on its annotations when the application makes some."""
+    source = f"{APP}class Box(BaseModel):\n    session: Session\n{ROUTE}session.flush()\n    {app}\n"
+    body = f"from app.m import Box\nasync def test_a(session: Session):\n    await session.flush()\n    {test}\n"
+    a = in_tests(tmp_path, source, body)
+    assert a.retyped_attributes.get("app.m.Box") == expected
 
 
 def test_a_module_of_tests_that_stays_sync_by_the_setting(tmp_path: Path) -> None:

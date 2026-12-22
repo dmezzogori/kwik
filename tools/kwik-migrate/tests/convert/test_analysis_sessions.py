@@ -422,6 +422,14 @@ def test_an_engine_that_a_rewritten_factory_gets(
         ),
         (
             (
+                "from dataclasses import dataclass\n@dataclass\nclass Box:\n"
+                "    n: int\n    session: Session\n    old: Session\n"
+                f"{ROUTE}Box(1, session, Session(eng)).session.flush()\n"
+            ),
+            {"app.m.Box": ("session",)},
+        ),
+        (
+            (
                 "class Box(BaseModel):\n    all: list[Session]\n    n: int\n"
                 f"{ROUTE}for s in Box(all=[session], n=1).all:\n        s.flush()\n"
             ),

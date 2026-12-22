@@ -116,6 +116,11 @@ class Use:
         """The function, class or module whose code it is in."""
         return self.code.caller
 
+    @property
+    def is_of_session(self) -> bool:
+        """Tell whether it is a method or a ``with`` of a session, an engine, a connection or a transaction."""
+        return self.kind in {"session", "started"}
+
 
 @dataclass(frozen=True, eq=False)
 class Factory:

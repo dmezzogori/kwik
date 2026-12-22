@@ -92,6 +92,8 @@ class CallGraph:
     """For each method, those that a class of the project has in its place."""
     wrappers: Mapping[str, tuple[str, ...]]
     """For each function under a decorator of the project, the functions the decorator puts in its place."""
+    made_by: Mapping[libcst.CSTNode, tuple[str, ...]] = field(repr=False)
+    """The same functions by the decorator that puts them there, where it is written."""
     callers: Mapping[RawFunction, Sequence[Passing]] = field(repr=False)
     """What each function is known to be given, by a call or as a decorator."""
     code: Code = field(repr=False)
@@ -116,6 +118,7 @@ class CallGraph:
             tuple(sorted(builder.references, key=lambda ref: (ref.module, astuple(ref.span), ref.function, ref.use))),
             _overrides(symbols),
             {name: tuple(sorted(found)) for name, found in sorted(builder.wrappers.items())},
+            {node: tuple(sorted(found)) for node, found in builder.made_by.items()},
             builder.callers,
             builder.code,
             {caller: tuple(found) for caller, found in outgoing.items()},
@@ -152,6 +155,7 @@ class _Builder:
         self.edges: set[CallEdge] = set()
         self.callers: dict[RawFunction, list[Passing]] = {}
         self.wrappers: dict[str, set[str]] = {}
+        self.made_by: dict[libcst.CSTNode, set[str]] = {}
         self.references: list[ValueReference] = []
         self._reader = CallableReader(symbols, self.code)
         for site in self.code.calls:
@@ -175,6 +179,7 @@ class _Builder:
             for given in self._reader.returned(thing.name):
                 if given.kind == "function" and given.name != info.name:
                     self.wrappers.setdefault(info.name, set()).add(given.name)
+                    self.made_by.setdefault(site.node, set()).add(given.name)
 
     def _add(self, site: Site[libcst.CSTNode], callee: str | None, kind: EdgeKind) -> None:
         if callee is not None and callee in self.symbols.functions:

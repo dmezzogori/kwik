@@ -111,11 +111,23 @@ def test_a_decorator_that_may_give_something_else(tmp_path: Path, decorator: str
         "args = args[1:]\n        kwargs['n'] = len(args)\n        return fn(*args, **kwargs)",
         "if 'n' not in kwargs:\n            kwargs['n'] = dict(a=1)\n        return fn(*args, **kwargs)",
         "new = {**kwargs, 'a': 1}\n        new.update(b=2)\n        return fn(*args, **new)",
+        # What runs before the call runs before the function, as it did.
+        "made()\n        return fn(*args)",
+        "print(1)\n        x = fn(*args)\n        return x",
+        "inner.calls += 1\n        return fn(*args)",
+        "LOCK['n'] = 1\n        return fn(made(), *args)",
+        "if not args:\n            raise made()\n        return fn(*args)",
+        "with LOCK:\n            made()\n        return fn(*args)",
+        "for _ in args:\n            made()\n        return fn(*args)",
+        "try:\n            made()\n        except KeyError:\n            raise made()\n        return fn(*args)",
+        "if args:\n            made()\n            return fn(*args)\n        made()\n        return fn()",
+        "match args:\n            case []:\n                return fn()\n        return fn(1)",
+        "if args:\n            x = fn(*args)\n        else:\n            x = fn()\n        return x",
     ],
 )
 def test_a_wrapper_that_only_passes_the_coroutine_on(tmp_path: Path, body: str) -> None:
     """Around a coroutine that nothing awaits it does what it did."""
-    a = source_analysis(tmp_path, WRAPS.format(body) + CALLED)
+    a = source_analysis(tmp_path, f"LOCK = made()\n{WRAPS.format(body)}{CALLED}")
     assert (names(a), awaited(a), blocked(a)) == ({"load", "f"}, [KWIK, "load()"], [])
 
 
@@ -137,18 +149,23 @@ def test_a_wrapper_that_only_passes_the_coroutine_on(tmp_path: Path, body: str) 
             ),
             "repeats",
         ),
-        ("made()\n        return fn(*args)", "before it"),
-        ("print(1)\n        return fn(*args)", "before it"),
-        ("inner.calls += 1\n        return fn(*args)", "before it"),
-        ("LOCK['n'] = 1\n        return fn(*args)", "before it"),
-        ("return fn(made(), *args)", "before it"),
+        ("x = fn(*args)\n        if made():\n            pass\n        return x", "after it"),
+        ("x = fn(*args)\n        with LOCK:\n            return x", "after it"),
+        ("for x in args:\n            y = fn(x)\n        return y", "repeats"),
+        ("while made():\n            return fn(*args)\n        return fn()", "repeats"),
+        ("def call():\n            return fn(*args)\n        return call()", "in a function of its own"),
         ("x = fn(*args)\n        made(x)\n        return x", "what it gives"),
         ("return [fn(*args)]", "what it gives"),
         ("return fn(*args) or 1", "what it gives"),
         ("if args:\n            return 1\n        return fn(*args)", "something else"),
         ("if args:\n            return fn(*args)", "something else"),
-        ("crud_users.get(entity_id=2, context=None)\n        return fn(*args)", "AutoCRUD.get"),
-        ("session = args[0]\n        session.get(1)\n        return fn(*args)", "before it"),
+        ("match args:\n            case []:\n                return fn()", "something else"),
+        (
+            "try:\n            made()\n        except KeyError:\n            return None\n        return fn(*args)",
+            "something else",
+        ),
+        ("if fn(*args):\n            return fn()\n        return fn(*args)", "what it gives"),
+        ("with fn(*args) as x:\n            return x", "what it gives"),
     ],
 )
 def test_a_wrapper_that_does_more(tmp_path: Path, body: str, text: str) -> None:
@@ -205,7 +222,19 @@ BEFORE = AFTER.replace("r = fn(session, *args)", "if not session.scalar(1):\n   
 
 
 @pytest.mark.parametrize("parameters", ["session, *args", "session: Session, *args"])
-@pytest.mark.parametrize(("wrapper", "use"), [(AFTER, "session.commit()"), (BEFORE, "session.scalar(1)")])
+def test_a_wrapper_that_uses_the_session_before(tmp_path: Path, parameters: str) -> None:
+    """The call is right where it is, and what it does before is a finding of its own."""
+    source = BEFORE.format(parameters)
+    for body in ("session.flush()", "return session.info"):
+        a = source_analysis(tmp_path, f"{source}@deco\ndef load(session: Session):\n    {body}\n{ROUTE}load(session)\n")
+        assert (names(a), "load(session)" in awaited(a)) == ({"load", "route"}, True)
+        [item] = a.blocked
+        assert (text_at(a, item.site), item.code) == ("session.scalar(1)", "CV030")
+        assert "`async def` wrapper" in (item.fix or "")
+
+
+@pytest.mark.parametrize("parameters", ["session, *args", "session: Session, *args"])
+@pytest.mark.parametrize(("wrapper", "use"), [(AFTER, "session.commit()")])
 def test_a_wrapper_that_uses_the_session(tmp_path: Path, wrapper: str, use: str, parameters: str) -> None:
     """What it does with the session is covered by the finding of the wrapper."""
     source = wrapper.format(parameters)
@@ -270,7 +299,7 @@ def test_a_pair_that_is_there_twice(tmp_path: Path) -> None:
     source = f"{guard}{PASSED}@guard\n@deco\n@guard\ndef load(session: Session):\n    session.flush()\n"
     a = source_analysis(tmp_path, f"{source}{ROUTE}load(session)\n")
     assert names(a) == {"load", "route"}
-    assert blocked(a) == [("session.scalar(1)", "CV022"), ("fn(session)", "CV022")]
+    assert blocked(a) == [("session.scalar(1)", "CV030")]
 
 
 def test_a_wrapper_around_a_callback(tmp_path: Path) -> None:
@@ -302,7 +331,7 @@ def test_a_wrapper_that_needs_a_coroutine(tmp_path: Path, code: str, left: str) 
     a = source_analysis(tmp_path, f"{source}@deco\ndef load():\n    return 1\nasync def f():\n    load()\n")
     assert names(a) == {"load", "more"}
     assert awaited(a) == [KWIK, "load()"]
-    assert (blocked(a), codes(a)) == ([(left, "CV022"), ("fn(*args)", "CV022")], ["CV022"])
+    assert (blocked(a), codes(a)) == ([(left, "CV030")], [])
 
 
 def test_a_wrapper_of_code_that_stays_sync(tmp_path: Path) -> None:
@@ -316,6 +345,40 @@ def test_a_wrapper_of_code_that_stays_sync(tmp_path: Path) -> None:
     assert (a.to_async, a.blocked) == (frozenset(), ())
     a = source_analysis(tmp_path, f"{wrapper}@deco\n{READ}{ROUTE}read(session)\n", kept=kept)
     assert (names(a), codes(a), a.split_needed) == ({"read", "route"}, ["CV022"], {})
+
+
+GET_DB = (
+    "@deco\ndef get_db():\n    db = create_session(create_engine(1))\n    yield db\n    db.close()\n"
+    "@router.get('/')\ndef route(db: Session = Depends(get_db)):\n    db.flush()\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "is_reported"),
+    [
+        ("return fn(*args)", False),
+        ("try:\n            return fn(*args)\n        except ValueError as e:\n            raise made() from e", False),
+        ("with made():\n            return fn(*args)", False),
+        ("result = fn(*args)\n        made()\n        return result", False),
+        ("yield from fn(*args)", True),
+        ("for db in fn(*args):\n            yield db", True),
+        ("result = fn(*args)\n        return next(result)", True),
+        ("return list(fn(*args))", True),
+    ],
+)
+def test_a_wrapper_around_a_generator(tmp_path: Path, body: str, *, is_reported: bool) -> None:
+    """Its call runs nothing of it, so only a wrapper that reads what it gives has to change, and by ``async for``."""
+    a = source_analysis(tmp_path, WRAPS.format(body) + GET_DB)
+    assert names(a) == {"get_db", "route"}
+    assert codes(a) == ["CV022"] * is_reported
+    assert all("`async for`" in (entry.fix or "") for entry in a.entries)
+    assert [text for text, _ in blocked(a)] == ["fn(*args)"] * is_reported
+
+
+def test_a_library_that_gets_a_wrapper_around_a_generator(tmp_path: Path) -> None:
+    """It had nothing to retry before."""
+    source = f"from tenacity import retry\n{PASSED}{GET_DB.replace('@deco', '@retry(stop=1)' + chr(10) + '@deco')}"
+    assert source_analysis(tmp_path, source).blocked == ()
 
 
 # -- several decorators ----------------------------------------------------------------------------------------
@@ -405,6 +468,40 @@ def test_the_sync_variant_of_a_pair_around_a_function_of_both_sides(tmp_path: Pa
     a = source_analysis(tmp_path, f"{pair}{ROUTE}load(session)\n", kept=kept)
     assert (a.to_async, list(a.split_needed)) == (frozenset(), ["app.m.load"])
     assert (blocked(a), codes(a)) == ([("session.scalar(1)", "CV020")], ["CV020"])
+
+
+PAIR = (
+    "import inspect\ndef pair(fn):\n    async def outer(*args):\n        return await fn(*args)\n"
+    "    def inner(*args):\n        return fn(*args)\n"
+    "    return outer if inspect.iscoroutinefunction(fn) else inner\n"
+)
+
+
+def test_an_unknown_decorator_next_to_one_that_is_understood(tmp_path: Path) -> None:
+    """Only what is not known of the stack is a finding, wherever it is in it."""
+    for decorators in ("@made()\n@deco\n", "@deco\n@made()\n"):
+        a = source_analysis(tmp_path, f"{PASSED}{decorators}{LOAD}def f():\n    load()\n")
+        assert (names(a), blocked(a)) == ({"load"}, [("load()", "CV022")])
+        assert "its decorator `vendor.made` may not give its coroutine" in a.entries[0].message
+
+
+def test_a_library_above_a_pair_above_a_plain_wrapper(tmp_path: Path) -> None:
+    """The pair gives the library a coroutine function once the plain wrapper is one, so that is what has to change."""
+    source = f"from tenacity import retry\n{PASSED}{PAIR}@retry\n@pair\n@deco\n{LOAD}def f():\n    load()\n"
+    a = source_analysis(tmp_path, source)
+    assert awaited(a) == [KWIK, "load()"]
+    [entry] = a.entries
+    assert "`app.m.deco.<locals>.inner`" in entry.message
+    assert "`app.m.deco.<locals>.inner`" in (entry.fix or "")
+
+
+def test_the_closure_of_a_factory_under_a_decorator_that_is_understood(tmp_path: Path) -> None:
+    """That the function is returned hides it, and not its decorator."""
+    source = f"{PASSED}def make():\n    @deco\n{indent(READ, '    ')}    return read\n{ROUTE}make()(session)\n"
+    a = source_analysis(tmp_path, source)
+    [entry] = [entry for entry in a.entries if entry.code == "CV022"]
+    assert "in a way that does not prove" in entry.message
+    assert "decorator" not in entry.message
 
 
 def test_a_decorator_of_the_project_calls_what_is_converted(tmp_path: Path) -> None:

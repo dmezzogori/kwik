@@ -64,14 +64,14 @@ import libcst
 
 from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.annotations import RETYPED, Annotations
-from kwik_migrate.convert.contexts import CALLBACK, GENERATOR, RUN_SYNC, consumer_of
+from kwik_migrate.convert.contexts import CALLBACK, GENERATOR, RUN_SYNC, WRAPPER, consumer_of
 from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
 from kwik_migrate.convert.resolve import is_transparent
 from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, TEST
 from kwik_migrate.convert.scopes import LOCALS
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
-from kwik_migrate.convert.uses import CallSite, direct_offload
+from kwik_migrate.convert.uses import CallSite, code_of, direct_offload
 from kwik_migrate.convert.wrappers import calls_of
 
 if TYPE_CHECKING:
@@ -259,6 +259,8 @@ def _in_order(sites: Mapping[CallSite, str]) -> dict[CallSite, str]:
     return dict(sorted(sites.items()))
 
 
+OF_TESTS = frozenset({"external", "sync"})
+"""Why a test stays sync, when it can be corrected there."""
 Key = tuple[str, object]
 
 
@@ -366,11 +368,13 @@ class _Outcome:
                 set(facts.roots.async_reasons.get(name, ())) - {ALREADY_ASYNC, TEST, FIXTURE}
             )
             others = [self.async_labels[c] for c in callers.get(name, ()) if c != name and c in self.async_labels]
+            if facts.is_test_code(name) and not all(map(facts.is_test_code, facts.families.of(name))):
+                continue  # a fake in the tests is reported as one
             if facts.uses_given_session(name) and (is_registered or others):
                 found[name] = (name if is_registered else min(others), facts.pinned.get(name, name))
         # What the callers of a function give is used in its closures as well.
         for use in facts.uses.uses:
-            if use.kind in {"session", "started"} and use.place != "run_sync" and not use.is_done and not use.needs:
+            if use.is_of_session and use.place != "run_sync" and not use.is_done and not use.needs:
                 shared = [name for name in use.takes if name in facts.on_both_sides and name in self.async_labels]
                 found |= {name: (self.async_labels[name], facts.pinned[name]) for name in shared}
         return found
@@ -392,7 +396,7 @@ class _Outcome:
             if use.is_untold or use.is_mixed or use.place == "run_sync" or not self._runs_async(owner):
                 continue
             is_coroutine = use.kind == "kwik" or (use.kind == "project" and use.target in self.converted)
-            sites = use.needs if use.kind in {"session", "started"} else use.passes if is_coroutine else frozenset()
+            sites = use.needs if use.is_of_session else use.passes if is_coroutine else frozenset()
             for site in sites:
                 found[site] = min(use.holder, found.get(site, use.holder))
             stuck = sites & failed
@@ -475,16 +479,15 @@ class _Outcome:
         """Decide for each use whether it is awaited, run by something else, or left and why."""
         for use in self.facts.uses.uses:
             owner = use.code.owner
-            is_session = use.kind in {"session", "started"}
-            if use.is_done or (use.place == "run_sync" and is_session):
+            if use.is_done or (use.place == "run_sync" and use.is_of_session):
                 continue
-            outer = None if use.needs or not is_session else min(use.takes & self.split.keys(), default=None)
+            outer = None if use.needs or not use.is_of_session else min(use.takes & self.split.keys(), default=None)
             if outer is not None:
                 reason, key = findings.PINNED.format(self.split[outer][1]), self._family_key("CV020", outer)
                 self._record(Blocked(use.site, use.target, use.holder, "CV020", reason, use.within), key)
-            elif is_session and use.holder in self.split and not (use.needs and self._awaits(owner)):
+            elif use.is_of_session and use.holder in self.split and not (use.needs and self._awaits(owner)):
                 self._block(use.code, use.target, use.site)
-            elif is_session and use.needs & self.final.failed:
+            elif use.is_of_session and use.needs & self.final.failed:
                 self._leave(use)
             elif self._gives_coroutine(use) and not self._block_special(use):
                 self._place_coroutine(use)
@@ -592,6 +595,8 @@ class _Outcome:
         found, reason, key = self._finding(code.owner, code.caller, use, module=code.module)
         if fix is None and reason == findings.CALLED_BACK:
             fix = findings.AWAIT_IN_TEST
+        elif fix is None and found == "CV030" and reason == WRAPPER:
+            fix = findings.AWAIT_IN_WRAPPER
         self._record(Blocked(site, target, code.caller, found, detail or reason, within=within, fix=fix), key)
 
     def _finding(  # noqa: C901, PLR0911, PLR0912
@@ -622,7 +627,8 @@ class _Outcome:
         if holder in self.split:
             return "CV020", findings.PINNED.format(self.split[holder][1]), self._family_key("CV020", holder)
         stay = own if holder in facts.asynchronous else self.final.stays.get(holder)
-        is_sync_test = is_test and (not is_function or (stay is not None and stay.kind in {"external", "sync"}))
+        is_main = not is_function and use is not None and findings.is_in_main(use.site, facts.symbols)
+        is_sync_test = is_test and not is_main and (not is_function or (stay is not None and stay.kind in OF_TESTS))
         if is_sync_test:
             return "CV054", findings.OF_TEST, ("test", holder)
         if holder in self.sharing:
@@ -694,7 +700,7 @@ class _Outcome:
         facts = self.facts
         left = {
             name: name
-            for name in facts.session_uses
+            for name in facts.with_sessions
             if facts.uses_given_session(name) and name in facts.pinned and name not in self.async_labels
         }
         callers: dict[str, set[str]] = {}
@@ -722,7 +728,8 @@ class _Outcome:
         info = symbols.functions[function]
         if info.class_name is not None and symbols.is_protocol(info.class_name):
             return findings.OF_PROTOCOL.format(info.class_name), findings.AWAIT_PROTOCOL
-        unknown = [f"`{name}`" for name in info.decorators if not is_transparent(name, symbols)]
+        # Of a decorator that is understood, it is certain what it gives.
+        unknown = [f"`{_name_of(site, symbols)}`" for site in self.facts.uses.decorators.of(info).unknown]
         return findings.HIDDEN.format(", ".join(unknown)) if unknown else findings.UNPROVEN, findings.AWAIT_HIDDEN
 
     def _reader(self) -> UntypedReader:
@@ -746,7 +753,7 @@ class _Outcome:
             (around.wrapper, given_to_wrapper(around.wrapper, around.calls, info, facts.symbols))
             for info in infos
             if self._runs_async(info)
-            for around in facts.uses.decorators.of(info).around
+            for around in facts.uses.decorators.of(info).wrappers
             if around.wrapper is not None
         ]
         return [info.scope for info in infos], given
@@ -776,11 +783,14 @@ class _Outcome:
         """Record the calls of a function in a wrapper: the wrapper has one finding, whatever it is around."""
         is_async = wrapper.node.asynchronous is not None
         fix = findings.AWAIT_IN_WRAPPER
-        if around.below is not None:
+        if self.facts.symbols.functions[function].is_generator:
+            fix = findings.ITERATE_IN_WRAPPER
+        elif around.below is not None:
             fix = findings.AWAIT_BELOW.format(around.below.name)
         elif is_async:
             fix = findings.AWAIT_IT_THERE
-        reason = findings.AROUND.format(findings.listed(around.doings))
+        is_generator = self.facts.symbols.functions[function].is_generator
+        reason = findings.READ_BY_WRAPPER if is_generator else findings.AROUND.format(findings.listed(around.doings))
         for call in around.calls:
             self._place_around(
                 CallSite(wrapper.scope.module, *astuple(self._span(wrapper, call))), function, wrapper.name, reason, fix
@@ -799,8 +809,7 @@ class _Outcome:
         decorator, below = around.decorator, around.below
         if decorator is None:
             return
-        node = decorator.node.func if isinstance(decorator.node, libcst.Call) else decorator.node
-        name = self.facts.symbols.resolve(node, decorator.scope)
+        name = _name_of(decorator, self.facts.symbols)
         hides = "" if below is None else below.name
         reason, fix = findings.LIBRARY_AROUND.format(name, hides), findings.AWAIT_BELOW.format(hides)
         self._record(
@@ -810,7 +819,10 @@ class _Outcome:
     def _place_unknown(self, function: str) -> None:
         """Record the calls of a function in the wrappers of a decorator of which it is not known what it gives."""
         facts = self.facts
-        others = facts.graph.wrappers.get(function, ())
+        info = facts.symbols.functions[function]
+        stack = facts.uses.decorators.of(info)
+        others = sorted({name for site in stack.unknown for name in facts.graph.made_by.get(site.node, ())})
+        fix = findings.ITERATE_IN_WRAPPER if info.is_generator else findings.AWAIT_IN_WRAPPER
         if any(name in facts.asynchronous for name in others):
             return  # the decorator has a wrapper for coroutines
         for name in others:
@@ -820,7 +832,8 @@ class _Outcome:
                 calls = () if parameter.name in wrapper.scope.bindings else calls_of(wrapper, parameter.name)
                 for call in calls:
                     site = CallSite(wrapper.scope.module, *astuple(self._span(wrapper, call)))
-                    self._place_around(site, function, name, findings.DECORATED, findings.AWAIT_IN_WRAPPER)
+                    reason = findings.READ_BY_WRAPPER if info.is_generator else findings.DECORATED
+                    self._place_around(site, function, name, reason, fix)
 
     def place_references(self) -> None:
         """Record the converted functions that are passed on or kept in a table, where nothing says who calls them."""
@@ -1109,6 +1122,12 @@ class _Outcome:
 def _keys(key: Key) -> list[Key]:
     """Return the keys of the findings that one stands for: one for each method that a library calls."""
     return [(key[0], (name,)) for name in key[1]] if key[0] == "external" else [key]  # type: ignore[attr-defined]
+
+
+def _name_of(decorator: Site[libcst.BaseExpression], symbols: SymbolIndex) -> str:
+    """Return the name of a decorator, without the arguments of a call, or its source when it has none."""
+    node = decorator.node.func if isinstance(decorator.node, libcst.Call) else decorator.node
+    return symbols.resolve(node, decorator.scope) or code_of(node)
 
 
 def _takes_session(info: FunctionInfo) -> bool:

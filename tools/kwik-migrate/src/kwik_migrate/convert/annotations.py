@@ -137,23 +137,34 @@ class Annotations:
         Return the classes of which code in the event loop makes objects, and the attributes that get a sync session.
 
         An object that a function on the sync side makes has a sync session too, unless a factory is known to make it.
+        What the tests make says something only of a class that the application makes no object of.
         """
         facts, symbols = self._facts, self._facts.symbols
-        made: set[str] = set()
-        sync: set[tuple[str, str]] = set()
+        made: dict[str, set[str]] = {}
+        sync: dict[tuple[str, str], set[str]] = {}
+        by_application: set[str] = set()
         for site in facts.graph.code.calls:
             value = symbols.origins.value(site.node, site.scope)
             if value.cls not in symbols.classes or value.given is None:
                 continue
+            classes = symbols.order_behind(value.cls)
+            if site.module not in facts.test_modules:
+                by_application.update(classes)
             if site.caller in self._running:
-                made.add(value.cls)
-            if site.module in facts.test_modules and symbols.classes[value.cls].module not in facts.test_modules:
-                continue  # what a test makes keeps nothing of the application sync
+                made.setdefault(value.cls, set()).add(site.module)
             for path, part in symbols.origins.sessions_in(value):
                 is_known = bool(facts.uses.sites_of(part)) or site.caller not in facts.pinned
                 if part.state != State.ASYNC or not is_known:
-                    sync |= {(cls, path[0]) for cls in symbols.order_behind(value.cls)}
-        return made, sync
+                    for cls in classes:
+                        sync.setdefault((cls, path[0]), set()).add(site.module)
+
+        def counts(cls: str, modules: set[str]) -> bool:
+            return cls not in by_application or not modules <= facts.test_modules
+
+        return (
+            {cls for cls, modules in made.items() if counts(cls, modules)},
+            {(cls, name) for (cls, name), modules in sync.items() if counts(cls, modules)},
+        )
 
     def _names_class(self, cls: str, attribute: str) -> bool:
         """Tell whether the annotation of an attribute has the name of one of the classes, and not of an alias."""

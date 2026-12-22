@@ -301,6 +301,10 @@ SYNC_OBJECT_KEYWORD = "autoload_with"
 SYNC_MAKERS = (SESSION, SESSIONMAKER)
 """The classes of SQLAlchemy, with those that derive from them, that make a sync session of whatever engine."""
 
+DATACLASS = "dataclasses.dataclass"
+NO_FIELDS = frozenset({"typing.ClassVar", "typing_extensions.ClassVar", "dataclasses.InitVar", "dataclasses.KW_ONLY"})
+"""The annotations in the body of a dataclass that change what its constructor takes."""
+
 CONFIGURE = "configure"
 """The method of a session factory that gives it an engine later."""
 ASYNC_MAKERS = frozenset(
