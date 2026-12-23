@@ -224,6 +224,8 @@ class Blocked:
     fix: str | None = None
     """What to do, when it is not what its code says for the others."""
     entry: Entry | None = None
+    sources: tuple[str, ...] = ()
+    """What gives the sync one of an object that may be either, by its name in the project."""
 
 
 @dataclass(frozen=True)
@@ -1197,7 +1199,10 @@ class _Outcome:
             fix = findings.AWAIT_WITH_ASYNC
             self._block(use.code, use.target, use.site, use=use, detail=findings.GIVEN_SYNC, fix=fix)
         elif use.is_mixed:
-            self._block(use.code, use.target, use.site, use=use, detail=findings.MIXED, fix=findings.SEPARATE)
+            sources = self._sync_sources(use.code)
+            self._block(
+                use.code, use.target, use.site, use=use, detail=findings.MIXED, fix=findings.SEPARATE, sources=sources
+            )
         elif use.is_untold:
             self._place_untold(use)
         elif not self._is_one_method(use):
@@ -1507,7 +1512,7 @@ class _Outcome:
             blocked, key = replace(blocked, code=None), ("", holder)
         elif holder in self.split and key[0] in OF_VALUES:  # each version of it has functions of one kind
             reason = findings.PINNED.format(self.split[holder][1])
-            blocked = replace(blocked, code="CV020", reason=reason, fix=None)
+            blocked = replace(blocked, code="CV020", reason=reason, fix=None, sources=())
             key = self._family_key("CV020", holder)
         self.blocked.setdefault((blocked.site, blocked.target), (blocked, key))
 
@@ -1521,13 +1526,14 @@ class _Outcome:
         detail: str = "",
         fix: str | None = None,
         is_today: bool = False,
+        sources: tuple[str, ...] = (),
     ) -> None:
         """Record a coroutine that is not awaited; without ``use``, the function around it is what counts."""
         within = None if use is None else use.within
         is_today = is_today or (use is not None and use.is_today)
         found, reason, key = self._finding(code.owner, code.caller, use, module=code.module, is_today=is_today)
         if reason == findings.ON_KEPT_SIDE:
-            detail = ""
+            detail, sources = "", ()
         if is_today and found == "CV030" and code.caller in self.facts.on_kept_side:
             fix = findings.OWN_SYNC
         elif fix is None and reason == findings.CALLED_BACK:
@@ -1544,7 +1550,8 @@ class _Outcome:
             fix = self._fix_on_sync_side(code.caller)
         if fix is None and (reason == FINALIZER or (use is not None and self.finalizers.keys() & use.code.within)):
             fix = findings.AFTER_YIELD
-        self._record(Blocked(site, target, code.caller, found, detail or reason, within=within, fix=fix), key)
+        blocked = Blocked(site, target, code.caller, found, detail or reason, within=within, fix=fix, sources=sources)
+        self._record(blocked, key)
 
     def _fix_on_sync_side(self, function: str) -> str:
         """Return what runs a coroutine in code that stays sync, which depends on what runs the code."""
@@ -2189,10 +2196,14 @@ class _Outcome:
             for cls in left:
                 sync = self._made_with_sync(cls)
                 reason = findings.MADE_OF.format("it" if len(left) == 1 else "them")
+                sources = () if sync is None else self._sync_sources(sync)
                 reason += "" if sync is None else findings.MADE_OF_SYNC.format(sync.caller)
+                reason += findings.FROM.format(findings.quoted(sources)) if sources else ""
                 fix = findings.ANNOTATE_MADE if sync is None else findings.SEPARATE
                 place = _at(facts, site)
-                self._record(Blocked(place, cls, site.caller, "CV022", reason, fix=fix), ("makes", place))
+                self._record(
+                    Blocked(place, cls, site.caller, "CV022", reason, fix=fix, sources=sources), ("makes", place)
+                )
         for use in beyond.values():
             # What a direct call leads to may be known by now.
             if use.listened is not None and self._listened_at(use.code.module, use.listened) not in self.listened:
@@ -2287,7 +2298,17 @@ class _Outcome:
             detail, fix = (findings.MIXED, findings.SEPARATE) if is_mixed else (untyped, fix)
             if is_mixed and use in by_name:
                 detail, fix = findings.MIXED_BY_NAME, findings.SEPARATE_IF_MEANT
-            self._block(use.code, use.target, use.site, detail=detail, fix=fix)
+            sources = self._sync_sources(use.code, *sites) if is_mixed else ()
+            self._block(use.code, use.target, use.site, detail=detail, fix=fix, sources=sources)
+
+    def _sync_sources(self, *places: Site[libcst.BaseExpression] | Site[libcst.Call]) -> tuple[str, ...]:
+        """Return what gives the sync ones of the objects that calls have, or that ``with`` enters."""
+        placed = [
+            (node, place.scope)
+            for place in places
+            for node in (given_to(place.node) if isinstance(place.node, libcst.Call) else [place.node])
+        ]
+        return tuple(dict.fromkeys(name for node, scope in placed for name in self.flow.sync_sources(node, scope)))
 
     @cached_property
     def _called_elsewhere(self) -> dict[libcst.CSTNode, dict[str, libcst.Call]]:

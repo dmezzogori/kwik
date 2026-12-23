@@ -88,9 +88,11 @@ ASYNC_FOR_CONTEXT = (
 )
 NOTHING_TO_DO = "its session needs no change while it stays sync"
 AS_SOURCE, REPLACED = "`{}` needs an async one of it", "`{}` gives an async one in its place"
+AS_SOURCE_OF_EITHER = "`{}` gets an async one as well"
 """What is said of a function whose sync session another entry is about."""
 MAKE_SOURCE_ASYNC = f"make its session an async one, {findings.AT_THE_SOURCE}; or {{}}"
 GIVE_ANOTHER = "give `{}` a session of another function"
+KEEP_APART = "do what `{}` does with this one in a function of its own"
 WARNED = (
     "`{}` gets the session of the request and stays `def`: kwik warns about it each time the application starts, since "
     "nothing can be awaited there"
@@ -866,7 +868,13 @@ class _Rules:
         given = {name: site.caller for site, name in reversed(self._analysis.own_apps.given_to_sync.values())}
         found = {name: (REPLACED.format(test), f"in the test, {GIVE_SYNC_THERE}") for name, test in given.items()}
         needing = [(source, name) for name, (_, sources) in reversed(self._refused.items()) for source in sources]
-        return found | {source: (AS_SOURCE.format(name), GIVE_ANOTHER.format(name)) for source, name in needing}
+        found |= {source: (AS_SOURCE.format(name), GIVE_ANOTHER.format(name)) for source, name in needing}
+        for item in self._analysis.blocked:
+            if item.sources and item.code is not None:
+                user = item.holder if item.reason in findings.WITH_SOURCES else item.target  # or a class
+                says = AS_SOURCE_OF_EITHER.format(user), KEEP_APART.format(user)
+                found = dict.fromkeys(item.sources, says) | found
+        return found
 
     def refused_contexts(self) -> Iterator[Entry]:
         """Yield ``CV027`` for each coroutine function that makes a ``Context`` with a sync session, at the call."""

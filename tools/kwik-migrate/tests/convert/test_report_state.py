@@ -904,6 +904,56 @@ def test_context_on_a_sync_session_of_a_script_that_is_converted(tmp_path: Path,
     assert ("create_async_session_factory" in (lent.fix or "")) == is_named
 
 
+OF_EITHER = "def count(s):\n    s.scalar(1)  # CV022\n    s.close()\ndef count_in(s):\n    count(s)\n"
+COUNTED = f"{GET}def route(session: Session):\n    count(session)\n"
+
+
+@pytest.mark.parametrize(
+    ("code", "sources"),
+    [
+        ("def main():\n    with lent() as s:\n        count(s)\n", "`app.m.lent`"),
+        ("def main():\n    count(make())\n", "`app.m.make`"),
+        ("def main():\n    s = Own()\n    count(s)\n", "`app.m.Own`"),
+        ("def main():\n    count_in(make())\n", "`app.m.make`"),
+        (f"{GET}def other(s=Depends(given)):\n    count(s)\n", "`app.m.given`"),
+        ("def main():\n    count(make())\n    with lent() as s:\n        count(s)\n", "`app.m.lent` and `app.m.make`"),
+        ("def main():\n    with Own.begin() as s:\n        count(s)\n", "`app.m.Own`"),
+        ("ALL = {'a': count}\ndef main(kind):\n    ALL[kind](make())\n", "`app.m.make`"),
+        ("def main():\n    count(Session(eng))\n", None),
+    ],
+)
+def test_an_object_of_either_kind_names_where_the_sync_one_is_from(
+    tmp_path: Path, code: str, sources: str | None
+) -> None:
+    """There the correction begins: what gives it has an edit, and not that its session needs no change."""
+    given = "def given():  # CV021\n    s = Own()\n    yield s\n    s.commit()\n"
+    source = f"{LENT_OWN}{given}{OF_EITHER}{COUNTED}{code}"
+    entries = [*analysed(tmp_path, source).entries, *check(tmp_path, source.replace("  # CV022", ""))]
+    [mixed] = [one for one in entries if one.code == "CV022"]
+    says = "a sync one from one of its sources, and an async one from another"
+    says = says if sources is None else f"a sync one from {sources}, and an async one from another source"
+    assert mixed.message.endswith(f"without awaiting: the object is {says}")
+    edits = {one.message.split("`")[1]: one for one in entries if one.code == "CV021" and one.severity == "edit"}
+    assert edits.keys() == {name for name in ("app.m.lent", "app.m.given") if f"`{name}`" in (sources or "")}
+    for one in edits.values():
+        assert one.message.endswith(", and `app.m.count` gets an async one as well")
+        assert "create_async_session_factory" in (one.fix or "")
+
+
+def test_an_object_of_a_class_in_a_table_names_where_the_sync_one_is_from(tmp_path: Path) -> None:
+    """The entry is that of the code that makes one with an async session."""
+    source = (
+        f"{LENT_OWN}class Csv:\n    def __init__(self, db):\n        self.db = db\n    def export(self):\n"
+        "        self.db.scalar(1)\nALL = {'a': Csv}\n"
+        "def main():\n    with lent() as s:\n        Csv(s).export()\n"
+        f"{GET}def route(session: Session, kind: str):\n    ALL[kind](session).export()\n"
+    )
+    [mixed] = [one for one in analysed(tmp_path, source).entries if one.code == "CV022"]
+    assert mixed.message.endswith("; `app.m.main` makes one with a sync session, from `app.m.lent`")
+    [lent] = check(tmp_path, source)
+    assert (lent.severity, lent.message.endswith(", and `app.m.Csv` gets an async one as well")) == ("edit", True)
+
+
 @pytest.mark.parametrize(
     "body",
     [

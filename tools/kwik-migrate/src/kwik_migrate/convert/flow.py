@@ -80,7 +80,7 @@ class Flow:
         Return what gives the sync session, engine or factory that an expression may be, by its name in the project.
 
         That is a function which returns or yields it, the outermost one, as a dependency is. Without one, it is the
-        factory of the project that a call makes it with.
+        factory or engine of the project that a call makes it with.
         """
         value, raws = self.symbols.origins.value, self.symbols.raw_functions
         found, givers = dict.fromkeys([(node, scope)]), dict[str, None]()
@@ -93,9 +93,12 @@ class Flow:
                 elif (source, at) not in found:
                     found[source, at] = None
                     pending.append((source, at))
-        made = [(one, at) for one, at in found if isinstance(one, libcst.Call) and value(one, at).is_sync]
-        makers = dict.fromkeys(self.symbols.resolve(one.func, at) or "" for one, at in made)
-        return [*givers] or [name for name in makers if self.symbols.variable_bindings(name)]
+        calls = [(one.func, at, value(one, at)) for one, at in found if isinstance(one, libcst.Call)]
+        makers = [(func, at) for func, at, made in calls if made.is_sync]
+        # What has the method, as in ``Own.begin()`` and ``engine.connect()``.
+        makers += [(func.value, at) for func, at, _ in calls if isinstance(func, libcst.Attribute)]
+        named = dict.fromkeys(self.symbols.resolve(maker, at) or "" for maker, at in makers if value(maker, at).is_sync)
+        return [*givers] or [name for name in named if self.symbols.variable_bindings(name)]
 
     def entered_as(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[Placed]:
         """Yield what a ``with`` enters that binds a variable: a session gives itself there."""

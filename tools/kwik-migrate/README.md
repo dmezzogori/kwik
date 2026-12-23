@@ -395,7 +395,7 @@ Of `convert`; each entry says what it found and, where it can, what to do about 
 | `CV010` | review | conversion | per call | unresolved receiver; method name of a converted function, signature binds |
 | `CV011` | review | conversion | per registration | route, dependency, callback, test or fixture the tool could not follow to its registration |
 | `CV020` | edit | conversion | per function | reached from an async root and a keep-sync root; split by hand |
-| `CV021` | review | conversion | per function | kept sync and uses `Session`; an edit when code gives it an async one, or may do so |
+| `CV021` | review | conversion | per function | kept sync and uses `Session`; an edit when code gives it an async one, or may do so, or needs one of it |
 | `CV022` | edit | conversion | per calling function | sync caller of a coroutine (`__main__` block, dispatch table, unrooted caller) |
 | `CV023` | edit | conversion | per call | call misses a parameter added in 2.0 |
 | `CV024` | edit | conversion | per block | `with Session(...)`/`sessionmaker()()` in converted code |

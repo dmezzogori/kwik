@@ -61,6 +61,7 @@ ON_KEPT_SIDE = "it is on the side of code that stays sync, and gets an async eng
 NEEDS_SYNC = "it needs a sync engine, connection or session, and gets an async one"
 LOADED = "it is from a module that the code loads itself, which stays as it is, and it gets an async one"
 MIXED = "the object is a sync one from one of its sources, and an async one from another"
+MIXED_FROM = "the object is a sync one from {}, and an async one from another source"
 STARTED = (
     "an async connection that a coroutine gives is started already, so neither `with` nor `async with` can enter it"
 )
@@ -151,8 +152,14 @@ UNTOLD_ENGINE = "it is a coroutine if the object is an engine, which may be some
 UNTYPED = "async code gives it the object, and nothing in the function shows that it is an async one"
 GIVEN_BY_NAME = "async code gives one to a method of this name, and nothing in the function shows that it is async"
 MIXED_BY_NAME = "code in sight gives it a sync one, and async code gives one to a method of this name, maybe another"
+WITH_SOURCES = {
+    MIXED: MIXED_FROM,
+    MIXED_BY_NAME: MIXED_BY_NAME.replace("a sync one", "a sync one from {}", 1),
+}
+"""The reasons that name what gives the sync one where the project shows it, since the correction begins there."""
 MADE_OF = "nothing in {} shows that it is one"
 MADE_OF_SYNC = "; `{}` makes one with a sync session"
+FROM = ", from {}"
 PASSES_ASYNC = "it is given a session that becomes async, and stays sync"
 PASSES_ASYNC_ONE = "it is given an async session, engine or connection, and stays sync"
 SHARED_FACTORY = "what it makes is used from `{}`, which runs in the event loop, and from `{}`, which stays sync"
@@ -446,6 +453,14 @@ def _names(given: Sequence[str]) -> str:
     return ", ".join(f"`{name}`" for name in unique[:MANY]) + (f" and {rest} more" if rest > 0 else "")
 
 
+def with_sources(reason: str, items: Sequence[Blocked]) -> str:
+    """Return a reason with what gives the sync objects of the items that have it, when that is known."""
+    found = list(dict.fromkeys(name for item in items if item.reason == reason for name in item.sources))
+    if reason not in WITH_SOURCES or not found:
+        return reason
+    return WITH_SOURCES[reason].format(quoted(found) if len(found) <= MANY else _names(found))
+
+
 def _become(items: Sequence[Blocked]) -> tuple[str, str]:
     """Return that the functions of some items become coroutines, naming each, and the pronoun for them."""
     functions = list(dict.fromkeys(f"`{item.target}`" for item in items))
@@ -499,6 +514,7 @@ class Findings:
         if kind == "external":
             return self._external(subject[0], items, path)  # type: ignore[index]
         first = next((item for item in items if item.cause is None), items[0])
+        first = replace(first, reason=with_sources(first.reason, items))
         targets = _names([item.target for item in items])
         place = (first.site.module, first.site.line)
         if kind in OF_CALLS:

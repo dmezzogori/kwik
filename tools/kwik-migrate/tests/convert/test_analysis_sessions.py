@@ -1302,7 +1302,9 @@ def test_an_untyped_function_that_gets_one_of_each_kind(tmp_path: Path, source: 
     start = f"{MAKERS}{source}@router.get('/')\nasync def route(request: Request):\n    await Local().flush()\n"
     a = source_analysis(tmp_path, f"{start}    {use}\n")
     assert (blocked(a), codes(a)) == (USES_OF_MADE, ["CV022"])
-    assert "a sync one from one of its sources, and an async one from another" in a.entries[0].message
+    # What makes the sync one is named where the code that gives it calls that.
+    known = "`app.m.old`, and an async one from another source" if "old()" in use else "one of its sources, and"
+    assert f"the object is a sync one from {known}" in a.entries[0].message
     assert "keep the code of the sync one apart" in (a.entries[0].fix or "")
 
 
@@ -1548,15 +1550,22 @@ def test_a_method_of_a_class_that_is_known(tmp_path: Path, annotation: str) -> N
     assert codes(a) == []
 
 
-@pytest.mark.parametrize("sync", ["Csv().store(Session(eng))", "with Session(eng) as db:\n        Csv().store(db)"])
-def test_a_method_that_sync_code_calls_and_whose_name_async_code_calls(tmp_path: Path, sync: str) -> None:
+@pytest.mark.parametrize(
+    ("sync", "source"),
+    [
+        ("Csv().store(Session(eng))", ""),
+        ("with Session(eng) as db:\n        Csv().store(db)", ""),
+        ("Csv().store(opened())\ndef opened():\n    return Session(eng)", " from `app.m.opened`"),
+    ],
+)
+def test_a_method_that_sync_code_calls_and_whose_name_async_code_calls(tmp_path: Path, sync: str, source: str) -> None:
     """The entry says that it goes by the name: the async code may mean the method of another class."""
     route = ASYNC_ROUTE.replace("Session)", "AsyncSession, x=Depends(made))")
     a = source_analysis(tmp_path, f"{BY_NAME}{route}x.store(session)\ndef script():\n    {sync}\n")
     [entry] = [entry for entry in a.entries if entry.code == "CV022"]
     assert blocked(a) == [("db.scalar(1)", "CV022")]
     assert entry.message.endswith(
-        "code in sight gives it a sync one, and async code gives one to a method of this name, maybe another"
+        f"code in sight gives it a sync one{source}, and async code gives one to a method of this name, maybe another"
     )
     assert entry.fix == (
         "if that may be this method, make both async, and write the type where one is given, as in `db: AsyncSession`, "

@@ -411,7 +411,7 @@ class _Report:
         elif holder == target:
             message = f"`{holder}` stays sync: {reason}"
         else:
-            message = f"`{holder}` uses `{target}`: {reason}"
+            message = f"`{holder}` uses `{target}`: {findings.with_sources(reason, items)}"
         return self._entry("CV030", item.site, message, self._advice.of_blocked(item))
 
     def _generator(self, items: Sequence[Blocked], readers: Mapping[CallSite | None, str]) -> Entry:
