@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-23
+
 kwik is asynchronous throughout. Every function and method that uses the database or the auth session store is a coroutine under the name that it had, and the sessions are SQLAlchemy `AsyncSession` objects. Applications have to change; [Migrating to kwik 2.0](https://davide.mezzogori.com/kwik/migration-2.0/) explains how, with examples, and lists what happens to every public name. The tables of kwik and its HTTP routes are those of 1.18.
 
 ### Breaking changes
