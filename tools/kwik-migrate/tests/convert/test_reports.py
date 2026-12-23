@@ -86,6 +86,7 @@ CLIENT = (
 )
 PLACE = "import MODULE as target\ndef test_a(monkeypatch, client, x):\n    monkeypatch.setattr(target, 'load', "
 """A test with a client that has a type, and one that puts something in the place of a coroutine function."""
+NEW_BOOK = "book = Book(shelf_id=1)\n    session.add(book)\n    session.flush()\n    "
 OWN_CONTEXT = "of_context(Context(create_session(create_engine(1)), None))"
 
 
@@ -1189,6 +1190,31 @@ MEETINGS = [
             "class Unit:\n    def __init__(self, db):\n        self.db = db\n    def __enter__(self):\n"
             "        self.db.scalar(1)  # CV030\n    def __exit__(self, *_):\n        self.db.commit()\n"
             f"def use(db):\n    with Unit(db):\n        made()\nT = {{'a': use}}\n{ROUTE}T['a'](session)\n"
+        ),
+    ),
+    # What a function reads of an object that is just made, beside what it does with a session without a type: each has
+    # its own. When it has expired the object, that is what the entry is about.
+    Meeting(
+        "CV010",
+        (
+            "def fill(book, db):\n    get = db.scalar  # CV022\n    get(book.shelf)  # CV045\n"
+            f"{ROUTE}{NEW_BOOK}fill(book, session)\n"
+        ),
+    ),
+    Meeting(
+        "CV022",
+        (
+            "class Unit:\n    def __init__(self, db):\n        self.db = db\n    def __enter__(self):\n"
+            "        self.db.scalar(1)  # CV030\n        return self\n    def __exit__(self, *_):\n"
+            "        self.db.commit()\n    def fill(self, book):\n        return book.shelf  # CV045\n"
+            f"{ROUTE}{NEW_BOOK}with Unit(session) as unit:\n        unit.fill(book)\n"
+        ),
+    ),
+    Meeting(
+        "CV045",
+        (
+            "def fill(book, s: Session):\n    s.expire(book)\n    made(book.shelf)  # CV037\n"
+            f"{ROUTE}{NEW_BOOK}fill(book, session)\n"
         ),
     ),
     # What a table gives when it has no such item is called where the items are.

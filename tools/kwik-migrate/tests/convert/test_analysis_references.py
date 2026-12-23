@@ -504,6 +504,10 @@ def test_a_table_with_a_name_that_is_only_compared_with(tmp_path: Path, test: st
         ("[load]", "rule in (more, None)"),
         ("[load]", "rule in TABLE or made(TABLE)"),
         ("[load]", "[one(1) for one in TABLE if one is not rule]"),
+        # what is compared with it is called, so it may be one of these
+        ("[load]", "rule in TABLE and rule(1)"),
+        ("[load]", "[rule(1) for one in TABLE if one is rule]"),
+        ("[load]", "[made(one) for one in rule if one in TABLE and one(1)]"),
     ],
 )
 def test_a_table_of_which_something_else_is_compared(tmp_path: Path, made: str, test: str) -> None:

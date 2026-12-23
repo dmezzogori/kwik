@@ -993,6 +993,8 @@ RIGHT = [
         f"{A_ROWS}async def read(unit):\n    async with unit(1) as n:\n        return n\n"
         f"{A_ROUTE}await read(rows)\n    made(rows)\n"
     ),
+    # one of a table, when it is what somebody asked for
+    f"{A_LOAD}RUNS = [load]\n{A_ROUTE}if kind in RUNS:\n        await kind(1)\n",
     # many coroutines, of a ``partial``
     f"{A_LOAD}{A_ROUTE}await asyncio.gather(*map(partial(load), kind))\n",
     f"from itertools import starmap\n{A_LOAD}{A_ROUTE}await asyncio.gather(*starmap(load, kind))\n",
@@ -1066,13 +1068,13 @@ def test_code_that_may_be_right(tmp_path: Path, source: str) -> None:
     assert (result.sources, entries) == ({}, announced(files, 2))
 
 
-KINDS = (
+KEEPS_BUILD = (
     "class Kind:\n    def __init__(self, build):\n        self.build = build\n"
     f"{LOAD}KIND = Kind(load)  # CV022e CV022e\n{ROUTE}return KIND.build(1)\n"
 )
 """An object that keeps a function under the name of the method below."""
 BUILDERS = (
-    f"{KINDS}class Builder:\n    def build(self, session: Session):\n        return session.scalar(1)\n"
+    f"{KEEPS_BUILD}class Builder:\n    def build(self, session: Session):\n        return session.scalar(1)\n"
     "class Seeded(Builder):\n    def build(self, session: Session):\n        {}\n"
     "@router.get('/seeded')\ndef seeded(session: Session):\n    return Seeded().build(session)\n"
 )

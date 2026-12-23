@@ -300,14 +300,27 @@ class Tables:
         return self._calls.get(name, ())
 
     def is_compared(self, name: libcst.BaseExpression) -> bool:
-        """Tell whether code compares the function that ``name`` puts in a table, or looks for one among the items."""
+        """
+        Tell whether code compares the function that ``name`` puts in a table, or looks for one among the items.
+
+        It does not count when the code calls what it compares with them, as in ``if rule in RULES: rule(book)``, and
+        does not await the call.
+        """
         return name in self._compared
 
     @cached_property
     def _compared(self) -> set[libcst.BaseExpression]:
         """The names of these functions; ``key in handlers`` looks for a key of a dictionary, and for none of them."""
         found: list[Things] = []
+        called = {
+            (site.scope, site.node.func.value)
+            for site in self._code.calls
+            if isinstance(site.node.func, libcst.Name) and site.node not in self._code.awaited
+        }
         for site in (site for site in self._code.comparisons if not site.is_quoted):
+            sides = [site.node.left, *(target.comparator for target in site.node.comparisons)]
+            if any(isinstance(side, libcst.Name) and (site.scope, side.value) in called for side in sides):
+                continue
             for target in site.node.comparisons:
                 things = self._read(target.comparator, site.scope)
                 is_among = isinstance(target.operator, libcst.In | libcst.NotIn)
