@@ -444,6 +444,14 @@ def test_a_coroutine_of_a_registry_that_a_thread_gets(tmp_path: Path) -> None:
     assert (entry.code, "a decorator keeps it" in entry.message) == ("CV022", True)
 
 
+def test_a_method_of_a_session_that_is_named_where_only_a_name_leads(tmp_path: Path) -> None:
+    """Only the name of ``keep`` leads to it, as for ``db.scalar(1)`` in its place, and it names what it calls."""
+    store = "class Store:\n    def keep(self, db):\n        get = db.scalar\n        return get(1)\n"
+    route = "@router.get('/')\ndef route(session: Session, stores):\n    stores.keep(session)\n    session.scalar(1)\n"
+    a = source_analysis(tmp_path, f"{store}{route}")
+    assert (blocked(a), codes(a)) == ([("db.scalar", "CV022")], ["CV022"])
+
+
 def test_what_enters_a_manager_that_has_to_change(tmp_path: Path) -> None:
     """In a second run the entry of the manager speaks for it: it has one again once the manager is an async one."""
     source = (

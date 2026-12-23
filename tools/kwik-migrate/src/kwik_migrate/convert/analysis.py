@@ -1283,7 +1283,7 @@ class _Outcome:
 
     def place_loops_elsewhere(self) -> None:
         """
-        Record the event loops of functions that async code finds in a table or an object, or in a parameter.
+        Record the event loops of functions that async code finds in a table, an object or a parameter, or by a name.
 
         No edge leads to such a function, so nothing converts it. What a thread runs is not called there. A runner in a
         variable has no entry, as when the function is called by its name.
@@ -1304,6 +1304,7 @@ class _Outcome:
         for use in loops if calls else ():
             leading = sorted(nearest({use.holder: ""}, callers).keys() & facts.symbols.functions.keys())
             sites = [site for name in leading for site in self.unseen.calls_of_kept(name, calls)]
+            sites += [site for name in leading for site in facts.read_by_name.calls_of(name) if site.node in calls]
             place, caller = min(((_at(facts, site), site.caller) for site in sites), default=(None, ""))
             if place is not None:
                 reason = findings.RUN_FROM_THERE.format(caller, place.line)
@@ -2067,7 +2068,8 @@ class _Outcome:
         running = {info.scope for info in facts.symbols.function_of.values() if self._runs_async(info)}
         found, kept = reader.read(starts, given), self._called_elsewhere
         certain = {(use.site, use.target) for use in found}
-        more = self._reader(kept).read(starts, given) if self.unseen.methods_by_name else ()
+        reader_by_name = self._reader(kept)
+        more = reader_by_name.read(starts, given) if self.unseen.methods_by_name else ()
         others = [u for u in more if (u.site, u.target) not in certain and u.need is None and u.listened is None]
         uses = []
         for use in [*found, *others]:
@@ -2085,7 +2087,7 @@ class _Outcome:
                 continue
             uses.append(use)
         self._place_untyped_uses(uses, only_async=only_async, by_name=others)
-        for reference in sorted(reader.named.values(), key=_place_of):
+        for reference in sorted({**reader_by_name.named, **reader.named}.values(), key=_place_of):
             if not self._is_looked_at(reference):
                 self._place_method_value(reference)
 

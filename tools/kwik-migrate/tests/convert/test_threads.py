@@ -422,6 +422,25 @@ def test_an_event_loop_of_a_function_that_no_call_names(tmp_path: Path, before: 
 
 
 @pytest.mark.parametrize(
+    ("before", "body"),
+    [
+        (GO, "return globals()[f'g{qs}']()"),
+        (f"{GO}def every(*steps):\n    return [step() for step in steps]\n", "return every(go)"),
+    ],
+)
+def test_an_event_loop_of_a_function_that_comes_by_name_or_with_a_star(tmp_path: Path, before: str, body: str) -> None:
+    """It is one that async code finds elsewhere, too, and the settings convert it."""
+    source = {"src/app/m.py": f"{HEADER}{before}{SYNC}{body}\n"}
+    [entry] = convert_files(tmp_path / "first", {"pyproject.toml": ""} | source).entries
+    assert (entry.code, (entry.fix or "").startswith("add `app.m.go` to `async_roots`")) == ("CV022", True)
+    settings = {"pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.m.go"]\n'}
+    second = convert_files(tmp_path / "second", settings | source)
+    assert "async def go():\n    return await notify(1)\n" in second.files["src/app/m.py"]
+    [left] = second.entries
+    assert "`app.m.go` becomes a coroutine" in left.message
+
+
+@pytest.mark.parametrize(
     "body",
     [
         "return await asyncio.to_thread(KEPT[qs])",

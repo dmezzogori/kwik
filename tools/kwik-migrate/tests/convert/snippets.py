@@ -147,7 +147,7 @@ def is_settled(item: Blocked, first: Analysis, second: Analysis) -> bool:
     facts = first.facts
     if (
         item.target in first.to_async
-        and matchers.findall(second.facts.symbols.functions[item.target].node, AWAITS) == []
+        and matchers.findall(second.facts.symbols.functions[names_after(first)(item.target)].node, AWAITS) == []
     ):
         return True
     is_of_test = item.target in facts.symbols.functions and facts.is_test_code(item.target)

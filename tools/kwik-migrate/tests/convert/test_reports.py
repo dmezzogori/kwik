@@ -1177,6 +1177,20 @@ MEETINGS = [
             f"        self.own.scalar(1)  # CV030\n{ROUTE}threading.Thread(target=Job(session).run).start()\n"
         ),
     ),
+    # Without types, in a function that only a table leads to: a method of the session that is named, and what a plain
+    # ``with`` calls. The one is where it is named, the other where the class enters.
+    Meeting(
+        "CV010",
+        f"def store(db):\n    get = db.scalar  # CV022\n    get(1)\nT = {{'a': store}}\n{ROUTE}T['a'](session)\n",
+    ),
+    Meeting(
+        "CV022",
+        (
+            "class Unit:\n    def __init__(self, db):\n        self.db = db\n    def __enter__(self):\n"
+            "        self.db.scalar(1)  # CV030\n    def __exit__(self, *_):\n        self.db.commit()\n"
+            f"def use(db):\n    with Unit(db):\n        made()\nT = {{'a': use}}\n{ROUTE}T['a'](session)\n"
+        ),
+    ),
     # What a table gives when it has no such item is called where the items are.
     Meeting("CV022", f"{LOAD}{MANY}T = {{'a': many}}  # CV022\n{ROUTE}if T.get(1, load)():\n        return 1\n"),
     Meeting("CV011", f"{LOAD}{ROUTE}if {{'a': made}}.get(1, load)():  # CV022\n        return 1\n"),
