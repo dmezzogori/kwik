@@ -1,11 +1,12 @@
 """
-The methods that code finds by a name which is made when it runs.
+The methods and functions that code finds by a name which is made when it runs.
 
 ``getattr(self, f"on_{kind}")`` and ``dir(self)`` lead to methods that nothing in the source names, so a handler that
-becomes a coroutine may be called from there without an ``await``. Of an object that is not known only the start of the
-name says which methods it may be.
+becomes a coroutine may be called from there without an ``await``. So do ``getattr(jobs, name)``, with a module, and
+``globals()[name]`` to functions. Of an object that is not known only the start of the name says which methods it may
+be; and what is called there has to take the arguments.
 
-Not seen: functions of a module that are found in this way, ``x.__dict__``, and code of a library that does it.
+Not seen: ``x.__dict__`` and ``vars(x)``, and code of a library that does it.
 """
 
 from __future__ import annotations
@@ -16,11 +17,11 @@ from typing import TYPE_CHECKING
 
 import libcst
 
-from kwik_migrate.convert import names
+from kwik_migrate.convert import names, signatures
 from kwik_migrate.convert.scopes import Assigned
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Iterator
 
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.sites import Code, Site
@@ -30,19 +31,23 @@ if TYPE_CHECKING:
 @dataclass(frozen=True, eq=False)
 class Read:
     """
-    A call of ``getattr`` or ``dir``: ``start`` is how the names begin, and ``classes`` may have the methods.
+    A call of ``getattr`` or ``dir``, or of an item of ``globals()``: ``start`` is how the names begin.
 
-    ``is_any`` tells of ``getattr(x, name)``, which reads most often what an object has as data.
+    ``classes`` may have the methods, None when they are not known; and ``module`` has the functions, if it is one that
+    is read. ``is_any`` tells of ``getattr(x, name)``, which reads most often what an object has as data. ``is_bound``
+    tells whether the calls of a method give it its object.
     """
 
     site: Site[libcst.Call]
     start: str
-    classes: frozenset[str] | None
-    is_any: bool
+    classes: frozenset[str] | None = None
+    module: str | None = None
+    is_any: bool = False
+    is_bound: bool = False
 
 
 class ReadByName:
-    """Finds the calls of a project that read methods by such a name."""
+    """Finds the calls of a project that read methods and functions by such a name."""
 
     def __init__(self, symbols: SymbolIndex, code: Code, settled: Collection[libcst.CSTNode]) -> None:
         """Read the ``code`` of a project; ``settled`` has the calls whose coroutine something awaits or runs."""
@@ -50,15 +55,37 @@ class ReadByName:
         self._code = code
         self._settled = settled
 
-    def place_of(self, method: str) -> Site[libcst.Call] | None:
-        """Return the first call that may read a method in this way and does not await it, None when there is none."""
-        cls, _, name = method.rpartition(".")
-        family = {*self._symbols.family(cls)}
+    def place_of(self, function: str) -> Site[libcst.Call] | None:
+        """Return the first call that may read a function in this way and does not await it, None when there is none."""
+        return next((read.site for read in self._reads_of(function) if not self._is_right(read)), None)
+
+    def calls_of(self, function: str) -> dict[Site[libcst.Call], Read]:
+        """Return the calls that may run a function which is found in this way, each with what finds it."""
+        return {
+            call: read
+            for read in self._reads_of(function)
+            for call in self._calls_of.get(read.site.node, ())
+            if self._fits(call, function, read)
+        }
+
+    def _reads_of(self, function: str) -> Iterator[Read]:
+        owner, _, name = function.rpartition(".")
         for read in self._reads:
-            is_of_class = bool(read.start) if read.classes is None else not family.isdisjoint(read.classes)
-            if is_of_class and name.startswith(read.start) and not self._is_right(read):
-                return read.site
-        return None
+            if not name.startswith(read.start):
+                continue
+            if read.module is not None:
+                is_it = self._symbols.resolve(libcst.Name(name), self._symbols.module_scopes[read.module]) == function
+            elif read.classes is None:
+                is_it = bool(read.start) and owner in self._symbols.classes
+            else:
+                is_it = owner in self._symbols.classes and not read.classes.isdisjoint(self._symbols.family(owner))
+            if is_it:
+                yield read
+
+    def _fits(self, call: Site[libcst.Call], function: str, read: Read) -> bool:
+        info = self._symbols.functions[function]
+        is_open = info.scope.receiver == "instance" and not read.is_bound and read.module is None
+        return signatures.fits(call.node, info.parameters if is_open else signatures.of_function(info))
 
     @cached_property
     def _reads(self) -> list[Read]:
@@ -73,9 +100,25 @@ class ReadByName:
                 case _:
                     continue
             if start is not None and not site.is_quoted:
-                is_any = not start and name == names.GETATTR
-                found.append(Read(site, start, self._classes_of(holder, site.scope), is_any))
-        return found
+                module, is_any = self._symbols.resolve(holder, site.scope), not start and name == names.GETATTR
+                if module in self._symbols.module_scopes:
+                    found.append(Read(site, start, module=module, is_any=is_any))
+                    continue
+                is_bound = not self._symbols.reads_class(holder, site.scope)
+                found.append(Read(site, start, self._classes_of(holder, site.scope), is_any=is_any, is_bound=is_bound))
+        return found + [Read(site, start, module=site.module) for site, start in self._items_of_globals()]
+
+    def _items_of_globals(self) -> Iterator[tuple[Site[libcst.Call], str]]:
+        """Yield the calls of ``globals()[name]``, also under another name, each with how the names begin."""
+        for site in self._code.calls:
+            for value in self._called(site):
+                match value:
+                    case libcst.Subscript(
+                        value=libcst.Call(func=func, args=[]),
+                        slice=[libcst.SubscriptElement(slice=libcst.Index(value=key))],
+                    ) if self._symbols.resolve(func, site.scope) == names.GLOBALS and not site.is_quoted:
+                        if (start := _start_of(key)) is not None:
+                            yield site, start
 
     def _classes_of(self, holder: libcst.BaseExpression, scope: Scope) -> frozenset[str] | None:
         """Return the classes that an object, or a class itself, may be of; None when nothing says it."""
@@ -88,22 +131,31 @@ class ReadByName:
     def _is_right(self, read: Read) -> bool:
         """Tell whether each call of what is read is awaited, or it is data: any name, and nothing calls it in sight."""
         calls = self._calls_of.get(read.site.node, ())
-        return all(call in self._settled for call in calls) if calls else read.is_any
+        return all(call.node in self._settled for call in calls) if calls else read.is_any
 
     @cached_property
-    def _calls_of(self) -> dict[libcst.CSTNode, list[libcst.Call]]:
-        """The calls of what ``getattr`` gives, also under another name, by the call of it."""
-        found: dict[libcst.CSTNode, list[libcst.Call]] = {}
+    def _calls_of(self) -> dict[libcst.CSTNode, list[Site[libcst.Call]]]:
+        """The calls of what each read gives, also under another name, by the call that reads it."""
+        found: dict[libcst.CSTNode, list[Site[libcst.Call]]] = {}
         reads = {read.site.node for read in self._reads}
         for site in self._code.calls:
-            func, values = site.node.func, [site.node.func]
-            if isinstance(func, libcst.Name):
-                _, bindings = self._symbols.possible_bindings(func.value, site.scope)
-                values = [one.value for one in bindings if isinstance(one, Assigned) and one.value is not None]
-            for value in values:
+            if site.node in reads and not self._is_reader(site):  # it calls an item of ``globals()``
+                found.setdefault(site.node, []).append(site)
+            for value in self._called(site):
                 if value in reads:
-                    found.setdefault(value, []).append(site.node)
+                    found.setdefault(value, []).append(site)
         return found
+
+    def _is_reader(self, site: Site[libcst.Call]) -> bool:
+        return self._symbols.resolve(site.node.func, site.scope) in {names.GETATTR, *names.LIST_ATTRIBUTES}
+
+    def _called(self, site: Site[libcst.Call]) -> list[libcst.BaseExpression]:
+        """Return what a call calls: the value of a variable, or what is written there."""
+        func = site.node.func
+        if not isinstance(func, libcst.Name):
+            return [func]
+        _, bindings = self._symbols.possible_bindings(func.value, site.scope)
+        return [one.value for one in bindings if isinstance(one, Assigned) and one.value is not None]
 
 
 def _start_of(key: libcst.BaseExpression) -> str | None:

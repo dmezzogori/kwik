@@ -210,7 +210,9 @@ def check_nothing_is_forgotten(
     modules = first.facts.symbols.index.modules
     said = None if before is None else {(entry.path, entry.line, entry.code) for entry in before.entries}
     for item in first.blocked:
-        is_open = item.code in ASKING_FOR_EDITS and item.cause is None and item.target not in without
+        # A call in sight of what is found by a name that is made when it runs has an entry until something awaits it.
+        is_called = item.reason == findings.BY_NAME and second.facts.read_by_name.calls_of(now(item.target))
+        is_open = (item.code in ASKING_FOR_EDITS or is_called) and item.cause is None and item.target not in without
         place = modules[item.site.module].path, item.site.line, item.code
         is_said = item.entry is not None or said is None or place in said
         if is_open and is_said and not is_settled(item, first, second):

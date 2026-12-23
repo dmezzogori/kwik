@@ -460,8 +460,9 @@ class Facts:
     @cached_property
     def called_elsewhere(self) -> dict[libcst.CSTNode, dict[str, int]]:
         """
-        The functions that calls find in a table, an object or a parameter, or as a method of an object in a table.
+        The functions that calls find in a table, an object or a parameter, or by a name that is made when they run.
 
+        So are the methods of an object in a table.
         Each comes with the number of its parameters that are filled before the first argument of the call.
         """
         found: dict[libcst.CSTNode, dict[str, int]] = {}
@@ -471,6 +472,9 @@ class Facts:
         for name in sorted({info.name for _, info in self.graph.code.decorators}):
             for site in self.calls_from_registry(name):
                 found.setdefault(site.node, {})[name] = 0
+        for name in self.symbols.functions:
+            for site, read in self.read_by_name.calls_of(name).items():
+                found.setdefault(site.node, {})[name] = int(read.is_bound)
         known = {edge.node for edge in self.graph.edges}
         for site in self.graph.code.calls:
             if isinstance(func := site.node.func, libcst.Attribute) and site.node not in known:

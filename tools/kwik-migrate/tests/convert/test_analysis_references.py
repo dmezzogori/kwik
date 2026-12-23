@@ -3,7 +3,9 @@
 import importlib.util
 import shutil
 import time
+from functools import reduce
 from pathlib import Path
+from textwrap import indent
 
 import pytest
 from kwik_migrate.convert.analysis import Analysis, analyse
@@ -1711,7 +1713,12 @@ MARKED = (
     ],
 )
 def test_methods_that_are_found_by_name(tmp_path: Path, source: str) -> None:
-    """There is one entry for each class, at the place that may find them, and none once they are in the setting."""
+    """
+    There is one entry for each class, at the place that may find them.
+
+    Once they are in the setting, there is one as long as a call in sight drops the coroutine: what is not in sight
+    awaits it then, or what a function gives it back to.
+    """
     a = source_analysis(tmp_path / "a", source)
     [entry] = a.entries
     assert (entry.code, entry.severity) == ("CV011", "review")
@@ -1719,7 +1726,44 @@ def test_methods_that_are_found_by_name(tmp_path: Path, source: str) -> None:
     assert "getattr(" in (line := entry.path.read_text().splitlines()[entry.line - 1]) or "dir(self)" in line
     roots = '[tool.kwik-migrate]\nasync_roots = ["app.m.Job.on_a", "app.m.Job.on_b"]\n'
     files = {"pyproject.toml": roots, "src/app/m.py": (tmp_path / "a/src/app/m.py").read_text()}
-    assert codes(analyse_(tmp_path / "b", project(tmp_path / "b", files))) == []
+    is_dropped = (")()" in source and "return getattr" not in source) or ")(1)" in source or "go()" in source
+    assert codes(analyse_(tmp_path / "b", project(tmp_path / "b", files))) == ["CV011"] * is_dropped
+
+
+TYPED = "def on_a(session: Session):\n    session.scalar(1)\n"
+HANDLER = f"class Job:\n{indent(TYPED.replace('(', '(self, ', 1), '    ')}"
+RUNS = "    <def> run(self, name, session: Session):\n        {}<await>getattr(self, f'on_{{name}}')(session)\n"
+FOUND_BY_NAME = {
+    "self": (HANDLER + RUNS.format(""), "<await>Job().run('a', session)"),
+    "gives back": (HANDLER + RUNS.format("return "), "return <await>Job().run('a', session)"),
+    "a variable": (HANDLER, "go = getattr(Job(), name)\n    <await>go(session)"),
+    "the class": (HANDLER, "<await>getattr(Job, 'on_' + name)(Job(), session)"),
+    "a module": ("from app import jobs\n", "<await>getattr(jobs, name)(session)"),
+    "a package": ("import app.jobs\n", "<await>getattr(app.jobs, f'on_{name}')(session)"),
+    "globals": (TYPED, "<await>globals()[f'on_{name}'](session)"),
+    "a variable of globals": (TYPED, "go = globals()[name]\n    <await>go(session)"),
+}
+"""What finds a function by its name, and what calls that, before and after somebody has corrected them."""
+
+
+@pytest.mark.parametrize("where", FOUND_BY_NAME)
+def test_a_session_for_what_is_found_by_name(tmp_path: Path, where: str) -> None:
+    """The function has an edit that says where, and once it is a coroutine the place has an entry until it awaits."""
+    source, use = FOUND_BY_NAME[where]
+    source += f"@router.get('/')\n<def> route(session: Session, name: str):\n    {use}\n"
+    before, after = (("<def>", "def"), ("<await>", "")), (("<def>", "async def"), ("<await>", "await "))
+    first, right = (reduce(lambda text, one: text.replace(*one), way, source) for way in (before, after))
+    a = source_analysis(tmp_path / "a", first, jobs=TYPED)
+    [reason] = {reason for name, reason in a.out_of_sight.items() if name.endswith(".on_a")}
+    assert "gives an async session to what may be this function" in reason
+
+    def coroutine(text: str) -> str:
+        return text.replace("def on_a", "async def on_a").replace("session.scalar", "await session.scalar")
+
+    b = source_analysis(tmp_path / "b", coroutine(first), jobs=coroutine(TYPED))
+    [entry] = b.entries
+    assert (entry.code, "may find it by a name that is made when it runs" in entry.message) == ("CV011", True)
+    assert codes(source_analysis(tmp_path / "c", coroutine(right), jobs=coroutine(TYPED))) == []
 
 
 @pytest.mark.parametrize(

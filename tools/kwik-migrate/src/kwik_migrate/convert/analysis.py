@@ -2002,7 +2002,7 @@ class _Outcome:
         running = {info.scope for info in facts.symbols.function_of.values() if self._runs_async(info)}
         found, kept = reader.read(starts, given), self._called_elsewhere
         certain = {(use.site, use.target) for use in found}
-        more = self._reader(kept).read(starts, given) if kept else ()
+        more = self._reader(kept).read(starts, given) if self.unseen.methods_by_name else ()
         others = [u for u in more if (u.site, u.target) not in certain and u.need is None and u.listened is None]
         uses = []
         for use in [*found, *others]:
@@ -2063,7 +2063,7 @@ class _Outcome:
     @cached_property
     def _called_elsewhere(self) -> dict[libcst.CSTNode, dict[str, int]]:
         """What calls may run where no edge shows it: the methods that only have the right name count as well."""
-        return {**self.unseen.methods_by_name(), **self.facts.called_elsewhere}
+        return {**self.unseen.methods_by_name, **self.facts.called_elsewhere}
 
     def _fate_at(self, code: Site[libcst.CSTNode]) -> Fate:
         """Return what becomes of a coroutine, also of one that is given back to a call which no edge shows."""
@@ -3264,18 +3264,38 @@ class _Outcome:
 
     def place_read_by_name(self) -> None:
         """
-        Record the methods that nothing calls, where code may find them by a name that is made when it runs.
+        Record the coroutines that code may find by a name which is made when it runs, where nothing awaits them.
 
-        One that asks whether it has a coroutine is right. Of the others that nothing calls, nothing is said: they may
-        have no use.
+        Those are the ones that nothing else calls, as long as nobody has said what does, and any other of which a call
+        in sight drops the coroutine. Code that asks whether it has one is right. Of functions that nothing calls or
+        finds, nothing is said: they may have no use.
         """
-        facts, functions = self.facts, self.facts.symbols.functions
-        methods = [name for name in self.uncalled() if functions[name].class_name is not None]
-        for name in methods:
-            site = facts.read_by_name.place_of(name)
+        facts, uncalled = self.facts, {*self.uncalled()}
+        for name in sorted(self.coroutines):
+            site = facts.read_by_name.place_of(name) if name in uncalled else None
+            dropped = (
+                read.site
+                for call, read in facts.read_by_name.calls_of(name).items()
+                if self._is_lost_by_name(call, name)
+            )
+            site = next(dropped, site)
             if site is not None and site.caller not in self.unseen.asking and site.caller not in facts.in_task:
                 blocked = Blocked(_at(facts, site), name, site.caller, "CV011", findings.BY_NAME)
-                self._record(blocked, ("by name", (_at(facts, site), functions[name].class_name)))
+                self._record(blocked, ("by name", (_at(facts, site), name.rpartition(".")[0])))
+
+    def _is_lost_by_name(self, call: Site[libcst.Call], function: str) -> bool:
+        """
+        Tell whether nothing awaits the coroutine of a function that a call finds by a name.
+
+        When somebody has said that what calls the function awaits it, only a call in sight that drops it counts. So
+        does a function that gives it back to one that is a coroutine itself, or that the framework calls.
+        """
+        facts, fate = self.facts, self._fate_at(call)
+        last = self.fates.given_back_by(call.node, call.module, call.caller) if fate == "returned" else set()
+        is_awaited_once = any(
+            self._is_coroutine(name) or not {*facts.roots.async_reasons.get(name, ())} <= {CONFIGURED} for name in last
+        )
+        return fate == "lost" or is_awaited_once or (fate != "used" and self._is_unrooted(function))
 
     def uncalled(self) -> tuple[str, ...]:
         """Return the converted functions that nothing in sight leads to."""

@@ -206,7 +206,10 @@ TAKEN_ELSEWHERE = {
 """What is said after it of the first place that is not right, or not in sight."""
 AWAIT_REGISTERED = "await what is called from there, and add what the decorator is written on to `async_roots`"
 BY_NAME = "`{0}` may find {1} by a name that is made when it runs: what calls {1} from there must await {1}"
-AWAIT_BY_NAME = "await what is called from there, and add the methods to `async_roots`"
+AWAIT_BY_NAME = (
+    "await what is called from there, in an `async def` that its callers await; add those that use a session to "
+    "`async_roots`, and write `async def` before whatever else may be found there"
+)
 AWAIT_AGAIN = "await what it gives too, as in `await (await load())`, or await it in `{}` before it is returned"
 AWAIT_CLOSURE = "await what a call of the function that `{}` gives returns"
 SPLIT = "split it by hand: an async version for the first and a sync one for the second"

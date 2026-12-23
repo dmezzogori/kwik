@@ -625,7 +625,7 @@ STARTS = frozenset({START, "__aenter__"})
 """The methods of a transaction or connection that do what ``await`` does."""
 ABSTRACT = "abc.abstractmethod"
 
-GETATTR = "builtins.getattr"
+GETATTR, GLOBALS = "builtins.getattr", "builtins.globals"
 LIST_ATTRIBUTES = frozenset({"builtins.dir", "inspect.getmembers", "inspect.getmembers_static"})
 """The functions that give the names of all that an object has, its methods too, or all of it."""
 DISPATCHERS = frozenset({"functools.singledispatch", "functools.singledispatchmethod"})

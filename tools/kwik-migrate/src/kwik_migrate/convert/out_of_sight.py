@@ -245,6 +245,8 @@ class OutOfSight:
         for site in {site.node: site for site in (*named, *kept, *self._calls_from_registry(function))}.values():
             if is_made_with_one or self.gives_async(site):
                 yield site
+        by_name = self._facts.read_by_name.calls_of(function)
+        yield from (site for site in by_name if is_made_with_one or self.gives_async(site))
         if info.class_name is None:
             return
         if is_made_with_one and (site := self._facts.read_by_name.place_of(function)) is not None:
@@ -254,9 +256,10 @@ class OutOfSight:
             if (methods is None or function in methods) and (is_made_with_one or self.gives_async(site)):
                 yield site
 
+    @cached_property
     def methods_by_name(self) -> dict[libcst.CSTNode, dict[str, int]]:
         """
-        Return the methods that calls of the application may run by their names, in the form of ``called_elsewhere``.
+        The methods that calls of the application may run by their names, in the form of ``called_elsewhere``.
 
         They are those of the classes that the object may be of, or all that fit the call when that is not known.
         """

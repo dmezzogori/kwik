@@ -1262,6 +1262,11 @@ FOUND_ELSEWHERE = {
     ),
     "an object that is given": (f"{CSV}def go(one, db):\n    one.store(db)\n", "go(Csv(), {})"),
     "an object of a class in a table": (f"{CSV}ALL = {{'a': Csv}}\n", "ALL['a']().store({})"),
+    "a name that is made": (
+        f"{CSV}    def run(self, n, db):\n        getattr(self, f'st{{n}}')(db)\n",
+        "Csv().run('ore', {})",
+    ),
+    "a name in the module": (STORE, "globals()['st' + name]({})"),
 }
 
 
@@ -1301,6 +1306,7 @@ AWAITING = {
     "    db.scalar": "    return db.scalar",
     "    self.all['a'](": "    return self.all['a'](",
     "    one.store(": "    return one.store(",
+    "    getattr(": "    return getattr(",
 }
 """What the functions of ``FOUND_ELSEWHERE`` are when they give the coroutine to what awaits it."""
 

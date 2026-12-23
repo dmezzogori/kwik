@@ -412,23 +412,33 @@ class Coroutines:
         So it is when only functions call it that give it back to each other, as a method and the one in its place do.
         What calls one that takes the place of a coroutine function awaits what it gets.
         """
-        pending: list[Place] = [(call, module, caller)]
+        found, seen, _ = self._followed((call, module, caller))
+        if not found:
+            is_known = any(not self._facts.asynchronous.isdisjoint(self._families.of(name)) for name in seen)
+            return "used" if is_known else "returned"
+        return next(fate for fate in WORST if fate in found)
+
+    def given_back_by(self, call: libcst.CSTNode, module: str, caller: str) -> set[str]:
+        """Return the functions that give the coroutine of a call to what is not in sight: it is ``returned`` there."""
+        return self._followed((call, module, caller))[-1]
+
+    def _followed(self, call: Place) -> tuple[set[Fate], set[str], set[str]]:
+        """Return what becomes of a coroutine, the functions that give it back, and those that others may call."""
+        pending = [call]
         seen: set[str] = set()
         found: set[Fate] = set()
+        last: set[str] = set()
         while pending:
             place = pending.pop()
             fate, caller = self._of(*place), place[-1]
             if fate == "returned" and caller not in seen:
                 seen.add(caller)
                 calls = self._calls_of(caller)
-                found |= {"returned"} if not calls or caller in self._open else set()
+                last |= {caller} if not calls or caller in self._open else set()
                 pending += calls
             elif fate != "returned":
                 found.add(fate)
-        if not found:
-            is_known = any(not self._facts.asynchronous.isdisjoint(self._families.of(name)) for name in seen)
-            return "used" if is_known else "returned"
-        return next(fate for fate in WORST if fate in found)
+        return found | ({"returned"} if last else set()), seen, last
 
     def _of(self, node: libcst.CSTNode, module: str, caller: str) -> Fate:
         """Return what ``caller`` does with a coroutine, also with one that it keeps, or gives to another function."""
