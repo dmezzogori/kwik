@@ -204,6 +204,10 @@ class UntypedReader:
             self._entered.setdefault(item.scope, []).append(item)
             self._read_with(item)
         self._read_own_threads()
+        self.given_away: set[str] = set()
+        """The methods that are named and not called."""
+        self.opening: set[str] = set()
+        """The methods that make a session with an async factory of their object, or of another one in reach."""
         self._read_given_methods(graph.references, handed)
         self._methods: dict[Scope, list[ValueReference]] = {}
         for reference in uses.unsure:
@@ -243,11 +247,13 @@ class UntypedReader:
     def _read_given_methods(self, references: Iterable[ValueReference], handed: Collection[ValueReference]) -> None:
         """Note a call of each method that is given away as a function: it has its object, whatever calls it."""
         places = {site.node: site for calls in self._calls.values() for site in calls}
-        for reference in (one for one in references if one not in handed):  # that call is known, with its arguments
+        for reference in references:
             site, node = places.get(reference.receiver or reference.call), reference.node
             info = self._symbols.functions[reference.function]
             if site is not None and isinstance(node, libcst.Attribute) and info.scope.receiver == "instance":
-                self._note_call_of(replace(site, node=node.value), info.class_name, node.attr.value)
+                self.given_away.add(reference.function)
+                if reference not in handed:  # that call is known, with its arguments
+                    self._note_call_of(replace(site, node=node.value), info.class_name, node.attr.value)
 
     def _read_with(self, item: Site[libcst.BaseExpression]) -> None:
         """Note what a plain ``with`` calls of an object of the project, which gives these methods the object."""
@@ -491,6 +497,10 @@ class UntypedReader:
                     self.stale.add(self._factories[site.node])
                 if self._value(site.node.func, scope, given).state == self.FOLLOWED:
                     self.made_async.add(self._factories[site.node])
+            if scope.self_name is not None and isinstance(site.node.func, libcst.Attribute):
+                factory = self._value(site.node.func, scope, given)
+                if factory.kind == names.SESSIONMAKER and factory.state == self.FOLLOWED:
+                    self.opening.add(scope.name)
             # What a thread calls is awaited as well.
             call = arguments.run_elsewhere(site.node, lambda node: self._symbols.resolve(node, scope)) or site.node
             func = call.func

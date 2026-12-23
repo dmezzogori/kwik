@@ -316,7 +316,9 @@ class Advice:
             return self._of_context(stay.function, is_coroutine=True)
         if facts.is_test_code(function):
             return findings.fix_test(function, self._symbols)
-        return findings.THROUGH_BRIDGE if stay.kind == "external" else STAYS_SYNC.format(stay.detail)
+        if stay.kind == "external":
+            return findings.IN_OWN_THREAD if facts.is_run_of_thread(stay.function) else findings.THROUGH_BRIDGE
+        return STAYS_SYNC.format(stay.detail)
 
     # -- what is not known -------------------------------------------------------------------------------------
 

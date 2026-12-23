@@ -273,8 +273,10 @@ def test_a_thread_of_the_project_that_gets_what_becomes_async(
         again = convert_files(tmp_path / f"again{number}", {"pyproject.toml": ""} | project.files)
         for entries in (project.entries, again.entries):
             found = [entry for entry in entries if entry.message.startswith("`app.m.Worker.run`")]
-            assert Counter(entry.severity for entry in found if entry.severity == "edit") == expected
-            assert {entry.code for entry in found if entry.severity == "edit"} <= {"CV031"}
+            edits = [entry for entry in found if entry.severity == "edit"]
+            assert Counter(entry.severity for entry in edits) == expected
+            assert {entry.code for entry in edits} <= {"CV031"}
+            assert not any("call_sync" in (entry.fix or "") for entry in edits)  # it raises in a thread
 
 
 RUNS_WITH = [
@@ -305,7 +307,7 @@ def test_the_session_that_a_function_in_a_thread_gives_to_another_one(
 
 SAFELY = "def safely(fn, *args):\n    try:\n        fn(*args)\n    except ValueError:\n        made(fn)\n"
 KEEPING = (
-    "import sqlalchemy\nimport threading\n"
+    "import sqlalchemy\nimport threading\nfrom fastapi import BackgroundTasks\n"
     "from kwik.database import create_session_factory\nfrom sqlalchemy.orm import sessionmaker\n"
     f"Local = create_session_factory(engine)\nPlain = sessionmaker({PLAIN_ENGINE})\n"
 )
@@ -326,6 +328,12 @@ THROUGH_WRAPPER = [
     ("loop.run_in_executor(None, safely, {}, 1)", "CV030"),
     ("threading.Thread(target=safely, args=({}, 1)).start()", "CV030"),
     ("threading.Timer(3, safely, args=({}, 1)).start()", "CV030"),
+    # nothing leads to it from here, and it has the same object
+    ("safely({}, 1)", "CV022"),
+    ("await asyncio.to_thread(safely, {}, 1)", "CV022"),
+    ("await run_in_threadpool(safely, {}, 1)", "CV022"),
+    ("made.submit(partial(safely, {}, 1))", "CV022"),
+    ("BackgroundTasks().add_task(safely, {}, 1)", "CV022"),
 ]
 
 
@@ -344,6 +352,34 @@ def test_a_method_that_a_wrapper_calls(  # noqa: PLR0913, PLR0917
             found = [entry for entry in entries if "`app.m.Reports.build`" in entry.message]
             assert [entry.code for entry in found if entry.severity == "edit"] == expected
             assert expected or all("needs no change" in (entry.fix or "") for entry in found)
+
+
+THROUGH_HELPER = KEEPER.replace(
+    "def build(self, code):", "def build(self, code):\n        self.write(code)\n    def write(self, code):"
+)
+
+
+@pytest.mark.parametrize(
+    ("keeper", "method", "fix"),
+    [
+        (KEEPER, "build", "add `app.m.Reports.build` to `async_roots`"),
+        (THROUGH_HELPER, "write", "await it in the event loop, or add the function that calls it to `async_roots`"),
+    ],
+)
+def test_a_method_that_a_wrapper_calls_and_the_settings_name(
+    tmp_path: Path, keeper: str, method: str, fix: str
+) -> None:
+    """That converts it, as its entry says, and leaves the wrapper to be edited."""
+    before = f"{KEEPING}{SAFELY}{keeper.format(': sessionmaker', 'self.it()')}reports = Reports(Local)\n"
+    source = {"src/app/m.py": f"{HEADER}{before}{F}safely(reports.build, 1)\n"}
+    [entry] = convert_files(tmp_path / "first", {"pyproject.toml": ""} | source).entries
+    assert entry.message.startswith(f"`app.m.Reports.{method}` uses")
+    assert (entry.code, (entry.fix or "").startswith(fix)) == ("CV022", True)
+    settings = {"pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.m.Reports.build"]\n'}
+    second = convert_files(tmp_path / "second", settings | source)
+    assert f"    async def {method}(self, code):\n        async with self.it() as s:\n" in second.files["src/app/m.py"]
+    [left] = second.entries
+    assert "`app.m.safely`, which gets it, calls it without awaiting it" in left.message
 
 
 KEPT = "class Kept:\n    def __init__(self, it):\n        self.it = it\n    def run(self, fn):\n        fn(self.it)\n"
@@ -593,6 +629,25 @@ def test_an_event_loop_for_where_none_runs(tmp_path: Path, missing: str) -> None
     )
     source = {"pyproject.toml": "", "src/app/m.py": f"{HEADER}{before}{SYNC}return KEPT[qs]()\n"}
     assert convert_files(tmp_path, source).entries == []
+
+
+@pytest.mark.parametrize(
+    ("then", "codes"),
+    [
+        ("    else:\n        return running.create_task(notify(1))\n", []),
+        ("    if running is not None:\n        raise ValueError(running)\n", []),
+        ("    print(running)\n", ["CV022"]),
+    ],
+)
+def test_an_event_loop_that_starts_whether_one_runs_or_not(tmp_path: Path, then: str, codes: list[str]) -> None:
+    """A function that only catches the error starts its own where one runs, unless it has ended by then."""
+    before = (
+        "async def notify(n):\n    return n\ndef go():\n    try:\n        running = asyncio.get_running_loop()\n"
+        f"    except RuntimeError:\n        running = None\n{then}    return asyncio.run(notify(1))\n"
+        "KEPT = {'a': go}\n"
+    )
+    source = {"pyproject.toml": "", "src/app/m.py": f"{HEADER}{before}{SYNC}return KEPT[qs]()\n"}
+    assert convert_files(tmp_path, source).codes == codes
 
 
 @pytest.mark.parametrize(

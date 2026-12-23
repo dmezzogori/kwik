@@ -2019,6 +2019,11 @@ def test_a_method_of_a_collection_of_a_model(tmp_path: Path, held: str) -> None:
             findings.THROUGH_BRIDGE,
         ),
         (
+            "import threading\nclass C(threading.Thread):\n    def run(self, x):\n        x.load(1)\n",
+            "`x`",
+            findings.IN_OWN_THREAD,
+        ),
+        (
             "from celery import shared_task\n@shared_task\ndef f(x):\n    x.load(1)\n",
             "`x`",
             "await it in an `async def` function, and give this code the result",

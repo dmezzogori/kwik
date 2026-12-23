@@ -335,6 +335,11 @@ AWAIT_MAIN = "await the coroutine in the place of the call"
 AWAIT_AS_ROOT = (
     "add `{}` to `async_roots`, which awaits the coroutine in the place of the call, and await what calls it from there"
 )
+AWAIT_AS_VALUE = (
+    "add `{}` to `async_roots`, which makes it a coroutine function, and await it where it is called; or give its "
+    "object a sync engine or session factory of its own"
+)
+"""What to do about a method that code gets as a function, when its object has what becomes async."""
 AWAIT_WITHOUT_RUNNER = f"{AWAIT_MAIN}, and leave the runner out"
 AWAIT_BY_HAND = f"make `{{}}` an `async def` function, {AWAIT_MAIN}, and await what calls it from there"
 MANAGE_ASYNC = "make it an `@asynccontextmanager`, or use `kwik.database.async_session_scope`"
@@ -362,6 +367,11 @@ THROUGH_BRIDGE = (
     "`kwik.bridge.wait` there, or use `AsyncRunner.run` of `kwik.runner` where the library starts the work by itself, "
     "or keep a sync version of what it needs"
 )
+IN_OWN_THREAD = (
+    "keep a sync version of what it needs, with a sync engine of its own, or give `AsyncRunner.run` of `kwik.runner` a "
+    "coroutine function that does the work, with a session of `AsyncRunner.transaction`"
+)
+"""The same for ``run`` of a thread: ``call_sync`` cannot reach the event loop from there."""
 KEPT_IN_ATTRIBUTE = "`{}` makes a sync object for `{}`, and what code takes out of that is not followed"
 GIVEN_AWAY = "`{}` is a value here, and not called: only its calls change, so it goes on making sync objects"
 IN_ITS_PLACE = "{} `{}` in its place where async code uses what it makes, and await what is done with that"
@@ -619,7 +629,8 @@ class Findings:
             message += f": {_names([item.target for item in items])}"
         if path:
             message += f", through {_names(path)}"
-        return self._at_function("CV031", method, message, THROUGH_BRIDGE)
+        fix = IN_OWN_THREAD if self._facts.is_run_of_thread(method) else THROUGH_BRIDGE
+        return self._at_function("CV031", method, message, fix)
 
     def _registered(self, items: Sequence[Blocked]) -> Entry:
         """Return the entry of a decorator that keeps functions which become coroutines."""

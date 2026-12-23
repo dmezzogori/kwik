@@ -907,9 +907,11 @@ class _Outcome:
 
     def place_factories(self) -> None:
         """Record the factories that stay sync although async code uses what they make, or what they are given."""
-        facts = self.facts
+        facts, opened = self.facts, self.reader.made_async - self.facts.generic
         for site, factory in facts.uses.factories.items():
-            if site not in self.final.failed or factory.needs & self.final.failed:
+            # Nothing leads to a method that is given away, whose object has the session factory of async code.
+            is_opened = site in opened and factory.code.caller not in self.final.running
+            if (site not in self.final.failed and not is_opened) or factory.needs & self.final.failed:
                 continue  # it is as it has to be, or only fails with one that is reported
             is_cause = site in self.demanded
             if is_cause and site in facts.failing and factory.code.caller not in self.managers:
@@ -928,7 +930,10 @@ class _Outcome:
                 self._block(factory.code, factory.name, site, detail=findings.GIVEN_ASYNC_ONE, is_today=True)
             elif (
                 not factory.needs.isdisjoint(self.rewritten)
-                or ((site in self.stale or self._gets_async(factory)) and factory.code.caller not in facts.pinned)
+                or (
+                    (is_opened or site in self.stale or self._gets_async(factory))
+                    and factory.code.caller not in facts.pinned
+                )
                 or (site in self.stale | self.reader.made_async and factory.code.caller in self._in_own_threads)
             ):  # in a pinned function, what gives it the engine is at fault, but for a thread, which has it from there
                 detail = findings.GIVEN_ASYNC if self.rewritten else findings.GIVEN_ASYNC_ONE
@@ -938,13 +943,7 @@ class _Outcome:
     @cached_property
     def _in_own_threads(self) -> AbstractSet[str]:
         """The functions that ``run`` of a subclass of ``threading.Thread`` leads to: ``start`` calls it."""
-        symbols = self.facts.symbols
-        starts = {
-            info.name: ""
-            for info in symbols.function_of.values()
-            if info.class_name is not None and info.node.name.value == "run"
-            if symbols.is_subclass(info.class_name, names.THREAD_CLASS)
-        }
+        starts = dict.fromkeys(filter(self.facts.is_run_of_thread, self.facts.symbols.functions), "")
         return nearest(starts, self.facts.called).keys()
 
     def place_kept_factories(self) -> None:
@@ -1173,16 +1172,18 @@ class _Outcome:
         """
         The plain functions with a parameter that names an async class, when code in sight gives something async there.
 
-        Nothing else shows that they run. Somebody has annotated them, as an entry said: what they await is async.
+        Nothing else shows that they run. Somebody has annotated them, as an entry said: what they await is async. So
+        is the session that a method makes, given away as a function, with the async factory of its object.
         """
         facts, is_async = self.facts, self.facts.symbols.origins.is_async_class
         given = {edge.callee: "" for edge in facts.graph.edges if edge.node in facts.uses.gives_async}
         others = self.final.running | facts.asynchronous | facts.pinned.keys() | facts.apart
-        return {
+        shown = {
             name
             for name in nearest(given, facts.called).keys() - others
             if any(is_async(parameter.type) for parameter in facts.symbols.functions[name].parameters)
         }
+        return shown | (self.reader.opening - others)
 
     def _block_special(self, use: Use) -> bool:
         """Record what an ``await`` would not make right wherever it is, and tell whether ``use`` is of that kind."""
@@ -1353,7 +1354,7 @@ class _Outcome:
         facts, inside = self.facts, self.final.inside
         settled = inside | facts.asynchronous | facts.kept.keys() | facts.in_task.keys() | facts.excluded
         loops = [use for use in facts.uses.uses if use.kind == "loop" and use.holder not in settled]
-        loops = [use for use in loops if use.target != KEPT_RUNNER and not self._asks_for_loop(use.code.scope)]
+        loops = [use for use in loops if use.target != KEPT_RUNNER and not self._asks_for_loop(use.code)]
         calls = {
             site.node
             for site in (facts.graph.code.calls if loops else ())
@@ -1376,12 +1377,19 @@ class _Outcome:
                     fix = findings.AWAIT_BY_HAND.format(use.holder)
                 self._record(Blocked(use.site, use.target, use.holder, "CV022", reason, fix=fix), ("loop", use.site))
 
-    def _asks_for_loop(self, scope: Scope) -> bool:
-        """Tell whether a function tries to get the event loop that runs, and so has a way for when none does."""
-        symbols, raw = self.facts.symbols, self.facts.symbols.raw_functions.get(scope)
+    def _asks_for_loop(self, code: Site[libcst.BaseExpression]) -> bool:
+        """
+        Tell whether a function tries to get the event loop that runs, and has another way for when one does.
+
+        It has none when it only catches the error: then it starts its own loop whatever it has found.
+        """
+        symbols, raw = self.facts.symbols, self.facts.symbols.raw_functions.get(code.scope)
         tried = () if raw is None else matchers.findall(raw.node.body, matchers.Try())
         calls = (call for one in tried for call in matchers.findall(one.body, matchers.Call()))
-        return any(symbols.resolve(call.func, scope) == names.RUNNING_LOOP for call in calls)
+        if raw is None or all(symbols.resolve(call.func, code.scope) != names.RUNNING_LOOP for call in calls):
+            return False
+        ways, ends = [*tried, *matchers.findall(raw.node.body, matchers.If())], matchers.Return() | matchers.Raise()
+        return any(matchers.findall(one, ends) or code.node in matchers.findall(one, matchers.Call()) for one in ways)
 
     def _shows_coroutine(self, code: Site[libcst.Call]) -> bool:
         """Tell whether an ``await`` can take the place of a call that runs a coroutine in an event loop of its own."""
@@ -1555,6 +1563,10 @@ class _Outcome:
             fix = findings.READ_IT
         elif fix is None and found == "CV022" and code.caller in self.facts.pinned:
             fix = self._fix_on_sync_side(code.caller)
+        elif fix is None and found == "CV022" and code.caller in self.reader.given_away:
+            is_of_object = detail in {findings.GIVEN_ASYNC, findings.GIVEN_ASYNC_ONE}
+            is_of_object = is_of_object or code.caller in self.reader.opening
+            fix = findings.AWAIT_AS_VALUE.format(code.caller) if is_of_object else None
         if fix is None and (reason == FINALIZER or (use is not None and self.finalizers.keys() & use.code.within)):
             fix = findings.AFTER_YIELD
         blocked = Blocked(site, target, code.caller, found, detail or reason, within=within, fix=fix, sources=sources)

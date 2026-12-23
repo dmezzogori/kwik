@@ -541,6 +541,12 @@ class Facts:
                 found[site.node] = call
         return found
 
+    def is_run_of_thread(self, function: str) -> bool:
+        """Tell whether a function is ``run`` of a subclass of ``threading.Thread``, which ``start`` calls."""
+        info = self.symbols.functions.get(function)
+        is_run = info is not None and info.class_name is not None and info.node.name.value == "run"
+        return is_run and self.symbols.is_subclass(info.class_name, names.THREAD_CLASS)
+
     def _filled_before(self, reference: ValueReference) -> int:
         """Return how many parameters of a function are filled, by their place, before it is called."""
         symbols, node, call = self.symbols, reference.node, reference.call
