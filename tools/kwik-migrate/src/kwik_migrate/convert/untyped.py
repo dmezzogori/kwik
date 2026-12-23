@@ -24,6 +24,7 @@ import libcst
 from kwik_migrate.convert import arguments, names
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Resolved, Unresolved, method_of, resolve_call
+from kwik_migrate.convert.scopes import Entered
 from kwik_migrate.convert.sync_objects import SyncNeed, listened, may_be_inside, sync_need, value_behind
 from kwik_migrate.convert.uses import CallSite, call_in_thread, given_to, handed_to, is_mixed
 from kwik_migrate.convert.values import ANYTHING, ASYNC, LITERAL_NONE, PLAIN, SYNC, UNPROVEN, Handed, State, pack
@@ -57,7 +58,8 @@ class UntypedUse:
 
     With ``is_mixed``, one source of the object is certainly sync, and others become async. ``need`` says what a call
     of a library needs a sync object for, when it is one that gets the async one, and ``listened`` is the object that a
-    listener is put on. A ``missing`` method is one that the async object does not have.
+    listener is put on. With ``is_managed``, a context manager that the function is given gives the object.
+    A ``missing`` method is one that the async object does not have.
     """
 
     site: CallSite
@@ -67,6 +69,7 @@ class UntypedUse:
     need: SyncNeed | None = None
     listened: libcst.BaseExpression | None = None
     missing: Resolved | None = None
+    is_managed: bool = False
 
 
 def awaitable_name(method: str, kind: str | None, symbols: SymbolIndex, *, is_entered: bool) -> str | None:
@@ -492,7 +495,8 @@ class UntypedReader:
                 missing = missing_method(func.attr.value, holder.kind, self._symbols) if call is site.node else None
                 if target is not None:
                     self.named.pop(func, None)  # a thread runs it, as this one says
-                    yield UntypedUse(self._at(site), site, target, is_mixed(holder))
+                    is_managed = self._is_managed(func.value, scope, given)
+                    yield UntypedUse(self._at(site), site, target, is_mixed(holder), is_managed=is_managed)
                 elif missing is not None and not self._is_asked_for(func.value, scope):
                     name = f"{missing.owner}.{missing.target}"
                     yield UntypedUse(self._at(site), site, name, is_mixed(holder), missing=missing)
@@ -506,6 +510,14 @@ class UntypedReader:
             if (value.state == State.ASYNC or is_mixed(value)) and value.kind in ENTERED and None in value.entered:
                 target = (value.kind or "").rpartition(".")[2]
                 yield UntypedUse(self._at(item), item, target, is_mixed(value))
+
+    def _is_managed(self, node: libcst.BaseExpression, scope: Scope, given: Given) -> bool:
+        """Tell whether a variable has what a plain ``with`` gives for a context manager, and not for a session."""
+        if not isinstance(node, libcst.Name):
+            return False
+        _, bindings = self._symbols.possible_bindings(node.value, scope)
+        contexts = [(one.context, one.scope) for one in bindings if isinstance(one, Entered)]
+        return bool(contexts) and all(None not in self._value(one, at, given).entered for one, at in contexts)
 
     def _is_asked_for(self, node: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether a function asks what an object is, as with ``isinstance(db, AsyncSession)``, and may branch."""

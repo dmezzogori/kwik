@@ -125,6 +125,10 @@ def of_thread(function: str, facts: Facts, *, must_go: bool) -> str | None:
     return text if must_go else f"{text}; or {LEAVE_IN_THREAD}"
 
 
+WITH_A_TYPE = frozenset({findings.ANNOTATE, findings.ANNOTATE_FACTORY, findings.ANNOTATE_MANAGER})
+"""What to do about an object without a type: no help where nothing can await."""
+
+
 class Advice:
     """Says what to do about the coroutines of an analysis."""
 
@@ -162,7 +166,7 @@ class Advice:
         if is_lambda and item.within in self._lambda_at:
             return self._of_lambda(self._lambda_at[item.within])
         # An annotation is no help in a function that cannot await what it would show.
-        if item.fix is not None and (own is None or item.fix not in {findings.ANNOTATE, findings.ANNOTATE_FACTORY}):
+        if item.fix is not None and (own is None or item.fix not in WITH_A_TYPE):
             return item.fix
         # A session that ``with`` opens and closes has its place there, also when ``async with`` does it.
         is_entered = FIXES.get(item.holder.rpartition(".")[2]) == ENTER_ASYNC

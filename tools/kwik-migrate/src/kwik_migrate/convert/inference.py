@@ -487,12 +487,13 @@ class Inference:
         return frozenset(found)
 
     def annotated_items(
-        self, annotation: libcst.BaseExpression, scope: Scope
+        self, annotation: libcst.BaseExpression, scope: Scope, *, is_form: Callable[[str], bool] = is_container
     ) -> tuple[list[tuple[libcst.BaseExpression, Scope]], bool]:
         """
         Return the annotations of the items when one is that of a container, also through an alias; else none.
 
-        The second value tells whether they are those of the items of a tuple, each in its place.
+        The second value tells whether they are those of the items of a tuple, each in its place. ``is_form`` tells
+        which generic types count, by their names.
         """
         found: list[tuple[libcst.BaseExpression, Scope]] = []
         is_fixed = True
@@ -510,7 +511,7 @@ class Inference:
                     kind = name.rpartition(".")[2].lower()
                     if name in WRAPPERS or name in UNIONS:
                         pending += [(element, at) for element in elements[: None if name in UNIONS else 1]]
-                    elif is_container(name):
+                    elif is_form(name):
                         is_open = any(isinstance(element, libcst.Ellipsis) for element in elements)
                         is_fixed = kind == "tuple" and not is_open and not found
                         given = elements[1:] if kind in MAPPING_TYPES else elements
@@ -521,6 +522,13 @@ class Inference:
                     seen.add(name)
                     pending += [(b.value, b.scope) for b in bindings if isinstance(b, Assigned | TypeAliased)]
         return found, is_fixed
+
+    def annotated_given(
+        self, annotation: libcst.BaseExpression, scope: Scope
+    ) -> tuple[libcst.BaseExpression, Scope] | None:
+        """Return the annotation of what a plain ``with`` gives when one is that of a context manager, else None."""
+        found, _ = self.annotated_items(annotation, scope, is_form=names.CONTEXT_MANAGER_TYPES.__contains__)
+        return found[0] if found else None
 
     def annotated_result(self, function: RawFunction) -> str | None:
         """Return the class in the return annotation of a function, or in the iterator that a generator gives."""
@@ -1536,7 +1544,8 @@ class Inference:
             if found is not None:
                 return found
         values = raw.yielded if raw.is_generator else raw.returned
-        return join([self._type(value, raw.scope) for value in values] or [None])
+        # The class of what ``yield from`` reads is not that of what it gives.
+        return join([None if value in raw.delegated else self._type(value, raw.scope) for value in values] or [None])
 
     def _session_from(self, factory: str | None) -> str | None:
         """Return the class of the sessions a session factory makes, by its own class."""

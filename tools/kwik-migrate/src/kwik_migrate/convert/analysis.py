@@ -2276,7 +2276,9 @@ class _Outcome:
             code, _, _ = self._finding(use.code.owner, use.code.caller, None, module=use.code.module)
             # What ``with`` enters and is a session is the call of a factory, and has no variable before that.
             is_made = isinstance(node, libcst.Call) and use.target == names.SESSION.rpartition(".")[2]
-            fix = (findings.ANNOTATE_FACTORY if is_made else findings.ANNOTATE) if code == "CV022" else None
+            fix = findings.ANNOTATE_MANAGER if use.is_managed else findings.ANNOTATE
+            fix = findings.ANNOTATE_FACTORY if is_made else fix
+            fix = fix if code == "CV022" else None
             # On the sync side, another call gives it a sync one.
             callers = {use.code.caller, *(site.caller for site in sites)}
             is_shared = not callers.isdisjoint(facts.pinned.keys() - only_async) or any(map(self._gives_sync, sites))

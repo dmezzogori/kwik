@@ -24,7 +24,7 @@ from kwik_migrate.convert.calls import CallEdge, reference_to
 from kwik_migrate.convert.decorators import Decorators
 from kwik_migrate.convert.families import is_store_session
 from kwik_migrate.convert.held import Held
-from kwik_migrate.convert.inference import without_subscript
+from kwik_migrate.convert.inference import ENTER, ENTER_ASYNC, without_subscript
 from kwik_migrate.convert.loaded_modules import ModuleReader, is_read_with_async_for, through_run_sync
 from kwik_migrate.convert.loops import CALL_FUNCTIONS, FOR_THE_LOOP, started_loop
 from kwik_migrate.convert.resolve import (
@@ -39,7 +39,7 @@ from kwik_migrate.convert.resolve import (
 from kwik_migrate.convert.scopes import LOCALS, Assigned
 from kwik_migrate.convert.sites import Site, parts_of
 from kwik_migrate.convert.sync_objects import listened, sync_need
-from kwik_migrate.convert.values import ANYTHING, UNSETTLED, State
+from kwik_migrate.convert.values import ANYTHING, UNSETTLED, State, set_aside
 from kwik_migrate.convert.values import Handed as GivenByCallers
 from kwik_migrate.convert.values import Site as FactorySite
 
@@ -49,11 +49,12 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.calls import CallGraph, ValueReference
     from kwik_migrate.convert.held import Manager
+    from kwik_migrate.convert.origins import Given
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.sites import Code
     from kwik_migrate.convert.sites import Use as ValueUse
     from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
-    from kwik_migrate.convert.values import Value
+    from kwik_migrate.convert.values import Value, WithKind
 
 Form = Literal["await", "enter"]
 Target = Literal["kwik", "project", "session", "loop", "consumer", "maker", "started", "listener"]
@@ -74,6 +75,8 @@ ENGINE_CONNECT = ("AsyncEngine", "connect")
 """The class and the name of the method that opens a connection, which ``with`` closes; a session keeps its own."""
 NEED_ASYNC_WITH = frozenset({None, "async", "unknown"})
 """What ``async with`` may have to enter to get an async session: the session itself, or one of these managers."""
+MAX_GIVEN = 64
+"""How many kinds of values that calls give a function are read to tell what ``with`` enters there."""
 AWAITED_LATER = "await"
 """Stands for what runs a coroutine that a variable holds, when that is an ``await`` of the variable."""
 SYNC_SESSION_CONTEXTS = frozenset(name for name, cls in names.SESSION_CONTEXTS.items() if cls == names.SESSION)
@@ -349,6 +352,7 @@ class _Finder:
         self._callbacks: set[libcst.CSTNode] = set()
         self._known: frozenset[CallSite] = frozenset()
         self._factory_calls: dict[CallSite, FactorySite] = {}
+        self._given: dict[RawFunction, Sequence[Given]] = {}
 
     def read(self) -> None:
         """Fill the tables."""
@@ -358,6 +362,7 @@ class _Finder:
         self.in_run_sync = {node for node, site in self._calls.items() if not self._callbacks.isdisjoint(site.within)}
         for site in self._calls.values():
             self._read_call(site)
+        self._find_handed()
         for entered in self._code.entered:
             if (manager := self._async_manager(entered)) is not None:
                 self._add(entered, "enter", "kwik", manager)  # like one of kwik, it needs no session to be async
@@ -376,7 +381,8 @@ class _Finder:
         for node, site in self._calls.items():
             if node in callees:
                 self._read_passed(site, callees[node])
-        self._read_handed()
+        for handed in self.handed:
+            self._read_passed(handed.site, [handed.edge.callee])
         for own, need in list(self._factory_calls.items()):
             # No type shows that it makes a session, or only a caller does that passes it a factory.
             site = self._calls[need.call]
@@ -789,7 +795,7 @@ class _Finder:
         A context manager that gives an async session stays in a plain ``with``, which is all that can enter it.
         """
         node, scope = site.node, site.scope
-        entered = self._symbols.origins.value(node, scope).entered
+        entered = self._entered_there(node, scope)
         is_manager = entered.isdisjoint(NEED_ASYNC_WITH)
         if is_manager and not isinstance(node, libcst.Call):
             return
@@ -818,7 +824,7 @@ class _Finder:
         if value.state != State.ASYNC:
             return
         target = callee if is_scope and callee is not None else (type_ or "").rpartition(".")[2]
-        is_certain = entered <= {None, "async", "both"} or not is_untold or is_scope
+        is_certain = "sync" not in entered and (entered <= {None, "async", "both"} or not is_untold or is_scope)
         if is_certain or node in self._code.awaited:
             self._add_entered(site, target, value)
         else:
@@ -827,14 +833,83 @@ class _Finder:
         if is_scope and callee is not None:
             self._add_factory(self._calls[node], callee, value)
 
+    def _entered_there(self, node: libcst.BaseExpression, scope: Scope) -> frozenset[WithKind | None]:
+        """
+        Return what ``with`` enters, by its value and by what the calls in sight give the functions around it.
+
+        An annotation says the same for every call, and one of them may contradict it.
+        """
+        origins = self._symbols.origins
+        value = origins.value(node, scope)
+        if value.kind is None or (
+            isinstance(node, libcst.Call) and origins.value(node.func, scope).kind != names.SESSIONMAKER
+        ):
+            return value.entered
+        found, around = set(value.entered), scope
+        while around is not None:
+            function = self._symbols.raw_functions.get(around)
+            # An item of a container that is annotated does not say that the callers give it.
+            is_given = not value.conditions or (function and GivenByCallers(function.name) in value.conditions)
+            if function is not None and is_given:
+                for given in self._given_by_calls(function):
+                    found |= self._ways_into(origins.value_for(node, scope, given))
+            around = around.parent
+        return frozenset(found)
+
+    def _ways_into(self, value: Value) -> frozenset[WithKind | None]:
+        """Return what ``with`` enters for a value that a call gives, nothing when that is not known."""
+        if value.kind is not None:
+            return value.entered - {"unknown"}
+        symbols, cls = self._symbols, value.cls or ""
+        is_sync, is_async = (symbols.find_method(cls, one) in symbols.functions for one in (ENTER, ENTER_ASYNC))
+        return frozenset({"sync"} if is_sync and not is_async else ())
+
+    def _given_by_calls(self, function: RawFunction) -> Sequence[Given]:
+        """
+        Return what the calls in sight give a function, each kind of values once.
+
+        What a test gives code of the application does not count: it may be a fake.
+        """
+        if function in self._given:
+            return self._given[function]
+        self._given[function] = ()  # one that calls itself gives it nothing else
+        origins, tests = self._symbols.origins, self._symbols.test_modules
+        found: dict[Given, None] = {}
+        for site in self._callers.get(function.name, ()):
+            if site.module in tests and function.scope.module not in tests:
+                continue
+            caller = self._symbols.raw_functions.get(site.scope)
+            values = origins.passed(function, site.node, site.scope)
+            is_open = any(caller and GivenByCallers(caller.name) in value.conditions for _, value in values)
+            around = self._given_by_calls(caller) if caller is not None and is_open else ()
+            for given in around or [()]:
+                values = origins.passed(function, site.node, site.scope, given)
+                found[tuple((name, set_aside(value, (name,), {})) for name, value in values)] = None
+        self._given[function] = [*found][:MAX_GIVEN]
+        return self._given[function]
+
+    @cached_property
+    def _callers(self) -> dict[str, list[Site[libcst.Call]]]:
+        """The calls in sight of each function, as it gets them."""
+        found: dict[str, list[Site[libcst.Call]]] = {}
+        for edge in self._graph.edges:
+            if edge.kind in {"call", "unproven", "thread"} and edge.node in self._calls:
+                site = self._calls[edge.node]
+                call = call_in_thread(site.node, site.scope, self._symbols) or site.node
+                found.setdefault(edge.callee, []).append(replace(site, node=call))
+        for handed in self.handed:
+            found.setdefault(handed.edge.callee, []).append(handed.site)
+        return found
+
     def _async_manager(self, site: Site[libcst.BaseExpression]) -> str | None:
         """
         Return what makes an object of the project one that only ``async with`` enters, when that is certain.
 
         It is a function under ``asynccontextmanager``, or the ``__aenter__`` of a class without ``__enter__``. Not
-        certain, and left as it is, is the context manager of such a function that a helper returns, that an attribute
-        has, or that comes from one of two branches: ``report_calls`` has an entry for it. Nor is an object of a class
-        with a base outside the project, which may have ``__enter__``: that has none.
+        certain is the context manager of such a function that a helper returns, that an attribute has, or that comes
+        from one of two branches: when its value shows that it gives an async session, ``_read_entered`` writes ``async
+        with`` all the same, and ``report_calls`` has an entry for any other. Nor is an object of a class with a base
+        outside the project, which may have ``__enter__``: that has none.
         """
         if (manager := self._symbols.async_manager(site.node, site.scope)) is not None:
             return manager[2]
@@ -863,8 +938,8 @@ class _Finder:
             self._known |= found
         return found
 
-    def _read_handed(self) -> None:
-        """Read what the functions that are passed on are given where they are called."""
+    def _find_handed(self) -> None:
+        """Find the calls that are made elsewhere of the functions that are passed on."""
         for reference in self._graph.references:
             call = call_made_of(reference, self._symbols, self._code)
             if call is None:
@@ -874,7 +949,6 @@ class _Finder:
             site = Site(call, reference.module, scope, owner, reference.node, reference.within)
             edge = CallEdge(reference.holder, reference.function, reference.module, reference.span, "unproven", call)
             self.handed.append(Handed(reference, edge, site))
-            self._read_passed(site, [reference.function])
 
     def _read_passed(self, site: Site[libcst.Call], callees: Sequence[str]) -> None:  # noqa: C901
         """Note what a call passes to a function of the project, with the object whose method it calls."""

@@ -281,6 +281,13 @@ SESSIONS = {
         *with_("next(all_of(session))"),
         before=f"{DELEGATED}def all_of(session: Session):\n    yield from both(session)\n",
     ),
+    "yield from an iterator with an annotation": in_function(
+        *with_("next(each(make(session)))"),
+        before=(
+            f"from collections.abc import Iterator\n{MAKE.replace('return', 'yield')}"
+            "def each(several: Iterator[Session]):\n    yield from several\n"
+        ),
+    ),
     "what a context manager gives": in_function("with lent(session) as held:", *with_("held", 1)),
     "what one in a variable gives": in_function("first = lent(session)", "with first as held:", *with_("held", 1)),
     "what nullcontext gives": in_function("with nullcontext(session) as held:", *with_("held", 1)),
@@ -300,6 +307,146 @@ def test_a_session_that_a_with_enters(tmp_path: Path, way: str) -> None:
     *others, last = entered(source)
     assert entered(found.files["src/app/m.py"]) == [*others, f"async {last}"]
     assert found.codes == []
+
+
+# -- what an annotation says -----------------------------------------------------------------------------------
+
+
+def given(annotation: str, *calls: str, before: str = "") -> str:
+    """Return a function that enters what it is given, with an annotation, and the calls of it in async code."""
+    use = f"def use(held: {annotation}):\n    with held as s:\n        s.scalar(1)\n"
+    return in_function(*(calls or ("use(lent(session))",)), before=f"{before}{use}")
+
+
+AS_ATTRIBUTE = "class A:\n    def __init__(self, held: {}):\n        self.held = held\n"
+ENTERS_ATTRIBUTE = "    def one(self):\n        with self.held as s:\n            s.scalar(1)\n"
+MANAGERS = {
+    "of contextlib": given("AbstractContextManager[Session]"),
+    "with its module": given("contextlib.AbstractContextManager[Session]"),
+    "of typing": given("ContextManager[Session]", before="from typing import ContextManager\n"),
+    "in quotes": given('"AbstractContextManager[Session]"'),
+    "or None": given("AbstractContextManager[Session] | None"),
+    "with what its exit gives": given("AbstractContextManager[Session, bool | None]"),
+    "an alias": given("Lent", before="Lent = AbstractContextManager[Session]\n"),
+    "of the async class": given(
+        "AbstractContextManager[AsyncSession]", before="from sqlalchemy.ext.asyncio import AsyncSession\n"
+    ),
+    "of an attribute": in_function(
+        "A(lent(session)).one()",
+        before=AS_ATTRIBUTE.format("AbstractContextManager[Session]") + ENTERS_ATTRIBUTE,
+    ),
+    "of a field": in_function(
+        "A(lent(session)).one()",
+        before=f"@dataclass\nclass A:\n    held: AbstractContextManager[Session]\n{ENTERS_ATTRIBUTE}",
+    ),
+    "in a list": in_function(
+        "use([lent(session)])",
+        before=(
+            "def use(several: list[AbstractContextManager[Session]]):\n"
+            "    for held in several:\n        with held as s:\n            s.scalar(1)\n"
+        ),
+    ),
+    "of what nothing in sight calls": given("AbstractContextManager[Session]", "session.scalar(1)"),
+}
+"""Annotations that say what ``with`` gives for an object."""
+
+
+@pytest.mark.parametrize("way", MANAGERS)
+def test_a_parameter_that_is_annotated_as_a_context_manager(tmp_path: Path, way: str) -> None:
+    """The ``with`` stays, and what is done with the session that it gives is awaited."""
+    found = convert_ways(tmp_path, m=MANAGERS[way])
+    assert entered(found.files["src/app/m.py"]) == entered(MANAGERS[way])
+    assert "    await s.scalar(1)\n" in found.files["src/app/m.py"]
+    assert found.codes == []
+
+
+ENTERS_EACH = "    for held in several:\n        with held as s:\n            s.scalar(1)\n"
+CONTRADICTED = {
+    "a call": given("Session"),
+    "a call by name": given("Session", "use(held=lent(session))"),
+    "a variable": given("Session", "one = lent(session)", "use(one)"),
+    "one of two calls": given("Session", "use(session)", "use(lent(session))"),
+    "a conditional": given("Session", "use(lent(session) if session else session)"),
+    "an object of the project": given(
+        "Session",
+        "use(Plain(session))",
+        before=(
+            "class Plain:\n    def __init__(self, session: Session):\n        self.session = session\n"
+            "    def __enter__(self):\n        return self.session\n    def __exit__(self, *_): ...\n"
+        ),
+    ),
+    "a function in between": given("Session", "between(lent(session))", before="def between(one):\n    use(one)\n"),
+    "one with the annotation in between": given(
+        "Session", "between(lent(session))", before="def between(one: Session):\n    use(one)\n"
+    ),
+    "a function that something else calls": given("Session", "partial(use, lent(session))()"),
+    "the async class": given("AsyncSession", before="from sqlalchemy.ext.asyncio import AsyncSession\n"),
+    "an attribute": in_function("A(lent(session)).one()", before=AS_ATTRIBUTE.format("Session") + ENTERS_ATTRIBUTE),
+    "a field": in_function(
+        "A(lent(session)).one()", before=f"@dataclass\nclass A:\n    held: Session\n{ENTERS_ATTRIBUTE}"
+    ),
+    "a list": in_function("use([lent(session)])", before=f"def use(several: list[Session]):\n{ENTERS_EACH}"),
+    "a session where the annotation says a context manager": given("AbstractContextManager[Session]", "use(session)"),
+    "an async context manager where it says a plain one": in_function(
+        "A(scope(session)).one()", before=AS_ATTRIBUTE.format("AbstractContextManager[Session]") + ENTERS_ATTRIBUTE
+    ),
+}
+"""Calls that give something else than the annotation says."""
+
+
+@pytest.mark.parametrize("way", CONTRADICTED)
+def test_an_annotation_that_a_call_contradicts(tmp_path: Path, way: str) -> None:
+    """The ``with`` is not rewritten, and has an entry to look at."""
+    found = convert_ways(tmp_path, m=CONTRADICTED[way])
+    assert entered(found.files["src/app/m.py"]) == entered(CONTRADICTED[way])
+    [entry] = [entry for entry in found.entries if entry.severity == "review"]
+    assert "has a plain `with`, and what it enters is an async session itself or a context manager" in entry.message
+    assert f"{IMPORTS}{CONTRADICTED[way]}".splitlines()[entry.line - 1].strip() == entered(CONTRADICTED[way])[-1]
+
+
+NOT_CONTRADICTED = {
+    "a session": given("Session", "use(session)"),
+    "no call": given("Session", "session.scalar(1)"),
+    "what both kinds of with enter": given("Session", "use(nullcontext(session))", "use(Both(session))"),
+    "what is not known": given("Session", "use(vendor.opened(session))"),
+    "what a decorator that is not known gives": given(
+        "Session", "use(opened(session))", before=f"@vendor.as_manager\n{OPENED}"
+    ),
+}
+
+
+@pytest.mark.parametrize("way", NOT_CONTRADICTED)
+def test_an_annotation_that_no_call_contradicts(tmp_path: Path, way: str) -> None:
+    """It says that ``with`` enters a session itself."""
+    found = convert_ways(tmp_path, m=NOT_CONTRADICTED[way])
+    assert entered(found.files["src/app/m.py"]) == ["async with held as s:"]
+    assert [entry.code for entry in found.entries if "`with`" in entry.message] == []
+
+
+def test_a_fake_of_a_test_says_nothing_of_an_application(tmp_path: Path) -> None:
+    """What a test gives a function in the place of a session does not change what the application gives it."""
+    source = given("Session", "use(session)")
+    test = "from app.m import use\nfrom app.db import lent\ndef test_a(session):\n    use(lent(session))\n"
+    settings = {"pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.m"]\n'}
+    files = {"src/app/db.py": DB, "src/app/m.py": f"{IMPORTS}{source}", "tests/test_m.py": test}
+    found = convert_files(tmp_path, settings | files)
+    assert entered(found.files["src/app/m.py"]) == ["async with held as s:"]
+
+
+@pytest.mark.parametrize(
+    ("what", "advice"),
+    [
+        ("lent(session)", "annotate what `with` enters, as in `held: AbstractContextManager[AsyncSession]`"),
+        ("session", "annotate the object with its async class, as in `db: AsyncSession`"),
+    ],
+)
+def test_what_to_write_for_a_parameter_without_an_annotation(tmp_path: Path, what: str, advice: str) -> None:
+    """The advice names an annotation that the next run reads right."""
+    source = in_function(f"use({what})", before="def use(held):\n    with held as s:\n        s.scalar(1)\n")
+    found = convert_ways(tmp_path, m=source)
+    assert entered(found.files["src/app/m.py"]) == ["with held as s:"]
+    assert found.entries != []
+    assert all((entry.fix or "").startswith(advice) for entry in found.entries)
 
 
 # -- in tests --------------------------------------------------------------------------------------------------

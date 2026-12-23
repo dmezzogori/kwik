@@ -165,6 +165,7 @@ class Origins:
         self._solver = Solver(NONE, rise)
         self._kinds: dict[RawFunction, set[Given]] = {}
         self._leading: dict[str, str | None] = {}
+        self._annotated: dict[tuple[libcst.BaseExpression, Scope], Value | None] = {}
 
     # -- the questions -----------------------------------------------------------------------------------------
 
@@ -421,27 +422,34 @@ class Origins:
         self, annotation: libcst.BaseExpression | None, scope: Scope, depth: int = MAX_DEPTH
     ) -> Value | None:
         """
-        Return the container an annotation gives, None when it is of none with sessions or the like in it.
+        Return the container or context manager an annotation gives, None when no sessions or the like are in it.
 
         One that is made of itself, as in ``JSON = dict[str, "JSON"] | str``, has no end: it is read ``depth`` deep.
         """
         found = []
-        items, is_fixed = [], False
+        items, is_fixed, managed = [], False, None
         if annotation is not None and depth:
             items, is_fixed = self._symbols.annotated_items(annotation, scope)
-        for item, at in items:
+            managed = None if items else self._symbols.annotated_given(annotation, scope)
+        for item, at in items if managed is None else [managed]:
             inner = self._declared_items(item, at, depth - 1)
             type_ = self._followed(self._symbols.annotated_type(item, at))
             found.append(self._declared(PLAIN, type_) if inner is None else inner)
         is_known = any(item.state != State.PLAIN or item.item is not None for item in found)
         if not is_known:
             return None
+        if managed is not None:
+            return found[0].inside("sync")
         return pack(found) if is_fixed else contain(found)
 
     def _with_items(self, value: Value, annotation: libcst.BaseExpression | None, scope: Scope) -> Value:
         """Return a value with the items that its annotation gives, when nothing else is known of them."""
         is_open = value.state == State.PLAIN and (value.item is None or value.item.state == State.NONE)
-        found = self._declared_items(annotation, scope) if is_open else None
+        if annotation is None or not is_open:
+            return value
+        if (annotation, scope) not in self._annotated:
+            self._annotated[annotation, scope] = self._declared_items(annotation, scope)
+        found = self._annotated[annotation, scope]
         return value if found is None else found.needing(value.conditions)
 
     def _declared(self, value: Value, type_: str | None) -> Value:

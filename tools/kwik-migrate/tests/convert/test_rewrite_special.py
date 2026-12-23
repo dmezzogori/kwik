@@ -1322,13 +1322,15 @@ ALIAS = (
     "    with request.app.state.SessionLocal() as session:\n        yield session\n"
     "Db = Annotated[Session, Depends(get_db)]\n"
     "def kind(session: Db):\n    return isinstance(session, Session)\n"
-    "def through(session: Db):\n    return kind(session)\n"
+    "def through(session: Db):\n    return kind(session)\ndef untyped(session):\n    return kind(session)\n"
     "class Holder:\n    def __init__(self, session: Db):\n        self.session = session\n"
     "    def kind(self):\n        return isinstance(self.session, Session)\nclass Own(Holder): ...\n"
     "@router.get('/')\ndef route(session: Db):\n    session.flush()\n    return through(session), Own(session).kind()\n"
 )
 """Functions and a class whose session has the type of a dependency, and which nothing makes coroutines."""
-MAKES = "from kwik.database import create_engine, create_session\nfrom app.m import Holder, Own, kind, through\n"
+MAKES = (
+    "from kwik.database import create_engine, create_session\nfrom app.m import Holder, Own, kind, through, untyped\n"
+)
 
 
 @pytest.mark.parametrize(
@@ -1336,6 +1338,7 @@ MAKES = "from kwik.database import create_engine, create_session\nfrom app.m imp
     [
         ("kind(session)", ["app.m.kind"]),
         ("through(session)", ["app.m.kind"]),
+        ("untyped(session)", ["app.m.kind"]),
         ("Holder(session).kind()", ["app.m.Holder.kind"]),
         ("Own(session)", ["app.m.Holder.kind"]),
         ("kind(session), Holder(session)", ["app.m.kind", "app.m.Holder.kind"]),

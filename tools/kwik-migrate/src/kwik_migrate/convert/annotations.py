@@ -245,7 +245,12 @@ class Annotations:
             for edge in calls
             for scope in (symbols.scope_named(edge.caller, edge.module, edge.span),)
             for arg in edge.node.args
-            if self._is_given(arg.value, scope) and symbols.origins.value(arg.value, scope).state == State.ASYNC
+            if self._is_given(arg.value, scope)
+            # Without a type, a function that is given one may pass it on as any parameter.
+            and (
+                symbols.origins.value(arg.value, scope).state == State.ASYNC
+                or symbols.type_of(arg.value, scope) is None
+            )
         ]
         while more := {edge.callee for edge in passing if edge.caller in found} - found:
             found |= more
