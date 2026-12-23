@@ -117,6 +117,20 @@ KEEPER = (
 )
 """A method that makes a session with the factory of its object, and a function that calls what it gets."""
 OWN_CONTEXT = "of_context(Context(create_session(create_engine(1)), None))"
+BY_NAME = "def test_a(request):\n    db = request.getfixturevalue('session')  # CV052\n    "
+SECOND = (
+    "from importlib import import_module\nfrom kwik.dependencies import Session as OfRequest\n"
+    "from sqlalchemy.orm import sessionmaker\nSecond = sessionmaker(sqlalchemy.create_engine('y'))\n"
+    "@router.get('/')\ndef both(session: OfRequest):  # CV021\n    "
+)
+"""A route that gets the session of the request, and works on another database."""
+THREAD_BELOW = (
+    "def in_thread(fn):\n    @functools.wraps(fn)\n    async def inner(*args):\n"
+    "        return await asyncio.to_thread(fn, *args)\n    return inner\n"
+    "def awaiting(fn):\n    @functools.wraps(fn)\n    async def outer(*args):\n        return await fn(*args)\n"
+    "    return outer\n"
+)
+"""A decorator that has a thread call the function, and one that awaits what it gets."""
 
 
 @dataclass(frozen=True)
@@ -1399,6 +1413,43 @@ MEETINGS = [
             again=again,
         )
         for given, again in (("session, engine", "CV030"), ("engine", ""))
+    ),
+    # A choice between a session and a context manager is entered in a thread: the ``with`` has the entry for that.
+    Meeting(
+        "CV021",
+        (
+            f"import threading\n{LENT}def use(held: Session | AbstractContextManager[Session]):\n"
+            "    with held as s:  # CV030\n        s.query(Book)  # CV039\n"
+            f"{ROUTE}threading.Thread(target=use, args=(made(session),)).start()\n"
+        ),
+    ),
+    # What a rollback expires has to be loaded again, however the object was loaded.
+    Meeting(
+        "CV045",
+        (
+            f"{ROUTE}book = session.get(Book, 1)\n    try:\n        session.flush()\n    except ValueError:\n"
+            "        session.rollback()\n    made(book.shelf)  # CV037\n"
+        ),
+    ),
+    # A session that a test asks for by its name is known: its calls are awaited, and a rollback of it expires objects.
+    Meeting("CV010", "", test=f"{BY_NAME}made(db.scalar(1))\n"),
+    Meeting("CV045", "", test=f"{BY_NAME}book = db.get(Book, 1)\n    db.rollback()\n    made(book.shelf)  # CV037\n"),
+    # A route on a second, sync database keeps its thread, and nothing in it has an entry.
+    *(
+        Meeting(left, f"{SECOND}{body}")
+        for left, body in (
+            ("CV024", "with Second() as own:\n        own.scalar(1)\n"),
+            ("CV039", "with Second() as own:\n        own.query(Book)\n"),
+            ("CV030", "import_module('elsewhere').fill_with(Second())\n"),
+        )
+    ),
+    # The outer decorator awaits what the thread gives back, which is a coroutine that is lost: its call has the entry.
+    Meeting(
+        "CV022",
+        (
+            f"{THREAD_BELOW}async def quoted(code):\n    return await {KWIK}\n"
+            "@router.get('/')\n@awaiting\n@in_thread\ndef price_of(code):\n    return quoted(code)  # CV010\n"
+        ),
     ),
 ]
 ALONE = (
