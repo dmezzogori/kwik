@@ -1127,6 +1127,56 @@ MEETINGS = [
     ),
     # A session that a thread makes on an engine of its own works there, wherever the thread is started.
     Meeting("CV030", f"{THREADED}{ROUTE}threading.Thread(target=job).start()\n", test=f"{STARTED}job).start()\n"),
+    # What an event handler finds by a name that is made when it runs: the call has it, and not what finds it as well.
+    *(
+        Meeting(
+            "CV021",
+            (
+                "Local = create_session_factory(create_engine('x'))\nclass Desk:\n"
+                "    def __init__(self, db: Session):\n        self.db = db\n"
+                f"    def on_a(self, n):\n        return self.db.scalar(n)\n{ROUTE}Local().scalar(1)\n"
+                f"@event.listens_for(Session, 'before_flush')\ndef hook(session, *_, kind='a'):\n    {found}\n"
+            ),
+            again="CV021",
+        )
+        for found in (
+            "getattr(Desk(Local()), f'on_{kind}')(1)  # CV030",
+            "one = getattr(Desk(Local()), f'on_{kind}')\n    one(1)  # CV030",
+        )
+    ),
+    # A lock that a class takes where a plain ``with`` enters it, and the coroutine that it reaches there: two edits.
+    Meeting(
+        "CV022",
+        (
+            f"import threading\n{LOAD}class Held:\n    def __init__(self):\n        self.lock = threading.Lock()\n"
+            "    def __enter__(self):\n        self.lock.acquire()  # CV073\n        load()  # CV030\n"
+            f"    def __exit__(self, *_):\n        self.lock.release()\n{ROUTE}with Held():\n        load()\n"
+        ),
+        again="CV073 CV010",
+    ),
+    # A function that somebody made a coroutine, dropped by a call and by a thread; and one that a thread gets with a
+    # star, or as the method of an object without types.
+    Meeting(
+        "CV022",
+        (
+            "import threading\nasync def sent():\n    await asyncio.sleep(0)\n"
+            f"{ROUTE}sent()  # CV010\n    threading.Thread(target=sent).start()  # CV010\n"
+        ),
+    ),
+    Meeting(
+        "CV011",
+        (
+            f"import threading\n{LOAD}def start(*steps):\n    for step in steps:\n"
+            f"        threading.Thread(target=step).start()\n{ROUTE}start(load)  # CV022\n"
+        ),
+    ),
+    Meeting(
+        "CV010",
+        (
+            "import threading\nclass Job:\n    def __init__(self, own):\n        self.own = own\n    def run(self):\n"
+            f"        self.own.scalar(1)  # CV030\n{ROUTE}threading.Thread(target=Job(session).run).start()\n"
+        ),
+    ),
     # What a table gives when it has no such item is called where the items are.
     Meeting("CV022", f"{LOAD}{MANY}T = {{'a': many}}  # CV022\n{ROUTE}if T.get(1, load)():\n        return 1\n"),
     Meeting("CV011", f"{LOAD}{ROUTE}if {{'a': made}}.get(1, load)():  # CV022\n        return 1\n"),

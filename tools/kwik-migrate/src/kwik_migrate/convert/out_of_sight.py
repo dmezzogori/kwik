@@ -263,7 +263,8 @@ class OutOfSight:
         yield from (site for site in by_name if is_made_with_one or self.gives_async(site))
         if info.class_name is None:
             return
-        if is_made_with_one and (site := self._facts.read_by_name.place_of(function)) is not None:
+        # Of one that nothing in sight calls, what finds it is all there is.
+        if is_made_with_one and not by_name and (site := self._facts.read_by_name.place_of(function)) is not None:
             yield site
         for site in self._by_method.get(info.node.name.value, ()):
             methods = self._methods_run(site)
