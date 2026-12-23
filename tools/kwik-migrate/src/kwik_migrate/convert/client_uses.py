@@ -1,9 +1,11 @@
 """
 What tests do with a client that does not work with kwik's async one, or that cannot be followed.
 
-A client that a test makes by hand stays a sync one and is reported where it is made. So is what kwik's client cannot
+A client that a test makes by hand stays a sync one and is reported where it is made: as something to look at when it is
+for an application of the tests and works as it is (``own_apps``), and else as an edit. So is what kwik's client cannot
 do: requests from several threads, ``with client``, and the members of ``TestClient`` that it does not have. When the
-client is given to something that is not followed, nothing shows that its requests are awaited there.
+client is given to something that is not followed, nothing shows that its requests are awaited there. A client that
+sends them as a user needs settings to sign tokens with.
 
 Not seen is a client that leaves a tuple in another way than by an unpacking or a plain index: ``pair[-1]``,
 ``pair[i]``, ``pair[:1]``, ``match pair``, ``iter(pair)`` and ``pair + (1,)``.
@@ -47,6 +49,10 @@ OF_OTHER = (
     "for the application of `kwik_app`, request the fixture `client`; for another one, make a "
     "`kwik.testing.KwikClient(app)` in each test, inside `async with bind_app_sessions(app, session):`, of "
     "`kwik.testing.fixtures`{}. `await` the requests of either"
+)
+LEAVE_OWN = (
+    "leave it: it works as it is, with an application of the test's own. When its requests have to share the session "
+    "of the test, "
 )
 WITH_LIFESPAN = (
     ". The `with` also ran the lifespan of the application: `kwik.testing.lifespan.LifespanTask(app)` does, with "
@@ -168,7 +174,7 @@ class ClientUses:
 
     def _made(self, code: Code) -> Iterator[Finding]:
         """Yield the clients that are made by hand and stay."""
-        entered = {site.node for site in code.entered}
+        own = self._analysis.own_apps
         for site in code.calls:
             name = self._symbols.resolve(site.node.func, site.scope) or ""
             is_client = any(self._symbols.is_subclass(name, cls) for cls in names.TEST_CLIENTS)
@@ -181,11 +187,15 @@ class ClientUses:
             elif self._clients.is_for_tested_app(site.node, site.scope):
                 yield Finding("CV061", site.node, BY_HAND, OF_TESTED)
             else:
-                yield Finding("CV061", site.node, BY_HAND, OF_OTHER.format(WITH_LIFESPAN * (site.node in entered)))
+                fix = OF_OTHER.format(WITH_LIFESPAN * (site.node in own.started))
+                if own.may_stay(site):
+                    yield Finding("CV061", site.node, BY_HAND, f"{LEAVE_OWN}{fix}", "review")
+                else:
+                    yield Finding("CV061", site.node, BY_HAND, fix)
 
     def _without_settings(self, code: Code) -> Iterator[Finding]:
         """Yield the clients that send requests as a user, and get no settings to sign its tokens with."""
-        symbols, started = self._symbols, {site.node for site in code.entered}
+        symbols, started = self._symbols, self._analysis.own_apps.started
         made_here = {
             site.node for site in code.calls if symbols.resolve(site.node.func, site.scope) in names.TEST_CLIENTS
         }

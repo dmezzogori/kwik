@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from kwik_migrate.convert.analysis import Analysis
+    from kwik_migrate.convert.manifest import Symbol
     from kwik_migrate.convert.roots import Unfollowed
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.sites import Site
@@ -82,6 +83,10 @@ SETTERS = frozenset({"setitem", "setdefault"})
 UPDATERS = frozenset({"update", "dict"})
 """Those that put in the items of another one: ``patch.dict`` is one."""
 KWIK = "kwik"
+LOGGER = "logger"
+"""What the modules of kwik call its logger, which is the same in 2.0."""
+DEFINED = frozenset({"function", "class", "instance", "attribute"})
+"""The kinds of names that a module defines, and that another one may import."""
 NOTHING = libcst.Name("None")
 MANY = 3
 """How many names a message has, and how many variables are followed to their value."""
@@ -91,6 +96,8 @@ NOT_SHOWN = "`{}` is a coroutine function in 2.0, and nothing shows whether what
 WITHOUT_SPEC = "`{}` has coroutines in 2.0 ({}), and the mock in its place has none"
 NOT_FOUND = "nothing shows what `{}` is: in 2.0 it may be a coroutine, have another name, or be gone"
 NOT_IN_TABLE = "`{}` is not in the API table of kwik: 2.0 may have moved it, made it a coroutine or dropped it"
+IS_IMPORT = "`{}` is an import of `{}`, and the API table does not say whether that module still has it in 2.0"
+USED_INSTEAD = "`{}`: in 2.0 the async code of kwik uses `{}` in its place, so that module may not have it any more"
 IS_GONE = "`{}` {} in 2.0"
 GENERATOR = "`{}` is an async generator in 2.0, which a mock or a plain function cannot take the place of"
 SEVERAL = "members of `{}` are replaced at once here, which is not read: some may be coroutines in 2.0, or be gone"
@@ -116,6 +123,15 @@ GIVE_MOCK = (
 CHECK_VALUE = "make sure that a call of it gives a coroutine, as one of an `AsyncMock` or an `async def` does"
 CHECK_PATH = "check that the path is right in 2.0, and that a coroutine gets an `AsyncMock` in its place"
 LOOK_UP = "look up in kwik 2.0 what does this now, and patch that, with an `AsyncMock` where it is a coroutine"
+CHECK_THERE = (
+    "check in kwik 2.0 that the module still has it, and uses it for this: then the patch is right as it is, but for a "
+    "coroutine, which needs an `AsyncMock`; or else patch what does this now"
+)
+CHECK_IMPORT = "check that it does: then {}; or else look up what does this now, and patch that"
+STILL_RIGHT = "the patch is right as it is"
+GIVE_ITS_SPEC = "give it its class as `spec`, for the methods that are coroutines"
+NEEDS_ASYNC = "give it an `AsyncMock`, since it is a coroutine function"
+PATCH_INSTEAD = "patch `{}` when it is there, with something async in its place"
 CHAINED = (
     ". What these return is one too: where the test sets a method of what `shelf.first()` returns, set "
     "`shelf.first.return_value = MagicMock()` first"
@@ -640,19 +656,70 @@ class Patches:
 
     def _outside(self, one: _Replaced) -> _What:
         """Return what a path in quotes leads to when it names no module of the project, or when it is not known."""
-        path, symbols = one.path, self._symbols
+        path = one.path
         root = (path or "").partition(".")[0]
         if path is None or root in self._packages:
             return _Unfit(NOT_FOUND.format(one.text), CHECK_PATH)
         if root != KWIK:
             return SETTLED
+        return self._of_kwik(path, one) or self._imported(path, one) or _Unfit(NOT_IN_TABLE.format(path), CHECK_THERE)
+
+    def _of_kwik(self, path: str, one: _Replaced) -> _What | None:
+        """Return what a path leads to that the API table has, also a method; None for any other."""
+        symbols = self._symbols
         found = self._named(symbols.canonical(path), one)
         if found is None:
             above, _, last = path.rpartition(".")
             cls = self._manifest.class_of_instance(symbols.canonical(above)) or symbols.canonical(above)
             method = symbols.find_method(cls, last)
             found = None if method is None else self._named(method, one)
-        return _Unfit(NOT_IN_TABLE.format(one.text), LOOK_UP) if found is None else found
+        return found
+
+    @cached_property
+    def _defined_in_kwik(self) -> tuple[set[str], dict[str, list[Symbol]]]:
+        """The modules of kwik in the API table, and what they define, by the name it has there."""
+        defined = {one.name: one for one in self._manifest.symbols.values() if one.kind in DEFINED}
+        modules = {one.rpartition(".")[0] for one in defined}
+        found: dict[str, list[Symbol]] = {}
+        for name, symbol in defined.items():
+            found.setdefault(name.rpartition(".")[2], []).append(symbol)
+        return modules, found
+
+    def _imported(self, path: str, one: _Replaced) -> _What | None:
+        """
+        Return what a name is that a module of kwik only imports, from where the API table has it; None for any other.
+
+        It is reported, since the table does not say which module imports it in 2.0. One that is new there is not: who
+        writes that has looked.
+        """
+        (modules, defined), parts = self._defined_in_kwik, path.split(".")
+        for place in range(1, len(parts)):
+            module, name, rest = ".".join(parts[:place]), parts[place], parts[place + 1 :]
+            if f"{module}.{name}" in modules:
+                continue
+            if name == LOGGER:
+                return SETTLED
+            if len(symbols := defined.get(name, ())) == 1:
+                return self._of_import(path, module, symbols[0], rest, one)
+            if not any(other.startswith(f"{module}.") for other in modules):
+                break  # it is no package, so this is no module
+        return None
+
+    def _of_import(self, path: str, module: str, symbol: Symbol, rest: Sequence[str], one: _Replaced) -> _What:
+        """Return the same for ``symbol`` under its name in another ``module``, or for the ``rest`` of a path in it."""
+        source = ".".join([symbol.name, *rest])
+        what, other = self._of_kwik(source, one), names.ASYNC_FACTORIES.get(symbol.name, f"{symbol.name}_async")
+        if symbol.fate == "new":
+            return SETTLED
+        if other in self._manifest.symbols:
+            fix = PATCH_INSTEAD.format(f"{module}.{other.rpartition('.')[2]}")
+            return _Unfit(USED_INSTEAD.format(path, other), fix)
+        if isinstance(what, _Unfit):
+            return what
+        then = STILL_RIGHT
+        if isinstance(what, _Coroutine | _Holder):
+            then = NEEDS_ASYNC if isinstance(what, _Coroutine) else GIVE_ITS_SPEC
+        return _Unfit(IS_IMPORT.format(path, source), CHECK_IMPORT.format(then))
 
     def _variable(self, target: libcst.Name | libcst.Attribute, one: _Replaced) -> _What:
         """Return what a name without a known class is: only a value made by the project may have coroutines."""

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, replace
 from typing import TYPE_CHECKING
 
 import libcst
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
     from kwik_migrate.index import ModuleInfo
-    from kwik_migrate.report import Entry
+    from kwik_migrate.report import Entry, Severity
 
     Left = libcst.CSTNode | libcst.RemovalSentinel | libcst.FlattenSentinel[libcst.CSTNode]
 
@@ -147,9 +147,17 @@ class ModuleContext:
         self.awaits_inserted += 1
         return libcst.Await(value, lpar=lpar, rpar=rpar)
 
-    def report(self, code: str, original: libcst.CSTNode, message: str, fix: str | None = None) -> None:
-        """Add an entry at the line of an original node."""
-        self.entries.append(entry(code, self.module.path, self.at(original).line, message, fix))
+    def report(
+        self,
+        code: str,
+        original: libcst.CSTNode,
+        message: str,
+        fix: str | None = None,
+        severity: Severity | None = None,
+    ) -> None:
+        """Add an entry at the line of an original node, with the severity of its code unless another one is given."""
+        found = entry(code, self.module.path, self.at(original).line, message, fix)
+        self.entries.append(found if severity is None else replace(found, severity=severity))
 
 
 class Hook:

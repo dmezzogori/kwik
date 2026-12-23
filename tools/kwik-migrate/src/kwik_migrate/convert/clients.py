@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.symbols import SymbolIndex
     from kwik_migrate.convert.tests_graph import _Reader
+    from kwik_migrate.report import Severity
 
 FUNCTION = "function"
 """The scope of a fixture that is made anew for each test, as kwik's client is."""
@@ -57,6 +58,8 @@ class Finding(NamedTuple):
     node: libcst.CSTNode
     message: str
     fix: str
+    severity: Severity | None = None
+    """What the entry has in the place of that of its code."""
 
 
 class Clients:
@@ -139,8 +142,12 @@ class Clients:
         """
         if self.is_client(expression, scope) or self.is_client_for_some(expression, scope):
             return True
-        made = self._reader.made_behind(expression, scope)
+        made = self.made_behind(expression, scope)
         return any(one in started or self.is_for_tested_app(one, scope) for one in made)
+
+    def made_behind(self, expression: libcst.BaseExpression, scope: Scope) -> set[libcst.Call]:
+        """Return the calls of libraries that make the object an expression may be."""
+        return self._reader.made_behind(expression, scope)
 
     def _classes_as_a_user(self, expression: libcst.BaseExpression, scope: Scope) -> set[str]:
         """Return the classes of an expression that is an ``IdentityAwareTestClient``, none for any other."""

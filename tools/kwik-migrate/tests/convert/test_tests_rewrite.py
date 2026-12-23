@@ -1,6 +1,7 @@
 """Tests for the pass over tests: calls of clients and tasks, mocks, and what is left to do by hand."""
 
 import inspect
+import re
 from pathlib import Path
 from textwrap import dedent, indent
 
@@ -61,7 +62,6 @@ def test_a_mock_of_a_coroutine_is_an_async_one_by_itself(convert_tests: Path) ->
         (MOCKS, "CV050", 'with patch("kwik.crud.users.get_password_hash") as hashed:', "review"),
         (MOCKS, "CV051", 'monkeypatch.setattr(crud_books, "create", lambda **_: BOOK)', "edit"),
         (MOCKS, "CV052", 'book = request.getfixturevalue("db_book")', "edit"),
-        (CLIENTS, "CV055", "app.dependency_overrides[_get_session] = override", "edit"),
         (CLIENTS, "CV056", 'r: httpx.Response = c.get("/")', "review"),
     ],
 )
@@ -71,10 +71,10 @@ def test_what_is_reported(convert_tests: Path, name: str, code: str, line: str, 
 
 
 def test_other_clients_are_reported(convert_tests: Path) -> None:
-    """A client of a module, and one of another application, stay as they are."""
+    """A client of a module, and one of another application, stay as they are: the last one works like that."""
     assert found_in(convert_tests, CLIENTS, "CV061") == [
         ("client = TestClient(app)", "edit"),
-        ('assert TestClient(other_app).get("/").is_error', "edit"),
+        ('assert TestClient(other_app).get("/").is_error', "review"),
     ]
     out = convert(convert_tests)[CLIENTS]
     assert "client = TestClient(app)\n" in out
@@ -255,6 +255,8 @@ async def give_async(): return 1
             patch("app.services.kwik_logger")
             patch("app.services.kwik_logger.info")
             patch("kwik.logging.logger.info")
+            patch("kwik.database.logger")
+            patch("kwik.database.logger.warning")
             patch("app.sending.logger.info")
             patch("app.sending.kwik_logger.info")
             patch("app.sending.http.get", return_value=1)
@@ -298,6 +300,8 @@ async def give_async(): return 1
             monkeypatch.setattr(services, "gateway", create_autospec(gateway))
             monkeypatch.setattr(services, "gateway", MagicMock(spec=Gateway))
             patch("app.services.gateway", spec=True)
+            patch("kwik.crud.users.burn_password_check_async", AsyncMock())
+            patch("kwik.dependencies.session.async_session_scope", side_effect=give_async)
             patch("app.services.Gateway", autospec=True)
             patch("app.services.gateway", None)
             patch("app.services.Gateway", return_value=Other())
@@ -427,6 +431,69 @@ def test_patches(tmp_path: Path, patches: str, code: str | None) -> None:
     found = converted(tmp_path, test_a=source)
     assert entries_at(found, "test_a", source) == ({} if code is None else dict.fromkeys(lines, code))
     assert found.files["tests/test_a.py"].endswith(body)
+
+
+CHECK_IMPORT = "check that it does: then "
+IMPORT_OF = "is an import of `{}`, and the API table does not say whether that module still has it in 2.0"
+USES = "in 2.0 the async code of kwik uses `{}` in its place, so that module may not have it any more"
+
+
+@pytest.mark.parametrize(
+    ("path", "says", "fix"),
+    [
+        (
+            "kwik.applications.kwik.build_api_router",
+            IMPORT_OF.format("kwik.api.api.build_api_router"),
+            f"{CHECK_IMPORT}the patch is right as it is",
+        ),
+        (
+            "kwik.testing.fixtures.factories.crud_roles",
+            IMPORT_OF.format("kwik.crud.roles.crud_roles"),
+            f"{CHECK_IMPORT}give it its class as `spec`, for the methods that are coroutines",
+        ),
+        (
+            "kwik.testing.fixtures.factories.Scenario",
+            IMPORT_OF.format("kwik.testing.scenario.Scenario"),
+            f"{CHECK_IMPORT}give it its class as `spec`, for the methods that are coroutines",
+        ),
+        (
+            "kwik.testing.client.open_session",
+            IMPORT_OF.format("kwik.auth.service.open_session"),
+            f"{CHECK_IMPORT}give it an `AsyncMock`, since it is a coroutine function",
+        ),
+        (
+            "kwik.testing.scenario.crud_users.get",
+            IMPORT_OF.format("kwik.crud.users.crud_users.get"),
+            f"{CHECK_IMPORT}give it an `AsyncMock`, since it is a coroutine function",
+        ),
+        (
+            "kwik.dependencies.session.session_scope",
+            USES.format("kwik.database.async_session_scope"),
+            "patch `kwik.dependencies.session.async_session_scope` when it is there, with something async in its place",
+        ),
+        (
+            "kwik.crud.users.burn_password_check",
+            USES.format("kwik.security.burn_password_check_async"),
+            "patch `kwik.crud.users.burn_password_check_async` when it is there, with something async in its place",
+        ),
+        ("kwik.applications.run.uvicorn.run", "is not in the API table of kwik", "check in kwik 2.0 that the module"),
+        ("kwik.applications.kwik.pformat", "is not in the API table of kwik", "check in kwik 2.0 that the module"),
+        ("kwik.crud.autocrud._sort_query", "is `kwik.crud.sort_query` in 2.0", "look up in kwik 2.0"),
+    ],
+)
+def test_names_that_a_module_of_kwik_imports(tmp_path: Path, path: str, says: str, fix: str) -> None:
+    """The table has a name where it is defined: whether another module still imports it is to be checked."""
+    uses = "    with session_scope(session=create_session(engine)) as one: one.flush()\n"
+    source = (
+        "from unittest.mock import patch\nfrom kwik.database import create_session, session_scope\n"
+        f"def test_a():\n    with patch('{path}'): ...\ndef test_b(kwik_schema, engine):\n{uses}"
+    )
+    [entry] = converted(tmp_path, test_a=source).entries
+    assert (entry.code, entry.severity) == ("CV050", "review")
+    assert entry.message.startswith(f"`{path}`")
+    assert says in entry.message
+    assert (entry.fix or "").startswith(fix)
+    assert "spec=True" not in (entry.fix or "")
 
 
 def test_a_function_of_a_fixture_in_the_place_of_something(tmp_path: Path) -> None:
@@ -1526,6 +1593,97 @@ def test_a_client_that_a_context_manager_gives(tmp_path: Path, line: str, is_awa
 
 
 @pytest.mark.parametrize(
+    ("spec", "is_reported"), [("spec=AsyncSession", False), ("AsyncSession", False), ("spec=Session", True), ("", True)]
+)
+def test_an_override_with_an_async_mock(tmp_path: Path, spec: str, is_reported: bool) -> None:  # noqa: FBT001
+    """One that is as the entry for it says has none."""
+    source = (
+        f"from unittest.mock import MagicMock\nfrom sqlalchemy.ext.asyncio import AsyncSession\n{OVERRIDES.lstrip()}"
+        f"async def test_a():\n    fake = MagicMock({spec})\n    async def give(): yield fake\n"
+        "    app.dependency_overrides[_get_session] = give\n"
+    )
+    assert [one.code for one in converted(tmp_path, test_a=source).entries] == ["CV055"] * is_reported
+
+
+SMALL = "import pytest\nfrom fastapi import FastAPI\nfrom fastapi.testclient import TestClient\nown = FastAPI()\n"
+OWN_APPS = """
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from kwik import Kwik
+from kwik.dependencies.session import _get_session
+from kwik.testing import IdentityAwareTestClient
+from app.services import router
+from app.main import app, make_app
+own = FastAPI()
+def own_db(): ...
+def built(*routers): return Kwik(settings=None, api_router=routers[0])
+def with_session(session):
+    kwik = Kwik(settings=None, api_router=router)
+    kwik.app.dependency_overrides[_get_session] = lambda: session
+    return kwik.app
+def recording(app): return lambda scope, receive, send: app(scope, receive, send)
+@pytest.fixture
+def small(): return FastAPI()
+@pytest.fixture
+def bound(session): return with_session(session)
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "severity"),
+    [
+        ("TestClient(own)", "review"),
+        ("TestClient(FastAPI())", "review"),
+        ("TestClient(small)", "review"),
+        ("TestClient(built(router).app)", "review"),
+        ("TestClient(recording(built(router).app))", "review"),
+        ("with TestClient(app=own) as c: c.get('/')", "review"),
+        # Not of the test's own, or with the session of the test.
+        ("TestClient(app)", "edit"),
+        ("TestClient(make_app())", "edit"),
+        ("TestClient(kwik_app.app)", "edit"),
+        ("TestClient(unknown)", "edit"),
+        ("TestClient(with_session(session))", "edit"),
+        ("TestClient(bound)", "edit"),
+        ("own.dependency_overrides[_get_session] = lambda: session\n    TestClient(own)", "edit"),
+        ("k = built(router)\n    k.app.dependency_overrides[own_db] = lambda: session\n    TestClient(k.app)", "edit"),
+        ("own.dependency_overrides[own_db] = lambda: 1\n    TestClient(own)", "review"),
+        ("session.flush()\n    TestClient(own)", "edit"),
+        # What sends requests as a user awaits those of the client.
+        ("c = TestClient(own)\n    IdentityAwareTestClient(c, unknown)", "edit"),
+    ],
+)
+def test_a_client_of_an_application_of_the_tests(tmp_path: Path, body: str, severity: str) -> None:
+    """It works as it is, unless its requests have to share the session of the test, or something awaits them."""
+    main = "from fastapi import FastAPI\napp = FastAPI()\ndef make_app(): return FastAPI()\n"
+    names = [name for name in ("session", "small", "bound", "kwik_app", "unknown") if re.search(rf"\b{name}\b", body)]
+    source = f"{OWN_APPS.lstrip()}def test_a({', '.join(names)}):\n    {body}\n"
+    files = APP | {"src/app/main.py": main, "tests/test_a.py": source}
+    found = of_tests(convert_files(tmp_path, {name: dedent(text).lstrip() for name, text in files.items()}))
+    [entry] = [one for one in found.entries if one.code == "CV061"]
+    assert entry.severity == severity
+    assert (entry.fix or "").startswith("leave it") == (severity == "review")
+
+
+@pytest.mark.parametrize(
+    ("source", "has_lifespan"),
+    [
+        ("def test_a():\n    with TestClient(own) as c: c.get('/')\n", True),
+        ("def test_a():\n    TestClient(own).get('/')\n", False),
+        ("def make(): return TestClient(own)\ndef test_a():\n    with make() as c: c.get('/')\n", True),
+        ("def make(): return TestClient(own)\ndef test_a(): make().get('/')\n", False),
+        ("def make(): return TestClient(own)\n@pytest.fixture\ndef c():\n    with make() as c: yield c\n", True),
+        ("def test_a():\n    c = TestClient(own)\n    with c: c.get('/')\n", True),
+    ],
+)
+def test_the_lifespan_of_a_client_that_is_made_by_hand(tmp_path: Path, source: str, has_lifespan: bool) -> None:  # noqa: FBT001
+    """The advice names it where a ``with`` enters the client, also when a helper makes it for that."""
+    [entry] = [one for one in converted(tmp_path, test_a=f"{SMALL}{source}").entries if one.code == "CV061"]
+    assert ("LifespanTask(app)" in (entry.fix or "")) == has_lifespan
+
+
+@pytest.mark.parametrize(
     ("call", "codes"),
     [
         ("wrap(lambda: services.add_book(MagicMock()))", "CV030 CV050"),
@@ -1908,14 +2066,31 @@ def test_fixtures_that_a_mark_names(tmp_path: Path) -> None:
     assert entries_at(found, "test_a", source) == {"assert request.getfixturevalue(name)()": "CV011"}
 
 
+OWN_SESSION_IN_OVERRIDE = """def give():
+        made = create_session(engine)
+        yield made
+        made.close()
+    app.dependency_overrides[_get_session] = give"""
 OVERRIDES = """
 import pytest
 from fastapi import FastAPI
+from kwik.database import create_session
 from kwik.dependencies import session as dependencies
 from kwik.dependencies.session import _get_session
+from sqlalchemy.orm import Session
 app = FastAPI()
 def own(): ...
 def current(): ...
+def giving(session):
+    def override(): yield session
+    return override
+def giving_mock(session: "MagicMock"):
+    def override(): yield session
+    return override
+@pytest.fixture
+def either(session, sync_session, unknown):
+    def override(): return session if unknown else sync_session
+    return override
 """
 
 
@@ -1929,11 +2104,21 @@ def current(): ...
         ("app.dependency_overrides.setdefault(_get_session, own)", True),
         ("monkeypatch.setitem(app.dependency_overrides, _get_session, own)", True),
         # What takes its place has to go, so nothing else is said of it.
-        ("app.dependency_overrides[_get_session] = lambda: session", True),
-        ("app.dependency_overrides = {_get_session: lambda: session}", True),
-        ("app.dependency_overrides.update({_get_session: lambda: session})", True),
         ("app.dependency_overrides.setdefault(_get_session, unknown)", True),
-        ("monkeypatch.setitem(app.dependency_overrides, _get_session, lambda: session)", True),
+        ("app.dependency_overrides[_get_session] = lambda: unknown", True),
+        ("app.dependency_overrides[_get_session] = lambda: Session(bind=unknown)", True),
+        ("app.dependency_overrides[_get_session] = lambda: sync_session", True),
+        ("app.dependency_overrides[_get_session] = either", True),
+        ("app.dependency_overrides[_get_session] = lambda: create_session(engine)", True),
+        ("def give(): yield create_session(engine)\n    app.dependency_overrides[_get_session] = give", True),
+        # It gives the session of the test, or another one that the conversion makes async.
+        ("app.dependency_overrides[_get_session] = lambda: session", False),
+        ("app.dependency_overrides = {_get_session: lambda: session}", False),
+        ("app.dependency_overrides.update({_get_session: lambda: session})", False),
+        ("monkeypatch.setitem(app.dependency_overrides, _get_session, lambda: session)", False),
+        ("def give(): yield session\n    app.dependency_overrides[_get_session] = give", False),
+        ("app.dependency_overrides[_get_session] = giving(session)", False),
+        (OWN_SESSION_IN_OVERRIDE, False),
         ("app.dependency_overrides[current] = own", False),
         ("app.dependency_overrides.pop(_get_session)", False),
         ("app.dependency_overrides.clear()", False),
@@ -1942,9 +2127,36 @@ def current(): ...
 )
 def test_overrides_of_the_session(tmp_path: Path, override: str, is_reported: bool) -> None:  # noqa: FBT001
     """An application has its own sessions in 2.0, on the connection of the test."""
-    source = f"{OVERRIDES.lstrip()}def test_a(session, monkeypatch, unknown):\n    {override}\n"
-    found = converted(tmp_path, test_a=source)
-    assert entries_at(found, "test_a", source) == ({override: "CV055"} if is_reported else {})
+    names = "session, sync_session, engine, monkeypatch, unknown, either"
+    source = f"{OVERRIDES.lstrip()}def test_a({names}):\n    {override}\n"
+    entries = [one for one in converted(tmp_path, test_a=source).entries if one.code == "CV055"]
+    line = override.splitlines()[-1].strip()
+    assert [source.splitlines()[one.line - 1].strip() for one in entries] == [line] * is_reported
+
+
+@pytest.mark.parametrize(
+    ("override", "is_mock"),
+    [
+        ("lambda: MagicMock()", True),
+        ("lambda: fake", True),
+        ("give", True),
+        ("giving(fake)", True),
+        ("giving(MagicMock(spec=Session))", True),
+        ("giving_mock(fake)", True),
+        ("own", False),
+    ],
+)
+def test_what_to_do_about_an_overridden_session(tmp_path: Path, override: str, is_mock: bool) -> None:  # noqa: FBT001
+    """A mock is there to see what the application does with its session: without it the test shows nothing."""
+    source = (
+        f"from unittest.mock import MagicMock\n{OVERRIDES.lstrip()}def test_a():\n    fake = MagicMock(spec=Session)\n"
+        f"    fake.commit.side_effect = print\n    def give(): yield fake\n"
+        f"    app.dependency_overrides[_get_session] = {override}\n"
+    )
+    [entry] = converted(tmp_path, test_a=source).entries
+    assert entry.code == "CV055"
+    assert ("`MagicMock(spec=AsyncSession)`" in (entry.fix or "")) == is_mock
+    assert ("remove it" in (entry.fix or "")) != is_mock
 
 
 @pytest.mark.parametrize("override", ["overrides[_get_session] = override", "overrides = {_get_session: override}"])

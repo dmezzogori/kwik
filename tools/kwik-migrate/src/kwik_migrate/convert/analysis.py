@@ -132,6 +132,7 @@ from kwik_migrate.convert.listeners import COMMIT, Listeners
 from kwik_migrate.convert.loops import KEPT_RUNNER, THREADSAFE, TO_SYNC, in_its_place
 from kwik_migrate.convert.origins import CONTEXT_SESSION
 from kwik_migrate.convert.out_of_sight import OutOfSight
+from kwik_migrate.convert.own_apps import OwnApps
 from kwik_migrate.convert.patches import Patches
 from kwik_migrate.convert.references import RIGHT, is_stub
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, OWNERS, Resolved, resolve_call
@@ -409,6 +410,11 @@ class Analysis:
     def unresolved(self) -> UnresolvedCalls:
         """The calls that may give a coroutine, and that nothing here explains."""
         return UnresolvedCalls(self)
+
+    @cached_property
+    def own_apps(self) -> OwnApps:
+        """The applications that the tests make for themselves, and what overrides the session of a request there."""
+        return OwnApps(self)
 
     @cached_property
     def reported(self) -> frozenset[CallSite]:

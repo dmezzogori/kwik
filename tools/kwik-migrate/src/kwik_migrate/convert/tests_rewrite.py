@@ -68,6 +68,10 @@ REMOVE_IT = (
     "remove it: `client` puts the sessions of the application on the connection of the test; for another application, "
     "send the requests inside `async with bind_app_sessions(app, session):`, of `kwik.testing.fixtures`"
 )
+MOCK_IT = (
+    "give it an async mock, to go on seeing what the application does with its session: an `async def` override that "
+    "yields a `MagicMock(spec=AsyncSession)`, of `sqlalchemy.ext.asyncio`"
+)
 RESPONSE = "`{}` annotates a response of kwik's client, which is an `{}` in 2.0"
 RENAME = "name `{}`"
 RUNS_TASK = "`{}` starts an event loop with its runner, and is run here where one runs already"
@@ -271,14 +275,14 @@ class CallsInTests(Hook):
             else:
                 self._names[mock] = (ASYNC_MOCK, scope)
         self._patches = patches.without_callable
-        uses = ClientUses(analysis, self._graph)
+        uses, own = ClientUses(analysis, self._graph), analysis.own_apps
         self._made_by_hand = uses.made_by_hand
         found = [*patches.findings.get(module, ()), *uses.read(module, self._code), *self._run_in_loop(self._code)]
         found += [
-            Finding("CV055", site.node, OWN_SESSION, REMOVE_IT)
-            for site, dependency, _ in overrides_in(self._code, self.context.symbols)
+            Finding("CV055", site.node, OWN_SESSION, MOCK_IT if own.gives_mock(value, site.scope) else REMOVE_IT)
+            for site, dependency, value in overrides_in(self._code, self.context.symbols)
             if is_session_dependency(dependency, site.scope, self.context.symbols)
-            if site.caller not in self._made_by_hand
+            if site.caller not in self._made_by_hand and not own.is_right(value, site.scope)
         ]
         for finding in found:
             self.context.report(*finding)
