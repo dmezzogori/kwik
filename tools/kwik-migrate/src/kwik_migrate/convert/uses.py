@@ -35,7 +35,7 @@ from kwik_migrate.convert.resolve import (
     resolve_on_session,
     run_sync_callback,
 )
-from kwik_migrate.convert.scopes import LOCALS, Assigned, Received
+from kwik_migrate.convert.scopes import LOCALS, Assigned
 from kwik_migrate.convert.sites import Site, parts_of
 from kwik_migrate.convert.sync_objects import listened, sync_need
 from kwik_migrate.convert.values import ANYTHING, UNSETTLED, State
@@ -71,6 +71,8 @@ KINDS_OF_PARTS: dict[State, Literal["sync", "async", "either"]] = {
 }
 ENGINE_CONNECT = ("AsyncEngine", "connect")
 """The class and the name of the method that opens a connection, which ``with`` closes; a session keeps its own."""
+NEED_ASYNC_WITH = frozenset({None, "async", "unknown"})
+"""What ``async with`` may have to enter to get an async session: the session itself, or one of these managers."""
 AWAITED_LATER = "await"
 """Stands for what runs a coroutine that a variable holds, when that is an ``await`` of the variable."""
 SYNC_SESSION_CONTEXTS = frozenset(name for name, cls in names.SESSION_CONTEXTS.items() if cls == names.SESSION)
@@ -745,9 +747,14 @@ class _Finder:
                     break
 
     def _read_entered(self, site: Site[libcst.BaseExpression]) -> None:  # noqa: C901
-        """Add what ``with`` enters besides the methods of sessions, engines and connections."""
+        """
+        Add what ``with`` enters besides the methods of sessions, engines and connections.
+
+        A context manager that gives an async session stays in a plain ``with``, which is all that can enter it.
+        """
         node, scope = site.node, site.scope
-        is_manager = self._gives_generator(node, scope)
+        entered = self._symbols.origins.value(node, scope).entered
+        is_manager = entered.isdisjoint(NEED_ASYNC_WITH)
         if is_manager and not isinstance(node, libcst.Call):
             return
         if not isinstance(node, libcst.Call) or not isinstance(node.func, libcst.Attribute):
@@ -762,7 +769,7 @@ class _Finder:
         is_scope = callee in SYNC_SESSION_CONTEXTS
         if callee in names.GIVE_THEIR_ARGUMENT or (is_scope and node in self._code.awaited):
             return  # the first ones are right in a plain ``with``, and the others have the same name in 2.0
-        is_untold = type_ is None or type_ in names.CONTEXT_MANAGER_TYPES
+        is_untold = type_ in names.ANY_OBJECT | names.CONTEXT_MANAGER_TYPES
         if is_untold and not is_scope and not is_manager:
             type_ = self._symbols.origins.entered(node, scope).kind
         if not is_scope and (type_ is None or not self._is_entered(type_)):
@@ -775,7 +782,12 @@ class _Finder:
         if value.state != State.ASYNC:
             return
         target = callee if is_scope and callee is not None else (type_ or "").rpartition(".")[2]
-        self._add_entered(site, target, value)
+        is_certain = entered <= {None, "async", "both"} or not is_untold or is_scope
+        if is_certain or node in self._code.awaited:
+            self._add_entered(site, target, value)
+        else:
+            is_today = self._symbols.origins.may_be_async_today(node, scope)
+            self._add(site, "enter", "session", target, values=[value], is_untold=True, is_today=is_today)
         if is_scope and callee is not None:
             self._add_factory(self._calls[node], callee, value)
 
@@ -800,34 +812,6 @@ class _Finder:
         else:
             is_today = self._symbols.origins.is_async_today(site.node, site.scope)
             self._add(site, "enter", "session", target, values=[value], is_today=is_today)
-
-    def _gives_generator(self, node: libcst.BaseExpression, scope: Scope) -> bool:
-        """
-        Tell whether ``with`` enters a context manager made of a generator, and not what it yields.
-
-        It may come from a variable, a helper or a fixture.
-        """
-        symbols, pending = self._symbols, [(node, scope)]
-        seen: set[tuple[libcst.BaseExpression, Scope]] = set()
-        while pending:
-            if (one := pending.pop()) in seen:
-                continue
-            seen.add(one)
-            node, scope = one
-            if isinstance(node, libcst.Call):
-                if any(info.is_generator for info in symbols.functions_behind(node.func, scope)):
-                    return True
-                made = symbols.definitions_behind(node.func, scope)
-                pending += [(value, raw.scope) for raw in made for value in raw.returned]
-            for binding in symbols.possible_bindings(node.value, scope)[1] if isinstance(node, libcst.Name) else ():
-                match binding:
-                    case Assigned(value=libcst.BaseExpression() as value, scope=at):
-                        pending.append((value, at))
-                    case Received(function=function) if node.value in symbols.fixture_parameters(function):
-                        fixtures = [found.function for found in symbols.fixtures_filling(function, node.value) if found]
-                        given = [(raw, raw.yielded if raw.is_generator else raw.returned) for raw in fixtures if raw]
-                        pending += [(value, raw.scope) for raw, values in given for value in values]
-        return False
 
     def _is_entered(self, type_: str) -> bool:
         return any(self._symbols.is_subclass(type_, cls) for cls in ENTERED_TYPES)

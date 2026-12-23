@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -21,6 +21,14 @@ if TYPE_CHECKING:
 
 MAX_DEPTH = 3
 """How many objects inside each other keep what their constructors were given, and containers their items."""
+WithKind = Literal["sync", "async", "both", "unknown"]
+"""
+Which kind of ``with`` enters a context manager, or reads a generator.
+
+Of an ``unknown`` one it is not known whether there is one.
+"""
+ITSELF: frozenset[tuple[WithKind, ...]] = frozenset({()})
+"""What is around a value that no context manager gives."""
 
 
 UNTOLD = ""
@@ -97,7 +105,8 @@ class Value:
     also when no annotation says so: None for any other value, and one that is ``UNSETTLED`` when its sources do not
     agree. ``given`` is what the constructor of an object of the class ``cls`` received, by parameter, and None for an
     object whose construction is not known. ``item`` is what is known of any item of a container, and None for any other
-    value.
+    value. ``around`` has the context managers or generators that have to be entered to get it, the outermost first, for
+    each of its sources: a sync one for what ``lent()`` gives when ``with lent() as session`` gives this value.
     """
 
     state: State
@@ -107,6 +116,7 @@ class Value:
     given: tuple[tuple[str, Value], ...] | None = None
     kind: str | None = None
     item: Value | None = None
+    around: frozenset[tuple[WithKind, ...]] = ITSELF
 
     @property
     def is_sync(self) -> bool:
@@ -121,7 +131,8 @@ class Value:
 
     @cached_property
     def _hash(self) -> int:
-        return hash((self.state, self.holds, self.conditions, self.cls, self.given, self.kind, self.item))
+        parts = (self.state, self.holds, self.conditions, self.cls, self.given, self.kind, self.item, self.around)
+        return hash(parts)
 
     def __hash__(self) -> int:
         """Return the hash of all fields, computed once: a value is a part of many keys."""
@@ -135,6 +146,21 @@ class Value:
     def of_kind(self, kind: str | None) -> Value:
         """Return the value of a session, engine, connection or session factory with its class."""
         return self if kind is None or kind == self.kind or self.state < State.ASYNC else replace(self, kind=kind)
+
+    def inside(self, manager: WithKind) -> Value:
+        """Return what gives this value once one more context manager is entered; only of a session it matters."""
+        if self.kind is None:
+            return self
+        return replace(self, around=frozenset((manager, *managers)[:MAX_DEPTH] for managers in self.around))
+
+    def taken_out(self) -> Value:
+        """Return what ``with`` or ``next`` gives for this value: a session that is entered gives itself."""
+        return self if self.around == ITSELF else replace(self, around=frozenset(one[1:] for one in self.around))
+
+    @property
+    def entered(self) -> frozenset[WithKind | None]:
+        """What ``with`` enters for each of its sources, None for the value itself."""
+        return frozenset(next(iter(managers), None) for managers in self.around)
 
 
 NONE = Value(State.NONE, Holds.NONE)
@@ -172,7 +198,8 @@ def unite(values: Iterable[Value]) -> Value:
     if items and any(value.item is None for value in known):
         items.add(PLAIN)  # what another object gives is not known
     item = unite(items) if items else None
-    return Value(state, max(value.holds for value in known), _conditions(known), cls, given, kind, item)
+    around = frozenset().union(*(value.around for value in known))
+    return Value(state, max(value.holds for value in known), _conditions(known), cls, given, kind, item, around)
 
 
 def rise(values: Iterable[Value]) -> Value:
@@ -253,7 +280,7 @@ def item_of(value: Value, place: int | str | None = None) -> Value:
         return found
     if value.item is not None:
         return value.item
-    return value if value.state >= State.ASYNC and value.kind is not None else derive([value])
+    return value.taken_out() if value.state >= State.ASYNC and value.kind is not None else derive([value])
 
 
 def build(cls: str, given: Iterable[tuple[str, Value]], others: Iterable[Value] = ()) -> Value:
@@ -284,4 +311,4 @@ def put_back(value: Value, kept: dict[Need, frozenset[Need]]) -> Value:
 
 
 def _shallow(value: Value) -> Value:
-    return Value(value.state, value.holds, value.conditions, kind=value.kind)
+    return Value(value.state, value.holds, value.conditions, kind=value.kind, around=value.around)

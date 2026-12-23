@@ -126,6 +126,10 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    (`request.app.state.scope()`). So search the project for the name of each context manager that you made async, and
    write `async with` wherever a plain `with` still enters it.
 
+   A context manager that stays sync keeps its plain `with`, also when it gives an async session: `async with` raises
+   for it. Where the tool cannot tell it from the session itself, as for a function under a decorator that it does not
+   know, the `with` stays as well and has a `CV022` that is a `review`.
+
 5. **Convert again,** into other files, since the first report is still needed.
 
    ```bash

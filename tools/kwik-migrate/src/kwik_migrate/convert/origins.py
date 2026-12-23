@@ -21,9 +21,14 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import (
+    ASYNC_MANAGER,
     ENTER,
     ENTER_ASYNC,
     FIRST_ITEM,
+    FIXTURE_DECORATORS,
+    MARKS,
+    PROPERTIES,
+    TRANSPARENT_DECORATORS,
     argument,
     is_annotated,
     is_declaration,
@@ -118,6 +123,11 @@ KINDS = {
 }
 """The sync class that stands for either one of each pair."""
 SYNC_CONTEXTS = frozenset(path for path, cls in names.SESSION_CONTEXTS.items() if cls == names.SESSION)
+KEEP_RESULTS = frozenset().union(
+    *(TRANSPARENT_DECORATORS, FIXTURE_DECORATORS, PROPERTIES, names.CACHES, names.COROUTINE_DECORATORS),
+    (names.CONTEXT_MANAGER, ASYNC_MANAGER),
+)
+"""The decorators under which a call gives what the function does, or a context manager made of the generator."""
 
 
 @dataclass(frozen=True)
@@ -539,7 +549,7 @@ class Origins:
             return contain([])  # as ``{}``
         if callee in FIRST_ITEM and call.args:
             value = self._value(call.args[0].value, scope, given)
-            return value if value.item is None else value.item
+            return value.taken_out() if value.item is None else value.item
         if callee in names.SAME_ITEMS:
             args = args[names.SAME_ITEMS[callee] :][:1]
         elif callee not in names.JOINED_ITEMS and callee != names.CHAINED_ITEMS:
@@ -745,7 +755,9 @@ class Origins:
             holder, attribute = target, "__call__"
         if holder is not None:
             instance = self._instance(holder, scope, ())
-            found = self._called_on(holder, attribute, scope, instance, lambda raw: _with_self(raw, instance))
+            found = self._called_on(
+                holder, attribute, scope, instance, lambda raw: self._result(raw, _with_self(raw, instance))
+            )
             if found:
                 return unite(found)
         if not definitions:
@@ -786,6 +798,20 @@ class Origins:
             return UNPROVEN
         key = ("result", function, passed)
         return put_back(self._solve(key, lambda: unite(self._values(values, function.scope, passed))), kept)
+
+    def _ran(self, function: RawFunction, given: Given) -> Value:
+        """
+        Return what a call of a function gives in the code: a generator, or a context manager, is around what it yields.
+
+        That may also be so for one under a decorator that is not known, or whose name is bound to something else too.
+        """
+        found = self._result(function, given)
+        if function.is_generator:
+            return found.inside("sync" if function.node.asynchronous is None else "async")
+        decorators = self._symbols.function_of[function.scope].decorators
+        is_known = all(one in KEEP_RESULTS or one.startswith(MARKS) for one in decorators)
+        is_known = is_known and not self._symbols.variable_bindings(function.name)
+        return found if is_known else found.inside("unknown")
 
     def _is_read_for(self, function: RawFunction, given: Given) -> bool:
         """Tell whether the body of a function is read for these values, which it is not past ``MAX_KINDS``."""
@@ -912,7 +938,7 @@ class Origins:
                 found = self._declared(self._value(value, scope, given), cls).of_kind(self._kind(cls))
                 return self._with_items(found, type_, scope)
             case [value] if callee == names.NULL_CONTEXT:
-                return self._value(value, scope, given)
+                return self._value(value, scope, given).inside("both")
             case [factory, *_] if callee == names.PARTIAL:
                 name = self._symbols.resolve(factory, scope) or ""
                 kind = names.FACTORY_RESULTS.get(name)
@@ -957,14 +983,14 @@ class Origins:
     def _run(self, call: libcst.Call, callee: str, scope: Scope, given: Given) -> list[Value]:
         """Return what each function of the project that a call may run gives."""
 
-        def passed(raw: RawFunction) -> Given:
-            return self._passed_to(raw, call, scope, given)
+        def ran(raw: RawFunction) -> Value:
+            return self._ran(raw, self._passed_to(raw, call, scope, given))
 
         if isinstance(func := call.func, libcst.Attribute):
             instance = self._instance(func.value, scope, given)
-            if found := self._called_on(func.value, func.attr.value, scope, instance, passed):
+            if found := self._called_on(func.value, func.attr.value, scope, instance, ran):
                 return found
-        return [self._result(raw, passed(raw)) for raw in self._symbols.definitions_of(callee, rebound=True)]
+        return [ran(raw) for raw in self._symbols.definitions_of(callee, rebound=True)]
 
     def _is_sync_class(self, callee: str, type_: str | None) -> bool:
         """Tell whether a call builds a sync session or session factory of SQLAlchemy, or of a subclass, by hand."""
@@ -1020,7 +1046,7 @@ class Origins:
         name: str,
         scope: Scope,
         instance: Value,
-        passed: Callable[[RawFunction], Given],
+        gives: Callable[[RawFunction], Value],
     ) -> list[Value]:
         """
         Return what a call of the method ``name`` of ``holder`` may give, nothing when no class of it is known.
@@ -1045,7 +1071,7 @@ class Origins:
         for binding, is_certain in found:
             if isinstance(binding, Defined):
                 definitions = self._symbols.definitions_of(binding.name, rebound=True)
-                given = [self._result(raw, passed(raw)) for raw in definitions]
+                given = [gives(raw) for raw in definitions]
                 values += given if is_certain else [derive([value]) for value in given]
             elif not is_declaration(binding):
                 values.append(derive([self._binding(binding, ())]))
@@ -1288,7 +1314,7 @@ class Origins:
         if isinstance(binding, Defined):
             definitions = self._symbols.definitions_of(binding.name, rebound=True)
             own = PLAIN if instance is None else instance
-            return [self._declared(self._result(raw, _with_self(raw, own)), type_) for raw in definitions] or [PLAIN]
+            return [self._declared(self._ran(raw, _with_self(raw, own)), type_) for raw in definitions] or [PLAIN]
         writer = self._symbols.raw_functions.get(getattr(binding, "scope", None))
         if isinstance(binding, Assigned):
             if writer is None and not construction.runs:
@@ -1320,7 +1346,9 @@ class Origins:
         if name not in self._symbols.functions or not name.endswith(f".{method}"):
             return None
         instance = self._value(context, scope, given)
-        return unite(self._called_on(context, method, scope, instance, lambda raw: _with_self(raw, instance)))
+        return unite(
+            self._called_on(context, method, scope, instance, lambda raw: self._result(raw, _with_self(raw, instance)))
+        )
 
     def _entered(self, context: libcst.BaseExpression, scope: Scope, given: Given, *, is_async: bool) -> Value:
         """Return what ``target`` is in ``with context as target``, or in ``async with``."""
@@ -1328,10 +1356,11 @@ class Origins:
             case libcst.Call(func=func, args=[libcst.Arg(value=value)]) if (
                 self._symbols.resolve(func, scope) in names.GIVE_THEIR_ARGUMENT
             ):
-                context = value
-        found = self._given_by_object(context, scope, given, is_async=is_async)
+                found = self._value(value, scope, given)
+            case _:
+                found = self._given_by_object(context, scope, given, is_async=is_async)
         if found is not None or not isinstance(context, libcst.Call):
-            return self._value(context, scope, given) if found is None else found
+            return self._value(context, scope, given).taken_out() if found is None else found
         func = context.func
         callee = self._symbols.resolve(func, scope) or ""
         if callee in names.SESSION_CONTEXTS:
@@ -1354,7 +1383,7 @@ class Origins:
             kind = names.ENTERED_RESULTS.get((holder.kind or "", func.attr.value))  # ``engine.begin()``: a connection
             if kind is not None or (func is context.func and self._type(func.value, at) is not None):
                 return holder.of_kind(UNTOLD if kind is None else kind)
-        return self._value(context, scope, given)
+        return self._value(context, scope, given).taken_out()
 
 
 @dataclass
@@ -1383,7 +1412,7 @@ def _factory_of(value: Value) -> Value | None:
         return value  # nothing is known of what it gives yet
     if value.kind != names.SESSION:
         return None
-    return Value(value.state, conditions=value.conditions).of_kind(names.SESSIONMAKER)
+    return Value(value.state, conditions=value.conditions, around=value.around).of_kind(names.SESSIONMAKER)
 
 
 def _constant(node: libcst.CSTNode | None) -> int | str | None:

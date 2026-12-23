@@ -446,7 +446,7 @@ class UntypedReader:
             if is_call and self._value(item.node.func, scope, given).kind != names.SESSIONMAKER:
                 continue  # what a method gives is read with the calls, and a function may give a context manager
             value = self._value(item.node, scope, given)
-            if (value.state == State.ASYNC or is_mixed(value)) and value.kind in ENTERED:
+            if (value.state == State.ASYNC or is_mixed(value)) and value.kind in ENTERED and None in value.entered:
                 target = (value.kind or "").rpartition(".")[2]
                 yield UntypedUse(self._at(item), item, target, is_mixed(value))
 

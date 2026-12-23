@@ -1173,10 +1173,7 @@ class _Outcome:
         elif use.is_mixed:
             self._block(use.code, use.target, use.site, use=use, detail=findings.MIXED, fix=findings.SEPARATE)
         elif use.is_untold:
-            is_engine = use.target in names.ONLY_OF_ENGINES
-            detail = findings.UNTOLD_ENGINE if is_engine else findings.UNTOLD
-            fix = findings.ANNOTATE_ENGINE if is_engine else findings.ANNOTATE
-            self._block(use.code, use.target, use.site, use=use, detail=detail, fix=fix)
+            self._place_untold(use)
         elif not self._is_one_method(use):
             reason, fix = self._why_hidden(use.target, use.code.node)
             self._block(use.code, use.target, use.site, use=use, detail=reason, fix=fix)
@@ -1213,6 +1210,19 @@ class _Outcome:
         if code == "CV022" and self._awaits(use.code.owner):
             reason, key = findings.STARTED, ("started", use.site)
         self._record(Blocked(use.site, use.target, use.holder, code, reason, use.within, fix=use.fix), key)
+
+    def _place_untold(self, use: Use) -> None:
+        """Record what is wrong when the object is a session, and may be right when it is another one."""
+        if use.form == "await":
+            is_engine = use.target in names.ONLY_OF_ENGINES
+            detail = findings.UNTOLD_ENGINE if is_engine else findings.UNTOLD
+            fix = findings.ANNOTATE_ENGINE if is_engine else findings.ANNOTATE
+            self._block(use.code, use.target, use.site, use=use, detail=detail, fix=fix)
+        elif self._finding(use.code.owner, use.holder, use, module=use.code.module)[0] == "CV022":
+            reason, fix = findings.UNTOLD_WITH, findings.WRITE_IF
+            self._record(Blocked(use.site, use.target, use.holder, "CV022", reason, fix=fix), ("with", use.site))
+        else:  # what the block does with the session cannot be awaited there, whatever gives it
+            self._block(use.code, use.target, use.site, use=use)
 
     def _runs_through_connection(self, use: Use) -> bool:
         """Tell whether ``run_sync`` of a connection can run a call that needs a sync engine or connection."""

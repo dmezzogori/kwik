@@ -123,6 +123,7 @@ LOST = "it goes to `{}` in line {}: that may run it, or need its result"
 GIVEN_LAMBDA = "`{}`, which gets the lambda, calls it without awaiting it"
 STILL_AWAITED = "it returns something to await, which the `await` of its coroutine gives, and not the result of that"
 OF_CALLS = {
+    "with": ("CV022", "`{holder}` has a plain `with`, and {reason}"),
     "again": ("CV011", "`{target}` becomes a coroutine, and `{holder}` awaits it already: {reason}"),
     "gives": ("CV022", "`{holder}` gives {targets} a sync engine or session, where an async one is needed"),
 }
@@ -136,6 +137,8 @@ GIVEN_ASYNC = "it is given an engine or a session that becomes async"
 GIVEN_ASYNC_ONE = "it is given an async engine or session"
 NEEDS_ASYNC = "it is given a sync session, engine or connection, and needs an async one"
 UNTOLD = "it is a coroutine if the object is a session, which its sources do not settle"
+UNTOLD_WITH = "what it enters is an async session itself or a context manager that gives one, and nothing settles which"
+WRITE_IF = "write `async with` if it is the session itself; if it may be either, give each of them a `with` of its own"
 UNTOLD_ENGINE = "it is a coroutine if the object is an engine, which may be something else as well"
 UNTYPED = "async code gives it the object, and nothing in the function shows that it is an async one"
 GIVEN_BY_NAME = "async code gives one to a method of this name, and nothing in the function shows that it is async"
@@ -454,7 +457,8 @@ class Findings:
         if kind in OF_CALLS:
             code, message = OF_CALLS[kind]
             message = message.format(holder=first.holder, target=first.target, targets=targets, reason=first.reason)
-            return self._entry(code, *place, message, first.fix or "")
+            made = self._entry(code, *place, message, first.fix or "")
+            return replace(made, severity="review") if kind == "with" else made
         match kind:
             case "factory":
                 return self._entry("CV020", *place, f"`{first.target}` stays sync: {first.reason}", SPLIT_FACTORY)
