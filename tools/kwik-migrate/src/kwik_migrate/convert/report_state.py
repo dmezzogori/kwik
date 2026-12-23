@@ -17,7 +17,7 @@ from libcst.metadata import ExpressionContext, ExpressionContextProvider
 
 from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.codes import entry
-from kwik_migrate.convert.contexts import EVENT_HANDLER, WITH_SYNC_SESSION
+from kwik_migrate.convert.contexts import EVENT_HANDLER, RUN_SYNC, STORE_FACTORY, WITH_SYNC_SESSION
 from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.loading import dotted
@@ -58,6 +58,8 @@ AWAIT_THERE = f"add it to `async_roots`, and await it there, or {OWN_SESSION.par
 """What to do about a function that may be given an async session: its entry has to be read, and is no question."""
 SPLIT_THERE = "write an `async def` version of it for that call, and await it there, and keep this one for `{}`"
 """What to do when it is given a sync one as well."""
+OF_SQLALCHEMY = {EVENT_HANDLER: names.EVENT_LISTEN, RUN_SYNC: names.RUN_SYNC}
+"""What gives a function the sync session inside an async one, by the reason that keeps it sync."""
 REMOVE = "remove it, with what uses it"
 
 LAZY = "loads lazily, which an async session cannot do"
@@ -482,7 +484,8 @@ class _Rules:
                 continue
             message = f"`{info.name}` stays sync and uses a session, as in `{uses[0].text}`: {reason}"
             found = self._entry("CV021", info.module, info.span.line, message, fix)
-            yield replace(found, severity="edit") if info.name in self._analysis.out_of_sight else found
+            is_sure = info.name in self._analysis.out_of_sight or fix == findings.IN_STORE
+            yield replace(found, severity="edit") if is_sure else found
 
     @cached_property
     def _kept(self) -> dict[FunctionInfo, list[_Use]]:
@@ -634,12 +637,14 @@ class _Rules:
         if facts.kept.get(function) == EXTERNAL_OVERRIDE:
             return "a library calls it without awaiting it", fix
         label, reason = facts.pinned.get(function), self._analysis.out_of_sight.get(function)
-        if (kind := facts.sync_only.get(function)) is not None:
-            if kind not in WITH_SYNC_SESSION or reason is None:
-                return f"it cannot await ({kind})", fix
-            label = names.EVENT_LISTEN if kind == EVENT_HANDLER else "run_sync"
+        kind = facts.sync_only.get(function)
+        if kind == STORE_FACTORY:
+            return f"it cannot await ({kind}), and kwik gives it an async session", findings.IN_STORE
+        if kind is not None and (kind not in WITH_SYNC_SESSION or reason is None):
+            return f"it cannot await ({kind})", fix
         if reason is not None:
-            return reason, AWAIT_THERE if label is None else SPLIT_THERE.format(label)
+            keeps = OF_SQLALCHEMY.get(kind or "", label)
+            return reason, AWAIT_THERE if keeps is None else SPLIT_THERE.format(keeps)
         if label is not None:
             if label in facts.sync_roots:
                 return f"it is reached from `{label}`, which stays sync", fix

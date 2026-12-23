@@ -58,9 +58,9 @@ class Registries:
             for raw in self._symbols.definitions_of(function, rebound=True)
             for one in self._decorators.applied(self._symbols.function_of[raw.scope])
         ]
-        return list(dict.fromkeys(place for one in applied for place in self._find(*one)))
+        return list(dict.fromkeys(place for one in applied for place in self.find(*one)))
 
-    def _find(self, function: RawFunction, parameter: str) -> list[Place]:
+    def find(self, function: RawFunction, parameter: str) -> list[Place]:
         """Return where the code of ``function`` keeps what it is given as a parameter."""
         key = (function, parameter)
         if key not in self._found:
@@ -87,7 +87,7 @@ class Registries:
         parameter = parameter_of(definitions[0], call, arg.value, is_bound=is_bound)
         if parameter is None or self._runs(definitions[0], parameter):
             return [Place(scope, arg.value)]
-        return self._find(definitions[0], parameter)
+        return self.find(definitions[0], parameter)
 
 
 def _reads(node: libcst.CSTNode, wanted: Collection[str]) -> bool:

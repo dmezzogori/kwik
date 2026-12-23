@@ -142,3 +142,25 @@ def test_a_question_in_code_that_stays_sync(tmp_path: Path, source: str) -> None
     a = source_analysis(tmp_path, f"{IMPORTS}{source}")
     assert a.class_questions == {}
     assert a.retyped_elsewhere == ()
+
+
+DISPATCHED = "@functools.singledispatch\ndef save(x): ...\n"
+SAVES = "def save_session({}):\n    session.commit()\n"
+SAVED = f"{DISPATCHED}@save.register({{}})\n{SAVES}{ROUTE}session.flush()\n    save(session)\n    {{}}\n"
+
+
+def test_a_function_for_the_class_of_an_async_object(tmp_path: Path) -> None:
+    """The class that is written on it is the async one too, or ``singledispatch`` runs the general function."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{SAVED.format('Session', 'session: Session', 'save_session(session)')}")
+    assert "@save.register(AsyncSession)\nasync def save_session(session: AsyncSession):" in body(a)
+    assert questions(a) == []
+
+
+def test_a_function_for_a_class_without_a_type(tmp_path: Path) -> None:
+    """What it gets is not known: its class is to be looked at, in a project that has something async."""
+    a = source_analysis(tmp_path / "a", f"{IMPORTS}{SAVED.format('Session', 'session', '')}")
+    assert questions(a) == [("Session", "Session")]
+    source = f"{IMPORTS.partition('engine =')[0]}{DISPATCHED}@save.register(Session)\n{SAVES.format('session')}"
+    assert questions(source_analysis(tmp_path / "b", source)) == []
+    other = SAVED.format("Session", "session", "").replace("@functools.singledispatch", "@wrap")
+    assert questions(source_analysis(tmp_path / "c", f"{IMPORTS}{other}")) == []

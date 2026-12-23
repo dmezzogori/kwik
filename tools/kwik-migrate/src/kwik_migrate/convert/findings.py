@@ -155,6 +155,8 @@ TAKEN_ELSEWHERE = {
 }
 """What is said after it when all calls in sight are right."""
 AWAIT_REGISTERED = "await what is called from there, and add what the decorator is written on to `async_roots`"
+BY_NAME = "`{0}` may find {1} by a name that is made when it runs: what calls {1} from there must await {1}"
+AWAIT_BY_NAME = "await what is called from there, and add the methods to `async_roots`"
 AWAIT_CLOSURE = "await what a call of the function that `{}` gives returns"
 SPLIT = "split it by hand: an async version for the first and a sync one for the second"
 SPLIT_CALL = "make both async, or do what works on the sync one in a function of its own"
@@ -176,6 +178,7 @@ AWAIT_BELOW = "make `{}` an `async def` wrapper that awaits it, chosen with `ins
 UNFIT = "give it another name, or make it a coroutine"
 SEED_IT = "make it an `async def` function without `yield`"
 GIVE_SEED = "give it an `async def` function: 2.0 refuses any other"
+IN_STORE = "await it in the methods of the store, or in the lifespan of the application, and only make the store here"
 SPLIT_FACTORY = "make a sync one of its own for the code that stays sync"
 BRIDGE = "run the coroutine through `kwik.bridge`, or keep a sync version of what it needs"
 KEPT_IN_ATTRIBUTE = "`{}` makes a sync object for `{}`, and what code takes out of that is not followed"
@@ -320,6 +323,10 @@ class Findings:
                 return self._entry("CV011", *place, f"`{first.holder}` {first.reason}", first.fix or "")
             case "registry":
                 return self._registered(items)
+            case "by name":
+                become, them = _become(items)
+                message = f"{become}, and {BY_NAME.format(first.holder, them)}"
+                return self._entry("CV011", *place, message, AWAIT_BY_NAME)
             case "lost":
                 message = f"`{first.holder}` calls the coroutine `{first.target}` without awaiting it: {first.reason}"
                 return self._entry("CV011", *place, message, AWAIT_LOST)

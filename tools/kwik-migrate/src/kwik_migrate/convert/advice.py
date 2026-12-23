@@ -55,6 +55,8 @@ FIXES = {
     contexts.WRAPPER: findings.AWAIT_IN_WRAPPER,
     contexts.CALLBACK: "await what it needs before, and give the callback the results",
     contexts.RUN_SYNC: f"use the sync session that `run_sync` gives it, or {AWAIT_BEFORE_RUN_SYNC}",
+    contexts.STORE_FACTORY: findings.IN_STORE,
+    contexts.ENGINE_CALLBACK: "await it in the lifespan of the application",
     contexts.BRIDGED: f"give it to `{names.BRIDGE_WAIT}`, which runs it and returns its result",
 }
 """What to do about a coroutine, by the reason that it cannot be awaited."""

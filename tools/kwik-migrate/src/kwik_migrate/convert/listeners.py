@@ -90,6 +90,8 @@ class Listeners:
         for reference in self._graph.references:
             if consumer_of(reference, symbols) == EVENT_HANDLER:
                 added.setdefault(reference.function, set()).add(reference.receiver)
+        for name, given in self._analysis.facts.listening.items():
+            added.setdefault(name, set()).update(given)
         for site, info in code.decorators:
             node = site.node
             if isinstance(node, libcst.Call) and symbols.resolve(node.func, site.scope) == names.EVENT_DECORATOR:

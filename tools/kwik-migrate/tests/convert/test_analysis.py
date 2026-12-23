@@ -964,6 +964,47 @@ def test_a_seed_that_is_no_coroutine_function(tmp_path: Path, seed: str, code: s
     assert (entry.code, fix in (entry.fix or "")) == (code, True), entry
 
 
+MAKES = "    return Store(session)\napp = Kwik(settings=1, auth_session_store_factory=make)\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "code"),
+    [
+        (f"def make(request, session: Session, settings):\n    session.scalar(1)\n{MAKES}", "CV021"),
+        (f"def make(request, session, settings):\n    session.scalar(1)\n{MAKES}", "CV030"),
+        (f"def make(request, session: Session, settings):\n    {KWIK}\n{MAKES}", "CV030"),
+        (
+            f"def make(x, request, session, settings):\n    {KWIK}\n{MAKES.replace('=make', '=partial(make, 1)')}",
+            "CV030",
+        ),
+        (
+            (
+                f"def make(request, session: Session, settings):\n    {KWIK}\n    return Store(session)\n"
+                "def setup(app):\n    app.state.auth_session_store_factory = make\n"
+            ),
+            "CV030",
+        ),
+    ],
+)
+def test_a_factory_of_stores(tmp_path: Path, source: str, code: str) -> None:
+    """2.0 calls it with an async session and refuses a coroutine function: what has to be awaited goes elsewhere."""
+    a = source_analysis(tmp_path, f"{KWIK_APP}from app.own import Store\n{source}", own="class Store: ...\n")
+    assert (names(a), a.entries) == (set(), ())
+    [entry] = convert(tmp_path, Config.load(tmp_path), Manifest.load()).entries
+    assert (entry.code, entry.severity) == (code, "edit")
+    assert "await it in the methods of the store, or in the lifespan of the application" in (entry.fix or "")
+
+
+@pytest.mark.parametrize("start", ["on_engine_created(note)\n", "@on_engine_created\n"])
+def test_a_callback_for_engines(tmp_path: Path, start: str) -> None:
+    """2.0 refuses a coroutine function here too."""
+    note = f"def note(engine):\n    {KWIK}\n"
+    source = f"{start}{note}" if start.startswith("@") else f"{note}{start}"
+    source_analysis(tmp_path, f"from kwik.database import on_engine_created\n{source}")
+    [entry] = convert(tmp_path, Config.load(tmp_path), Manifest.load()).entries
+    assert (entry.code, entry.fix) == ("CV030", "await it in the lifespan of the application")
+
+
 def test_an_option_of_that_name_of_another_application(tmp_path: Path) -> None:
     """Only the class of kwik awaits what it is given."""
     source = "from fastapi import FastAPI\nclass App(FastAPI):\n    def __init__(self, seed_db): seed_db()\n"

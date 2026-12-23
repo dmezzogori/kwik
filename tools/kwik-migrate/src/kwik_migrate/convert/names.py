@@ -514,6 +514,10 @@ GIVE_THEIR_ARGUMENT = frozenset({CLOSING, NULL_CONTEXT})
 """The context managers that give what they get."""
 ABSTRACT = "abc.abstractmethod"
 
+GETATTR = "builtins.getattr"
+LIST_ATTRIBUTES = frozenset({"builtins.dir", "inspect.getmembers", "inspect.getmembers_static"})
+"""The functions that give the names of all that an object has, its methods too, or all of it."""
+DISPATCHERS = frozenset({"functools.singledispatch", "functools.singledispatchmethod"})
 REGISTER = "register"
 """The method of a function under ``functools.singledispatch`` that adds one for another type."""
 CACHES = frozenset({"functools.lru_cache", "functools.cache", "cachetools.cached"})
@@ -634,6 +638,8 @@ STORE_PROTOCOL = "kwik.auth.store.AuthSessionStore"
 GET_STORE = "kwik.dependencies.token._get_auth_session_store"
 STORE_OPTION = "auth_session_store"
 STORE_FACTORY_OPTION = "auth_session_store_factory"
+"""The argument of an application, and the name in its state, for a function that makes a store with a session."""
+ON_ENGINE = "kwik.database.on_engine_created"
 STORE_ARGUMENT = "store"
 STORE_SESSION = "session"
 """The parameter of the constructor of a store that is a session, whatever its annotation says."""

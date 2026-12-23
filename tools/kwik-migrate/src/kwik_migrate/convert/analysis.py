@@ -79,8 +79,17 @@ from kwik_migrate.convert.annotations import RETYPED, Annotations
 from kwik_migrate.convert.beside_session import tasks_to_leave
 from kwik_migrate.convert.blocking import BlockingCalls
 from kwik_migrate.convert.blocking_reach import Reach
+from kwik_migrate.convert.by_name import ReadByName
 from kwik_migrate.convert.class_checks import class_checks
-from kwik_migrate.convert.contexts import CALLBACK, EVENT_HANDLER, GENERATOR, RUN_SYNC, WRAPPER, consumer_of
+from kwik_migrate.convert.contexts import (
+    CALLBACK,
+    EVENT_HANDLER,
+    GENERATOR,
+    RUN_SYNC,
+    STORE_FACTORY,
+    WRAPPER,
+    consumer_of,
+)
 from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
 from kwik_migrate.convert.flow import Flow, Transactions
 from kwik_migrate.convert.held_managers import HeldManagers
@@ -90,7 +99,7 @@ from kwik_migrate.convert.listeners import Listeners
 from kwik_migrate.convert.out_of_sight import OutOfSight
 from kwik_migrate.convert.references import RIGHT
 from kwik_migrate.convert.resolve import Resolved, resolve_call
-from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, SEED, TEST
+from kwik_migrate.convert.roots import ALREADY_ASYNC, CONFIGURED, FIXTURE, SEED, TEST
 from kwik_migrate.convert.scopes import ADDING, LOCALS
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.sync_objects import listened
@@ -416,6 +425,7 @@ def _analyse(facts: Facts) -> Analysis:
     annotations = outcome.annotations()
     outcome.place_models(annotations)
     outcome.place_handlers(annotations)
+    outcome.place_read_by_name()
     blocked, entries = outcome.findings()
     checked, questions = class_checks(facts.symbols, facts.graph.code, annotations)
     return Analysis(
@@ -458,6 +468,8 @@ def _in_order(sites: Mapping[CallSite, str]) -> dict[CallSite, str]:
 
 
 ASYNC_ALREADY = frozenset(names.ASYNC_CLASSES.values())
+DROPS = frozenset({"called", "threaded"})
+"""What is done with a function whose coroutine nothing awaits there."""
 OF_TESTS = frozenset({"external", "sync"})
 """Why a test stays sync, when it can be corrected there."""
 NAMES_OF_GIVEN = ("conn", "session", "db")
@@ -1145,6 +1157,12 @@ class _Outcome:
             (facts.symbols.raw_functions[info.scope], tuple((one, session) for one in self._sessions_of_seed(info)))
             for info in seeds
         ]
+        given += [
+            (facts.symbols.raw_functions[info.scope], ((own[1].name, ASYNC.of_kind(names.SESSION)),))
+            for info in facts.symbols.function_of.values()
+            if facts.sync_only.get(info.name) == STORE_FACTORY
+            if len(own := [one for one in info.parameters if one.name != info.scope.self_name]) > 1
+        ]  # kwik calls it with the request, the session and the settings
         return [*self._modules_with_async(), *(info.scope for info in infos)], given
 
     def _modules_with_async(self) -> list[Scope]:
@@ -1221,7 +1239,8 @@ class _Outcome:
         # A test that gives one of them a sync object does not keep the function sync.
         given_sync = {edge.callee for edge in self.facts.graph.edges if edge.node in self.facts.uses.sync_calls}
         for use in self.facts.uses.listeners:
-            is_async = self._gives_coroutine(use)
+            # A decorator that is defined in a function, and only written there, runs with the session of that one.
+            is_async = self._gives_coroutine(use) or (not use.needs and self._is_any_async(use.takes))
             if use.holder in self.split:
                 self._place_listener(use.code, use.target)
                 continue
@@ -1458,7 +1477,7 @@ class _Outcome:
             # A fixture gives its closure to the calls that are known.
             if (function in given and reference.use == "value") or self._place_passed(reference):
                 continue
-            if not with_values or not (is_in_task or self._is_unrooted(function)):
+            if not with_values or not (is_in_task or self._is_unrooted(function) or self._is_dropped(reference)):
                 continue
             # What a function of the project makes of another one is in the table, and not that one.
             table = None if facts.references.given_to(reference) is not None else reference.table
@@ -1472,6 +1491,18 @@ class _Outcome:
         registered = self._place_registered() if with_values else set()
         for name in sorted(self.converted - seen - kept) if with_values else ():
             self._place_decorated(name, called, is_registered=name in registered)
+
+    def _is_dropped(self, reference: ValueReference) -> bool:
+        """Tell whether a call in sight drops the coroutine of what the framework calls as well, such as a route."""
+        if not self._is_of_framework(reference.function):
+            return False
+        given = self.facts.references.given_to(reference)
+        return (self._kept(reference) if given is None else given).handling in DROPS
+
+    def _is_of_framework(self, function: str) -> bool:
+        """Tell whether a registration in sight makes a function a root; one of the configuration is awaited there."""
+        reasons = {*self.facts.roots.async_reasons.get(function, ())} - {ALREADY_ASYNC}
+        return bool(reasons) and reasons.isdisjoint({CONFIGURED, TEST, FIXTURE}) and function not in self.facts.forced
 
     def _is_hidden(self, reference: ValueReference) -> bool:
         """Tell whether a star import may hide what gets a function: that import has the entry."""
@@ -1542,15 +1573,19 @@ class _Outcome:
         Return the functions that decorators keep or give away, and record them with one finding for each place.
 
         That is the first one that is not right: a table is when each call from there is awaited, or its function asks
-        what it calls.
+        what it calls. Of what the framework calls as well, only one from which a call in sight drops the coroutine.
         """
         facts, found = self.facts, set()
-        for name in filter(self._is_unrooted, sorted(self.converted)):
+        for name in sorted(self.converted):
+            is_unrooted = self._is_unrooted(name)
+            if not is_unrooted and not self._is_of_framework(name):
+                continue
             is_run = partial(self._is_run, function=name)
             places = facts.registries.places_of(name)
             found |= {name} if places else set()
             kept = ((one, facts.references.kept_by(one.node, is_run)) for one in places)
-            if (lost := next((one for one in kept if one[1].handling != "awaited"), None)) is not None:
+            wrong = (one for one in kept if one[1].handling in DROPS or (is_unrooted and one[1].handling != "awaited"))
+            if (lost := next(wrong, None)) is not None:
                 place, elsewhere = lost
                 site = CallSite(place.scope.module, *astuple(facts.symbols.span_of(place.scope.module, place.node)))
                 reason = findings.REGISTERED.format(place.scope.name, "it")
@@ -1782,6 +1817,23 @@ class _Outcome:
     def _makes_manager(self, call: libcst.Call, scope: Scope) -> bool:
         return self.facts.symbols.resolve(call.func, scope) == names.CONTEXT_MANAGER
 
+    def place_read_by_name(self) -> None:
+        """
+        Record the methods that nothing calls, where code may find them by a name that is made when it runs.
+
+        One that asks whether it has a coroutine is right. Of the others that nothing calls, nothing is said: they may
+        have no use.
+        """
+        facts, functions = self.facts, self.facts.symbols.functions
+        methods = [name for name in self.uncalled() if functions[name].class_name is not None]
+        settled = facts.graph.code.awaited | facts.uses.run_by.keys()
+        reads = ReadByName(facts.symbols, facts.graph.code, settled) if methods else None
+        for name in methods:
+            site = None if reads is None else reads.place_of(name)
+            if site is not None and site.caller not in self.unseen.asking and site.caller not in facts.in_task:
+                blocked = Blocked(_at(facts, site), name, site.caller, "CV011", findings.BY_NAME)
+                self._record(blocked, ("by name", (_at(facts, site), functions[name].class_name)))
+
     def uncalled(self) -> tuple[str, ...]:
         """Return the converted functions that nothing in sight leads to."""
         graph = self.facts.graph
@@ -1991,7 +2043,8 @@ class _Outcome:
         return {
             blocked.holder
             for blocked, key in self.blocked.values()
-            if blocked.cause is None and key[0] not in {"lambda", "lost", "parameter", "registry", "table", "value"}
+            if blocked.cause is None
+            and key[0] not in {"by name", "lambda", "lost", "parameter", "registry", "table", "value"}
         }
 
     def _to_edit_before(self) -> set[str]:

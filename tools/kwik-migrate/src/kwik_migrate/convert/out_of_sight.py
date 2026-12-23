@@ -237,13 +237,14 @@ class OutOfSight:
         kwik what follows the function in the call.
         """
         is_lent = consumer_of(reference, self._symbols) in {EVENT_HANDLER, BRIDGED}
-        call = None if is_lent or reference.receiver in self._in_run_sync else reference.call
+        is_listening = reference.function in self._facts.listening and any(self._facts.references.receiving(reference))
+        call = None if is_lent or is_listening or reference.receiver in self._in_run_sync else reference.call
         while call is not None:
             if call in self._sites:
                 yield self._sites[call]
             call = self._code.receivers.get(call)
         yield from self._facts.references.tables.calls_of(reference.node)
-        for function, parameter in self._facts.references.receiving(reference):
+        for function, parameter in () if is_listening else self._facts.references.receiving(reference):
             yield from (self._sites[call] for call in calls_of(function, parameter) if call in self._sites)
 
     def _calls_from_registry(self, function: str) -> Iterator[Site[libcst.Call]]:
@@ -334,7 +335,7 @@ class OutOfSight:
             func = site.node.func
             if site.node in settled or not isinstance(func, libcst.Name) or not self._is_callable(func, site.scope):
                 continue
-            if site.caller in self._asking or not self._runs_async(site.owner) or not self.gives_async(site):
+            if site.caller in self.asking or not self._runs_async(site.owner) or not self.gives_async(site):
                 continue
             if {thing.kind for thing in self._reader.read(func, site.scope)} - {"function", "class"}:
                 _, [binding, *_] = self._symbols.possible_bindings(func.value, site.scope)
@@ -367,7 +368,7 @@ class OutOfSight:
         return False
 
     @cached_property
-    def _asking(self) -> set[str]:
+    def asking(self) -> set[str]:
         """The functions that ask whether something is a coroutine, or a function that gives one."""
         return {
             site.caller

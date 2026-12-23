@@ -18,7 +18,7 @@ FAMILIES: tuple[Family, ...] = get_args(Family)
 
 @dataclass(frozen=True)
 class CodeSpec:
-    """What a report code means; ``unit`` says what one entry stands for."""
+    """What a report code means; ``unit`` says what one entry stands for. A rule may make a ``review`` an ``edit``."""
 
     severity: Severity
     family: Family
@@ -40,7 +40,12 @@ CODES: dict[str, CodeSpec] = {
     "CV020": CodeSpec(
         "edit", "conversion", "per function", "reached from an async root and a keep-sync root; split by hand"
     ),
-    "CV021": CodeSpec("review", "conversion", "per function", "kept sync and uses `Session`"),
+    "CV021": CodeSpec(
+        "review",
+        "conversion",
+        "per function",
+        "kept sync and uses `Session`; an edit when code gives it an async one, or may do so",
+    ),
     "CV022": CodeSpec(
         "edit",
         "conversion",

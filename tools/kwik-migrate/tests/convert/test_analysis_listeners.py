@@ -5,10 +5,14 @@ from pathlib import Path
 
 import pytest
 from kwik_migrate.convert.analysis import Analysis
+from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.findings import OF_HANDLER
+from kwik_migrate.convert.manifest import Manifest
+from kwik_migrate.convert.pipeline import convert
+from kwik_migrate.report import Entry
 
 from .conftest import analyse_, check_invariants, project
-from .snippets import HEADER, ROUTE, assert_nothing_left, blocked, copy_converted, source_analysis, text_at
+from .snippets import HEADER, KWIK, ROUTE, assert_nothing_left, blocked, copy_converted, source_analysis, text_at
 
 IMPORTS = (
     "from sqlalchemy import Engine\nfrom sqlalchemy.event import listen, listens_for\nengine = create_engine(1)\n"
@@ -561,3 +565,55 @@ def test_a_handler_that_follows_the_finding_for_a_coroutine(tmp_path: Path) -> N
 def test_a_handler_with_a_sync_session(tmp_path: Path, source: str) -> None:
     """The one that SQLAlchemy gives it, or one that stays sync."""
     assert blocked(source_analysis(tmp_path, source)) == []
+
+
+# -- handlers that a function of the project gives to ``event.listen`` ------------------------------------------
+
+ADDS = (
+    "def add(target, fn):\n    event.listen(target, '{}', fn)\n"
+    "def on(fn):\n    event.listen(Session, '{}', fn)\n    return fn\n"
+)
+HANDLES = f"def handle(s, *_):\n    {KWIK}\n"
+
+
+def entries_of(tmp_path: Path, source: str) -> list[Entry]:
+    """Return all entries of the conversion of a module ``app.m``, whose analysis has been checked."""
+    source_analysis(tmp_path, source)
+    return convert(tmp_path, Config.load(tmp_path), Manifest.load()).entries
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"@on\n{HANDLES}",
+        f"{HANDLES}add(Session, handle)\n",
+        f"{HANDLES}add(Session, partial(handle, x=1))\n",
+        f"{HANDLES}def go(session: Session):\n    session.flush()\n    add(session, handle)\n{ROUTE}go(session)\n",
+    ],
+)
+def test_a_handler_behind_a_function_of_the_project(tmp_path: Path, source: str) -> None:
+    """SQLAlchemy calls it without awaiting it, so it stays sync, and what it cannot await has the entry."""
+    [entry] = entries_of(tmp_path, f"{ADDS.replace('{}', 'before_flush')}{source}")
+    assert (entry.code, "it is an event handler of SQLAlchemy" in entry.message) == ("CV030", True)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"{HANDLES}{ROUTE}add(session, handle)\n    session.flush()\n",
+        (
+            f"{ROUTE}session.flush()\n    def here(fn):\n        event.listen(session, 'after_commit', fn)\n"
+            f"    @here\n    def handle(s):\n        {KWIK}\n"
+        ),
+    ],
+)
+def test_a_listener_of_a_commit_behind_a_function_of_the_project(tmp_path: Path, source: str) -> None:
+    """What takes the place of the listener takes a coroutine function too, so nothing is said of the handler."""
+    entries = entries_of(tmp_path, f"{ADDS.replace('{}', 'after_commit')}{source}")
+    assert [entry.code for entry in entries] == ["CV072"]
+
+
+def test_a_handler_that_uses_the_session_of_the_event(tmp_path: Path) -> None:
+    """It gets the sync one, and is right."""
+    source = f"def handle(s: Session, *_):\n    s.scalar(1)\n{ROUTE}session.flush()\n    add(session, handle)\n"
+    assert entries_of(tmp_path, f"{ADDS.replace('{}', 'before_flush')}{source}") == []

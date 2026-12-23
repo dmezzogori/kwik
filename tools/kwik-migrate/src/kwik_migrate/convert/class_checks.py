@@ -1,14 +1,15 @@
 """
 The places that ask whether an object is of a sync class of SQLAlchemy, or say it with ``cast``.
 
-``isinstance(x, Session)``, ``type(x) is Session`` and ``case Session():`` ask it. Once ``x`` is async, the same code
-runs as before only when the class is the async one too. Not seen are ``x.__class__``, the parts of a tuple or list in
+``isinstance(x, Session)``, ``type(x) is Session`` and ``case Session():`` ask it, and so does
+``@save.register(Session)`` of what the first parameter of the function gets. Once ``x`` is async, the same code runs as
+before only when the class is the async one too. Not seen are ``x.__class__``, the parts of a tuple or list in
 ``match``, and classes in a variable of another module or in one that gets more than one value.
 """
 
 from __future__ import annotations
 
-from dataclasses import astuple
+from dataclasses import astuple, replace
 from typing import TYPE_CHECKING
 
 import libcst
@@ -26,8 +27,8 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.sites import Code, Site
     from kwik_migrate.convert.symbols import SymbolIndex
 
-Check = tuple["Site[libcst.CSTNode]", libcst.BaseExpression, list[libcst.BaseExpression]]
-"""Some code, the object it asks about, and the classes it asks for."""
+Check = tuple["Site[libcst.CSTNode]", libcst.BaseExpression | None, list[libcst.BaseExpression]]
+"""Some code, the object it asks about, None when nothing says what that is, and the classes it asks for."""
 SAME_CLASS = (libcst.Is, libcst.IsNot, libcst.Equal, libcst.NotEqual, libcst.In, libcst.NotIn)
 
 
@@ -72,7 +73,7 @@ def class_checks(
                 continue
             verdict = annotations.is_of(subject, cls, site.scope, site.caller)
             # What a lambda gets may have the name of an async object around it, and a variable may be used elsewhere.
-            is_certain = not code.is_bound(subject) and symbols.resolve(node, site.scope) == cls
+            is_certain = subject is not None and not code.is_bound(subject) and symbols.resolve(node, site.scope) == cls
             if verdict is None or (verdict and not is_certain):
                 open_[at(site, node)] = cls
             elif verdict:
@@ -87,6 +88,7 @@ def _checks(symbols: SymbolIndex, code: Code) -> Iterator[Check]:
                 symbols.resolve(func, site.scope) == "builtins.isinstance"
             ):
                 yield site, subject, [*classes_named(classes)]
+    yield from _registered(symbols, code)
     for site in code.comparisons:
         sides = [site.node.left, *(target.comparator for target in site.node.comparisons)]
         for left, target, right in zip(sides, site.node.comparisons, sides[1:], strict=False):
@@ -99,6 +101,23 @@ def _checks(symbols: SymbolIndex, code: Code) -> Iterator[Check]:
             for subject, cls in _in_pattern(case.pattern, site.node.subject):
                 found.setdefault(subject, []).append(cls)
             yield from ((site, subject, classes) for subject, classes in found.items())
+
+
+def _registered(symbols: SymbolIndex, code: Code) -> Iterator[Check]:
+    """Yield the classes of ``@save.register(...)``, which run the function for a first argument of theirs."""
+    for site, info in code.decorators:
+        match site.node, [one for one in info.parameters if one.name != info.scope.self_name]:
+            case (
+                libcst.Call(
+                    func=libcst.Attribute(value=dispatcher, attr=libcst.Name(value=names.REGISTER)),
+                    args=[libcst.Arg(value=classes)],
+                ),
+                [first, *_],
+            ):
+                found = symbols.functions_behind(dispatcher, site.scope)
+                if any(not names.DISPATCHERS.isdisjoint(one.decorators) for one in found):
+                    subject = None if first.annotation is None else libcst.Name(first.name)
+                    yield replace(site, scope=info.scope, owner=info), subject, [*classes_named(classes)]
 
 
 def _classes_of(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> list[str]:

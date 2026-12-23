@@ -185,13 +185,16 @@ class Annotations:
         value = self._variable(variable, scope, holder)
         return value is not None and self._all_async(value, annotation, scope, holder)
 
-    def is_of(self, subject: libcst.BaseExpression, cls: str, scope: Scope, holder: str) -> bool | None:
+    def is_of(self, subject: libcst.BaseExpression | None, cls: str, scope: Scope, holder: str) -> bool | None:
         """
         Tell whether an object in the code of ``holder`` is async in the place of one of the sync class ``cls``.
 
         None when that is not known, in code that runs in the event loop of a project with something async: also when
-        sync code calls it too, with an object of its own, or when it has to be written by hand.
+        sync code calls it too, with an object of its own, or when it has to be written by hand. Nor is it of an object
+        of which nothing says what it is, for which None stands.
         """
+        if subject is None:
+            return None if self._has_something_async else False
         origins, symbols = self._facts.symbols.origins, self._facts.symbols
         is_open = holder in self._shared or holder in self._running & self._reported or self._is_given_outside(holder)
         value = origins.value(subject, scope) if is_open else self._variable(subject, scope, holder)

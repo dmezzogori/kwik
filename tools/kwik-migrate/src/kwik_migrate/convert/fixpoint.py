@@ -21,6 +21,7 @@ from kwik_migrate.convert.contexts import (
     WRAPPER,
     consumer_of,
     find_excluded,
+    find_listening,
     find_sync_only,
     is_run_in_thread,
 )
@@ -113,9 +114,11 @@ class Facts:
         self.forced, self.missing, self.unfit = find_forced(
             symbols, manifest, self.families, given_to_kwik(symbols, manifest, self.stores, roots), self.test_modules
         )
+        self.listening = find_listening(symbols, graph, self.is_for_tests)
+        """The functions that one of the project gives to ``event.listen``, each with the calls of it."""
         self.sync_only = {
             name: reason
-            for name, reason in find_sync_only(symbols, roots, self.is_for_tests).items()
+            for name, reason in find_sync_only(symbols, roots, self.is_for_tests, self.listening).items()
             if name not in self.forced
         }
         self.excluded = find_excluded(symbols) - self.forced

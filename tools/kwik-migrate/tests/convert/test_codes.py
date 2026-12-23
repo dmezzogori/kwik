@@ -50,6 +50,11 @@ EXPECTED = {
 }
 
 
+def test_the_code_whose_entries_may_be_edits() -> None:
+    """Its severity here is that of most of them, and the summary says when it is another one."""
+    assert "an edit when" in CODES["CV021"].summary
+
+
 def test_every_code_has_severity_family_unit() -> None:
     """Each row of the table is complete."""
     for code, spec in CODES.items():

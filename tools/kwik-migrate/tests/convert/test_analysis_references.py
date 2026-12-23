@@ -1634,3 +1634,90 @@ def test_the_items_of_a_registry_that_is_annotated(tmp_path: Path, run: str) -> 
     [entry] = source_analysis(tmp_path, source.format("", run.format(""))).entries
     assert (entry.code, "`app.m.Reg.run` calls it from there without awaiting" in entry.message) == ("CV022", True)
     assert codes(source_analysis(tmp_path, source.format("async ", run.format("await ")))) == []
+
+
+# -- what the framework calls as well --------------------------------------------------------------------------
+
+IN_REGISTRY = "ALL = {}\ndef on(fn):\n    ALL['a'] = fn\n    return fn\n"
+PING = f"@router.get('/ping')\ndef ping():\n    return {KWIK}\n"
+CALLS_PING = "def f():\n    {}\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "code"),
+    [
+        (f"{IN_REGISTRY}@on\n{PING}{CALLS_PING.format("ALL['a']()")}", "CV011"),
+        (f"{IN_REGISTRY}{PING.replace('def ping', '@on\ndef ping')}{CALLS_PING.format("ALL['a']()")}", "CV011"),
+        (f"{PING}T = {{'a': ping}}\n{CALLS_PING.format("T['a']()")}", "CV022"),
+        (f"{PING}def call(fn):\n    fn()\n{CALLS_PING.format('call(ping)')}", "CV022"),
+    ],
+)
+def test_a_route_that_other_code_calls_too(tmp_path: Path, source: str, code: str) -> None:
+    """A call in sight that drops its coroutine has the entry of any function; what is not in sight has none."""
+    assert codes(source_analysis(tmp_path / "a", source)) == [code]
+    awaited = source.replace("def f", "async def f").replace("    ALL['a']()", "    await ALL['a']()")
+    awaited = awaited.replace("    T['a']()", "    await T['a']()").replace("    call(ping)", "    await call(ping)")
+    awaited = awaited.replace("def call(fn):\n    fn()", "async def call(fn):\n    await fn()")
+    assert codes(source_analysis(tmp_path / "b", awaited)) == []
+    alone = source.partition("def f()")[0].partition("def call")[0]
+    assert codes(source_analysis(tmp_path / "c", alone)) == []
+
+
+# -- methods that code finds by a name made when it runs --------------------------------------------------------
+
+JOB = f"class Job:\n    def on_a(self):\n        return {KWIK}\n    def on_b(self):\n        return {KWIK}\n"
+RUN = "    def run(self, kind):\n        "
+BASE = f"class Base:\n{RUN}return getattr(self, f'on_{{kind}}')()\n"
+MARKED = (
+    "def marks(fn):\n    fn.key = 'a'\n    return fn\n"
+    f"{JOB.replace('    def on_a', '    @marks\n    def on_a')}{RUN}for name in dir(self):\n            made(name)\n"
+)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"{JOB}{RUN}return getattr(self, f'on_{{kind}}')()\n",
+        f"{JOB}{RUN}go = getattr(self, 'on_' + kind, None)\n        go()\n",
+        f"{JOB}{RUN}getattr(self, kind)()\n",
+        f"{JOB}{RUN}made(getattr(self, f'on_{{kind}}'))\n",
+        f"{JOB}def run(kind):\n    getattr(Job(), f'on_{{kind}}')()\n",
+        f"{JOB}def run(job, kind):\n    getattr(job, f'on_{{kind}}')()\n",
+        f"{JOB}def run(kind):\n    getattr(Job, f'on_{{kind}}')(1)\n",
+        f"{BASE}{JOB.replace('Job:', 'Job(Base):')}",
+        MARKED,
+    ],
+)
+def test_methods_that_are_found_by_name(tmp_path: Path, source: str) -> None:
+    """There is one entry for each class, at the place that may find them, and none once they are in the setting."""
+    a = source_analysis(tmp_path / "a", source)
+    [entry] = a.entries
+    assert (entry.code, entry.severity) == ("CV011", "review")
+    assert entry.message.startswith("`app.m.Job.on_a` and `app.m.Job.on_b` become coroutines, and `app.m.")
+    assert "getattr(" in (line := entry.path.read_text().splitlines()[entry.line - 1]) or "dir(self)" in line
+    roots = '[tool.kwik-migrate]\nasync_roots = ["app.m.Job.on_a", "app.m.Job.on_b"]\n'
+    files = {"pyproject.toml": roots, "src/app/m.py": (tmp_path / "a/src/app/m.py").read_text()}
+    assert codes(analyse_(tmp_path / "b", project(tmp_path / "b", files))) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        JOB,  # they may have no use
+        f"{JOB}{RUN}return getattr(self, kind)\n",
+        f"{JOB}{RUN}return getattr(self, 'other')()\n",
+        f"{JOB}{RUN}return getattr(self, f'at_{{kind}}')()\n",
+        f"{JOB}def run(job, kind):\n    getattr(job, kind)()\n",
+        f"{JOB}class Other:\n{RUN}return getattr(self, f'on_{{kind}}')()\n",
+        f"{JOB}    async def run(self, kind):\n        return await getattr(self, f'on_{{kind}}')()\n",
+        f"{JOB}    async def run(self, kind):\n        go = getattr(self, f'on_{{kind}}')\n        return await go()\n",
+        (
+            f"import inspect\n{JOB}    async def run(self, kind):\n        x = getattr(self, f'on_{{kind}}')()\n"
+            "        return await x if inspect.isawaitable(x) else x\n"
+        ),
+    ],
+)
+def test_methods_that_nothing_finds_by_name(tmp_path: Path, source: str) -> None:
+    """Nothing is said of what nothing calls, nor where the coroutine is awaited."""
+    a = source_analysis(tmp_path, source)
+    assert ({"Job.on_a", "Job.on_b"} <= names(a), codes(a)) == (True, [])

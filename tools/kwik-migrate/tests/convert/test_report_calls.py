@@ -489,7 +489,7 @@ DECO = "def deco(fetch):\n    def inner(*a):\n        return fetch(*a)\n    retu
                 f"@router.get('/')\ndef fetch(key):\n    return {KWIK}\n"
                 "def go(fetch):\n    fetch(1)\ndef f():\n    go(fetch)\n"
             ),
-            ["fetch"],
+            [],
         ),
         (
             (
@@ -894,8 +894,10 @@ def test_object_of_two_classes_that_stay_sync(tmp_path: Path, source: str) -> No
 def test_function_that_is_passed(tmp_path: Path) -> None:
     """When it is known what a call runs, no other function of the name counts."""
     route = f"@router.get('/')\ndef fetch(key):\n    return {KWIK}\n"
-    [entry] = entries_of(tmp_path, f"{SHELF}{route}def go(fetch):\n    fetch(1)\ndef f():\n    go(fetch)\n")
-    assert "may be `app.m.fetch`, a coroutine" in entry.message
+    source = f"{SHELF}{route}def go(fetch):\n    fetch(1)\ndef f():\n    go(fetch)\n"
+    assert entries_of(tmp_path / "a", source) == []
+    [entry] = source_analysis(tmp_path / "b", source).entries
+    assert (entry.code, "`app.m.fetch` becomes a coroutine" in entry.message) == ("CV022", True)
 
 
 @pytest.mark.parametrize(
