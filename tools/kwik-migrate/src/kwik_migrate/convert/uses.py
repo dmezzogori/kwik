@@ -390,7 +390,8 @@ class _Finder:
             self.factories.setdefault(own, Factory(own, site, need.factory, needs))
 
     def _at(self, site: Site[libcst.CSTNode], node: libcst.CSTNode | None = None) -> CallSite:
-        span = self._symbols.span_of(site.module, node or site.node)
+        """Return where a site is, or a ``node`` of its module; the source does not have each call, but its anchor."""
+        span = self._symbols.span_of(site.module, node or site.anchor)
         return CallSite(site.module, *astuple(span))
 
     # -- around a call -----------------------------------------------------------------------------------------
