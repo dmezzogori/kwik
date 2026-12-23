@@ -67,6 +67,10 @@ WITH_LIFESPAN = (
     ". The `with` also ran the lifespan of the application: `kwik.testing.lifespan.LifespanTask(app)` does, with "
     "`await` of its `start()` before that block and of its `stop()` after it"
 )
+WITHOUT_RAISING = (
+    ". Where the test needs the response of an error, take `client.sibling(raise_server_exceptions=False)`, or give "
+    "that argument to `KwikClient`: else the client raises what the application does"
+)
 WITHOUT_SETTINGS = (
     "this client gets no settings to sign the tokens of a user with: in 1.x it could log in with a password then, and "
     "in 2.0 it raises at the first request"
@@ -212,14 +216,16 @@ class ClientUses:
             is_client = any(self._symbols.is_subclass(name, cls) for cls in names.TEST_CLIENTS)
             if not is_client or site.caller in self._clients.removed or site.node in sockets:
                 continue
+            raises = argument(site.node, 2, "raise_server_exceptions")
+            is_quiet = raises is not None and m.matches(raises, m.Name("False"))
             if (fixture := self.made_by_hand.get(site.caller)) is not None:
                 is_for_one = scope_of(fixture) == FUNCTION
                 message, fix = (IN_PLACE, TAKE_KWIKS) if is_for_one else (FOR_SEVERAL, TAKE_ONE_EACH)
-                yield Finding("CV061", site.node, message.format(site.caller), fix)
+                yield Finding("CV061", site.node, message.format(site.caller), fix + WITHOUT_RAISING * is_quiet)
             elif self._clients.is_for_tested_app(site.node, site.scope):
-                yield Finding("CV061", site.node, BY_HAND, OF_TESTED)
+                yield Finding("CV061", site.node, BY_HAND, OF_TESTED + WITHOUT_RAISING * is_quiet)
             else:
-                fix = OF_OTHER.format(WITH_LIFESPAN * (site.node in own.started))
+                fix = OF_OTHER.format(WITH_LIFESPAN * (site.node in own.started)) + WITHOUT_RAISING * is_quiet
                 if own.may_stay(site):
                     yield Finding("CV061", site.node, BY_HAND, f"{LEAVE_OWN}{fix}", "review")
                 else:

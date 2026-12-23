@@ -3200,6 +3200,27 @@ def test_a_client_beside_that_of_kwik(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("made", "is_named"),
+    [
+        ("TestClient(kwik_app.app, raise_server_exceptions=False)", True),
+        ("TestClient(client.app, 'http://a', False)", True),
+        ("TestClient(FastAPI(), raise_server_exceptions=False)", True),
+        ("TestClient(kwik_app.app, raise_server_exceptions=True)", False),
+        ("TestClient(FastAPI())", False),
+    ],
+)
+def test_a_client_that_gets_the_response_of_an_error(tmp_path: Path, made: str, *, is_named: bool) -> None:
+    """The client of 2.0 raises what the application does, unless it is told not to: the entry says how."""
+    source = (
+        "from fastapi import FastAPI\nfrom fastapi.testclient import TestClient\n"
+        f"def test_a(kwik_app, client, session):\n    assert {made}.get('/').status_code == 500\n"
+    )
+    [entry] = converted(tmp_path, test_a=source).entries
+    assert entry.code == "CV061"
+    assert ("`client.sibling(raise_server_exceptions=False)`" in (entry.fix or "")) == is_named
+
+
+@pytest.mark.parametrize(
     ("made", "read", "is_reported"),
     [
         ("crud_books.create(obj_in=1, context=admin_context)", "one.pages", True),
