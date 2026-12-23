@@ -100,8 +100,9 @@ Correct what the lists name, run the tests after each step, and commit. The two 
 queries and not in the model.
 
 **Duplicates.** In 2.0 the names of roles and of permissions are unique, and a user has a role only once, as a role has
-a permission. The [migration of the tables](#tables) fails where there are duplicates, which 1.18 could write when two
-requests came at the same time. This lists them:
+a permission. The [migration of the tables](#tables) fails where there are duplicates. 1.18 could write them: `create`
+and `update` of `crud_roles` and `crud_permissions`, and so `PUT /roles/{id}` and `PUT /permissions/{id}`, took a name
+that existed, and two requests at the same time could each write the same name or assignment. This lists them:
 
 ```sql
 SELECT 'permission' AS what, name, array_agg(id ORDER BY id) AS ids FROM permissions GROUP BY name HAVING count(*) > 1
@@ -115,8 +116,29 @@ SELECT 'permission of a role', role_id || ', ' || permission_id, array_agg(id OR
 FROM roles_permissions GROUP BY role_id, permission_id HAVING count(*) > 1;
 ```
 
-If there are any, run this in one transaction, or in a revision of Alembic with `op.execute("""...""")`. Nobody gains
-or loses a permission by it:
+If there are any, look for tables of your own that refer to these rows. The SQL that removes the duplicates deletes
+rows, and what that does to yours depends on the foreign key:
+
+```sql
+SELECT conrelid::regclass AS your_table, conname AS foreign_key, confrelid::regclass AS refers_to, CASE confdeltype
+    WHEN 'c' THEN 'CASCADE: your row is deleted too, without an error'
+    WHEN 'n' THEN 'SET NULL: your row loses the reference, without an error'
+    WHEN 'd' THEN 'SET DEFAULT: your row gets the default as its reference, without an error if there is such a row'
+    ELSE 'the DELETE fails, and nothing is changed'
+END AS on_delete
+FROM pg_constraint
+WHERE contype = 'f'
+AND confrelid IN ('permissions'::regclass, 'roles'::regclass, 'roles_permissions'::regclass, 'users_roles'::regclass)
+AND conrelid NOT IN ('roles_permissions'::regclass, 'users_roles'::regclass);
+```
+
+Move the rows of each table that it lists to the row that stays. For a table that refers to `permissions`, copy the
+first `UPDATE` of the SQL below, for one that refers to `roles` the `UPDATE` of `users_roles`. Put the name of your table
+and of its column into the copy, and place it right after the original. A reference to a row of `roles_permissions` or
+`users_roles` itself needs an `UPDATE` of your own before the `DELETE` on that table.
+
+Then run this in one transaction, or in a revision of Alembic with `op.execute("""...""")`. Nobody gains or loses a
+permission by it:
 
 ```sql
 LOCK TABLE permissions, roles, roles_permissions, users_roles IN SHARE ROW EXCLUSIVE MODE;
@@ -149,8 +171,7 @@ DELETE FROM roles USING merged_roles WHERE roles.id = merged_roles.id;
 
 Roles that the first query still lists have the same name, but not the same permissions or `is_active`: as one role they
 would give the users of one what only the other has. Give each a name of its own, or the same permissions, and run the
-second one again. If a table of your own refers to a role or a permission, move its rows first, as `users_roles` above:
-the `DELETE` fails otherwise.
+last one again. `has_roles` and `get_by_name` find a role only under its new name then.
 
 **A look ahead.** The conversion can be tried without changing a file, as often as you like:
 
@@ -559,9 +580,10 @@ the time of the database. Set the time zone to UTC, and convert the old values i
 
 ### The tables of kwik {#tables}
 
-Remove the [duplicates](#prepare) first. The migration can run while the application is still on 1.18. With 2.0
-installed `alembic revision --autogenerate` finds the same changes, but without the last argument, which reads the times
-that are stored as UTC:
+Remove the [duplicates](#prepare) first. The migration can run while the application is still on 1.18, but not in tests
+on 1.18 that run your migrations: `user_factory(admin=True)` makes a second role `admin` there, which the database then
+refuses. With 2.0 installed `alembic revision --autogenerate` finds the same changes, but without the last argument,
+which reads the times that are stored as UTC:
 
 ```python
 def upgrade() -> None:
@@ -580,7 +602,10 @@ def upgrade() -> None:
     )
 ```
 
-Keep the names: by them kwik knows a duplicate from other errors. `create` and `update` of `crud_roles` and
+If the time zone of your database is not UTC, write its name there, as in `'Europe/Rome'`: 1.18 stored the times in it.
+
+Keep the names: by them kwik knows a duplicate from other errors, and at start it logs a warning that names those that
+are missing. `create` and `update` of `crud_roles` and
 `crud_permissions` raise `DuplicatedEntityError` for a name that is taken, and the routes answer 409, also when two
 requests come at the same time. An assignment that exists already is no error, as before.
 
@@ -1100,7 +1125,7 @@ are worth a test each, one that expects the refusal.
 | `ArgumentError: AsyncEngine expected, got ...` | An async session is made with `get_bind()`. | [`self.db.bind`](#auth-stores) |
 | `TypeError: the application cannot start: these functions get an async database session, a kwik context or the auth session store and are not async def` | An endpoint or a dependency is still `def`. In tests, each one with `client` fails. | [Make it `async def`](#endpoints), also when it only passes on what it gets. |
 | `TypeError: seed_db must be a coroutine function (async def)` | `seed_db` is a `def`. | `async def seed_db(session, settings)`, with `await` on what it calls. |
-| `TypeError: auth_session_store must be a store whose methods are coroutine functions (async def)` | A method of the store is a `def`, or the class is passed and not an object. | [Auth session stores](#auth-stores) |
+| `TypeError: auth_session_store must be a store whose methods are coroutine functions (async def)` | A method of the store is a `def`, or it lacks one, such as `revoke_user`, or the class is passed and not an object. | [Auth session stores](#auth-stores) |
 | `TypeError: ... missing 1 required keyword-only argument: 'context'` | A method that takes `context=` now. | [CRUD](#crud) has the list. |
 | `TypeError: ... got an unexpected keyword argument 'context'` | Your replacement of a method of `crud_users` does not take it. | [The contract](#override-contract) |
 | `TypeError: Context needs an AsyncSession, not Session` | A task or script gives a sync session to a CRUD class. | [`AsyncRunner`](#tasks) |
