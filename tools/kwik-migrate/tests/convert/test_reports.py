@@ -1192,6 +1192,18 @@ MEETINGS = [
             f"def use(db):\n    with Unit(db):\n        made()\nT = {{'a': use}}\n{ROUTE}T['a'](session)\n"
         ),
     ),
+    # What an attribute without a type makes may be a context manager: then the ``with`` around it stays as it is.
+    *(
+        Meeting(
+            "CV010",
+            (
+                f"from contextlib import nullcontext\nclass Desk:\n    def __init__(self, make):\n"
+                f"        self.make = make\n    def go(self):\n        with self.make() as s:{at_with}\n"
+                f"            s.scalar(1){inside}\n{ROUTE}Desk(lambda: {held}).go()\n"
+            ),
+        )
+        for held, at_with, inside in (("session", "  # CV022", ""), ("nullcontext(session)", "", "  # CV022"))
+    ),
     # What a function reads of an object that is just made, beside what it does with a session without a type: each has
     # its own. When it has expired the object, that is what the entry is about.
     Meeting(

@@ -104,6 +104,7 @@ WAYS = {
         "a = A(HELD)", *with_("a.held"), before="@dataclass\nclass A:\n    held: AbstractContextManager\n"
     ),
     "a namespace": in_function("a = SimpleNamespace(held=HELD)", *with_("a.held")),
+    "a function in a namespace": in_function("a = SimpleNamespace(make=lambda: HELD)", *with_("a.make()")),
     "a helper": in_function(*with_("make(session)"), before=MAKE),
     "a cached helper": in_function(*with_("make(session)"), before=f"@cache\n{MAKE}"),
     "a helper in a table": in_function(*with_("MAKERS['a'](session)"), before=f"{MAKE}MAKERS = {{'a': make}}\n"),
