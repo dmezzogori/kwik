@@ -464,17 +464,23 @@ class Held:
         symbols, name = self._symbols, target.attr.value
         cls = symbols.type_of(target.value, at.scope)
         lost = frozenset({Fate("lost", target, at.scope)})
-        if cls not in symbols.classes:
+        if cls in symbols.classes:
+            return self._of_field(cls, name, at, path, lost)
+        reads = [
+            read.node
+            for read in self._reads.get(name, ())
+            if read.scope is at.scope and read.node.value.deep_equals(target.value)
+        ]
+
+        def compute() -> frozenset[Fate]:
             place = replace(at, body=self._body_of(at.scope))
-            same = [
-                self._around(read.node, place, path)
-                for read in self._reads.get(name, ())
-                if read.scope is at.scope and read.node.value.deep_equals(target.value)
-            ]
-            found = frozenset().union(*same)
+            found = frozenset().union(*(self._around(node, place, path) for node in reads))
             used = {fate for fate in found if at.is_manager and fate.kind == "needed" and not self.is_old(fate)}
             return found if {fate.kind for fate in found - used} == {"run"} else lost
-        return self._of_field(cls, name, at, path, lost)
+
+        # What is put back there, as in ``x.a = same(x.a)``, is asked about while this is: it says nothing more.
+        found = self._solver.solve(("attribute", *reads, path, at.is_manager), compute) if reads else lost
+        return lost if any(fate.kind == "lost" for fate in found) else found
 
     def _of_field(self, cls: str, name: str, at: _Place, path: Path, lost: frozenset[Fate]) -> frozenset[Fate]:
         """Return the same for an attribute of the objects of a class, or ``lost`` when that is not known."""
@@ -756,6 +762,14 @@ class Held:
         """Return what a loop over a container does with its items."""
         if _is_value(path):
             return frozenset()
+        # ``for x in [x]`` reads the ``x`` of the loop before too.
+        question = ("loop", source, at.body, at.scope, path, at.is_manager)
+        return self._solver.solve(question, lambda: self._in_loop(source, target, at, path))
+
+    def _in_loop(
+        self, source: libcst.BaseExpression, target: libcst.BaseAssignTargetExpression, at: _Place, path: Path
+    ) -> frozenset[Fate]:
+        """Return what the code of a loop, and what comes after it, does with each item."""
         found: list[frozenset[Fate]] = []
         after = source if isinstance(at.body.around[target], libcst.For) else None
         for name, inside in _unpacked(target, path[1:]):

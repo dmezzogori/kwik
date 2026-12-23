@@ -18,7 +18,7 @@ import random
 import re
 import sys
 import warnings
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
@@ -222,6 +222,14 @@ LAST_IN_ASYNC = (
     "j1 = asyncio.to_thread({s}.execute, 1)\n    t += await j1",
     "j2 = [asyncio.to_thread({s}.execute, 1)]\n    t += await j2[0]",
 )
+CIRCLES = (
+    "t += renamed(Box(), {s})",
+    "b4 = Box()\n    b4.value = {s}.execute(1)\n    b4.value = echo(b4.value)\n    t += b4.value",
+    "d1 = {{'k': {s}.execute(1)}}\n    d1['k'] = echo(d1['k'])\n    t += d1['k']",
+    "v1 = {s}.execute(1)\n    v1 = there(v1, 3)\n    t += v1",
+    "for v2 in [{s}.execute(1)]:\n        for v2 in [v2]:\n            t += v2",
+)
+"""These put a result back where it is from, so that what is done with it leads back to itself."""
 CALLS = (
     "t += {s}.execute(1)",
     "t += {f}({s})",
@@ -374,6 +382,17 @@ class Box:
 
 def echo(value):
     return value + 0
+
+def renamed(box, session: Session):
+    box.value = session.execute(1)
+    box.value = echo(box.value)
+    return box.value
+
+def there(value, n):
+    return back(value, n - 1) if n else value
+
+def back(value, n):
+    return there(value, n)
 
 def schedule(coro):
     return asyncio.create_task(coro).result() if coro is not None else 0
@@ -708,7 +727,7 @@ NAMES += ("copied", "Dual", "Record", "several", "pair", "held", "given", "savin
 NAMES += ("nested", "linked", "Unit")
 NAMES += ("Box", "atick", "echo", "schedule", "begun", "handed")
 NAMES += ("made_by", "made_of", "again", "retried", "engine_for", "Engines", "THINGS")
-NAMES += ("listened", "Audit", "asked", "on_change")
+NAMES += ("listened", "Audit", "asked", "on_change", "renamed", "there")
 
 
 def _indented(text: str) -> str:
@@ -805,8 +824,10 @@ def _varied(source: str, rng: random.Random) -> str:
     )
 
 
-def _extended(source: str, rng: random.Random) -> str:
-    """Return a module in which some functions, and all that are async, end with a statement of ``LAST``."""
+def _extended(
+    source: str, rng: random.Random, last: Sequence[str] = LAST, last_in_async: Sequence[str] = LAST_IN_ASYNC
+) -> str:
+    """Return a module in which some functions, and all that are async, end with a statement of these."""
     call = next(call for header, call in STYLES if header in source)
     lines: list[str] = []
     for line in source.splitlines():
@@ -817,7 +838,7 @@ def _extended(source: str, rng: random.Random) -> str:
             session = "self.session" if "(self)" in lines[start] and not has_own else "session"
             is_async = "async def" in lines[start]
             if is_async or rng.random() < SHARE:
-                code = _calling(rng.choice(LAST_IN_ASYNC if is_async else LAST).format(s=session), call)
+                code = _calling(rng.choice(last_in_async if is_async else last).format(s=session), call)
                 lines += [f"{indent}{one.removeprefix('    ')}" for one in code.splitlines()]
         lines.append(line)
     return "\n".join([*lines, ""])
@@ -872,6 +893,8 @@ def random_project(seed: int, *, with_values: bool = False) -> dict[str, str]:
     files = {name: _varied(source, rng) for name, source in files.items()}
     rng = random.Random(f"ends of {seed}")
     files = {name: _extended(source, rng) for name, source in files.items()}
+    rng = random.Random(f"circles of {seed}")
+    files = {name: _extended(source, rng, CIRCLES, CIRCLES) for name, source in files.items()}
     files["pyproject.toml"] = '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n'
     if with_values:
         rng = random.Random(f"values of {seed}")

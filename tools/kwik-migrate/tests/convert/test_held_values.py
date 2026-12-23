@@ -74,6 +74,13 @@ RIGHT = [
     ("", "c, x = await asyncio.gather(session.connection(), made())\n    await c.scalar(x)"),
     ("", "made.job = session.commit()\n    await made.job"),
     (
+        "def same(x):\n    return x\n",
+        (
+            "made.job = session.commit()\n    made.job = same(made.job)\n"
+            "    for made.job in [made.job]:\n        await made.job"
+        ),
+    ),
+    (
         f"{KEEPER}    async def go(self):\n        self.job = self.s.commit()\n        await self.job\n",
         "await Keeper(session).go()",
     ),
@@ -614,6 +621,41 @@ def test_a_method_that_python_calls_and_that_begins_a_transaction(tmp_path: Path
     _, project = convert_route(tmp_path, "with Unit(session):\n        pass", unit)
     assert "self.t = self.s.begin()\n" in project.files["src/app/m.py"]
     assert "CV032" not in project.codes
+
+
+# -- code that puts something back where it is from ------------------------------------------------------------
+
+SAME = (
+    "def same(x):\n    return x\ndef ping(x):\n    return pong(x)\ndef pong(x):\n    return ping(x)\n"
+    "class Own:\n    def __init__(self, a):\n        self.a = a\n"
+)
+PLACES = ["x", "o.a", "o.b.a", "made().a", "d['k']", "o.d['k']", "own.a", "own.d['k']"]
+"""A variable, attributes of what nothing says the class of, items, and an attribute of an object of the project."""
+AGAIN = [
+    "{0} = {0}",
+    "{0} = same({0})",
+    "{0} = ping({0})",
+    "{0} = {0} or same({0})",
+    "{0} = [{0}][0]",
+    "y = {0}\n    {0} = y",
+    "for {0} in [{0}]:\n        made({0})",
+    "for y in [{0}]:\n        y = same(y)\n        {0} = y",
+    "for y in [{0}]:\n        for y in [y]:\n            {0} = y",
+    "{0} = [{0} for {0} in [{0}]]",
+    "while o:\n        {0} = same({0})",
+]
+
+
+@pytest.mark.parametrize("place", PLACES)
+@pytest.mark.parametrize("again", AGAIN)
+def test_what_is_put_back_where_it_is_from(tmp_path: Path, place: str, again: str) -> None:
+    """What is done with it leads back to the same question, which has an end; it converts as without that."""
+    if again.startswith("{0} = [{0} for {0}") and place != "x":
+        again = "{0} = [y for y in [{0}]]"
+    body = f"own, d = Own(1), {{}}\n    {place} = session.scalar(1)\n    {again.format(place)}"
+    found, project = convert_route(tmp_path, body, SAME)
+    assert found == body.replace("session.scalar(1)", "await session.scalar(1)")
+    assert project.entries == []
 
 
 # -- calls that give something to await ------------------------------------------------------------------------
