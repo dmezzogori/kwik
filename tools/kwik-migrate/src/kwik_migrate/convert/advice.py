@@ -86,6 +86,8 @@ CONVERT = "make `{}` an `async def` function, and await the call there"
 CONVERT_WITH_CALLERS = "make `{0}` an `async def` function, await the call there, and await what calls `{0}`"
 WITH_TYPE = ", and write the type of its session, as in `db: AsyncSession`"
 """What to do as well when the function awaits a method of a session."""
+OF_THREAD_AROUND = "; `{}` has a thread call it, which only gives its coroutine back, so {}"
+"""What else to do when a decorator runs the function in a thread."""
 IN_LOOP = "call it in a loop of your own, and await each call"
 OF_GIVEN = {contexts.CALLBACK: IN_LOOP, contexts.RUN_SYNC: AWAIT_BEFORE_RUN_SYNC}
 """What to do about a coroutine that is given to what does not await it, by the reason."""
@@ -249,11 +251,13 @@ class Advice:
             # Awaiting it is not enough: it needs another session as well.
             return findings.fix_test(called.site.caller, self._symbols)
         how = self._how(called)
-        is_awaited = how in {AWAIT, self._convert(called.site)} and called.is_written
+        is_converted = how == self._convert(called.site)
+        is_awaited = (is_converted or how == AWAIT) and called.is_written
         # Code that stays sync is left as it is, also when it is ``async def``.
         shows = (is_awaited or self._is_replaced(called)) and called.site.caller not in self._facts.outside
-        if is_awaited and how != AWAIT and any(name.startswith("AsyncSession.") for name in found.targets):
-            how += WITH_TYPE
+        if is_converted:
+            is_untyped = is_awaited and any(name.startswith("AsyncSession.") for name in found.targets)
+            how += (WITH_TYPE if is_untyped else "") + self._of_thread_around(called.site)
         if found.is_known:
             # No annotation says more of ``self``, or of a function that is called by its own name.
             is_late = found.is_already and isinstance(called.func, libcst.Attribute) and not self._is_own(called)
@@ -301,6 +305,17 @@ class Advice:
             return None
         text = CONVERT if function in facts.roots.async_roots else CONVERT_WITH_CALLERS
         return text.format(site.owner.node.name.value)
+
+    def _of_thread_around(self, site: Site[libcst.CSTNode]) -> str:
+        """Return what else to do when a decorator of the function that becomes a coroutine calls it in a thread."""
+        owner = site.owner
+        wrapper = self._facts.uses.decorators.of(owner).in_thread_by if isinstance(owner, FunctionInfo) else None
+        if wrapper is None:
+            return ""
+        is_async = wrapper.node.asynchronous is not None
+        return OF_THREAD_AROUND.format(
+            wrapper.name, findings.AWAIT_OR_THREAD if is_async else findings.AWAIT_IN_WRAPPER
+        )
 
     def _in_function(self, site: Site[libcst.CSTNode]) -> str:
         """Return what to do in code that stays sync."""

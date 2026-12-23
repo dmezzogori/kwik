@@ -90,8 +90,10 @@ class Stack:
     """The sync variants that a decorator does not choose; one that is there twice may still choose it once."""
     unknown: list[Site[libcst.BaseExpression]] = field(default_factory=list)
     """The decorators of which it is not known what they give."""
-    in_thread: bool = False
-    """One of these gives a plain wrapper that has a thread call the function, so the coroutine is lost."""
+    in_thread_by: RawFunction | None = None
+    """The first wrapper that has a thread call the function, which only gives the coroutine back."""
+    below_thread: int | None = None
+    """How many of the ``wrappers`` are below a plain one that has a thread call the function; None without one."""
     kinds: frozenset[bool] = frozenset({True})
     """Whether what the decorators read so far give is a coroutine function; it may be both."""
     of_generator: bool = False
@@ -100,6 +102,11 @@ class Stack:
     """The plain wrapper that hides the coroutine function from the decorators above it."""
     asks: bool = False
     """One of them asks whether it gets a coroutine function: for a plain one, it may give another wrapper."""
+
+    @property
+    def in_thread(self) -> bool:
+        """Whether a plain wrapper has a thread call the function, so the coroutine is lost."""
+        return self.below_thread is not None
 
     @property
     def idle(self) -> set[str]:
@@ -386,10 +393,12 @@ class Decorators:
                 continue
             every, calls, does = self._calls_in(raw, one.name, stack)
             if not every:
-                stack.in_thread |= raw.node.asynchronous is None and gives_to_thread(raw, one.name, self._symbols)
+                self._note_thread(raw, one.name, stack)
                 return False  # what it gives is not of the function
             stack.wrappers.append(Around(raw, every))
             below = stack.plain if any(is_async.values()) and not kind else None
+            if IN_A_THREAD in does and not asks:  # one that asks may have the thread for sync functions only
+                stack.in_thread_by = stack.in_thread_by or raw
             if does:
                 stack.around.append(Around(raw, calls, doings=does, below=below))
             # A sync variant that was chosen because of the one below goes when that one does.
@@ -399,6 +408,12 @@ class Decorators:
         stack.running |= {one.wrapper for one in running if one.wrapper is not None}
         stack.kinds, stack.plain = frozenset(kinds), plain
         return True
+
+    def _note_thread(self, wrapper: RawFunction, function: str, stack: Stack) -> None:
+        """Keep a plain wrapper that has a thread call a function, when it is the first one."""
+        is_first = wrapper.node.asynchronous is None and not stack.in_thread
+        if is_first and gives_to_thread(wrapper, function, self._symbols):
+            stack.below_thread, stack.in_thread_by = len(stack.wrappers), stack.in_thread_by or wrapper
 
     def _calls_in(self, wrapper: RawFunction, function: str, stack: Stack) -> tuple[Calls, Calls, tuple[str, ...]]:
         """Return the calls of a function in its wrapper, those that have to change, and what is done around them."""

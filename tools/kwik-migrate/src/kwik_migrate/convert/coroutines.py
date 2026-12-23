@@ -89,6 +89,8 @@ TAKE_VALUES = frozenset(
     }
 )
 """Functions that make another value of what they are given."""
+AWAIT_METHOD = matchers.SimpleString("'__await__'") | matchers.SimpleString('"__await__"')
+NAMES_AWAIT = matchers.Call(args=[matchers.DoNotCare(), matchers.Arg(AWAIT_METHOD)])
 ASSERTS_TYPE = matchers.Attribute(attr=matchers.Name("assertIsInstance"))
 RAISES = matchers.Raise() | matchers.SimpleStatementLine([matchers.ZeroOrMore(), matchers.Raise()])
 """The last statement of a function that gives nothing back, when it has no ``return``."""
@@ -291,7 +293,7 @@ class _Fates:
                     if isinstance(func, libcst.Attribute) and func.attr.value in ADDING:
                         return "used" if self._keeps(func.value, parents) else "lost"
                     name = self._symbols.resolve(func, scope)
-                    if name in names.ASKS_FOR_AWAITABLE and isinstance(parents[call], libcst.Assert):
+                    if _asks_for_awaitable(call, name) and isinstance(parents[call], libcst.Assert):
                         return "used"  # this is all that a test wants to know of it
                     if name not in names.CONTAINERS:
                         return "lost"
@@ -482,12 +484,17 @@ def _asked(facts: Facts) -> set[libcst.BaseExpression]:
     symbols, found = facts.symbols, set[libcst.BaseExpression]()
     for site in facts.graph.code.calls:
         values, name = [arg.value for arg in site.node.args], symbols.resolve(site.node.func, site.scope)
-        if name in names.ASKS_FOR_AWAITABLE:
+        if _asks_for_awaitable(site.node, name):
             found |= {value for value in values if isinstance(value, libcst.Name | libcst.NamedExpr)}
         elif name == "builtins.isinstance" or matchers.matches(site.node.func, ASSERTS_TYPE):
             types = (symbols.resolve(one, site.scope) for value in values[1:2] for one in _each_of(value))
             found |= {*values[:1]} if any(one in names.AWAITABLES for one in types) else set()
     return found
+
+
+def _asks_for_awaitable(call: libcst.Call, name: str | None) -> bool:
+    """Tell whether a call of the function ``name`` asks if code can await what it is given."""
+    return name in names.ASKS_FOR_AWAITABLE or (name == "builtins.hasattr" and matchers.matches(call, NAMES_AWAIT))
 
 
 def _calls_by_callee(facts: Facts) -> dict[str, list[Place]]:
@@ -506,7 +513,10 @@ def _awaits_around(function: str, facts: Facts, fates: _Fates, *, or_awaited: bo
     ``while isawaitable(found)``. Under a decorator that asks for a coroutine function, another wrapper may run. So
     neither counts, and code that awaits twice may have an entry. Without ``or_awaited``, the question is about the
     coroutine of the function itself, and only a plain wrapper counts: a call of the function gives no coroutine then.
-    A thread that calls the function gives the coroutine back; that call is in no module.
+
+    A thread that calls the function gives the coroutine back; that call is in no module. What is around a wrapper with
+    a thread, or around an async one that does not await the coroutine, awaits the thread or that wrapper, and not what
+    it gives. A wrapper that awaits the thread and then what it gave has an entry too, although it is right.
     """
     info = facts.symbols.functions.get(function)
     stack = None if info is None else facts.uses.decorators.of(info)
@@ -516,11 +526,14 @@ def _awaits_around(function: str, facts: Facts, fates: _Fates, *, or_awaited: bo
     def is_used(call: libcst.Call, raw: RawFunction) -> bool:
         return call in facts.calls_at and fates.of(call, raw.scope.module, raw.scope.name) == "used"
 
-    return any(
-        around.calls and all(is_used(call, raw) for call in around.calls)
-        for around in stack.wrappers
-        if (raw := around.wrapper) is not None and (or_awaited or raw.node.asynchronous is None)
-    )
+    for around in stack.wrappers[: stack.below_thread]:  # from the function outwards
+        if (raw := around.wrapper) is None or (not or_awaited and raw.node.asynchronous is not None):
+            continue
+        if around.calls and all(is_used(call, raw) for call in around.calls):
+            return True
+        if raw.node.asynchronous is not None:
+            return False
+    return False
 
 
 def _is_awaited_by_kwik(function: str, facts: Facts) -> bool:

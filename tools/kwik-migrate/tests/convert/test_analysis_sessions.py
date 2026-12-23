@@ -1529,6 +1529,8 @@ GETS_ONE = {
         ("await job if inspect.isawaitable(job := x.store(session)) else None", ["CV022"]),
         ("job = run(x, session); await job if inspect.isawaitable(job) else None", ["CV022"]),
         ("await settle(x.store(session))", ["CV022"]),
+        ("job = x.store(session); await job if hasattr(job, '__await__') else None", ["CV022"]),
+        ("job = x.store(session); await job if hasattr(job, 'done') else None", []),
         ("job = x.store(session); one = made(); await job; await one if inspect.isawaitable(one) else None", []),
     ],
 )

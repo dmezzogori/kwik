@@ -1270,12 +1270,16 @@ def test_a_coroutine_that_code_hands_on(tmp_path: Path, use: str) -> None:
         ("assert isinstance(load(1), (Coroutine, Awaitable))", 0),
         ("self.assertIsInstance(load(1), (Coroutine, Awaitable))", 0),
         ("assert inspect.iscoroutine(load(1))", 0),
+        ("assert hasattr(load(1), '__await__')", 0),
+        ("x = load(1)\n    return self.later(x) if hasattr(x, '__await__') else x", 0),
         # This asks for something else, and that call is right.
         ("assert isinstance(load(1), dict)", 1),
         ("assert isinstance(load(1), (dict, list))", 1),
         ("self.assertIsInstance(load(1), (dict, list))", 1),
         ("assert not inspect.iscoroutine(load(1))", 1),
         ("if inspect.iscoroutine(load(1)):\n        made()", 1),
+        ("assert hasattr(load(1), 'name')", 1),
+        ("if hasattr(load(1), '__await__'):\n        made()", 1),
         ("with made((KeyError, ValueError)):\n        load()", 1),
         ("with made((TypeError, ValueError)):\n        load(1)", 1),
         ("with made(TypeError):\n        load(1)", 1),
@@ -1441,6 +1445,8 @@ IN_THREADS = tuple(
         "asyncio.get_running_loop().run_in_executor(None, fn, *args)",
     )
 )
+GIVES_THREAD = tuple(one.replace("async def", "def").replace("await ", "") for one in IN_THREADS[:2])
+"""Plain wrappers that give back what awaits the thread."""
 
 
 @pytest.mark.parametrize("function", ["httpx", "kwik"])
@@ -1514,6 +1520,78 @@ def test_a_decorator_that_awaits_the_function_and_not_what_it_gives(
     [entry] = entries_of(tmp_path, f"{before}{fetch}{after}")
     assert (entry.code, entry.severity) == ("CV010", "edit")
     assert line_of(entry).endswith(("fetch(code)", "fetch(1)"))
+
+
+@pytest.mark.parametrize("inner", [*IN_THREADS, *GIVES_THREAD])
+@pytest.mark.parametrize("outer", [AWAITS_IT, RETRIES, f"import inspect\n{ASKS}"])
+@pytest.mark.parametrize(
+    ("function", "after"),
+    [
+        ("httpx", "@router.get('/')\n@outer\n@deco\ndef price(code):\n    return fetch(code)\n"),
+        ("kwik", f"@outer\n@deco\n{BETWEEN}{IN_ROUTE.format('await price(code)').replace('def', 'async def')}"),
+    ],
+)
+def test_a_decorator_that_awaits_above_one_with_a_thread(
+    tmp_path: Path, function: str, inner: str, outer: str, after: str
+) -> None:
+    """The outer one awaits the coroutine of the wrapper below it, and gets the one that the thread gave."""
+    fetch = CORRECTED.get(function, f"async def fetch(code):\n    return {AWAITS}\n")
+    [entry] = entries_of(tmp_path, f"{inner}{outer.replace('deco', 'outer')}{fetch}{after}")
+    assert (entry.code, entry.severity, line_of(entry)) == ("CV010", "edit", "return fetch(code)")
+
+
+THREAD_IF_SYNC = (
+    "import inspect\ndef deco(fn):\n    async def awaits(*args):\n        return await fn(*args)\n"
+    "    async def threads(*args):\n        return await asyncio.to_thread(fn, *args)\n"
+    "    return awaits if inspect.iscoroutinefunction(fn) else threads\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("before", "above", "of_decorator"),
+    [
+        (IN_THREADS[0], "@deco\n", findings.AWAIT_OR_THREAD),
+        (f"{IN_THREADS[0]}{AWAITS_IT.replace('deco', 'outer')}", "@outer\n@deco\n", findings.AWAIT_OR_THREAD),
+        (GIVES_THREAD[0], "@deco\n", findings.AWAIT_IN_WRAPPER),
+        (GIVES_BACK, "@deco\n", None),
+        (THREAD_IF_SYNC, "@deco\n", None),
+    ],
+)
+def test_what_to_do_with_a_function_that_a_decorator_runs_in_a_thread(
+    tmp_path: Path, before: str, above: str, of_decorator: str | None
+) -> None:
+    """A thread would only give the coroutine of the function back, so its decorator has to change as well."""
+    source = f"{before}{CORRECTED['httpx']}@router.get('/')\n{above}def price(code):\n    return fetch(code)\n"
+    [entry] = entries_of(tmp_path, source)
+    text = "make `price` an `async def` function, and await the call there"
+    wrapper = "`app.m.deco.<locals>.wrapper` has a thread call it, which only gives its coroutine back, so "
+    assert entry.fix == text + (f"; {wrapper}{of_decorator}" if of_decorator else "")
+
+
+def test_an_untyped_session_below_a_decorator_with_a_thread(tmp_path: Path) -> None:
+    """The type belongs to the function, and is said before what its decorator needs."""
+    source = f"{IN_THREADS[0]}@router.get('/')\n@deco\ndef price(code, db=None):\n    return db.scalar(1)\n"
+    [entry] = entries_of(tmp_path, source)
+    text = "await the call there, and write the type of its session, as in `db: AsyncSession`; `app.m.deco.<locals>."
+    assert text in (entry.fix or "")
+
+
+@pytest.mark.parametrize("function", ["httpx", "kwik"])
+@pytest.mark.parametrize(
+    ("inner", "outer"),
+    [
+        *((GIVES_BACK, AWAITS_IT), (AWAITS_IT, AWAITS_IT), (AWAITS_IT, GIVES_BACK), (AWAITS_IT, RUNS)),
+        (RUNS, IN_THREADS[0]),
+        (RUNS, GIVES_THREAD[0]),
+    ],
+)
+def test_two_decorators_of_which_one_awaits_what_a_function_gives(
+    tmp_path: Path, function: str, inner: str, outer: str
+) -> None:
+    """The nearest one that is async does, or a plain one leaves it to the next."""
+    fetch = CORRECTED.get(function, f"async def fetch(code):\n    return {AWAITS}\n")
+    route = "@router.get('/')\n@outer\n@deco\ndef price(code):\n    return fetch(code)\n"
+    assert entries_of(tmp_path, f"{inner}{outer.replace('deco', 'outer')}{fetch}{route}") == []
 
 
 @pytest.mark.parametrize("function", ["httpx", "kwik"])
