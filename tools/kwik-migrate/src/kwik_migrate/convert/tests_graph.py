@@ -1187,7 +1187,9 @@ class FixtureRewrites(Hook):
                 and all(one.kind == "function" and one.name in analysis.to_async for one in things)
             ):
                 found = m.findall(annotation, m.Subscript(slice=[m.AtLeastN(n=2)]))
-                self._types |= {one for one in found if symbols.resolve(one.value, raw.outer) in names.CALLABLES}
+                types = [one for one in found if symbols.resolve(one.value, raw.outer) in names.CALLABLES]
+                # A function that it takes as a parameter is another one.
+                self._types |= {*types} - {inner for one in types for inner in m.findall(one.slice[0], m.Subscript())}
 
     def leave_Subscript(self, original: libcst.Subscript, updated: libcst.Subscript) -> libcst.Subscript:
         """Write ``Callable[..., Awaitable[Book]]``: a call of the function has to be awaited."""

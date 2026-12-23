@@ -82,8 +82,8 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
      so that they are converted. The rest, such as the `await` where the table is used, is for step 4.
      Before you add a function to `async_roots`, note the place that its `CV011` or `CV022` names: the setting says that
      code which the tool cannot see awaits the function, and this can take the entry away. It stays where a call in
-     sight drops the coroutine, or may do so, as `args.run(args)` in a command line. The noted places are for step 4
-     too.
+     sight drops the coroutine, or may do so, as `args.run(args)` in a command line, but not when a helper of the
+     project registers the function, as in `command(commands, "count", count)`. The noted places are for step 4 too.
      Steps that `|` puts together, as in `intake = Pipeline(load) | store`, are such a table too. Where `__or__` makes a
      new object, the tool does not see that the pipeline calls those after the first: they have no entry, or a `CV021`
      which says that nothing in sight runs them in the event loop. Look for them yourself, add them to `async_roots`,
@@ -321,6 +321,10 @@ A dependency or a route that gets the session of the request, or a context, beco
 it on, since kwik 2.0 names each plain one in a warning when the application starts. When other code of the project uses
 such a function too, a decorator that the tool does not know changes it, or it works on a second database with a sync
 engine, it stays as it is, and has a `CV021`.
+
+A function that becomes `async def` loses the thread that FastAPI gave it: a call in it that blocks then stops all
+requests. The report names such calls of the libraries that the tool knows (`CV070`). Before the conversion, name others
+that block, such as the client of a file storage, in `blocking_modules` of [the settings](#settings).
 
 A project of 200 files takes about a minute, more on a busy machine, and nothing is printed before the end.
 

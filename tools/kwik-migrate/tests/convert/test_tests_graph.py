@@ -288,6 +288,7 @@ def test_a_function_that_a_fixture_gives(
         ("Callable[..., Book]", "Callable[..., Awaitable[Book]]"),
         ("Callable[[str], Book | None]", "Callable[[str], Awaitable[Book | None]]"),
         ("collections.abc.Callable[..., Book]", "collections.abc.Callable[..., Awaitable[Book]]"),
+        ("Callable[[Callable[..., str]], Book]", "Callable[[Callable[..., str]], Awaitable[Book]]"),
         ("Callable", "Callable"),
         ("Any", "Any"),
     ],
