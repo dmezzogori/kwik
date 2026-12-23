@@ -57,24 +57,6 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
 
         return await self._reload(db_obj, context)
 
-    async def create_if_not_exist(
-        self,
-        *,
-        obj_in: UserRegistration,
-        context: MaybeUserCtx,
-        filters: dict[str, str],
-        raise_on_error: bool = False,  # noqa: ARG002
-    ) -> User:
-        """Create user if it doesn't exist based on filters, otherwise return existing user."""
-        stmt = select(User)
-        for key, value in filters.items():
-            stmt = stmt.where(getattr(User, key) == value)
-
-        obj_db = (await context.session.execute(stmt)).scalar_one_or_none()
-        if obj_db is None:
-            obj_db = await self.create(obj_in=obj_in, context=context)
-        return obj_db
-
     async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
         """
         Authenticate a user with email and password.

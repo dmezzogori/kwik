@@ -10,7 +10,13 @@ from sqlalchemy.exc import IntegrityError
 from kwik.core.enum import Permissions
 from kwik.crud import NoUserCtx, crud_users
 from kwik.crud import users as users_module
-from kwik.exceptions import AuthenticationFailedError, EntityNotFoundError, InactiveUserError, UserNotFoundError
+from kwik.exceptions import (
+    AuthenticationFailedError,
+    DuplicatedEntityError,
+    EntityNotFoundError,
+    InactiveUserError,
+    UserNotFoundError,
+)
 from kwik.models import RolePermission, UserRole
 from kwik.schemas import RoleProfile, UserPasswordChange, UserProfileUpdate, UserRegistration
 
@@ -370,6 +376,19 @@ class TestUserCRUD:
         assert created_user.name == "New"
         assert created_user.email == "new@example.com"
         assert created_user.id is not None
+
+    async def test_create_if_not_exist_can_refuse_an_existing_user(
+        self, no_user_context: NoUserCtx, regular_user: User
+    ) -> None:
+        """With `raise_on_error`, as for every other model."""
+        user_data = UserRegistration(
+            name="Existing", surname="User", email=regular_user.email, password="testpassword123", is_active=True
+        )
+
+        with pytest.raises(DuplicatedEntityError):
+            await crud_users.create_if_not_exist(
+                filters={"email": regular_user.email}, obj_in=user_data, context=no_user_context, raise_on_error=True
+            )
 
     async def test_create_if_not_exist_returns_existing_user(
         self, no_user_context: NoUserCtx, user_factory: UserFactory
