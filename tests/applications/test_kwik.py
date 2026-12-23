@@ -73,7 +73,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from fastapi import Request
-    from sqlalchemy.engine import URL, Engine
+    from sqlalchemy.engine import URL, Connection, Engine
 
     from kwik.auth import AuthSessionStore
     from kwik.models import User
@@ -895,7 +895,7 @@ class TestDatabaseTimeZoneCheck:
         monkeypatch.setattr("kwik.applications._time_zone.TIME_ZONE_CHECK_TIMEOUT_SECONDS", SHORT_BOUND_SECONDS)
         monkeypatch.setattr(
             "kwik.applications._time_zone._read_database_time_zone",
-            lambda _engine: time.sleep(SLOW_CHECK_SECONDS),
+            lambda _connection: time.sleep(SLOW_CHECK_SECONDS),
         )
         started = time.monotonic()
 
@@ -912,7 +912,7 @@ class TestDatabaseTimeZoneCheck:
         threads: list[int] = []
         loop_thread = threading.get_ident()
 
-        def recording_read(_engine: AsyncEngine) -> str:
+        def recording_read(_connection: Connection) -> str:
             threads.append(threading.get_ident())
             return "UTC"
 
@@ -965,7 +965,7 @@ class TestDatabaseTimeZoneCheck:
     ) -> None:
         """Whatever the check raises, including an error with an empty message, it is logged at debug and ignored."""
 
-        def failing_read(_engine: AsyncEngine) -> str:
+        def failing_read(_connection: Connection) -> str:
             raise error
 
         monkeypatch.setattr("kwik.applications._time_zone._read_database_time_zone", failing_read)
@@ -1125,7 +1125,7 @@ class TestLifespanEngine:
         checking = asyncio.Event()
         release = threading.Event()
 
-        def blocked_read(_engine: AsyncEngine) -> str:
+        def blocked_read(_connection: Connection) -> str:
             loop.call_soon_threadsafe(checking.set)
             release.wait()
             return "UTC"

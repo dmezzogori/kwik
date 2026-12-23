@@ -15,7 +15,7 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from kwik._callables import describe_callable, is_coroutine_callable, is_sync_function
 from kwik._removed_names import MIGRATION_GUIDE
-from kwik.applications._time_zone import _warn_if_database_time_zone_is_not_utc
+from kwik.applications._time_zone import _check_database
 from kwik.auth.store import _check_store, _check_store_factory
 from kwik.core.password_policy import configure_password_policy
 from kwik.database import (
@@ -186,7 +186,7 @@ def _make_lifespan(
             warn_if_pool_exceeds_connections(settings)
             app.state.SessionLocal = create_async_session_factory(engine)
             app.state.settings = settings
-            await _warn_if_database_time_zone_is_not_utc(engine)
+            await _check_database(engine)
 
             if seed_db is not None:
                 async with async_session_scope(session=app.state.SessionLocal(), commit=True) as session:

@@ -177,11 +177,13 @@ hand.
 4. **Convert again**, into other files (`second.txt`, `second.diff`): the second report does not repeat everything that
    the first one asks you to look at. The second run finds the calls of the functions that you made `async def` by hand.
    Repeat this until each entry that is left is right as it is.
-5. **Run the tests.** Look up what fails under [When something fails](#errors), and in the `review` entries of the
+5. **[Migrate the tables](#tables)** of kwik in each database, before 2.0 starts on it. Tests that run your migrations
+   need it too.
+6. **Run the tests.** Look up what fails under [When something fails](#errors), and in the `review` entries of the
    first report.
-6. **Start the application.** It does not start while a [`def` endpoint or dependency](#endpoints) still gets the
-   session, a context or the auth session store from kwik, and the error names each of them. Run each task and each
-   script once.
+7. **Start the application.** It does not start while a [`def` endpoint or dependency](#endpoints) still gets the
+   session, a context or the auth session store from kwik, and the error names each of them. It logs a warning when
+   the tables are not migrated. Run each task and each script once.
 
 A report without an `edit` is where the tests begin. It does not say that the application works. Few edits together
 with few conversions mean that the tool found little of the application: see the settings `async_roots` and `stores`.
@@ -1090,6 +1092,7 @@ are worth a test each, one that expects the refusal.
 | `InvalidRequestError: 'User.roles' is not available due to lazy='raise'` | A relationship with `lazy="raise"` is read and not loaded. | [Load it](#relationships) with the query or with `await session.refresh(user, ["roles"])`. |
 | 400 with `Invalid filter field` or `Invalid sort field` | The CRUD class does not allow the field. Without `list_allowed_fields` it allows none. | [Name the fields](#crud), or use `ALL_FIELDS`. |
 | `could not create unique index "ix_roles_name"` or another one, when the migration runs | The table has duplicates. | [Remove them](#prepare). |
+| `there is no unique or exclusion constraint matching the ON CONFLICT specification` when the application starts, or `The tables of kwik lack the unique indexes or constraints ...` in its log | The database still has the tables of 1.18. | [Migrate them](#tables). |
 | `DuplicatedEntityError` from a factory, a scenario or `crud_roles.create` in a test | The name exists already, as `admin` does from `admin_user` on. | [Give another name](#tests-client). |
 | `ResponseValidationError` with `get_attribute_error` and the name of a field | The response model reads a relationship that is not loaded. | Name it in `select_options`, or in the options of the query. |
 | 400 with "Invalid request", and `ValidationError in GET ...` as a warning in the log | `model_validate` in your endpoint reads a relationship that is not loaded. Its error is a `ValueError`, which kwik answers with a 400. | Name it in `select_options`, or in the options of the query. |
