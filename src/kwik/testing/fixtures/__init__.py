@@ -3,8 +3,8 @@ Pytest fixtures for testing kwik applications.
 
 Load the package as a plugin, `pytest_plugins = ("kwik.testing.fixtures",)`, and set `asyncio_mode = "auto"` and
 `asyncio_default_fixture_loop_scope = "session"` in the pytest configuration; a run without them, or with
-`-p no:warnings`, is refused. The plugin's hooks, the bcrypt memo fixtures, the engine registry and the registry of
-lifespans are part of the plugin but not of the public names.
+`-p no:warnings` or `-p no:unraisableexception`, is refused. The plugin's hooks, the bcrypt memo fixtures, the engine
+registry and the registry of lifespans are part of the plugin but not of the public names.
 
 An application overrides a fixture by defining one with the same name, in a conftest or in a test module. `postgres`,
 `settings`, `engine` and `kwik_schema` are overridden in the root conftest only: a worker has one database, and with an

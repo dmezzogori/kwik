@@ -557,6 +557,8 @@ async def read_label(shelf_id: int, context: UserContext) -> str:
 - These calls block: HTTP clients such as `requests`, clients of file storages and mail servers, sync database engines,
   `time.sleep`, reading and writing large files, and long computations.
 - The function must not use the session or its objects. Give it plain values.
+- The request keeps its database connection meanwhile, unless it commits before: see
+  [What the size limits](database.md#pool-size).
 - `get_password_hash`, `verify_password` and `burn_password_check` of `kwik.security` block. Their coroutines are
   `hash_password`, `check_password` and `burn_password_check_async`.
 
