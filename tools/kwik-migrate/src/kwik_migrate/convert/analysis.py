@@ -1154,18 +1154,20 @@ class _Outcome:
         """
         Return the parameters of a function that kwik may give a session.
 
-        That is the first one that is not filled where the function is named: a ``partial`` there fills others. Which
-        of these places kwik has is not asked.
+        That is the first one that is not filled where kwik is given the function: a ``partial`` there fills others.
+        When no such place is in sight, each one that names the function counts.
         """
         symbols, own = self.facts.symbols, [one.name for one in info.parameters if one.kind.startswith("positional")]
-        filled = set()
+        filled: dict[bool, set[int]] = {True: set(), False: set()}
         for reference in self.facts.graph.references:
             if reference.function == info.name:
                 call, scope = reference.call, symbols.scope_named(reference.holder, reference.module)
                 is_partial = call is not None and symbols.resolve(call.func, scope) == names.PARTIAL
-                filled.add(sum(arg.keyword is None for arg in call.args) - 1 if call is not None and is_partial else 0)
+                count = sum(arg.keyword is None for arg in call.args) - 1 if call is not None and is_partial else 0
+                options = [arg.keyword.value for arg in getattr(reference.receiver, "args", ()) if arg.keyword]
+                filled["seed_db" in options].add(count)
         first = int(info.scope.self_name is not None)
-        return [name for place in sorted(filled or {0}) for name in own[first + place :][:1]]
+        return [name for place in sorted(filled[True] or filled[False] or {0}) for name in own[first + place :][:1]]
 
     def place_untyped(self) -> None:
         """Record what functions await on an async object that only the calls of async code show them to have."""

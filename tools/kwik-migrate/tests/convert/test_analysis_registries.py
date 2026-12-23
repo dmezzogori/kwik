@@ -24,7 +24,7 @@ HELD = {
         "class Bus(<base>):\n    items: dict\n    def __init__(self): self.items = <new>\n",
         "",
     ),
-    "in a field": ("@dataclass\nclass Bus(<base>):\n    items: dict = field(default_factory=<type>)\n", ""),
+    "in a field": ("@dataclass\nclass Bus(<base>):\n    items: dict = field(default_factory=lambda: <new>)\n", ""),
     "in a base": ("class Has:\n    items = <new>\nclass Bus(Has, <base>):\n    name = 1\n", ""),
     "in the constructor of a base": (
         "class Has:\n    def __init__(self): self.items = <new>\nclass Bus(Has, <base>):\n    name = 1\n",
@@ -44,18 +44,23 @@ HELD = {
 }
 """A class with a table that is its attribute ``items``, and the name by which it is filled when that is another one."""
 FILLED = {
-    "by an item": ("{}", "dict", "<t>['a'] = fn", "<await><t>['a']()"),
-    "by setdefault": ("{}", "dict", "<t>.setdefault('a', fn)", "<await><t>.get('a')()"),
-    "by update": ("{}", "dict", "<t>.update(a=fn)", "for x in <t>.values(): <await>x()"),
-    "by append": ("[]", "list", "<t>.append(fn)", "for x in <t>: <await>x()"),
-    "by extend": ("[]", "list", "<t>.extend([fn])", "x = <t>[0]; <await>x()"),
-    "by a row": ("{}", "dict", "<t>.setdefault('a', []).append(fn)", "[<await>x() for x in <t>['a']]"),
-    "by a pair": ("[]", "list", "<t>.append(('a', fn))", "for _, x in <t>: <await>x()"),
-    "under another name": ("{}", "dict", "x = <t>; x['a'] = fn", "x = <t>; <await>x['a']()"),
-    "by an object": ("{}", "dict", "<t>['a'] = Spec(fn)", "<await><t>['a'].run()"),
-    "by a row of objects": ("[]", "list", "<t>.append(Spec(run=partial(fn)))", "for x in <t>: <await>x.run()"),
+    "by an item": ("{}", "{'a': load}", "<t>['a'] = fn", "<await><t>['a']()"),
+    "by setdefault": ("{}", "{'a': load}", "<t>.setdefault('a', fn)", "<await><t>.get('a')()"),
+    "by update": ("{}", "{'a': load}", "<t>.update(a=fn)", "for x in <t>.values(): <await>x()"),
+    "by append": ("[]", "[load]", "<t>.append(fn)", "for x in <t>: <await>x()"),
+    "by extend": ("[]", "[load]", "<t>.extend([fn])", "x = <t>[0]; <await>x()"),
+    "by a row": ("{}", "{'a': [load]}", "<t>.setdefault('a', []).append(fn)", "[<await>x() for x in <t>['a']]"),
+    "by a pair": ("[]", "[('a', load)]", "<t>.append(('a', fn))", "for _, x in <t>: <await>x()"),
+    "under another name": ("{}", "{'a': load}", "x = <t>; x['a'] = fn", "x = <t>; <await>x['a']()"),
+    "by an object": ("{}", "{'a': Spec(load)}", "<t>['a'] = Spec(fn)", "<await><t>['a'].run()"),
+    "by a row of objects": (
+        "[]",
+        "[Spec(run=load)]",
+        "<t>.append(Spec(run=partial(fn)))",
+        "for x in <t>: <await>x.run()",
+    ),
 }
-"""A new table and its type, how a function is put in ``<t>``, and how it is called from there."""
+"""A new table, one with the function in it, how a function is put in ``<t>``, and how it is called from there."""
 AWAITING = {
     "it awaits": "<take>",
     "a function does": "await wait_for(<t>['a'])",
@@ -130,36 +135,45 @@ START = (
     "async def wait_for(fn): await fn()\n"
 )
 SPEC = "@dataclass\nclass Spec:\n    run: object\n"
-PUT_BY = ("a decorator", "a class method", "hand")
-OWN_NAMES = "BUS|Both|Bus|EVERY|Go|HUB|Has|Hub|Mid|Now|Spec|Sub|TABLE|bus|every|give|items|load|now|on|run|use"
+PUT_BY = ("a decorator", "a class method", "hand", "a loop", "the table itself")
+OWN_NAMES = "BUS|Both|Bus|EVERY|Go|HUB|Has|Hub|Mid|Now|Spec|Sub|TABLE|bus|every|fn|give|items|load|now|on|run|use|x"
 CASES = [
     case
     for case in product(HELD, FILLED, PUT_BY, AWAITING)
     if (case[2] != "a class method" or case[0] in OF_THE_CLASS) and (case[3] == "it awaits" or case[1] == "by an item")
 ]
 Case = tuple[str, str, str, str]
-PART = 7
+PART = 13
 """Each reader is crossed with one of so many cases, others for each one; all of them take minutes."""
+
+
+def is_unseen(case: Case, reader: str) -> bool:
+    """Tell whether a case is known to have no entry: an object has the function, which is named somewhere else."""
+    is_object = "object" in case[1] and case[2] in {"a loop", "the table itself"}
+    is_open = reader == "its class, by a property" and case[2] == "a loop"
+    return is_object and (is_open or reader == "a library that gets the table")
 
 
 def registry(case: Case, reader: str, *, is_awaited: bool) -> str:
     """Return the code of a registry, a reader that is right, and a second one."""
     held, filled, by, awaiting = case
-    (new, type_, put, take), (cls, table) = FILLED[filled], HELD[held]
+    (new, written, put, take), (cls, table) = FILLED[filled], HELD[held]
     other = re.sub(r"\{(.+?)\}", lambda found: take.replace("<t>", found[1]), READERS[reader])
     other = other.replace("<await>", "await " * is_awaited).replace("<def>", "async def" if is_awaited else "def")
     base = "object" if reader not in IN_BASE else "Go"
-    cls = cls.replace("<base>", base).replace("<new>", new).replace("<type>", type_)
-    if by != "hand":
+    cls = cls.replace("<base>", base).replace("<new>", written if by == "the table itself" else new)
+    if by in {"a decorator", "a class method"}:
         own = "cls" if by == "a class method" else "self"
         cls += "    @classmethod\n" * (own == "cls") + f"    def on({own}, fn):\n"
         cls += f"        {put.replace('<t>', table or f'{own}.items')}\n        return fn\n"
     first = AWAITING[awaiting].replace("<take>", take.replace("<await>", "await "))
     cls += f"    async def go(self):\n        {first.replace('<t>', table or 'self.items')}\n"
     given = {"a decorator": f"@BUS.on\n{LOAD}", "a class method": f"@Bus.on\n{LOAD}"}
-    given["hand"] = f"{LOAD}{put.replace('<t>', table or 'BUS.items').replace('fn', 'load')}\n"
-    before, inside = other * (reader in IN_BASE), other * (reader in IN_CLASS)
-    return f"{SPEC}{before}{cls}{inside}BUS = Bus()\n{given[by]}{other * (reader in BEHIND)}"
+    by_name = put.replace("<t>", table or "BUS.items")
+    given |= {"hand": f"{LOAD}{by_name.replace('fn', 'load')}\n", "a loop": f"{LOAD}for fn in (load,): {by_name}\n"}
+    before = LOAD * (by not in given) + other * (reader in IN_BASE)
+    after = given.get(by, "") + other * (reader in BEHIND)
+    return f"{SPEC}{before}{cls}{other * (reader in IN_CLASS)}BUS = Bus()\n{after}"
 
 
 def reported(path: Path, reader: str, cases: list[Case], *, is_awaited: bool) -> set[Case]:
@@ -181,7 +195,7 @@ def part_for(reader: str) -> list[Case]:
 @pytest.mark.parametrize("reader", [name for name in READERS if name != "nothing"])
 def test_a_second_reader_that_does_not_await(tmp_path: Path, reader: str) -> None:
     """The functions of the registry have their entry, whatever the way to it is."""
-    cases = part_for(reader)
+    cases = [case for case in part_for(reader) if not is_unseen(case, reader)]
     assert set(cases) - reported(tmp_path, reader, cases, is_awaited=False) == set()
 
 
@@ -189,6 +203,7 @@ def is_certain(case: Case, reader: str) -> bool:
     """Tell whether all that is done with the table of a case is followed, from the class that has it."""
     held, filled, by, _ = case
     is_own = held in {*OF_THE_CLASS, "in the constructor", "in a field", "in the constructor of a base"}
+    is_own = is_own and (held, by) != ("in a field", "the table itself")  # it is in a lambda
     is_lost = (held, by) == ("in a base", "a class method") or (held, reader) == (
         "in a field",
         "a function that gets it",
@@ -277,3 +292,57 @@ def test_an_object_in_a_table_that_has_the_function(tmp_path: Path, reader: str,
     """What calls it from there may have the object from anywhere: an object without a type may be that one."""
     found = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": f"{KEPT}{reader}"}))
     assert [entry.code for entry in found.entries] == ["CV011"] * count
+
+
+HAND = f"{START}{LOAD}class Bus:\n    items = {{}}\n    async def go(self): await self.items['a']()\n"
+
+
+@pytest.mark.parametrize(
+    "put",
+    [
+        "for fn in (load,): Bus.items[fn.__name__] = fn\n",
+        "for name, fn in {'a': load}.items(): Bus.items[name] = fn\n",
+        "for name, fn in [('a', load)]: Bus.items[name] = fn\n",
+        "ALL = {'a': load}\nBus.items.update(ALL)\n",
+        "def setup(functions):\n    for fn in functions: Bus.items['a'] = fn\nsetup([load])\n",
+        "Bus.items.update({name: fn for name, fn in [('a', load)]})\n",
+    ],
+)
+@pytest.mark.parametrize("holder", ["bus", "getattr(bus, 'items')"])
+def test_a_function_from_another_table(tmp_path: Path, put: str, holder: str) -> None:
+    """It is in both of them, and an object without a type may have the second one."""
+    reader = f"def now(bus): {holder}{'' if 'getattr' in holder else '.items'}['a']()\n"
+    found = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": f"{HAND}{put}{reader}"}))
+    assert [entry.code for entry in found.entries] == ["CV011"]
+
+
+OWN_TABLE = "class {}(Go):\n    items = {{'a': {}}}\n"
+
+
+@pytest.mark.parametrize("base", ["class Go:\n", "class Go:\n    items: dict\n"])
+def test_a_base_that_calls_from_the_tables_of_others(tmp_path: Path, base: str) -> None:
+    """The entry names the base, and goes when that awaits."""
+    more = LOAD.replace("load", "more")
+    tables = OWN_TABLE.format("One", "load") + OWN_TABLE.format("Two", "more")
+    for is_awaited in (False, True):
+        now = (
+            "    async def now(self): await self.items['a']()\n"
+            if is_awaited
+            else "    def now(self): self.items['a']()\n"
+        )
+        path = tmp_path / str(is_awaited)
+        source = f"{START}{LOAD}{more}{base}{now}{tables}"
+        entries = analyse_(path, project(path, {"src/app/m.py": source})).entries
+        line = next(n for n, text in enumerate(source.splitlines(), 1) if "def now" in text)
+        text = f"`app.m.Go.now` calls what is in it without awaiting, in line {line}"
+        assert [(entry.code, text in entry.message) for entry in entries] == [("CV022", True)] * 2 * (not is_awaited)
+
+
+def test_two_classes_with_tables_of_their_own(tmp_path: Path) -> None:
+    """One that is not awaited says nothing of the other, which has another base."""
+    more = LOAD.replace("load", "more")
+    tables = OWN_TABLE.format("One", "load") + "    async def now(self): await self.items['a']()\n"
+    tables += OWN_TABLE.format("Two", "more") + "    def now(self): self.items['a']()\n"
+    source = f"{START}{LOAD}{more}class Go: ...\n{tables}"
+    [entry] = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": source})).entries
+    assert ("`app.m.more`" in entry.message, "`app.m.load`" in entry.message) == (True, False)

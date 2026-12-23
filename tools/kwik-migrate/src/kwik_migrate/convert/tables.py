@@ -222,10 +222,11 @@ class Tables:
         owner, _, name = (variable or "").rpartition(".")
         return (owner, name) if owner in self._symbols.classes else variable
 
-    def _put_in_attribute(self, classes: Iterable[str], name: str) -> list[Assigned]:
-        """Return what is put in the table that some classes, or their objects, have as an attribute."""
+    def _in_attribute(self, classes: Iterable[str], name: str) -> list[Binding]:
+        """Return what gives an attribute of some classes or their objects its value, and what is put in its table."""
         related = dict.fromkeys(one for cls in classes for one in self._related(cls))
-        return [binding for one in related for binding in self._put.get((one, name), ())]
+        found: list[Binding] = [binding for one in related for binding in self._put.get((one, name), ())]
+        return found + [binding for one in related for binding, _ in self._symbols.attribute_bindings(one, name)]
 
     def _is_shared(self, binding: Binding) -> bool:
         """Tell whether the body of a class makes a table, which is that of all classes that derive from it."""
@@ -316,11 +317,8 @@ class Tables:
         may be the one with it, or gives such an object to code that is not in sight: then there is no attribute.
 
         Not seen: a read by ``__dict__``, ``attrgetter``, ``popitem`` or a pattern, one of an object with a protocol as
-        its type, and an object that is set on one of a library, but for the state of an application. It is asked of
-        what is put in a table later, and not of what a table is written with.
+        its type, and an object that is set on one of a library, but for the state of an application.
         """
-        if name not in self.put_later:
-            return None
         inside = self._under.get(name, frozenset())  # these have the function, and not its table
         if named := sorted(inside & self._read_by_name.keys()):
             return self._read_by_name[named[0]], named[0]
@@ -607,13 +605,12 @@ class Tables:
         name, holders = node.attr.value, self._read(node.value, scope)
         resolved = self._symbols.resolve(node, scope)
         bindings = [*self._symbols.variable_bindings(resolved), *self._put.get(resolved, ())]
-        bindings += self._put_in_attribute(self._symbols.classes_read(node.value, scope)[0], name)
+        bindings += self._in_attribute(self._symbols.classes_read(node.value, scope)[0], name)
         found = self._own(node, scope) | _all(self._attribute(holder, name) for holder in holders)
         if name == "__call__":
             found |= holders
         if (cls := self._symbols.type_of(node.value, scope)) in self._symbols.classes and cls is not None:
-            bindings += [binding for binding, _ in self._symbols.attribute_bindings(cls, name)]
-            bindings += self._put_in_attribute([cls], name)
+            bindings += self._in_attribute([cls], name)
             found |= self._solver.solve((cls, name), lambda: self._of_objects(cls, name))
         elif classes := self._classes_of_unknown(node, holders, scope):
             for one in sorted(classes):
@@ -934,9 +931,11 @@ class Tables:
         return NOTHING
 
     def had_by(self, thing: Thing) -> Things:
-        """Return what an object of the project is given."""
+        """Return what an object of the project is given, or a table that a call makes."""
         call = thing.node
-        if not isinstance(call, libcst.Call) or not self.is_known(call, thing.scope):
+        if not isinstance(call, libcst.Call):
+            return NOTHING
+        if not (self.is_known(call, thing.scope) or self._copies(call, thing.scope)):
             return NOTHING
         return _all(self._read(arg.value, thing.scope) for arg in call.args)
 
@@ -951,6 +950,14 @@ class Tables:
     def makes_table(self, call: libcst.Call, scope: Scope) -> bool:
         """Tell the same for one that may do it later, as ``field(default_factory=dict)``."""
         return self._copies(call, scope) or self._symbols.resolve(call.func, scope) == names.DATACLASS_FIELD
+
+    def _has_keys(self, thing: Thing) -> bool:
+        """Tell whether a loop over a thing gives the keys of a dictionary, and nothing that is in it."""
+        if isinstance(thing.node, libcst.Call):
+            is_dictionary = self._symbols.resolve(thing.node.func, thing.scope) in names.MAKES_DICTIONARY
+        else:
+            is_dictionary = isinstance(thing.node, libcst.Dict | libcst.DictComp)
+        return is_dictionary and not thing.view
 
     def is_open(self, call: libcst.Call, scope: Scope) -> bool:
         """Tell whether a call is one of a function of the project."""
@@ -981,10 +988,13 @@ class Tables:
         if callee in {PARAMETRIZE, names.PYTEST_PARAM} or self._class_of(call, scope) is not None:
             return callee in {PARAMETRIZE, names.PYTEST_PARAM} or bool(self._attributes_of(call, arg, scope))
         found = self._read(arg.value, scope)
+        gives_keys = (
+            callee in names.SAME_ITEMS.keys() - {"copy.copy"} and bool(found) and all(map(self._has_keys, found))
+        )
         handling = self._handled_by(call, arg.value, scope) if found else "read"
         for thing in found if handling == "awaited" else ():
             self._awaited.setdefault(thing.node, Gone(scope, arg.value, call))
-        if handling in {"awaited", "read"}:
+        if gives_keys or handling in {"awaited", "read"}:
             return True
         definitions = symbols.definitions_behind(call.func, scope)
         if len(definitions) != 1:

@@ -557,6 +557,8 @@ MAKES_TABLE = frozenset(
     }
 )
 """What makes a table with the items of a container, and with its named arguments."""
+MAKES_DICTIONARY = frozenset({"builtins.dict", "collections.OrderedDict", "collections.defaultdict"})
+"""Those of them that make a dictionary: a loop over one gives its keys."""
 MAKES_NO_OBJECT = MAKES_TABLE | {"builtins.open", "builtins.str", "json.load", "json.loads"}
 """The functions whose results are no objects of the project, and have none of its functions as an attribute."""
 JOINED_ITEMS = frozenset({ENUMERATE, "builtins.zip"})

@@ -932,6 +932,15 @@ def test_a_seed_that_other_code_fills(tmp_path: Path, other: str, given: str) ->
     assert ("db.flush()", "CV022") in blocked(a)
 
 
+@pytest.mark.parametrize("given", ["seed", "partial(seed)", "seed if made() else None"])
+def test_a_seed_whose_settings_are_read(tmp_path: Path, given: str) -> None:
+    """What kwik is given says which parameter gets the session, and not what a test makes of the function."""
+    seed = "def seed(db, settings):\n    if settings.get('demo'):\n        db.flush()\n"
+    test = "def check(session: Session):\n    return partial(seed, session)\n"
+    a = source_analysis(tmp_path, f"{KWIK_APP}{seed}{test}app = Kwik(api_router=router, seed_db={given})\n")
+    assert [text for text, _ in blocked(a) if "seed" not in text] == ["db.flush()"]
+
+
 def test_a_seed_that_does_nothing_with_its_session(tmp_path: Path) -> None:
     """What it awaits on another object, or only adds, needs no finding."""
     seed = "def seed(db, settings):\n    db.add(1)\n    settings.flush()\n    made().flush()\n"
