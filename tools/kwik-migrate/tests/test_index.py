@@ -61,6 +61,24 @@ def test_what_the_excludes_leave_out_is_counted(tmp_path: Path) -> None:
     assert index.left_out() == ["2 by `app/made/**`", "1 by `app/old.py`"]
 
 
+def test_a_link_to_a_directory_is_not_followed(tmp_path: Path) -> None:
+    """It has a line of its own after the numbers, unless a pattern leaves it out, and one to a file is read."""
+    write(tmp_path / "shared/one.py", "")
+    write(tmp_path / "src/app/m.py", "")
+    write(tmp_path / "src/made/two.py", "")
+    for name, target in {
+        "n.py": "m.py",
+        "shared": tmp_path / "shared",
+        "up": "..",
+        "made": tmp_path / "shared",
+    }.items():
+        (tmp_path / "src/app" / name).symlink_to(target)
+    index = ProjectIndex.build([tmp_path / "src"], root=tmp_path, exclude=["src/made/**", "src/app/made"])
+    assert set(index.modules) == {"app.m"}  # the other name of the file is read once
+    told = [f"any in src/app/{name}, which is a link" for name in ("shared", "up")]
+    assert index.left_out() == ["1 by `src/app/made`", "1 by `src/made/**`", *told]
+
+
 def test_unparseable_file_is_reported_not_fatal(tmp_path: Path) -> None:
     """A syntax error becomes a PARSE entry and indexing continues."""
     write(tmp_path / "bad.py", "def f(:\n")

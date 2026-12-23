@@ -4,6 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from kwik_migrate.cli import default_root, main
 
 from .conftest import write
@@ -45,3 +46,18 @@ def test_default_root_is_nearest_pyproject_directory(tmp_path: Path) -> None:
     write(tmp_path / "src/app/models.py", "x = 1\n")
     assert default_root([tmp_path / "src/app/models.py"]) == tmp_path
     assert default_root([tmp_path / "src"]) == tmp_path
+
+
+def test_a_link_is_told_and_a_path_is_not(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """What is behind a link to a directory is not read, and a file outside the root that is given is no surprise."""
+    write(tmp_path / "shared/m.py", "def read(session):\n    return session.query(Book).all()\n")
+    write(tmp_path / "project/src/app/m.py", "")
+    (tmp_path / "project/src/app/shared").symlink_to(tmp_path / "shared")
+    root = ("--root", str(tmp_path / "project"))
+    assert main(["prepare", "lazy-loads", str(tmp_path / "project/src"), *root]) == 0
+    told = "kwik-migrate: Python files that were left out: any in src/app/shared, which is a link\n"
+    assert capsys.readouterr().err == told
+    diff = ("--diff-out", str(tmp_path / "query.diff"))
+    assert main(["prepare", "query", str(tmp_path / "shared"), *root, *diff]) == 0
+    assert "select(Book)" in (tmp_path / "shared/m.py").read_text()
+    assert capsys.readouterr().err == ""

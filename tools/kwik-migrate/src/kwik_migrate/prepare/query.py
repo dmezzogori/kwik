@@ -569,7 +569,11 @@ def _parse(path: Path) -> tuple[bytes, libcst.Module] | Entry:
 
 
 def run(
-    paths: Sequence[Path], *, root: Path, allow_query_hooks: bool = False
+    paths: Sequence[Path],
+    *,
+    root: Path,
+    allow_query_hooks: bool = False,
+    excluded: dict[Path, str] | None = None,
 ) -> tuple[Report, dict[Path, str], Rewrites]:
     """
     Translate the query chains of every Python file under ``paths``, without writing.
@@ -577,13 +581,13 @@ def run(
     Returns the report, a unified diff per changed file, and the files to write. Every file is parsed once and scanned
     for legacy ``Query`` hooks. When a hook is found and ``allow_query_hooks`` is false, its ``QY017`` entries are
     ``edit`` and there is no file to write; otherwise they are ``review``. Files are read and written as bytes, so
-    their encoding and line endings are kept.
+    their encoding and line endings are kept. ``excluded`` gets the files that are not read: see ``iter_python_files``.
     """
     report = Report(root=root)
     diffs: dict[Path, str] = {}
     files = Rewrites({}, {})
     hooks: list[Entry] = []
-    paths = list(iter_python_files(paths, root=root))
+    paths = list(iter_python_files(paths, root=root, excluded=excluded))
     models = ModelNames(paths, root=root)
     for path in paths:
         parsed = _parse(path)

@@ -41,7 +41,7 @@ class ImportRoots:
         """Find the directories for the modules in the path of the tests; a package is there under its own name."""
         self._modules = index.modules
         self._names = {name.partition(".")[0] for name in index.modules}
-        self._sources = (index.root or Path()) / SRC_DIR
+        self._sources = ((index.root or Path()) / SRC_DIR).resolve()
         beside = {name for name, module in index.modules.items() if module.path.parent == self._sources}
         self._known = (self._names - beside) | sys.stdlib_module_names
         """What a test does not find in its own directory; a file of ``src`` itself comes after one there."""

@@ -118,7 +118,7 @@ class Conversion:
     files: Rewrites
     """Their new content."""
     unmatched: tuple[str, ...] = ()
-    """What to say of each name in the settings that the project has not."""
+    """What to say of each name in the settings that the project has not, and of another root than ``ROOT``."""
     left_out: tuple[str, ...] = ()
     """How many files each setting leaves out, and the migrations of Alembic."""
 

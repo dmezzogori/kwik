@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from kwik_migrate import cli
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.pipeline import convert
@@ -177,13 +178,26 @@ def test_the_place_of_the_code_changes_nothing(
     for name, text in files_of(LAYOUTS[layout], is_relative=is_relative, has_packages=has_packages).items():
         write(tmp_path / name, text)
     result = convert(tmp_path, Config(tmp_path), Manifest.load())
-    assert result.entries == []
+    assert (result.entries, result.unmatched) == ([], ())
     for path, source in result.sources.items():
         write(path, source)
     found = {path.stem: lines_of(path.read_text()) for path in tmp_path.rglob("*.py") if path.name != "__init__.py"}
     assert found == CONVERTED
     again = convert(tmp_path, Config(tmp_path), Manifest.load())
     assert (again.sources, again.entries) == ({}, [])
+
+
+@pytest.mark.parametrize("target", ["project/python", "elsewhere"])
+def test_a_link_for_src(tmp_path: Path, target: str) -> None:
+    """The modules in the directory that it leads to have the names of those in ``src``."""
+    root = tmp_path / "project"
+    for name, text in files_of(LAYOUTS["src/app"], is_relative=False, has_packages=True).items():
+        write((tmp_path / target if name.startswith("src/") else root) / name.removeprefix("src/"), text)
+    (root / "src").symlink_to(tmp_path / target)
+    result = convert(root, Config(root), Manifest.load())
+    assert (result.entries, result.unmatched) == ([], ())
+    changed = {path.stem: lines_of(source) for path, source in result.sources.items()}
+    assert changed == {name: lines for name, lines in CONVERTED.items() if name != "models"}
 
 
 SERVICE = """from sqlalchemy.orm import Session
@@ -360,3 +374,62 @@ def test_a_library_with_the_name_of_a_module_in_src(tmp_path: Path) -> None:
     write(tmp_path / "src/routes.py", f"{imports}{route}    redis.Redis().get('y')\n")
     result = convert(tmp_path, Config(tmp_path), Manifest.load())
     assert [(entry.code, entry.path.stem) for entry in result.entries] == [("CV070", "routes")] * 2
+
+
+def told_of(tmp_path: Path, capsys: pytest.CaptureFixture[str], files: dict[str, str]) -> list[str]:
+    """Return what the command says of a project before its numbers."""
+    for name, text in {"pyproject.toml": "", **files}.items():
+        write(tmp_path / name, text)
+    assert cli.main(["convert", str(tmp_path), "--dry-run"]) == 0
+    return capsys.readouterr().err.partition("functions_converted=")[0].splitlines()
+
+
+STOCK = "def count(session): ...\n"
+ELSEWHERE = [
+    # A directory above the one that the imports start from.
+    ({"backend/app/a.py": "from app.stock import count\n", "backend/app/stock.py": STOCK}, "app.stock", "backend"),
+    ({"backend/app/a.py": "from app import stock\n", "backend/app/stock.py": STOCK}, "app.stock", "backend"),
+    ({"backend/app/a.py": "import app.stock\n", "backend/app/stock.py": STOCK}, "app.stock", "backend"),
+    ({"backend/a.py": "from stock import count\n", "backend/stock.py": STOCK}, "stock", "backend"),
+    ({"backend/a.py": "def f():\n    from stock import count\n", "backend/stock.py": STOCK}, "stock", "backend"),
+    # One with a ``src`` of its own, imported in both ways, and one below ``src``.
+    ({"api/src/app/a.py": "from app.stock import count\n", "api/src/app/stock.py": STOCK}, "app.stock", "api"),
+    ({"api/src/app/a.py": "from src.app.stock import count\n", "api/src/app/stock.py": STOCK}, "src.app.stock", "api"),
+    ({"src/api/app/a.py": "from app.stock import count\n", "src/api/app/stock.py": STOCK}, "app.stock", "src/api"),
+]
+
+
+@pytest.mark.parametrize(("files", "path", "directory"), ELSEWHERE)
+def test_a_root_above_the_one_of_the_imports_is_told(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], files: dict[str, str], path: str, directory: str
+) -> None:
+    """Nothing follows these imports, so one line for each directory names it, with the first of them."""
+    [told] = told_of(tmp_path, capsys, files | {f"{directory}/zoo/b.py": "import zoo.c\n", f"{directory}/zoo/c.py": ""})
+    [stock] = (name for name, text in files.items() if text == STOCK)
+    module = stock.removeprefix("src/").removesuffix(".py").replace("/", ".")
+    assert told.startswith(f"kwik-migrate: `{path}` is imported from `{directory}`, and is `{module}` for the tool")
+    assert f"give the directory `{directory}` as ROOT" in told
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        # A library, beside a module of its name.
+        {
+            "app/a.py": "from redis import Redis\nfrom app.redis import client\n",
+            "app/redis.py": "from redis import Redis\n",
+        },
+        {"app/a.py": "import redis\nimport redis.asyncio\n", "app/redis.py": "client = 1\n"},
+        {"app/a.py": "from celery.schedules import crontab\n", "app/celery/schedules.py": "DAILY = 1\n"},
+        {"app/a.py": "from logging import config\n", "app/logging/config.py": ""},
+        # What pytest finds, or a test of another directory.
+        {"app/a.py": "", "tests/base.py": STOCK, "tests/test_a.py": "from base import count\n"},
+        {"app/a.py": "", "tests/base.py": STOCK, "tests/api/test_a.py": "from base import count\n"},
+        {"app/a.py": "from app.missing import x\nfrom vendor import app\n"},
+    ],
+)
+def test_other_imports_that_lead_nowhere_are_not_told(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], files: dict[str, str]
+) -> None:
+    """Nothing shows that they are of the project."""
+    assert told_of(tmp_path, capsys, files) == []

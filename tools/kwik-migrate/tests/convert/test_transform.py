@@ -1,5 +1,6 @@
 """Tests for the pass that rewrites a module, its hooks, and the pipeline around it."""
 
+import sys
 from pathlib import Path
 from typing import ClassVar
 
@@ -458,6 +459,36 @@ def test_a_file_that_cannot_be_converted(
     assert entry.message.startswith("the file was not converted: ")
     assert reason in entry.message
     assert "\n" not in entry.message
+
+
+LATER = "def g():\n    try: ...\n    except ValueError, TypeError: ...\n"
+"""Python reads this from 3.14 on, and LibCST always."""
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 14), reason="this Python reads it")
+def test_a_file_for_a_later_python(tmp_path: Path) -> None:
+    """Nothing in it is to correct: the entry names the Python that the tool runs on, and how to take another one."""
+    write_files(tmp_path, {"src/app/m.py": f"{USERS}{LOAD}{LATER}", "src/app/z.py": LATER, "pyproject.toml": ROOTS})
+    result = convert(tmp_path, Config.load(tmp_path), Manifest.load())
+    [entry] = result.entries
+    assert (result.sources, entry.code, entry.path.name, entry.severity) == ({}, "PARSE", "m.py", "edit")
+    here = f"Python {sys.version_info.major}.{sys.version_info.minor}"
+    assert entry.message == (
+        f"the file was not converted: the tool runs on {here}, which cannot read it: multiple exception types must be "
+        "parenthesized, in the line `except ValueError, TypeError: ...`"
+    )
+    assert entry.fix == (
+        "other files expect the converted version of this one: restore them, and convert the project again on the "
+        "Python that it is written for, as with `uvx --python 3.14 kwik-migrate`"
+    )
+
+
+def test_a_mistake_in_a_file_is_one_for_every_python(tmp_path: Path) -> None:
+    """What Python reads, and refuses for its meaning, is to be corrected."""
+    write_files(tmp_path, {"src/app/m.py": f"{USERS}{LOAD}return 1\n", "pyproject.toml": ROOTS})
+    [entry] = convert(tmp_path, Config.load(tmp_path), Manifest.load()).entries
+    assert "SyntaxError: 'return' outside function, in the line `return 1`" in entry.message
+    assert entry.fix == CORRECT_IT
 
 
 @pytest.mark.parametrize(

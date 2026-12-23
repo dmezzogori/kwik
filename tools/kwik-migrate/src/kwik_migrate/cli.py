@@ -15,14 +15,14 @@ from typing import TYPE_CHECKING
 from kwik_migrate.convert.config import LIST_KEYS, STRING_KEYS, Config
 from kwik_migrate.convert.run import convert_project
 from kwik_migrate.diffs import diff_bytes
-from kwik_migrate.index import ProjectIndex
+from kwik_migrate.index import ProjectIndex, counted
 from kwik_migrate.interrupts import hides_interrupt, signals_held
 from kwik_migrate.prepare import query
 from kwik_migrate.prepare.lazy_static import analyse, merge_recorded
 from kwik_migrate.writing import WriteError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
     from typing import IO, Any, BinaryIO
 
     from kwik_migrate.report import Report
@@ -38,6 +38,8 @@ HOOKS_FOUND = (
     "kwik-migrate: no file written: legacy Query hooks (QY017) would no longer run for translated queries;"
     " move them, or pass --allow-query-hooks to write anyway"
 )
+LEFT_OUT = "kwik-migrate: Python files that were left out"
+OUTSIDE = "kwik-migrate: files outside the project that {} rewritten, where a link leads"
 AFTER_CONVERT = (
     "kwik-migrate: run the import sorter and the formatter of the project on the converted files: the new imports are"
     " not sorted, and lines can be too long"
@@ -278,27 +280,45 @@ def _write_files(args: argparse.Namespace, files: Rewrites, *messages: str) -> i
     return status
 
 
+def _about_links(args: argparse.Namespace, root: Path, left_out: Sequence[str], changed: Iterable[Path]) -> list[str]:
+    """Say what is not read, and which of the files that change are outside the project: only a link leads there."""
+    outside = sorted(str(path.resolve()) for path in changed if not path.resolve().is_relative_to(root.resolve()))
+    verb = "would be" if getattr(args, "dry_run", False) else "are"
+    return [
+        *([f"{LEFT_OUT}: {', '.join(left_out)}"] if left_out else []),
+        *([f"{OUTSIDE.format(verb)}: {', '.join(outside)}"] if outside else []),
+    ]
+
+
 def _run_lazy_loads(args: argparse.Namespace) -> int:
     _check_paths(args.paths)
     recorded = _load_recorded(args.recorded) if args.recorded is not None else None
     root = args.root if args.root is not None else default_root(args.paths)
-    rels, report = analyse(ProjectIndex.build(args.paths, root=root))
+    index = ProjectIndex.build(args.paths, root=root)
+    rels, report = analyse(index)
     if recorded is not None:
         report.extend(merge_recorded(rels, recorded, root=root).entries)
     print(report.to_json() if args.format == "json" else report.to_text(), end="")
+    _tell(*_about_links(args, root, index.left_out(), ()))
     return 0
 
 
 def _run_query(args: argparse.Namespace) -> int:
     _check_paths(args.paths)
     root = args.root if args.root is not None else default_root(args.paths)
+    excluded: dict[Path, str] = {}
     with _diff_output(args.diff_out, root) as output:
-        report, diffs, files = query.run(args.paths, root=root, allow_query_hooks=args.allow_query_hooks)
+        report, diffs, files = query.run(
+            args.paths, root=root, allow_query_hooks=args.allow_query_hooks, excluded=excluded
+        )
         _put_out(args, report, diffs, output)
-    if args.dry_run:
-        return 0
     is_held = any(e.code == HOOK_CODE and e.severity == "edit" for e in report.entries)
-    return _write_files(args, files, *([HOOKS_FOUND] if is_held else []))
+    linked = (path for path in (diffs if args.dry_run else files.converted) if path != path.resolve())
+    messages = _about_links(args, root, counted(excluded), linked)
+    if args.dry_run:
+        _tell(*messages)
+        return 0
+    return _write_files(args, files, *messages, *([HOOKS_FOUND] if is_held else []))
 
 
 def _run_convert(args: argparse.Namespace) -> int:
@@ -320,8 +340,7 @@ def _run_convert(args: argparse.Namespace) -> int:
         conversion = convert_project(args.root, config)
         _put_out(args, conversion.report, conversion.diffs, output)
     messages = [*(f"kwik-migrate: {name}" for name in conversion.unmatched), conversion.report.summary()]
-    if conversion.left_out:
-        messages.append(f"kwik-migrate: Python files that were left out: {', '.join(conversion.left_out)}")
+    messages += _about_links(args, args.root, conversion.left_out, conversion.diffs)
     if conversion.diffs:
         messages.append(AFTER_CONVERT)
     messages += [

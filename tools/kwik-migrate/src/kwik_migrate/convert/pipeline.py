@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import sys
 import warnings
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
@@ -27,7 +29,7 @@ from kwik_migrate.convert.analysis import analyse
 from kwik_migrate.convert.roots import find_roots
 from kwik_migrate.convert.symbols import ROOT_CONFTEST, SymbolIndex
 from kwik_migrate.convert.transform import LINE_END, ModuleTransformer
-from kwik_migrate.convert.unmatched import unmatched
+from kwik_migrate.convert.unmatched import other_roots, unmatched
 from kwik_migrate.index import SRC_DIR, ProjectIndex
 from kwik_migrate.interrupts import hides_interrupt
 from kwik_migrate.report import Entry
@@ -91,6 +93,11 @@ CORRECT_IT = (
     "project again"
 )
 """What to do about a file that was not converted: once the others are, a second run finds no call to await in it."""
+TOO_NEW = "the tool runs on Python {}.{}, which cannot read it: {}, in the line `{}`"
+RUN_LATER = (
+    "other files expect the converted version of this one: restore them, and convert the project again on the Python "
+    f"that it is written for, as with `uvx --python 3.{max(14, sys.version_info.minor + 1)} kwik-migrate`"
+)
 
 
 @dataclass(frozen=True)
@@ -110,7 +117,7 @@ class ConvertResult:
     parsed: dict[Path, bytes] = field(default_factory=dict)
     """What each file whose text changes held when it was read."""
     unmatched: tuple[str, ...] = ()
-    """What to say of each name in the settings that nothing in the project has."""
+    """What to say of each name in the settings that nothing in the project has, and of another root than ``ROOT``."""
     left_out: tuple[str, ...] = ()
     """How many files each setting leaves out, and the migrations of Alembic."""
 
@@ -161,7 +168,7 @@ def _convert(index: ProjectIndex, config: Config, manifest: Manifest, root: Path
         *analysis.entries,
         *tests_graph.joined(found for report in REPORTS for found in _entries_of(report, analysis, config, root)),
     ]
-    missing = unmatched(config, symbols)
+    missing = (*unmatched(config, symbols), *other_roots(symbols))
     result = ConvertResult({}, entries, {}, {}, len(analysis.uncalled), {}, missing, tuple(index.left_out()))
     for module in index.iter_modules():
         try:
@@ -172,10 +179,10 @@ def _convert(index: ProjectIndex, config: Config, manifest: Manifest, root: Path
         except Exception as exc:  # whatever fails here is about this file alone
             if hides_interrupt(exc):
                 raise
-            reason = _reason(exc)
+            too_new = _too_new(module) if isinstance(exc, SyntaxError) else None
             entries[:] = [one for one in entries if (one.path, one.code) != (module.path, "CV001")]
-            message = f"the file was not converted: {reason}"
-            entries.append(Entry("PARSE", module.path, 1, message, CORRECT_IT, severity="edit"))
+            message = f"the file was not converted: {too_new or _reason(exc)}"
+            entries.append(Entry("PARSE", module.path, 1, message, RUN_LATER if too_new else CORRECT_IT, "edit"))
             continue
         entries += transformer.context.entries
         if source != module.code:
@@ -213,6 +220,15 @@ def _reason(error: Exception) -> str:
     says = ", ".join(f"{type(one).__name__} `{libcst.Module([]).code_for_node(one)}`" for one in nodes) or error
     text = " ".join(f"{type(error).__name__}: {says}".split())
     return text if len(text) <= MAX_REASON else f"{text[:MAX_REASON]}..."
+
+
+def _too_new(module: ModuleInfo) -> str | None:
+    """Return what to say of a file that this Python cannot read as it is, None for any other: LibCST knows more."""
+    try:
+        ast.parse(module.data)
+    except SyntaxError as exc:
+        return TOO_NEW.format(*sys.version_info[:2], exc.msg, (exc.text or "").strip())
+    return None
 
 
 def _check(module: ModuleInfo, source: str) -> None:

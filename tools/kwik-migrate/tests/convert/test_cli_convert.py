@@ -641,6 +641,32 @@ def test_a_setting_that_names_nothing_is_told(tmp_path: Path, capsys: pytest.Cap
         assert (f"runner: {runner!r} names no variable (as `app.jobs:runner`)" in capsys.readouterr().err) == is_told
 
 
+@pytest.mark.parametrize("args", [[], ["--dry-run"]])
+@pytest.mark.parametrize("command_", [["convert", "."], ["prepare", "query", "src"]])
+def test_what_links_do_is_told(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command_: list[str],
+    args: list[str],
+) -> None:
+    """A linked file outside the project is rewritten, and what is in a linked directory is not read."""
+    source = "from kwik.crud import crud_users\ndef load(session, ctx):\n    session.query(Book).all()\n" + LOAD
+    outside, project = write(tmp_path / "lib/m.py", source), tmp_path / "project"
+    write_files(project, {"pyproject.toml": ASYNC_M, "src/app/__init__.py": "", "src/app/inside.py": source})
+    (project / "src/app/m.py").symlink_to(outside)
+    (project / "src/app/n.py").symlink_to("inside.py")
+    write(tmp_path / "shared/tools/one.py", "")
+    (project / "src/app/shared").symlink_to(tmp_path / "shared")
+    monkeypatch.chdir(project)
+    assert cli.main([*command_, *args, "--diff-out", str(tmp_path / "made.diff")]) == 0
+    said = capsys.readouterr().err.splitlines()
+    assert "kwik-migrate: Python files that were left out: any in src/app/shared, which is a link" in said
+    verb = "would be" if args else "are"
+    assert f"kwik-migrate: files outside the project that {verb} rewritten, where a link leads: {outside}" in said
+    assert (outside.read_text() == source) == bool(args)
+
+
 def test_a_warning_about_the_code_that_is_read_is_no_error(tmp_path: Path) -> None:
     """Python warns of an escape that it does not know when it reads a string; that is not about this tool."""
     source = f"from vendor import router\n{USERS}@router.get('/x/{{y:\\d+}}')\n{LOAD}"

@@ -334,15 +334,26 @@ that block, such as the client of a file storage, in `blocking_modules` of [the 
 
 A project of 200 files takes about a minute, more on a busy machine, and nothing is printed before the end.
 
-`ROOT` is the directory of the project, with its `pyproject.toml`, which may be empty. The tool reads `ROOT/src` (all of
-`ROOT` without a `src` directory) and the tests, without the migrations of Alembic: a directory `alembic`, or one below
-it, with an `env.py` or a directory `versions`. Another directory of that name is read, such as `tests/alembic` with
-tests of the migrations. Functions with a parameter of the type `sqlalchemy.Connection` stay as they are, without an
-entry. A link to a file outside `ROOT` is followed: that file is rewritten.
+`ROOT` is the directory of the project, with its `pyproject.toml`, which may be empty. It has to be the directory that
+Python imports the code from, or the one whose `src` is that: `backend`, and not the directory above it, for
+`backend/app` or `backend/src/app` with `from app.books import count`. The tool does not follow an import that starts
+from any other directory: what calls `count` gets no `await` then, and no entry. A line on standard error names the
+directory to give.
+
+The tool reads `ROOT/src` (all of `ROOT` without a `src` directory) and the tests, without the migrations of Alembic: a
+directory `alembic`, or one below it, with an `env.py` or a directory `versions`. Another directory of that name is
+read, such as `tests/alembic` with tests of the migrations. Functions with a parameter of the type
+`sqlalchemy.Connection` stay as they are, without an entry.
+
+A link to a file is followed: when it leads out of `ROOT`, that file is rewritten too, and a line on standard error names
+it. A link to a directory is only followed for `src` and the directory of the tests. Any other is named in the line about
+what is left out: calls of the code there are not awaited, and have no entry.
 
 A file that cannot be parsed or rewritten has a `PARSE` entry and stays as it is, while the others are converted and
 expect its functions to be converted too. The last lines on standard error name these files, and `not_converted` counts
-them: correct them, restore the others, and convert the project again, or leave them out with `exclude`.
+them: correct them, restore the others, and convert the project again, or leave them out with `exclude`. In a file that
+is written for a later Python than the one that the tool runs on, there is nothing to correct: its entry says so. Run the
+tool on the Python of the project then, as with `uvx --python 3.14 kwik-migrate convert .`.
 
 When a part of the report fails, which is an error of the tool, the conversion goes on without its entries. The report
 is not complete then, however short it is: a `REPORT` entry names the codes that it lacks, `failed_reports` is not 0,
@@ -406,8 +417,8 @@ commands), `blocking` (calls that block the event loop) or `test`; `PARSE` and `
 `none`. It also has the counts per family and severity, `counts_by_family` for the whole project and
 `counts_by_family_src` without the tests, and the numbers of the run under `summary`. Standard error ends with these
 numbers in one line, with how many files of these directories the migrations of Alembic and each pattern of `exclude`
-leave out, with what to run next when files change, with the files that were not converted, and with a line when the
-report is not complete:
+leave out, and which links are not followed, with the files outside `ROOT` that a link leads to, with what to run next
+when files change, with the files that were not converted, and with a line when the report is not complete:
 
 ```text
 functions_converted=18 awaits_inserted_src=11 cv010=0 conversion_edit_src=9 conversion_edit_tests=2 prepare_edit=0

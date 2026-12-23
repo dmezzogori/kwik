@@ -19,7 +19,7 @@ from libcst.metadata import MetadataWrapper
 from kwik_migrate.report import Entry, display_path
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 DEFAULT_EXCLUDES = frozenset({".venv", "venv", "node_modules", "build", "dist", "site-packages", "__pycache__"})
 ALEMBIC = "alembic"
@@ -120,7 +120,7 @@ def src_is_package(root: Path) -> bool:
     project with its tests. Where these do not say it either, there is a file ``src/__init__.py`` or none.
     """
     root = root.resolve()
-    sources = root / SRC_DIR
+    sources = (root / SRC_DIR).resolve()
     if not sources.is_dir():
         return False
     for directory in (sources, root):
@@ -177,10 +177,12 @@ def module_names(files: Iterable[Path], root: Path, *, is_from_root: bool) -> di
     A file in ``src`` itself that has the name of another one, as ``src/conftest.py`` has beside ``conftest.py``, or
     ``src/app.py`` beside ``src/app/``, is named from ``root``.
     """
-    names = {file: module_name(file, root, is_from_root=is_from_root) for file in files}
+    sources, target = root / SRC_DIR, (root / SRC_DIR).resolve()  # it may be a link
+    places = {file: sources / file.relative_to(target) if file.is_relative_to(target) else file for file in files}
+    names = {file: module_name(place, root, is_from_root=is_from_root) for file, place in places.items()}
     taken = Counter(names.values())
-    hidden = (file for file, name in names.items() if taken[name] > 1 and file.parent == root / SRC_DIR)
-    return names | {file: module_name(file, root, is_from_root=True) for file in hidden}
+    hidden = {file: place for file, place in places.items() if taken[names[file]] > 1 and place.parent == sources}
+    return names | {file: module_name(place, root, is_from_root=True) for file, place in hidden.items()}
 
 
 @dataclass
@@ -191,7 +193,7 @@ class ProjectIndex:
     parse_errors: list[Entry] = field(default_factory=list)
     root: Path | None = None
     excluded: dict[Path, str] = field(default_factory=dict)
-    """The Python files that the settings leave out, each with what does it."""
+    """The Python files that the settings leave out, and the links to directories, each with what to say of it."""
     src_is_package: bool = False
     """Whether the names of the modules in ``src`` begin with ``src``, as ``src_is_package`` finds it."""
 
@@ -219,8 +221,8 @@ class ProjectIndex:
         return index
 
     def left_out(self) -> list[str]:
-        """Return how many files each setting leaves out, as ``2 by `app/made/**```, those of the most files first."""
-        return [f"{number} {reason}" for reason, number in Counter(self.excluded.values()).most_common()]
+        """Return how many files each setting or link leaves out, as ``counted`` does."""
+        return counted(self.excluded)
 
     def leave_out_deepest(self) -> bool:
         """
@@ -275,6 +277,17 @@ def _depth(tree: libcst.CSTNode) -> int:
     return depth
 
 
+def counted(excluded: Mapping[Path, str]) -> list[str]:
+    """
+    Return how many files each reason leaves out, as ``2 by `app/made/**```, those of the most files first.
+
+    What is behind a link to a directory comes last, and without a number, since nothing has looked there.
+    """
+    links = [reason for path, reason in excluded.items() if path.is_dir()]
+    files = Counter(reason for path, reason in excluded.items() if not path.is_dir())
+    return [*(f"{number} {reason}" for reason, number in files.most_common()), *links]
+
+
 def iter_python_files(
     paths: Sequence[Path],
     *,
@@ -285,7 +298,8 @@ def iter_python_files(
     """
     Yield every Python file under ``paths`` once, skipping default and ``excludes`` (relative to ``root``) entries.
 
-    ``excluded`` gets the files that ``excludes`` leaves out, with the reason.
+    ``excluded`` gets the files that ``excludes`` leaves out, with the reason, and the links to directories: they are
+    not followed.
     """
     seen: set[Path] = set()
     for file in _iter_files(
@@ -295,6 +309,13 @@ def iter_python_files(
         if resolved not in seen:
             seen.add(resolved)
             yield file
+
+
+def _links_among(directories: Iterable[Path], root: Path, base: Path) -> Iterator[tuple[Path, str]]:
+    """Yield the directories that ``os.walk`` goes past, since they are links, each with what to say of it."""
+    for path in directories:
+        if path.is_symlink():
+            yield path, f"any in {'/'.join(_relative_parts(path, root, base))}, which is a link"
 
 
 def _iter_files(paths: Sequence[Path], root: Path, excludes: _Excludes, excluded: dict[Path, str]) -> Iterator[Path]:
@@ -316,6 +337,7 @@ def _iter_files(paths: Sequence[Path], root: Path, excludes: _Excludes, excluded
         for dirpath, dirnames, filenames in os.walk(base):
             here = Path(dirpath)
             dirnames[:] = sorted(d for d in dirnames if is_read(here / d, base))
+            excluded.update(_links_among([here / one for one in dirnames], root, base))
             for filename in sorted(filenames):
                 file = here / filename
                 if file.suffix == ".py" and is_read(file, base):
