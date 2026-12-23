@@ -32,7 +32,7 @@ from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Iterator, Mapping
+    from collections.abc import Iterable, Iterator, Mapping
 
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.calls import ValueReference
@@ -535,10 +535,13 @@ class _Rules:
                 continue
             if use.is_refused or not self._is_right(info, is_own=use.is_own):
                 found.setdefault(info, []).append(use)
-        for name in sorted(passed_on.keys() & self._analysis.out_of_sight.keys() - covered):
-            info = self._symbols.functions[name]
-            if info not in found:
-                found[info] = [self._passing_use(info, passed_on[name])]
+        # Of one that only passes the session on, it is the first call that does.
+        passing = {name: passed_on[name] for name in passed_on.keys() & self._analysis.out_of_sight.keys() - covered}
+        nodes = {edge.node for edge in self._facts.graph.edges if edge.callee in passing.get(edge.caller, ())}
+        for site in self._code.calls if nodes else ():
+            info = site.owner
+            if site.node in nodes and isinstance(info, FunctionInfo) and info not in found:
+                found[info] = [_Use(site, self._shown(site.module, site.node.func), is_own=False, shared=frozenset())]
         return found
 
     @cached_property
@@ -553,12 +556,6 @@ class _Rules:
         }
         others = run - left
         return frozenset(filter(facts.is_test_code, self._reached_from(left) - self._reached_from(others)))
-
-    def _passing_use(self, info: FunctionInfo, callees: Collection[str]) -> _Use:
-        """Return where a function first gives its session to one of ``callees``, which use it."""
-        edges = [edge for edge in self._facts.graph.edges if edge.caller == info.name and edge.callee in callees]
-        site = next(site for site in self._code.calls if any(edge.node is site.node for edge in edges))
-        return _Use(site, self._shown(site.module, site.node.func), is_own=False, shared=frozenset())
 
     def _session_uses(self) -> list[_Use]:
         """Return where a session is used, in the order of the source."""

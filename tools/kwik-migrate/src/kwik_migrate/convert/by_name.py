@@ -87,16 +87,23 @@ class ReadByName:
 
     def _is_right(self, read: Read) -> bool:
         """Tell whether each call of what is read is awaited, or it is data: any name, and nothing calls it in sight."""
-        calls = [site.node for site in self._code.calls if self._is_of(site, read.site.node)]
+        calls = self._calls_of.get(read.site.node, ())
         return all(call in self._settled for call in calls) if calls else read.is_any
 
-    def _is_of(self, site: Site[libcst.Call], read: libcst.Call) -> bool:
-        """Tell whether a call is one of what ``getattr`` gives, also under another name."""
-        func = site.node.func
-        if not isinstance(func, libcst.Name):
-            return func is read
-        _, bindings = self._symbols.possible_bindings(func.value, site.scope)
-        return any(isinstance(binding, Assigned) and binding.value is read for binding in bindings)
+    @cached_property
+    def _calls_of(self) -> dict[libcst.CSTNode, list[libcst.Call]]:
+        """The calls of what ``getattr`` gives, also under another name, by the call of it."""
+        found: dict[libcst.CSTNode, list[libcst.Call]] = {}
+        reads = {read.site.node for read in self._reads}
+        for site in self._code.calls:
+            func, values = site.node.func, [site.node.func]
+            if isinstance(func, libcst.Name):
+                _, bindings = self._symbols.possible_bindings(func.value, site.scope)
+                values = [one.value for one in bindings if isinstance(one, Assigned) and one.value is not None]
+            for value in values:
+                if value in reads:
+                    found.setdefault(value, []).append(site.node)
+        return found
 
 
 def _start_of(key: libcst.BaseExpression) -> str | None:
