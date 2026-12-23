@@ -725,15 +725,25 @@ class Origins:
         return found if made is None else found.inside(made)
 
     def _asked_by_name(self, call: libcst.Call, scope: Scope) -> Value | None:
-        """Return what ``getfixturevalue`` gives a test or fixture, None for other calls and names not in sight."""
-        is_asking = isinstance(call.func, libcst.Attribute) and call.func.attr.value == GET_FIXTURE
-        function = self._symbols.raw_functions.get(scope) if is_asking else None
-        if function is None:
+        """
+        Return what ``getfixturevalue`` gives a test or fixture, None for other calls and names not in sight.
+
+        pytest gives it, as it gives the parameters of the function that has the ``request``: nothing in sight shows
+        that it is async before this run.
+        """
+        symbols, func = self._symbols, call.func
+        function = symbols.raw_functions.get(scope)
+        if function is None or not (isinstance(func, libcst.Attribute) and func.attr.value == GET_FIXTURE):
             return None
-        symbols, asked = self._symbols, self._symbols.names_asked(function, call) or ()
+        if not (asked := symbols.names_asked(function, call)):
+            return None
         filling = {name: symbols.fixtures_filling(function, name) for name in asked}
         filling = {name: found or [symbols.kwik_fixture_at(name, function)] for name, found in filling.items()}
-        return unite(self._given_by(one, name) for name, found in filling.items() for one in found) if asked else None
+        found = unite(self._given_by(one, name) for name, fixtures in filling.items() for one in fixtures)
+        request = func.value.value if isinstance(func.value, libcst.Name) else ""
+        _, bindings = symbols.possible_bindings(request, scope)
+        asking = next((one.function for one in bindings if isinstance(one, Received)), function)
+        return found.needing([Handed(asking.name)])
 
     def _given_by_kwik(self, fixture: str) -> Value:
         """Return the value of a fixture of kwik, by its name in the API table."""

@@ -216,6 +216,8 @@ SESSIONS = {
     "the call itself": ("request.getfixturevalue('session').flush()", True),
     "a fixture that gives it": ("s = request.getfixturevalue('own')\n    s.flush()", True),
     "a loop over names": ("for name in ['session', 'own']:\n        request.getfixturevalue(name).flush()", True),
+    "a result that something else gets": ("s = request.getfixturevalue('session')\n    unknown(s.scalar(1))", True),
+    "one that an object keeps": ("unknown.count = request.getfixturevalue('session').scalar(1)", True),
     "a connection": ("e = request.getfixturevalue('engine')\n    with e.connect() as c:\n        c.commit()", True),
     "what works with either": ("s = request.getfixturevalue('session')\n    s.add(1)", False),
     "a sync one": ("s = request.getfixturevalue('sync_session')\n    s.flush()", False),
