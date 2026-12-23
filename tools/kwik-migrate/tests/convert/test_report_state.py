@@ -2405,6 +2405,38 @@ def test_relationships_of_what_the_factories_of_kwik_give(tmp_path: Path) -> Non
     assert entries[0].fix == 'load it before, by its name: `await admin_context.session.refresh(role, ["users"])`'
 
 
+def test_the_session_that_loads_what_a_factory_gives(tmp_path: Path) -> None:
+    """It is one that the test has, or else the entry says to request it."""
+    tests = (
+        "pytest_plugins = ('kwik.testing.fixtures',)\n"
+        "def test_one(role_factory):\n    assert role_factory().users == []  # CV045\n"
+        "def test_two(role_factory, session):\n    assert role_factory().users == []  # CV045\n"
+    )
+    one, two = check(tmp_path, LOAD, KWIK_MODELS + tests)
+    fix = 'load it before, by its name: `await session.refresh(..., ["users"])`'
+    assert (one.fix, two.fix) == (f"{fix}, with the fixture `session`", fix)
+
+
+def test_relationships_of_what_a_fixture_makes_with_a_factory_of_kwik(tmp_path: Path) -> None:
+    """The test that requests the fixture reads them."""
+    tests = (
+        "import pytest\npytest_plugins = ('kwik.testing.fixtures',)\n"
+        "@pytest.fixture\ndef role(role_factory): return role_factory(name='a')\n"
+        "@pytest.fixture\ndef user(user_factory):\n    made = user_factory()\n    yield made\n"
+        "@pytest.fixture\ndef other(role): return role\n"
+        "@pytest.fixture\ndef book(session): return session.get(User, 1)\n"
+        "def test_one(role):\n    assert role.permissions == []\n    assert role.users == []  # CV045\n"
+        "def test_two(user, other):\n    assert user.roles == []\n    assert user.roles[0].users  # CV045\n"
+        "    assert other.users == []  # CV045\n"
+        "def test_three(book): assert book.roles == []\n"
+        "class TestOwn:\n    @pytest.fixture\n    def role(self, session): return made\n"
+        "    def test_four(self, role): assert role.users == []\n"
+    )
+    entry, *_ = check(tmp_path, LOAD, KWIK_MODELS + tests)
+    assert f"the object from line {entry.line - 2} does not have it" in entry.message
+    assert (entry.fix or "").endswith('`await session.refresh(role, ["users"])`, with the fixture `session`')
+
+
 def test_relationships_of_kwik_in_kwik_itself(tmp_path: Path) -> None:
     """Its own definitions count there."""
     models = (
@@ -2803,6 +2835,19 @@ def test_attribute_read_after_expire(tmp_path: Path, body: str) -> None:
         "session.expire(given, ['shelf'])\nsession.refresh(given, ['shelf', 'title'])",
         "session.expire(given, ['shelf'])\nsession.refresh(given)",
         "session.expire(given, ['shelf'])\ngiven.shelf = stmt",
+        # A new statement loads it again, where its options or the model do.
+        (
+            "session.expire(given, ['shelf'])\n"
+            "return session.scalar(select(Book).where(Book.id == 1).options(selectinload(Book.shelf)))"
+        ),
+        "session.expire(given, ['shelf'])\ngiven = session.get(Book, 1, options=[joinedload(Book.shelf)])",
+        "session.expire(given, ['labels'])\nreturn session.scalars(select(Book)).one()",
+        "session.expire(given, ['shelf'])  # CV037\nreturn session.scalar(select(Book))",
+        "session.expire(given, ['shelf'])  # CV037\nreturn session.scalar(select(Shelf))",
+        (
+            "book = session.scalar(select(Book).options(selectinload(Book.shelf)))\n"
+            "session.expire(book, ['shelf'])  # CV037\nreturn book"
+        ),
         # Another one is, or it was before.
         "session.expire(given, ['shelf'])  # CV037\nsession.refresh(given, ['labels'])\nsession.refresh(stmt)",
         "session.refresh(given, ['shelf'])\nsession.expire(given, ['shelf'])  # CV037",
@@ -2847,11 +2892,27 @@ def test_message_on_a_relationship_that_a_function_expires(tmp_path: Path) -> No
         "book = Book(title='x')\nreturn hasattr(book, given)",
         "return getattr(session.get(Node, 1), 'key'), hasattr(session, given)",
         "book = session.get(Book, 1)\nreturn {one.name: getattr(book, one.name) for one in Book.__table__.columns}",
+        # The names are in sight, and none is that of a relationship.
+        "book = session.get(Book, 1)\nreturn {name: getattr(book, name) for name in ('id', 'title')}",
+        "book = session.get(Book, 1)\nfor name in ['id', 'title']:\n    getattr(book, name)",
+        "book = session.get(Book, 1)\nreturn [getattr(book, name) for name in FIELDS]",
+        "book = session.get(Book, 1)\nown = ('id', 'title')\nreturn [getattr(book, name) for name in own]",
+        "book = session.get(Book, 1)\nname = 'title'\nreturn getattr(book, name)",
+        "book = session.get(Book, 1)\nreturn [getattr(book, name) for name in Book.__table__.columns.keys()]",
+        "book = session.get(Book, 1)\nreturn [getattr(book, name) for name in sorted(Book.__table__.c.keys())]",
+        # One of them is, or they are the names of something else after that.
+        "book = session.get(Book, 1)\nreturn [getattr(book, name) for name in ('id', 'shelf')]  # CV038",
+        (
+            "book = session.get(Book, 1)\nmade([getattr(book, given) for given in ('id', 'title')])\n"
+            "return getattr(book, given)  # CV038"
+        ),
+        "book = session.get(Book, 1)\nfor name in ('id',):\n    name = given\n    getattr(book, name)  # CV038",
+        "book = session.get(Book, 1)\nreturn [getattr(book, name) for name in ('id', given)]  # CV038",
     ],
 )
 def test_attribute_whose_name_is_not_written_out(tmp_path: Path, body: str) -> None:
     """It may be a relationship that is not loaded, for which ``hasattr`` raises as well."""
-    check_body(tmp_path, body, before=KWIK_MODELS)
+    check_body(tmp_path, body, before=f"{KWIK_MODELS}FIELDS = ('id', 'title')\n")
 
 
 def test_message_on_an_attribute_whose_name_is_not_written_out(tmp_path: Path) -> None:

@@ -13,11 +13,11 @@ from typing import TYPE_CHECKING, Literal, override
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.inference import PROPERTIES, TYPING, is_declaration, is_none, without_subscript
+from kwik_migrate.convert.inference import PROPERTIES, TYPING, argument, is_declaration, is_none, without_subscript
 from kwik_migrate.convert.scopes import Assigned, Defined, Entered, Imported, Received
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.sites import Code
@@ -129,6 +129,15 @@ class CallableReader:
     def is_outside(self, name: str) -> bool:
         """Tell whether a dotted name is one of a library."""
         return name.partition(".")[0] not in self._packages
+
+    def passed(self, function: RawFunction, position: int) -> Iterator[tuple[libcst.BaseExpression, Scope]]:
+        """Yield what the known callers of a function pass for a parameter, each with the scope of the call."""
+        name = function.parameters[position][1].name.value
+        for passing in (self._callers or {}).get(function, ()):
+            place = position - self._skipped(function, passing)
+            given = None if passing.call is None else argument(passing.call, place, name)
+            if given is not None:
+                yield given, passing.scope
 
     def _read(  # noqa: PLR0911
         self, expression: libcst.BaseExpression, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]

@@ -22,6 +22,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import Thing
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.mentions import names_taken
+from kwik_migrate.convert.scopes import Assigned, Received
 from kwik_migrate.convert.sites import Code, Site
 
 if TYPE_CHECKING:
@@ -228,12 +229,34 @@ class Clients:
     def is_for_tested_app(self, made: libcst.Call, scope: Scope) -> bool:
         """Tell whether a call makes a client of ``kwik_app.app``, for the fixture of that name."""
         app = argument(made, 0, "app")
+        return app is not None and self._is_of_kwik_app(app, scope)
+
+    def _is_of_kwik_app(self, app: libcst.BaseExpression, scope: Scope) -> bool:
         if not isinstance(app, libcst.Attribute) or app.attr.value != "app":
             return False
         fixtures = self._reader.fixtures_behind(app.value, scope)
         return bool(fixtures) and all(
             one is not None and names.KWIK_APP in {one.kwik, one.name if one.kwik is None else None} for one in fixtures
         )
+
+    def is_app_of_client(self, app: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether an expression is ``kwik_app.app`` or ``client.app``, or a name that may stand for it."""
+        pending, seen = [(app, scope)], set[libcst.BaseExpression]()
+        for node, at in pending:  # it grows
+            if self._is_of_kwik_app(node, at):
+                return True
+            if isinstance(node, libcst.Attribute) and node.attr.value == "app" and self.is_client(node.value, at):
+                return True
+            if not isinstance(node, libcst.Name) or node in seen:
+                continue
+            seen.add(node)
+            _, bindings = self._symbols.possible_bindings(node.value, at)
+            pending += [(one.value, one.scope) for one in bindings if isinstance(one, Assigned) and one.value]
+            received = [one for one in bindings if isinstance(one, Received)]
+            pending += [given for one in received for given in self._reader.passed(one.function, one.position)]
+            functions = [one.function for one in self._reader.fixtures_behind(node, at) if one and one.function]
+            pending += [(value, raw.scope) for raw in functions for value in (*raw.yielded, *raw.returned)]
+        return False
 
     def _is_not_named(self, raw: RawFunction) -> bool:
         """Tell whether a fixture is one of a module, whose name no other module imports or reads."""

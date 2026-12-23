@@ -118,6 +118,9 @@ LOAD_WITH = "load it with the object: {}"
 UNDER = "`.{}` on the option that loads `{}`, repeated if that one goes on,"
 IN_OPTIONS = "the options of the statement or of `get`"
 LOAD_BEFORE = "load it before, by its name: `{}`"
+SESSION = "session"
+WITH_FIXTURE = f", with the fixture `{SESSION}`"
+"""What a test does that has no session."""
 REFRESH = '{}.refresh({}, ["{}"])'
 LOAD_EACH = "load the roles before, and then what each has: `{}`, and for each `role` of `{}.roles` `{}`"
 CHECK_LOADED = "check that what loads the object loads `{}` with it"
@@ -397,7 +400,7 @@ class _Rules:
         object of that class, or calls code that loads one: it may be the same. What a test gives to ``delete`` is no
         longer in the session, and an expiration leaves it as it is. A relationship that
         ``expire(x, ["shelf"])`` names has its entry there when the function neither reads it nor loads it again: who
-        reads it later cannot do it.
+        reads it later cannot do it. Any object of the class that it gets with the relationship counts for that.
 
         ``CV045`` is for a relationship that the object was not loaded with, and ``CV038`` for one where that is not
         proven: the class of the object, or its options, are not in sight, or it is loaded on another path. An object is
@@ -409,10 +412,11 @@ class _Rules:
         certain, with a sync session too; ``User.permissions`` reads two of them. Kwik loads none with the user of a
         context, so this is a ``CV045`` when the function is given the context, and a ``CV038`` for any other object
         that comes from elsewhere. Tests are given objects by the fixtures of kwik, with everything loaded, and what a
-        factory of kwik makes in a test has the relationships that the API table names.
+        factory of kwik makes in a test or a fixture has the relationships that the API table names.
 
-        A ``CV038`` also stands at ``hasattr(x, name)`` and ``getattr(x, name)`` whose name is not written out, when the
-        class of ``x`` is known and has such a relationship: the name may be that one, and then both raise.
+        A ``CV038`` also stands at ``hasattr(x, name)`` and ``getattr(x, name)`` whose name is not in sight, when the
+        class of ``x`` is known and has such a relationship: the name may be that one, and then both raise. A name of a
+        collection that is written out is in sight, and those of the columns of a table are no relationships.
 
         A ``CV045`` can stand at a read that works: where the session has the related object already, after
         ``awaitable_attrs``, and where another function, a comprehension or a lambda loaded the relationship. So can a
@@ -438,8 +442,8 @@ class _Rules:
         ``first, *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and ``+`` give, what is more than four
         relationships away, and a variable that may hold very many different values. The defaults, decorators and base
         classes of functions and classes inside the function, or what these read. What ``.query(...)`` gives has a code
-        of its own. What a fixture or a helper of the tests makes with a factory of kwik, and what a function expires by
-        names that are not written out.
+        of its own. What a helper of the tests makes with a factory of kwik, and what a function expires by names that
+        are not written out.
         """
         held = HeldReads(self._analysis)
         reader = ObjectReader(self._sessions, held)
@@ -521,7 +525,9 @@ class _Rules:
             roles = REFRESH.format(session, holder, "roles")
             return LOAD_EACH.format(roles, holder, REFRESH.format(session, "role", "permissions"))
         call = REFRESH.format(session, holder, read.node.attr.value)
-        return LOAD_BEFORE.format(f"await {call}" if is_async else call)
+        is_missing = session == SESSION and SESSION not in info.scope.bindings
+        is_requested = is_missing and self._symbols.is_run_by_pytest(self._symbols.raw_functions[info.scope])
+        return LOAD_BEFORE.format(f"await {call}" if is_async else call) + WITH_FIXTURE * is_requested
 
     def _one_session(self, info: FunctionInfo, found: set[str]) -> str:
         """

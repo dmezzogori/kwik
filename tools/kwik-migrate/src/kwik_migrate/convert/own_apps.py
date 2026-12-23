@@ -3,17 +3,19 @@ The applications that tests make for themselves, and what takes the place of the
 
 A sync client that a test makes by hand for such an application works in 2.0 as it is: the requests have sessions of
 their own, in the event loop of the client. That is not so when they share the session of the test, because something
-overrides the dependency for it or the test has one, or when an ``IdentityAwareTestClient`` awaits them
-(``OwnApps.may_stay``).
+overrides the dependency for it or the test has one, when the test sets the session factory of the application, or when
+an ``IdentityAwareTestClient`` awaits them (``OwnApps.may_stay``).
 
 An override is right when all it gives is an async session once the project is converted, or a mock with the class of
-one as its ``spec`` (``OwnApps.is_right``).
+one as its ``spec`` (``OwnApps.is_right``). On the application of kwik's client none may be left when the test ends
+(``OwnApps.left_in_client``).
 """
 
 from __future__ import annotations
 
 from functools import cached_property
-from typing import TYPE_CHECKING
+from itertools import takewhile
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import libcst
 import libcst.matchers as m
@@ -23,6 +25,7 @@ from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.patches import MOCKS, OVERRIDES, is_session_dependency, overrides_in
 from kwik_migrate.convert.scopes import parameters_of
 from kwik_migrate.convert.sites import Code
+from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.tests_graph import graph_of
 
 if TYPE_CHECKING:
@@ -32,9 +35,28 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.sites import Site
 
-SESSION = "session"
-"""The fixture of kwik with the session of the test."""
 APPS = (names.FASTAPI, names.STARLETTE, names.KWIK)
+STATE, FACTORY = names.APP_SESSION_FACTORY
+SETS_FACTORY = m.Attribute(value=m.Attribute(attr=m.Name(STATE)), attr=m.Name(FACTORY))
+MONKEYPATCH = "monkeypatch"
+BY_MONKEYPATCH = m.Call(func=m.Attribute(value=m.Name(MONKEYPATCH), attr=m.Name("setitem")))
+BY_PATCH = m.Call(func=m.Attribute(attr=m.Name("dict")))
+"""An override that is undone by itself, with the fixture and with the block."""
+OF_APP, KEY = m.Attribute(attr=m.Name(OVERRIDES)), m.SaveMatchedNode(m.DoNotCare(), "key")
+CLEARS = m.Call(func=m.Attribute(value=OF_APP, attr=m.Name("clear")))
+TAKES_OUT = m.Call(func=m.Attribute(value=OF_APP, attr=m.Name("pop")), args=[m.Arg(KEY), m.ZeroOrMore()]) | m.Del(
+    m.Subscript(value=OF_APP, slice=[m.SubscriptElement(m.Index(KEY))])
+)
+
+
+class _Overridden(NamedTuple):
+    """A dependency that a test overrides ``at`` a place, inside a ``node``, on an application."""
+
+    node: libcst.CSTNode
+    at: Site[Any]
+    dependency: libcst.BaseExpression
+    value: libcst.BaseExpression
+    app: libcst.BaseExpression
 
 
 class OwnApps:
@@ -85,6 +107,37 @@ class OwnApps:
             if not definitions:
                 yield None, scope
 
+    def _overrides(self) -> Iterator[_Overridden]:
+        """Yield what the tests override."""
+        parts = [(target, Code(stored=[(target, site)])) for code in self._code for target, site in code.stored]
+        parts += [(site.node, Code(calls=[site])) for site in self._sites.values()]
+        for node, code in parts:
+            for at, dependency, value in overrides_in(code, self._symbols):
+                for holder in m.findall(node, m.Attribute(attr=m.Name(OVERRIDES))):
+                    yield _Overridden(node, at, dependency, value, libcst.ensure_type(holder, libcst.Attribute).value)
+
+    @cached_property
+    def left_in_client(self) -> set[libcst.CSTNode]:
+        """The overrides on the application of kwik's client that nothing there takes out again, which it refuses."""
+        is_of_client = self._graph.clients.is_app_of_client
+        return {
+            one.at.node
+            for one in self._overrides()
+            if is_of_client(one.app, one.at.scope) and not self._is_taken_out(one)
+        }
+
+    def _is_taken_out(self, one: _Overridden) -> bool:
+        """Tell whether what overrides a dependency, or the function around it, takes it out before the client ends."""
+        owner, scope, graph = one.at.owner, one.at.scope, self._graph
+        if m.matches(one.node, BY_PATCH) or not isinstance(owner, FunctionInfo):
+            return m.matches(one.node, BY_PATCH)
+        if m.matches(one.node, BY_MONKEYPATCH):  # pytest takes down last what it sets up first
+            before = [*takewhile(lambda name: name != MONKEYPATCH, graph.requests(owner.name))]
+            return any(it.kwik == names.CLIENT for name in before for it in graph.set_up_for(name, owner.name))
+        name, body = self._symbols.resolve(one.dependency, scope), owner.node.body
+        keys = [cast("libcst.BaseExpression", found["key"]) for found in m.extractall(body, TAKES_OUT)]
+        return bool(m.findall(body, CLEARS)) or any(self._symbols.resolve(key, scope) == name for key in keys)
+
     # -- clients that are made by hand -------------------------------------------------------------------------
 
     @cached_property
@@ -98,8 +151,10 @@ class OwnApps:
     def may_stay(self, site: Site[libcst.Call]) -> bool:
         """Tell whether a client that is made by hand is for an application of the tests, and works as it is."""
         app = argument(site.node, 0, "app")
-        if app is None or site.node in self._awaited or self._has_session(site.caller):
+        if app is None or site.node in self._awaited:
             return False
+        if site.caller in self._symbols.functions and self._graph.has_session(site.caller):
+            return False  # which the application may be given then
         made = self._made_for(app, site.scope)
         return bool(made) and made.isdisjoint(self._sharing)
 
@@ -134,18 +189,22 @@ class OwnApps:
 
     @cached_property
     def _sharing(self) -> set[libcst.Call]:
-        """The applications for whose requests something in the tests overrides the session."""
-        parts = [(target, site, Code(stored=[(target, site)])) for code in self._code for target, site in code.stored]
-        parts += [(site.node, site, Code(calls=[site])) for site in self._sites.values()]
+        """The applications for whose requests something in the tests gives the session, or the factory of it."""
         found: set[libcst.Call] = set()
-        for node, site, code in parts:
-            for at, dependency, value in overrides_in(code, self._symbols):
-                if is_session_dependency(dependency, at.scope, self._symbols) or self.is_right(value, at.scope):
-                    for holder in m.findall(node, m.Attribute(attr=m.Name(OVERRIDES))):
-                        found |= self._made_for(libcst.ensure_type(holder, libcst.Attribute).value, site.scope)
+        for one in self._overrides():
+            scope = one.at.scope
+            if is_session_dependency(one.dependency, scope, self._symbols) or self.is_right(one.value, scope):
+                found |= self._made_for(one.app, scope)
+        setting: set[str] = set()
+        """The functions that set the factory of an application, which may be the lifespan of one."""
+        for code in self._code:
+            for target, site in code.stored:
+                if m.matches(target, SETS_FACTORY):
+                    state = libcst.ensure_type(libcst.ensure_type(target, libcst.Attribute).value, libcst.Attribute)
+                    found |= self._made_for(state.value, site.scope)
+                    setting.add(site.caller)
+        for call, site in self._sites.items():
+            lifespan = argument(call, None, "lifespan")
+            if lifespan is not None and any(one.name in setting for one in self._graph.things(lifespan, site.scope)):
+                found.add(call)
         return found
-
-    def _has_session(self, function: str) -> bool:
-        """Tell whether kwik's session is set up for a test or fixture, which the application may be given then."""
-        is_known = function in self._symbols.functions
-        return is_known and any(one.kwik == SESSION for one in self._graph.set_up_by(function))

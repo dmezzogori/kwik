@@ -47,7 +47,7 @@ from kwik_migrate.convert.loaded import (
     without_entities,
 )
 from kwik_migrate.convert.models import MODEL, SELECT_OPTIONS, SQLALCHEMY
-from kwik_migrate.convert.scopes import Received
+from kwik_migrate.convert.scopes import Assigned, Received
 from kwik_migrate.convert.session_calls import shown
 
 if TYPE_CHECKING:
@@ -113,6 +113,9 @@ FILLS = frozenset({"append", "add", "insert", "extend"})
 LISTS = frozenset({"list", "tuple", "set", "frozenset", "reversed", "iter"})
 CHOOSERS = frozenset({"sorted", "min", "max"})
 """The functions that give a ``key`` each item."""
+SAME_ITEMS = LISTS | {"sorted"}
+COLUMNS = frozenset({"columns", "c", "column_attrs"})
+"""What has the columns of a table or mapper, by their names."""
 
 MAX_DEPTH = 3
 """How many functions and constants are followed from one to the other."""
@@ -147,6 +150,11 @@ class CallReader(ABC):
         """The classes of what a test loads after each expiration, which may be the objects that this one expired."""
         self._deleted: set[str] = set()
         """The names that a test gives to a method ``delete``: an expiration leaves what is no longer in the session."""
+        self._named: dict[str, libcst.BaseExpression] = {}
+        """What the loop goes over whose items a variable has."""
+        fixtures = self._symbols.manifest.fixtures.values()
+        self._factory_models = {spec.value_type for spec in fixtures if spec.loads is not None}
+        """The classes of what the factories of kwik make for the tests."""
 
     @property
     def state(self) -> State:
@@ -164,7 +172,7 @@ class CallReader(ABC):
     def _lambda(self, node: libcst.Lambda, first: Values = NOTHING) -> Values: ...
 
     @abstractmethod
-    def _read_by_name(self, node: libcst.Call, objects: Sequence[Entity]) -> None: ...
+    def _read_by_name(self, node: libcst.Call, objects: Sequence[Entity], names: set[str] | None) -> None: ...
 
     @abstractmethod
     def _write(self, holder: libcst.Name, attribute: str | None, value: libcst.BaseExpression | None) -> None: ...
@@ -353,6 +361,11 @@ class CallReader(ABC):
         at = self._at(node)
         if not (isinstance(node.func, libcst.Attribute) and node.func.attr.value == CREATE):
             self._note_loaded({model.cls for model in models if isinstance(model, Model) and model.cls is not None})
+        for (name, attribute), (_, cls) in [*self._expired.items()]:
+            loading = [one for one in models if isinstance(one, Model) and self._reader.is_related(one.cls or "", cls)]
+            is_eager = self._models.lazy(cls, attribute) is None
+            if loading and (is_eager or loads.cover(cls, attribute, self._reader.is_related)):
+                del self._expired[name, attribute]
         return frozenset(
             Entity(model.cls, at, loads, None if model.is_alias else place)
             for model in models
@@ -675,8 +688,36 @@ class CallReader(ABC):
         # What has a ``name`` is a column, or a member of an enumeration.
         is_open = name in {"hasattr", "getattr"} and not matches(argument(node, 1), Attribute(attr=Name("name")))
         if is_open and _string(argument(node, 1)) is None:
-            self._read_by_name(node, entities(first))
+            self._read_by_name(node, entities(first), self._names_for(argument(node, 1)))
         return NOTHING
+
+    def _names_for(self, node: libcst.BaseExpression | None) -> set[str] | None:
+        """Return the names that a variable may be, where a loop goes over them or it has one: None if not in sight."""
+        if not isinstance(node, libcst.Name):
+            return None
+        if (items := self._named.get(node.value)) is not None:
+            return self._strings_in(items, self._scope)
+        match self._symbols.possible_bindings(node.value, self._scope):
+            case _, [Assigned(value=libcst.SimpleString() as value)]:
+                return {str(value.evaluated_value)}
+        return None
+
+    def _strings_in(self, node: libcst.BaseExpression, scope: Scope, depth: int = 0) -> set[str] | None:
+        """Return the strings in a collection that is written out, there or in the value of a variable."""
+        match node:
+            case libcst.Tuple(elements=elements) | libcst.List(elements=elements) | libcst.Set(elements=elements):
+                texts = [_string(element.value) for element in elements]
+                return None if None in texts else {text for text in texts if text is not None}
+            case libcst.Call(func=libcst.Attribute(value=libcst.Attribute(attr=held), attr=libcst.Name(value="keys"))):
+                return set() if held.value in COLUMNS else None
+            case libcst.Call(func=libcst.Name(value=name), args=[libcst.Arg(value=inner)]) if name in SAME_ITEMS:
+                return self._strings_in(inner, scope, depth)
+            case libcst.Name(value=name) if depth < MAX_DEPTH:
+                bindings = self._symbols.variable_bindings(self._symbols.resolve(node, scope))
+                match bindings or self._symbols.possible_bindings(name, scope)[1]:
+                    case [Assigned(value=value, scope=at)] if value is not None:
+                        return self._strings_in(value, at, depth + 1)
+        return None
 
 
 def dotted(node: libcst.BaseExpression | None) -> str:

@@ -49,7 +49,7 @@ from kwik_migrate.convert.loaded import (
 from kwik_migrate.convert.loading import MAX_DEPTH, WITHOUT_LOADING, CallReader, dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE, UNMAPPED, models_of
 from kwik_migrate.convert.names import CONTEXT
-from kwik_migrate.convert.scopes import Assigned, Derived, bound_names, parameters_of
+from kwik_migrate.convert.scopes import Assigned, Derived, Received, bound_names, parameters_of
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -161,7 +161,7 @@ class ObjectReader:
             if depth < MAX_DEPTH:
                 walker = _Walker(self, info.scope, depth + 1, receiver)
                 walker.run_function(info.node)
-                values = walker.returned
+                values = walker.returned | (walker.yielded if info.pytest_role == "fixture" else NOTHING)
                 self._loads.setdefault((function, depth), set()).update(walker.loads)
             self._gives[key] = values
         return self._gives[key]
@@ -196,6 +196,7 @@ class _Walker(CallReader):
         self.returned: Values = NOTHING
         self._expires = False
         """Whether it is a test that expires objects: what its fixtures give matters then."""
+        self.yielded: Values = NOTHING
         self._breaks: list[list[State | None]] = []
         self._continues: list[list[State | None]] = []
 
@@ -354,7 +355,13 @@ class _Walker(CallReader):
             return left
         left = self.state.copy()
         self._store(node.target, self.state.values[items])
+        self._name_items(node)
         return left
+
+    def _name_items(self, loop: libcst.For | libcst.CompFor) -> None:
+        """Note what a loop goes over, which may be names that its variable has."""
+        if isinstance(loop.target, libcst.Name):
+            self._named[loop.target.value] = loop.iter
 
     def _try(self, node: libcst.Try | libcst.TryStar) -> None:
         raised: State | None = self.state.copy()
@@ -428,6 +435,7 @@ class _Walker(CallReader):
         state = self.state
         track = state.tracks.get(source.value) if isinstance(source, libcst.Name) else None
         track = started(values) if track is None else track
+        self._named.pop(name, None)
         state.unbind(name)
         state.values[name] = values
         if track is not None:
@@ -468,6 +476,9 @@ class _Walker(CallReader):
                 return self._call(node) or self._given(node)
             case libcst.Await(expression=inner):
                 return self.value(inner)
+            case libcst.Yield(value=libcst.BaseExpression() as inner):
+                self.yielded |= self.value(inner)
+                return NOTHING
             case libcst.NamedExpr(target=target, value=inner):
                 values = self.value(inner)
                 self._store(target, values, inner)
@@ -523,7 +534,24 @@ class _Walker(CallReader):
                 self._visit(child)
 
     def _name(self, node: libcst.Name) -> Values:
-        return self.state.values.get(node.value) or self._given(node) or self._defined(node)
+        found = self.state.values.get(node.value) or self._made_in_fixture(node)
+        return found or self._given(node) or self._defined(node)
+
+    def _made_in_fixture(self, node: libcst.Name) -> Values:
+        """Return what a fixture that a test requests has made with a factory of kwik."""
+        name, symbols = node.value, self._symbols
+        if self._scope.module not in symbols.test_modules:
+            return NOTHING
+        match symbols.possible_bindings(name, self._scope):
+            case _, [Received(function=function, position=position)] if name in symbols.fixture_parameters(function):
+                fixtures = [one and one.function for one in symbols.fixtures_filling(function, name)]
+                given = [self._reader.given_by(one.name, self._depth) if one else NOTHING for one in fixtures]
+                made = entities(NOTHING.union(*given))
+                # No statement gives what a factory makes, so that has no place for options.
+                if made and all(given) and all(one.cls in self._factory_models and one.place is None for one in made):
+                    at = self._at(function.parameters[position][1])
+                    self.state.values[name] = frozenset(replace(one, at=at) for one in made)
+        return self.state.values.get(name, NOTHING)
 
     def _given(self, node: libcst.BaseExpression) -> Values:
         """Return the object that a function gets from elsewhere, of which its type says the class and nothing else."""
@@ -559,11 +587,12 @@ class _Walker(CallReader):
         """Read a comprehension, whose names are its own, and return what the last of ``parts`` gives."""
         loop: libcst.CompFor | None = node.for_in
         items, found, noted = iterate(self.value(node.for_in.iter)), NOTHING, None
-        outer = self.state
+        outer, named = self.state, {**self._named}
         self._state = outer.copy()
         while loop is not None:
             found |= items
             self._store(loop.target, items)
+            self._name_items(loop)
             for condition in loop.ifs:
                 _, self._state, false = self._test(condition.test)
                 # Each item comes to the first condition, and not to what follows it.
@@ -572,6 +601,7 @@ class _Walker(CallReader):
             items = NOTHING if loop is None else iterate(self.value(loop.iter))
         values = [self.value(part) for part in parts]
         self._leave(outer, found, self.state.noted if noted is None else noted)
+        self._named = named
         return values[-1]
 
     def _leave(self, outer: State, items: Values, noted: frozenset[Note]) -> None:
@@ -663,11 +693,16 @@ class _Walker(CallReader):
             self.found[node] = found
             state.noted |= {(keys, attribute)}
 
-    def _read_by_name(self, node: libcst.Call, objects: Sequence[Entity]) -> None:
-        """Note, once for an object, that a name which is not written out may be that of a relationship it lacks."""
+    def _read_by_name(self, node: libcst.Call, objects: Sequence[Entity], names: set[str] | None) -> None:
+        """
+        Note, once for an object, that a name which is not written out may be that of a relationship it lacks.
+
+        ``names`` has those that it may be, None when they are not in sight.
+        """
         keys, lacking = frozenset(one.key for one in objects), set[str]()
+        possible = self._models.lazy_names if names is None else names & self._models.lazy_names.keys()
         for one in objects:
-            for name in self._models.lazy_names if one.cls is not None and one.stage != "new" else ():
+            for name in possible if one.cls is not None and one.stage != "new" else ():
                 lack = self._lacking(one, name)
                 if lack is not None and lack[2] != DYNAMIC:
                     lacking.add(f"{_last(one.cls)}.{name}")

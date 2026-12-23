@@ -70,7 +70,8 @@ REMOVE_IT = (
 )
 MOCK_IT = (
     "give it an async mock, to go on seeing what the application does with its session: an `async def` override that "
-    "yields a `MagicMock(spec=AsyncSession)`, of `sqlalchemy.ext.asyncio`"
+    "yields a `MagicMock(spec=AsyncSession)`, of `sqlalchemy.ext.asyncio`, and take it out again before the test ends: "
+    "`client` refuses an override that is left"
 )
 RESPONSE = "`{}` annotates a response of kwik's client, which is an `{}` in 2.0"
 RENAME = "name `{}`"
@@ -282,7 +283,8 @@ class CallsInTests(Hook):
             Finding("CV055", site.node, OWN_SESSION, MOCK_IT if own.gives_mock(value, site.scope) else REMOVE_IT)
             for site, dependency, value in overrides_in(self._code, self.context.symbols)
             if is_session_dependency(dependency, site.scope, self.context.symbols)
-            if site.caller not in self._made_by_hand and not own.is_right(value, site.scope)
+            if site.caller not in self._made_by_hand
+            if site.node in own.left_in_client or not own.is_right(value, site.scope)
         ]
         for finding in found:
             self.context.report(*finding)

@@ -511,7 +511,11 @@ class Patches:
             return _Other.OF_TASK
         if one.target is None:
             return self._outside(one)
-        return self._known(one.target, one) or self._member(one.target, one) or self._variable(one.target, one)
+        found = self._known(one.target, one) or self._member(one.target, one)
+        name = self._symbols.resolve(one.target, one.scope) or ""
+        if found is None and name.startswith(f"{KWIK}.") and KWIK not in self._packages:
+            found = self._imported(name, one)  # an attribute of a module of kwik that the table does not have there
+        return found or self._variable(one.target, one)
 
     def _known(self, target: libcst.Name | libcst.Attribute, one: _Replaced) -> _What | None:
         """Return what a function, class, module or object of a known class is, None for anything else."""

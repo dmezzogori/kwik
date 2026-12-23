@@ -304,6 +304,20 @@ class FixtureGraph(FixtureCalls):
                 found |= {one.function.name for one in (fixture, *others) if one.function is not None}
         return found
 
+    def has_session(self, function: str) -> bool:
+        """
+        Tell whether a test or fixture, or a fixture that it leads to, asks for a session, or for a context with one.
+
+        The fixtures of kwik that only make a row in it, or have a connection of their own, are none of these.
+        """
+        symbols, rows = self._reader.symbols, self._reader.symbols.manifest.fixtures
+        return any(
+            self._gives_session(one)
+            or (one.kwik is not None and symbols.is_subclass(rows[one.kwik].value_type, names.CONTEXT))
+            for name in dict.fromkeys([*self.requests(function), *self._reader.asked_for(function)])
+            for one in self._behind(function, name)
+        )
+
     def _gives_session(self, fixture: FixtureAt) -> bool:
         """Tell whether a fixture is the session of kwik, or gives an async one."""
         if fixture.kwik is not None or fixture.function is None:
