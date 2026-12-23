@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
@@ -53,6 +53,16 @@ def test_the_application_is_passed_on(monkeypatch: pytest.MonkeyPatch, run: Magi
     give_arguments(monkeypatch, APPLICATION)
 
     main()
+
+    run.assert_called_once_with(APPLICATION)
+
+
+def test_the_version_is_looked_up_only_when_asked_for(monkeypatch: pytest.MonkeyPatch, run: MagicMock) -> None:
+    """A source tree that is not installed as a package has no version, and its application starts."""
+    give_arguments(monkeypatch, APPLICATION)
+
+    with patch("kwik.__main__.version", side_effect=PackageNotFoundError("kwik")):
+        main()
 
     run.assert_called_once_with(APPLICATION)
 

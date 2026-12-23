@@ -55,8 +55,13 @@ def _application_argument() -> str | None:
         help="the Kwik object to serve, as myproject.main:kwik_app, from the current directory or an installed "
         "package; without it, an application with kwik's own routes",
     )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {version('kwik')}")
-    return parser.parse_args().application
+    parser.add_argument("--version", action="store_true", help="show the version of kwik and exit")
+    arguments = parser.parse_args()
+    if arguments.version:
+        # Looked up only here: a source tree that is not installed has no version, and starts all the same.
+        sys.stdout.write(f"{parser.prog} {version('kwik')}\n")
+        parser.exit()
+    return arguments.application
 
 
 def main() -> None:
