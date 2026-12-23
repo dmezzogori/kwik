@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from kwik._access import ACCESS_ADMINISTRATION, administers_access
 from kwik.core.enum import Permissions
 from kwik.crud import crud_permissions
 from kwik.dependencies import ListQuery, Settings, UserContext, forbid_privilege_escalation, has_permission
@@ -15,6 +16,27 @@ if TYPE_CHECKING:
     from kwik.models import Permission, Role
 
 permissions_router = AuthenticatedRouter(prefix="/permissions")
+
+
+async def _forbid_taking(permission_id: int, context: UserContext, settings: Settings) -> None:
+    """
+    Refuse to take a permission that the caller lacks away from the roles that have it.
+
+    It protects the accounts that hold it from callers who do not. A permission that no role has protects nobody, and
+    whoever administers access control could give themselves any.
+
+    Raises:
+        EntityNotFoundError: If the permission does not exist
+        AccessDeniedError: If a role has the permission and the caller lacks it
+
+    """
+    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
+    if await administers_access(context.user, context):
+        return
+    if await crud_permissions.get_roles_assigned_to(permission=permission, context=context):
+        await forbid_privilege_escalation(
+            actor=context.user, permissions=(permission.name,), settings=settings, context=context
+        )
 
 
 @permissions_router.get(
@@ -80,7 +102,7 @@ async def update_permission(
     if permission_in.name != permission.name:
         await forbid_privilege_escalation(
             actor=context.user,
-            permissions=(Permissions.role_update, Permissions.permission_update),
+            permissions=ACCESS_ADMINISTRATION,
             settings=settings,
             context=context,
         )
@@ -126,7 +148,7 @@ async def read_available_roles_for_permission(permission_id: int, context: UserC
     response_model=PermissionProfile,
     dependencies=(has_permission(Permissions.permission_delete),),
 )
-async def purge_all_roles(permission_id: int, context: UserContext) -> Permission:
+async def purge_all_roles(permission_id: int, context: UserContext, settings: Settings) -> Permission:
     """
     Remove all existing associations of a permission to any role.
 
@@ -134,11 +156,13 @@ async def purge_all_roles(permission_id: int, context: UserContext) -> Permissio
 
     Raises:
         EntityNotFoundError: If the provided permission does not exist
+        AccessDeniedError: If a role has the permission and the caller lacks it
 
     Permissions required:
         * `permission_delete`
 
     """
+    await _forbid_taking(permission_id, context, settings)
     return await crud_permissions.purge_all_roles(permission_id=permission_id, context=context)
 
 
@@ -147,17 +171,19 @@ async def purge_all_roles(permission_id: int, context: UserContext) -> Permissio
     response_model=PermissionProfile,
     dependencies=(has_permission(Permissions.permission_delete),),
 )
-async def delete_permission(permission_id: int, context: UserContext) -> Permission:
+async def delete_permission(permission_id: int, context: UserContext, settings: Settings) -> Permission:
     """
     Delete a permission and remove all existing associations of it to any role.
 
     Raises:
         EntityNotFoundError: If the provided permission does not exist
+        AccessDeniedError: If a role has the permission and the caller lacks it
 
     Permissions required:
         * `permission_delete`
 
     """
+    await _forbid_taking(permission_id, context, settings)
     return await crud_permissions.delete(entity_id=permission_id, context=context)
 
 

@@ -53,6 +53,11 @@ ADDED_DEPENDENCIES = {
     ("GET", "/users/me/permissions"): ["_get_user_context"],
     ("GET", "/users/me/roles"): ["_get_user_context"],
     ("PUT", "/permissions/{permission_id}"): ["_get_settings"],
+    ("DELETE", "/permissions/{permission_id}"): ["_get_settings"],
+    ("DELETE", "/permissions/{permission_id}/roles"): ["_get_settings"],
+    ("DELETE", "/roles/{role_id}/permissions"): ["_get_settings"],
+    ("DELETE", "/roles/{role_id}/users"): ["_get_settings"],
+    ("DELETE", "/roles/{role_id}/users/{user_id}"): ["_get_settings"],
 }
 CHECK_PERMISSIONS = "has_permission.<locals>.check_permissions"
 # FastAPI's own classes: they are not async, so FastAPI makes the instance in a worker thread.

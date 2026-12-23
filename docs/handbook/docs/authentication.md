@@ -332,10 +332,16 @@ Wire the store in with the `make_store` factory shown above. `self.db.bind` is t
 
 Some permissions act on other accounts: `impersonification`, `password_reset`, `user_update`, and `role_update` with `user_update` (putting users in roles). kwik's endpoints refuse to use them beyond the caller's own permissions:
 
-- `POST /login/impersonate`, `PUT /users/{id}` and `PUT /users/{id}/reset-password` answer `403` when the target user holds a permission the caller lacks.
+- `POST /login/impersonate`, `PUT /users/{id}` and `PUT /users/{id}/reset-password` answer `403` when the target user holds a permission the caller lacks. The permissions of the inactive roles of the target count too, because somebody may activate the role again.
 - `POST /roles/{id}/users`, and `PUT /roles/{id}` when it activates an inactive role, answer `403` when the role grants a permission the caller lacks.
+- `PUT /roles/{id}` with a new name, `DELETE /roles/{id}/permissions`, `DELETE /roles/{id}/users` and `DELETE /roles/{id}/users/{user_id}` answer `403` in the same case, and `DELETE /permissions/{id}` and `DELETE /permissions/{id}/roles` when the caller lacks the permission and a role has it: what others hold protects their accounts.
+- `PUT /permissions/{id}` with a new name answers `403` without `role_update`, because permissions are checked by name.
 
-Acting on oneself is always allowed. Assigning permissions to roles is not covered, because a newly created permission is held by nobody: `role_update` with `permission_update` is the right to administer access control, so grant that pair to administrators only. The pair is also needed to change the name of a permission with `PUT /permissions/{id}`, because permissions are checked by name; `permission_update` alone gets `403`. Your own endpoints can apply the rule with `await kwik.dependencies.forbid_privilege_escalation(actor=..., target=..., permissions=..., settings=..., context=...)`. `PRIVILEGE_ESCALATION_GUARD=False` switches it off.
+Acting on oneself is always allowed. `role_update` with `permission_update` is the right to administer access control: whoever holds both can assign any permission to a role, which is not covered because a newly created permission is held by nobody, and the last two rules do not stop them. Grant that pair to administrators only.
+
+The guard compares permissions. A role that grants none is not protected, so let your code check a permission, and not the name of a role, for what matters.
+
+Your own endpoints can apply the rule with `await kwik.dependencies.forbid_privilege_escalation(actor=..., target=..., permissions=..., settings=..., context=...)`. `PRIVILEGE_ESCALATION_GUARD=False` switches it off.
 
 ## API keys {#api-keys}
 

@@ -1222,14 +1222,14 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.api.endpoints.login.stop_impersonating` | function | coroutine |  |
 | `kwik.api.endpoints.login.test_token` | function | coroutine |  |
 | `kwik.api.endpoints.permissions.create_permission` | function | coroutine |  |
-| `kwik.api.endpoints.permissions.delete_permission` | function | coroutine |  |
+| `kwik.api.endpoints.permissions.delete_permission` | function | coroutine | New parameters, passed by keyword: `settings`. |
 | `kwik.api.endpoints.permissions.permissions_router` | instance | unchanged | Instance of `kwik.routers.AuthenticatedRouter`. Also importable as `kwik.api.endpoints.permissions_router`. |
-| `kwik.api.endpoints.permissions.purge_all_roles` | function | coroutine |  |
+| `kwik.api.endpoints.permissions.purge_all_roles` | function | coroutine | New parameters, passed by keyword: `settings`. |
 | `kwik.api.endpoints.permissions.read_available_roles_for_permission` | function | coroutine |  |
 | `kwik.api.endpoints.permissions.read_permission_by_id` | function | coroutine |  |
 | `kwik.api.endpoints.permissions.read_permissions` | function | coroutine |  |
 | `kwik.api.endpoints.permissions.read_roles_by_permission` | function | coroutine |  |
-| `kwik.api.endpoints.permissions.update_permission` | function | coroutine |  |
+| `kwik.api.endpoints.permissions.update_permission` | function | coroutine | New parameters, passed by keyword: `settings`. |
 | `kwik.api.endpoints.roles.assign_permission_to_role` | function | coroutine |  |
 | `kwik.api.endpoints.roles.assign_user_to_role` | function | coroutine |  |
 | `kwik.api.endpoints.roles.available_users_for_role` | function | coroutine |  |
@@ -1239,10 +1239,10 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.api.endpoints.roles.read_permissions_by_role` | function | coroutine |  |
 | `kwik.api.endpoints.roles.read_role_by_id` | function | coroutine |  |
 | `kwik.api.endpoints.roles.read_roles` | function | coroutine |  |
-| `kwik.api.endpoints.roles.remove_all_permissions_from_role` | function | coroutine |  |
-| `kwik.api.endpoints.roles.remove_all_users_from_role` | function | coroutine |  |
+| `kwik.api.endpoints.roles.remove_all_permissions_from_role` | function | coroutine | New parameters, passed by keyword: `settings`. |
+| `kwik.api.endpoints.roles.remove_all_users_from_role` | function | coroutine | New parameters, passed by keyword: `settings`. |
 | `kwik.api.endpoints.roles.remove_permission_from_role` | function | coroutine |  |
-| `kwik.api.endpoints.roles.remove_user_from_role` | function | coroutine |  |
+| `kwik.api.endpoints.roles.remove_user_from_role` | function | coroutine | New parameters, passed by keyword: `settings`. |
 | `kwik.api.endpoints.roles.roles_router` | instance | unchanged | Instance of `kwik.routers.AuthenticatedRouter`. Also importable as `kwik.api.endpoints.roles_router`. |
 | `kwik.api.endpoints.roles.update_role` | function | coroutine |  |
 | `kwik.api.endpoints.roles.users_with_role` | function | coroutine |  |

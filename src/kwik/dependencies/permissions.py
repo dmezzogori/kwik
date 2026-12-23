@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import Depends
 
+from kwik._access import reaches_beyond
 from kwik.crud import Context, crud_users
 from kwik.exceptions import AccessDeniedError
 
@@ -59,20 +60,18 @@ async def forbid_privilege_escalation(
     (Editing what a role grants is not covered: ``role_update`` with ``permission_update`` is the
     right to administer access control.)
     Pass the ``target`` account being acted on (the actor must hold every permission it
-    holds), the ``permissions`` being handed out (the actor must hold each), or both. Acting
-    on oneself is always allowed. ``PRIVILEGE_ESCALATION_GUARD=False`` switches the check off.
+    holds, and those of its inactive roles, which count again once somebody activates them), the
+    ``permissions`` being handed out (the actor must hold each), or both. Acting on oneself is
+    always allowed. ``PRIVILEGE_ESCALATION_GUARD=False`` switches the check off.
     The permissions are read through ``context``'s session and the ``crud_users`` instance.
 
     Raises:
         AccessDeniedError: If the actor lacks one of the permissions involved.
 
     """
-    if not settings.PRIVILEGE_ESCALATION_GUARD:
-        return
-    needed = set(permissions)
-    if target is not None and target.id != actor.id:
-        needed |= {permission.name for permission in await crud_users.get_permissions(user=target, context=context)}
-    if not await crud_users.has_permissions(user=actor, permissions=sorted(needed), context=context):
+    if settings.PRIVILEGE_ESCALATION_GUARD and await reaches_beyond(
+        actor=actor, target=target, permissions=permissions, context=context
+    ):
         raise AccessDeniedError(detail="The action reaches beyond your own permissions")
 
 

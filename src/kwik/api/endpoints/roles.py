@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from kwik._access import administers_access
 from kwik.core.enum import Permissions
 from kwik.crud import crud_permissions, crud_roles, crud_users
 from kwik.dependencies import ListQuery, Settings, UserContext, forbid_privilege_escalation, has_permission
@@ -41,6 +42,21 @@ async def _forbid_granting(role: Role, context: UserContext, settings: Settings)
         settings=settings,
         context=context,
     )
+
+
+async def _forbid_changing(role: Role, context: UserContext, settings: Settings) -> None:
+    """
+    Refuse to rename `role`, or to take away what it gives, when it grants permissions the caller lacks.
+
+    They protect the accounts in the role from callers who hold less, and applications may check the role by its name.
+    Whoever administers access control could give themselves the permissions, and is not refused.
+
+    Raises:
+        AccessDeniedError: If the caller lacks one of the permissions of the role.
+
+    """
+    if not await administers_access(context.user, context):
+        await _forbid_granting(role, context, settings)
 
 
 @roles_router.get(
@@ -88,13 +104,17 @@ async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, s
     Update a role.
 
     Raises:
-        AccessDeniedError: If the update activates a role that grants permissions the caller lacks.
+        AccessDeniedError: If the update activates or renames a role that grants permissions the caller lacks.
+        DuplicatedEntityError: If another role has the new name.
 
     """
-    if role_in.is_active:
-        role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
-        if not role.is_active:
-            await _forbid_granting(role, context, settings)
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    if role_in.is_active and not role.is_active:
+        await _forbid_granting(role, context, settings)
+    if role_in.name is not None and role_in.name != role.name:
+        await _forbid_changing(role, context, settings)
+        if await crud_roles.get_by_name(name=role_in.name, context=context) is not None:
+            raise DuplicatedEntityError
     return await crud_roles.update(entity_id=role_id, obj_in=role_in, context=context)
 
 
@@ -274,12 +294,13 @@ async def assign_user_to_role(
         ),
     ),
 )
-async def remove_user_from_role(role_id: int, user_id: int, context: UserContext) -> Role:
+async def remove_user_from_role(role_id: int, user_id: int, context: UserContext, settings: Settings) -> Role:
     """
     Remove a user from a role.
 
     Raises:
         EntityNotFoundError: If the provided role or user does not exist
+        AccessDeniedError: If the user is not the caller, and the role grants permissions the caller lacks
 
     Permissions required:
         * `role_update`
@@ -288,6 +309,8 @@ async def remove_user_from_role(role_id: int, user_id: int, context: UserContext
     """
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
     user = await crud_users.get_if_exist(entity_id=user_id, context=context)
+    if user.id != context.user.id:
+        await _forbid_changing(role, context, settings)
     return await crud_roles.remove_user(role=role, user=user, context=context)
 
 
@@ -301,7 +324,7 @@ async def remove_user_from_role(role_id: int, user_id: int, context: UserContext
         ),
     ),
 )
-async def remove_all_permissions_from_role(role_id: int, context: UserContext) -> Role:
+async def remove_all_permissions_from_role(role_id: int, context: UserContext, settings: Settings) -> Role:
     """
     Remove all permission associations from a role.
 
@@ -309,6 +332,7 @@ async def remove_all_permissions_from_role(role_id: int, context: UserContext) -
 
     Raises:
         EntityNotFoundError: If the provided role does not exist
+        AccessDeniedError: If the role grants permissions the caller lacks
 
     Permissions required:
         * `role_delete`
@@ -316,6 +340,7 @@ async def remove_all_permissions_from_role(role_id: int, context: UserContext) -
 
     """
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    await _forbid_changing(role, context, settings)
     return await crud_roles.remove_all_permissions(role=role, context=context)
 
 
@@ -329,7 +354,7 @@ async def remove_all_permissions_from_role(role_id: int, context: UserContext) -
         ),
     ),
 )
-async def remove_all_users_from_role(role_id: int, context: UserContext) -> Role:
+async def remove_all_users_from_role(role_id: int, context: UserContext, settings: Settings) -> Role:
     """
     Remove all user associations from a role.
 
@@ -337,6 +362,7 @@ async def remove_all_users_from_role(role_id: int, context: UserContext) -> Role
 
     Raises:
         EntityNotFoundError: If the provided role does not exist
+        AccessDeniedError: If the role grants permissions the caller lacks
 
     Permissions required:
         * `role_delete`
@@ -344,6 +370,7 @@ async def remove_all_users_from_role(role_id: int, context: UserContext) -> Role
 
     """
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    await _forbid_changing(role, context, settings)
     return await crud_roles.remove_all_users(role=role, context=context)
 
 
