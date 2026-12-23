@@ -328,6 +328,15 @@ class Tables:
             found.append(self._read(site.node.left, site.scope))
         return {thing.node for thing in _all(found)}
 
+    @cached_property
+    def made_elsewhere(self) -> dict[Site[libcst.Call], list[str]]:
+        """The calls that make an object of a class which a table or a variable has, each with the classes."""
+        found: dict[Site[libcst.Call], list[str]] = {}
+        for name, cls in self._of_classes.items():
+            for site in self.calls_of(name):
+                found.setdefault(site, []).append(cls)
+        return {site: sorted({*classes}) for site, classes in found.items()}
+
     def asked_by(self, name: libcst.BaseExpression) -> set[str]:
         """Return the functions that ask whether it is a coroutine function."""
         return self._asking.get(name, set())
@@ -664,8 +673,14 @@ class Tables:
                 return self._of_call(node, scope)
         return frozenset({Thing(node, scope)}) if isinstance(node, CONTAINERS) else NOTHING
 
+    @cached_property
+    def _of_classes(self) -> dict[libcst.BaseExpression, str]:
+        """The names of classes of the project that are values, each with the class."""
+        named = ((site.node, self._symbols.resolve(site.node, site.scope)) for site, _, _ in self._code.named)
+        return {node: cls for node, cls in named if cls in self._symbols.classes}
+
     def _own(self, node: libcst.Name | libcst.Attribute, scope: Scope) -> Things:
-        return frozenset({Thing(node, scope)}) if node in self._named else NOTHING
+        return frozenset({Thing(node, scope)}) if node in self._named or node in self._of_classes else NOTHING
 
     def _of_name(self, node: libcst.Name, scope: Scope) -> Things:
         """Return what a name is bound to; in a loop over its values, that is what this loop gives."""

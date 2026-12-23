@@ -1494,6 +1494,147 @@ def test_a_method_that_sync_code_calls_and_whose_name_async_code_calls(tmp_path:
     )
 
 
+EXPORTERS = (
+    "class Csv:\n    def __init__(self, db):\n        self.db = db\n    def export(self):\n"
+    "        rows = self.db.scalars(1)\n        return rows.all()\nclass Names(Csv):\n    def export(self):\n"
+    "        self.db.execute(2)\nALL = {'csv': Csv, 'names': Names}\n"
+)
+MADE_ELSEWHERE = {
+    "in its place": ("", "return ALL[kind]({}).export()"),
+    "in a variable": ("", "cls = ALL[kind]\n    one = cls({})\n    return one.export()"),
+    "with a default": ("", "return ALL.get(kind, Csv)({}).export()"),
+    "by its name": ("", "return ALL[kind](db={}).export()"),
+    "in a loop": ("", "return [cls({}).export() for cls in ALL.values()]"),
+    "in a function without types": ("def run(kind, db):\n    return ALL[kind](db).export()\n", "return run(kind, {})"),
+    "in a table that is filled": ("MORE = {}\nMORE['a'] = Csv\nMORE['b'] = Names\n", "return MORE[kind]({}).export()"),
+    "one of two": ("", "cls = Csv if kind else Names\n    return cls({}).export()"),
+}
+TOOL_WITH_TABLE = (
+    "class Tool:\n    kinds = {'a': Csv}\n    def __init__(self, db):\n        self.db = db\n"
+    "    def go(self, kind):\n        return self.kinds[kind](self.db).export()\n"
+)
+TOOL_WITH_OBJECT = (
+    "class Tool:\n    def __init__(self, db, kind):\n        self.one = ALL[kind](db)\n"
+    "    def go(self):\n        return self.one.export()\n"
+)
+ONE_EXPORTER = (
+    "class Csv:\n    def __init__(self, db):\n        self.db = db\n    def export(self):\n        {}\n"
+    "ALL = {{'csv': Csv}}\n"
+)
+ONE = "ALL[kind](session).export()"
+KIND_ROUTE = ROUTE.replace("session: Session", "kind, session: Session")
+
+
+@pytest.mark.parametrize("where", MADE_ELSEWHERE)
+def test_an_object_of_a_class_that_a_table_has(tmp_path: Path, where: str) -> None:
+    """The call that makes it has one entry for all of these classes, whatever their methods do with the session."""
+    more, use = MADE_ELSEWHERE[where]
+    source = f"{EXPORTERS}{more}{KIND_ROUTE}"
+    a = source_analysis(tmp_path / "a", f"{source}{use.format('session')}\n")
+    [entry] = a.entries
+    maker = "run" if more.startswith("def run") else "route"
+    assert (entry.code, entry.severity) == ("CV022", "edit")
+    assert entry.message == (
+        f"`app.m.{maker}` makes an object of `app.m.Csv`, `app.m.Names` with an async session, and nothing in them "
+        "shows that it is one"
+    )
+    assert (entry.fix or "").startswith("annotate the parameter of `__init__` that gets it")
+    # Of a sync one there is nothing to say.
+    b = source_analysis(tmp_path / "b", f"{source}session.flush()\n    {use.format('Session(eng)')}\n")
+    assert b.blocked == ()
+
+
+@pytest.mark.parametrize("where", MADE_ELSEWHERE)
+def test_what_follows_for_an_object_of_a_class_that_a_table_has(tmp_path: Path, where: str) -> None:
+    """Once the parameter is annotated, each method has its own entry, with the call that leads to it."""
+    more, use = MADE_ELSEWHERE[where]
+    source = f"{EXPORTERS}{more}{KIND_ROUTE}{use.format('session')}\n"
+    root = copy_converted(source_analysis(tmp_path / "a", source), tmp_path / "b")
+    path = root / "src/app/m.py"
+    text = path.read_text().replace("__init__(self, db)", "__init__(self, db: AsyncSession)")
+    path.write_text(f"from sqlalchemy.ext.asyncio import AsyncSession\n{text}")
+    entries = convert_analysed(root)[0].entries
+    assert [(entry.code, entry.severity, entry.message.split("`")[1]) for entry in entries] == [
+        ("CV021", "edit", f"app.m.{name}.export") for name in ("Csv", "Names")
+    ]
+    line = next(line for line in path.read_text().splitlines() if ".export()" in line)
+    number = path.read_text().splitlines().index(line) + 1
+    assert all(f"in line {number}" in entry.message for entry in entries)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "use"),
+    [
+        # Its methods are coroutines, give one back, or do nothing with the session that has to be awaited.
+        ("rows = self.db.scalars(1)", "rows = await self.db.scalars(1)", "await ALL[kind](session).export()"),
+        (
+            "rows = self.db.scalars(1)\n        return rows.all()",
+            "return self.db.scalar(1)",
+            "await ALL[kind](session).export()",
+        ),
+        ("rows = self.db.scalars(1)\n        return rows.all()", "self.db.add(1)", "ALL[kind](session).export()"),
+        ("self, db", "self, db: AsyncSession", "ALL[kind](kind).export()"),
+        # What is made of it may be no object, and get no session.
+        ("self.db = db", "self.db = db", "ALL[kind]"),
+        ("self.db = db", "self.db = db", "ALL[kind](kind).export()"),
+    ],
+)
+def test_an_object_of_a_class_in_a_table_that_is_right(tmp_path: Path, before: str, after: str, use: str) -> None:
+    """There is nothing to say of it."""
+    source = EXPORTERS.partition("class Names")[0].replace(before, after)
+    source = source.replace("def export", "async def export") if "await self" in after else source
+    source = f"from sqlalchemy.ext.asyncio import AsyncSession\n{source}ALL = {{'csv': Csv}}\n"
+    route = ASYNC_ROUTE.replace("session: Session", "kind, session: AsyncSession")
+    a = source_analysis(tmp_path, f"{source}{route}return {use}\n")
+    assert (codes(a), a.out_of_sight) == ([], {})
+
+
+@pytest.mark.parametrize(
+    ("source", "use"),
+    [
+        # What the class is given has the session, and what makes the object may be in another one.
+        (EXPORTERS.replace("db.scalars", "db.session.scalars").replace("execute", "add"), "ALL[kind](ctx).export()"),
+        (f"{EXPORTERS}{TOOL_WITH_TABLE}", "Tool(session).go(kind)"),
+        (f"{EXPORTERS}{TOOL_WITH_OBJECT}", "Tool(session, kind).go()"),
+        # What awaits something on it is another function, or the constructor.
+        (f"def rows(db):\n    return db.scalars(1).all()\n{ONE_EXPORTER.format('return rows(self.db)')}", ONE),
+        (ONE_EXPORTER.format("return self.n").replace("self.db = db", "self.n = db.scalars(1).all()"), ONE),
+    ],
+)
+def test_what_an_object_of_a_class_in_a_table_is_given(tmp_path: Path, source: str, use: str) -> None:
+    """The session is followed to where the call has it, and from there to what awaits something on it."""
+    [entry] = source_analysis(tmp_path, f"{source}{KIND_ROUTE}return {use}\n").entries
+    assert (entry.code, " makes an object of `app.m.Csv" in entry.message) == ("CV022", True)
+
+
+def test_the_constructor_of_a_class_in_a_table(tmp_path: Path) -> None:
+    """Once its parameter is annotated, the constructor has the entry, which is an edit: it gets an async session."""
+    source = ONE_EXPORTER.format("return self.n").replace("self.db = db", "self.n = db.scalars(1).all()")
+    source = source.replace("self, db", "self, db: Session")
+    root = source_analysis(tmp_path, f"{source}{KIND_ROUTE}return {ONE}\n").facts.config.root
+    [entry] = convert_analysed(root)[0].entries
+    assert (entry.code, entry.severity) == ("CV021", "edit")
+    assert "`app.m.Csv.__init__` stays sync" in entry.message
+
+
+def test_an_object_of_a_class_in_a_table_that_sync_code_makes_too(tmp_path: Path) -> None:
+    """No type is right for both."""
+    script = "def script(kind):\n    return ALL[kind](Session(eng)).export()\n"
+    a = source_analysis(tmp_path, f"{EXPORTERS}{script}{KIND_ROUTE}return ALL[kind](session).export()\n")
+    [entry] = [entry for entry in a.entries if entry.code == "CV022"]
+    assert entry.message.endswith("nothing in them shows that it is one; `app.m.script` makes one with a sync session")
+    assert entry.fix == "make both async, or keep the code of the sync one apart"
+
+
+def test_an_object_of_a_class_that_is_made_in_both_ways(tmp_path: Path) -> None:
+    """What the call by its name leads to has the entry, and the table none more."""
+    source = f"{EXPORTERS.partition('class Names')[0]}ALL = {{'csv': Csv}}\n"
+    a = source_analysis(
+        tmp_path, f"{source}{KIND_ROUTE}Csv(session).export()\n    return ALL[kind](session).export()\n"
+    )
+    assert blocked(a) == [("self.db.scalars(1)", "CV022")]
+
+
 @pytest.mark.parametrize("typed", ["db", "db: Session"])
 @pytest.mark.parametrize("where", ["a table", "a registry", "a parameter", "a bus", "a loop", "a name in the module"])
 def test_what_else_a_function_does_that_code_finds_elsewhere(tmp_path: Path, where: str, typed: str) -> None:

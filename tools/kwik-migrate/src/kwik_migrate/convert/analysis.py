@@ -194,6 +194,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.tasks import Task
     from kwik_migrate.convert.untyped import UntypedUse
     from kwik_migrate.convert.uses import Factory, Use
+    from kwik_migrate.convert.values import Value
     from kwik_migrate.report import Entry
 
 __all__ = ["Analysis", "Blocked", "CallSite", "FixtureCalls", "analyse"]
@@ -1998,6 +1999,7 @@ class _Outcome:
             reported=self.causes.keys(),
             handlers=self._event_handlers,
             elsewhere=facts.called_elsewhere if elsewhere is None else elsewhere,
+            makers=facts.references.tables.made_elsewhere,
         )
 
     def _untyped_starts(self) -> tuple[list[Scope], list[tuple[RawFunction, Given]]]:
@@ -2112,6 +2114,43 @@ class _Outcome:
         for reference in sorted({**reader_by_name.named, **reader.named}.values(), key=_place_of):
             if not self._is_looked_at(reference):
                 self._place_method_value(reference)
+        self._place_made_elsewhere(reader)
+
+    def _place_made_elsewhere(self, reader: UntypedReader) -> None:
+        """
+        Record the calls that make an async object of a class out of a table, when nothing in that class shows it.
+
+        ``reader`` has followed the calls of async code. A class counts when one of its methods would have to await
+        something, and has no entry: that of a direct call of the class tells what to do about all of them.
+        """
+        facts, inner = self.facts, self._reader()
+        for site, objects in sorted(reader.made.items(), key=lambda made: _at(facts, made[0])):
+            left = [
+                cls
+                for cls, made in sorted(objects.items())
+                if any(map(self._has_no_entry, inner.read((), self._methods_with(cls, made))))
+            ]
+            for cls in left:
+                sync = next((one for one in self.unseen.made.get(cls, ()) if self._gives_sync(one)), None)
+                reason = findings.MADE_OF.format("it" if len(left) == 1 else "them")
+                reason += "" if sync is None else findings.MADE_OF_SYNC.format(sync.caller)
+                fix = findings.ANNOTATE_MADE if sync is None else findings.SEPARATE
+                place = _at(facts, site)
+                self._record(Blocked(place, cls, site.caller, "CV022", reason, fix=fix), ("makes", place))
+
+    def _methods_with(self, cls: str, objects: Iterable[Value]) -> Iterator[tuple[RawFunction, Given]]:
+        """Yield the methods of a class with each of these objects; the constructor has what it is given as well."""
+        symbols = self.facts.symbols
+        for name in symbols.defined_names(cls):
+            for function in symbols.definitions_of(symbols.find_method(cls, name) or ""):
+                if function.scope.self_name is not None:
+                    for one in objects:
+                        more = one.given or () if name == "__init__" else ()
+                        yield function, ((function.scope.self_name, one), *more)
+
+    def _has_no_entry(self, use: UntypedUse) -> bool:
+        """Tell whether nothing awaits a coroutine of an async object, and no entry says so."""
+        return (use.site, use.target) not in self.blocked and self._fate_at(use.code) != "used"
 
     def _place_untyped_uses(
         self, uses: Iterable[UntypedUse], *, only_async: AbstractSet[str], by_name: Collection[UntypedUse]

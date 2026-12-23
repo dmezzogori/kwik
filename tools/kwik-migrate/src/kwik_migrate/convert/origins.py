@@ -315,6 +315,10 @@ class Origins:
         """Return an object that is known to be a ``cls``, and nothing more."""
         return replace(PLAIN, cls=cls)
 
+    def made_by(self, call: libcst.Call, cls: str, scope: Scope, given: Given) -> Value:
+        """Return the object that a call makes of a class of the project, whatever the call names."""
+        return self._object(call, cls, scope, given)
+
     def may_have_session(self, cls: str) -> bool:
         """
         Tell whether an object of a class has a session or the like that becomes async, for what is known of it.

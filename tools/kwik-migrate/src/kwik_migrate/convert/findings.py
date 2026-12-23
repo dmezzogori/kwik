@@ -126,6 +126,7 @@ OF_CALLS = {
     "with": ("CV022", "`{holder}` has a plain `with`, and {reason}"),
     "again": ("CV011", "`{target}` becomes a coroutine, and `{holder}` awaits it already: {reason}"),
     "gives": ("CV022", "`{holder}` gives {targets} a sync engine or session, where an async one is needed"),
+    "makes": ("CV022", "`{holder}` makes an object of {targets} with an async session, and {reason}"),
 }
 """The code and the message of findings about a call of a coroutine that is right but for what it gives or gets."""
 PASSED_ON = "it is named here and not called: what calls it from there must await it"
@@ -143,6 +144,8 @@ UNTOLD_ENGINE = "it is a coroutine if the object is an engine, which may be some
 UNTYPED = "async code gives it the object, and nothing in the function shows that it is an async one"
 GIVEN_BY_NAME = "async code gives one to a method of this name, and nothing in the function shows that it is async"
 MIXED_BY_NAME = "code in sight gives it a sync one, and async code gives one to a method of this name, maybe another"
+MADE_OF = "nothing in {} shows that it is one"
+MADE_OF_SYNC = "; `{}` makes one with a sync session"
 PASSES_ASYNC = "it is given a session that becomes async, and stays sync"
 PASSES_ASYNC_ONE = "it is given an async session, engine or connection, and stays sync"
 SHARED_FACTORY = "what it makes is used from `{}`, which runs in the event loop, and from `{}`, which stays sync"
@@ -179,6 +182,10 @@ VOWELS = frozenset("aeiou")
 
 AWAIT_IT = "await it in the event loop, or add the function that calls it to `async_roots`"
 ANNOTATE = "annotate the object with its async class, as in `db: AsyncSession`, and convert again"
+ANNOTATE_MADE = (
+    "annotate the parameter of `__init__` that gets it, as in `db: AsyncSession` or `context: Context`, and convert "
+    "again"
+)
 ANNOTATE_ENGINE = "give the engine a variable of its own, as in `ending: AsyncEngine = ...`, and convert again"
 AWAIT_PROTOCOL = "await the call, and make the method a coroutine in every class that takes the place of the protocol"
 AWAIT_SEVERAL = "await the call, and make the method a coroutine in every class that may be there"

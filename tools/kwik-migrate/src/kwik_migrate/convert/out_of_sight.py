@@ -253,7 +253,7 @@ class OutOfSight:
         info = self._symbols.functions[function]
         # An object may have the session that it was made with.
         family = () if info.class_name is None else self._symbols.family(info.class_name)
-        is_made_with_one = any(self.gives_async(site) for cls in family for site in self._made.get(cls, ()))
+        is_made_with_one = any(self.gives_async(site) for cls in family for site in self.made.get(cls, ()))
         named = [site for reference in self._references.get(function, ()) for site in self._calls_with(reference)]
         kept = self._calls_from_places(self._facts.registries.places_of(function))
         for site in {site.node: site for site in (*named, *kept, *self._calls_from_registry(function))}.values():
@@ -263,11 +263,13 @@ class OutOfSight:
         yield from (site for site in by_name if is_made_with_one or self.gives_async(site))
         if info.class_name is None:
             return
+        if info.node.name.value == "__init__":
+            yield from (site for cls in family for site in self.made.get(cls, ()) if self.gives_async(site))
         # Of one that nothing in sight calls, what finds it is all there is.
         if is_made_with_one and not by_name and (site := self._facts.read_by_name.place_of(function)) is not None:
             yield site
         if info.node.name.value == "run" and self._symbols.is_subclass(info.class_name, names.THREAD_CLASS):
-            made = (site for cls in family for site in self._made.get(cls, ()))
+            made = (site for cls in family for site in self.made.get(cls, ()))
             yield from filter(self.gives_async, made)  # ``start`` of the object calls it
         for site in self._by_method.get(info.node.name.value, ()):
             methods = self._methods_run(site)
@@ -504,13 +506,16 @@ class OutOfSight:
         return found
 
     @cached_property
-    def _made(self) -> dict[str, list[Site[libcst.Call]]]:
-        """The calls that make an object of each class of the project."""
+    def made(self) -> dict[str, list[Site[libcst.Call]]]:
+        """The calls that make an object of each class of the project, also of one that they find in a table."""
         found: dict[str, list[Site[libcst.Call]]] = {}
         for site in self._sites.values():
             cls = self._symbols.resolve(without_subscript(site.node.func), site.scope)
             if cls in self._symbols.classes:
                 found.setdefault(cls or "", []).append(site)
+        for site, classes in self._facts.references.tables.made_elsewhere.items():
+            for cls in classes:
+                found.setdefault(cls, []).append(site)
         return found
 
     @cached_property

@@ -7,7 +7,9 @@ once for each kind of values that calls pass to it, also through other functions
 items of containers. What a function is given where it is passed on to something that calls it counts as well, and so
 does what a call gives it that finds it in a table, a registry or a parameter, or as a method of an object there.
 
-Not seen: a method of an object that a class out of a table makes with the session, as ``TABLE[key](session).run()``.
+No edge leads to a class out of a table, as in ``TABLE[key](session).run()``: the objects that such calls make are
+noted, and what their methods do with them is asked in a second reading. Not seen: a class that a function gives, as in
+``find(key)(session)``, or that a decorator puts in the table.
 """
 
 from __future__ import annotations
@@ -135,6 +137,7 @@ class UntypedReader:
         reported: AbstractSet[CallSite] = frozenset(),
         handlers: Iterable[str] = (),
         elsewhere: Mapping[libcst.CSTNode, Mapping[str, libcst.Call]] = MappingProxyType({}),
+        makers: Mapping[Site[libcst.Call], Iterable[str]] = MappingProxyType({}),
     ) -> None:
         """
         Follow the calls of ``graph``.
@@ -143,16 +146,17 @@ class UntypedReader:
         function takes it from there. The call of a session factory is none that is rewritten: what it gives is async
         when the session factory is. The calls that are ``reported`` have a finding, which covers what is done with it.
         SQLAlchemy calls the event ``handlers``: one that is defined in a function sees the variables of it.
-        ``elsewhere`` has the functions that calls find where they are kept, as ``Facts.called_elsewhere`` says it.
+        ``elsewhere`` has the functions that calls find where they are kept, as ``Facts.called_elsewhere`` says it, and
+        ``makers`` the classes that calls find so, as ``Tables.made_elsewhere`` does.
         """
         self._symbols = symbols
-        self._rewritten = rewritten
-        self._reported = reported
-        self._pinned = pinned
+        self._rewritten, self._reported, self._pinned = rewritten, reported, pinned
         self._uses = uses
         self._code = graph.code
         self._overrides = graph.overrides
-        self._wrappers, self._elsewhere = graph.wrappers, elsewhere
+        self._wrappers, self._elsewhere, self._makers = graph.wrappers, elsewhere, makers
+        self.made: dict[Site[libcst.Call], dict[str, set[Value]]] = {}
+        """The objects with something async that the ``makers`` make, by their classes; their methods are not read."""
         self._callees: dict[libcst.CSTNode, list[str]] = {}
         for edge in graph.edges:
             if edge.kind in {"call", "unproven", "thread"}:
@@ -321,9 +325,23 @@ class UntypedReader:
                 if function.scope.self_name is not None:
                     yield read, function, ((function.scope.self_name, holder),)
         for site in (*self._calls.get(scope, ()), *self._handed.get(scope, ())):
+            if site in self._makers:
+                self._note_made(site, given)
             if only is None or site.node in only:
                 yield from ((site, *one) for one in self._handler_of(site.node, scope, given))
                 yield from ((site, *one) for one in self.passed_by(site, given, handler=handler))
+
+    def _note_made(self, site: Site[libcst.Call], given: Given) -> None:
+        """Note the async objects that a call makes of classes out of a table, with what its function is ``given``."""
+        origins, scope, known = self._symbols.origins, site.scope, dict(given)
+        # Of a parameter that is an object, as a context, only its type may say that it has a session.
+        own = [arg.value for arg in site.node.args if isinstance(arg.value, libcst.Name)]
+        types = {name.value: self._symbols.type_of(name, scope) or "" for name in own if name.value not in known}
+        objects = [(name, origins.object_of(type_)) for name, type_ in types.items() if origins.may_have_session(type_)]
+        for cls in self._makers[site]:
+            made = self._bare(origins.made_by(site.node, cls, scope, (*given, *objects)), scope)
+            if made != PLAIN:
+                self.made.setdefault(site, {}).setdefault(cls, set()).add(made)
 
     def passed_by(
         self, site: Site[libcst.Call], given: Given = (), *, handler: str | None = None

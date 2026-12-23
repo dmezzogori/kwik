@@ -112,6 +112,10 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    grep -A1 '^tests/.*\[review\]' convert.txt
    ```
 
+   A class that a function gives or a decorator registers, as in `find(kind)(session).export()`, has no entry when its
+   `__init__` does not say that it gets a session: annotate that parameter yourself, as in `db: AsyncSession`. Of a
+   class in a table, as in `EXPORTERS[kind](session)`, the report says so.
+
    When you make a function `async def`, await it wherever you see it called: step 5 names the calls that you missed.
    For a context manager that you made async, step 5 writes `async with` where the `with` has
 
