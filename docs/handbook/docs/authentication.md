@@ -136,7 +136,7 @@ class AuthSession:
     revoked_at: datetime | None = None
 ```
 
-Every datetime is timezone-aware UTC, on the way in and on the way out; normalise with `.astimezone(UTC)` if the database session time zone is not UTC. The store has five methods and an optional sixth:
+Every datetime is timezone-aware UTC, on the way in and on the way out; normalise with `.astimezone(UTC)` if the database session time zone is not UTC. The store has six methods:
 
 | Method | Contract |
 |--------|----------|
@@ -145,9 +145,9 @@ Every datetime is timezone-aware UTC, on the way in and on the way out; normalis
 | `update(session)` | Replace the record. For your own use; kwik's refresh never calls it. Setting `revoked_at` through `update` does not cascade to child sessions, so revoke with `revoke`. |
 | `rotate(session_id, *, expected_token_id, new_token_id, expires_at, rotated_at)` | Compare-and-set, see below. |
 | `revoke(session_id, *, at)` | Set `revoked_at` on the session and on every session whose `parent_session_id` is it. |
-| `revoke_user(user_id, *, at, except_session_id=None)` | Optional. Revoke every session the user signed in to (`user_id` matches and `impersonator_user_id` is null) and the impersonation sessions opened from them, except `except_session_id`. |
+| `revoke_user(user_id, *, at, except_session_id=None)` | Revoke every session the user signed in to (`user_id` matches and `impersonator_user_id` is null) and the impersonation sessions opened from them, except `except_session_id`. |
 
-kwik calls `revoke_user` when a password is changed or reset (`PUT /users/me/password`, `PUT /users/{id}/password`, `PUT /users/{id}/reset-password`, `POST /login/reset-password`), keeping the session the change was made from. A store without the method keeps those sessions alive and kwik logs a warning. Your own code can do the same with `await kwik.auth.revoke_user_sessions(user_id=..., store=...)`.
+kwik calls `revoke_user` when a password is changed or reset (`PUT /users/me/password`, `PUT /users/{id}/password`, `PUT /users/{id}/reset-password`, `POST /login/reset-password`), keeping the session the change was made from. Your own code can do the same with `await kwik.auth.revoke_user_sessions(user_id=..., store=...)`.
 
 `rotate` must be atomic. Two concurrent refreshes with the same token must not both win, so do it as one statement:
 

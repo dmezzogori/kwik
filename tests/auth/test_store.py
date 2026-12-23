@@ -14,7 +14,7 @@ import pytest
 from fastapi import APIRouter, FastAPI
 
 from kwik.applications import Kwik
-from kwik.auth import AuthSession, AuthSessionStore, InMemoryAuthSessionStore, store_for
+from kwik.auth import AuthSession, AuthSessionStore, InMemoryAuthSessionStore, revoke_user_sessions, store_for
 from kwik.auth.store import _STORE_METHODS
 
 if TYPE_CHECKING:
@@ -240,8 +240,8 @@ class _ReadOnlyStore:
         """Return no session."""
 
 
-class _CompleteStore(_ReadOnlyStore):
-    """A store with every method of the protocol, without the optional `revoke_user`."""
+class _OldStore(_ReadOnlyStore):
+    """A store with every method of the protocol but `revoke_user`, which 1.18 could do without."""
 
     async def update(self, session: AuthSession) -> None:  # type: ignore[override]
         """Store nothing."""
@@ -253,13 +253,26 @@ class _CompleteStore(_ReadOnlyStore):
         """Revoke nothing."""
 
 
+class _CompleteStore(_OldStore):
+    """A store with every method of the protocol."""
+
+    async def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
+        """Revoke nothing."""
+
+
+class _DerivedStore(_OldStore, AuthSessionStore):
+    """A store that derives from the protocol, and has `revoke_user` only from there."""
+
+
 class _SyncStore(_CompleteStore):
     """A store of which only some methods are coroutine functions."""
 
     def get(self, session_id: str) -> AuthSession | None:  # type: ignore[override]
         """Return no session."""
 
-    def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
+    def revoke_user(  # type: ignore[override]
+        self, user_id: int, *, at: datetime, except_session_id: str | None = None
+    ) -> None:
         """Revoke nothing."""
 
 
@@ -267,12 +280,17 @@ class _SyncStore(_CompleteStore):
     ("result", "returned"),
     [
         (_SyncStore(), f"{__name__}._SyncStore, whose methods get, revoke_user are not coroutine functions"),
-        (_ReadOnlyStore(), f"{__name__}._ReadOnlyStore, which lacks the store methods update, rotate, revoke"),
-        ({}, "builtins.dict, which lacks the store methods create, rotate, revoke"),
-        (False, "builtins.bool, which lacks the store methods create, get, update, rotate, revoke"),
+        (
+            _ReadOnlyStore(),
+            f"{__name__}._ReadOnlyStore, which lacks the store methods update, rotate, revoke, revoke_user",
+        ),
+        (_OldStore(), f"{__name__}._OldStore, which lacks the store methods revoke_user"),
+        (_DerivedStore(), f"{__name__}._DerivedStore, which lacks the store methods revoke_user"),
+        ({}, "builtins.dict, which lacks the store methods create, rotate, revoke, revoke_user"),
+        (False, "builtins.bool, which lacks the store methods create, get, update, rotate, revoke, revoke_user"),
         (None, "None, as a function without a return statement does"),
     ],
-    ids=["sync-store", "partial-store", "dict", "false", "none"],
+    ids=["sync-store", "partial-store", "old-store", "derived-store", "dict", "false", "none"],
 )
 def test_store_for_refuses_what_is_no_store(settings: BaseKwikSettings, result: object, returned: str) -> None:
     """The error names the factory, the type of what it returned, and the store methods that are missing or sync."""
@@ -300,12 +318,12 @@ async def test_store_for_refuses_a_future(settings: BaseKwikSettings) -> None:
     """An awaitable that is not a coroutine has no store methods either."""
     future = asyncio.get_running_loop().create_future()
 
-    with pytest.raises(TypeError, match=r"Future, which lacks the store methods create, get, update, rotate, revoke$"):
+    with pytest.raises(TypeError, match=r"Future, which lacks the store methods .*, revoke, revoke_user$"):
         store_for(app_with_factory(settings, lambda *_: future), _SENTINEL_SESSION)  # type: ignore[arg-type]
 
 
 def test_store_for_accepts_an_object_with_every_store_method(settings: BaseKwikSettings) -> None:
-    """A store needs no base class, and may leave out the optional `revoke_user`."""
+    """A store needs no base class."""
     store = _CompleteStore()
 
     assert store_for(app_with_factory(settings, lambda *_: store), _SENTINEL_SESSION) is store  # type: ignore[arg-type]
@@ -315,10 +333,15 @@ def test_store_for_accepts_an_object_with_every_store_method(settings: BaseKwikS
     ("store", "problem"),
     [
         (_SyncStore(), f"{__name__}._SyncStore, whose methods get, revoke_user are not coroutine functions"),
-        (_ReadOnlyStore(), f"{__name__}._ReadOnlyStore, which lacks the store methods update, rotate, revoke"),
+        (
+            _ReadOnlyStore(),
+            f"{__name__}._ReadOnlyStore, which lacks the store methods update, rotate, revoke, revoke_user",
+        ),
+        (_OldStore(), f"{__name__}._OldStore, which lacks the store methods revoke_user"),
+        (_DerivedStore(), f"{__name__}._DerivedStore, which lacks the store methods revoke_user"),
         (_CompleteStore, f"the class {__name__}._CompleteStore itself"),
     ],
-    ids=["sync-store", "partial-store", "class"],
+    ids=["sync-store", "partial-store", "old-store", "derived-store", "class"],
 )
 def test_application_refuses_what_is_no_store(settings: BaseKwikSettings, store: object, problem: str) -> None:
     """`Kwik` refuses at construction a store whose first use would fail, and says what is wrong with it."""
@@ -326,15 +349,6 @@ def test_application_refuses_what_is_no_store(settings: BaseKwikSettings, store:
 
     with pytest.raises(TypeError, match=f"^{re.escape(message)}$"):
         Kwik(settings=settings, api_router=APIRouter(), auth_session_store=store)  # type: ignore[arg-type]
-
-
-def test_application_accepts_a_store_without_the_optional_method(settings: BaseKwikSettings) -> None:
-    """A store may leave out `revoke_user`."""
-    store = _CompleteStore()
-
-    app = Kwik(settings=settings, api_router=APIRouter(), auth_session_store=store).app  # type: ignore[arg-type]
-
-    assert app.state.auth_session_store is store
 
 
 def _logged[**P, T](method: Callable[P, Awaitable[T]]) -> Callable[P, Awaitable[T]]:
@@ -357,13 +371,14 @@ class _LoggedStore(_CompleteStore):
         """Revoke nothing."""
 
 
-def test_a_store_method_may_be_decorated(settings: BaseKwikSettings) -> None:
+async def test_a_store_method_may_be_decorated(settings: BaseKwikSettings) -> None:
     """The sync wrapper of a coroutine method, made with `functools.wraps`, gives a coroutine that kwik awaits."""
     store = _LoggedStore()
 
     app = Kwik(settings=settings, api_router=APIRouter(), auth_session_store=store).app  # type: ignore[arg-type]
 
     assert app.state.auth_session_store is store
+    assert await revoke_user_sessions(user_id=USER_ID, store=store)
 
 
 def test_required_store_methods_are_those_of_the_protocol() -> None:

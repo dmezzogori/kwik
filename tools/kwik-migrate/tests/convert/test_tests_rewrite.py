@@ -2211,9 +2211,9 @@ TO_KWIK = "Kwik(auth_session_store={})"
         (TO_KWIK.format("Mock(spec_set=Whole)"), []),
         (TO_KWIK.format("Mock(spec=Whole())"), []),
         ("revoke_session(session_id='a', store=MagicMock(spec=Whole))", []),
-        # 2.0 does without `revoke_user`, and not without a coroutine function where there is one
-        (TO_KWIK.format("MagicMock(spec=DbStore)"), []),
-        ("revoke_user_sessions(user_id=1, store=MagicMock(spec=DbStore))", []),
+        # 1.18 did without `revoke_user`, and 2.0 does not
+        (TO_KWIK.format("MagicMock(spec=DbStore)"), ["CV050"]),
+        ("revoke_user_sessions(user_id=1, store=MagicMock(spec=DbStore))", ["CV050"]),
         (TO_KWIK.format("MagicMock(spec=Half)"), ["CV050"]),
         (TO_KWIK.format("MagicMock(spec=Lacking)"), ["CV050"]),
         (TO_KWIK.format("MagicMock()"), ["CV050"]),

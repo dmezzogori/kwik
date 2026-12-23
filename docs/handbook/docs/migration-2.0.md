@@ -577,8 +577,26 @@ with something else, say so where you make them: `ApiKey(..., prefix="tbk_")`.
 
 ### Auth session stores {#auth-stores}
 
-The five methods of a store and the optional `revoke_user` become `async def`. `Kwik` refuses a store with a method
-that is not one.
+The methods of a store become `async def`, and `revoke_user`, which 1.18 could do without, is one that every store has:
+kwik calls it when a password is changed or reset, to end the sessions that the user signed in to. `Kwik` refuses a store
+that lacks a method, or has one that is not `async def`. In SQL `revoke_user` is one `UPDATE`:
+
+```python
+async def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
+    signed_in = select(AuthSessionRow.id).where(
+        AuthSessionRow.user_id == user_id,
+        AuthSessionRow.impersonator_user_id.is_(None),
+        AuthSessionRow.id != (except_session_id or ""),
+    )
+    await self.db.execute(
+        update(AuthSessionRow)
+        .where(
+            AuthSessionRow.id.in_(signed_in) | AuthSessionRow.parent_session_id.in_(signed_in),
+            AuthSessionRow.revoked_at.is_(None),
+        )
+        .values(revoked_at=at)
+    )
+```
 
 A store that works on the session of the request needed an override of a private dependency in 1.x. In 2.0 the
 application takes a function that builds the store. The report of `convert` does not name the override: look for

@@ -34,13 +34,6 @@ class AuthSessionStore(Protocol):
 
     Every method is a coroutine and every datetime is tz-aware UTC. ``get`` runs on every
     authenticated request, so it should be a primary-key lookup.
-
-    A store should also implement the optional coroutine method
-    ``revoke_user(user_id, *, at, except_session_id=None)``: revoke every session the user
-    signed in to (``user_id`` matches and ``impersonator_user_id`` is null) and the impersonation
-    sessions opened from them, except ``except_session_id``. kwik calls it when a password is
-    changed or reset; a store without it keeps those sessions alive and kwik logs a warning.
-    It is not part of the protocol so that stores without it keep type-checking.
     """
 
     async def create(self, session: AuthSession) -> None:
@@ -78,11 +71,17 @@ class AuthSessionStore(Protocol):
     async def revoke(self, session_id: str, *, at: datetime) -> None:
         """Set ``revoked_at`` on the session and on every session whose ``parent_session_id`` is it."""
 
+    async def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
+        """
+        Set ``revoked_at`` on every session the user signed in to, except ``except_session_id``.
+
+        Those are the sessions whose ``user_id`` is ``user_id`` and whose ``impersonator_user_id`` is null, and with
+        them the impersonation sessions opened from them. kwik calls it when a password is changed or reset.
+        """
+
 
 # The methods a store must have: those the protocol declares.
-_STORE_METHODS = ("create", "get", "update", "rotate", "revoke")
-# The methods kwik awaits, on a store that has them.
-_AWAITED_METHODS = (*_STORE_METHODS, "revoke_user")
+_STORE_METHODS = ("create", "get", "update", "rotate", "revoke", "revoke_user")
 
 # What a factory gives instead of a store when it is written as another kind of function, and what gives it away.
 _COROUTINE = "a coroutine, as an async def function does"
@@ -119,21 +118,28 @@ def _store_problem(candidate: object) -> str | None:
     """
     Describe what keeps `candidate` from being a store, or return None when nothing does.
 
-    A class needs to be called first, and every method that kwik awaits must be a coroutine function: a sync one would
-    fail only when its result is awaited, at the first login. The wrapper that a decorator makes of a coroutine function
-    with ``functools.wraps`` counts as one.
+    A class needs to be called first, and every method must be a coroutine function: a sync one would fail only when its
+    result is awaited, at the first login. The wrapper that a decorator makes of a coroutine function with
+    ``functools.wraps`` counts as one.
+
+    A method that a store only inherits from ``AuthSessionStore`` is missing too: that one does nothing.
     """
     if inspect.isclass(candidate):
         return f"the class {describe_callable(candidate)} itself"
     name = describe_callable(type(candidate))
-    missing = [method for method in _STORE_METHODS if not callable(getattr(candidate, method, None))]
+    missing = [
+        method
+        for method in _STORE_METHODS
+        if not callable(getattr(candidate, method, None))
+        or getattr(type(candidate), method, None) is getattr(AuthSessionStore, method)
+    ]
     if missing:
         return f"{name}, which lacks the store methods {', '.join(missing)}"
     sync = [
         method
-        for method in _AWAITED_METHODS
-        if (found := getattr(candidate, method, None)) is not None
-        and not (is_coroutine_callable(found) or is_coroutine_callable(inspect.unwrap(found)))
+        for method in _STORE_METHODS
+        if not is_coroutine_callable(found := getattr(candidate, method))
+        and not is_coroutine_callable(inspect.unwrap(found))
     ]
     if sync:
         return f"{name}, whose methods {', '.join(sync)} are not coroutine functions"

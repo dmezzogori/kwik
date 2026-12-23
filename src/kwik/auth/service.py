@@ -10,7 +10,6 @@ is a coroutine that awaits the store.
 
 from __future__ import annotations
 
-import inspect
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -27,7 +26,6 @@ from kwik.auth._records import (  # noqa: F401
 )
 from kwik.exceptions.auth import InvalidBearerTokenError, SessionRevokedError
 from kwik.exceptions.base import TokenValidationError
-from kwik.logging import logger
 
 if TYPE_CHECKING:
     from kwik.schemas import Token, TokenPayload
@@ -161,31 +159,15 @@ async def revoke_user_sessions(
     Revoke every session ``user_id`` signed in to, except ``except_session_id``.
 
     Call it when a credential changes: kwik's password endpoints do, keeping the session the
-    change was made from. It relies on the store's optional ``revoke_user`` method (see
-    :class:`~kwik.auth.AuthSessionStore`).
+    change was made from.
 
     Returns:
-        True when the store revoked the sessions; False when there is no store, or the store
-        has no ``revoke_user`` (a warning is logged and the sessions stay active).
-
-    Raises:
-        TypeError: If the store's ``revoke_user`` is not a coroutine function (``async def``); it is refused before
-            it runs. A plain function that returns an awaitable is refused as well.
+        True when the store revoked the sessions; False when there is no store.
 
     """
     if store is None:
         return False
-    revoke_user = getattr(store, "revoke_user", None)
-    if revoke_user is None:
-        logger.warning(
-            f"{type(store).__name__} has no revoke_user(): the sessions of user {user_id} stay active "
-            "after the password change",
-        )
-        return False
-    if not inspect.iscoroutinefunction(revoke_user):
-        msg = f"{type(store).__name__}.revoke_user must be a coroutine function (async def)"
-        raise TypeError(msg)
-    await revoke_user(user_id, at=now or datetime.now(UTC), except_session_id=except_session_id)
+    await store.revoke_user(user_id, at=now or datetime.now(UTC), except_session_id=except_session_id)
     return True
 
 

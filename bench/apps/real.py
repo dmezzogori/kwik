@@ -149,6 +149,10 @@ else:
             """Not needed here."""
             raise NotImplementedError
 
+        async def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
+            """Not needed here."""
+            raise NotImplementedError
+
     def sql_store(_request: object, session: Session, _settings: BaseKwikSettings) -> SqlStore:
         """Return the store of a request."""
         return SqlStore(session)

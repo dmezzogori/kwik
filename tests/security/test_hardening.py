@@ -160,15 +160,11 @@ class TestListFieldDefaults:
         assert not _is_sensitive_column(name)
 
 
-class _StoreWithoutRevokeUser:
-    """A store written for kwik 1.14: it has no ``revoke_user``."""
-
-
 class TestRevokeUserSessions:
-    """``revoke_user_sessions`` uses the store's optional ``revoke_user``."""
+    """``revoke_user_sessions`` revokes through the store."""
 
     async def test_revokes_through_the_store(self) -> None:
-        """A store with ``revoke_user`` revokes and the call reports it."""
+        """The store revokes and the call reports it."""
         store = InMemoryAuthSessionStore()
         await store.create(
             AuthSession(id="s-1", user_id=USER_ID, created_at=NOW, expires_at=NOW, refresh_token_id="jti")
@@ -179,7 +175,6 @@ class TestRevokeUserSessions:
         assert record is not None
         assert record.revoked_at == NOW
 
-    @pytest.mark.parametrize("store", [None, _StoreWithoutRevokeUser()])
-    async def test_reports_when_nothing_was_revoked(self, store: object) -> None:
-        """No store, or a store without ``revoke_user``, revokes nothing and says so."""
-        assert await revoke_user_sessions(user_id=USER_ID, store=store) is False
+    async def test_reports_when_nothing_was_revoked(self) -> None:
+        """Without a store there is nothing to revoke, and the call says so."""
+        assert await revoke_user_sessions(user_id=USER_ID, store=None) is False

@@ -123,6 +123,10 @@ class RequestBoundStore:
         await self._mark(_revoke_marker(self.marker, session_id))
         await self.inner.revoke(session_id, at=at)
 
+    async def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
+        """Delegate to the inner store."""
+        await self.inner.revoke_user(user_id, at=at, except_session_id=except_session_id)
+
 
 def _store_override(
     inner: InMemoryAuthSessionStore, *, creator_user_id: int, marker: str, write_on_get: bool

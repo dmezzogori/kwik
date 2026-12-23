@@ -154,6 +154,10 @@ class RequestStore:
             .values(revoked_at=at)
         )
 
+    async def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
+        """No test here changes a password."""
+        raise NotImplementedError
+
 
 def request_store(request: Request | None, session: AsyncSession, _settings: BaseKwikSettings) -> RequestStore:
     """Build the store of a request, whose first read waits for `app.state.readers` when a test sets it."""

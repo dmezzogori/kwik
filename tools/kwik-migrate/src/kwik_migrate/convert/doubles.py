@@ -112,14 +112,12 @@ ANY = "*"
 """Stands for the methods of a session that a coroutine of kwik awaits."""
 OF_KWIK = {"context": ("session", ANY), "session": (ANY,)}
 """What the coroutines of kwik await of their arguments."""
-OPTIONAL = "revoke_user"
-"""The method of a store that 2.0 does without: a mock whose ``spec`` lacks it lacks it too."""
 OF_STORE = {
     "kwik.auth.service.open_session": "create",
     "kwik.auth.service.refresh_session": "get",
     "kwik.auth.service.require_active_session": "get",
     "kwik.auth.service.revoke_session": "revoke",
-    "kwik.auth.service.revoke_user_sessions": OPTIONAL,
+    "kwik.auth.service.revoke_user_sessions": "revoke_user",
 }
 """What those with a ``store`` for the sessions of users await of that, each its first."""
 AS_A_USER = "_as"
@@ -677,7 +675,7 @@ class _Doubles:
                         yield path, stored.node, stored.scope
 
     def _is_async(self, spec: libcst.BaseExpression, scope: Scope, chain: Path) -> bool:
-        """Tell whether a mock with a ``spec`` has a coroutine for a method, or can do without that."""
+        """Tell whether a mock with a ``spec`` has a coroutine for a method."""
         symbols = self._symbols
         cls = symbols.type_of(spec, scope) or symbols.canonical(symbols.resolve(spec, scope) or "")
         if any(symbols.is_subclass(cls, one) for one in names.ASYNC_CLASSES.values()):
@@ -685,8 +683,6 @@ class _Doubles:
         if len(chain) != 1:
             return False
         method = symbols.find_method(cls, chain[0]) or ""
-        if not method and chain[0] == OPTIONAL and cls in symbols.classes:
-            return True
         is_own = method in symbols.functions and self._patches.is_coroutine(method)  # also of an earlier run
         is_known = is_own or symbols.manifest.is_coroutine(f"{cls}.{chain[0]}")
         return is_known or chain[0] in self._patches.coroutines_in(cls)
