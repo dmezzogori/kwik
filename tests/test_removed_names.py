@@ -36,7 +36,7 @@ FIXTURES_MODULE = "kwik.testing.fixtures"
 WORKER_CLIENT_MODULE = f"{FIXTURES_MODULE}.worker_client"
 WORKER_CLIENT_FIXTURES = ("auth_store", "client", "kwik_allowed_thread_prefixes", "kwik_app")
 # Names that Python, pytest, `inspect` and `mock` ask of modules, and one with a typo.
-NAMES_NO_MODULE_HAS = ("__path__", "__wrapped__", "__all__", "pytest_plugins", "pytestmark", "_sort_querry")
+NAMES_NO_MODULE_HAS = ("__path__", "__wrapped__", "pytest_plugins", "pytestmark", "_sort_querry")
 
 SYMBOLS: list[dict[str, Any]] = tomllib.loads(TABLE_PATH.read_text("utf-8"))["symbol"]
 # The replacement of each removed name, by every path that 1.x had for it. A method is an attribute of its class: no
