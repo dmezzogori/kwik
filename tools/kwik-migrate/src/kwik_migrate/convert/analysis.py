@@ -1126,6 +1126,9 @@ class _Outcome:
         given_sync = {edge.callee for edge in self.facts.graph.edges if edge.node in self.facts.uses.sync_calls}
         for use in self.facts.uses.listeners:
             is_async = self._gives_coroutine(use)
+            if use.holder in self.split:
+                self._place_listener(use.code, use.target)
+                continue
             if use.needs and self._stays(use.code):
                 continue  # it gets an object of its own, as the finding for what it shares says
             if is_async and not use.is_mixed and use.target and (use.needs or use.holder not in given_sync):
@@ -1140,7 +1143,11 @@ class _Outcome:
         return is_kept or code.caller in {*facts.pinned, *facts.in_task, *facts.excluded}
 
     def _place_listener(self, code: Site[libcst.BaseExpression], cls: str) -> None:
-        """Record a listener on what is an async object in some cases, or may be of several async classes."""
+        """
+        Record a listener on what is an async object in some cases, or may be of several async classes.
+
+        In a function that both sides need, its finding is enough: each version has a session of one kind.
+        """
         target = listened(code.node, code.scope, self.facts.symbols) if isinstance(code.node, libcst.Call) else None
         found, _, key = self._finding(code.owner, code.caller, None, module=code.module)
         reason, fix = findings.LISTENED_ASYNC, findings.ON_SYNC
@@ -1150,6 +1157,9 @@ class _Outcome:
             reason = findings.LISTENED_BOTH
             fix = findings.ON_EITHER.format(findings.shown(target), names.SYNC_MEMBERS[cls])
         name = findings.shortened(code.node).removesuffix("(...)")
+        if code.caller in self.split:
+            self._block(code, name, _at(self.facts, code))
+            return
         blocked = Blocked(_at(self.facts, code), name, code.caller, found and "CV030", reason, fix=fix)
         self._record(blocked, ("", code.caller) if found else key)
 
@@ -1168,7 +1178,8 @@ class _Outcome:
             func = use.code.node.func if isinstance(use.code.node, libcst.Call) else None
             used = [func.value] if isinstance(func, libcst.Attribute) else []
             # An earlier run made the engine of a module async: nothing says of a use of it that it still becomes so.
-            is_async = any(facts.symbols.type_of(node, use.code.scope) in ASYNC_ALREADY for node in used)
+            of_module = [node for node in used if isinstance(node, libcst.Name)]
+            is_async = any(facts.symbols.type_of(node, use.code.scope) in ASYNC_ALREADY for node in of_module)
             is_async = is_async or self._is_any_async(use.takes)
             if is_open and (is_async or self._has_own_async(use.holder, used, annotations)):
                 self._place_in_handler(use.site, use.target, use.holder)

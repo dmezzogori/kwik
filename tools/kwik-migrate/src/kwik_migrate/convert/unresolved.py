@@ -189,9 +189,10 @@ class UnresolvedCalls:
             _, bindings = self._symbols.possible_bindings(root.value, scope)
             starts += [(binding.context, binding.scope) for binding in bindings if isinstance(binding, Entered)]
         behind = self._analysis.transactions.flow.behind(*starts)
-        return any(
-            CallSite(at.module, *astuple(self._symbols.span_of(at.module, node))) in passed for node, at in behind
-        )
+        # What a call is given counts too, as in ``staticmethod(create_session)``.
+        values = [(node, at.module) for node, at in behind]
+        values += [(arg.value, module) for node, module in values if isinstance(node, libcst.Call) for arg in node.args]
+        return any(CallSite(module, *astuple(self._symbols.span_of(module, node))) in passed for node, module in values)
 
     def _is_run(self, called: Called, targets: Sequence[str]) -> bool:
         """Tell whether something runs what a call gives, and gets from it what it got before the conversion."""

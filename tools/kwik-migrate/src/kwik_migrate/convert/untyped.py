@@ -387,11 +387,17 @@ class UntypedReader:
         """
         leading = [*self._leading_to(function, set())]
         found: dict[RawFunction, Collection[Given]] = dict.fromkeys(leading, ())
-        for _ in range(MAX_ROUNDS):
-            before = dict(found)
+        # Those that only call each other are called by code that is not in sight.
+        for outside in ((), ((),)):
             for one in leading:
-                found[one] = dict.fromkeys(self._given_by_calls(one, found, starts, roots))
-            if found == before or sum(map(len, found.values())) > MAX_READINGS * len(leading):
+                found[one] = found[one] or outside
+            for _ in range(MAX_ROUNDS):
+                before = dict(found)
+                for one in leading:
+                    found[one] = dict.fromkeys(self._given_by_calls(one, found, starts, roots))
+                if found == before or sum(map(len, found.values())) > MAX_READINGS * len(leading):
+                    break
+            if all(found.values()):
                 break
         return found[function]
 

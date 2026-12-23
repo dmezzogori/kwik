@@ -208,6 +208,18 @@ def test_a_target_that_goes_around_a_circle(tmp_path: Path, last: str) -> None:
     assert (targets(a), blocked(a) == []) == ({"s": "AsyncSession"} if is_certain else {}, is_certain)
 
 
+@pytest.mark.parametrize(
+    ("given", "route", "found"), [("engine", "", {"s": "AsyncEngine"}), ("x", "install(session)\n    ", {})]
+)
+def test_a_target_that_a_circle_leads_to(tmp_path: Path, given: str, route: str, found: dict[str, str]) -> None:
+    """Functions that only call each other are called from out of sight: what they get may be a sync session."""
+    circle = f"def one(x: Session):\n    install({given})\n    two(x)\ndef two(x: Session):\n    one(x)\n"
+    source = f"def install(s):\n    {ON.format('s')}{circle}{ROUTE}{route}{GOES}"
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}")
+    assert targets(a) == found
+    assert [code for _, code in blocked(a)] == ([] if found else ["CV030"])
+
+
 TRACKER = f"class Tracker:\n    def __init__(self, s: Session):\n        {ON.format('s')}"
 
 
@@ -259,6 +271,18 @@ def test_a_handler_that_uses_the_engine_of_a_module(tmp_path: Path) -> None:
     for found in (a, analyse_(copy_converted(a, tmp_path / "again"))):
         assert blocked(found) == [("engine.connect()", "CV030")]
         assert "`c`" in (found.blocked[0].fix or "")
+
+
+def test_a_handler_in_a_method_that_nothing_calls(tmp_path: Path) -> None:
+    """Nothing says that it runs in the event loop, also not the annotation that the first run has changed."""
+    source = (
+        "class Audit:\n    def __init__(self, session: Session):\n        self.session = session\n    def on(self):\n"
+        "        def write(s):\n            self.session.execute(1)\n        event.listen(Session, 'x', write)\n"
+        f"    def go(self):\n        self.session.flush()\n{ROUTE}Audit(session).go()\n    {GOES}"
+    )
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}")
+    assert a.retyped_functions["app.m.Audit.__init__"] == ("session",)
+    assert blocked(a) == blocked(analyse_(copy_converted(a, tmp_path / "again"))) == []
 
 
 def test_a_handler_that_needs_a_sync_engine(tmp_path: Path) -> None:

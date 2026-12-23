@@ -171,6 +171,19 @@ MEETINGS = [
             "    make = new(eng)\n    one = make()\n    one.commit()\n"
         ),
     ),
+    *(
+        Meeting(
+            "CV010",
+            (
+                f"{ROUTE}Db().go()\n    session.scalar(1)\nclass Db:\n    {given}  # CV011\n"
+                f"    def go(self):\n        {KWIK}\n        with self.new(eng) as one:\n            one.commit()\n"
+            ),
+        )
+        for given in (
+            "new = staticmethod(create_session)",
+            "def __init__(self, new=None):\n        self.new = new or create_session",
+        )
+    ),
     # The thread is replaced when the object is known.
     Meeting("CV010", f"{REPO}async def f(x: Repo):\n    await asyncio.to_thread(x.load, 1)\n"),
     Meeting("CV010", f"{REPO}async def f(x):\n    await asyncio.to_thread(x.load, 1)  # CV010\n"),
@@ -319,6 +332,19 @@ MEETINGS = [
             "def on_commit(s):\n    event.listen(s, 'after_commit', on)  # CV030\ndef on(s):\n    s.scalar(1)\n"
         ),
         kept="def main():\n    on_commit(Session(eng))\n",
+    ),
+    # A function that is split has a listener in either version, each on a session of one kind.
+    *(
+        Meeting(
+            "CV030",
+            (
+                "def get_db():\n    with create_session(create_engine(1)) as s:\n        yield s\n"
+                f"{ROUTE}made(Depends(get_db))\n    both(session)\ndef both(s{given}):  # CV020\n"
+                "    event.listen(s, 'before_flush', made)\n    s.scalar(1)\n"
+            ),
+            kept="def main():\n    both(Session(eng))\n",
+        )
+        for given in (": Session", ": Session = Depends(get_db)")
     ),
     # What a handler calls is in the listener that is replaced too, or uses the session of its object.
     Meeting(

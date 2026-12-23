@@ -498,11 +498,12 @@ class Facts:
         Return ``leads`` without the calls of tests that lead to what makes its own engine, and the application uses.
 
         Such a function runs in the event loop when async code of the application leads to it. When only sync code does,
-        it works in the test as it did.
+        it works in the test as it did, unless the test gives it a session, which it may pass on.
         """
-        edges = (edge for edge in self.graph.edges if edge.module not in self.test_modules)
-        used = {edge.callee for edge in edges if edge.caller != edge.callee}
+        edges = [edge for edge in self.graph.edges if edge.caller != edge.callee]
+        used = {edge.callee for edge in edges if edge.module not in self.test_modules}
         used |= {ref.function for ref in self.graph.references if ref.module not in self.test_modules}
+        used -= {edge.callee for edge in edges if edge.module in self.test_modules and self._gives_async(edge)}
         own = {name for name in used if not self.is_test_code(name) and self._makes_its_own(name)}
         if not own:
             return leads
@@ -511,6 +512,12 @@ class Facts:
             name: tuple(callee for callee in found if callee not in own) if name in in_tests else found
             for name, found in leads.items()
         }
+
+    def _gives_async(self, edge: CallEdge) -> bool:
+        """Tell whether a call passes a session, engine or the like that is or becomes async."""
+        origins, scope = self.symbols.origins, self.symbols.scope_named(edge.caller, edge.module)
+        given = given_to(edge.node) if isinstance(edge.node, libcst.Call) else ()
+        return any(origins.value(node, scope).state == State.ASYNC for node in given)
 
     def _makes_its_own(self, name: str) -> bool:
         """Tell whether a function uses sessions and the like, all of which functions make in sight."""

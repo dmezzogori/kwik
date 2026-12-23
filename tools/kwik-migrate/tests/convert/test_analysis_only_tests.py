@@ -78,3 +78,16 @@ def test_a_function_that_a_test_gives_a_session(tmp_path: Path) -> None:
     test = "from app.m import count\ndef test_count(session):\n    assert count(session) == 0\n"
     a = analyse_with_test(tmp_path, source, test)
     assert "app.m.count" in a.to_async
+
+
+@pytest.mark.parametrize("annotation", [": Session", ""])
+def test_a_function_that_passes_on_the_session_of_a_test(tmp_path: Path, annotation: str) -> None:
+    """It has a session of its own as well, but what it gives to another function is the async one of the test."""
+    source = (
+        f"def count(db: Session):\n    return db.scalar(1)\n"
+        f"def both(db{annotation}):\n    with create_session(create_engine('x')) as own:\n        own.scalar(1)\n"
+        "    return count(db)\ndef main(db):\n    print(both(db))\n"
+    )
+    test = "from app.m import both\ndef test_both(session):\n    assert both(session) == 0\n"
+    a = analyse_with_test(tmp_path, source, test)
+    assert {"app.m.both", "app.m.count"} <= a.to_async
