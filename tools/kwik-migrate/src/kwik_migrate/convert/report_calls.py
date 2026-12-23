@@ -336,7 +336,7 @@ class _Report:
         """
         factory, reach = self._facts.uses.factories.get(item.site), self._analysis.reach
         users = {other.holder for other in self._analysis.blocked if other.cause == item.site}
-        if factory is None or not users:
+        if factory is None or not users or item.reason == findings.GIVEN_ASYNC:
             return False
         call = factory.code.node
         # ``create_session(engine)``, or ``Local()`` of a factory that has the engine.

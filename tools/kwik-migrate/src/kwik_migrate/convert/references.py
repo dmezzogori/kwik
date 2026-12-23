@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.calls import CallGraph, ValueReference
+    from kwik_migrate.convert.origins import Given as Values
     from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import SymbolIndex
@@ -363,20 +364,27 @@ class References:
 
     def calls_in(
         self, call: libcst.Call, node: libcst.BaseExpression, scope: Scope
-    ) -> Iterator[tuple[RawFunction, libcst.Call]]:
-        """Yield the calls of ``node``, an argument of a call, that the functions which get it make, each with that."""
-        for receiver, name, _ in self._named_in([(call, node, scope)]):
-            yield from ((receiver, found) for found in calls_of(receiver, name))
+    ) -> Iterator[tuple[RawFunction, libcst.Call, Values]]:
+        """
+        Yield the calls of ``node``, an argument of a call, that the functions which get it make.
+
+        Each comes with its function, and with what that is given when ``call`` leads to it.
+        """
+        known: dict[Scope, Values] = {}
+        for receiver, name, _, (giver, at) in self._named_in([(call, node, scope)]):
+            known[receiver.scope] = self._symbols.origins.passed(receiver, giver, at, known.get(at, ()))
+            yield from ((receiver, found, known[receiver.scope]) for found in calls_of(receiver, name))
 
     def _named_from(self, reference: ValueReference) -> Iterator[tuple[RawFunction, str, _Uses]]:
         """Yield the functions that get one, also from each other, with each name that it has there and its uses."""
         node, given = self.passing(reference)
-        yield from self._named_in([] if given is None else [(given, node, self._scope(reference))])
+        found = self._named_in([] if given is None else [(given, node, self._scope(reference))])
+        yield from ((receiver, name, uses) for receiver, name, uses, _ in found)
 
     def _named_in(
         self, pending: list[tuple[libcst.Call, libcst.BaseExpression, Scope]]
-    ) -> Iterator[tuple[RawFunction, str, _Uses]]:
-        """Yield the same for the arguments of some calls, each with the scope of its call."""
+    ) -> Iterator[tuple[RawFunction, str, _Uses, tuple[libcst.Call, Scope]]]:
+        """Yield the same for the arguments of some calls, each with the call that gives it, and the scope of that."""
         seen: set[tuple[RawFunction, str | None]] = set()
         while pending:
             call, node, scope = pending.pop()
@@ -386,7 +394,7 @@ class References:
                     continue
                 seen.add((receiver, name))
                 for own, uses in self._names_in(receiver, name):
-                    yield receiver, own, uses
+                    yield receiver, own, uses, (call, scope)
                     pending += [(call, node, receiver.scope) for call, node in uses.given]
 
     def given_on(

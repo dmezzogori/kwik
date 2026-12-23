@@ -303,6 +303,87 @@ def test_the_session_that_a_function_in_a_thread_gives_to_another_one(
         assert [entry.code for entry in entries if entry.message.startswith("`app.m.load`")] == [code]
 
 
+SAFELY = "def safely(fn, *args):\n    try:\n        fn(*args)\n    except ValueError:\n        made(fn)\n"
+KEEPING = (
+    "import sqlalchemy\nimport threading\n"
+    "from kwik.database import create_session_factory\nfrom sqlalchemy.orm import sessionmaker\n"
+    f"Local = create_session_factory(engine)\nPlain = sessionmaker({PLAIN_ENGINE})\n"
+)
+KEEPER = (
+    "class Reports:\n    def __init__(self, it{}):\n        self.it = it\n"
+    "    def build(self, code):\n        with {} as s:\n            s.scalar(code)\n"
+)
+OF_KEEPERS = [
+    (": sessionmaker", "self.it()", "Local", "Plain"),
+    (": sessionmaker[Session]", "self.it()", "Local", "Plain"),
+    ("", "self.it()", "Local", "Plain"),
+    (": Engine", "create_session(self.it)", "engine", PLAIN_ENGINE),
+    ("", "create_session(self.it)", "engine", PLAIN_ENGINE),
+    ("", "self.it", "session", "Plain()"),
+]
+THROUGH_WRAPPER = [
+    ("made.submit(safely, {}, 1)", "CV030"),
+    ("loop.run_in_executor(None, safely, {}, 1)", "CV030"),
+    ("threading.Thread(target=safely, args=({}, 1)).start()", "CV030"),
+    ("threading.Timer(3, safely, args=({}, 1)).start()", "CV030"),
+]
+
+
+@pytest.mark.parametrize(("start", "code"), THROUGH_WRAPPER)
+@pytest.mark.parametrize(("parameter", "entered", "given", "plain"), OF_KEEPERS)
+def test_a_method_that_a_wrapper_calls(  # noqa: PLR0913, PLR0917
+    tmp_path: Path, parameter: str, entered: str, given: str, plain: str, start: str, code: str
+) -> None:
+    """Its object has what becomes async, whatever calls it: one edit in both runs, and none with something plain."""
+    before = f"{KEEPING}{SAFELY}{KEEPER.format(parameter, entered)}"
+    for number, (one, expected) in enumerate(((given, [code]), (plain, []))):
+        body = f"session.flush()\n    reports = Reports({one})\n    {start.format('reports.build')}"
+        _, project = convert_function(tmp_path / f"first{number}", body, before)
+        again = convert_files(tmp_path / f"again{number}", {"pyproject.toml": ""} | project.files)
+        for entries in (project.entries, again.entries):
+            found = [entry for entry in entries if "`app.m.Reports.build`" in entry.message]
+            assert [entry.code for entry in found if entry.severity == "edit"] == expected
+            assert expected or all("needs no change" in (entry.fix or "") for entry in found)
+
+
+KEPT = "class Kept:\n    def __init__(self, it):\n        self.it = it\n    def run(self, fn):\n        fn(self.it)\n"
+JOBS = (
+    "class Jobs:\n    def __init__(self, make: sessionmaker[Session]):\n        self.make = make\n"
+    "    def run(self, fn):\n        with self.make() as s:\n            fn(s)\n"
+)
+MAKES = "def run(fn, make: sessionmaker):\n    with make() as s:\n        fn(s)\n"
+TAKES = "def give(do, s):\n    do(s)\ndef run(fn, make):\n    give(fn, make())\n"
+GETS_FROM = [
+    # the session is in what the thread gets
+    (KEPT, "Kept(session).run, load", True),
+    ("def run(fn, kept):\n    fn(kept['s'])\n", "run, load, {'s': session}", True),
+    ("def run(fn, kept):\n    fn(kept[0])\n", "run, load, (session, 1)", True),
+    (f"{KEPT}def run(fn, kept):\n    fn(kept.it)\n", "run, load, Kept(session)", True),
+    # what makes it is, and only this thread says whether that is async
+    (JOBS, "Jobs(Local).run, load", True),
+    (JOBS, "Jobs(Plain).run, load", False),
+    (MAKES, "run, load, Local", True),
+    (MAKES, "run, load, Plain", False),
+    (TAKES, "run, load, Local", True),
+    (TAKES, "run, load, Plain", False),
+]
+
+
+@pytest.mark.parametrize("load", [LOAD, LOAD.replace(": Session", "")])
+@pytest.mark.parametrize(("wrapper", "given", "is_async"), GETS_FROM)
+def test_a_wrapper_that_gives_what_the_thread_gives_it(
+    tmp_path: Path, wrapper: str, given: str, load: str, *, is_async: bool
+) -> None:
+    """The function has an edit when it gets the async session, or a question without a type, and else no edit."""
+    is_typed = ": Session" in load
+    body, before = f"session.flush()\n    made.submit({given})", f"{KEEPING}{load}{wrapper}"
+    _, project = convert_function(tmp_path / "first", body, before)
+    again = convert_files(tmp_path / "again", {"pyproject.toml": ""} | project.files)
+    expected = ("CV030" if is_typed else "CV010") if is_async else ("CV021" if is_typed else None)
+    for entries in (project.entries, again.entries):
+        assert {entry.code for entry in entries if "`app.m.load`" in entry.message} == {expected} - {None}
+
+
 def test_a_thread_that_runs_a_coroutine_function(tmp_path: Path) -> None:
     """It gives back a coroutine that nothing awaits: an earlier run, or somebody after it, made the function one."""
     source = f"{HEADER}async def load(s: AsyncSession):\n    await s.commit()\n"

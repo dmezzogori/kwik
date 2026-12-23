@@ -918,6 +918,7 @@ class _Outcome:
                 user = self.demanded[site]
                 is_own, code = user == factory.code.caller, factory.code
                 detail = findings.OF_ITS_OWN if is_own else findings.SESSION_FOR.format(user)
+                detail = findings.GIVEN_ASYNC if is_own and site in self.stale else detail
                 found, _, _ = self._finding(code.owner, code.caller, None, module=code.module)
                 # Async code uses it elsewhere: to make the function a coroutine would not help, nor is that needed.
                 is_free = not is_own and found == "CV022" and code.caller not in facts.pinned

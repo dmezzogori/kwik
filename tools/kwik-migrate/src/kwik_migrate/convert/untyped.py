@@ -204,6 +204,7 @@ class UntypedReader:
             self._entered.setdefault(item.scope, []).append(item)
             self._read_with(item)
         self._read_own_threads()
+        self._read_given_methods(graph.references, handed)
         self._methods: dict[Scope, list[ValueReference]] = {}
         for reference in uses.unsure:
             scope = symbols.scope_named(reference.holder, reference.module, reference.span)
@@ -238,6 +239,15 @@ class UntypedReader:
             cls = self._symbols.resolve(site.node.func, site.scope)
             if cls in self._symbols.classes and self._symbols.is_subclass(cls or "", names.THREAD_CLASS):
                 self._note_call_of(site, cls, "run")
+
+    def _read_given_methods(self, references: Iterable[ValueReference], handed: Collection[ValueReference]) -> None:
+        """Note a call of each method that is given away as a function: it has its object, whatever calls it."""
+        places = {site.node: site for calls in self._calls.values() for site in calls}
+        for reference in (one for one in references if one not in handed):  # that call is known, with its arguments
+            site, node = places.get(reference.receiver or reference.call), reference.node
+            info = self._symbols.functions[reference.function]
+            if site is not None and isinstance(node, libcst.Attribute) and info.scope.receiver == "instance":
+                self._note_call_of(replace(site, node=node.value), info.class_name, node.attr.value)
 
     def _read_with(self, item: Site[libcst.BaseExpression]) -> None:
         """Note what a plain ``with`` calls of an object of the project, which gives these methods the object."""

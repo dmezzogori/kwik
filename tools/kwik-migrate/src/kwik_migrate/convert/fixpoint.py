@@ -972,23 +972,28 @@ class Facts:
 
     def _gets_own_session(self, reference: ValueReference) -> bool:
         """
-        Tell whether a thread gives a function to one in sight that calls it, and that gives it no async session.
+        Tell whether a thread has a function in sight call one that has a session there, and none of the async code.
 
-        In ``pool.submit(run, purge)``, that depends on ``run``: one that it makes itself, of an engine of its own,
-        stays sync. The thread may give it a session or an engine, and it may use an engine that others use too.
+        The code that starts a thread leads to what runs there: it may use a session of the async code, and cannot
+        await. It does not when a function in sight calls it, and all that is in sight there is sync, or of an engine
+        that is made there too: what the thread gives that function, what this gives on for it, and the object of a
+        method. With nothing of the kind in sight, it does not lead to a function that gets something and says that it
+        takes a session; any other one may make its own, as when the thread calls it.
         """
         node, thread = self.references.passing(reference)
-        made = self.threads.get(thread)
+        made, origins = self.threads.get(thread), self.symbols.origins
         if made is None:
             return False
         scope = self.symbols.scope_named(reference.holder, reference.module, reference.span)
         calls = [*self.references.calls_in(made, node, scope)]
-        given = [(one, function.scope) for function, call in calls for one in given_to(call)]
-        return bool(given) and not any(
-            value.state == State.ASYNC and (at is scope or not _is_made_in(at, value))
-            for one, at in (*given, *((one, scope) for one in given_to(made)))
-            for value in (self.symbols.origins.value(one, at),)
-        )
+        given = [origins.value_for(one, at.scope, known) for at, call, known in calls for one in given_to(call)]
+        own = [reference.node.value] if isinstance(reference.node, libcst.Attribute) else []
+        around = [origins.value(one, scope) for one in (*given_to(made), *own)]
+        found = [part for value in (*around, *given) for _, part in origins.sessions_in(value)]
+        parameters = self.symbols.functions[reference.function].parameters
+        takes = bool(given) and any(one.type in names.ASYNC_CLASSES for one in parameters)
+        makers = {at.scope for at, *_ in calls}
+        return bool(calls) and (takes or bool(found)) and all(_is_sync_in(makers, part) for part in found)
 
     def _idle_awaits(self, function: str) -> bool:
         """Tell whether a sync variant around a function uses a session or a coroutine, not counting the function."""
@@ -1310,10 +1315,11 @@ def _starts_from(node: libcst.BaseExpression, starts: Collection[str]) -> bool:
     return isinstance(node, libcst.Name) and node.value in starts
 
 
-def _is_made_in(scope: Scope, value: Value) -> bool:
-    """Tell whether code makes a session and the like of an engine that it makes too: nothing else has them."""
-    made = [getattr(need, "factory", "") for need in value.conditions if getattr(need, "scope", None) is scope]
-    return len(made) == len(value.conditions) and any(names.FACTORY_RESULTS.get(one) == names.ENGINE for one in made)
+def _is_sync_in(scopes: Collection[Scope], value: Value) -> bool:
+    """Tell whether a session or the like is sync, or some functions make it of an engine that they make too."""
+    made = [getattr(need, "factory", "") for need in value.conditions if getattr(need, "scope", None) in scopes]
+    is_own = any(names.FACTORY_RESULTS.get(one) == names.ENGINE for one in made)  # nothing else has it
+    return value.state == State.SYNC or (is_own and len(made) == len(value.conditions))
 
 
 def nearest(
