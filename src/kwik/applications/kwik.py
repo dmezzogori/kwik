@@ -10,6 +10,7 @@ import anyio
 from fastapi import Depends, FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.routing import iter_route_contexts
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
@@ -28,7 +29,7 @@ from kwik.dependencies.api_key import _verify_api_key
 from kwik.dependencies.context import _get_no_user_context, _get_user_context
 from kwik.dependencies.session import _commit_session, _get_session
 from kwik.dependencies.token import _get_auth_session_store
-from kwik.exceptions import KwikError, kwik_exception_handler, value_error_handler
+from kwik.exceptions import KwikError, kwik_exception_handler, pool_timeout_handler, value_error_handler
 from kwik.logging import logger
 from kwik.settings import redacted_settings_dump
 
@@ -310,7 +311,7 @@ class Kwik:
         Hold the auth session store and its factory on the app state.
         Add the middlewares, CORS only when origins are configured.
         Register the api_router.
-        Register the handlers of `KwikError` and `ValueError`.
+        Register the handlers of `KwikError`, of `ValueError` and of a request that finds no database connection.
         """
         app = FastAPI(
             telemetry=self._telemetry,
@@ -345,6 +346,7 @@ class Kwik:
 
         app.exception_handler(KwikError)(kwik_exception_handler)
         app.exception_handler(ValueError)(value_error_handler)
+        app.exception_handler(PoolTimeoutError)(pool_timeout_handler)
 
         return app
 

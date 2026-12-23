@@ -27,6 +27,7 @@ from pydantic import SecretStr
 from sqlalchemy import create_engine as sqlalchemy_create_engine
 from sqlalchemy import delete, event, select, text
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 from starlette.middleware.cors import CORSMiddleware
@@ -58,7 +59,7 @@ from kwik.dependencies import (
 from kwik.dependencies.session import _get_session
 from kwik.dependencies.settings import _get_settings
 from kwik.dependencies.token import bearer_scheme
-from kwik.exceptions import KwikError, kwik_exception_handler, value_error_handler
+from kwik.exceptions import KwikError, kwik_exception_handler, pool_timeout_handler, value_error_handler
 from kwik.logging import logger
 from kwik.models import Role
 from kwik.schemas import RoleDefinition, UserRegistration
@@ -232,6 +233,7 @@ class TestKwikApplicationCreation:
         assert cors_app.user_middleware[0].kwargs["allow_origins"] == ("http://frontend.test",)
         assert app.exception_handlers[KwikError] is kwik_exception_handler
         assert app.exception_handlers[ValueError] is value_error_handler
+        assert app.exception_handlers[PoolTimeoutError] is pool_timeout_handler
 
 
 async def async_store_factory(*_: object) -> AuthSessionStore:

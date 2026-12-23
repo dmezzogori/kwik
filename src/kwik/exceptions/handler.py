@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from starlette.responses import JSONResponse
 
@@ -12,6 +12,15 @@ from .base import KwikError
 
 if TYPE_CHECKING:
     from fastapi import Request
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+RETRY_AFTER_SECONDS: Final[int] = 5
+"""After how long a client that got no database connection is asked to come back."""
+
+
+def _describe_request(request: Request) -> str:
+    """Return the method and the path of a request, or of a WebSocket, which has no method."""
+    return f"{request.scope.get('method', 'WebSocket')} {request.url.path}"
 
 
 async def kwik_exception_handler(request: Request, exc: KwikError) -> JSONResponse:  # noqa: ARG001
@@ -38,11 +47,23 @@ async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse
         # A `BadRequestError`, in an application that has registered only this handler.
         return await kwik_exception_handler(request, exc)
     logger.warning(
-        "{} in {} {}: answered with 400. kwik 3 will answer with 500: raise kwik.exceptions.BadRequestError if the "
+        "{} in {}: answered with 400. kwik 3 will answer with 500: raise kwik.exceptions.BadRequestError if the "
         "request is wrong, and correct the code if it is not",
         type(exc).__name__,
-        # Starlette calls the handler for a WebSocket too, which has no method.
-        request.scope.get("method", "WebSocket"),
-        request.url.path,
+        _describe_request(request),
     )
     return JSONResponse(status_code=400, content={"detail": str(exc) if type(exc) is ValueError else "Invalid request"})
+
+
+async def pool_timeout_handler(request: Request, exc: PoolTimeoutError) -> JSONResponse:
+    """
+    Answer 503 with ``Retry-After`` when a request waited in vain for a connection of the pool, and log one line.
+
+    The server is not broken, so a client or a proxy may try again. The line gives the size of the pool and its timeout.
+    """
+    logger.error("No database connection for {}: {}. Answered with 503", _describe_request(request), exc.args[0])
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "The server is busy, try again later"},
+        headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
+    )

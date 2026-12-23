@@ -27,7 +27,7 @@ await session.commit()
 
 - **Nothing is loaded on access.** Reading a relationship or a deferred column that is not loaded raises; the error usually names `MissingGreenlet`. Load it with the query, see [Relationships in responses](writing-endpoints.md#relationships), or with `refresh` as above. `await project.awaitable_attrs.creator` also works for your own models, not for `User.roles`, `Role.permissions`, `Role.users` and `Permission.roles`, which are mapped with `lazy="raise"`.
 - **Objects keep what is loaded after a commit** (`expire_on_commit=False`). A rollback expires them.
-- **A session serves one task at a time.** Statements of one session cannot run at once, so do not use a session in `asyncio.gather`; give each task its own.
+- **A session serves one task at a time.** Statements of one session cannot run at once, so do not use a session in `asyncio.gather`; give each task its own. Such code fails only sometimes: it seems to work where the session has its connection already, as on a route that has loaded the user, and raises `InvalidRequestError` where it has none yet.
 
 Code that runs in the application but not in a request, such as a task that the lifespan starts, opens a session with `async_session_scope`:
 
@@ -52,7 +52,7 @@ in the environment.
 |---------|--------------|---------|---------|
 | `POSTGRES_POOL_SIZE` | `KWIK_POSTGRES_POOL_SIZE` | `10` | Connections the pool keeps open. |
 | `POSTGRES_MAX_OVERFLOW` | `KWIK_POSTGRES_MAX_OVERFLOW` | `20` | Extra connections opened under load and closed when returned. |
-| `POSTGRES_POOL_TIMEOUT` | `KWIK_POSTGRES_POOL_TIMEOUT` | `10.0` | Seconds a checkout waits for a free connection before raising `sqlalchemy.exc.TimeoutError`. |
+| `POSTGRES_POOL_TIMEOUT` | `KWIK_POSTGRES_POOL_TIMEOUT` | `10.0` | Seconds a checkout waits for a free connection before raising `sqlalchemy.exc.TimeoutError`. A request then answers 503. |
 
 ### What the size limits {#pool-size}
 
@@ -82,7 +82,8 @@ those 30 seconds more requests join the line, and then the request fails anyway.
 reverse proxies time out sooner, so the client sees a gateway timeout rather than the real
 cause.
 
-At 10 seconds a starved request fails quickly, and the error names the pool.
+At 10 seconds a starved request fails quickly. The client gets a 503 with a `Retry-After`
+header, and one line in the log names the request and the size of the pool.
 10 seconds is also shorter than the renewal interval of periodic work such as a
 streaming connection that renews a lease every 15 seconds, so a starved renewal fails
 before the next one is due, instead of overlapping it.

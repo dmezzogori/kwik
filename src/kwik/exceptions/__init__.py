@@ -21,7 +21,7 @@ from .base import (
     FileTooLargeError,
     KwikError,
 )
-from .handler import kwik_exception_handler, value_error_handler
+from .handler import kwik_exception_handler, pool_timeout_handler, value_error_handler
 from .users import AuthenticationFailedError, InactiveUserError, UserNotFoundError
 
 __all__ = [
@@ -39,5 +39,6 @@ __all__ = [
     "SessionRevokedError",
     "UserNotFoundError",
     "kwik_exception_handler",
+    "pool_timeout_handler",
     "value_error_handler",
 ]
