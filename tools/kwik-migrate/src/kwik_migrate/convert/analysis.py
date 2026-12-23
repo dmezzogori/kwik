@@ -1625,16 +1625,11 @@ class _Outcome:
         These are the wrappers, which get the objects of what they are around, and what seeds the database.
         """
         facts = self.facts
-        told = {(item.site, item.target) for item, _ in self.blocked.values() if item.code is not None}
-        # Code outside the event loop may make a session that becomes async, or is one, unless that call has a finding.
+        # Code outside the event loop may make a session that becomes async, or is one.
         makers = {
             edge.caller
             for edge in facts.graph.edges
-            if (
-                edge.node in facts.uses.gives_async
-                and edge.caller not in facts.on_kept_side
-                and (_at_edge(edge), edge.callee) not in told
-            )
+            if (edge.node in facts.uses.gives_async and edge.caller not in facts.on_kept_side)
             or not facts.uses.passes.get(edge.node, frozenset()).isdisjoint(self.rewritten)
         }
         # What shares one with async code is reported, and needs one of its own, as all code of the sync side does.

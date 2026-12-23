@@ -125,6 +125,8 @@ AWAITS = matchers.Await() | matchers.With(asynchronous=matchers.Asynchronous())
 """What shows that a function had to become a coroutine."""
 ASKING_FOR_EDITS = frozenset({"CV020", "CV022", "CV030", "CV031", "CV034", "CV054"})
 """The codes of what the analysis leaves to be edited."""
+OF_GIVEN = frozenset({findings.OF_HANDLER, findings.LISTENED_ASYNC, findings.LISTENED_BOTH, findings.UNTYPED})
+"""The reasons that are about an object which other code gives."""
 
 
 def is_settled(item: Blocked, first: Analysis, second: Analysis) -> bool:
@@ -179,7 +181,8 @@ def check_nothing_is_forgotten(
     Each such place has an entry of any code, which names the function that is called there, the code around it or one
     that leads to that. ``is_settled`` has the exceptions, besides the functions ``without``: those that gave something
     to await before the first run, which what gets it awaits as it did. Nor is it known in a second run what a function
-    that nothing calls gets by an alias, as ``Db = Annotated[Session, Depends(get_db)]``, which keeps its class.
+    that nothing calls gets by an alias, as ``Db = Annotated[Session, Depends(get_db)]``, which keeps its class. And of
+    code that nothing async leads to, a first run may take the session that it is given for the one that it makes.
 
     With ``before``, the result of the first run, what a report of that run found to be right does not count: it has no
     entry there, as a lambda that gives a coroutine in the place of another one.
@@ -208,8 +211,11 @@ def check_nothing_is_forgotten(
             holder = now(item.holder)
             own = {item.target} & first.facts.symbols.functions.keys() | {*second.facts.families.of(holder)}
             leading = nearest({holder: ""}, callers).keys()
-            is_passed = item.reason in {findings.UNTYPED, findings.PASSES_ASYNC}
-            is_unknown = is_passed and not by_alias.isdisjoint(leading)
+            around = {*leading, holder.partition(".<locals>.")[0]}
+            is_unknown = not by_alias.isdisjoint(around)
+            if item.reason in OF_GIVEN and not is_unknown:
+                makers = nearest(dict.fromkeys({*around, f"{holder.rpartition('.')[0]}.__init__"}, ""), callers)
+                is_unknown = first.in_event_loop.isdisjoint(makers)
             assert is_unknown or not (named | heard).isdisjoint(own | leading), item
 
 

@@ -64,6 +64,19 @@ STEPS: dict[str, tuple[str, str, dict[str, str]]] = {
         ),
         {"(unittest.TestCase)": "", "def helper": "async def helper", "return self.make()": "return await self.make()"},
     ),
+    "a session of the tests in a test of `unittest`": (
+        (
+            f"{PLUGIN}from kwik.testing.fixtures import rolled_back_session\n"
+            "@pytest.fixture\ndef session(engine, kwik_schema):  # CV081e - -\n"
+            "    with rolled_back_session(engine) as made:\n        yield made\n"
+        ),
+        (
+            "import unittest\nclass TestA(unittest.TestCase):\n    @pytest.fixture(autouse=True)\n"
+            "    def setup(self, session):\n        self.session = session\n"
+            "    def test_a(self):\n        self.session.flush()  # CV054e CV054e -\n"
+        ),
+        {"(unittest.TestCase)": ""},
+    ),
     "a generator expression with it": (
         MAKE,
         "def test_a(make_book):\n    any(make_book(title) for title in 'ab')  # CV034e CV010e -\n",
@@ -90,6 +103,24 @@ STEPS: dict[str, tuple[str, str, dict[str, str]]] = {
         "",
         f"def fake(context):\n    return 1\n{REPLACES.format('fake')}",
         {"def fake": "async def fake"},
+    ),
+    "a plain mock for two functions": (
+        "",
+        (
+            "def test_a(monkeypatch):\n    both = Mock(return_value=1)\n"
+            "    monkeypatch.setattr(services, 'add_book', both)  # CV051e CV051e -\n"
+            "    monkeypatch.setattr(services, 'other', both)\n"
+        ),
+        {" both)  # CV051": " AsyncMock(return_value=1))  # CV051"},
+    ),
+    "a class of plain mocks in a test that is left": (
+        "",
+        (
+            "from unittest.mock import patch\nfrom app.kept import total\n"
+            "def test_a(session):  # CV054e CV054e -\n    total(session)\n"
+            "    with patch.object(services, 'add_book', new_callable=Mock):  # CV051e CV051e -\n        assert 1\n"
+        ),
+        {"session)": "sync_session)", "new_callable=Mock": "new_callable=AsyncMock"},
     ),
     "a plain mock in a test that is left": (
         "",

@@ -738,8 +738,11 @@ class Patches:
         kind, value = self.kind_of(one.value, one.site.scope), one.value
         if kind in {"lambda", "function"}:
             self._decide_coroutine(one, is_hidden=False)
-        is_plain = isinstance(value, libcst.Call) and not any(argument(value, None, n) for n in names.CALLED_BY_MOCKS)
-        if kind == "mock" and is_plain and not self._keeps_mocks(self._holder(one.site)):
+        made = value if value is None else value_behind(value, one.site.scope, self._symbols)
+        is_plain = isinstance(made, libcst.Call) and not any(argument(made, None, n) for n in names.CALLED_BY_MOCKS)
+        cls = self._option(one, "new_callable") if kind == "default" else None
+        is_told = cls is not None and self._symbols.resolve(cls, one.site.scope) in PLAIN_MOCKS
+        if (is_told or (kind == "mock" and is_plain)) and not self._keeps_mocks(self._holder(one.site)):
             self._report("CV051", one, NO_COROUTINE.format(one.text, "a plain mock"), GIVE_MOCK)
 
     def _is_right(self, one: _Replaced) -> bool:

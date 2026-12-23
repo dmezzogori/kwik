@@ -57,7 +57,7 @@ from kwik_migrate.convert.origins import ASYNC_CLASSES
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.scopes import GET_FIXTURE, LOCALS, Derived, Received
 from kwik_migrate.convert.transform import PRIMARIES, Hook
-from kwik_migrate.convert.values import State
+from kwik_migrate.convert.values import Handed, State
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
@@ -180,19 +180,21 @@ class FixtureGraph(FixtureCalls):
 
     def is_async_fixture(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
         """
-        Tell whether an expression is the session or engine that an async fixture gives, for certain.
+        Tell whether an expression is the async session or engine that a fixture gives, for certain.
 
-        That is one of kwik, or one of the tests that gives an async object as it stands.
+        That is an async one of kwik, or any of the tests that gives such an object as it stands.
         """
         found = self.behind(expression, scope)
-        return bool(found) and all(one is not None and one.is_async and self._gives_async_one(one) for one in found)
+        return bool(found) and all(one is not None and self._gives_async_one(one) for one in found)
 
     def _gives_async_one(self, fixture: Fixture) -> bool:
         if fixture.kwik is not None:
-            return True
-        symbols = self._reader.symbols
-        value = symbols.origins.result(symbols.raw_functions[symbols.functions[fixture.function or ""].scope])
-        return value.state == State.ASYNC and not value.conditions
+            return fixture.is_async
+        symbols, name = self._reader.symbols, fixture.function or ""
+        value = symbols.origins.result(symbols.raw_functions[symbols.functions[name].scope])
+        # Besides what it makes, it may give a session on the engine that it requests.
+        is_requested = value.conditions <= {Handed(name)} and bool(self.leading_to_session(name))
+        return value.state == State.ASYNC and (not value.conditions or is_requested)
 
     def is_request(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether an expression in a test is a method of kwik's client that sends a request, for some callers."""
@@ -1291,9 +1293,12 @@ class _Overrides:
             given = self._functions_given(fixture)
             return bool(given) and all(symbols.functions[function].is_async for function in given)
         value, passes_on = symbols.origins.result(fixture), self._passes_on(fixture)
-        is_async = passes_on or (value.state == State.ASYNC and not value.conditions)
+        can_await = symbols.functions[fixture.name].is_async
+        # It may make what it gives of the engine that it requests, as ``rolled_back_session(engine)`` does.
+        needs = value.conditions - {Handed(fixture.name)} if can_await else value.conditions
+        is_async = passes_on or (value.state == State.ASYNC and not needs)
         # Nothing shows whether what it does with the one of kwik is written for 2.0, unless it can await.
-        return is_async and (symbols.functions[fixture.name].is_async or not passes_on)
+        return is_async and (can_await or not passes_on)
 
     def _is_used_by_async(self, fixture: FixtureAt) -> bool:
         """Tell whether something async gets a fixture, or nothing in sight gets it: a fake for sync code is right."""
