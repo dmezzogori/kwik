@@ -320,7 +320,8 @@ match. It rewrites only what it can prove right; the rest is in the report. **It
 A dependency or a route that gets the session of the request, or a context, becomes `async def` also when it only hands
 it on, since kwik 2.0 names each plain one in a warning when the application starts. When other code of the project uses
 such a function too, a decorator that the tool does not know changes it, or it works on a second database with a sync
-engine, it stays as it is, and has a `CV021`.
+engine, it stays as it is, and has a `CV021`. One that also queries the session of the request becomes `async def` all
+the same: put its work on the other database in `run_blocking` yourself.
 
 A function that becomes `async def` loses the thread that FastAPI gave it: a call in it that blocks then stops all
 requests. The report names such calls of the libraries that the tool knows (`CV070`). Before the conversion, name others
