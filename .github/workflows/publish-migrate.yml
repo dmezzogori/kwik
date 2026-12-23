@@ -40,7 +40,7 @@ jobs:
         run: uv sync --all-groups
 
       - name: Run tests
-        run: uv run pytest
+        run: uv run pytest -n auto
 
       - name: Build package
         run: uv build
