@@ -259,7 +259,7 @@ def text_of(found: Project, name: str) -> str:
             ),
             ASYNC_MADE,
             (
-                "async def test_a(make_book: Callable[..., Book]):\n    await make_book()\n"
+                "async def test_a(make_book: Callable[..., Awaitable[Book]]):\n    await make_book()\n"
                 "async def test_b(make_book: Make):\n    await make_book('a')\n"
             ),
         ),
@@ -280,6 +280,37 @@ def test_a_function_that_a_fixture_gives(
     assert conftest_after in f"\n{text_of(found, CONFTEST)}"
     assert test_after in f"\n{text_of(found, TEST_FILE)}"
     assert found.codes == []
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("Callable[..., Book]", "Callable[..., Awaitable[Book]]"),
+        ("Callable[[str], Book | None]", "Callable[[str], Awaitable[Book | None]]"),
+        ("collections.abc.Callable[..., Book]", "collections.abc.Callable[..., Awaitable[Book]]"),
+        ("Callable", "Callable"),
+        ("Any", "Any"),
+    ],
+)
+def test_the_type_of_a_function_that_a_fixture_gives(tmp_path: Path, before: str, after: str) -> None:
+    """A call of it gives something to await, in the fixture and wherever a test or another fixture asks for it."""
+    header = "import collections.abc\nfrom collections.abc import Callable, Iterator\nfrom typing import Any\n"
+    made = MADE.replace("def make_book(admin_context):", f"def make_book(admin_context) -> {before}:")
+    assert made != MADE
+    others = (
+        f"@pytest.fixture\ndef other(make_book) -> Iterator[{before}]:\n    yield make_book\n"
+        f"@pytest.fixture\ndef plain() -> {before}:\n    return lambda title: Book()\n"
+    )
+    test = (
+        f"{header}def test_a(make_book: {before}, other: {before}, plain: {before}):\n"
+        "    make_book('a')\n    other('a')\n    plain('a')\n"
+    )
+    found = converted(tmp_path, f"{header}{made}{others}", test)
+    conftest = text_of(found, CONFTEST)
+    assert f"def make_book(admin_context) -> {after}:" in conftest
+    assert f"def other(make_book) -> Iterator[{after}]:" in conftest
+    assert f"def plain() -> {before}:" in conftest
+    assert f"def test_a(make_book: {after}, other: {after}, plain: {before}):" in text_of(found, TEST_FILE)
 
 
 # -- fixtures in the place of those of kwik --------------------------------------------------------------------

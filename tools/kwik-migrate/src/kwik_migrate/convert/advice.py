@@ -75,7 +75,10 @@ MANAGER = "make it an `@asynccontextmanager`, which `async with` enters"
 AWAIT_ELSEWHERE = "await it in an `async def` function, and give this code the result"
 MAKE_ELSEWHERE = "make it in the code that uses it, and give it to this code"
 """What to do about a factory of sessions."""
-IN_PLACE_OF_THREAD = "make `{}` an `async def` with an async session, and await it in the place of the thread"
+IN_PLACE_OF_THREAD = (
+    "make `{}` an `async def` with an async session, and await it in the place of the thread, or give it to "
+    "`BackgroundTasks` of FastAPI when the request is not to wait for it"
+)
 LEAVE_IN_THREAD = "give it a sync engine of its own, and leave it there"
 """What to do about a function that runs in a thread: with a coroutine of the project or of kwik, it cannot stay."""
 STAYS_SYNC = "keep a sync version of it for this code, which stays sync for `{}`"
@@ -114,6 +117,8 @@ def of_thread(function: str, facts: Facts, *, must_go: bool) -> str | None:
 
     One that ``must_go`` works in no thread. It is None for one that can be no coroutine function either.
     """
+    if facts.sync_only.get(function) == contexts.GENERATOR:
+        return None if must_go else f"{FIXES[contexts.GENERATOR]}; or {LEAVE_IN_THREAD}"
     if facts.sync_only.get(function, contexts.CALLBACK) != contexts.CALLBACK:
         return None if must_go else LEAVE_IN_THREAD  # ``__init__`` or a property
     text = IN_PLACE_OF_THREAD.format(function.rpartition(".")[2])
@@ -159,7 +164,9 @@ class Advice:
         # An annotation is no help in a function that cannot await what it would show.
         if item.fix is not None and (own is None or item.fix != findings.ANNOTATE):
             return item.fix
-        if item.site in self._facts.uses.factories and not self._is_apart(item):
+        # A session that ``with`` opens and closes has its place there, also when ``async with`` does it.
+        is_entered = FIXES.get(item.holder.rpartition(".")[2]) == ENTER_ASYNC
+        if item.site in self._facts.uses.factories and not self._is_apart(item) and not is_entered:
             return MAKE_ELSEWHERE
         is_place = item.reason != own and item.reason in FIXES
         return FIXES[item.reason] if is_place else self._of_context(item.holder)

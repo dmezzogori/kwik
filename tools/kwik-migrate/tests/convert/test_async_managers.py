@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from kwik_migrate.convert.advice import IN_PLACE_OF_THREAD
 
 from .snippets import Project, convert_files
 
@@ -399,14 +400,14 @@ PLACES = {
     ),
     "a thread": (
         "import threading\ndef f():\n    with make() as s:\n        print(s)\nthreading.Thread(target=f).start()\n",
-        "make `f` an `async def` with an async session, and await it in the place of the thread",
+        IN_PLACE_OF_THREAD.format("f"),
     ),
     "what a thread calls": (
         (
             "import threading\ndef f():\n    with make() as s:\n        print(s)\n"
             "def work():\n    f()\nthreading.Thread(target=work).start()\n"
         ),
-        "make `f` an `async def` with an async session, and await it in the place of the thread",
+        IN_PLACE_OF_THREAD.format("f"),
     ),
 }
 

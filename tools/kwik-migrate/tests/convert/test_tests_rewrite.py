@@ -579,6 +579,43 @@ def test_a_fake_for_a_method_of_a_class(tmp_path: Path) -> None:
     assert ["`async def` in its place" in fix for fix in fixes] == [True, True, False]
 
 
+LINES = """
+from fastapi.responses import StreamingResponse
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+async def lines(session: AsyncSession):
+    for number in await session.scalars(select(1)):
+        yield number
+async def load(session: AsyncSession): return [one async for one in lines(session)]
+async def streamed(session: AsyncSession):
+    for number in await session.scalars(select(1)):
+        yield number
+def stream(session: AsyncSession): return StreamingResponse(streamed(session))
+"""
+
+
+@pytest.mark.parametrize(
+    ("fake", "name", "is_wrong"),
+    [
+        ("def fake(session): yield 1", "lines", True),
+        ("async def fake(session): yield 1", "lines", False),
+        ("def fake(session): yield 1", "streamed", False),
+    ],
+)
+def test_a_fake_for_an_async_generator(tmp_path: Path, fake: str, name: str, is_wrong: bool) -> None:  # noqa: FBT001
+    """No ``async for`` reads a plain one; ``StreamingResponse`` reads both."""
+    change = f'monkeypatch.setattr(report, "{name}", fake)'
+    source = f"from app import report\nasync def test_a(monkeypatch):\n    {fake}\n    {change}\n"
+    files = APP | {"src/app/report.py": LINES.lstrip(), "tests/test_a.py": source}
+    found = convert_files(tmp_path, files)
+    entries = [entry for entry in found.entries if entry.path.name == "test_a.py"]
+    assert [(entry.code, entry.severity) for entry in entries] == [("CV051", "edit")] * is_wrong
+    if is_wrong:
+        [entry] = entries
+        assert entry.message == "`report.lines` is an async generator in 2.0, and `fake` takes its place, a plain one"
+        assert entry.fix == "make it an `async def` with the same `yield`"
+
+
 STOCK = """
 from app.crud import crud_books
 class Table:
@@ -969,6 +1006,101 @@ def test_objects_that_are_given(tmp_path: Path, given: str, code: str | None) ->
     ]
     found = entries_apart(tmp_path, APP | {"src/app/shelves.py": SHELVES}, DOUBLES, tests)
     assert found == ({} if code is None else dict.fromkeys(lines, code))
+
+
+MAKERS = """
+from collections.abc import Callable
+from sqlalchemy.orm import Session
+def kept(make: Callable[[], Session]):
+    session = make()
+    session.add(1)
+    return session.scalar(1)
+def at_once(make: Callable[[], Session]): return make().scalar(1)
+def count(session: Session): return session.scalar(1)
+def handed_on(make: Callable[[], Session]): return count(make())
+def through(make: Callable[[], Session], number=1): return kept(make)
+def plain(make: Callable[[], Session]): return make().add(1)
+class Store:
+    def __init__(self, make: Callable[[], Session]): self.make: Callable[[], Session] = make
+    def count(self):
+        session = self.make()
+        return session.scalar(1)
+"""
+OF_MAKERS = """
+from unittest.mock import AsyncMock, MagicMock, Mock
+import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
+from app.makers import Store, at_once, handed_on, kept, plain, through
+class FakeSession:
+    def add(self, one): ...
+    def scalar(self, statement): return 1
+async def give(*_): return 1
+def outer(): return MagicMock()
+"""
+
+
+@pytest.mark.parametrize(
+    ("given", "text"),
+    [
+        (
+            """
+            kept(lambda: made)
+            kept(lambda: MagicMock(spec=Session))
+            kept(lambda: FakeSession())
+            kept(MagicMock(return_value=made))
+            kept(MagicMock(return_value=MagicMock(spec=Session)))
+            kept(inner)
+            kept(outer)
+            at_once(lambda: made)
+            handed_on(lambda: made)
+            through(lambda: made)
+            Store(lambda: made).count()
+            """,
+            "`make()` has",
+        ),
+        (
+            """
+            kept(MagicMock())
+            made.return_value = Mock(); kept(made)
+            """,
+            "`make` has",
+        ),
+        (
+            """
+            kept(lambda: MagicMock(spec=AsyncSession))
+            kept(lambda: session)
+            kept(lambda: right)
+            kept(MagicMock(return_value=AsyncMock()))
+            kept(MagicMock(return_value=right))
+            kept(MagicMock(return_value=session))
+            kept(MagicMock(side_effect=ValueError))
+            made.return_value = right; kept(made)
+            kept(unknown)
+            made.scalar = AsyncMock(); kept(lambda: made)
+            plain(lambda: made)
+            plain(MagicMock())
+            plain(inner)
+            """,
+            "",
+        ),
+    ],
+)
+def test_a_mock_behind_a_function(tmp_path: Path, given: str, text: str) -> None:
+    """What a call of the function gives is the session, so the mock that it gives needs the coroutines."""
+    lines = dedent(given).strip().splitlines()
+    tests = [
+        "def test_a(session, unknown):\n    made = Mock()\n    right = MagicMock(spec=AsyncSession)\n"
+        f"    def inner(): return made\n    {line}\n"
+        for line in lines
+    ]
+    sources = {f"tests/test_{number:02}.py": f"{OF_MAKERS.lstrip()}{test}" for number, test in enumerate(tests)}
+    found = convert_files(tmp_path, APP | {"src/app/makers.py": MAKERS.lstrip()} | sources)
+    said = [entry for entry in found.entries if entry.code == "CV050"]
+    assert [entry.path.name for entry in said] == (
+        [f"test_{number:02}.py" for number in range(len(lines))] if text else []
+    )
+    assert all(text in entry.message for entry in said)
 
 
 def with_shelves(tmp_path: Path, **tests: str) -> Project:

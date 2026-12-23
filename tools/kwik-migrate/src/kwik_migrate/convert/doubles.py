@@ -20,7 +20,9 @@ one too: a test that sets a method of the result of a mock that becomes one, als
 well. The magic methods of an ``AsyncMock`` are plain ones.
 
 Not seen are what ``configure_mock`` sets, a fake whose plain ``begin()`` the code enters with ``async with``, and an
-object that is neither a mock nor of a class of the tests, as ``SimpleNamespace(commit=lambda: None)``. Nor is a mock
+object that is neither a mock nor of a class of the tests, as ``SimpleNamespace(commit=lambda: None)``. A mock that a
+function gives, as in ``load(lambda: session)`` or ``load(Mock(return_value=session))``, is seen where ``load`` calls
+that function and uses or passes on the result, and not where it enters that with ``with``. Nor is a mock
 that a function gives in the place of a dependency of the application for a session of its own.
 """
 
@@ -180,12 +182,19 @@ class _Doubles:
         """Yield the entries for what a call gives to code of the project: ``site``, or what that runs in a thread."""
         for callee in self._callees(call, site.scope):
             given = self._given(call, callee)
-            made = {name: [*self._made(value, site.scope)] for name, value in given.items()}
+            behind = {name: self._behind_function(value, site.scope) for name, value in given.items()}
+            made = {
+                name: [made for one, at in behind[name] or [(value, site.scope)] for made in self._made(one, at)]
+                for name, value in given.items()
+            }
             doubles = {name for name, calls in made.items() if any(self._is_double(*call) for call in calls)}
             for name, calls in made.items():
                 if name in doubles or any(self._holds_double(*call) for call in calls):
                     others = frozenset((other,) for other in doubles - {name})
                     awaited = self._awaited(callee, name, _Run(self._patches.patched_in(site.caller), others))
+                    if behind[name]:  # the mock is what a call of the function gives
+                        awaited = {(by, chain[1:]) for by, chain in awaited if chain[:1] == (RETURNED,)}
+                        name = f"{name}()"  # noqa: PLW2901
                     for lacking, fake in self._unfit(calls, sorted(awaited), site):
                         yield self._entry(site, *self._says(name, lacking, fake))
         yield from self._given_to_kwik(site, call)
@@ -213,14 +222,15 @@ class _Doubles:
         """Return the message and the fix for an object that is given as ``name``."""
         awaits: dict[str, list[str]] = {}
         for function, chain in lacking:
-            path = ".".join((name, *chain))
+            path = ".".join((name, *chain)).replace(f".{RETURNED}", "()")
             what = METHODS.format(path.removesuffix(f".{ANY}")) if path.endswith(ANY) else f"`{path}`"
             awaits.setdefault(function, []).append(what)
         says = listed([AWAITS.format(function, listed(what, "{}")) for function, what in awaits.items()], "{}")
         if fake:
             return GIVEN_FAKE.format(says, name, fake), MAKE_ASYNC
         methods = {chain[-1] if chain else "" for _, chain in lacking}
-        fixes = [GIVE_SPEC + GIVE_SESSION * (not methods.isdisjoint(self._of_sessions))] if methods != {ANY} else []
+        spec = RETURN_SPEC if all(chain[:1] == (RETURNED,) for _, chain in lacking) else GIVE_SPEC
+        fixes = [spec + GIVE_SESSION * (not methods.isdisjoint(self._of_sessions))] if methods != {ANY} else []
         return GIVEN_MOCK.format(says, name), "; ".join([*fixes, *([GIVE_FIXTURE] if ANY in methods else [])])
 
     def _in_place(
@@ -369,11 +379,19 @@ class _Doubles:
                         yield from self._paths(given[path[0]], path[1:], constructor.scope)
 
     def _awaited_in(self, function: RawFunction, path: Path, run: _Run) -> set[Awaited]:
-        """Return what a function awaits of ``path``, or what it passes that to does."""
+        """
+        Return what a function awaits of ``path``, or what it passes that to does.
+
+        What it awaits of the result of a call of ``path`` begins with ``return_value``, as for a mock that is called.
+        """
         found: set[Awaited] = set()
         scope, size = function.scope, len(path)
+        for name, bindings in scope.bindings.items():
+            values = [one.value for one in bindings if isinstance(one, Assigned)]
+            if any(isinstance(value, libcst.Call) and _dotted(value.func) == path for value in values):
+                found |= {(by, (RETURNED, *chain)) for by, chain in self._awaited_in(function, (name,), run)}
         for call, target, given in self._calls_in(function):
-            called = _dotted(call.func)
+            called = _dotted(call.func) or _dotted_after_call(call.func, path)
             if any(called[: len(double)] == double for double in run.doubles):
                 continue
             wanted = {(function.name, called)} if target else set()
@@ -428,8 +446,22 @@ class _Doubles:
                 inner = self._field(value, chain[0], scope) if chain else None
                 if inner is not None:
                     yield from self._paths(inner, chain[1:], scope)
+                elif isinstance(value.func, libcst.Name):
+                    yield (value.func.value, RETURNED, *chain)
 
     # -- the objects of the tests ------------------------------------------------------------------------------
+
+    def _behind_function(self, value: libcst.BaseExpression, scope: Scope) -> list[tuple[libcst.BaseExpression, Scope]]:
+        """Return what a call of a function gives, which is a lambda, one of the tests or a mock with that result."""
+        if isinstance(value, libcst.Lambda):
+            return [(value.body, scope)]
+        if isinstance(value, libcst.Call):
+            is_mock = self._patches.class_of_mock(value, scope) in PLAIN_MOCKS
+            given = argument(value, None, RETURNED) if is_mock else None
+            return [] if given is None else [(given, scope)]
+        functions = self._symbols.definitions_behind(value, scope) if isinstance(value, libcst.Name) else ()
+        tests = [raw for raw in functions if raw.scope.module in self._analysis.facts.test_modules]
+        return [(given, raw.scope) for raw in tests if not raw.is_generator for given in raw.returned]
 
     def _made(self, value: libcst.BaseExpression, scope: Scope, depth: int = 0) -> Iterator[Made]:
         """Yield the calls that make what an expression gives, through variables, attributes, functions and fixtures."""
@@ -641,6 +673,14 @@ def _dotted(node: libcst.BaseExpression) -> Path:
     """Return the path of a dotted name, an empty one for anything else."""
     *_, (first, path) = ((node, ()), *_parts(node))
     return (first.value, *path) if isinstance(first, libcst.Name) else ()
+
+
+def _dotted_after_call(node: libcst.BaseExpression, path: Path) -> Path:
+    """Return the path of ``make().session.flush``, when ``path`` is that of ``make``, an empty one for others."""
+    for holder, rest in _parts(node):
+        if isinstance(holder, libcst.Call) and _dotted(holder.func) == path:
+            return (*path, RETURNED, *rest)
+    return ()
 
 
 def _names_in(node: libcst.CSTNode) -> set[str]:

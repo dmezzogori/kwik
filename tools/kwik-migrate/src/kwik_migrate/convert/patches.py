@@ -100,6 +100,7 @@ IS_IMPORT = "`{}` is an import of `{}`, and the API table does not say whether t
 USED_INSTEAD = "`{}`: in 2.0 the async code of kwik uses `{}` in its place, so that module may not have it any more"
 IS_GONE = "`{}` {} in 2.0"
 GENERATOR = "`{}` is an async generator in 2.0, which a mock or a plain function cannot take the place of"
+NO_GENERATOR = "`{}` is an async generator in 2.0, and `{}` takes its place, a plain one"
 SEVERAL = "members of `{}` are replaced at once here, which is not read: some may be coroutines in 2.0, or be gone"
 
 RENAMED = "`{}` is not what the code calls in 2.0: that is `{}`"
@@ -142,6 +143,7 @@ WITH_SPEC = (
     "as its `return_value` needs them itself: a mock its own `spec=...`, a fake `async def` methods"
 )
 MAKE_GENERATOR = "put an `async def` with a `yield` in its place"
+MAKE_IT_GENERATOR = "make it an `async def` with the same `yield`"
 CHECK_EACH = "make sure that each coroutine among them gets an `AsyncMock` or an `async def`"
 
 
@@ -171,6 +173,12 @@ class _Coroutine(NamedTuple):
     name: str
     is_hidden: bool = False
     is_new: bool = True
+
+
+class _Generator(NamedTuple):
+    """An async generator that a conversion before this one, or somebody after it, made of a plain one."""
+
+    name: str
 
 
 class _Holder(NamedTuple):
@@ -207,7 +215,7 @@ class _Other(Enum):
     """A name that only the engines and sessions of the tasks in its module needed, which the runner makes in 2.0."""
 
 
-_What = _Coroutine | _Holder | _Unfit | _Other
+_What = _Coroutine | _Generator | _Holder | _Unfit | _Other
 SETTLED = _Other.SETTLED
 
 
@@ -568,8 +576,8 @@ class Patches:
         symbols = self._symbols
         if name in symbols.functions and not symbols.variable_bindings(name):
             if name not in self._analysis.to_async:
-                if name in self._analysis.facts.already and self.is_coroutine(name):
-                    return _Coroutine(name, is_new=False)
+                if name in self._analysis.facts.already:
+                    return _Coroutine(name, is_new=False) if self.is_coroutine(name) else _Generator(name)
                 return _Other.ALREADY if self.is_coroutine(name) else SETTLED
             info = symbols.functions[name]
             if info.is_generator:
@@ -760,10 +768,30 @@ class Patches:
                 self._name_again(one)
             case _Coroutine(is_hidden=is_hidden):
                 self._decide_coroutine(one, is_hidden=is_hidden)
+            case _Generator(name=name):
+                self._decide_generator(one, name)
             case _Holder(coroutines=coroutines, is_class=is_class):
                 self._decide_holder(one, [*coroutines], is_class=is_class)
             case _Unfit(message=message, fix=fix):
                 self._report("CV050", one, message, fix)
+
+    def _decide_generator(self, one: _Replaced, name: str) -> None:
+        """Report a plain generator in the place of an async one, unless all that reads that one takes either."""
+        things = [] if one.value is None else self._graph.things(one.value, one.site.scope)
+        functions = [self._symbols.functions.get(thing.name) for thing in things if thing.kind == "function"]
+        plain = [info for info in functions if info is not None and info.is_generator and not info.is_async]
+        if len(plain) != len(things) or not plain:
+            return
+        graph, receivers = self._analysis.facts.graph, self._analysis.facts.graph.code.receivers
+        readers = [(receivers.get(edge.node), edge) for edge in graph.edges if edge.callee == name]
+        if any(
+            call is None
+            or self._symbols.resolve(call.func, self._symbols.scope_named(edge.caller, edge.module))
+            not in names.READ_IN_THREAD
+            for call, edge in readers
+        ):
+            fake = code_of(cast("libcst.CSTNode", one.value))
+            self._report("CV051", one, NO_GENERATOR.format(one.text, fake), MAKE_IT_GENERATOR)
 
     def _report(self, code: str, one: _Replaced, message: str, fix: str) -> None:
         if one.call is None or one.call not in self.followed:

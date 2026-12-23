@@ -6,7 +6,8 @@ import pytest
 from kwik_migrate.convert import findings
 from kwik_migrate.report import Entry
 
-from .snippets import Project, convert_files
+from .conftest import write_files
+from .snippets import Project, convert_analysed, convert_files
 
 IMPORTS = (
     "import asyncio\nimport threading\nfrom concurrent.futures import ThreadPoolExecutor\n"
@@ -21,7 +22,10 @@ ROUTE = f"@router.get('/')\ndef route(session: Session):\n    {GET}\n    "
 SHARED = "@router.get('/s')\ndef shared():\n    with create_session(engine) as s:\n        s.commit()\n"
 """A route with a session of the engine of the module, which becomes async."""
 OWN = "    with create_session(create_engine('y')) as s:\n        "
-PLACE = "make `{}` an `async def` with an async session, and await it in the place of the thread"
+PLACE = (
+    "make `{}` an `async def` with an async session, and await it in the place of the thread, or give it to "
+    "`BackgroundTasks` of FastAPI when the request is not to wait for it"
+)
 OR_LEAVE = "; or give it a sync engine of its own, and leave it there"
 
 
@@ -132,6 +136,17 @@ def test_a_coroutine_in_the_place_of_a_thread(tmp_path: Path, load: str, correct
     assert "    async with create_async_session(" in after.files["src/app/m.py"].partition("async def load")[2]
 
 
+def test_a_background_task_in_the_place_of_a_thread(tmp_path: Path) -> None:
+    """The request does not wait for it, as before."""
+    load = "async def load():\n    with create_session(engine) as s:\n        s.commit()\n"
+    route = "@router.get('/')\nasync def route(tasks: BackgroundTasks):\n    tasks.add_task(load)\n"
+    after = convert_(tmp_path, f"from fastapi import BackgroundTasks\n{load}{SHARED}{route}")
+    assert after.entries == []
+    source = after.files["src/app/m.py"].partition("async def load")[2]
+    assert "    async with create_async_session(engine) as s:\n        await s.commit()\n" in source
+    assert "\n    tasks.add_task(load)\n" in source
+
+
 def test_an_engine_of_its_own_in_a_thread(tmp_path: Path) -> None:
     """The other thing to do ends in no entry as well."""
     load = "def load():\n    with create_session(own) as s:\n        s.commit()\nown = create_engine('y')\n"
@@ -216,6 +231,70 @@ def test_a_thread_with_the_session_factory_of_the_application(
     own = f"Own = create_session_factory(create_engine('y'))\n{load.replace('Local', 'Own')}"
     source = f"{LOCAL.format('engine')}{own}{FROM_LOCAL}{ROUTE}{start}\n"
     assert convert_(tmp_path / "own", source).entries == []
+
+
+ROWS = (
+    "class Rows:\n    def __init__(self, s: Session):\n        self.s = s\n    def lines(self):\n"
+    "        for row in self.s.scalars(1):\n            yield row\n"
+)
+STREAM = "@router.get('/')\ndef route(session: Session):\n    return made({}(session).lines())\n"
+"""A route that gives the generator to a response, which reads it in the event loop."""
+BOTH = "make it an async generator, which `async for` and `StreamingResponse` read, when the thread goes as well"
+
+
+def test_a_generator_that_a_thread_and_a_route_read(tmp_path: Path) -> None:
+    """The thread is right with its own engine: the entry names the route, for which there has to be another one."""
+    thread = f"def load():\n{OWN}print(list(Rows(s).lines()))\n@router.post('/')\ndef start():\n    pool.submit(load)\n"
+    [entry] = convert_(tmp_path / "before", f"{ROWS}{thread}{STREAM.format('Rows')}").entries
+    assert entry.message == (
+        "`app.m.Rows.lines` uses `AsyncSession.scalars`, and is a plain generator, which cannot await: it is called "
+        "in the event loop, by `app.m.route`, and a thread reads it with a sync engine of its own"
+    )
+    assert entry.fix == (
+        "write another one for `app.m.route`, an async generator, which `async for` and `StreamingResponse` read, and "
+        "keep this one for the thread"
+    )
+    again = (
+        "class AsyncRows:\n    def __init__(self, s: AsyncSession):\n        self.s = s\n    async def lines(self):\n"
+        "        for row in await self.s.scalars(1):\n            yield row\n"
+    )
+    source = f"from sqlalchemy.ext.asyncio import AsyncSession\n{ROWS}{again}{thread}{STREAM.format('AsyncRows')}"
+    assert convert_(tmp_path / "after", source).entries == []
+
+
+def test_a_generator_that_a_thread_and_a_route_read_with_one_engine(tmp_path: Path) -> None:
+    """The entry of the thread says that it needs an engine of its own, or none: that of the generator fits both."""
+    thread = (
+        "def load():\n    with create_session(engine) as s:\n        print(list(Rows(s).lines()))\n"
+        "@router.post('/')\ndef start():\n    pool.submit(load)\n"
+    )
+    result = convert_(tmp_path / "before", f"{ROWS}{thread}{SHARED}{STREAM.format('Rows')}")
+    [generator, session] = result.entries
+    assert session.fix == PLACE.format("load") + OR_LEAVE
+    assert generator.message.endswith("in the event loop, by `app.m.route`, and a thread reads it too")
+    assert generator.fix == (
+        f"{BOTH}; or write another one for `app.m.route`, and give the thread a sync engine of its own"
+    )
+    source = (
+        ROWS.replace("def lines", "async def lines").replace("in self.s", "in await self.s")
+        + "async def load():\n    async with create_async_session(engine) as s:\n"
+        "        print([one async for one in Rows(s).lines()])\n"
+        "@router.post('/')\nasync def start():\n    await load()\n"
+    )
+    source = f"from kwik.database import create_async_session\n{source}{SHARED}{STREAM.format('Rows')}"
+    assert convert_(tmp_path / "after", source).entries == []
+
+
+def test_a_generator_that_only_a_thread_reads(tmp_path: Path) -> None:
+    """With an engine of its own it works as before, as any other function there."""
+    start = f"{ROUTE}pool.submit(load)\n"
+    own = f"def load():\n{OWN}print(list(Rows(s).lines()))\n"
+    assert convert_(tmp_path / "own", f"{ROWS}{own}{SHARED}{start}").entries == []
+    given = "def load(s: Session):\n    print(list(Rows(s).lines()))\n"
+    result = convert_(tmp_path / "given", f"{ROWS}{given}{ROUTE}pool.submit(load, session)\n")
+    [entry] = [one for one in result.entries if "`app.m.Rows.lines` uses" in one.message]
+    fix = f"make it an async generator, which `async for` reads, or return a list{OR_LEAVE}"
+    assert (entry.code, entry.fix) == ("CV030", fix)
 
 
 def test_a_thread_whose_function_a_route_calls_too(tmp_path: Path) -> None:
@@ -305,6 +384,39 @@ def test_a_table_whose_functions_are_coroutines(tmp_path: Path) -> None:
 
 
 # -- context managers and listeners ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("made", "given"),
+    [("self.make()", "request.app.state.SessionLocal"), ("create_session(engine)", "None")],
+)
+def test_an_object_that_makes_its_session_where_with_enters_it(tmp_path: Path, made: str, given: str) -> None:
+    """A unit of work opens and closes its session there: the async counterparts of the two do that too."""
+    unit = (
+        "class Unit:\n    session: Session\n    def __init__(self, make: Callable[[], Session]):\n"
+        "        self.make = make\n"
+        f"    def __enter__(self):\n        self.session = {made}\n        return self\n"
+        "    def __exit__(self, *_):\n        self.session.close()\n"
+    )
+    route = f"@router.get('/')\ndef route(request: Request):\n    with Unit({given}) as work:\n"
+    source = f"from collections.abc import Callable\nfrom fastapi import Request\n{unit}{route}"
+    source += "        return work.session.scalar(1)\n"
+    write_files(tmp_path / "first", {"pyproject.toml": "", "src/app/m.py": IMPORTS + source})
+    result, _ = convert_analysed(tmp_path / "first")
+    [entry] = [one for one in result.entries if one.severity == "edit"]
+    fix = "write `__aenter__` and `__aexit__` in their place, await there, and convert again, which enters the object"
+    assert (entry.code, entry.fix) == ("CV030", f"{fix} with `async with`")
+    corrected = result.sources[tmp_path / "first/src/app/m.py"]
+    for old, new in {
+        "def __enter__": "async def __aenter__",
+        "def __exit__": "async def __aexit__",
+        "self.session.close()": "await self.session.close()",
+    }.items():
+        assert corrected.count(old) == 1, old
+        corrected = corrected.replace(old, new)
+    again = convert_files(tmp_path / "again", {"pyproject.toml": "", "src/app/m.py": corrected})
+    assert [one for one in again.entries if one.severity == "edit"] == []
+    assert f"    async with Unit({given}) as work:\n        return await work.session" in again.files["src/app/m.py"]
 
 
 def test_an_object_that_with_enters(tmp_path: Path) -> None:

@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.sites import Site, Use
     from kwik_migrate.convert.symbols import SymbolIndex
+    from kwik_migrate.convert.transform import ModuleContext
     from kwik_migrate.convert.values import Value
     from kwik_migrate.report import Entry
 
@@ -1043,8 +1044,44 @@ class _Builder:
 # -- the rewrite -----------------------------------------------------------------------------------------------
 
 
+AWAITABLE = "collections.abc.Awaitable"
+"""What a call of a coroutine function gives, as a type."""
+
+
 class FixtureRewrites(Hook):
-    """The tables that fixtures and tests create or drop on an engine or connection that becomes async."""
+    """The tables that fixtures and tests create or drop on an async engine, and the types of functions they give."""
+
+    def __init__(self, context: ModuleContext) -> None:
+        """Start without any type to edit."""
+        super().__init__(context)
+        self._types: set[libcst.CSTNode] = set()
+        """Each ``Callable[..., Book]`` of a function that a fixture gives, and that is a coroutine function now."""
+
+    def visit_FunctionDef(self, node: libcst.FunctionDef) -> None:
+        """Note the types of what a fixture gives, and of what a fixture or test asks for."""
+        symbols, analysis = self.context.symbols, self.context.analysis
+        info = symbols.owners[node]
+        raw = symbols.raw_functions[info.scope]
+        annotated = [(node.returns, raw.yielded or raw.returned)]
+        annotated += [(param.annotation, (param.name,)) for _, param in raw.parameters]
+        for annotation, values in annotated if getattr(info, "pytest_role", None) else ():
+            things = [thing for value in values for thing in analysis.facts.fixtures.things(value, info.scope)]
+            if (
+                annotation
+                and things
+                and all(one.kind == "function" and one.name in analysis.to_async for one in things)
+            ):
+                found = m.findall(annotation, m.Subscript(slice=[m.AtLeastN(n=2)]))
+                self._types |= {one for one in found if symbols.resolve(one.value, raw.outer) in names.CALLABLES}
+
+    def leave_Subscript(self, original: libcst.Subscript, updated: libcst.Subscript) -> libcst.Subscript:
+        """Write ``Callable[..., Awaitable[Book]]``: a call of the function has to be awaited."""
+        if original not in self._types:
+            return updated
+        form = libcst.parse_expression(self.context.imports.name_for(AWAITABLE, self.context.scope))
+        result = libcst.Subscript(form, [updated.slice[-1].with_changes(comma=libcst.MaybeSentinel.DEFAULT)])
+        last = updated.slice[-1].with_changes(slice=libcst.Index(result))
+        return updated.with_changes(slice=[*updated.slice[:-1], last])
 
     def leave_SimpleStatementLine(
         self, original: libcst.SimpleStatementLine, updated: libcst.SimpleStatementLine

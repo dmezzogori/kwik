@@ -140,6 +140,7 @@ from kwik_migrate.convert.receivers import (
 from kwik_migrate.convert.resolve import run_sync_callback
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, LAMBDA
 from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.unresolved import SESSION
 from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
@@ -161,6 +162,19 @@ GIVEN_TO = {
 """What a coroutine is given to, by the reason that this does not await it."""
 
 IN_THREAD = "`{}` uses {}, and runs in a thread, where nothing can await"
+READ_BY_BOTH = (
+    "`{}` uses {}, and is a plain generator, which cannot await: it is called in the event loop, by {}, and a thread "
+    "reads it {}"
+)
+WITH_ENGINE = "with a sync engine of its own"
+FOR_BOTH = (
+    "make it an async generator, which `async for` and `StreamingResponse` read, when the thread goes as well; or "
+    "write another one for {}, and give the thread a sync engine of its own"
+)
+FOR_LOOP = (
+    "write another one for {}, an async generator, which `async for` and `StreamingResponse` read, and keep this one "
+    "for the thread"
+)
 
 SYNC_INSIDE = "gives the sync session inside the async one, which can only be used in `run_sync`"
 ASYNC_FOUND = "gives an async session, whose methods have to be awaited"
@@ -284,6 +298,7 @@ class _Report:
         told = self._told()
         for item in self._analysis.blocked:
             is_told = item.site in told or self._is_right_apart(item) or self._analysis.is_in_left_test(item.holder)
+            is_told = is_told or (self._is_read_in_thread(item) and self._readers(item.holder) == ([], True))
             if item.code in {"CV030", "CV034"} and item.cause is None and not is_told:
                 # A lambda or generator expression has to become another one, whatever it uses. So has a function that
                 # runs in a thread.
@@ -328,6 +343,27 @@ class _Report:
         is_own = not any(self._analysis.is_async_value(node, factory.code.scope) for node in given)
         return users <= reach.apart or (is_own and {item.holder, *users} <= reach.in_threads)
 
+    def _is_read_in_thread(self, item: Blocked) -> bool:
+        """Tell whether something is what a plain generator that a thread reads does with a session."""
+        is_generator = self._facts.sync_only.get(item.holder) == item.reason == contexts.GENERATOR
+        return is_generator and self._is_in_thread(item) and item.target.startswith(f"{SESSION}.")
+
+    def _readers(self, generator: str) -> tuple[list[str], bool]:
+        """Return what calls a generator in the event loop, and whether its thread has a sync engine of its own."""
+        analysis, threads, pending = self._analysis, {generator}, [generator]
+        callers: dict[str, set[str]] = {}
+        for edge in self._graph.edges:
+            callers.setdefault(edge.callee, set()).add(edge.caller)
+        while pending:
+            found = (callers.get(pending.pop(), set()) & analysis.reach.in_threads) - threads
+            threads |= found
+            pending += found
+        factories = self._facts.uses.factories
+        made = [one for one in analysis.blocked if one.holder in threads and one.site in factories and not one.cause]
+        others = sorted(callers.get(generator, set()) - analysis.reach.in_threads)
+        in_loop = [name for name in others if self._facts.is_test_code(name) <= self._facts.is_test_code(generator)]
+        return in_loop, bool(made) and all(map(self._is_right_apart, made))
+
     def _told(self) -> set[CallSite]:
         """
         Return the calls of which something else says what to do, or that are right in a test.
@@ -351,6 +387,11 @@ class _Report:
         item = items[0]
         holder, target, reason = item.holder, item.target, item.reason
         own = self._facts.sync_only.get(holder)
+        in_loop, has_engine = self._readers(holder) if self._is_read_in_thread(item) else ([], False)
+        if in_loop:
+            loop = findings.listed([f"`{name}`" for name in in_loop])
+            message = READ_BY_BOTH.format(holder, _all_of(items), loop, WITH_ENGINE if has_engine else "too")
+            return self._entry("CV030", item.site, message, (FOR_LOOP if has_engine else FOR_BOTH).format(loop))
         if self._is_in_thread(item) and item.within is None:
             message = IN_THREAD.format(holder, _all_of(items))
         elif reason in findings.PLACES.values():
