@@ -252,7 +252,9 @@ AWAIT_BY_NAME = (
 AWAIT_AGAIN = "await what it gives too, as in `await (await load())`, or await it in `{}` before it is returned"
 AWAIT_CLOSURE = "await what a call of the function that `{}` gives returns"
 SPLIT = "split it by hand: an async version for the first and a sync one for the second"
-SPLIT_CALL = "make both async, or do what works on the sync one in a function of its own"
+MAKE_BOTH = "make both async, and write the type where one is given, as in `db: AsyncSession`"
+"""The type shows the next run what the function awaits, whatever calls it, as a table or a registry does."""
+SPLIT_CALL = f"{MAKE_BOTH}, or do what works on the sync one in a function of its own"
 OWN_SYNC = "give it a sync engine or session of its own"
 FIX_TEST = "make the test async, with the fixtures of kwik, or test a function that stays sync with `sync_session`"
 FIX_UNITTEST = (
@@ -314,7 +316,7 @@ GIVE_ASYNC_ENGINE = (
     "make the engine with `kwik.database.create_async_engine`, and a session with `kwik.database.create_async_session` "
     "on such an engine"
 )
-SEPARATE = "make both async, or keep the code of the sync one apart"
+SEPARATE = f"{MAKE_BOTH}, or keep the code of the sync one apart"
 SEPARATE_IF_MEANT = f"if that may be this method, {SEPARATE}; if not, nothing is to do"
 AWAIT_MAIN = "await the coroutine in the place of the call"
 AWAIT_AS_ROOT = (

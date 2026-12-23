@@ -95,6 +95,8 @@ OBJECT_SESSION = frozenset({"sqlalchemy.orm.object_session", "sqlalchemy.orm.ses
 INSPECT = frozenset({"sqlalchemy.inspect", "sqlalchemy.inspection.inspect"})
 """The names of the function that gives the state of an object, which has its session."""
 SESSIONS_OF_STATE = frozenset({"session", "async_session"})
+SESSION_NAMES = ("session", "sess", "db")
+"""How the names of sessions end."""
 
 
 class ReceiverReader(LimitedReader):

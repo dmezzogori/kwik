@@ -19,8 +19,9 @@ from libcst.metadata import ParentNodeProvider
 
 from kwik_migrate.convert import names, signatures
 from kwik_migrate.convert.arguments import call_in_started_thread
-from kwik_migrate.convert.callers import called_by_name, given_away
+from kwik_migrate.convert.callers import Callers, called_by_name, given_away
 from kwik_migrate.convert.inference import UNKNOWN, is_none
+from kwik_migrate.convert.receivers import SESSION_NAMES, ReceiverReader
 from kwik_migrate.convert.resolve import is_transparent
 from kwik_migrate.convert.wrappers import run_by
 
@@ -334,11 +335,12 @@ class Conversions:
     """
     Finds the functions that are ``async def`` because of a conversion, or may be.
 
-    They name what only 2.0 has, or await a coroutine of kwik, a method of an async session, or another function like
-    them, also one that they are given or take out of a table or an object, or that a lambda calls which they are given.
-    Or they take the place of a method that kwik awaits only there, or in the tests of a function that kwik's own
-    fixture gives. Or, whatever they await, a call in sight drops what they give or uses it as a plain value: somebody
-    made them ``async def``. The others were coroutines before, and code that works awaits what they give.
+    They name what only 2.0 has, or await a coroutine of kwik, a method of an async session, also of what only has the
+    name of one, or another function like them, also one that they are given or take out of a table or an object, or
+    that a lambda calls which they are given. Or they take the place of a method that kwik awaits only there, or in the
+    tests of a function that kwik's own fixture gives. Or, whatever they await, a call in sight drops what they give or
+    uses it as a plain value: somebody made them ``async def``. The others were coroutines before, and code that works
+    awaits what they give.
     """
 
     def __init__(self, facts: Facts) -> None:
@@ -364,6 +366,7 @@ class Conversions:
         self._shown |= facts.asynchronous & facts.fixtures.corrected
         # What the settings name may have been a function that started an event loop, of which nothing is left.
         self._shown |= {name for name in facts.asynchronous if facts.config.names_async_root(name)}
+        self._shown |= facts.asynchronous.intersection(_awaiting_untyped(facts))
         self._shown |= {name for name in facts.asynchronous - self.with_corrected(()) if _names_async(name, facts)}
         self._shown |= {name for name in facts.asynchronous - self.with_corrected(()) if self._is_taken_for_plain(name)}
 
@@ -560,6 +563,28 @@ def _is_plain_class(cls: str | None, symbols: SymbolIndex) -> bool:
             and UNKNOWN not in order
         )
     return cls is not None and cls.startswith("builtins.") and cls != "builtins.object"
+
+
+def _awaiting_untyped(facts: Facts) -> Iterator[str]:
+    """
+    Yield the functions that await a method, or enter what it gives, of an object that only has the name of a session.
+
+    Somebody made them ``async def``, as an entry says, and wrote no type.
+    """
+    symbols, code, awaited = facts.symbols, facts.graph.code, facts.graph.code.awaited
+    reader = ReceiverReader(symbols, code, Callers(facts.graph.callers))
+    for site in code.calls:
+        match site.node.func:
+            case libcst.Attribute(value=holder, attr=libcst.Name(value=method)) if site.node in awaited:
+                known = facts.manifest.session_methods.get(("AsyncSession", method))
+                is_named = (_name_of(holder) or "").replace("_", "").lower().endswith(SESSION_NAMES)
+                if known is None or not is_named or not (known.awaitable or known.context_manager):
+                    continue
+                is_new = signatures.of_session(method) is None  # a sync session has none, or gives what is entered
+                if is_new or reader.is_call_of_session(site.node, method, site.scope):
+                    things = reader.read(holder, site.scope)
+                    if not things or any(reader.may_be_session(thing, method) for thing in things):
+                        yield site.caller
 
 
 def _names_async(function: str, facts: Facts) -> bool:

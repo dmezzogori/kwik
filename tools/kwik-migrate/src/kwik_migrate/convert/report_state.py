@@ -93,7 +93,10 @@ AWAIT_THERE = (
     f"`async def`, in tests as well; or {OWN_SESSION.partition(':')[0]}"
 )
 """What to do about a function that may be given an async session: its entry has to be read, and is no question."""
-SPLIT_THERE = "write an `async def` version of it for that call, and await it there, and keep this one for `{}`"
+SPLIT_THERE = (
+    "write an `async def` version of it for that call, with the type of the session, as in `db: AsyncSession`, and "
+    "await it there, and keep this one for `{}`"
+)
 """What to do when it is given a sync one as well."""
 OF_SQLALCHEMY = {EVENT_HANDLER: names.EVENT_LISTEN, RUN_SYNC: names.RUN_SYNC}
 """What gives a function the sync session inside an async one, by the reason that keeps it sync."""

@@ -1559,7 +1559,8 @@ def test_a_method_that_sync_code_calls_and_whose_name_async_code_calls(tmp_path:
         "code in sight gives it a sync one, and async code gives one to a method of this name, maybe another"
     )
     assert entry.fix == (
-        "if that may be this method, make both async, or keep the code of the sync one apart; if not, nothing is to do"
+        "if that may be this method, make both async, and write the type where one is given, as in `db: AsyncSession`, "
+        "or keep the code of the sync one apart; if not, nothing is to do"
     )
 
 
@@ -1770,7 +1771,7 @@ def test_an_object_of_a_class_in_a_table_that_sync_code_makes_too(tmp_path: Path
     a = source_analysis(tmp_path, f"{EXPORTERS}{script}{KIND_ROUTE}return ALL[kind](session).export()\n")
     [entry] = [entry for entry in a.entries if entry.code == "CV022"]
     assert entry.message.endswith("nothing in them shows that it is one; `app.m.script` makes one with a sync session")
-    assert entry.fix == "make both async, or keep the code of the sync one apart"
+    assert (entry.fix or "").startswith("make both async, and write the type where one is given, as in `db: AsyncSe")
 
 
 def test_a_class_that_several_calls_find_in_a_table(tmp_path: Path) -> None:

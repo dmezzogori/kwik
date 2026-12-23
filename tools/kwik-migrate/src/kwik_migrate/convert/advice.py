@@ -84,6 +84,8 @@ LEAVE_IN_THREAD = "give it a sync engine of its own, and leave it there"
 STAYS_SYNC = "keep a sync version of it for this code, which stays sync for `{}`"
 CONVERT = "make `{}` an `async def` function, and await the call there"
 CONVERT_WITH_CALLERS = "make `{0}` an `async def` function, await the call there, and await what calls `{0}`"
+WITH_TYPE = ", and write the type of its session, as in `db: AsyncSession`"
+"""What to do as well when the function awaits a method of a session."""
 IN_LOOP = "call it in a loop of your own, and await each call"
 OF_GIVEN = {contexts.CALLBACK: IN_LOOP, contexts.RUN_SYNC: AWAIT_BEFORE_RUN_SYNC}
 """What to do about a coroutine that is given to what does not await it, by the reason."""
@@ -250,6 +252,8 @@ class Advice:
         is_awaited = how in {AWAIT, self._convert(called.site)} and called.is_written
         # Code that stays sync is left as it is, also when it is ``async def``.
         shows = (is_awaited or self._is_replaced(called)) and called.site.caller not in self._facts.outside
+        if is_awaited and how != AWAIT and any(name.startswith("AsyncSession.") for name in found.targets):
+            how += WITH_TYPE
         if found.is_known:
             # No annotation says more of ``self``, or of a function that is called by its own name.
             is_late = found.is_already and isinstance(called.func, libcst.Attribute) and not self._is_own(called)

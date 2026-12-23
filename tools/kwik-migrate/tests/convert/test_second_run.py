@@ -641,11 +641,19 @@ def advice_with_a_root(results: list[tuple[ConvertResult, list[tuple[str, int, s
     return [fix for fix in fixes if "async_roots" in fix]
 
 
-@pytest.mark.parametrize("async_roots", [[], ["app.m.load"]])
+UNTYPED = "async def load(db):\n    await db.scalar(1)\n"
+
+
+@pytest.mark.parametrize(("load", "async_roots"), [(LOAD, []), (LOAD, ["app.m.load"]), (UNTYPED, [])])
 @pytest.mark.parametrize("kind", REGISTRIES)
-def test_what_calls_the_functions_of_a_registry(tmp_path: Path, kind: str, async_roots: list[str]) -> None:
-    """It is named as long as it does not await them, whatever the settings say, and then what calls it is."""
+def test_what_calls_the_functions_of_a_registry(tmp_path: Path, kind: str, load: str, async_roots: list[str]) -> None:
+    """
+    It is named as long as it does not await them, whatever the settings say, and then what calls it is.
+
+    So it is when somebody has made one of them ``async def`` and has not written the type of its session.
+    """
     source, edits = REGISTRIES[kind]
+    source = source.replace(LOAD, load)
     write_files(tmp_path, {"pyproject.toml": f"[tool.kwik-migrate]\nasync_roots = {async_roots}\n"})
     write_files(tmp_path, {"src/app/m.py": HEADER + source})
     path, results = tmp_path / "src/app/m.py", [run(tmp_path), run(tmp_path)]
@@ -690,6 +698,50 @@ def test_a_function_of_a_registry_that_uses_a_session(tmp_path: Path, kind: str)
     [place] = [line for line, text in enumerate(path.read_text().splitlines(), start=1) if "def load(" in text]
     assert [[code for _, _, code in entries if code != "CV010e"] for entries in found] == [["CV021e"]] * len(found)
     assert found[-1][0][1] == place
+
+
+SESSION_BY_NAME = [
+    "async def load(db):\n    await db.commit()\n",
+    "async def load(context):\n    return await context.session.scalars(1)\n",
+    "async def load(request):\n    async with request.state.db_session.begin():\n        ...\n",
+    "async def load(db):\n    return [row async for row in await db.stream(1)]\n",
+    "async def add(db):\n    await db.flush()\nasync def load(s):\n    await add(s)\n",
+]
+"""Functions that somebody made ``async def`` for a session, which has no type."""
+
+
+@pytest.mark.parametrize("source", SESSION_BY_NAME)
+def test_a_function_of_a_table_that_somebody_made_async_without_a_type(tmp_path: Path, source: str) -> None:
+    """The name of the session and what is awaited of it show that the function is one of 2.0."""
+    source += f"TABLE = {{'a': load}}\n{ROUTE}TABLE[kind](made())\n"
+    write_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": HEADER + source})
+    assert [code for _, _, code in run(tmp_path)[1]] == ["CV022e"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # what other clients have, and what no session takes
+        "async def load(session):\n    return await session.get('https://example.com')\n",
+        "async def load(session, url):\n    return await session.post(url)\n",
+        "async def load(db):\n    await db.execute('SELECT 1')\n",
+        "async def load(cache_db, key):\n    return await cache_db.get(key, None)\n",
+        "async def load(client):\n    await client.close()\n",
+        # what the type or the callers in sight say
+        "from vendor import Database\nasync def load(db: Database):\n    await db.commit()\n",
+        (
+            "from vendor import Database\nasync def load(db):\n    await db.commit()\nasync def go():\n"
+            "    await load(Database())\n"
+        ),
+        # what nothing awaits
+        "async def load(db):\n    db.add(1)\n",
+    ],
+)
+def test_a_function_of_a_table_that_was_a_coroutine_before(tmp_path: Path, source: str) -> None:
+    """Nothing shows that a conversion made it one: code that works awaits what it gives."""
+    source += f"TABLE = {{'a': load}}\n{ROUTE}TABLE[kind](made())\n"
+    write_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": HEADER + source})
+    assert run(tmp_path)[1] == []
 
 
 CONFIGURED = [

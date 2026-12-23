@@ -18,7 +18,7 @@ from kwik_migrate.convert.callers import find_callers, given_away
 from kwik_migrate.convert.coroutines import Coroutines
 from kwik_migrate.convert.hidden_names import HiddenNames, root_of
 from kwik_migrate.convert.inference import PROPERTIES
-from kwik_migrate.convert.receivers import ReceiverReader
+from kwik_migrate.convert.receivers import SESSION_NAMES, ReceiverReader
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.scopes import LOCALS, Defined, Entered, Imported
 from kwik_migrate.convert.symbols import FunctionInfo
@@ -51,8 +51,6 @@ RUN_STATEMENTS = frozenset({"execute", "scalars"})
 """The methods of a session that give a result, which is read without awaiting anything."""
 CLOSING = frozenset({"close", "flush"})
 """The methods of a session that files, clients and many other objects have as well."""
-SESSION_NAMES = ("session", "sess", "db")
-"""How the names of sessions end."""
 
 
 @dataclass(frozen=True, eq=False)
