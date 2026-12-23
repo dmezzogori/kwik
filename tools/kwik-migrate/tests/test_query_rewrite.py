@@ -3,20 +3,28 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import libcst
 import pytest
 from kwik_migrate.cli import main
 from kwik_migrate.prepare import query
-from kwik_migrate.prepare.query import rewrite_module, run
+from kwik_migrate.prepare.query import rewrite_module
 from libcst.codemod import CodemodContext
 from libcst.codemod.visitors import AddImportsVisitor
 
-from .conftest import write
+from .conftest import FULL, apply_diff, command, write
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from kwik_migrate.report import Report
 
 PATH = Path("m.py")
 NESTED_SITES = 2
+USAGE_ERROR = 2
 
 CASES = [
     ("session.query(A).filter(A.x == 1).all()", "session.execute(select(A).filter(A.x == 1)).scalars().unique().all()"),
@@ -344,6 +352,16 @@ def test_chain_whose_shape_changed_is_reported_not_raised(monkeypatch: pytest.Mo
 # -- run and CLI -----------------------------------------------------------------------------------------------------
 
 
+def run(
+    paths: Sequence[Path], *, root: Path, dry_run: bool, allow_query_hooks: bool = False
+) -> tuple[Report, dict[Path, str]]:
+    """Translate the files below ``paths`` as the command does; return the report and the diffs."""
+    report, diffs, files = query.run(paths, root=root, allow_query_hooks=allow_query_hooks)
+    if not dry_run:
+        files.write()
+    return report, diffs
+
+
 def test_run_writes_then_no_op(tmp_path: Path) -> None:
     """The first run writes the translation, the second run changes nothing and reports no QY001."""
     write(
@@ -450,6 +468,17 @@ def test_diff_out_in_a_missing_directory_is_a_usage_error(tmp_path: Path, capsys
     )
     assert (tmp_path / "m.py").read_text() == source
     assert "query.diff" in capsys.readouterr().err
+
+
+def test_diff_out_onto_a_source_file_is_a_usage_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The file keeps its content, also in a dry run; one outside the project may have any name."""
+    usage_error = 2
+    source = write(tmp_path / "project/m.py", "session.query(A).all()\n")
+    args = ["prepare", "query", str(source), "--root", str(source.parent), "--dry-run", "--diff-out"]
+    assert main([*args, str(source)]) == usage_error
+    assert "the diff cannot go to a Python file of the project" in capsys.readouterr().err
+    assert source.read_text() == "session.query(A).all()\n"
+    assert main([*args, str(tmp_path / "diff.py")]) == 0
 
 
 def test_missing_path_is_a_usage_error(tmp_path: Path) -> None:
@@ -639,6 +668,53 @@ def test_cli_hooks_block_writes_and_say_why(tmp_path: Path, capsys: pytest.Captu
     assert capsys.readouterr().err == ""
 
 
+def test_a_dry_run_of_the_command_writes_no_source(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The report and the diff are those of the real run."""
+    source = "session.query(A).all()\n"
+    path = write(tmp_path / "a.py", source)
+    args = ["prepare", "query", str(tmp_path), "--root", str(tmp_path)]
+    assert main([*args, "--dry-run"]) == 0
+    dry = capsys.readouterr()
+    assert path.read_text() == source
+    assert main(args) == 0
+    assert capsys.readouterr() == dry
+    assert "select(A)" in path.read_text()
+
+
+@pytest.mark.skipif(not FULL.exists(), reason="there is no /dev/full here")
+@pytest.mark.parametrize("stream", ["diff", "stdout"])
+def test_an_output_that_fails_leaves_the_files_as_they_were(tmp_path: Path, stream: str) -> None:
+    """The files are written last, once the diff and the report are out."""
+    source = "session.query(A).all()\n"
+    path = write(tmp_path / "a.py", source)
+    args = ["prepare", "query", str(tmp_path), "--root", str(tmp_path)]
+    with FULL.open("w") as full:
+        done = command(*args, "--diff-out", str(FULL)) if stream == "diff" else command(*args, stdout=full)
+    what = {"diff": f"the diff to {FULL}", "stdout": "the report"}[stream]
+    message = f"kwik-migrate: cannot write {what}: No space left on device; no file was changed"
+    assert (done.returncode, done.stderr.splitlines()[-1]) == (USAGE_ERROR, message)
+    assert path.read_text() == source
+
+
+def test_a_file_that_cannot_be_written_leaves_all_as_they_were(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The file before it gets its bytes back, and the command says which one it was."""
+    source, write_bytes = "session.query(A).all()\n", Path.write_bytes
+    first, second = (write(tmp_path / name, source) for name in ("a.py", "b.py"))
+
+    def refuses(self: Path, data: bytes) -> int:
+        if self == second:
+            raise PermissionError(13, "Permission denied", str(self))
+        return write_bytes(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", refuses)
+    args = ["prepare", "query", str(tmp_path), "--root", str(tmp_path), "--diff-out", str(tmp_path / "q.diff")]
+    assert main(args) == USAGE_ERROR
+    assert capsys.readouterr().err == (f"kwik-migrate: cannot write {second}: Permission denied; no file was changed\n")
+    assert first.read_text() == second.read_text() == source
+
+
 def test_duplicate_module_names_are_all_rewritten(tmp_path: Path) -> None:
     """Files that map to the same module name are each rewritten; none is skipped."""
     project = tmp_path / "project"
@@ -670,3 +746,17 @@ def test_combined_diff_is_valid_without_trailing_newline(tmp_path: Path) -> None
     assert all(line.startswith(DIFF_PREFIXES) for line in lines)
     assert "\\ No newline at end of file" in lines
     assert [line for line in lines if line.startswith("--- ")] == ["--- a/a.py", "--- a/b.py"]
+
+
+def test_the_diff_has_the_bytes_of_the_files(tmp_path: Path) -> None:
+    """A diff of files with other encodings makes the same files with git as the command."""
+    root, original, diff = tmp_path / "project", tmp_path / "original", tmp_path / "query.diff"
+    root.mkdir()
+    (root / "latin.py").write_bytes(b"# -*- coding: latin-1 -*-\nNAME = '\xe8'\nsession.query(A).all()\n")
+    (root / "marked.py").write_bytes(b"\xef\xbb\xbfsession.query(A).all()\r\n")
+    shutil.copytree(root, original)
+    assert main(["prepare", "query", str(root), "--root", str(root), "--diff-out", str(diff)]) == 0
+    apply_diff(diff, original)
+    for name in ("latin.py", "marked.py"):
+        assert b"select(A)" in (root / name).read_bytes()
+        assert (original / name).read_bytes() == (root / name).read_bytes()

@@ -97,15 +97,26 @@ class Report:
         )
         return dict(sorted(Counter(e.severity for e in selected).items()))
 
-    def to_text(self) -> str:
-        """Render one ``path:line: CODE message`` line per entry."""
-        return "".join(f"{self.display(e.path)}:{e.line}: {e.code} {e.message}\n" for e in self.entries)
+    def _in_text(self) -> list[Entry]:
+        """Return the entries in the order of the text."""
+        return self.entries
 
-    def to_json(self) -> str:
-        """Render the entries and their counts as JSON, ending with a newline."""
-        payload = {
+    def _line(self, entry: Entry) -> str:
+        """Return an entry as the text shows it."""
+        return f"{self.display(entry.path)}:{entry.line}: {entry.code} {entry.message}"
+
+    def _payload(self) -> dict[str, object]:
+        """Return what the JSON holds."""
+        return {
             "entries": [e.to_dict() | {"path": self.display(e.path)} for e in self.entries],
             "counts": self.counts(),
             "counts_by_severity": self.counts_by_severity(),
         }
-        return json.dumps(payload, indent=2) + "\n"
+
+    def to_text(self) -> str:
+        """Render one ``path:line: CODE message`` line per entry."""
+        return "".join(f"{self._line(e)}\n" for e in self._in_text())
+
+    def to_json(self) -> str:
+        """Render the entries and their counts as JSON, ending with a newline."""
+        return json.dumps(self._payload(), indent=2) + "\n"

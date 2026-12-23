@@ -1,10 +1,15 @@
 """Tests for the report-code table."""
 
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 from kwik_migrate.convert import codes
 from kwik_migrate.convert.codes import CODES, FAMILIES, SEVERITIES
 
+TOOL_ROOT = Path(__file__).parents[2]
+README = TOOL_ROOT / "README.md"
 LINE = 7
 EXPECTED = {
     "CV001": ("info", "conversion"),
@@ -103,3 +108,38 @@ def test_entry_takes_severity_and_family_from_the_table(tmp_path: Path) -> None:
     )
     assert (entry.severity, entry.family, entry.fix) == ("edit", "blocking", "use run_blocking")
     assert codes.entry("CV038", path, LINE, "read").family == "prepare"
+
+
+def render_table(*args: str) -> subprocess.CompletedProcess[str]:
+    """Run the script that writes the table of the README."""
+    script = str(TOOL_ROOT / "scripts" / "render_code_table.py")
+    return subprocess.run([sys.executable, script, *args], check=False, capture_output=True, text=True)  # noqa: S603
+
+
+def test_the_readme_has_the_table_of_the_codes() -> None:
+    """Whoever changes a code renders the table again: ``uv run python scripts/render_code_table.py``."""
+    done = render_table("--check")
+    assert (done.returncode, done.stderr) == (0, "")
+    assert re.findall(r"^\| `(CV\d+)` \|", README.read_text(encoding="utf-8"), re.MULTILINE) == sorted(CODES)
+
+
+def test_a_table_that_is_out_of_date_is_told_and_rendered_again(tmp_path: Path) -> None:
+    """The check changes nothing; the rest of the page stays as it is."""
+    page = tmp_path / "README.md"
+    page.write_text(README.read_text(encoding="utf-8"), encoding="utf-8")
+    assert render_table("--page", str(page)).returncode == 0
+    text = page.read_text(encoding="utf-8")
+    old = re.sub(r"^\| `CV022` .*\n", "", text, flags=re.MULTILINE)
+    assert old != text
+    page.write_text(old, encoding="utf-8")
+    done = render_table("--check", "--page", str(page))
+    assert done.returncode == 1
+    assert "cd tools/kwik-migrate && uv run python scripts/render_code_table.py" in done.stderr
+    assert page.read_text(encoding="utf-8") == old
+    assert render_table("--page", str(page)).returncode == 0
+    assert page.read_text(encoding="utf-8") == text
+
+
+def test_each_row_can_be_read_alone() -> None:
+    """The table is sorted by code, so a summary does not lean on the row before it."""
+    assert not [code for code, spec in CODES.items() if spec.summary.startswith("the same")]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from kwik_migrate.convert import (
@@ -25,7 +25,9 @@ from kwik_migrate.convert.analysis import analyse
 from kwik_migrate.convert.roots import find_roots
 from kwik_migrate.convert.symbols import ROOT_CONFTEST, SymbolIndex
 from kwik_migrate.convert.transform import LINE_END, ModuleTransformer
+from kwik_migrate.convert.unmatched import unmatched
 from kwik_migrate.index import SRC_DIR, ProjectIndex
+from kwik_migrate.interrupts import hides_interrupt
 from kwik_migrate.report import Entry
 
 if TYPE_CHECKING:
@@ -101,6 +103,12 @@ class ConvertResult:
     """What was done in each of these files."""
     encodings: dict[Path, str]
     """The encoding of each of them: with it, the source gives the bytes to write."""
+    uncalled: int = 0
+    """How many of the converted functions nothing in the project calls, names or registers: they have no entry."""
+    parsed: dict[Path, bytes] = field(default_factory=dict)
+    """What each file whose text changes held when it was read."""
+    unmatched: tuple[str, ...] = ()
+    """What to say of each name in the settings that nothing in the project has."""
 
 
 def indexed_paths(root: Path, config: Config) -> list[Path]:
@@ -133,14 +141,16 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
         *analysis.entries,
         *tests_graph.joined(found for report in REPORTS for found in _entries_of(report, analysis, config, root)),
     ]
-    result = ConvertResult({}, entries, {}, {})
+    result = ConvertResult({}, entries, {}, {}, len(analysis.uncalled), unmatched=unmatched(config, symbols))
     for module in index.iter_modules():
         try:
             transformer = ModuleTransformer(analysis, manifest, config, module, HOOKS)
             source = transformer.rewrite()
             if source != module.code:
                 _check(module, source)
-        except Exception as exc:  # noqa: BLE001 - whatever fails here is about this file alone
+        except Exception as exc:  # whatever fails here is about this file alone
+            if hides_interrupt(exc):
+                raise
             reason = _reason(exc)
             entries[:] = [one for one in entries if (one.path, one.code) != (module.path, "CV001")]
             message = f"the file was not converted: {reason}"
@@ -151,6 +161,7 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
             result.sources[module.path] = source
             result.stats[module.path] = transformer.stats
             result.encodings[module.path] = module.wrapper.module.encoding
+            result.parsed[module.path] = module.data
     entries.sort()
     return result
 
@@ -161,10 +172,12 @@ def _entries_of(
     """Return the entries of a report, or the one that says which are missing."""
     try:
         return report(analysis, config)
-    except Exception as exc:  # noqa: BLE001 - what fails here changes no source, and the other entries are right
+    except Exception as exc:  # what fails here changes no source, and the other entries are right
+        if hides_interrupt(exc):
+            raise
         name = report.__module__.rpartition(".")[2]
         message = INCOMPLETE.format(CODES_OF.get(report, f"entries of `{name}`"), name, _reason(exc))
-        return [Entry("REPORT", root, 1, message, LOOK_YOURSELF, severity="edit")]
+        return [Entry("REPORT", root.resolve(), 1, message, LOOK_YOURSELF, severity="edit")]
 
 
 def _reason(error: Exception) -> str:
@@ -175,7 +188,7 @@ def _reason(error: Exception) -> str:
 
 def _check(module: ModuleInfo, source: str) -> None:
     """Raise an error when the new source of a module is no Python, or would lose a part of the file."""
-    if module.wrapper.module.bytes != module.path.read_bytes():
+    if module.wrapper.module.bytes != module.data:
         msg = "LibCST gives back another text than the file has"
         raise ValueError(msg)
     with warnings.catch_warnings():

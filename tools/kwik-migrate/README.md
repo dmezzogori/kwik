@@ -21,13 +21,119 @@ uvx kwik-migrate --help
 - `prepare`: work on a 1.x project before the move.
   - `prepare lazy-loads` is read-only: it reports the relationships that load lazily and the code that reads them.
   - `prepare query` **rewrites files in place** unless `--dry-run` is given.
-- `convert`: rewrites a project to the 2.0 API. Not yet available: this version has no `convert` subcommands.
+- `convert`: **rewrites a project in place** to the asynchronous API of 2.0, unless `--dry-run` is given.
 
-Every subcommand takes `--root DIR`. By default the root is the nearest directory at or above the first `PATH`
+Every `prepare` subcommand takes `--root DIR`. By default the root is the nearest directory at or above the first `PATH`
 that contains a `pyproject.toml`, otherwise the first `PATH`. Reports give paths relative to the root, posix-style;
-paths outside it stay absolute. The root must be the import root of the application (the directory holding the
-`src/` layout or the top-level package): module names, and so the match between static names and recorded classes,
-are computed from it.
+paths outside it stay absolute. The root must be the import root of the application (the directory holding the `src/`
+layout or the top-level package): module names, and so the match between static names and recorded classes, are computed
+from it.
+
+## A conversion, step by step
+
+The tool changes what it can prove right and lists the rest. Whatever you correct in the 1.x code, before the
+conversion, it converts together with everything that depends on it; after the conversion that is work by hand. So most
+of the time goes into steps 1 and 2, which leave the application on kwik 1.x with its tests passing. Work on a branch,
+in the directory of the application. With a checkout of the kwik repository beside it, `uvx kwik-migrate` is:
+
+```bash
+uv run --project ../kwik/tools/kwik-migrate kwik-migrate
+```
+
+1. **Prepare.** The first command lists the relationships that load when they are read, which an async session cannot
+   do: load them with the object, as with `lazy="selectin"`. The second rewrites `session.query(...)` and lists what it
+   leaves. Do what is an `edit`: [the table of codes](#report-codes) has the severities, and so has `--format json`.
+   Then run the tests, and commit.
+
+   ```bash
+   uvx kwik-migrate prepare lazy-loads src
+   uvx kwik-migrate prepare query src --diff-out query.diff > query.txt
+   ```
+
+2. **Look at the conversion without making it,** and repeat this while the 1.x code can still take a correction.
+
+   ```bash
+   uvx kwik-migrate convert . --dry-run --diff-out dry.diff > dry.txt
+   ```
+
+   In this order, because each can change what comes after it:
+
+   - files that cannot be read (`PARSE`), and names in the settings that the tool does not find;
+   - what [the settings](#settings) decide: which code stays synchronous and which the event loop runs (`CV020`,
+     `CV022`). The fix for a dispatch table has two halves. Its functions that use a session go into `async_roots` now,
+     so that they are converted. The rest, such as the `await` where the table is used, is for step 4: note that place,
+     because the next report may not name it any more;
+   - the Celery tasks. They need a runner (`CV043`), in a module of its own that the setting `runner` names, such as
+     `src/app/jobs/runner.py`. It takes the class or function that gives the tasks their settings:
+
+     ```python
+     from kwik.runner import AsyncRunner
+
+     from app.settings import Settings
+
+     runner = AsyncRunner(Settings)
+     ```
+
+     The tool only reads this module. Nothing may import it before step 3, because kwik 1.x has no `kwik.runner`. A
+     plain task with its own `with session_scope(...)` is split completely. A bound task (`CV040`) and one whose session
+     is made in a helper (`CV042`) are left to you;
+   - what can be written in another way in 1.x too: a list comprehension in place of a generator expression (`CV034`;
+     ruff's `C419` objects to it until step 3), a type annotation where the tool does not know an object (`CV010`), and
+     the entries of the family `prepare`.
+
+   Run the tests, and commit.
+
+3. **Convert,** and commit the report and the diff with the code.
+
+   ```bash
+   uvx kwik-migrate convert . --diff-out convert.diff > convert.txt
+   ```
+
+   Raise the kwik dependency to 2.0, run the import sorter and the formatter of the project (the tool does not sort the
+   imports that it adds), and set `asyncio_mode = "auto"` and `asyncio_default_fixture_loop_scope = "session"` in the
+   pytest configuration, which the tests need on 2.0.
+
+4. **Go through the `edit` entries of the first report.** This shows each of them with its fix:
+
+   ```bash
+   grep -A1 '\[edit\]' convert.txt
+   ```
+
+   The report is in the order of the files, not of the work. Begin with what other entries wait for: context managers
+   that make a session (`CV030`), and functions that return a function (`CV011`, a `review`, which `grep` leaves out).
+   Then do the rest of the application, from the functions that are called to those that call them, then the calls that
+   block the event loop (`CV070`, `CV071`), then the tests. The line numbers are those before the conversion: look for
+   the function that the entry names.
+
+   When you make a function `async def`, await it wherever it is called: do not count on the tool for that any more.
+   For a context manager that you made async, step 5 writes `async with` where the `with` has
+
+   - a call of a function with `@asynccontextmanager`,
+   - an object of a class with `__aenter__` and without `__enter__`, or
+   - a variable that only ever gets one of these,
+
+   and lists the code that cannot await. Write `async with` yourself where the `with` has one of the following, since no
+   report lists them: an attribute with the result of such a function (`self.scope = scope()`), what a helper without a
+   return annotation gives, one of two values (`a() if x else b()`), or an object of a class with a base from another
+   package.
+
+5. **Convert again,** into other files, since the first report is still needed.
+
+   ```bash
+   uvx kwik-migrate convert . --diff-out second.diff > second.txt
+   ```
+
+   This changes only what is still written for 1.x, such as code that was merged meanwhile. The second report tells what
+   is left in the code of now: above all a `CV010` that says "a coroutine already, and nothing in sight awaits it", for
+   the calls that step 4 forgot. It is shorter than the first one even when nothing was done, because the 1.x code that
+   the tool compares with is gone; mocks and patches in the tests are what it misses most. An entry of the first report
+   is done when you have done it, not when the second report lacks it.
+
+6. **Run the tests.** With the testing plugin of kwik 2.0 a coroutine that nobody awaits fails the test. Then look at
+   the `review` entries of the first report, and start the application, its tasks and its scripts once.
+
+When the first conversion went wrong in many places, go back to the commit before it, correct the settings or the 1.x
+code, and convert again. The page *Migrating to kwik 2.0* of the kwik handbook lists what changes for each public name.
 
 ## `prepare lazy-loads`
 
@@ -75,7 +181,8 @@ exclude-newer-package = { kwik-migrate = false }
 `kwik-migrate prepare query PATH... [--root DIR] [--dry-run] [--format text|json] [--diff-out FILE]
 [--allow-query-hooks]` rewrites `session.query(...)` chains into `select(...)` statements where the translation can
 be proven right, and reports the rest. **It writes the files in place** unless `--dry-run` is given. The report goes
-to standard output; the diff goes to `--diff-out FILE` or standard error. A second run changes nothing.
+to standard output; the diff goes to `--diff-out FILE` or standard error. The files are written last, all or none, as
+by `convert`. A second run changes nothing.
 
 Run the project's formatter and import sorter after a rewrite: translated lines can exceed the line length, and an
 added `from sqlalchemy import …` line goes after the last import at the top of the file, unsorted.
@@ -84,9 +191,164 @@ Legacy `Query` hooks (`QY017`) do not apply to translated queries. Every file is
 written; when one is found, no file is written (as with `--dry-run`), the `QY017` entries are `edit` and standard
 error says why. Move the hooks first, or pass `--allow-query-hooks` to write anyway (the entries are then `review`).
 
+## `convert`
+
+`kwik-migrate convert ROOT [--dry-run] [--format text|json] [--diff-out FILE] [--keep-sync X ...] [--async-root X ...]
+[--store X ...] [--manifest-overlay PATH ...] [--runner MOD:ATTR] [--tests-path DIR]` makes the functions of a project
+that reach kwik or a session `async def`, awaits their calls, and changes sessions, fixtures, tests and Celery tasks to
+match. It rewrites only what it can prove right; the rest is in the report. **It writes the files in place** unless
+`--dry-run` is given, so commit first. What to do before and after it is [above](#a-conversion-step-by-step).
+
+A project of 200 files takes about a minute, more on a busy machine, and nothing is printed before the end.
+
+`ROOT` is the directory of the project, with its `pyproject.toml`, which may be empty. The tool reads `ROOT/src` (all of
+`ROOT` without a `src` directory) and the tests, without the migrations of Alembic. Functions with a parameter of the
+type `sqlalchemy.Connection` stay as they are, without an entry. A link to a file outside `ROOT` is followed: that file
+is rewritten.
+
+A file that cannot be parsed or rewritten has a `PARSE` entry and stays as it is, while the others are converted and
+expect its functions to be converted too. The last lines on standard error name these files, and `not_converted` counts
+them: correct them, restore the others, and convert the project again, or leave them out with `exclude`.
+
+When a part of the report fails, which is an error of the tool, the conversion goes on without its entries. The report
+is not complete then, however short it is: a `REPORT` entry names the codes that it lacks, `failed_reports` is not 0,
+and the last line on standard error says so. Look by hand for what these codes are about.
+
+The files are written last, once the diff and the report are out. When one of them cannot be written, or was saved by
+somebody else while the command ran, none is changed; the message names any file that could not get its old content
+back. Ctrl-C changes none either, unless the files are being written: then the command writes them all, and says so.
+
+### Settings
+
+They are in the project's `pyproject.toml`, all of them optional. A list on the command line extends that of the file,
+and a single value replaces it. A name has to be the place where something is defined, not one that a module imports it
+under; one that the tool finds nowhere is told on standard error.
+
+```toml
+[tool.kwik-migrate]
+keep_sync = ["app.tools", "app.export:main"]  # --keep-sync: modules and module:function that stay synchronous
+async_roots = ["app.handlers"]                # --async-root: what the event loop runs, where the tool cannot see it
+stores = ["app.auth.Store"]                   # --store: classes that hold a session
+runner = "app.jobs.runner:runner"             # --runner: the AsyncRunner for the Celery tasks
+tests_path = "tests"                          # --tests-path: relative to ROOT
+manifest_overlays = ["kwik-migrate.toml"]     # --manifest-overlay: more rows for the API table
+exclude = ["src/app/generated/**"]            # more paths to leave out, relative to ROOT
+blocking_modules = ["app_sdk.client"]         # more calls that block the event loop
+```
+
+A path in the file is relative to `ROOT`, and `--manifest-overlay` to the current directory. An overlay tells the tool
+of names that its table of the kwik API lacks, such as functions of another package of yours that become coroutines too.
+Each row needs all the keys:
+
+```toml
+[[symbol]]
+name = "app_sdk.fetch"  # where it is defined
+kind = "function"       # function, method, class, instance, attribute or module
+fate = "coroutine"      # coroutine, unchanged, renamed, retyped or removed
+aliases = []            # other paths it is imported from
+instance_of = ""        # the class of an instance
+bases = []              # the bases of a class
+added_params = []       # parameters that a call has to give from now on
+replacement = ""        # the new name, for renamed and removed
+context_manager = false
+blocking = false        # whether it blocks the event loop
+note = ""
+```
+
+### Output
+
+The report goes to standard output and the diff to `--diff-out FILE` or standard error. The text has the severity and
+the suggested fix of each entry:
+
+```text
+src/app/jobs.py:21: CV022 [edit] `app.jobs.hourly` uses `AsyncSession.execute` without awaiting: in a function that stays sync
+    fix: await it in the event loop, or add the function that calls it to `async_roots`
+```
+
+Entries are in the order of the files, but the `CV010` and `CV070` entries of the tests come last. `--format json` adds
+the family of each entry: `conversion` (the application), `prepare` (better solved before the move, with the `prepare`
+commands), `blocking` (calls that block the event loop) or `test`; `PARSE` and `REPORT` have none, and count as
+`none`. It also has the counts per family and severity, `counts_by_family` for the whole project and
+`counts_by_family_src` without the tests, and the numbers of the run under `summary`. Standard error ends with these
+numbers in one line, with what to run next when files change, with the files that were not converted, and with a line
+when the report is not complete:
+
+```text
+functions_converted=18 awaits_inserted_src=11 cv010=0 conversion_edit_src=9 prepare_edit=0
+blocking_edit=0 test_edit=0 review=11 info=0 uncalled=0 not_converted=0 failed_reports=0
+```
+
+`cv010` and the numbers that end in `_src` leave out the tests. The first three show how much the tool resolved: few
+edits together with few conversions mean that it did little, not that little is left to do; look at `async_roots` and
+`stores` then. `uncalled` counts the converted functions that nothing in the project calls or names, such as those that
+only a script outside it runs; they have no entry.
+
+The exit status is 0 when the command ran, whatever it reports, and also when there was nothing to do; 2 for an error of
+use, such as an invalid configuration, and when the report, the diff or a file cannot be written; 130 after Ctrl-C.
+
 ## Report codes
 
-Severities: `edit` needs a change before the move, `review` needs a look, `info` needs nothing.
+Severities: `edit` needs a change by hand, `review` needs a look, `info` needs nothing. For the `prepare` commands the
+change comes before the move, for `convert` after the conversion and before the application runs on 2.0.
+
+Of `convert`; each entry says what it found and, where it can, what to do about it:
+
+<!-- code-table:start -->
+
+| Code | Severity | Family | One entry | Meaning |
+|------|----------|--------|-----------|---------|
+| `CV001` | info | conversion | per function | sync dependency made `async def` (pure) |
+| `CV010` | review | conversion | per call | unresolved receiver; method name of a converted function, signature binds |
+| `CV011` | review | conversion | per registration | route, dependency, callback, test or fixture the tool could not follow to its registration |
+| `CV020` | edit | conversion | per function | reached from an async root and a keep-sync root; split by hand |
+| `CV021` | review | conversion | per function | kept sync and uses `Session`; an edit when code gives it an async one, or may do so |
+| `CV022` | edit | conversion | per calling function | sync caller of a coroutine (`__main__` block, dispatch table, unrooted caller) |
+| `CV023` | edit | conversion | per call | call misses a parameter added in 2.0 |
+| `CV024` | edit | conversion | per block | `with Session(...)`/`sessionmaker()()` in converted code |
+| `CV025` | edit | conversion | per call | `AsyncSession` method not in the manifest |
+| `CV026` | edit | conversion | per method | override lacks a parameter added in 2.0 |
+| `CV027` | edit | conversion | per function | stays sync and makes a `Context`, which refuses a sync session |
+| `CV030` | edit | conversion | per site | sync-only context reaches a coroutine |
+| `CV031` | edit | conversion | per method | override of an external base reaches a coroutine |
+| `CV032` | edit | conversion | per call | async context manager held in a variable |
+| `CV033` | review | conversion | per branch | branch on converted code: `iscoroutinefunction`, or the class of a session |
+| `CV034` | edit | conversion | per expression | generator expression that would await, consumed by a builtin |
+| `CV035` | edit | conversion | per call | `object_session` / `inspect(obj).session` |
+| `CV036` | review | conversion | per read | `app.state.SessionLocal` read |
+| `CV037` | review | conversion | per read | attribute read after `flush()`/`expire()` |
+| `CV038` | review | prepare | per access | relationship access without loader option, receiver class unproven |
+| `CV039` | edit | prepare | per call | `.query(` on a session that became async |
+| `CV040` | edit | conversion | per task | bound Celery task |
+| `CV041` | edit | conversion | per task | task already uses `asyncio.run` |
+| `CV042` | edit | conversion | per task | non-plain engine/session use in a task |
+| `CV043` | edit | conversion | per runner, or per task without one | no runner configured, one whose settings cannot be read, or one with other settings than the tasks |
+| `CV044` | edit | test | per test | test patches engine/session factories on a task module |
+| `CV045` | edit | prepare | per access | relationship access without loader option, receiver class proven |
+| `CV050` | review | test | per patch | patch target unresolvable or a string path |
+| `CV051` | edit | test | per patch | `monkeypatch.setattr` of a coroutine with a lambda |
+| `CV052` | edit | test | per call | `getfixturevalue` of a fixture that became async |
+| `CV053` | review | test | per read | relationship/deferred read on a held object after a request |
+| `CV054` | edit | test | per test | test of keep-sync code requests an async session |
+| `CV055` | edit | test | per site | `dependency_overrides[_get_session]` |
+| `CV056` | review | test | per annotation | `httpx.Response` annotation on client results |
+| `CV061` | edit | test | per site | hand-built `TestClient` not converted |
+| `CV070` | edit | blocking | per call | blocking call reachable from async code |
+| `CV071` | edit | blocking | per handler | event handler doing blocking I/O |
+| `CV072` | edit | conversion | per call | hand-rolled after-commit listener; use `kwik.database.after_commit` |
+| `CV073` | edit | blocking | per block | a lock of `threading` is held around an `await` |
+| `CV074` | edit | blocking | per variable | a value per thread (`threading.local`) is used by a coroutine |
+| `CV080` | edit | conversion | per import | import of a removed name |
+| `CV081` | edit | test | per fixture | override of a retyped kwik fixture |
+| `CV082` | review | test | per fixture | override of another kwik fixture |
+| `CV083` | review | test | per function | gets kwik's `engine` alone, which no longer creates the tables |
+
+<!-- code-table:end -->
+
+Two codes of `convert` have no family, and are always an `edit`: `PARSE`, for a file that was not converted, and
+`REPORT`, for a part of the report that failed. A `CV010` is an `edit` when the function is known to be a coroutine
+already.
+
+Of the `prepare` commands:
 
 | Code | Severity | Meaning |
 |------|----------|---------|

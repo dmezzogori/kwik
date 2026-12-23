@@ -4,6 +4,7 @@ import ast
 import json
 import shutil
 import tempfile
+from collections.abc import Callable
 from dataclasses import astuple, dataclass
 from pathlib import Path
 from textwrap import dedent
@@ -179,6 +180,12 @@ def convert_with_entries(path: Path) -> tuple[dict[str, str], list[Entry]]:
 def convert(path: Path) -> dict[str, str]:
     """Convert a copy of the project at ``path`` and return the source of each module, by its path."""
     return convert_with_entries(path)[0]
+
+
+@pytest.fixture
+def copy_of(tmp_path: Path) -> Callable[[str], Path]:
+    """Return a function that copies the fixture project of a name below ``tmp_path`` and gives the copy."""
+    return lambda name: Path(shutil.copytree(FIXTURES / name, tmp_path / name))
 
 
 @dataclass(frozen=True)

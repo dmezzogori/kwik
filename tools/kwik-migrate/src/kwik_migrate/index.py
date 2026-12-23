@@ -29,6 +29,8 @@ class ModuleInfo:
     name: str
     path: Path
     wrapper: MetadataWrapper
+    data: bytes
+    """What the file held when it was parsed."""
 
     @cached_property
     def code(self) -> str:
@@ -96,7 +98,8 @@ class ProjectIndex:
 
     def _add(self, path: Path, root: Path) -> None:
         try:
-            wrapper = MetadataWrapper(libcst.parse_module(path.read_bytes()))
+            data = path.read_bytes()
+            wrapper = MetadataWrapper(libcst.parse_module(data))
         except (UnicodeDecodeError, OSError, LookupError, SyntaxError) as exc:
             self.parse_errors.append(Entry("PARSE", path, 1, f"cannot read file: {exc}"))
             return
@@ -110,7 +113,7 @@ class ProjectIndex:
                 Entry("PARSE", path, 1, f"duplicate module name {name!r}, already indexed from {kept}")
             )
         else:
-            self.modules[name] = ModuleInfo(name, path, wrapper)
+            self.modules[name] = ModuleInfo(name, path, wrapper, data)
 
 
 def iter_python_files(paths: Sequence[Path], *, root: Path, exclude: Sequence[str] = ()) -> Iterator[Path]:

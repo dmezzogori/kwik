@@ -40,12 +40,13 @@ DEFAULT_EXCLUDE = ("alembic/**", "**/alembic/**")
 
 STRING_KEYS = ("tests_path", "runner")
 LIST_KEYS = ("keep_sync", "async_roots", "stores", "blocking_modules", "exclude", "manifest_overlays")
-FUNCTION_KEYS = ("keep_sync", "async_roots")  # entries read by _matches: "module" or "module:function"
+FUNCTION_KEYS = ("keep_sync", "async_roots")  # entries read by matches: "module" or "module:function"
 
 
 def _check(values: Mapping[str, object], where: str) -> None:
     if unknown := values.keys() - {*STRING_KEYS, *LIST_KEYS}:
-        msg = f"{where}: unknown key(s): {', '.join(sorted(unknown))}"
+        known = ", ".join(sorted([*STRING_KEYS, *LIST_KEYS]))
+        msg = f"{where}: unknown key(s): {', '.join(sorted(unknown))}; it can have {known}"
         raise ValueError(msg)
     for key, value in values.items():
         if key in STRING_KEYS:
@@ -115,7 +116,7 @@ def _unique(*groups: Iterable[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(item for group in groups for item in group))
 
 
-def _matches(entries: Iterable[str], qualified_name: str) -> bool:
+def matches(entries: Iterable[str], qualified_name: str) -> bool:
     """Match a module entry with the module and everything inside it, a ``module:function`` entry with the function."""
     for entry in entries:
         module, colon, function = entry.partition(":")
@@ -161,7 +162,7 @@ class Config:
         data = _read_project(path)
         section = _section_of(data, path)
         given = {key: value for key, value in (overrides or {}).items() if value is not None}
-        _check(given, "overrides")
+        _check(given, "command line")
         lists: dict[str, list[Any]] = {key: [*section.get(key, ()), *given.get(key, ())] for key in LIST_KEYS}
         unique: dict[Path, Path] = {}
         for overlay in [root / item for item in section.get("manifest_overlays", ())] + [
@@ -188,8 +189,8 @@ class Config:
 
     def matches_keep_sync(self, qualified_name: str) -> bool:
         """Return whether the function ``qualified_name`` is configured to stay synchronous."""
-        return _matches(self.keep_sync, qualified_name)
+        return matches(self.keep_sync, qualified_name)
 
     def matches_async_root(self, qualified_name: str) -> bool:
         """Return whether the function ``qualified_name`` is configured to run in the event loop."""
-        return _matches(self.async_roots, qualified_name)
+        return matches(self.async_roots, qualified_name)

@@ -88,7 +88,9 @@ CODES: dict[str, CodeSpec] = {
         "no runner configured, one whose settings cannot be read, or one with other settings than the tasks",
     ),
     "CV044": CodeSpec("edit", "test", "per test", "test patches engine/session factories on a task module"),
-    "CV045": CodeSpec("edit", "prepare", "per access", "the same with the receiver class proven"),
+    "CV045": CodeSpec(
+        "edit", "prepare", "per access", "relationship access without loader option, receiver class proven"
+    ),
     "CV050": CodeSpec("review", "test", "per patch", "patch target unresolvable or a string path"),
     "CV051": CodeSpec("edit", "test", "per patch", "`monkeypatch.setattr` of a coroutine with a lambda"),
     "CV052": CodeSpec("edit", "test", "per call", "`getfixturevalue` of a fixture that became async"),

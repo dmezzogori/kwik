@@ -20,7 +20,7 @@ Repository = "https://github.com/dmezzogori/kwik"
 Issues = "https://github.com/dmezzogori/kwik/issues"
 
 [project.scripts]
-kwik-migrate = "kwik_migrate.cli:main"
+kwik-migrate = "kwik_migrate.__main__:main"
 
 [dependency-groups]
 dev = [

@@ -4,22 +4,44 @@ from __future__ import annotations
 
 import argparse
 import glob
+import io
 import json
 import sys
+import warnings
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from kwik_migrate.convert.config import LIST_KEYS, STRING_KEYS, Config
+from kwik_migrate.convert.run import convert_project
+from kwik_migrate.diffs import diff_bytes
 from kwik_migrate.index import ProjectIndex
+from kwik_migrate.interrupts import hides_interrupt, signals_held
 from kwik_migrate.prepare import query
 from kwik_migrate.prepare.lazy_static import analyse, merge_recorded
+from kwik_migrate.writing import WriteError
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from typing import Any
+    from collections.abc import Iterator, Mapping, Sequence
+    from typing import IO, Any, BinaryIO
+
+    from kwik_migrate.report import Report
+    from kwik_migrate.writing import Rewrites
 
 USAGE_ERROR = 2
+INTERRUPTED = 130  # as for a program that Ctrl-C ends
 FORMATS = ("text", "json")
 HOOK_CODE = "QY017"
+PROJECT_FILE = "pyproject.toml"
+NOTHING_CHANGED = "no file was changed"
+HOOKS_FOUND = (
+    "kwik-migrate: no file written: legacy Query hooks (QY017) would no longer run for translated queries;"
+    " move them, or pass --allow-query-hooks to write anyway"
+)
+AFTER_CONVERT = (
+    "kwik-migrate: run the import sorter and the formatter of the project on the converted files: the new imports are"
+    " not sorted, and lines can be too long"
+)
 
 
 def add_root_argument(parser: argparse.ArgumentParser) -> None:
@@ -27,12 +49,21 @@ def add_root_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--root", type=Path, metavar="DIR", help="project root (default: nearest pyproject.toml)")
 
 
+def add_output_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the options shared by the subcommands that rewrite files."""
+    parser.add_argument("--dry-run", action="store_true", help="report and show the diff without writing")
+    parser.add_argument("--format", choices=FORMATS, default="text", help="report format (default: text)")
+    parser.add_argument(
+        "--diff-out", type=Path, metavar="FILE", help="write the diff to FILE instead of standard error"
+    )
+
+
 def default_root(paths: Sequence[Path]) -> Path:
     """Return the nearest directory at or above the first path holding a ``pyproject.toml``, else that path."""
     first = paths[0].resolve()
     start = first if first.is_dir() else first.parent
     for candidate in (start, *start.parents):
-        if (candidate / "pyproject.toml").is_file():
+        if (candidate / PROJECT_FILE).is_file():
             return candidate
     return start
 
@@ -64,11 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     query_command.add_argument("paths", nargs="+", type=Path, metavar="PATH", help="files or directories to rewrite")
-    query_command.add_argument("--dry-run", action="store_true", help="report and show the diff without writing")
-    query_command.add_argument("--format", choices=FORMATS, default="text", help="report format (default: text)")
-    query_command.add_argument(
-        "--diff-out", type=Path, metavar="FILE", help="write the diff to FILE instead of standard error"
-    )
+    add_output_arguments(query_command)
     query_command.add_argument(
         "--allow-query-hooks",
         action="store_true",
@@ -76,13 +103,47 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_root_argument(query_command)
     query_command.set_defaults(handler=_run_query)
-    convert = groups.add_parser("convert", help="rewrite a project to the 2.0 API (not yet available)")
-    convert.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    _add_convert(groups)
     return parser
+
+
+def _add_convert(groups: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Add the ``convert`` command; the settings of its options have the names of the configuration."""
+    convert = groups.add_parser(
+        "convert",
+        usage="%(prog)s ROOT [options]",  # an option that takes several values would take ROOT too
+        help="rewrite a project to the 2.0 API in place, unless --dry-run",
+        description=(
+            "Rewrite a project to the asynchronous API of kwik 2.0 in place, unless --dry-run, and report what is left"
+            " to do by hand. Commit first, and run the project's import sorter and formatter afterwards. The settings"
+            " are those of [tool.kwik-migrate] in the project's pyproject.toml: a list given here extends the one"
+            " there, a single value replaces it."
+        ),
+    )
+    convert.add_argument("root", type=Path, metavar="ROOT", help="directory of the project, with its pyproject.toml")
+    add_output_arguments(convert)
+    for option, setting, metavar, text in (
+        ("--keep-sync", "keep_sync", "X", "module or module:function that stays synchronous"),
+        ("--async-root", "async_roots", "X", "module or module:function that the event loop runs"),
+        ("--store", "stores", "X", "class that holds a session, by its dotted name"),
+        ("--manifest-overlay", "manifest_overlays", "PATH", "TOML file with [[symbol]] rows that extend the API table"),
+    ):
+        convert.add_argument(
+            option, dest=setting, nargs="+", action="extend", metavar=metavar, help=f"{text}; repeatable"
+        )
+    convert.add_argument("--runner", metavar="MOD:ATTR", help="the AsyncRunner that runs the bodies of Celery tasks")
+    convert.add_argument(
+        "--tests-path", metavar="DIR", help="directory of the tests, relative to ROOT (default: tests)"
+    )
+    convert.set_defaults(handler=_run_convert)
 
 
 class _UsageError(Exception):
     """A user error reported on stderr with exit status 2."""
+
+
+class _OutputError(_UsageError):
+    """The report or the diff could not be written."""
 
 
 def _load_recorded(pattern: str) -> list[Any]:
@@ -113,6 +174,110 @@ def _check_paths(paths: Sequence[Path]) -> None:
         raise _UsageError(msg)
 
 
+def _check_project(root: Path) -> None:
+    """Raise a usage error when ``root`` is not the directory of a project, with its ``pyproject.toml``."""
+    if not root.is_dir():
+        msg = f"no such directory: {root}"
+        raise _UsageError(msg)
+    if not (root / PROJECT_FILE).is_file():
+        nearest = default_root([root])
+        is_there = (nearest / PROJECT_FILE).is_file()
+        rest = f"; the nearest one above it is in {nearest}" if is_there else ", nor above it; an empty one is enough"
+        msg = f"no {PROJECT_FILE} in {root}{rest}"
+        raise _UsageError(msg)
+
+
+@contextmanager
+def _diff_output(path: Path | None, root: Path) -> Iterator[BinaryIO | None]:
+    """
+    Give the file for the diffs, or standard error without a ``path``.
+
+    The file is opened before the work begins, to see that it can be, and keeps its text until there is a new one. A
+    Python file of the project at ``root`` is refused.
+    """
+    if path is None:
+        yield sys.stderr and sys.stderr.buffer
+        return
+    target = path.resolve()
+    if target.suffix == ".py" and target.is_relative_to(root.resolve()):
+        msg = f"the diff cannot go to a Python file of the project: {path}"
+        raise _UsageError(msg)
+    try:
+        file = path.open("ab")
+    except OSError as exc:
+        msg = f"cannot write the diff to {path}: {exc.strerror or exc}"
+        raise _UsageError(msg) from exc
+    with file:
+        yield file
+
+
+def _write_out[Text: (str, bytes)](stream: IO[Text] | None, text: Text, what: str, *, replaces: bool = False) -> None:
+    """Write ``text``, in the place of what a file has if it ``replaces`` that; what the shell has closed is None."""
+    if stream is None:
+        msg = f"cannot write {what}: the stream is closed"
+        raise _OutputError(msg)
+    try:
+        if replaces:
+            stream.truncate(0)
+        stream.write(text)
+        stream.flush()
+    except OSError as exc:
+        with suppress(OSError):  # it would fail once more when Python ends, and change the exit status
+            stream.close()
+        reason = "the reader closed the pipe" if isinstance(exc, BrokenPipeError) else exc.strerror or exc
+        msg = f"cannot write {what}: {reason}"
+        raise _OutputError(msg) from exc
+
+
+def _put_out(args: argparse.Namespace, report: Report, diffs: Mapping[Path, str], output: BinaryIO | None) -> None:
+    """Write the diffs, in the order of their files, to ``output``, and then the report: no file has changed yet."""
+    what = "the diff" if args.diff_out is None else f"the diff to {args.diff_out}"
+    is_file = args.diff_out is not None and args.diff_out.is_file()  # and no pipe or terminal
+    try:
+        _write_out(output, diff_bytes("".join(diffs[path] for path in sorted(diffs))), what, replaces=is_file)
+        _write_out(sys.stdout, report.to_json() if args.format == "json" else report.to_text(), "the report")
+    except _OutputError as exc:
+        msg = f"{exc}; {NOTHING_CHANGED}"
+        raise _UsageError(msg) from exc
+
+
+def _tell(*messages: str) -> None:
+    """Print lines on standard error, if there is one: for ``print``, None is standard output."""
+    if sys.stderr is not None and not sys.stderr.closed:
+        for message in messages:
+            print(message, file=sys.stderr)
+
+
+def _tell_interrupted(args: argparse.Namespace) -> None:
+    """Say what an interrupt left: ``_write_files`` notes in ``args`` that the files are written."""
+    is_written = getattr(args, "is_written", False)
+    _tell(f"kwik-migrate: interrupted; {'all files were written' if is_written else NOTHING_CHANGED}")
+
+
+def _write_files(args: argparse.Namespace, files: Rewrites, *messages: str) -> int:
+    """
+    Write the files of a command, all or none, then print the messages, and return the exit status.
+
+    Ctrl-C waits until both are done: a traceback, or no summary, would look as if nothing had been written.
+    """
+    status = 0
+    try:
+        with signals_held():
+            try:
+                files.write()
+            except WriteError as exc:
+                status = USAGE_ERROR
+                _tell(f"kwik-migrate: {exc}")
+            else:
+                args.is_written = bool(files.converted)
+                _tell(*messages)
+    except KeyboardInterrupt:
+        if status == 0:
+            _tell_interrupted(args)
+        return INTERRUPTED
+    return status
+
+
 def _run_lazy_loads(args: argparse.Namespace) -> int:
     _check_paths(args.paths)
     recorded = _load_recorded(args.recorded) if args.recorded is not None else None
@@ -127,42 +292,65 @@ def _run_lazy_loads(args: argparse.Namespace) -> int:
 def _run_query(args: argparse.Namespace) -> int:
     _check_paths(args.paths)
     root = args.root if args.root is not None else default_root(args.paths)
-    diff_out = None
-    if args.diff_out is not None:
-        try:
-            diff_out = args.diff_out.open("w", encoding="utf-8")
-        except OSError as exc:
-            msg = f"cannot write the diff to {args.diff_out}: {exc.strerror or exc}"
-            raise _UsageError(msg) from exc
+    with _diff_output(args.diff_out, root) as output:
+        report, diffs, files = query.run(args.paths, root=root, allow_query_hooks=args.allow_query_hooks)
+        _put_out(args, report, diffs, output)
+    if args.dry_run:
+        return 0
+    is_held = any(e.code == HOOK_CODE and e.severity == "edit" for e in report.entries)
+    return _write_files(args, files, *([HOOKS_FOUND] if is_held else []))
+
+
+def _run_convert(args: argparse.Namespace) -> int:
+    """
+    Convert a project, and write its files last.
+
+    A second run lists fewer entries than the first, so the report has to be out before the files change.
+    """
+    _check_project(args.root)
     try:
-        report, diffs = query.run(args.paths, root=root, dry_run=args.dry_run, allow_query_hooks=args.allow_query_hooks)
-        diff = "".join(diffs[path] for path in sorted(diffs))
-        if diff_out is not None:
-            diff_out.write(diff)
-        elif diff:
-            print(diff, end="", file=sys.stderr)
-    finally:
-        if diff_out is not None:
-            diff_out.close()
-    if not args.dry_run and any(e.code == HOOK_CODE and e.severity == "edit" for e in report.entries):
-        print(
-            "kwik-migrate: no file written: legacy Query hooks (QY017) would no longer run for translated queries;"
-            " move them, or pass --allow-query-hooks to write anyway",
-            file=sys.stderr,
-        )
-    print(report.to_json() if args.format == "json" else report.to_text(), end="")
-    return 0
+        config = Config.load(args.root, {key: getattr(args, key, None) for key in (*STRING_KEYS, *LIST_KEYS)})
+    except ValueError as exc:
+        raise _UsageError(str(exc)) from exc
+    tests = args.root / config.tests_path
+    if config.tests_path != Config.tests_path and not tests.is_dir():  # a project may have no tests
+        msg = f"tests_path: no such directory: {tests}"
+        raise _UsageError(msg)
+    with _diff_output(args.diff_out, args.root) as output:
+        conversion = convert_project(args.root, config)
+        _put_out(args, conversion.report, conversion.diffs, output)
+    messages = [*(f"kwik-migrate: {name}" for name in conversion.unmatched), conversion.report.summary()]
+    if conversion.diffs:
+        messages.append(AFTER_CONVERT)
+    messages += [
+        f"kwik-migrate: {path} was not converted: see its PARSE entry" for path in conversion.report.not_converted()
+    ]
+    if conversion.report.failed_reports():
+        messages.append("kwik-migrate: the report is not complete: see its REPORT entry")
+    if args.dry_run:
+        _tell(*messages)
+        return 0
+    return _write_files(args, conversion.files, *messages)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line; usage errors return 2 instead of raising ``SystemExit``."""
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="backslashreplace")  # as standard error, for a terminal that lacks a character
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else USAGE_ERROR
     try:
-        return args.handler(args)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)  # of the code that is read: Python has told its authors
+            return args.handler(args)
     except _UsageError as exc:
-        print(f"kwik-migrate: {exc}", file=sys.stderr)
+        _tell(f"kwik-migrate: {exc}")
         return USAGE_ERROR
+    except (KeyboardInterrupt, Exception) as exc:
+        if not hides_interrupt(exc):
+            raise
+        _tell_interrupted(args)
+        return INTERRUPTED

@@ -10,7 +10,6 @@ longer pass through: ``edit`` and no file written, or ``review`` when the hooks 
 from __future__ import annotations
 
 import dataclasses
-import difflib
 import re
 from collections import Counter
 from dataclasses import dataclass
@@ -32,9 +31,11 @@ from libcst.metadata import (
     ScopeProvider,
 )
 
+from kwik_migrate.diffs import unified_diff
 from kwik_migrate.index import iter_python_files
 from kwik_migrate.prepare.query_match import Chain, match_chains
 from kwik_migrate.report import Entry, Report, display_path
+from kwik_migrate.writing import Rewrites
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -537,14 +538,6 @@ def scan_hooks(wrapper: MetadataWrapper, *, path: Path) -> list[Entry]:
     return scanner.entries
 
 
-def _unified_diff(before: str, after: str, name: str) -> str:
-    """Return a unified diff that ends with a newline, marking a last line without one."""
-    lines = difflib.unified_diff(
-        before.splitlines(keepends=True), after.splitlines(keepends=True), fromfile=f"a/{name}", tofile=f"b/{name}"
-    )
-    return "".join(line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n" for line in lines)
-
-
 def _parse(path: Path) -> tuple[bytes, libcst.Module] | Entry:
     """Return the bytes and the parsed module of ``path``, or a ``PARSE`` entry."""
     try:
@@ -557,19 +550,19 @@ def _parse(path: Path) -> tuple[bytes, libcst.Module] | Entry:
 
 
 def run(
-    paths: Sequence[Path], *, root: Path, dry_run: bool, allow_query_hooks: bool = False
-) -> tuple[Report, dict[Path, str]]:
+    paths: Sequence[Path], *, root: Path, allow_query_hooks: bool = False
+) -> tuple[Report, dict[Path, str], Rewrites]:
     """
-    Translate the query chains of every Python file under ``paths``.
+    Translate the query chains of every Python file under ``paths``, without writing.
 
-    Returns the report and a unified diff per changed file. Every file is parsed once and scanned for legacy
-    ``Query`` hooks before anything is written. When a hook is found and ``allow_query_hooks`` is false, its ``QY017``
-    entries are ``edit`` and no file is written, as with ``dry_run``; otherwise they are ``review`` and the files are
-    written unless ``dry_run``. Files are read and written as bytes, so their encoding and line endings are kept.
+    Returns the report, a unified diff per changed file, and the files to write. Every file is parsed once and scanned
+    for legacy ``Query`` hooks. When a hook is found and ``allow_query_hooks`` is false, its ``QY017`` entries are
+    ``edit`` and there is no file to write; otherwise they are ``review``. Files are read and written as bytes, so
+    their encoding and line endings are kept.
     """
     report = Report(root=root)
     diffs: dict[Path, str] = {}
-    pending: dict[Path, bytes] = {}
+    files = Rewrites({}, {})
     hooks: list[Entry] = []
     for path in iter_python_files(paths, root=root):
         parsed = _parse(path)
@@ -583,14 +576,12 @@ def run(
         rewritten, entries = _rewrite(wrapper, path)
         report.extend(entries)
         hooks.extend(scan_hooks(wrapper, path=path))
-        after = rewritten.code
-        data = after.encode(rewritten.encoding)
+        data = rewritten.code.encode(rewritten.encoding)
         if data != source:
-            diffs[path] = _unified_diff(module.code, after, display_path(path, root))
-            pending[path] = data
-    blocked = bool(hooks) and not allow_query_hooks
-    report.extend(dataclasses.replace(e, severity="edit") if blocked else e for e in hooks)
-    if not dry_run and not blocked:
-        for path, data in pending.items():
-            path.write_bytes(data)
-    return report, diffs
+            diffs[path] = unified_diff(source, data, display_path(path, root))
+            files.parsed[path], files.converted[path] = source, data
+    if hooks and not allow_query_hooks:
+        hooks = [dataclasses.replace(entry, severity="edit") for entry in hooks]
+        files = Rewrites({}, {})
+    report.extend(hooks)
+    return report, diffs, files
