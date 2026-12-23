@@ -11,8 +11,11 @@ This module contains comprehensive test cases for the users router endpoints inc
 
 from __future__ import annotations
 
+import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING
+
+from tests.support import admin_headers_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -33,6 +36,9 @@ MORE_USERS = ("anna", "bruno", "carla")
 AUTHENTICATION_STATEMENTS = 2  # the user of the token, and the permission check
 PAGE_STATEMENTS = 2  # the count and the page
 ADMIN_ROLE_USERS = 1
+CONCURRENT_CREATIONS = 3
+EMAIL_TAKEN = {"detail": "Entity already exists"}
+REGULAR_PASSWORD = "regularpassword123"
 
 
 class TestUsersRouter:
@@ -218,6 +224,43 @@ class TestUsersRouter:
         # Try to create duplicate
         response2 = await identity_aware_client.post_as(admin_user, "/api/v1/users/", json=user_data)
         assert response2.status_code == HTTPStatus.CONFLICT
+
+    async def test_users_created_at_the_same_time_with_one_email(
+        self, concurrent_client: KwikClient, admin_user: User
+    ) -> None:
+        """One request creates the user and the others get the answer for an email that is taken."""
+        user_data = {"name": "Same", "surname": "Time", "email": "same-time@example.com", "password": "password1234"}
+        headers = await admin_headers_for(concurrent_client, admin_user)
+
+        responses = await asyncio.gather(
+            *(
+                concurrent_client.post("/api/v1/users/", json=user_data, headers=headers)
+                for _ in range(CONCURRENT_CREATIONS)
+            )
+        )
+
+        statuses = sorted(response.status_code for response in responses)
+        assert statuses == [HTTPStatus.OK] + [HTTPStatus.CONFLICT] * (CONCURRENT_CREATIONS - 1)
+        refused = [response.json() for response in responses if response.status_code == HTTPStatus.CONFLICT]
+        assert refused == [EMAIL_TAKEN] * len(refused)
+
+    async def test_update_to_the_email_of_another_user(
+        self, identity_aware_client: IdentityAwareTestClient, admin_user: User, regular_user: User
+    ) -> None:
+        """An update with the email of another account gets the answer of a creation, on both routes that change it."""
+        other = await self._create_test_user_via_api(identity_aware_client, admin_user, "other@example.com")
+
+        by_admin = await identity_aware_client.put_as(
+            admin_user, f"/api/v1/users/{other['id']}", json={"email": regular_user.email}
+        )
+        by_user = await identity_aware_client.put_as(
+            regular_user,
+            "/api/v1/users/me",
+            json={"email": other["email"], "current_password": REGULAR_PASSWORD},
+        )
+
+        assert by_admin.status_code == by_user.status_code == HTTPStatus.CONFLICT
+        assert by_admin.json() == by_user.json() == EMAIL_TAKEN
 
     async def test_create_user_invalid_email(
         self, identity_aware_client: IdentityAwareTestClient, admin_user: User

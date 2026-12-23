@@ -65,6 +65,7 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 
 - **The session that `POST /login/stop_impersonating` opens is as old as the impersonator's own**: it takes over its `created_at` and expires no later, so the limit that a store sets on the age of a session holds. `open_session(continues=...)` does the same for your own routes.
 - **The connection pool could block itself under load.** In 1.x a request held its database connection while it waited for a thread, and the threads waited for a connection. With many requests at once, both waited until `POSTGRES_POOL_TIMEOUT`, and requests failed. A request to an `async def` endpoint needs no thread to go on now.
+- **An email that another account has is refused with 409** by `POST /users/` also when two requests create the account at the same time, and by `PUT /users/{id}` and `PUT /users/me`. These answered 500.
 - **`GET /roles/{id}/available-users` and `crud_roles.get_users_without`** return the users who are not in the role, each once. They also returned one in the role who had another role too.
 - **The auth session was read twice** on a route with a permission check, and the token was decoded twice. Both happen once per request now.
 - **Every user came with its roles and every role with its permissions**, in statements of their own, whether anything used them or not.
