@@ -59,7 +59,11 @@ if TYPE_CHECKING:
 RUN, APPLY = "run", "apply"
 """The methods of a task that run it in their place: the first is the same as calling it."""
 
-IN_LOOP = "`getfixturevalue` runs in the event loop of the test here, and cannot set up {}: that has to be awaited"
+IN_LOOP = (
+    "`getfixturevalue` runs in the event loop of the test here, and cannot set up {}: that has to be awaited. pytest "
+    "keeps the error of a session fixture: every later test that uses it fails in its setup with `Runner.run() cannot "
+    "be called from a running event loop`"
+)
 REQUEST_IT = (
     "request it by a parameter, or with `@pytest.mark.usefixtures(...)`: `getfixturevalue` gives what is set up already"
 )

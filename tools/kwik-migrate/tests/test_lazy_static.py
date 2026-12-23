@@ -74,6 +74,16 @@ def test_cli_reports_an_undecodable_file_and_continues(
     assert "LZ001 Book.shelf" in out
 
 
+def test_the_fix_names_what_eager_loading_changes(tmp_path: Path) -> None:
+    """``refresh`` loads the relationship before rows are added by their foreign key: no exception shows it."""
+    write(tmp_path / MODELS, f'{HEADER}class Shelf:\n    books = relationship("Book")\n')
+    [entry] = _analyse(tmp_path)[1].entries
+    fix = entry.fix or ""
+    assert fix.startswith('use lazy="selectin" or load it explicitly')
+    assert "run the tests after each change" in fix
+    assert fix.endswith('`session.refresh(<object>, ["books"])`')
+
+
 @pytest.mark.parametrize("value", ["joined", "selectin", "subquery", "raise", "raise_on_sql", "noload", "immediate"])
 def test_eager_string_values_are_not_lazy(tmp_path: Path, value: str) -> None:
     """Eager loading strategies produce no finding."""

@@ -31,6 +31,11 @@ EAGER = frozenset({"joined", "selectin", "subquery", "raise", "raise_on_sql", "n
 ASYNC_UNSAFE = frozenset({"dynamic", "write_only"})
 DEFAULT_LAZY = "select"
 NOT_LITERAL = "lazy value not a literal"
+EAGER_FIX = (
+    'use lazy="selectin" or load it explicitly with selectinload/joinedload where it is read, and run the tests after '
+    'each change: with "selectin", `session.refresh` loads it while it is empty, so rows that are added by their '
+    'foreign key are missing afterwards, until `session.refresh(<object>, ["{}"])`'
+)
 READ_FIX = "load the relationship explicitly in the query (selectinload or joinedload) before reading it"
 COLUMN_FIX = (
     "refresh the object explicitly after the commit, or keep the attribute loaded (expire_on_commit=False, undefer)"
@@ -193,7 +198,7 @@ class _Collector(libcst.CSTVisitor):
             fix = "query the related rows explicitly (select or AsyncSession.stream) or load them eagerly"
         else:
             message = f"{where} loads lazily{lazy.note}"
-            fix = 'use lazy="selectin" or load it explicitly with selectinload/joinedload where it is read'
+            fix = EAGER_FIX.format(rel.attribute)
         self.entries.append(Entry(lazy.code, rel.path, rel.line, message, fix, "edit"))
 
     def _lazy_of(self, call: libcst.Call, annotation: libcst.BaseExpression | None) -> _Lazy | None:

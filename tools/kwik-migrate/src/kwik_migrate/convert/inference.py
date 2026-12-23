@@ -32,6 +32,7 @@ from kwik_migrate.convert.scopes import (
     LOCALS,
     Assigned,
     Defined,
+    Derived,
     Entered,
     Imported,
     RawClass,
@@ -46,7 +47,7 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.imports import ImportRoots
     from kwik_migrate.convert.manifest import Manifest
-    from kwik_migrate.convert.scopes import Binding, Derived, ModuleScopes, ParameterKind, RawFunction, Scope
+    from kwik_migrate.convert.scopes import Binding, ModuleScopes, ParameterKind, RawFunction, Scope
 
 UNKNOWN = "<unknown>"
 """Stands for a base class or a decorator that cannot be named."""
@@ -147,8 +148,13 @@ AWAITING = "IsolatedAsyncioTestCase"
 PARAMETRIZE = "pytest.mark.parametrize"
 INDIRECT = 2
 """The position of the argument of that mark which names the parameters that fixtures fill."""
+MAX_CONSTANTS = 5
+"""How many constants are followed that each have the value of the next."""
 PATCHES = {"unittest.mock.patch": 1, "unittest.mock.patch.object": 2}
 """Decorators that pass a mock as the first free argument, with the position of the argument that prevents it."""
+
+_Written = tuple[libcst.BaseExpression, "Scope"]
+"""An expression, with the scope that evaluates it."""
 
 
 @dataclass(frozen=True)
@@ -2054,19 +2060,116 @@ class Inference:
         """
         Return the fixtures that a call of ``getfixturevalue`` in a test may name, None when they are not known.
 
-        The name is literal, or it is a parameter to which a mark of the test gives literal values.
+        The name is literal, or its values are in sight: those that a mark of the test, the decorator of the fixture or
+        a loop gives it, in the code there or in a constant.
         """
         name = argument(call, 0, "argname")
+        given = None if name is None else self._names_given(name, raw)
+        texts = [self._text(one) for one in given or ()]
+        return None if given is None or None in texts else [text for text in dict.fromkeys(texts) if text is not None]
+
+    def _names_given(self, name: libcst.BaseExpression, raw: RawFunction) -> list[_Written] | None:
+        """Return the expressions that give the name of a fixture its value in a test or fixture."""
+        calls = [one.decorator for one in raw.node.decorators if isinstance(one.decorator, libcst.Call)]
+        if isinstance(name, libcst.Attribute) and name.attr.value == "param":
+            params = [argument(call, None, "params") for call in calls]
+            return next((self._items(one, raw.enclosing) for one in params if one is not None), None)
         if not isinstance(name, libcst.Name):
-            literal = None if name is None else _string(name)
-            return None if literal is None else [literal]
-        marks = [decorator.decorator for decorator in raw.node.decorators]
-        for mark in marks:
-            if isinstance(mark, libcst.Call) and self.resolve(mark.func, raw.enclosing) == PARAMETRIZE:
-                given = argument(mark, 0, "argnames")
-                if given is not None and _string(given) == name.value:
-                    return _strings(argument(mark, 1, "argvalues"))
-        return None
+            return [(name, raw.scope)]
+        for mark in calls:
+            named = (parametrized_names(mark) or []) if self.resolve(mark.func, raw.enclosing) == PARAMETRIZE else []
+            if name.value in named:
+                values, is_text = (
+                    argument(mark, 1, "argvalues"),
+                    isinstance(argument(mark, 0, "argnames"), libcst.BaseString),
+                )
+                rows = None if values is None else self._items(values, raw.enclosing)
+                return rows if is_text and len(named) == 1 else self._column(rows, [named.index(name.value)])
+        match self.possible_bindings(name.value, raw.scope)[1]:
+            case [Derived(source=source, scope=scope, path=(None, *path))]:
+                return self._column(self._items(source, scope), path)
+        return [(name, raw.scope)]
+
+    def _column(self, rows: list[_Written] | None, path: Sequence[int | None]) -> list[_Written] | None:
+        """Return what a path leads to in each of some rows of values, None when one is not written out."""
+        for place in path:
+            cells = [self._cells(row) for row in rows or ()]
+            if rows is None or place is None or any(len(row) <= place for row in cells):
+                return None
+            rows = [row[place] for row in cells]
+        return rows
+
+    def _cells(self, row: _Written) -> list[_Written]:
+        """Return the values that a tuple, or ``pytest.param(...)``, is made of."""
+        match self._written(row):
+            case (libcst.Tuple(elements=elements) | libcst.List(elements=elements), scope):
+                return [(element.value, scope) for element in elements]
+            case (libcst.Call(func=func, args=args), scope) if self.resolve(func, scope) == names.PYTEST_PARAM:
+                return [(arg.value, scope) for arg in args if arg.keyword is None]
+        return []
+
+    def _written(self, one: _Written) -> _Written:
+        """Return what a constant has, when it gets one value and nothing is added to that; else the expression."""
+        for _ in range(MAX_CONSTANTS):
+            node, scope = one
+            path = self.resolve(node, scope) if isinstance(node, libcst.Name | libcst.Attribute) else None
+            bindings, added = self.variable_bindings(path), self.added_to(path or "")
+            if not bindings and isinstance(node, libcst.Name):
+                binder, bindings = self.possible_bindings(node.value, scope)
+                added = [] if binder is None else binder.added.get(node.value, [])
+            match bindings:
+                case [Assigned(value=value, scope=at)] if value is not None and not added:
+                    one = (value, at)
+                case _:
+                    break
+        return one
+
+    def _items(
+        self, node: libcst.BaseExpression, scope: Scope, inside: frozenset[libcst.BaseExpression] = frozenset()
+    ) -> list[_Written] | None:
+        """
+        Return the items of a container that is written out, the keys of a dictionary; None when they are not known.
+
+        ``inside`` has the expressions that are read already: ``NAMES = [*NAMES]`` in a class does not lead anywhere.
+        """
+        found: list[_Written] | None = None
+        around = inside | {node}
+        match (None, scope) if node in inside else self._written((node, scope)):
+            case (libcst.List(elements=parts) | libcst.Tuple(elements=parts) | libcst.Set(elements=parts), at):
+                each = [
+                    self._items(part.value, at, around)
+                    if isinstance(part, libcst.StarredElement)
+                    else [(part.value, at)]
+                    for part in parts
+                ]
+                found = None if None in each else [one for items in each for one in items or ()]
+            case (libcst.Dict() as table, at):
+                found = self._of_dictionary(table, at, "keys")
+            case (libcst.Call(func=libcst.Attribute(value=holder, attr=libcst.Name(value=method)), args=[]), at):
+                table, where = self._written((holder, at))
+                found = self._of_dictionary(table, where, method) if isinstance(table, libcst.Dict) else None
+            case (libcst.Call(func=func, args=[libcst.Arg(value=first), *_]), at):
+                is_same = names.SAME_ITEMS.get(self.resolve(func, at) or "") == 0
+                found = self._items(first, at, around) if is_same else None
+        return found
+
+    @staticmethod
+    def _of_dictionary(table: libcst.Dict, scope: Scope, method: str) -> list[_Written] | None:
+        """Return what ``keys()``, ``values()`` or ``items()`` of a dictionary gives."""
+        found: list[_Written] = []
+        for element in table.elements:
+            if not isinstance(element, libcst.DictElement) or method not in {"keys", "values", "items"}:
+                return None
+            pair = libcst.Tuple([libcst.Element(element.key), libcst.Element(element.value)])
+            found.append(({"keys": element.key, "values": element.value, "items": pair}[method], scope))
+        return found
+
+    def _text(self, one: _Written) -> str | None:
+        """Return the string that an expression is, also in a constant or ``pytest.param(...)``."""
+        node, scope = self._written(one)
+        if isinstance(node, libcst.Call):
+            node, scope = self._written(next(iter(self._cells((node, scope))), (node, scope)))
+        return _string(node)
 
     def used_fixtures(self, raw: RawFunction) -> Iterator[str]:
         """Yield the fixtures that the marks of a test, its classes and its module name."""
@@ -2085,7 +2188,9 @@ class Inference:
         for mark, evaluated in marks:  # it grows
             for call in m.findall(mark, m.Call()):
                 if isinstance(call, libcst.Call) and self.resolve(call.func, evaluated) == USE_FIXTURES:
-                    yield from filter(None, (_string(arg.value) for arg in call.args))
+                    for arg in call.args:
+                        texts = self._items(arg.value, evaluated) if arg.star == "*" else [(arg.value, evaluated)]
+                        yield from filter(None, map(self._text, texts or ()))
             for one in [element.value for element in mark.elements] if isinstance(mark, libcst.List) else [mark]:
                 bindings = self.variable_bindings(self._path(one, evaluated) or "")
                 held = [(found.value, found.scope) for found in bindings if isinstance(found, Assigned)]

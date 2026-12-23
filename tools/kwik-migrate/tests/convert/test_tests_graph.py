@@ -870,7 +870,7 @@ def test_a_name_that_is_not_literal_without_the_fixtures_of_kwik(
 ) -> None:
     """What the fixture may give is then one of the functions that those of the project give, if there are any."""
     conftest = f"{gives}@pytest.fixture\ndef one():\n    return 1\n"
-    test = "NAMES = ['one']\n@pytest.mark.parametrize('name', NAMES)\ndef test_a(request, name):\n"
+    test = "NAMES = [str()]\n@pytest.mark.parametrize('name', NAMES)\ndef test_a(request, name):\n"
     found = converted(tmp_path, conftest, f"{test}    assert request.getfixturevalue(name)\n")
     assert found.codes == expected
 

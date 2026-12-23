@@ -43,7 +43,13 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
 1. **Prepare.** The first command lists the relationships that load when they are read, which an async session cannot
    do: load them with the object, as with `lazy="selectin"`. The second rewrites `session.query(...)` and lists what it
    leaves. Do what is an `edit`: [the table of codes](#report-codes) has the severities, and so has `--format json`.
-   Then run the tests, and commit.
+
+   Run the tests after each relationship that you change, since `lazy="selectin"` also changes what 1.x code gets,
+   without an exception. `session.refresh(shelf)`, which `AutoCRUD.create` does, loads `shelf.books` then, while it is
+   empty. Rows that are added by their foreign key afterwards, as `Book(shelf_id=shelf.id)`, are missing in it, also
+   after a query with `selectinload`. Load it explicitly there: `session.refresh(shelf, ["books"])`.
+
+   Then commit.
 
    ```bash
    uvx kwik-migrate prepare lazy-loads src
