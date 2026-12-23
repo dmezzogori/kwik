@@ -645,7 +645,8 @@ class _Finder:
         cls = CONVERTED_OWNERS.get(value.kind or "", "")
         is_one = cls in names.SYNC_MEMBERS or value.kind in UNSETTLED
         if is_mixed(value) or (value.state == State.ASYNC and is_one):
-            self._add(site, "await", "listener", cls, values=[value], is_mixed=is_mixed(value))
+            is_today = self._symbols.origins.is_async_today(target, site.scope)
+            self._add(site, "await", "listener", cls, values=[value], is_mixed=is_mixed(value), is_today=is_today)
             self.listeners.append(replace(self.uses.pop(), site=self._at(site, target)))
 
     def _read_sync_object(self, site: Site[libcst.Call]) -> None:

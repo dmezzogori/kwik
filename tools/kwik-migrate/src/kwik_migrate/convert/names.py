@@ -690,6 +690,8 @@ BATCHED_ITEMS = "itertools.batched"
 MAPPED_ITEMS = "builtins.map"
 ITEM_METHODS = frozenset({"get", "pop", "popleft", "setdefault"})
 """The methods of a container that give one of its items."""
+WITH_DEFAULT = frozenset({"get", "pop"})
+"""Those that give their second argument when there is no such item."""
 HARMLESS_METHODS = frozenset({"clear", "count", "discard", "index", "keys", "remove", "reverse", "sort"})
 """The methods of a container that give none of its items."""
 SAME_ITEMS_METHODS = frozenset({"copy", "values"})

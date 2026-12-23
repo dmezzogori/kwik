@@ -447,14 +447,18 @@ class _Rules:
 
         It is reported whether or not the function is converted: a function, or the factory of its session, may stay
         sync only because the query is all that it does. Code of the sync side is not reported, where ``query`` still
-        works. Not seen: ``session.query`` that is passed on, and a session that nothing in the function shows to be
-        one, as a parameter without annotation or the variable of a comprehension.
+        works, unless an earlier run made its session an async one. Not seen: ``session.query`` that is passed on, and a
+        session that nothing in the function shows to be one, as a parameter without annotation or the variable of a
+        comprehension.
         """
         for site in self._reported_queries:
             is_async = self._symbols.origins.is_async_class(self._symbols.type_of(site.node.value, site.scope))
             verb = "is" if is_async else "becomes"
             message = LEFT_QUERY.format(self._shown(site.module, site.node), site.caller, verb)
-            yield self._entry("CV039", site.module, self._line(site.module, site.node.attr), message, TRANSLATE)
+            is_kept = site.caller in self._facts.pinned
+            own = findings.FIX_TEST if site.module in self._facts.test_modules else findings.OWN_SYNC
+            line, fix = self._line(site.module, site.node.attr), own if is_kept else TRANSLATE
+            yield self._entry("CV039", site.module, line, message, fix)
 
     @cached_property
     def _reported_queries(self) -> list[Site[libcst.Attribute]]:
@@ -463,12 +467,15 @@ class _Rules:
 
     def _becomes_async(self, call: SessionCall) -> bool:
         holder, facts = call.site.caller, self._facts
-        if holder in facts.pinned or holder in facts.in_task or is_inside(holder, self._analysis.excluded):
+        if holder in facts.in_task or is_inside(holder, self._analysis.excluded):
             return False
+        holder_of_query = libcst.ensure_type(call.site.node.func, libcst.Attribute).value
+        is_async_today = self._symbols.origins.is_async_today(holder_of_query, call.site.scope)
+        if holder in facts.pinned:  # what it does with that session has an entry, which speaks for this as well
+            return is_async_today and holder not in {item.holder for item in self._analysis.blocked}
         if call.state != "unchanged":
             return call.state == "async"
-        holder_of_query = libcst.ensure_type(call.site.node.func, libcst.Attribute).value
-        if self._symbols.origins.is_async_today(holder_of_query, call.site.scope):
+        if is_async_today:
             return True
         if call.needs and self._sessions.is_rewritten(call.needs):
             return True

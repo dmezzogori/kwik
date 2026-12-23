@@ -886,8 +886,13 @@ class _Outcome:
                 self._block_shared(factory, facts.failing[site])
             elif is_cause:
                 user = self.demanded[site]
-                detail = findings.OF_ITS_OWN if user == factory.code.caller else findings.SESSION_FOR.format(user)
-                self._block(factory.code, factory.name, site, detail=detail)
+                is_own, code = user == factory.code.caller, factory.code
+                detail = findings.OF_ITS_OWN if is_own else findings.SESSION_FOR.format(user)
+                found, _, _ = self._finding(code.owner, code.caller, None, module=code.module)
+                # Async code uses it elsewhere: to make the function a coroutine would not help, nor is that needed.
+                is_free = not is_own and found == "CV022" and code.caller not in facts.pinned
+                fix = findings.made_at_once(factory.name) if is_free else None
+                self._block(code, factory.name, site, detail=detail, fix=fix)
             elif factory.is_stale:
                 self._block(factory.code, factory.name, site, detail=findings.GIVEN_ASYNC_ONE, is_today=True)
             elif not factory.needs.isdisjoint(self.rewritten) or (
@@ -2107,7 +2112,7 @@ class _Outcome:
             if use.holder in self.split:
                 self._place_listener(use.code, use.target)
                 continue
-            if self._stays(use.code) and (use.needs or use.holder in self.facts.in_left_test):
+            if self._stays(use.code) and (use.needs or use.is_today or use.holder in self.facts.in_left_test):
                 continue  # it gets an object of its own, as the finding for what it shares, or for the test, says
             if is_async and not use.is_mixed and use.target and (use.needs or use.holder not in given_sync):
                 self.listened[use.site] = use.target
@@ -2442,7 +2447,7 @@ class _Outcome:
         kept: set[str] = set()
         self.covered = {*self.awaited, *self.entered, *self.run, *(site for site, _ in self.blocked)}
         self.in_wrappers = {(item.target, item.holder) for item, key in self.blocked.values() if key[0] == "wrapper"}
-        for reference in facts.graph.references:
+        for reference in sorted(facts.graph.references, key=_is_default):  # after what is in the table
             function = reference.function
             # No registration, and maybe of a function that an earlier run converted: that one has left the task whole.
             is_in_task = facts.is_in_split_task(reference.holder)
@@ -2871,6 +2876,8 @@ class _Outcome:
         code, reason = self._why_kept(kept, findings.KEPT_IN_OBJECT, is_new=self._is_new(reference))
         if self._is_told(reference, kept.handling):
             return False
+        if _is_default(reference) and kept.node in self.of_kept:
+            return True  # the finding of the table names the call
         self._note_calls(kept, [reference.node], reference.function)
         site, fix = _place_of(reference), None if kept.handling == "passed" else findings.AWAIT_ATTRIBUTE
         self._record(Blocked(site, reference.function, reference.holder, code, reason, fix=fix), ("value", site))
@@ -3533,6 +3540,14 @@ def _at_edge(edge: CallEdge) -> CallSite:
 
 def _place_of(reference: ValueReference) -> CallSite:
     return CallSite(reference.module, *astuple(reference.span))
+
+
+def _is_default(reference: ValueReference) -> bool:
+    """Tell whether a function is what ``TABLE.get(key, load)`` gives when the table has no such item."""
+    match reference.call:
+        case libcst.Call(func=libcst.Attribute(attr=libcst.Name(value=method))) as call if method in names.WITH_DEFAULT:
+            return argument(call, 1) is reference.node
+    return False
 
 
 def _place(blocked: Blocked) -> tuple[CallSite, str]:

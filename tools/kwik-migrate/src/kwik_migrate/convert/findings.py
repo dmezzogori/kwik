@@ -301,6 +301,15 @@ def in_its_place(verb: str, factory: str) -> str:
     return f"{text}; it needs an async engine" if makes_session else text
 
 
+def made_at_once(factory: str) -> str | None:
+    """Return what to do in a function that stays sync, and None for what only ``async with`` can take the place of."""
+    result = names.FACTORY_RESULTS.get(factory)
+    if result is None:
+        return None
+    text = f"call `{names.ASYNC_FACTORIES[factory]}` in its place, which needs no `await`, and convert again"
+    return text if result == names.ENGINE else f"{text}; it needs an async engine"
+
+
 def listed(parts: Sequence[str]) -> str:
     """Return the ends of a sentence as one."""
     *others, last = parts

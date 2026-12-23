@@ -61,6 +61,19 @@ TOTAL = "def total(session: Session):  # CV021\n    return session.scalar(1)\n"
 FIXTURE = "@pytest.fixture\ndef "
 FACTORY = f"{FIXTURE}make(admin_context):\n    def _make():\n        return {KWIK}\n    return _make\n"
 """A fixture that gives a function which becomes a coroutine function."""
+MANAGER = (
+    f"from contextlib import asynccontextmanager\n@asynccontextmanager\nasync def entered():\n    yield await {KWIK}\n"
+)
+"""A context manager that only ``async with`` enters."""
+MAKER = (
+    f"import threading\nfrom sqlalchemy.orm import scoped_session\n{LOAD}"
+    "OWN = threading.Lock()\nSTATE = threading.local()\n"
+    f"Local = create_session_factory(create_engine('x'))\n{ROUTE}Local().scalar(1)\n    load()\n"
+)
+"""A factory of sessions and a function that async code uses, with what threads have."""
+UNITTEST = "import unittest\nclass TestOld(unittest.TestCase):\n    def test_a(self):\n        "
+THREADED = "import threading\ndef job():\n    with create_session(create_engine('y')) as s:\n        s.scalar(1)\n"
+STARTED = "def test_a(client):\n    threading.Thread(target="
 BOUND = (
     "from celery import shared_task\n@shared_task(bind=True)\ndef task(self, x):  # CV040\n"
     "    engine = create_engine(1)\n"
@@ -1075,6 +1088,48 @@ MEETINGS = [
             "        crud_users.get(entity_id=load(), context=None)  # CV054\n"
         ),
     ),
+    # -- a test that is left has one, whatever else it does that a report knows of; so has one of ``unittest``
+    *(
+        Meeting(
+            left,
+            f"{MANAGER}{MAKER}",
+            kept=TOTAL,
+            test=f"def test_a(session):  # CV054\n    total(session)\n    {code}\n",
+        )
+        for left, code in (
+            ("CV022", "with entered() as s:\n        made(s)"),
+            ("CV022", "with OWN:\n        load()"),
+            ("CV010", "STATE.one = load()"),
+            ("CV024", "scoped_session(Local)().scalar(1)"),
+            ("CV039", "Local().query(1)"),
+            ("CV072", "event.listen(Local(), 'after_commit', lambda _: load())"),
+            ("CV022", "threading.Thread(target=load).start()"),
+        )
+    ),
+    *(
+        Meeting(left, f"{MANAGER}{MAKER}", test=f"{UNITTEST}{code}\n", again=again)
+        for left, code, again in (
+            ("CV022", "with entered() as s:  # CV054\n            made(s)", "CV054"),
+            ("CV022", "with OWN:\n            load()  # CV054", "CV010"),
+            ("CV039", "s = Local()  # CV054\n        s.query(1)", "CV039"),
+        )
+    ),
+    # The same in what a test runs, or in code of the application that nothing runs in the event loop.
+    *(
+        Meeting(
+            left, f"{MAKER}def idle():\n    s = Local()\n    {code}\n", test=f"def test_a(client):\n    {start}{code}\n"
+        )
+        for start in ("s = Local()\n    ",)
+        for left, code in (
+            ("CV022", "s.query(1)  # CV039"),
+            ("CV030", "event.listen(s, 'after_commit', lambda _: load())  # CV072"),
+        )
+    ),
+    # A session that a thread makes on an engine of its own works there, wherever the thread is started.
+    Meeting("CV030", f"{THREADED}{ROUTE}threading.Thread(target=job).start()\n", test=f"{STARTED}job).start()\n"),
+    # What a table gives when it has no such item is called where the items are.
+    Meeting("CV022", f"{LOAD}{MANY}T = {{'a': many}}  # CV022\n{ROUTE}if T.get(1, load)():\n        return 1\n"),
+    Meeting("CV011", f"{LOAD}{ROUTE}if {{'a': made}}.get(1, load)():  # CV022\n        return 1\n"),
 ]
 ALONE = (
     f"{REPO}{LOAD}{ROUTE}made(session.get(Book, 1).shelf)  # CV045\n"

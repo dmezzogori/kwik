@@ -210,6 +210,23 @@ def test_a_session_of_a_thread_that_a_route_uses(tmp_path: Path) -> None:
     assert (entry.code, entry.fix) == ("CV030", PLACE.format("load"))  # it has an engine of its own already
 
 
+@pytest.mark.parametrize(
+    ("maker", "uses", "needs"),
+    [
+        ("create_engine", "with create_session(KEPT[1]) as s:\n        s.commit()", ""),
+        ("create_session", "KEPT[1].commit()", "; it needs an async engine"),
+        ("create_session_factory", "with KEPT[1]() as s:\n        s.commit()", "; it needs an async engine"),
+    ],
+)
+def test_what_a_plain_function_keeps_for_a_route(tmp_path: Path, maker: str, uses: str, needs: str) -> None:
+    """To add the function to ``async_roots`` changes nothing: it has nothing to await."""
+    source = f"KEPT = {{}}\ndef keep(name, given):\n    KEPT[name] = {maker}(given)\n{ROUTE}{uses}\n"
+    [entry] = convert_(tmp_path, source).entries
+    new = f"kwik.database.{maker.replace('create', 'create_async')}"
+    assert entry.code == "CV022"
+    assert entry.fix == f"call `{new}` in its place, which needs no `await`, and convert again{needs}"
+
+
 def test_a_session_that_is_made_where_it_is_used(tmp_path: Path) -> None:
     """The entry of code that cannot await does not name one function twice, nor tell it to give itself something."""
     source = f"class Rows:\n    def __len__(self):\n    {OWN}    return s.scalar(1)\n{ROUTE}len(Rows())\n"

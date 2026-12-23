@@ -204,3 +204,52 @@ def test_what_is_wrong_in_tests_until_somebody_corrects_it(tmp_path: Path, kind:
     assert changed >= len(edits)
     _, entries = run(tmp_path)
     assert [one for one in entries if one[0] in {"conftest", "test_m"}] == said(tmp_path, 2)
+
+
+RUNNING = """from kwik.database import create_engine, create_session, session_scope
+from app.crud import crud_books
+engine = create_engine('x')
+def load(context, title='x'):
+    return crud_books.create(obj_in=title, context=context)
+def with_retry(function, *args):
+    for _ in range(3):
+        try:
+            return function(*args)
+        except OSError:
+            continue
+    return None
+def run_command(command, *args):
+    with session_scope(session=create_session(engine)) as session:
+        return command(session, *args)
+EXPORTERS = {'a': load}
+def export(kind, context):
+    return EXPORTERS[kind](context)
+"""
+
+
+def test_what_tests_call_of_the_application_once_somebody_has_corrected_it(tmp_path: Path) -> None:
+    """A test that calls it has an entry then, whatever it gives to it, and before only for what is a coroutine."""
+    test = (
+        "from app.running import export, load, run_command, with_retry\n"
+        "def test_a(admin_context):\n    assert with_retry(load, admin_context)  # CV022e CV022e CV010e\n"
+        "def test_b():\n    assert with_retry(lambda: 1)  # - - CV010e\n"
+        "def test_c():\n    assert run_command(lambda *_: 1)\n"
+        "def test_d(admin_context):\n    assert export('a', admin_context)  # - - CV010e\n"
+        "@pytest.fixture\ndef done(admin_context):\n"
+        "    return with_retry(load, admin_context)  # CV022e CV022e CV010e\n"
+    )
+    path = tmp_path / "src/app/running.py"
+    write_files(tmp_path, OTHERS | {"src/app/running.py": RUNNING, CONFTEST: PLUGIN, TEST_FILE: IMPORTS + test})
+    for number in range(2):
+        _, entries = run(tmp_path)
+        assert [one for one in entries if one[0] == "test_m"] == said(tmp_path, number)
+    for old, new in {
+        "def with_retry": "async def with_retry",
+        "return function(*args)": "return await function(*args)",
+        "def export": "async def export",
+        "return EXPORTERS": "return await EXPORTERS",
+    }.items():
+        assert path.read_text().count(old) == 1, old
+        path.write_text(path.read_text().replace(old, new))
+    _, entries = run(tmp_path)
+    assert [one for one in entries if one[0] == "test_m"] == said(tmp_path, 2)

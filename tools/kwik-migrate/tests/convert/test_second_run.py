@@ -93,6 +93,7 @@ GIVEN = [
     # The first run asks to check it, and nothing shows whether somebody did.
     Left(f"{LOAD}def keep(function):\n    made(function)\n{ROUTE}keep(load)  # CV011r -\n"),
 ]
+TWO = LOAD + LOAD.replace("load", "size")
 TABLES = [
     Left(
         f"{LOAD}HANDLERS = {{'a': load}}  # CV022e CV022e\n{ROUTE}return HANDLERS[kind](1)\n",
@@ -108,6 +109,18 @@ TABLES = [
         f"{A_LOAD}HANDLERS = {{'a': load}}\ndef pick(kind):\n    return HANDLERS[kind](1)\n"
         f"{A_ROUTE}return await pick(kind)\n",
     ),
+    # What it gives when it has no such item is called where the items are, so they have one entry together.
+    *(
+        Left(
+            f"{LOAD}T = {{'a': made}}\n{ROUTE}if {code}:  # CV022e CV022e\n        return 1\n",
+            f"{A_LOAD}T = {{'a': made}}\n{A_ROUTE}if await {code}:\n        return 1\n",
+        )
+        for code in ("T.get(kind, load)(1)", "T.pop(kind, load)(1)", "{'b': made}.get(kind, load)(1)")
+    ),
+    Left(f"{LOAD}T = {{'a': made}}\n{ROUTE}work = T.get(kind, load)  # CV022e CV022e\n    return work(1)\n"),
+    Left(f"{TWO}T = {{'a': size}}  # CV022e CV022e\n{ROUTE}return T.get(kind, load)(1)\n"),
+    Left(f"{TWO}{ROUTE}return T.get(kind, load)(1)\nT = {{'a': size}}  # CV022e CV022e\n"),
+    Left(f"{TWO}{ROUTE}return {{'a': size}}.get(kind, load)(1)  # CV022e CV022e\n"),
     # A framework awaits a route, and says nothing of what else gets its coroutine.
     Left(
         f"@router.get('/a')\n{LOAD}HANDLERS = {{'a': load}}  # CV022e CV011r\n{ROUTE}return made(HANDLERS[kind](1))\n",
@@ -449,6 +462,21 @@ ONLY_THE_CALLEE = {
             "return s.scalar": "return await s.scalar",
         },
     ),
+    # what a function that stays sync makes for async code, which needs no ``await``
+    **{
+        name: (
+            f"KEPT = {{}}\n{ENGINE}def install(name):\n    KEPT[name] = {name}({given})  # CV022e -\n{ROUTE}{uses}\n",
+            {
+                "KEPT = {}": f"from kwik.database import {name.replace('create', 'create_async')}\nKEPT = {{}}",
+                f"= {name}(": f"= {name.replace('create', 'create_async')}(",
+            },
+        )
+        for name, given, uses in (
+            ("create_engine", "name", "with create_session(KEPT[kind]) as s:\n        return s.scalar(1)"),
+            ("create_session", "engine", "return KEPT[kind].scalar(1)"),
+            ("create_session_factory", "engine", "with KEPT[kind]() as s:\n        return s.scalar(1)"),
+        )
+    },
     # what a script starts, and a fake
     "script": (
         (

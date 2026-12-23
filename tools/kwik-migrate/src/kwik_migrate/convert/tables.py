@@ -715,7 +715,9 @@ class Tables:
             tables = [thing for thing in self._read(call.func.value, scope) if isinstance(thing.node, CONTAINERS)]
             method = call.func.attr.value
             if tables and method in names.ITEM_METHODS:
-                return _all(self._item(table, None) for table in tables)
+                default = argument(call, 1) if method in names.WITH_DEFAULT else None
+                other = NOTHING if default is None else self._read(default, scope)
+                return other | _all(self._item(table, None) for table in tables)
             if tables and method in {"values", "items"}:
                 return frozenset(replace(table, view=method) for table in tables)  # type: ignore[arg-type]
             if tables:
