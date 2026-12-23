@@ -316,6 +316,11 @@ GIVE_ASYNC_ENGINE = (
     "make the engine with `kwik.database.create_async_engine`, and a session with `kwik.database.create_async_session` "
     "on such an engine"
 )
+AT_THE_SOURCE = (
+    "with `create_async_engine` and `create_async_session_factory` of `kwik.database`, and convert again, which goes "
+    "on from there with what gets it"
+)
+"""How the sync session of a function or factory of the project becomes an async one."""
 SEPARATE = f"{MAKE_BOTH}, or keep the code of the sync one apart"
 SEPARATE_IF_MEANT = f"if that may be this method, {SEPARATE}; if not, nothing is to do"
 AWAIT_MAIN = "await the coroutine in the place of the call"

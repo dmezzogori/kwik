@@ -75,6 +75,33 @@ class Flow:
             pending += new
         return found
 
+    def sync_sources(self, node: libcst.BaseExpression, scope: Scope) -> list[str]:
+        """
+        Return what gives the sync session, engine or factory that an expression may be, by its name in the project.
+
+        That is a function which returns or yields it, the outermost one, as a dependency is. Without one, it is the
+        factory of the project that a call makes it with.
+        """
+        value, raws = self.symbols.origins.value, self.symbols.raw_functions
+        found, givers = dict.fromkeys([(node, scope)]), dict[str, None]()
+        pending = [*found]
+        for placed in pending:  # it grows
+            for source, at in (*self._sources(*placed), *self.entered_as(*placed)):
+                raw = raws.get(at)
+                if raw is not None and source in (*raw.returned, *raw.yielded) and value(source, at).is_sync:
+                    givers[at.name] = None
+                elif (source, at) not in found:
+                    found[source, at] = None
+                    pending.append((source, at))
+        made = [(one, at) for one, at in found if isinstance(one, libcst.Call) and value(one, at).is_sync]
+        makers = dict.fromkeys(self.symbols.resolve(one.func, at) or "" for one, at in made)
+        return [*givers] or [name for name in makers if self.symbols.variable_bindings(name)]
+
+    def entered_as(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[Placed]:
+        """Yield what a ``with`` enters that binds a variable: a session gives itself there."""
+        _, bindings = self.symbols.possible_bindings(node.value, scope) if isinstance(node, libcst.Name) else ("", ())
+        yield from ((one.context, one.scope) for one in bindings if isinstance(one, Entered))
+
     def managers(self, node: libcst.BaseExpression, scope: Scope) -> list[tuple[EnteredWith, str]]:
         """Return what makes the context managers of the project behind an expression, with what can enter each."""
         return [found for placed in self.behind((node, scope)) if (found := self._manager(*placed)) is not None]

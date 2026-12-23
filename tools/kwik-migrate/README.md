@@ -401,7 +401,7 @@ Of `convert`; each entry says what it found and, where it can, what to do about 
 | `CV024` | edit | conversion | per block | `with Session(...)`/`sessionmaker()()` in converted code |
 | `CV025` | edit | conversion | per call | `AsyncSession` method not in the manifest |
 | `CV026` | edit | conversion | per method | override lacks a parameter added in 2.0 |
-| `CV027` | edit | conversion | per function | stays sync and makes a `Context`, which refuses a sync session |
+| `CV027` | edit | conversion | per function | makes a `Context` with a sync session, which it refuses |
 | `CV030` | edit | conversion | per site | sync-only context reaches a coroutine |
 | `CV031` | edit | conversion | per method | override of an external base reaches a coroutine |
 | `CV032` | edit | conversion | per call | async context manager held in a variable |

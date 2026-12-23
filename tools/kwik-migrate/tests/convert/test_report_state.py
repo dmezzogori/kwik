@@ -873,6 +873,53 @@ def test_context_on_a_session_whose_factories_stay_sync(tmp_path: Path) -> None:
     assert entry.fix == OTHER_OBJECT
 
 
+OWN_FACTORY = "from sqlalchemy.orm import sessionmaker\nOwn = sessionmaker(eng)\n"
+LENT_OWN = (
+    f"{OWN_FACTORY}@contextmanager\ndef lent():  # CV021\n    s = Own()\n    yield s\n    s.commit()\n"
+    "def make():\n    return Own()\n"
+)
+OF_SCRIPT = KWIK.replace("None", "ctx")
+
+
+@pytest.mark.parametrize(
+    ("body", "source"),
+    [
+        ("with lent() as s:\n        ctx = Context(s, None)  # CV027\n        {}\n", "it gets one from `app.m.lent`"),
+        ("s = Own()\n    ctx = Context(session=s, user=None)  # CV027\n    {}\n", "it gets one from `app.m.Own`"),
+        ("ctx = Context(make(), None)  # CV027\n    {}\n", "it gets one from `app.m.make`"),
+        ("ctx = Context(Session(eng), None)  # CV027\n    {}\n", "`Session(eng)` is one"),
+        ("with create_session(eng) as s:\n        ctx = Context(s, None)  # CV027\n        {}\n", "`s` is one"),
+    ],
+)
+def test_context_on_a_sync_session_of_a_script_that_is_converted(tmp_path: Path, body: str, source: str) -> None:
+    """The function is a coroutine for what it does with the context, which refuses the session; its source is named."""
+    script = f"def main():\n    {body.format(OF_SCRIPT)}"
+    entries = check(tmp_path, f"{LENT_OWN}{script}if __name__ == '__main__':\n    main()\n")
+    [entry] = [one for one in entries if one.code == "CV027"]
+    assert (entry.severity, "stays sync" in entry.message) == ("edit", False)
+    assert entry.message.endswith(f"refuses a sync session in 2.0: {source}")
+    [lent] = [one for one in entries if one.code == "CV021"]
+    is_named = "lent" in source
+    assert (lent.severity == "edit", "`app.m.main` needs an async one of it" in lent.message) == (is_named, is_named)
+    assert ("create_async_session_factory" in (lent.fix or "")) == is_named
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # an async session, and a fake
+        "async with create_async_session(eng) as s:\n        ctx = Context(s, None)\n        {}\n",
+        "ctx = Context(made(), None)\n    {}\n",
+        # one that is rewritten
+        "with create_session(create_engine(1)) as s:\n        ctx = Context(s, None)\n        {}\n",
+    ],
+)
+def test_context_of_a_script_that_is_right_or_reported(tmp_path: Path, body: str) -> None:
+    """It gets no entry for the context."""
+    source = f"from kwik.database import create_async_session\ndef main():\n    {body.format(OF_SCRIPT)}"
+    check(tmp_path, f"{source}if __name__ == '__main__':\n    main()\n")
+
+
 def test_other_reads_of_the_factory_in_a_function_that_stays_sync(tmp_path: Path) -> None:
     """They have their entry when the one of the function is about another session."""
     source = (

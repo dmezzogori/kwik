@@ -74,11 +74,22 @@ LEFT_QUERY = "`{}(...)` in `{}`: the session {} an `AsyncSession`, which has no 
 TRANSLATE = "write it with `select(...)`, as `kwik-migrate prepare query` does, and convert again"
 OWN_SESSION = "give it a sync engine or session of its own: it cannot use one of the async code"
 REFUSED = "makes a `Context`, which refuses a sync session in 2.0"
+FROM, IS_SYNC = "it gets one from {}", "`{}` is one"
+"""Which session that is, by what gives it, or by its own code."""
 OTHER_OBJECT = (
     "make it `async def`, or give what it calls the session itself, or `types.SimpleNamespace(session=..., user=...)`, "
     "in the place of the context"
 )
+ASYNC_FOR_CONTEXT = (
+    "give it an async one: in a script or a task that of `async with runner.transaction() as session:`, where `runner` "
+    "is an `AsyncRunner(Settings)` of `kwik.runner`, and elsewhere one of `kwik.database.create_async_session` on an "
+    "async engine"
+)
 NOTHING_TO_DO = "its session needs no change while it stays sync"
+AS_SOURCE = "`{}` needs an async one of it"
+"""What is said of a function whose sync session another entry is about."""
+MAKE_SOURCE_ASYNC = f"make its session an async one, {findings.AT_THE_SOURCE}; or {{}}"
+GIVE_ANOTHER = "give `{}` a session of another function"
 WARNED = (
     "`{}` gets the session of the request and stays `def`: kwik warns about it each time the application starts, since "
     "nothing can be awaited there"
@@ -189,6 +200,7 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:
             *rules.removed_fixtures(),
             *rules.generators_of_kwik(),
             *rules.kept_functions(),
+            *rules.refused_contexts(),
         ]
     )
 
@@ -816,11 +828,50 @@ class _Rules:
             if is_refused:
                 code, says = "CV027", REFUSED
                 fix = OTHER_OBJECT if fix.endswith(NOTHING_TO_DO) else f"{fix}; {OTHER_OBJECT}"
+            asking = self._sources.get(info.name)
+            if asking is not None and not is_sure and code == "CV021":
+                says_so, instead = asking
+                reason, fix = f"{reason}, and {says_so}", MAKE_SOURCE_ASYNC.format(instead)
             message = f"`{info.name}` stays sync and {says}: {reason}"
             found = self._entry(code, info.module, info.span.line, message, fix)
             told.add(info.name)
-            yield replace(found, severity="edit") if is_sure else found
+            yield replace(found, severity="edit") if is_sure or asking is not None else found
         yield from self._plain_dependencies(told)
+
+    @cached_property
+    def _refused(self) -> dict[str, tuple[Site[libcst.BaseExpression], list[str]]]:
+        """
+        The coroutine functions that give a ``Context`` a sync session, each with the first one and the sources of all.
+
+        Where the session itself has an entry, and in tests, which have rules of their own, there is none.
+        """
+        found: dict[str, tuple[Site[libcst.BaseExpression], list[str]]] = {}
+        for site in self._code.calls:
+            info, value = site.owner, context_session(site, self._symbols)
+            if value is None or not value.is_sync or not self._analysis.can_await(info) or info is None:
+                continue
+            session = argument(site.node, 0, names.CONTEXT_SESSION)
+            if session is None or site.module in self._facts.test_modules:
+                continue
+            place = replace(site, node=session)
+            if not self._is_of_reported(_Use(place, "", is_own=True)):
+                _, sources = found.setdefault(info.name, (place, []))
+                sources += self._analysis.transactions.flow.sync_sources(session, site.scope)
+        return found
+
+    @cached_property
+    def _sources(self) -> dict[str, tuple[str, str]]:
+        """The functions whose sync session has to be an async one: why, and what to do in another place."""
+        needing = [(source, name) for name, (_, sources) in reversed(self._refused.items()) for source in sources]
+        return {source: (AS_SOURCE.format(name), GIVE_ANOTHER.format(name)) for source, name in needing}
+
+    def refused_contexts(self) -> Iterator[Entry]:
+        """Yield ``CV027`` for each coroutine function that makes a ``Context`` with a sync session, at the call."""
+        for name, (site, sources) in self._refused.items():
+            given = findings.quoted(dict.fromkeys(sources)) if sources else ""
+            which = FROM.format(given) if given else IS_SYNC.format(self._shown(site.module, site.node))
+            line = self._line(site.module, site.anchor)
+            yield self._entry("CV027", site.module, line, f"`{name}` {REFUSED}: {which}", ASYNC_FOR_CONTEXT)
 
     def _plain_dependencies(self, told: Collection[str]) -> Iterator[Entry]:
         """
@@ -933,8 +984,9 @@ class _Rules:
         made, node = self._analysis.sync_sessions, use.site.node
         if isinstance(node, libcst.Call) and isinstance(node.func, libcst.Attribute):
             node = node.func.value
-        behind = self._analysis.transactions.flow.behind((node, use.site.scope)) if made else ()
-        return any(source in made for source, _ in behind)
+        flow = self._analysis.transactions.flow
+        behind = flow.behind((node, use.site.scope)) if made else ()
+        return any(one in made for placed in behind for one, _ in (placed, *flow.entered_as(*placed)))
 
     def _session_uses(self) -> list[_Use]:
         """Return where a session is used, in the order of the source."""

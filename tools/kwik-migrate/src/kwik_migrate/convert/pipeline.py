@@ -72,7 +72,7 @@ CODES_OF: dict[Callable[..., list[Entry]], str] = {
     tests_graph.report: "CV027, CV054, CV081, CV082 and CV083 for the fixtures of the tests",
     report_threads.report: "CV073 and CV074",
     scoped_sessions.report: "CV024 for a `scoped_session`",
-    report_state.report: "CV021, CV036, CV037, CV038, CV039, CV045 and CV080",
+    report_state.report: "CV021, CV027, CV036, CV037, CV038, CV039, CV045 and CV080",
     celery.report: "CV040, CV041, CV042 and CV043",
     doubles.report: "CV050 for the mocks and fakes of the tests",
     held_reads.report: "CV053",
