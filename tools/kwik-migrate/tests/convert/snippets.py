@@ -10,6 +10,7 @@ import re
 import shutil
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -160,6 +161,16 @@ def is_settled(item: Blocked, first: Analysis, second: Analysis) -> bool:
     return is_alone or is_decorated or is_shared or item.target == SESSIONMAKER
 
 
+def is_compared_by_place(one: Entry) -> bool:
+    """
+    Tell whether a second run has an entry with the same code in the same file for an edit of the first one.
+
+    These are the edits in the tests that the reports make, and not the analysis. An override of a fixture of kwik
+    (``CV081``) is one to look at once it is converted: what the conversion made of it may be right.
+    """
+    return (one.severity, one.family) == ("edit", "test") and one.code not in {*ASKING_FOR_EDITS, "CV081"}
+
+
 def names_after(first: Analysis) -> Callable[[str], str]:
     """Return what gives the name that a function has after a conversion: the body of a split task has a new one."""
     bodies = split_tasks(first)
@@ -231,6 +242,10 @@ def check_nothing_is_forgotten(
                 makers = nearest(dict.fromkeys({*around, f"{holder.rpartition('.')[0]}.__init__"}, ""), callers)
                 is_unknown = first.in_event_loop.isdisjoint(makers)
             assert is_unknown or not (named | heard).isdisjoint(own | leading), item
+    if before is not None:
+        left = Counter((one.path, one.code) for one in before.entries if is_compared_by_place(one))
+        left.subtract((one.path, one.code) for one in last.entries)
+        assert max(left.values(), default=0) <= 0, left
 
 
 def text_at(analysis: Analysis, site: CallSite) -> str:

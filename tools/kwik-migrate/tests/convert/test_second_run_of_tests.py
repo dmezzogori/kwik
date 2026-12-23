@@ -147,6 +147,40 @@ STEPS: dict[str, tuple[str, str, dict[str, str]]] = {
         ),
         {" both)  # CV051": " AsyncMock(return_value=1))  # CV051"},
     ),
+    "a plain mock in an attribute": (
+        "",
+        (
+            "async def fake(context):\n    return 1\n"
+            "class TestA:\n    @pytest.fixture(autouse=True)\n    def setup(self):\n"
+            "        self.add = Mock(return_value=1)\n        self.right = Mock(side_effect=fake)\n"
+            "    def test_a(self, monkeypatch):\n"
+            "        monkeypatch.setattr(services, 'add_book', self.add)  # CV051e CV051e -\n"
+            "    def test_b(self, monkeypatch):\n"
+            "        monkeypatch.setattr(services, 'add_book', self.right)  # CV050r - -\n"
+        ),
+        {"self.add = Mock(": "self.add = AsyncMock("},
+    ),
+    "a plain mock of a fixture": (
+        (
+            "async def fake(context):\n    return 1\n@pytest.fixture\ndef add():\n    return Mock(return_value=1)\n"
+            "@pytest.fixture\ndef right():\n    return Mock(side_effect=fake)\n"
+        ),
+        (
+            "def test_a(add, monkeypatch):\n"
+            "    monkeypatch.setattr(services, 'add_book', add)  # CV051e CV051e -\n"
+            "def test_b(right, monkeypatch):\n    monkeypatch.setattr(services, 'add_book', right)  # CV050r - -\n"
+        ),
+        {"return Mock(return_value=1)": "return AsyncMock(return_value=1)"},
+    ),
+    "a plain mock that gets its name there": (
+        "",
+        (
+            "def test_a(monkeypatch):\n"
+            "    monkeypatch.setattr(services, 'add_book', add := Mock())  # CV051e CV051e -\n"
+            "    add.assert_not_called()\n"
+        ),
+        {"add := Mock()": "add := AsyncMock()"},
+    ),
     "a class of plain mocks in a test that is left": (
         "",
         (

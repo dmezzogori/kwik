@@ -805,7 +805,10 @@ class Patches:
         if kind in {"lambda", "function"}:
             self._decide_coroutine(one, is_hidden=False)
         made = value if value is None else value_behind(value, one.site.scope, self._symbols)
-        is_plain = isinstance(made, libcst.Call) and not any(argument(made, None, n) for n in names.CALLED_BY_MOCKS)
+        calls = {made} if isinstance(made, libcst.Call) else set[libcst.Call]()
+        if not calls and kind == "mock" and value is not None:  # it is in an attribute, or a fixture gives it
+            calls = self._graph.clients.made_behind(value, one.site.scope)
+        is_plain = not any(argument(call, None, name) for call in calls for name in names.CALLED_BY_MOCKS)
         cls = self._option(one, "new_callable") if kind == "default" else None
         is_told = cls is not None and self._symbols.resolve(cls, one.site.scope) in PLAIN_MOCKS
         if (is_told or (kind == "mock" and is_plain)) and not self._keeps_mocks(self._holder(one.site)):
