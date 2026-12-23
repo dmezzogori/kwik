@@ -259,14 +259,16 @@ def check_invariants(a: Analysis) -> None:
     # The body of a task that is split runs in an event loop, and its transaction gives it an async session.
     split = {name for name, task in a.tasks.items() if task.state == "split"}
     assert {task.shape.scope for task in a.tasks.values() if task.shape is not None} <= a.enter_sites.keys()
-    # What awaits is in the body of a function that is or becomes async, and not awaited already.
+    # What awaits is in the body of a function that is or becomes async, and not awaited already. What ``async with``
+    # enters is awaited first when a function that is converted gives it.
+    entered = {s.node for s in graph.code.entered if s.node in graph.code.awaited}
     for table in (a.await_sites, a.enter_sites, a.loop_sites):
         for place in table:
             site = places[place]
             assert isinstance(site.owner, FunctionInfo), place
             assert site.owner.is_async or site.owner.name in a.to_async | split, place
             assert not any(isinstance(node, libcst.Lambda | libcst.GeneratorExp) for node in site.within), place
-            assert site.node not in graph.code.awaited, place
+            assert site.node not in graph.code.awaited - entered, place
     # Each call of a coroutine is awaited, run by something else, or covered by one entry.
     rewritten = a.factory_sites.keys() | a.maker_calls.keys()
     causes = {item.site for item in a.blocked if item.cause is None}
@@ -292,8 +294,11 @@ def check_invariants(a: Analysis) -> None:
         before = {name for name in a.facts.asynchronous if not symbols.functions[name].is_generator}
         coroutines = a.to_async | (before if is_new else frozenset())
         if is_kwik or (found.kind == "project" and found.target in coroutines):
-            tables = (graph.code.awaited & {site.node}, {place} & a.await_sites.keys(), {place} & a.run_sites.keys())
-            assert sum(map(len, tables)) + len(by_place.get(place, [])) == 1, place
+            is_awaited = site.node in graph.code.awaited and place not in a.await_sites
+            tables = ({place} & a.await_sites.keys(), {place} & a.run_sites.keys())
+            count = is_awaited + sum(map(len, tables)) + len(by_place.get(place, []))
+            # One that is awaited already may give something that has to be awaited too.
+            assert count == 1 or (is_awaited and by_place.get(place) == ["CV011"]), place
         elif place in a.await_sites or place in a.enter_sites:
             # The session of an ``await`` is async: the factories it comes from are rewritten.
             needs = {CallSite(item.module, *astuple(item.span)) for item in found.conditions}
@@ -361,6 +366,10 @@ def _with_async_sessions(
     # A background task runs with what it is added with, and a coroutine with what its callers in sight give.
     reasons = {name: set(found) for name, found in a.facts.roots.async_reasons.items()}
     added = {name for name, found in reasons.items() if BACKGROUND_TASK in found}
+    for reference in graph.references:  # so does what ``anyio.run`` is given
+        receiver, scope = reference.receiver, symbols.scope_named(reference.holder, reference.module)
+        if receiver is not None and symbols.resolve(receiver.func, scope) in {"anyio.run", "anyio.from_thread.run"}:
+            added.add(reference.function)
     awaited = {edge.callee for edge in graph.edges}
     for reference in graph.references:
         if reference.function in added and reference.receiver is not None:
@@ -435,6 +444,9 @@ def _check_origins(a: Analysis, known: set[CallSite], rewritten: set[CallSite]) 
         if site.is_quoted or site.node in graph.code.awaited or not isinstance(func, libcst.Attribute):
             continue
         if site.node in opened and func.attr.value == "connect":
+            continue
+        # Nor is one awaited that ``async with`` enters in another place: the random projects, which are run, show that.
+        if func.attr.value == "connect" and a.facts.uses.managers.get(site.node) in {"started", "entered", "kept"}:
             continue
         value = symbols.origins.value(func.value, site.scope)
         if value.kind == ANYTHING:  # it may just as well be no session

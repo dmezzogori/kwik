@@ -28,7 +28,7 @@ from kwik_migrate.convert.celery import CeleryTasks, split_tasks
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.manifest import Manifest
-from kwik_migrate.convert.names import SESSIONMAKER
+from kwik_migrate.convert.names import PLAIN_WITH, SESSIONMAKER
 from kwik_migrate.convert.pipeline import ConvertResult, convert
 from kwik_migrate.convert.rewrite_core import CoreRewrites
 from kwik_migrate.convert.transform import ModuleTransformer
@@ -141,6 +141,7 @@ def is_settled(item: Blocked, first: Analysis, second: Analysis) -> bool:
     - A function of a test under a decorator that is not known: the test shows by itself what that does.
     - A function that the framework calls as well, and that a split task gives away: what is a function like others by
       then may register it.
+    - A function that a dependency gives the session: it is an async one by then, and right for the coroutine.
     """
     facts = first.facts
     if (
@@ -153,6 +154,8 @@ def is_settled(item: Blocked, first: Analysis, second: Analysis) -> bool:
     is_of_task = item.target in facts.roots.async_roots and facts.is_in_split_task(item.holder)
     is_alone = item.reason == findings.IN_TABLE and (is_of_test or is_given_back or is_of_task)
     is_decorated = is_of_test and item.reason == findings.UNDER_DECORATOR
+    if item.reason in {findings.PASSES_ASYNC, findings.PASSES_ASYNC_ONE} and facts.is_injected(item.holder):
+        return True
     return is_alone or is_decorated or item.reason == findings.SHARED or item.target == SESSIONMAKER
 
 
@@ -199,6 +202,8 @@ def check_nothing_is_forgotten(
         if any(one.type in RETYPED and one.annotation not in RETYPED for one in info.parameters)
     } - second.in_event_loop
     named = {name for entry in last.entries for name in re.findall(r"`([^`]+)`", entry.message)}
+    # A class that a plain ``with`` enters has one entry for both of its methods.
+    named |= {f"{name}{end}" for name in named for end in PLAIN_WITH}
     # The entry of a listener that something of kwik takes the place of speaks for all that the listener does.
     heard = second.listeners.replaced.functions if any(entry.code == "CV072" for entry in last.entries) else set()
     modules = first.facts.symbols.index.modules

@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, cast
 import libcst
 
 from kwik_migrate.convert import findings, names
-from kwik_migrate.convert.callables import UNTYPED, CallableReader
+from kwik_migrate.convert.callables import UNTYPED, LimitedReader
 from kwik_migrate.convert.contexts import BRIDGED, EVENT_HANDLER, consumer_of
 from kwik_migrate.convert.inference import without_subscript
 from kwik_migrate.convert.scopes import Assigned, Derived, Received
@@ -33,7 +33,7 @@ from kwik_migrate.convert.values import State
 from kwik_migrate.convert.wrappers import calls_of
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Iterator
+    from collections.abc import Callable, Collection, Container, Iterable, Iterator
     from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.calls import ValueReference
@@ -82,7 +82,7 @@ class OutOfSight:
         self._rewritten = rewritten
         self._runs_async = runs_async
         self._given: dict[libcst.Call, bool] = {}
-        self._reader = CallableReader(
+        self._reader = LimitedReader(
             facts.symbols, facts.graph.code, facts.graph.callers, is_open=lambda name: name in facts.open
         )
         self._run: dict[libcst.Call, frozenset[str] | None] = {}
@@ -313,6 +313,25 @@ class OutOfSight:
             yield from (self._sites[call] for call in calls_of(function, parameter) if call in self._sites)
         for place in self._facts.kept_where_given(reference):
             yield from (site for name in tables.put_in(place.node) for site in tables.calls_of(name))
+
+    def calls_of_kept(self, function: str, among: Container[libcst.CSTNode]) -> Iterator[Site[libcst.Call]]:
+        """
+        Yield those ``among`` some calls that certainly may run a function which is a value.
+
+        They take it out of a table, a variable or an object, call the parameter that gets it, or a method of an object
+        that is known to be of its class.
+        """
+        references, info = self._facts.references, self._symbols.functions[function]
+        found: list[Site[libcst.Call]] = []
+        for reference in self._references.get(function, ()):
+            found += references.tables.calls_of(reference.node)
+            for receiver, parameter in references.receiving(reference):
+                found += [self._sites[call] for call in calls_of(receiver, parameter) if call in self._sites]
+        found += self._calls_from_registry(function)
+        yield from (site for site in found if site.node in among)
+        for site in self._by_method.get(info.node.name.value, ()) if info.class_name is not None else ():
+            if site.node in among and function in (self._methods_run(site) or ()):
+                yield site
 
     def _calls_from_registry(self, function: str) -> Iterator[Site[libcst.Call]]:
         """Yield the calls from where a decorator keeps a function, or those of the function that registers it."""

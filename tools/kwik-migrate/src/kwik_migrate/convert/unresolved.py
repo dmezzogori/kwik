@@ -77,6 +77,8 @@ class UnresolvedCalls:
         """What finds what the objects of the calls may be."""
         self._offloads = {*analysis.offload_sites, *(item.site for item in analysis.blocked)}
         """The calls that the analysis rewrites because of what they run in a thread, or reports."""
+        self._values = {reference.node for _, reference in self._facts.method_values}
+        """The methods of kwik and of sessions that are named: the analysis follows them, or reports them."""
         self._explained = {
             *analysis.await_sites,
             *analysis.enter_sites,
@@ -179,6 +181,8 @@ class UnresolvedCalls:
     def _targets(self, called: Called) -> tuple[list[str], bool]:
         """Return the coroutines that a call may give, and whether it is known that it gives one of them."""
         known = (self._callees if called.runs is None else self._named).get(called.site.node, ())
+        if known and all(map(self._is_command, known)):
+            return [], False
         if self._is_variable(called.func, called.site.scope):
             known = [name for name in known if name not in self._reported_values]
         already = [name for name in known if self._is_already(name) and self._gives_coroutine(name)]
@@ -201,6 +205,8 @@ class UnresolvedCalls:
         """Tell whether the analysis says what becomes of a call, or leaves the whole function around it alone."""
         analysis, caller = self._analysis, called.site.caller
         if caller in analysis.excluded or analysis.is_in_left_task(caller) or analysis.is_in_left_test(caller):
+            return True
+        if called.runs is not None and called.site.node in self._values:
             return True
         known = self._named.get(called.site.node, ()) if called.runs == "later" else ()
         if any((called.site.caller, name) in self._reported for name in known):
@@ -279,6 +285,11 @@ class UnresolvedCalls:
     def _is_already(self, name: str) -> bool:
         """Tell whether an earlier conversion has made a function of the project one that gives a coroutine."""
         return name in self._before and not self._symbols.functions[name].is_generator
+
+    def _is_command(self, name: str) -> bool:
+        """Tell whether the wrapper of a function runs its coroutine in an event loop, and so gives the result."""
+        wrappers = self._graph.wrappers.get(name, ())
+        return bool(wrappers) and self._facts.starts_loop.issuperset(wrappers)
 
     def _gives_coroutine(self, name: str) -> bool:
         """Tell whether a call of a function gives its coroutine, whatever its decorators are."""

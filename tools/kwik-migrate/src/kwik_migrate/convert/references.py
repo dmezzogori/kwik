@@ -79,10 +79,11 @@ class Kept:
 class References:
     """Reads what the functions that are named are used for."""
 
-    def __init__(self, symbols: SymbolIndex, graph: CallGraph) -> None:
-        """Read the references of ``graph``."""
+    def __init__(self, symbols: SymbolIndex, graph: CallGraph, others: Sequence[ValueReference] = ()) -> None:
+        """Read the references of ``graph``, and ``others`` to functions that are not of the project."""
         self._symbols = symbols
         self._graph = graph
+        self._more = others
         self._handled: dict[tuple[RawFunction, str], Handling] = {}
         self._others: dict[tuple[str, str | None], list[RawFunction]] = {}
         self._sites: dict[tuple[libcst.BaseExpression, ...], list[Site[libcst.Call]]] = {}
@@ -372,7 +373,7 @@ class References:
     @cached_property
     def tables(self) -> Tables:
         """What the tables and objects of the project are used for."""
-        return Tables(self._symbols, self._graph, self._handled_by)
+        return Tables(self._symbols, self._graph, self._handled_by, self._more)
 
     def kept(self, reference: ValueReference, is_run: Callable[[Site[libcst.Call]], bool]) -> Kept:
         """

@@ -895,6 +895,12 @@ GENERATORS_ELSEWHERE = [
     ),
 ]
 RIGHT = [
+    # a connection that the callers enter, or await
+    (
+        f"{A_ENGINE}def connected():\n    return engine.connect()\nasync def main():\n"
+        "    async with connected() as c:\n        await c.execute(1)\n"
+        "    d = await connected()\n    await d.close()\n"
+    ),
     # a generator that was an async one before, wherever it is read
     f"{A_ROWS}async def main():\n    await rows(1).asend(None)\n    await rows(1).aclose()\n",
     f"{A_ROWS}def all_rows():\n    return rows(1)\nasync def main():\n    return [row async for row in all_rows()]\n",

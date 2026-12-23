@@ -45,6 +45,17 @@ def test_undecodable_file_is_reported_not_fatal(tmp_path: Path, source: bytes) -
     assert [(e.code, e.path) for e in index.parse_errors] == [("PARSE", tmp_path / "bad.py")]
 
 
+def test_file_that_libcst_cannot_read_is_reported_not_fatal(tmp_path: Path) -> None:
+    """Python reads a lambda in parentheses right after a keyword, and LibCST raises an error of its own for it."""
+    write(tmp_path / "bad.py", "def f():\n    return(lambda: 1)\n")
+    write(tmp_path / "good.py", "y = 2\n")
+    index = ProjectIndex.build([tmp_path], root=tmp_path)
+    assert "good" in index.modules
+    [entry] = index.parse_errors
+    assert (entry.code, entry.path) == ("PARSE", tmp_path / "bad.py")
+    assert "`return (lambda: 1)`" in entry.message
+
+
 def test_relative_paths_with_absolute_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Relative search paths are named the same as absolute ones."""
     write(tmp_path / "src/app/__init__.py", "")

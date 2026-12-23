@@ -223,6 +223,11 @@ GOES = "create_session(engine).scalar(1)\n"
             "reset(engine)",
             "Base.metadata.create_all(e)",
         ),
+        (
+            "def reset(e):\n    made.submit(Base.metadata.create_all, e)\n",
+            "reset(engine)",
+            "made.submit(Base.metadata.create_all, e)",
+        ),
     ],
 )
 @pytest.mark.parametrize("place", ["function", "module"])

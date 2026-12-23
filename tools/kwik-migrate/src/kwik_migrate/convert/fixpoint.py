@@ -17,6 +17,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.by_name import ReadByName
 from kwik_migrate.convert.contexts import (
     CALLED,
+    FINALIZER,
     VARIANT,
     WITH_SYNC_SESSION,
     WRAPPER,
@@ -28,6 +29,7 @@ from kwik_migrate.convert.contexts import (
 )
 from kwik_migrate.convert.coroutines import Conversions
 from kwik_migrate.convert.families import Families, find_forced, find_stores, given_to_kwik, store_sessions
+from kwik_migrate.convert.loops import KEPT_RUNNER
 from kwik_migrate.convert.references import References
 from kwik_migrate.convert.registries import Registries
 from kwik_migrate.convert.roots import ALREADY_ASYNC, BACKGROUND_TASK, EXTERNAL_OVERRIDE, ROUTE
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.task_shapes import Problem
     from kwik_migrate.convert.untyped import UntypedUse
     from kwik_migrate.convert.uses import Factory, Part, Use
+    from kwik_migrate.convert.values import Value
 
 StayKind = Literal["external", "context", "sync", "task", "excluded"]
 STAY_KINDS: tuple[StayKind, ...] = ("external", "sync", "context", "task", "excluded")
@@ -229,20 +232,19 @@ class Facts:
         """For each of those wrappers, the functions it is around."""
         self._sort_tasks()
 
-        with_sync_session = {name for name, reason in self.sync_only.items() if reason in WITH_SYNC_SESSION}
         whole = self.tasks.keys() - self.split_tasks
         self.in_task = {
             name: task for name in (*symbols.functions, *symbols.classes) for task in _around(name) if task in whole
         }
         """The functions and classes in the source of a task that is not split, and the task itself, with the task."""
-        self.apart = self.in_task.keys() | self.excluded | with_sync_session
+        self.apart = self.in_task.keys() | self.excluded
         """The functions that never get an async session, whoever calls them."""
-        self.outside = self.apart | self.kept.keys()
+        self.outside = self.apart | self.kept.keys() | self.with_sync_session
         """Those, and the sync roots: none of them counts as run in the event loop."""
         self.called = self.calls_that(
             lambda edge: (
                 self.uses.run_by.get(edge.node) != names.BRIDGE_WAIT
-                and (edge.caller not in with_sync_session or self.passes_parameter(edge))
+                and (edge.caller not in self.with_sync_session or self.passes_parameter(edge))
             )
         )
         """
@@ -250,9 +252,9 @@ class Facts:
 
         What it gives to ``wait`` of the bridge is left out: that runs in the event loop, whatever keeps this one sync.
         """
-        self.pinned, self.failing, self.shares = self._sync_side(with_sync_session)
+        self.pinned, self.failing, self.shares = self._sync_side()
         starts = roots.async_roots.keys() | self.split_tasks | self._given_to_tests()
-        self.loop_starts = sorted(starts - self.outside - self._only_with_sync())
+        self.loop_starts = sorted(starts - self.apart - self.kept.keys() - self._only_with_sync())
         self.idle = {
             name: found
             for name in self.wrapped
@@ -342,16 +344,16 @@ class Facts:
         self.await_kwik: list[str] = []
         """The functions, and other code, that call a coroutine of kwik directly in their body."""
         self.starts_loop: set[str] = set()
-        """The functions that call ``asyncio.run`` directly in their body."""
+        """The functions that call ``asyncio.run``, or another one of ``loops``, directly in their body."""
         self.session_uses: dict[str, list[Use]] = {}
         """What each function awaits or enters on sessions directly in its body."""
         self.with_sessions: dict[str, list[Use]] = {}
         """The same with what is not proven to be async, or is so for some sources of the session only."""
         for use in self.uses.uses:
             self.by_holder.setdefault(use.holder, []).append(use)
-            is_run = use.runner is not None and self.handling(use) == "run"
+            is_run = self.handling(use) == "run"
             # The coroutine that replaces that of a thread asks for nothing else in the code around it.
-            if use.place != "body" or use.is_done or use.is_offload or is_run:
+            if use.place != "body" or use.is_done or use.is_offload or use.is_called or is_run:
                 continue
             if use.is_of_session:
                 self.with_sessions.setdefault(use.holder, []).append(use)
@@ -365,7 +367,7 @@ class Facts:
                     self.callers.setdefault(use.target, []).append(use.holder)
             elif use.kind == "kwik":
                 self.await_kwik.append(use.holder)
-            elif use.kind == "loop":
+            elif use.kind == "loop" and use.target != KEPT_RUNNER:
                 self.starts_loop.add(use.holder)
         self.await_kwik += self._left_in_tasks()
 
@@ -398,9 +400,38 @@ class Facts:
         return self.conversions.with_corrected(())
 
     @cached_property
+    def with_sync_session(self) -> frozenset[str]:
+        """
+        The functions that SQLAlchemy calls with the sync session inside an async one.
+
+        One that it gets from a table, as in ``run_sync(CHECKS["count"])``, is not known to be one. It becomes a
+        coroutine when a route calls it too, and has the entry of a function in a table: ``run_sync`` needs a sync one.
+        """
+        return frozenset(name for name, reason in self.sync_only.items() if reason in WITH_SYNC_SESSION)
+
+    @cached_property
+    def method_values(self) -> tuple[tuple[Use, ValueReference], ...]:
+        """
+        The coroutines of kwik and of sessions that are named and not called, each with the place that does so.
+
+        Those in tests that have rules of their own are left out: the methods of a client, what a mock is made of, what
+        a fixture gives, and what pytest calls at the end of a test.
+        """
+        return tuple(one for one in self.uses.values if not self._is_of_tests(one[1]))
+
+    def _is_of_tests(self, reference: ValueReference) -> bool:
+        info, receiver = self.symbols.functions.get(reference.holder), reference.receiver
+        scope = self.symbols.scope_named(reference.holder, reference.module)
+        name = None if receiver is None else self.symbols.resolve(receiver.func, scope)
+        is_given = info is not None and info.pytest_role == "fixture" and name in {None, names.PARTIAL}
+        is_client = reference.function.startswith("kwik.testing.")
+        is_of_mock = (name or "").rpartition(".")[0] in names.MOCK_MODULES
+        return is_client or is_given or is_of_mock or consumer_of(reference, self.symbols) == FINALIZER
+
+    @cached_property
     def references(self) -> References:
         """What reads the uses of functions that are named and not called."""
-        return References(self.symbols, self.graph)
+        return References(self.symbols, self.graph, [reference for _, reference in self.uses.values])
 
     @cached_property
     def registries(self) -> Registries:
@@ -572,6 +603,10 @@ class Facts:
         )
         return not all(own)
 
+    def leads_to_given_session(self, name: str) -> bool:
+        """Tell the same of a function and of what it calls."""
+        return any(map(self.uses_given_session, nearest({name: name}, self.leads_to, without=self.asynchronous)))
+
     def _is_given(self, factory: Factory, name: str) -> bool:
         """Tell whether a session is given to a function, or the factory that it calls for it is."""
         if factory.name in names.SESSION_SCOPES:
@@ -609,6 +644,13 @@ class Facts:
         """The calls that get an ``await`` when what they call is a coroutine, by their node."""
         return {use.code.node: use for use in self.uses.uses if use.form == "await" and not use.is_mixed}
 
+    def gave_coroutine(self, function: str) -> bool:
+        """Tell whether a call of a function gave a coroutine before this run: its own, or that of a wrapper."""
+        wrappers = self.uses.decorators.of(self.symbols.functions[function]).wrappers
+        return function in self.asynchronous or any(
+            one.wrapper is not None and one.wrapper.node.asynchronous is not None for one in wrappers
+        )
+
     def handling(self, use: Use, converted: Collection[str] | None = None) -> Literal["await", "run", "unknown"]:
         """
         Tell what is to be done where a call gives a coroutine.
@@ -618,16 +660,19 @@ class Facts:
         either when only the name of a method says that it runs a coroutine. ``converted`` has the functions that this
         run converts, None stands for all.
         """
-        is_new = use.kind == "project" and use.target not in self.asynchronous
+        is_new = use.kind == "project" and not self.gave_coroutine(use.target)
         if use.runner is not None:
             if use.kind != "project" and use.runner not in {AWAITED_LATER, *names.COROUTINE_CONSUMERS}:
                 return "unknown"
             return "run" if not is_new or self.gives_the_same(use.target, converted) else "await"
-        is_open = use.kind == "project" or (use.is_today and use.form == "await" and use.kind == "session")
-        if not is_open or use.place != "body" or not isinstance(use.code.owner, FunctionInfo):
+        if use.form != "await" or use.place != "body" or not isinstance(use.code.owner, FunctionInfo):
             return "await"
-        if is_new and not self.gives_the_same(use.target, converted, was_coroutine=True):
+        is_result = use.kind != "project"  # then only what is certain counts
+        is_other = is_result and (use.kind not in {"kwik", "session"} or use.code.node in self.uses.managers)
+        if is_other or (is_new and not self.gives_the_same(use.target, converted, was_coroutine=True)):
             return "await"
+        if is_result and not (use.is_today and use.kind == "session"):  # a response, or what a worker stores, needs it
+            return "run" if {fate.kind for fate in self.uses.held.fates(use.code)} == {"run"} else "await"
         kinds = {fate.kind for fate in self.fates(use) if not self._is_result_of_task(fate)}
         return "await" if kinds <= {"needed"} else "run" if kinds == {"run"} else "unknown"
 
@@ -862,9 +907,7 @@ class Facts:
 
     # -- the sync side -----------------------------------------------------------------------------------------
 
-    def _sync_side(
-        self, with_sync_session: Iterable[str]
-    ) -> tuple[dict[str, str], dict[CallSite, str], dict[str, list[Shared]]]:
+    def _sync_side(self) -> tuple[dict[str, str], dict[CallSite, str], dict[str, list[Shared]]]:
         """
         Return the pinned functions, each with the root that is nearest, and what sync roots do with factories.
 
@@ -881,7 +924,7 @@ class Facts:
                 continue
             if self.config.matches_keep_sync(edge.caller):
                 roots[edge.callee] = min(edge.caller, roots.get(edge.callee, edge.caller))
-        given: dict[str, str] = {name: name for name in with_sync_session}
+        given: dict[str, str] = {name: name for name in self.with_sync_session}
         for edge in self.edges:
             in_lambda = edge.node in self.uses.in_run_sync and self.passes_parameter(edge)
             is_sync = edge.node in self.uses.sync_calls or in_lambda
@@ -937,14 +980,63 @@ class Facts:
         """
         Return the functions that a closure of a pinned one gives its session to, each with the root of that one.
 
-        What the callers of the outer function give is sync, wherever the closure runs.
+        What the callers of the outer function give is sync, wherever the closure runs. So is what a pinned function
+        gives to one that is ``async def`` already, as in ``asyncio.run(load(session))``.
         """
         found: dict[str, str] = {}
         for edge in self.edges:
-            labels = [pinned[name] for name in self.uses.taken.get(edge.node, ()) if name in pinned]
+            givers = set(self.uses.taken.get(edge.node, ()))
+            if edge.callee in self.asynchronous and edge.caller in pinned and self.hands_on(edge):
+                givers.add(edge.caller)
+            labels = [pinned[name] for name in givers if name in pinned]
             if labels and not self.is_for_tests(edge.module, edge.callee):
                 found[edge.callee] = min(*labels, found.get(edge.callee, labels[0]))
         return found
+
+    def hands_on(self, edge: CallEdge, giver: str | None = None) -> bool:
+        """
+        Tell whether a call passes a session or the like that the callers of the code around it give, a sync one.
+
+        With ``giver``, a function around that code, it is one that the callers of this function give. They give none to
+        a function whose sessions and the like all come from dependencies.
+        """
+        giver = giver or edge.caller
+        parameters = self.symbols.functions[giver].parameters if giver in self.symbols.functions else ()
+        if self.is_injected(giver):
+            return False
+        is_async = any(
+            self.symbols.is_subclass(parameter.type or "", cls)
+            for parameter in parameters
+            for cls in names.ASYNC_CLASSES.values()
+        )
+        own = Handed(giver)
+        return not is_async and any(
+            own in part.conditions and not self.uses.sites_of(part) for part in self.passed_as_async(edge)
+        )
+
+    def is_injected(self, function: str) -> bool:
+        """Tell whether dependencies give a function all its parameters that are sessions and the like, or have one."""
+        info, origins = self.symbols.functions.get(function), self.symbols.origins
+        places = [
+            place
+            for place, parameter in enumerate(() if info is None else info.parameters)
+            if parameter.type in names.ASYNC_CLASSES or origins.may_have_session(parameter.type or "")
+        ]
+        raw = None if info is None or not places else self.symbols.raw_functions[info.scope]
+        return raw is not None and all(origins.is_injected(raw, place) for place in places)
+
+    def passed_as_async(self, edge: CallEdge) -> Iterator[Value]:
+        """Yield the sessions, engines and the like in what a call passes to parameters that have async ones."""
+        origins, scope = self.symbols.origins, self.symbols.scope_named(edge.caller, edge.module)
+        for function in self.symbols.definitions_of(edge.callee) if isinstance(edge.node, libcst.Call) else ():
+            info = self.symbols.function_of[function.scope]
+            types = {parameter.name: parameter.type for parameter in info.parameters}
+            if info.scope.self_name is not None:
+                types[info.scope.self_name] = info.class_name
+            for name, value in origins.passed(function, edge.node, scope):
+                own = origins.sessions_in(origins.value(libcst.Name(name), function.scope), types.get(name))
+                if any(part.state == State.ASYNC for _, part in own):
+                    yield from [part for _, part in origins.sessions_in(value, types.get(name))] or [value]
 
     def _module_of(self, function: str) -> str:
         return self.symbols.functions[function].module

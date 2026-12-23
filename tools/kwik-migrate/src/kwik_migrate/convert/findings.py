@@ -52,6 +52,7 @@ IS_GIVEN = "is given"
 MAY_GET = "may be given"
 GIVEN_SYNC = "it is given a sync session, and becomes a coroutine that needs an async one"
 AWAIT_WITH_ASYNC = "await it in an `async def` function that gives it an async session"
+GIVEN_SYNC_ONE = "it is given a sync engine or session, and needs an async one"
 MODEL_GIVEN_SYNC = "it is given a sync session, and its attribute is annotated as an async one"
 CALLED_BACK = "it becomes a coroutine, and what calls it there does not await it"
 FAKED = "it becomes a coroutine, and the method in its place stays sync"
@@ -62,6 +63,8 @@ MIXED = "the object is a sync one from one of its sources, and an async one from
 STARTED = (
     "an async connection that a coroutine gives is started already, so neither `with` nor `async with` can enter it"
 )
+CLOSED_BY_RUNNER = "it fails where an event loop runs already, and so does closing the runner"
+MORE_THAN_THE_CALL = "it fails where an event loop runs already, or blocks it, and more than the call has to change"
 NOT_IN_SIGHT = "it fails where an event loop runs already, and which argument is the coroutine is not certain"
 MANAGES = "it is a context manager that makes a sync session, which async code would have to be able to await"
 ENTRY_POINT = "`pyproject.toml` names it as a script or entry point, which calls it without awaiting it"
@@ -73,6 +76,14 @@ ITERATED = "it becomes an async generator, which only `async for` or FastAPI can
 IS_ITERATED = "it is an async generator, which only `async for` or FastAPI can read"
 MANAGED = "it becomes an async generator, which `contextmanager` cannot use"
 IN_THREAD = "it runs in a thread, where nothing awaits it"
+AT_THE_SAME_TIME = (
+    "it runs in a thread that is not awaited where it starts, and an async session cannot run two statements at the "
+    "same time"
+)
+ALL_AT_THE_SAME_TIME = AT_THE_SAME_TIME.replace("it runs in a thread that is", "they run in threads that are").replace(
+    "it starts", "they start"
+)
+IN_OTHER_ORDER = "it runs in a thread, and without `partial` its arguments would be evaluated in another order"
 UNPROVEN = "it is called in a way that does not prove that its coroutine comes back"
 OF_PROTOCOL = "it is a method of the protocol `{}`, which any class may take the place of"
 OF_SEVERAL = "the object may be of another class as well, with {}"
@@ -109,6 +120,12 @@ AWAITED_PLAIN = "is no coroutine function, and `{}` awaits what it gives in line
 GIVEN_BACK = "it gives the coroutine back, and nothing in sight shows that what calls it awaits that"
 LOST = "it goes to `{}` in line {}: that may run it, or need its result"
 GIVEN_LAMBDA = "`{}`, which gets the lambda, calls it without awaiting it"
+STILL_AWAITED = "it returns something to await, which the `await` of its coroutine gives, and not the result of that"
+OF_CALLS = {
+    "again": ("CV011", "`{target}` becomes a coroutine, and `{holder}` awaits it already: {reason}"),
+    "gives": ("CV022", "`{holder}` gives {targets} a sync engine or session, where an async one is needed"),
+}
+"""The code and the message of findings about a call of a coroutine that is right but for what it gives or gets."""
 PASSED_ON = "it is named here and not called: what calls it from there must await it"
 ASKED_BY_NAME = "it gets a fixture by a name that is not literal, which may give a coroutine function"
 UNDER_DECORATOR = "a decorator that is not known calls it, and nothing in sight does"
@@ -152,6 +169,8 @@ KINDS = {
     "excluded": "which works on a sync connection",
 }
 
+VOWELS = frozenset("aeiou")
+
 AWAIT_IT = "await it in the event loop, or add the function that calls it to `async_roots`"
 ANNOTATE = "annotate the object with its async class, as in `db: AsyncSession`, and convert again"
 ANNOTATE_ENGINE = "give the engine a variable of its own, as in `ending: AsyncEngine = ...`, and convert again"
@@ -159,6 +178,7 @@ AWAIT_PROTOCOL = "await the call, and make the method a coroutine in every class
 AWAIT_SEVERAL = "await the call, and make the method a coroutine in every class that may be there"
 AWAIT_HIDDEN = "await the call, once what is between it and the function gives the coroutine"
 ADD_ROOT = 'add it to `async_roots` when what calls it awaits it, or all of its module: `async_roots = ["{}"]`'
+AWAIT_VALUE = "check that what calls it from there awaits it, or give it a plain function that can do without"
 AWAIT_GIVEN = "await it in `{}`, or give it a function that stays sync"
 AWAIT_ATTRIBUTE = "await what is called from there, or put a function that stays sync in its place"
 AWAIT_TABLE = "await what is called from the table"
@@ -186,6 +206,7 @@ TAKEN_ELSEWHERE = {
 AWAIT_REGISTERED = "await what is called from there, and add what the decorator is written on to `async_roots`"
 BY_NAME = "`{0}` may find {1} by a name that is made when it runs: what calls {1} from there must await {1}"
 AWAIT_BY_NAME = "await what is called from there, and add the methods to `async_roots`"
+AWAIT_AGAIN = "await what it gives too, as in `await (await load())`, or await it in `{}` before it is returned"
 AWAIT_CLOSURE = "await what a call of the function that `{}` gives returns"
 SPLIT = "split it by hand: an async version for the first and a sync one for the second"
 SPLIT_CALL = "make both async, or do what works on the sync one in a function of its own"
@@ -215,12 +236,30 @@ GIVE_SYNC = "call it through `run_sync`: `await connection.run_sync(...)`, or `a
 MAKE_ASYNC = (
     "make it with `async_sessionmaker` or `kwik.database.create_async_session_factory`, or give it a sync engine"
 )
+ONE_BY_ONE = (
+    "call it without a thread and await it there, as in `await session.scalar(...)`, one call after the other; or give "
+    "each one a session of its own"
+)
+WITHOUT_THREAD = "await a call of the function in the place of the thread, with the arguments in the order they need"
+GIVE_ASYNC = (
+    "make an async session, with `kwik.database.create_async_session` on an async engine, in an `async def` that "
+    "awaits the function, and run that one with `asyncio.run`, or with `runner.script`"
+)
+GIVE_ASYNC_ENGINE = (
+    "make the engine with `kwik.database.create_async_engine`, and a session with `kwik.database.create_async_session` "
+    "on such an engine"
+)
 SEPARATE = "make both async, or keep the code of the sync one apart"
 AWAIT_MAIN = "await the coroutine in the place of the call"
+AWAIT_WITHOUT_RUNNER = f"{AWAIT_MAIN}, and leave the runner out"
 MANAGE_ASYNC = "make it an `@asynccontextmanager`, or use `kwik.database.async_session_scope`"
 AWAIT_IN_WRAPPER = "add an `async def` wrapper that awaits it, chosen with `inspect.iscoroutinefunction`"
 ITERATE_IN_WRAPPER = "make the wrapper an `async def` one that reads it with `async for`"
 AWAIT_IT_THERE = "await it in the wrapper"
+AWAIT_OR_THREAD = (
+    "await it there without a thread when `inspect.iscoroutinefunction` tells that it is a coroutine function, and "
+    "keep the thread for the others"
+)
 AWAIT_BELOW = "make `{}` an `async def` wrapper that awaits it, chosen with `inspect.iscoroutinefunction`"
 UNFIT = "give it another name, or make it a coroutine"
 SEED_IT = "make it an `async def` function without `yield`"
@@ -367,6 +406,10 @@ class Findings:
         first = next((item for item in items if item.cause is None), items[0])
         targets = _names([item.target for item in items])
         place = (first.site.module, first.site.line)
+        if kind in OF_CALLS:
+            code, message = OF_CALLS[kind]
+            message = message.format(holder=first.holder, target=first.target, targets=targets, reason=first.reason)
+            return self._entry(code, *place, message, first.fix or "")
         match kind:
             case "factory":
                 return self._entry("CV020", *place, f"`{first.target}` stays sync: {first.reason}", SPLIT_FACTORY)
@@ -381,7 +424,7 @@ class Findings:
                     "CV020", *place, f"`{first.holder}` is made for both: {first.reason}", first.fix or ""
                 )
             case "started":
-                message = f"`{first.holder}` enters what `{first.target}` gives: {first.reason}"
+                message = f"`{first.holder}` enters `{first.target}`: {first.reason}"
                 return self._entry("CV022", *place, message, first.fix or "")
             case "loop":
                 message = f"`{first.holder}` calls `{first.target}`: {first.reason}"
@@ -430,6 +473,10 @@ class Findings:
         fix = SPLIT
         why = "which stays sync" if is_root else "which gives it, or what calls it, a sync session"
         message = f"`{first}` is reached from `{async_root}`, which is async, and from `{sync_root}`, {why}"
+        if first in self._facts.with_sync_session:
+            reason = self._facts.sync_only[first]
+            message = f"`{first}` is reached from `{async_root}`, which is async, and gets a sync session as "
+            message += f"{'an' if reason[0] in VOWELS else 'a'} {reason}"
         given = next((given for name in names if (given := self._facts.given_both.get(name)) is not None), None)
         if given is not None and not is_root:
             caller, parts = given
@@ -465,7 +512,8 @@ class Findings:
 
     def _add_root(self, function: str) -> str:
         """Return what to do about a function that is called where nothing shows it, by something that awaits it."""
-        return ADD_ROOT.format(self._facts.symbols.functions[function].module)
+        info = self._facts.symbols.functions.get(function)
+        return AWAIT_VALUE if info is None else ADD_ROOT.format(info.module)
 
     def _caller(self, first: Blocked, items: Sequence[Blocked]) -> Entry:
         targets = _names([item.target for item in items])

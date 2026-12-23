@@ -13,7 +13,7 @@ from kwik_migrate.report import Entry
 from tests.conftest import write
 
 from .conftest import analyse_, analyse_backwards, last_call, project, symbol_row
-from .snippets import KWIK, LOAD, ROUTE, source_analysis
+from .snippets import KWIK, LOAD, READ, ROUTE, source_analysis
 
 SHELF = f"class Shelf:\n    def fetch(self, key):\n        return {KWIK}\n"
 """A class with a method that is converted."""
@@ -640,10 +640,10 @@ def test_method_that_is_given_and_not_called(tmp_path: Path) -> None:
         ("getattr(Shelf(), 'fetch')(1)", []),
         ("getattr(crud_users, 'get')(entity_id=1, context=None)", []),
         ("getattr(crud_users, 'exists')(1)", []),
-        # The analysis reports what an executor gets.
+        # The analysis reports what an executor gets, and follows a method of kwik to what awaits it.
         ("x.submit(crud_users.get, entity_id=1, context=None)", []),
-        ("map(crud_users.get, args)", ["crud_users.get"]),
         ("asyncio.gather(*map(crud_users.get, args))", []),
+        ("return partial(crud_users.get, entity_id=1)", []),
         ("map(create_engine, args)", []),
         ("def g(y: Named):\n        map(y.fetch, args)", ["y.fetch"]),
     ],
@@ -663,13 +663,11 @@ def test_methods_that_are_given_and_not_called(tmp_path: Path, body: str, expect
         ("asyncio.to_thread(x['db'].execute, 1)", ["x['db'].execute"]),
         ("asyncio.to_thread(x.execute, 'SELECT 1')", []),
         ("getattr(x, 'commit')()", ["getattr(x, 'commit')"]),
-        # The analysis reports what an executor gets.
+        # The analysis reports what an executor gets of a session that it knows.
         ("x.submit(session.commit)", []),
         ("asyncio.to_thread(session.add, x)", []),
-        ("map(session.merge, x)", ["session.merge"]),
+        ("asyncio.gather(*map(session.merge, x))", []),
         ("getattr(session, 'commit')()", []),
-        ("with create_session(engine) as s:\n        map(s.merge, x)\n        s.flush()", ["s.merge"]),
-        ("with factory() as s:\n        map(s.merge, x)\n        s.flush()", ["s.merge"]),
         ("s = Session(eng)\n    map(s.merge, x)", []),
         ("session.run_sync(lambda s: map(s.merge, x))", []),
         ("session.run_sync(lambda s: map(session.merge, x))", []),
@@ -684,6 +682,26 @@ def test_methods_of_sessions_that_are_given_and_not_called(tmp_path: Path, body:
     assert (
         entries_of(tmp_path / "b", f"{start}def f(session: Session, x):\n    {body}\n".replace("s.flush()", "")) == []
     )
+
+
+@pytest.mark.parametrize(
+    ("body", "target"),
+    [
+        ("map(crud_users.get, x)", "kwik.crud.autocrud.AutoCRUD.get"),
+        ("sorted(x, key=crud_users.get)", "kwik.crud.autocrud.AutoCRUD.get"),
+        ("map(session.merge, x)", "AsyncSession.merge"),
+        ("filter(session.get_one, x)", "AsyncSession.get_one"),
+        ("with create_session(engine) as s:\n        map(s.merge, x)\n        s.flush()", "AsyncSession.merge"),
+        ("with factory() as s:\n        map(s.merge, x)\n        s.flush()", "AsyncSession.merge"),
+    ],
+)
+def test_a_known_method_that_is_called_without_an_await(tmp_path: Path, body: str, target: str) -> None:
+    """The analysis is certain of it, as of a function of the project, so the report asks nothing."""
+    start = "engine = create_engine('x')\nfactory = create_session_factory(engine)\n"
+    [entry] = entries_of(tmp_path, f"{start}@router.get('/')\nasync def route(session: Session, x):\n    {body}\n")
+    message = f"`app.m.route` gives `{target}`, which is a coroutine, to what calls it without awaiting it"
+    assert (entry.code, entry.message) == ("CV030", message)
+    assert entry.fix == "call it in a loop of your own, and await each call"
 
 
 @pytest.mark.parametrize(
@@ -1134,6 +1152,22 @@ def test_wrappers_that_are_right_with_coroutines(tmp_path: Path, body: str, expe
         f"        {body}\n    return wrapper\n@deco\nasync def load(key):\n    return await {KWIK}\n"
     )
     assert subjects(entries_of(tmp_path, f"{source}async def f():\n    await load(1)\n")) == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("return asyncio.run(function(*args))", []),
+        ("return anyio.run(functools.partial(function, *args))", []),
+        ("task = function(*args)\n        return asyncio.run(task)", []),
+        ("return function(*args)", ["load"]),
+    ],
+)
+def test_a_command_that_starts_an_event_loop(tmp_path: Path, body: str, expected: list[str]) -> None:
+    """A call of the function is one of its wrapper, which gives the result and no coroutine."""
+    source = f"def deco(function):\n    def wrapper(*args):\n        {body}\n    return wrapper\n"
+    source += f"@deco\nasync def load(key):\n    return await {KWIK}\nif __name__ == '__main__':\n    load(1)\n"
+    assert subjects(entries_of(tmp_path, source)) == expected
 
 
 @pytest.mark.parametrize(
@@ -1740,7 +1774,6 @@ AWAITABLES = "import typing\nfrom collections.abc import Awaitable\n"
         # It is not known what is called, or the conversion makes the coroutine and does not see the call.
         (f"{BEFORE}{REPO}def f(x):\n    x.load(1)\n", "review"),
         (f"{REPO.replace('def', 'async def').replace('return', 'return await')}def f(x):\n    x.load(1)\n", "review"),
-        ("async def f():\n    partial(crud_users.get, entity_id=1, context=None)()\n", "review"),
         # Code that is not in sight may await it: what calls the lambda or the function, or gets it from an ``await``.
         (f"{BEFORE}def f():\n    return made(lambda: load(1))\n", "review"),
         (f"{BEFORE}def f(xs):\n    return made(lambda: [load(x) for x in xs])\n", "review"),
@@ -2340,7 +2373,7 @@ def test_function_that_cannot_await(tmp_path: Path, source: str, holder: str, wh
         (
             f"{BOOKS}x = map(Books().get, 'ab')\n",
             "`app.m` gives `app.m.Books.get`, which is a coroutine, to what calls it without awaiting it",
-            "call it in a loop of your own, and await each call",
+            "call it in a loop of your own, and await each call, in an `async def` function",
         ),
         (
             f"{BOOKS}async def f(session: Session):\n    await session.run_sync(Books().get)\n",
@@ -2713,3 +2746,58 @@ def test_all_entries_of_a_project(tmp_path: Path) -> None:
         ),
     ]
     assert report(analyse_backwards(tmp_path), analysis.facts.config) == entries
+
+
+UNIT = (
+    "class Unit:\n    def __init__(self, session: Session):\n        self.session = session\n"
+    "    def __enter__(self):\n        {}\n        return self\n    def __exit__(self, *_):\n        {}\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("enters", "leaves", "used"),
+    [
+        (
+            "self.tx = self.session.begin()",
+            "self.tx.commit()\n        self.session.close()",
+            "`AsyncSession.begin`, `AsyncSessionTransaction.commit` and `AsyncSession.close`",
+        ),
+        ("print()", "self.session.commit()", "`AsyncSession.commit`"),
+    ],
+)
+def test_a_class_that_a_plain_with_enters(tmp_path: Path, enters: str, leaves: str, used: str) -> None:
+    """It has one entry for all that it would have to await there, which asks for the methods of ``async with``."""
+    source = f"{UNIT.format(enters, leaves)}{ROUTE}with Unit(session):\n        session.flush()\n"
+    [entry] = entries_of(tmp_path, source)
+    assert (entry.code, line_of(entry)) == ("CV030", enters if "begin" in enters else leaves)
+    assert entry.message == (f"`app.m.Unit` uses {used} where a plain `with` enters or leaves it, which cannot await")
+    assert "write `__aenter__` and `__aexit__` in their place" in (entry.fix or "")
+
+
+@pytest.mark.parametrize(
+    ("threads", "used"),
+    [
+        ("to_thread(read, session), asyncio.to_thread(read, session)", "`app.m.read`: it runs in a thread that is"),
+        (
+            "to_thread(session.scalar, 1), asyncio.to_thread(read, session)",
+            "`AsyncSession.scalar` and `app.m.read`: they run in threads that are",
+        ),
+    ],
+)
+def test_threads_that_start_together(tmp_path: Path, threads: str, used: str) -> None:
+    """They use one session at the same time, which is one thing to mend."""
+    [entry] = entries_of(tmp_path, f"{READ}{ROUTE}made(asyncio.gather(asyncio.{threads}))\n")
+    assert (entry.code, entry.message.startswith(f"`app.m.route` uses {used} not awaited where")) == ("CV030", True)
+
+
+def test_a_property_that_gives_a_coroutine_its_session(tmp_path: Path) -> None:
+    """Nothing can await it there, whatever its session is: that is the one thing to say."""
+    source = (
+        "from sqlalchemy.ext.asyncio import AsyncSession\n"
+        "async def add(s: AsyncSession):\n    return await s.scalar(1)\n"
+        "class Shelf:\n    def __init__(self, session: AsyncSession):\n        self.session = session\n"
+        "    @property\n    def size(self):\n        return add(self.session)\n"
+    )
+    [entry] = entries_of(tmp_path, source)
+    assert (entry.code, line_of(entry)) == ("CV010", "return add(self.session)")
+    assert source_analysis(tmp_path / "again", source).entries == ()

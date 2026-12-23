@@ -45,7 +45,7 @@ def test_rewrite(body: str, expected_body: str) -> None:
 REPORTED = [
     ("CV024", "def h(ctx, engine):\n    load(ctx)\n    with Session(engine) as s:\n        s.add(1)\n"),
     ("CV025", "async def h(session: AsyncSession):\n    session.bulk_save_objects([])\n"),
-    ("CV032", "async def h(session: AsyncSession):\n    t = session.begin()\n    print(t)\n"),
+    ("CV032", "async def h(session: AsyncSession):\n    with (t := session.begin()):\n        print(t)\n"),
     ("CV033", "async def h(ctx):\n    if inspect.iscoroutinefunction(load):\n        print(ctx)\n"),
     ("CV072", 'def h(session: AsyncSession):\n    event.listen(session, "after_commit", f)\n'),
 ]
@@ -330,11 +330,11 @@ LEFT = [
     ("with session.begin() if name else session_scope(session=db):\n        print()", ["CV032", "CV032"]),
     ("with session.begin() if name else made(), session.begin_nested() or name:\n        print()", ["CV032", "CV032"]),
     ("with (t := session.begin()) if name else session.begin_nested():\n        await t", ["CV032"]),
-    ("print(session.begin())", ["CV032"]),
     ("with (t := session.begin()):\n        made(t)", ["CV032"]),
-    ("def end(tx):\n        tx.rollback()\n    end(session.begin())", ["CV022", "CV032"]),
     ("with ExitStack() as stack:\n        stack.enter_context(session.begin())", ["CV032"]),
-    ("t = [session.begin()]\n    print(t[0])", ["CV032"]),
+    ("with ExitStack() as stack:\n        t = session.begin()\n        stack.enter_context(t)", ["CV032"]),
+    ("with ExitStack() as stack:\n        c = stack.enter_context(engine.connect())\n        print(c)", ["CV032"]),
+    ("c = engine.connect()\n    c.__enter__()", ["CV032"]),
     ("name.tx = session.begin()\n    name.tx.commit()\n    async with made() as tx, tx:\n        pass", ["CV032"]),
     ("t = engine.begin()", ["CV032"]),
     ("t = factory.begin()", ["CV032"]),
@@ -438,6 +438,13 @@ STARTED = [
 
 AWAITED = [
     # what no ``with`` enters is begun by ``await``, and nothing is left to say of it
+    ("print(session.begin())", "print(await session.begin())"),
+    ("t = [session.begin()]\n    print(t[0])", "t = [await session.begin()]\n    print(t[0])"),
+    ("db.begin().rollback()", "await (await db.begin()).rollback()"),
+    (
+        "t = {name: session.begin()}\n    made(t)\n    t[name].commit()",
+        "t = {name: await session.begin()}\n    made(t)\n    await t[name].commit()",
+    ),
     ("t = session.begin()\n    t.rollback()", "t = await session.begin()\n    await t.rollback()"),
     ("session.begin_nested()", "await session.begin_nested()"),
     (
@@ -484,19 +491,30 @@ def test_started_transactions(tmp_path: Path, body: str) -> None:
     [
         (
             "c = engine.connect()\n    with c as d:\n        d.scalar(1)",
-            "c = await engine.connect()\n    async with c as d:\n        await d.scalar(1)",
-            ["CV032"],
+            "c = engine.connect()\n    async with c as d:\n        await d.scalar(1)",
+            [],
         ),
         (
             "c = engine.connect()\n    with c:\n        pass\n    with c:\n        pass",
-            "c = await engine.connect()\n    async with c:\n        pass\n    async with c:\n        pass",
-            ["CV032"],
+            "c = engine.connect()\n    async with c:\n        pass\n    async with c:\n        pass",
+            [],
+        ),
+        (
+            "with (c := engine.connect()):\n        c.scalar(1)",
+            "async with (c := engine.connect()):\n        await c.scalar(1)",
+            [],
+        ),
+        # what is open by then cannot be entered
+        (
+            "c = engine.connect()\n    c.scalar(1)\n    with c:\n        pass",
+            "c = await engine.connect()\n    await c.scalar(1)\n    with c:\n        pass",
+            ["CV022"],
         ),
         ("c = engine.connect()\n    c.close()", "c = await engine.connect()\n    await c.close()", []),
     ],
 )
 def test_a_connection_in_a_variable(tmp_path: Path, body: str, expected: str, codes: list[str]) -> None:
-    """It is awaited where it is made, and open then: a ``with`` that enters it later raises, and has an entry."""
+    """What a ``with`` enters later is opened there; any other is awaited where it is made, and is open then."""
     result, entries = converted(tmp_path / "first", body)
     assert result == expected
     assert [code for code, _ in entries] == codes
@@ -561,14 +579,14 @@ def test_a_transaction_that_the_caller_enters(tmp_path: Path, helper: str, enter
 OPENED = "def opened():\n    return engine.connect()\n"
 BEGUN_IN = "def begun(s: Session):\n    t = s.begin()\n    return t\n"
 STARTED_BEFORE = [
-    # ``await`` opens the connection where it is made, and none that is open can be entered
-    ("", "with (c := engine.connect()):\n        print(c)", ["engine.connect()"]),
-    (OPENED, "with opened() as c:\n        c.scalar(1)", ["engine.connect()"]),
+    # a ``with`` opens the connection where that is all that is done with it before
+    ("", "with (c := engine.connect()):\n        print(c)", []),
+    (OPENED, "with opened() as c:\n        c.scalar(1)", []),
     ("", "with engine.connect() as c, c.begin():\n        pass", []),
     # and begins the transaction that a function keeps in a variable
     (BEGUN_IN, "with begun(session):\n        session.flush()", ["s.begin()"]),
     (BEGUN_IN.replace("begin()", "begin_nested()"), "with begun(session):\n        pass", ["s.begin_nested()"]),
-    (BEGUN_IN, "t = begun(session)\n    t.commit()", ["s.begin()"]),
+    (BEGUN_IN, "t = begun(session)\n    t.commit()", []),
 ]
 
 
@@ -619,7 +637,7 @@ UNPACKED = [
     ("for other, tx in [(made(), session.begin()) for _ in name]:\n        other.commit()\n        await tx", 0),
     ("for other, tx in [*[(made(), session.begin())]]:\n        other.commit()\n        await tx", 0),
     # nor does what starts it start this one
-    ("one, two = session.begin(), session.begin_nested()\n    await two", 1),
+    ("one, two = session.begin(), session.begin_nested()\n    await two\n    with one:\n        pass", 1),
     # which part it is may not be known
     ("one, *two = session.begin(), session.begin_nested()\n    await two[0]", 0),
     ("*one, two = made(), session.begin(), session.begin_nested()\n    await two", 0),
@@ -642,7 +660,7 @@ RETURNS = ("CV032", "return s.begin()")
     ("tx", "caller", "entries"),
     [
         ("return s.begin()", "with begun(session):\n        session.flush()", [RETURNS]),
-        ("return s.begin()", "begun(session).rollback()", [RETURNS]),
+        ("return s.begin()", "begun(session).rollback()", []),
         ("return s.begin()", "session.flush()", []),
         ("yield s.begin()", "begun(session)", []),
         ("return s.begin()", "async with begun(session):\n        pass\n    made(begun(session))", []),
@@ -691,32 +709,29 @@ def test_a_transaction_that_ends_without_await(tmp_path: Path, body: str, begins
 
 
 AWAITED_ENDS = [
-    # the analysis awaits what ends it, and then all is right when something started it
-    ("t = await session.begin()\n    t.commit()", None),
-    ("t = session.begin()\n    await t\n    t.commit()", None),
-    ("async with (t := session.begin()):\n        t.rollback()", None),
-    # code out of sight may start it, but what gets a transaction in 1.x does not
-    ("t = session.begin()\n    made(t)\n    t.commit()", "t.commit()"),
-    ("t = session.begin()\n    yield name, t\n    t.rollback()", "t.rollback()"),
-    ("t = session.begin()\n    yield t\n    if t.rollback():\n        pass", "t.rollback()"),
-    ("t = [session.begin()]\n    made(t)\n    t[0].commit()", "t[0].commit()"),
-    ("t = session.begin()\n    made(t)\n    end = t.commit()\n    print(end)", "t.commit()"),
+    # something starts it, and what ends it is awaited as well
+    "t = await session.begin()\n    t.commit()",
+    "t = session.begin()\n    await t\n    t.commit()",
+    "async with (t := session.begin()):\n        t.rollback()",
+    # what gets a transaction in 1.x does not start it, so it is awaited where it is made
+    "t = session.begin()\n    made(t)\n    t.commit()",
+    "t = session.begin()\n    yield name, t\n    t.rollback()",
+    "t = [session.begin()]\n    made(t)\n    t[0].commit()",
 ]
 
 
-@pytest.mark.parametrize(("body", "ends"), AWAITED_ENDS)
-def test_a_transaction_whose_end_the_analysis_awaits(tmp_path: Path, body: str, ends: str | None) -> None:
-    """The entry is about what starts it: what ends it has its ``await``."""
+@pytest.mark.parametrize("body", AWAITED_ENDS)
+def test_a_transaction_whose_end_the_analysis_awaits(tmp_path: Path, body: str) -> None:
+    """There is nothing left to say of it."""
     project = convert_files(tmp_path, {"src/app/m.py": f"{MODULE}{AFTER}{body}\n"})
-    messages = [] if ends is None else [UNSTARTED.format("app.m.h", "session.begin()", "", ends)]
-    assert [entry.message for entry in project.entries] == messages
+    assert project.entries == []
     *_, last = body.split()
-    assert f"await {ends or last}" in project.files["src/app/m.py"]
+    assert f"await {last}" in project.files["src/app/m.py"]
 
 
 def test_a_transaction_that_the_analysis_reports(tmp_path: Path) -> None:
     """Where the analysis says that nothing can await it, or its end, there is no second entry."""
-    cls = "class Unit:\n    def __init__(self, s: Session):\n        s.begin_nested()\n        made(s.begin())\n"
+    cls = "class Unit:\n    def __init__(self, s: Session):\n        s.begin_nested()\n"
     end = "def end(t):\n    t.commit()\n"
     files = {"src/app/m.py": f"{MODULE}{cls}{end}{BEFORE}Unit(session)\n    end(session.begin())\n"}
     files["src/app/m.py"] += "async def g(session: AsyncSession):\n    t = await session.begin()\n    end(t)\n"
@@ -726,7 +741,6 @@ def test_a_transaction_that_the_analysis_reports(tmp_path: Path) -> None:
     assert [(entry.code, entry.message.split("`")[1]) for entry in project.entries] == [
         ("CV030", "app.m.Unit.__init__"),
         ("CV022", "app.m.end"),
-        ("CV032", "app.m.h"),  # which nothing starts
     ]
 
 
@@ -756,18 +770,20 @@ def test_a_transaction_that_other_code_ends(tmp_path: Path, source: str, line: s
     assert entries == ([] if line is None else [("CV032", line)])
 
 
-@pytest.mark.parametrize("fixture", ["t = s.begin_nested()\n    yield t\n    t.rollback()", "yield s.begin_nested()"])
-def test_a_transaction_of_a_fixture(tmp_path: Path, fixture: str) -> None:
-    """The analysis awaits what ends it, in the fixture or the test, and nothing starts it before."""
-    conftest = (
-        "import pytest\nfrom sqlalchemy.ext.asyncio import AsyncSession\n"
-        f"@pytest.fixture\ndef tx(s: AsyncSession):\n    {fixture}\n"
+def test_a_transaction_of_a_fixture(tmp_path: Path) -> None:
+    """A fixture that ends it begins it with ``await``; one that only yields it leaves it to the test, which has to."""
+    header = "import pytest\nfrom sqlalchemy.ext.asyncio import AsyncSession\n@pytest.fixture\n"
+    fixture = f"{header}def tx(s: AsyncSession):\n    t = s.begin_nested()\n    yield t\n    t.rollback()\n"
+    files = {"tests/conftest.py": fixture, "tests/test_it.py": "def test_it(tx):\n    assert tx\n"}
+    project = convert_files(tmp_path / "ended", files)
+    expected = "    t = await s.begin_nested()\n    yield t\n    await t.rollback()\n"
+    assert (project.files["tests/conftest.py"].endswith(expected), project.entries) == (True, [])
+    files["tests/conftest.py"] = f"{header}def tx(s: AsyncSession):\n    yield s.begin_nested()\n"
+    files["tests/test_it.py"] += "    tx.rollback()\n"
+    project = convert_files(tmp_path / "yielded", files)
+    message = UNSTARTED.format(
+        "tests.conftest.tx", "s.begin_nested()", "`tests.test_it.test_it` calls ", "tx.rollback()"
     )
-    ends = "" if "rollback" in fixture else "    tx.rollback()\n"
-    test = f"def test_it(tx):\n    assert tx\n{ends}"
-    project = convert_files(tmp_path, {"tests/conftest.py": conftest, "tests/test_it.py": test})
-    caller, ended = ("`tests.test_it.test_it` calls ", "tx.rollback()") if ends else ("", "t.rollback()")
-    message = UNSTARTED.format("tests.conftest.tx", "s.begin_nested()", caller, ended)
     assert [(entry.code, entry.message) for entry in project.entries] == [("CV032", message)]
 
 
@@ -830,7 +846,7 @@ ATTRIBUTES = [
     (KEEPER.format("A", "self.all['x'] = self.s.begin()\n        await self.all['x']"), 0),
     (KEEPER.format("A", "A.tx = self.s.begin()\n        await self.tx"), 0),
     # another class, also one with the same base, or another variable
-    (ENTERS_ONE + KEEPER.format("B", f"{HELD}\n        await self.tx.commit()"), 1),
+    (ENTERS_ONE + KEEPER.format("B", f"{HELD}\n        with self.tx:\n            pass"), 1),
     (KEEPER.format("A", HELD) + "class B:\n    async def end(self):\n        await self.tx\n", 1),
     (SIBLINGS, 1),
     (KEEPER.format("A", "other.tx = self.s.begin()\n        await self.tx"), 1),
@@ -848,14 +864,14 @@ def test_transactions_in_attributes_and_items(tmp_path: Path, source: str, count
 
 
 COROUTINE = [
-    # what ``await`` gives here is the transaction, which nothing starts
+    # what ``await`` gives here is the transaction: the function begins it when its callers use it as begun
     ("s.flush()\n    return s.begin()", "with begun(session):\n        pass", 1),
-    ("s.flush()\n    return s.begin()", "t = begun(session)\n    t.rollback()", 1),
-    ("s.flush()\n    return s.begin()", "async with begun(session):\n        pass", 1),
-    ("s.flush()\n    return s.begin()", "t = await begun(session)\n    await t.commit()", 1),
+    ("s.flush()\n    return s.begin()", "t = begun(session)\n    t.rollback()", 0),
+    ("s.flush()\n    return s.begin()", "async with begun(session):\n        pass", 0),
+    ("s.flush()\n    return s.begin()", "t = await begun(session)\n    await t.commit()", 0),
     ("await s.flush()\n    return s.begin()", "with await begun(session):\n        pass", 1),
     ("await s.flush()\n    return s.begin()", "async with begun(session):\n        pass", 1),
-    ("await s.flush()\n    return s.begin()", "t = await begun(session)\n    await t.commit()", 1),
+    ("await s.flush()\n    return s.begin()", "t = await begun(session)\n    await t.commit()", 0),
     ("await s.flush()\n    return s.begin()", "async with await begun(session):\n        pass", 0),
     ("await s.flush()\n    return s.begin()", "t = await begun(session)\n    await t", 0),
     ("s.flush()\n    return s.begin()", "t = begun(session)\n    async with t:\n        pass", 0),
@@ -1396,10 +1412,6 @@ STARTS = (
     "from `{}`, and enter the transaction with `async with`"
 )
 BEGUN = "def begun(s: AsyncSession):\n    {}\n"
-MANAGER = (
-    "class Unit:\n    def __init__(self, s: AsyncSession):\n        self.s = s\n    def __enter__(self):\n"
-    "        self.tx = self.s.begin()\n        return self.tx\n    def __exit__(self, *_):\n        self.tx.commit()\n"
-)
 CALLED = "with begun(session):\n        print()"
 ADVICE = [
     ("", "event.listen(session, 'after_transaction_end', x)", KEEPS.format("`session.sync_session`")),
@@ -1412,7 +1424,7 @@ ADVICE = [
     ("", "event.listen(db, 'after_commit', x)", CALLS.format("db.sync_session")),
     ("", "event.remove(db, 'after_commit', x)", DROPS.format("db.sync_session")),
     ("", "with closing(engine.connect()) as c:\n        print(c)", OPENS),
-    ("", "c = engine.connect()\n    with c:\n        print(c)", OPENS),
+    ("", "with ExitStack() as stack:\n        stack.enter_context(engine.connect())", OPENS),
     ("", "with closing(session) as s:\n        print(s)", "enter `session` itself with `async with`, which closes it"),
     ("", "ctx.tx = session.connection().begin()", BEGINS.format("(await session.connection()).begin()")),
     ("", "session.connection().detach()", SYNC.format("(await session.connection())", "detach")),
@@ -1427,8 +1439,14 @@ ADVICE = [
     (BEGUN.format("return (1, s.begin())"), "with begun(session)[1]:\n        print()", RESULT),
     (BEGUN.format("return s.begin()"), "begun(session).__enter__()", RESULT),
     # what ends it by hand is awaited, and what does not start it, starts it
-    (BEGUN.format("return s.begin()"), "begun(session).rollback()", START_RESULT.format("rollback")),
-    (BEGUN.format("t = s.begin()\n    t.commit()\n    return t"), "print()", BEGINS.format("s.begin()")),
+    (
+        (
+            f"from fastapi import Depends\n{BEGUN.format('return s.begin()')}"
+            "async def ends(t=Depends(begun)):\n    t.commit()\n"
+        ),
+        "print()",
+        START_RESULT.format("commit"),
+    ),
     ("", "ctx.t = await session.begin()\n    ctx.t.commit()", AWAITS.format("ctx.t.commit()")),
     (BEGUN_IN, CALLED, RESULT),
     ("", "t = await session.begin()\n    with t:\n        print()", STARTS.format("session.begin()")),
@@ -1440,7 +1458,6 @@ ADVICE = [
         "ctx.t = await session.begin()\n    end(ctx)",
         f"in an `async def`, {AWAITS.format('c.t.commit()')}",
     ),
-    (MANAGER, "print()", f"in an `async def`, {BEGINS.format('self.s.begin()')}"),
 ]
 
 
@@ -1461,7 +1478,7 @@ def test_advice_for_code_that_nothing_runs(tmp_path: Path) -> None:
 
 def test_advice_for_code_that_awaits_already(tmp_path: Path) -> None:
     """A call that is awaited has its parentheses and no second ``await``, and an ``async def`` needs no other one."""
-    source = f"{MODULE}{AFTER}session.begin().commit()\n"
+    source = f"{MODULE}{AFTER}ctx.tx = session.begin()\n"
     [entry] = convert_files(tmp_path, {"src/app/m.py": source}).entries
     assert entry.message.endswith("an async context manager, and does not enter it with `async with`")
     assert entry.fix == BEGINS.format("session.begin()")

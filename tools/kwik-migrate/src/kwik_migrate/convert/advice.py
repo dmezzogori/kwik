@@ -138,7 +138,8 @@ class Advice:
         if item.reason == findings.SHARED or item.fix == findings.OWN_SYNC:
             return findings.OWN_SYNC
         if item.reason in OF_GIVEN and item.reason != own:
-            return OF_GIVEN[item.reason]
+            can_await = self._analysis.can_await(self._symbols.functions.get(item.holder))
+            return OF_GIVEN[item.reason] + ("" if can_await else IN_COROUTINE)
         is_lambda = item.reason == findings.PLACES["lambda"] and item.fix != findings.AFTER_YIELD
         if is_lambda and item.within in self._lambda_at:
             return self._of_lambda(self._lambda_at[item.within])

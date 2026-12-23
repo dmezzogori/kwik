@@ -240,6 +240,96 @@ def test_a_wrapper_that_starts_a_task(tmp_path: Path) -> None:
         assert blocked(source_analysis(tmp_path, source)) == left
 
 
+THREADED = (
+    "import inspect\nfrom asgiref.sync import sync_to_async\n"
+    "def deco(fn):\n    async def inner(*args):\n        {}\n    return inner\n"
+)
+SAVE = (
+    "@deco\ndef save(s: Session):\n    s.commit()\n@router.get('/')\nasync def route(s: Session):\n    await save(s)\n"
+)
+IN_THREADS = [
+    "asyncio.to_thread(fn, *args)",
+    "anyio.to_thread.run_sync(partial(fn, *args))",
+    "asyncio.get_running_loop().run_in_executor(None, fn, *args)",
+    "sync_to_async(fn)(*args)",
+    "sync_to_async(partial(fn, *args), thread_sensitive=False)()",
+]
+
+
+@pytest.mark.parametrize("call", IN_THREADS)
+def test_an_async_wrapper_that_calls_the_function_in_a_thread(tmp_path: Path, call: str) -> None:
+    """Nothing awaits the coroutine that the thread gives back, so nothing is saved: the wrapper has one entry."""
+    a = source_analysis(tmp_path, THREADED.format(f"return await {call}") + SAVE)
+    assert (names(a), awaited(a), blocked(a)) == ({"save"}, ["s.commit()"], [(call, "CV022")])
+    [entry] = a.entries
+    assert "`app.m.deco.<locals>.inner` uses `app.m.save` without awaiting: it runs it in a thread" in entry.message
+    assert "`inspect.iscoroutinefunction`" in (entry.fix or "")
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "n = await save(s)",
+        "await asyncio.gather(save(s), save(s))",
+        "jobs = [save(s)]\n    await asyncio.gather(*jobs)",
+    ],
+)
+def test_a_call_that_gave_the_coroutine_of_a_wrapper(tmp_path: Path, use: str) -> None:
+    """It is awaited or run as before, whatever the function returns."""
+    save = SAVE.replace("s.commit()\n", "s.commit()\n    return 1\n").replace("await save(s)", use)
+    a = source_analysis(tmp_path, THREADED.format(f"return await {IN_THREADS[0]}") + save)
+    assert (awaited(a), blocked(a)) == (["s.commit()"], [(IN_THREADS[0], "CV022")])
+
+
+COMMAND = "def command(fn):\n    def inner(*args):\n        return asyncio.run(fn(*args))\n    return inner\n"
+ASKS_FIRST = COMMAND.replace(
+    "        return", "        if not asyncio.iscoroutinefunction(fn):\n            return fn(*args)\n        return"
+)
+SEED = "@command\nasync def seed(n=1):\n    return await made(n)\n"
+STARTS_LOOP = [("asyncio.run(fn(*args))", "CV030")]
+CALLS_SEED = f"{COMMAND}{SEED}{{}}\ndef call(s: Session):\n    s.flush()\n    return seed(1)\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "left"),
+    [
+        (f"{COMMAND}{SEED}", []),
+        (f"{COMMAND}{SEED}{SEED.replace('seed', 'more')}seed(2)\n", []),
+        (f"{COMMAND.replace('fn(*args)', 'fn(*args), debug=True')}{SEED}", []),
+        (CALLS_SEED.format(""), []),
+        # it has another way for the functions that stay sync
+        (f"{ASKS_FIRST}{SEED}@command\ndef load():\n    return 1\n", []),
+        # once this one is a coroutine, an event loop runs already where the wrapper starts another one
+        (CALLS_SEED.format("@router.get('/')"), STARTS_LOOP),
+        (f"{COMMAND}{SEED}async def main():\n    return seed(1)\n", STARTS_LOOP),
+        # nothing says who calls it from a table, or what a function of the project does with it
+        (f"{COMMAND}{SEED}JOBS = {{'a': seed}}\n{ROUTE}session.flush()\n    JOBS['a'](1)\n", STARTS_LOOP),
+        (f"{COMMAND}{SEED}def call(fn):\n    fn(1)\n{ROUTE}session.flush()\n    call(seed)\n", STARTS_LOOP),
+    ],
+)
+def test_a_wrapper_that_runs_coroutine_functions(tmp_path: Path, source: str, left: list[tuple[str, str]]) -> None:
+    """As that of a command: what is under it was a coroutine function before, and sync code calls the wrapper."""
+    assert blocked(source_analysis(tmp_path, source)) == left
+
+
+@pytest.mark.parametrize("deco", ["def deco(fn):\n    return sync_to_async(fn)\n", "deco = sync_to_async\n"])
+def test_a_decorator_of_a_library_that_uses_a_thread(tmp_path: Path, deco: str) -> None:
+    """It refuses a coroutine function where it is used, before anything of it runs."""
+    assert codes(source_analysis(tmp_path, f"from asgiref.sync import sync_to_async\n{deco}{SAVE}")) == []
+
+
+def test_an_async_wrapper_that_does_what_that_entry_says(tmp_path: Path) -> None:
+    """The thread is for the functions that stay sync, and it is right for one that does."""
+    body = (
+        f"if inspect.iscoroutinefunction(fn):\n            return await fn(*args)\n        return await {IN_THREADS[0]}"
+    )
+    a = source_analysis(tmp_path / "both", THREADED.format(body) + SAVE)
+    assert (names(a), a.blocked) == ({"save"}, ())
+    idle = SAVE.replace("s.commit()", "return made(1)")
+    a = source_analysis(tmp_path / "idle", THREADED.format(f"return await {IN_THREADS[0]}") + idle)
+    assert (names(a), a.blocked) == (set(), ())
+
+
 def test_a_decorator_written_in_the_class_that_uses_it(tmp_path: Path) -> None:
     """Without an object before its name it has no ``self``."""
     source = (

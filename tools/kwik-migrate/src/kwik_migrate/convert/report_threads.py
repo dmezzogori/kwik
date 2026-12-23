@@ -43,7 +43,6 @@ from libcst.metadata import ParentNodeProvider
 from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.findings import MANY, listed
-from kwik_migrate.convert.flow import PLAIN_ENTER
 from kwik_migrate.convert.inference import argument, without_subscript
 from kwik_migrate.convert.scopes import Assigned, Imported
 from kwik_migrate.convert.symbols import FunctionInfo
@@ -327,7 +326,7 @@ class _Locks:
         found: dict[str, list[Site[libcst.BaseExpression]]] = {}
         for site in filter(self._counts, self._code.entered):
             cls = self._symbols.type_of(site.node, site.scope)
-            entries = [self._symbols.find_method(cls, PLAIN_ENTER)] if cls is not None else []
+            entries = [self._symbols.find_method(cls, names.PLAIN_ENTER)] if cls is not None else []
             if isinstance(site.node, libcst.Call):
                 entries += [info.name for info in self._symbols.functions_behind(site.node.func, site.scope)]
             for name in filter(None, entries):
@@ -371,7 +370,7 @@ class _Locks:
             limit = argument(one.site.node, 1, "timeout")
             seconds = None if limit is None else code_of(limit)
             fix += (ACQUIRE_ASYNC if seconds in FOREVER else ACQUIRE_IN_TIME).format(code_of(one.node), seconds)
-        managers = [name for name in plain if self._is_manager(name) or name.endswith(f".{PLAIN_ENTER}")]
+        managers = [name for name in plain if self._is_manager(name) or name.endswith(f".{names.PLAIN_ENTER}")]
         functions = [f"`{name}`" for name in plain if name not in managers]
         fix += "".join((MAKE_MANAGER if self._is_manager(name) else MAKE_ENTER).format(name) for name in managers)
         if functions:

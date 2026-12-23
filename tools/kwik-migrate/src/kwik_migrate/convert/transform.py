@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import libcst
 
+from kwik_migrate.convert.brackets import CLOSE, OPEN, primary
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.import_edits import ImportEdits
 from kwik_migrate.convert.uses import CallSite
@@ -45,11 +46,8 @@ OPERATORS = (
     libcst.Subscript,
 )
 """What needs parentheses around an ``await`` that is a part of it: what is between brackets has a node of its own."""
-PRIMARIES = (libcst.Name, libcst.Attribute, libcst.Call, libcst.Subscript)
-"""What ``await`` can stand before without parentheses."""
 ONE_FOR_ONE = (libcst.Arg, libcst.WithItem)
 """What the core pairs with the original by its position: no hook removes one, or puts several in its place."""
-OPEN, CLOSE = libcst.LeftParen(), libcst.RightParen()
 
 
 @dataclass(frozen=True)
@@ -140,9 +138,7 @@ class ModuleContext:
         """
         if isinstance(updated, libcst.Await) and value is None:
             return updated
-        value = updated.with_changes(lpar=[], rpar=[]) if value is None else value
-        if not isinstance(value, PRIMARIES) and not value.lpar:
-            value = value.with_changes(lpar=[OPEN], rpar=[CLOSE])
+        value = updated.with_changes(lpar=[], rpar=[]) if value is None else primary(value)
         if isinstance(updated, libcst.Await):
             return updated.with_changes(expression=value)
         lpar, rpar = updated.lpar, updated.rpar

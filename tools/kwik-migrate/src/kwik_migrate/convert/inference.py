@@ -25,6 +25,7 @@ import libcst
 import libcst.matchers as m
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.arguments import argument, call_in_thread
 from kwik_migrate.convert.imports import CONFTEST, is_test_module
 from kwik_migrate.convert.libraries import names_given_by
 from kwik_migrate.convert.scopes import (
@@ -107,6 +108,8 @@ CONTAINER_TYPES = MAPPING_TYPES | {
     *("mutableset", "iterable", "iterator", "valuesview"),
 }
 """The last part, in lower case, of the names of the generic types whose arguments are those of their items."""
+MAKERS = frozenset({names.SESSIONMAKER, names.ASYNC_SESSIONMAKER})
+"""The classes whose objects make sessions when they are called."""
 FIRST_ITEM = frozenset({"builtins.next", "builtins.anext"})
 
 PLUGIN = 3
@@ -232,16 +235,6 @@ def _strings(node: libcst.BaseExpression | None) -> list[str] | None:
     return None if None in texts else [text for text in texts if text is not None]
 
 
-def argument(call: libcst.Call, position: int | None, *keywords: str) -> libcst.BaseExpression | None:
-    """Return the argument of a call at ``position`` or with one of ``keywords``, if it is certain which one it is."""
-    for index, arg in enumerate(call.args):
-        if arg.star == "*":
-            position = None  # what follows may be anywhere
-        elif not arg.star and (index == position if arg.keyword is None else arg.keyword.value in keywords):
-            return arg.value
-    return None
-
-
 def is_container(name: str) -> bool:
     """Tell whether a generic type, by its name, is one whose arguments are those of its items."""
     return name.partition(".")[0] in CONTAINER_MODULES and name.rpartition(".")[2].lower() in CONTAINER_TYPES
@@ -358,6 +351,7 @@ class Inference:
                 self._manifest_modules.setdefault(module, set()).add(name)
 
         self._collected = collected
+        self._threaded: dict[tuple[libcst.Call, Scope], libcst.Call | None] = {}
         self._level = EVERYTHING
         self._solvers = {level: Solver(NOTHING, join) for level in (NAMES, TYPES, EVERYTHING)}
         self._definitions = {level: Solver(NOTHING, join) for level in (NAMES, TYPES, EVERYTHING)}
@@ -1349,6 +1343,11 @@ class Inference:
 
     def _value_type(self, expression: libcst.BaseExpression, scope: Scope) -> str | None:  # noqa: PLR0911
         match expression:
+            case libcst.Await(expression=libcst.Call() as call) if (run := self.run_in_thread(call, scope)) is not None:
+                func = libcst.ensure_type(run.func, libcst.BaseExpression)
+                found = self._type(run, scope)
+                is_method = found is None and isinstance(func, libcst.Attribute)
+                return self._method_result(func, scope, names.AWAITED_RESULTS) if is_method else found
             case libcst.Await(expression=libcst.Call(func=func)):
                 found = self._called(func, scope, is_async=True)
                 if found is None and isinstance(func, libcst.Attribute):
@@ -1371,6 +1370,21 @@ class Inference:
                 return join([self._type(left, scope), self._type(right, scope)])
             case _:
                 return None
+
+    def run_in_thread(self, call: libcst.Call, scope: Scope) -> libcst.Call | None:
+        """
+        Return the call that a thread makes, when what it gives is what an ``await`` of ``call`` gives.
+
+        That of a factory of sessions is left out: the conversion rewrites a factory only where it is called.
+        """
+        key = (call, scope)
+        if key not in self._threaded:
+            self._threaded[key] = call_in_thread(call, lambda node: self._path(node, scope))
+        run = self._threaded[key]
+        if run is None:
+            return None
+        is_factory = self._path(run.func, scope) in names.FACTORY_RESULTS or self._type(run.func, scope) in MAKERS
+        return None if is_factory else run
 
     def _attribute(self, expression: libcst.Attribute, scope: Scope) -> str | None:
         name = expression.attr.value
@@ -1481,11 +1495,8 @@ class Inference:
             if cls is not None and self._is_class(cls):
                 return cls
         if isinstance(call.func, libcst.Attribute):
-            raw = self.raw_functions.get(scope)
-            # A plain function on an async session was written for a sync one, and takes what a coroutine gives for it.
-            is_plain = raw is not None and raw.node.asynchronous is None
-            results = names.METHOD_RESULTS | (names.AWAITED_RESULTS if is_plain else {})
-            result = self._method_result(call.func, scope, results)
+            # Code that calls a method of what a coroutine gives, without an ``await``, was written for a sync session.
+            result = self._method_result(call.func, scope, names.METHOD_RESULTS | names.AWAITED_RESULTS)
             if result is not None:
                 return result
         return self._session_from(self._type(call.func, scope))

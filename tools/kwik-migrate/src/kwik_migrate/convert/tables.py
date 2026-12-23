@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
     from collections.abc import Set as AbstractSet
 
-    from kwik_migrate.convert.calls import CallGraph
+    from kwik_migrate.convert.calls import CallGraph, ValueReference
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import SymbolIndex
@@ -109,9 +109,10 @@ class Tables:
         symbols: SymbolIndex,
         graph: CallGraph,
         handled_by: Callable[[libcst.Call, libcst.BaseExpression, Scope], str | None],
+        others: Sequence[ValueReference] = (),
     ) -> None:
         """
-        Read the code of ``graph``.
+        Read the code of ``graph``; ``others`` name functions that are not of the project.
 
         ``handled_by`` tells what a function of the project does with one that a call gives it: whether it awaits it, or
         only looks at it.
@@ -123,7 +124,8 @@ class Tables:
         self._awaited: dict[libcst.BaseExpression, Gone] = {}
         """Where a function of the project gets one from a table and awaits it, by the name that puts it there."""
         self._solver: Solver[Things] = Solver(NOTHING, _all)
-        self._named = {reference.node: reference.module for reference in graph.references}
+        references = (*graph.references, *others)
+        self._named = {reference.node: reference.module for reference in references}
         self._put: dict[object, list[Assigned]] = {}
         """What code puts in the table that a variable or attribute is, each time as a table with that alone."""
         self._filling: set[libcst.Call] = set()
@@ -139,7 +141,7 @@ class Tables:
         self._read_filled()
         self._callers = graph.callers
         self._packages = {name.partition(".")[0] for name in symbols.module_scopes}
-        for reference in graph.references:
+        for reference in references:
             scope = symbols.scope_named(reference.holder, reference.module)
             if found := self._attributes_with(reference.node, reference.call, scope):
                 self._under[reference.node] = found

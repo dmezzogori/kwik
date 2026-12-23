@@ -1096,9 +1096,7 @@ def test_session_beside_a_thread(tmp_path: Path) -> None:
     """A session given to the call itself stays too; one that a function makes for itself goes with it."""
     source = "def go():\n    s = Session(eng)\n    s.add(1)\n    time.sleep(1)\nasync def a():\n    go()\n"
     source += "async def b(s: Session):\n    requests.post(1, s)\n    requests.get(1)\n"
-    source += (
-        "def run():\n    time.sleep(1)\n    x.run_until_complete(use(None))\nasync def use(s: Session):\n    pass\n"
-    )
+    source += "def run():\n    time.sleep(1)\n    x.create_task(use(None))\nasync def use(s: Session):\n    pass\n"
     source += "async def c():\n    run()\n"
     own, given, after, loop = entries_of(tmp_path, source)
     assert (after.fix or "").startswith("`await run_blocking(requests.get, ...)`")

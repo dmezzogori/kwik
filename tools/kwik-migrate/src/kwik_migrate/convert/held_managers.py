@@ -2,7 +2,7 @@
 The async context managers that no ``with`` enters where they are made, as in ``transaction = session.begin()``.
 
 The special rewrites report one that nothing starts, and one that is ended without ``await``. Their entry says what to
-do with the calls that end it as well, so the reports leave these out.
+do with the calls that end it as well, so the reports leave these out. What becomes of one is what ``held`` says.
 """
 
 from __future__ import annotations
@@ -26,8 +26,12 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.sites import Site
 
-Maker = Literal["factory", "engine", "connection", "session", "scope"]
-"""What makes a context manager: a method of a session factory or of one of the others, or a ``scope`` of kwik."""
+Maker = Literal["factory", "engine", "connection", "session", "scope", "open"]
+"""
+What makes a context manager: a method of a session factory or of one of the others, or a ``scope`` of kwik.
+
+``open`` is a connection that has to stay unopened, since only what does the same as ``with`` gets it.
+"""
 
 MAKERS: dict[str, Maker] = {"AsyncEngine": "engine", "AsyncConnection": "connection", "AsyncSession": "session"}
 CALLED = ENDS.union(*names.TRANSACTION_METHODS.values())
@@ -41,6 +45,8 @@ class HeldManagers:
         """Read the calls of the project."""
         self._analysis, self._transactions = analysis, analysis.transactions
         self._symbols, self._code = analysis.facts.symbols, analysis.facts.graph.code
+        self._sites = {site.node: site for site in self._code.calls}
+        self._left: dict[libcst.CSTNode, bool] = {}
 
     @cached_property
     def makers(self) -> Mapping[libcst.Call, Maker]:
@@ -69,14 +75,40 @@ class HeldManagers:
         if found is None or found.owner is None:
             return None
         known = method_of(found.owner, found.target, self._symbols.manifest)
+        if known is not None and known.awaitable and analysis.facts.uses.managers.get(call) == "kept":
+            return "open"
         is_manager = known is not None and known.context_manager and not known.awaitable
         return MAKERS.get(found.owner) if is_manager else None
 
     @cached_property
     def reported(self) -> frozenset[libcst.CSTNode]:
         """Those of these calls that have an entry: nothing starts what they give, or something ends it in vain."""
-        found = self._transactions
-        return frozenset(call for call in self.makers if found.is_left(call) or found.ends_in_vain(call))
+        ends_in_vain = self._transactions.ends_in_vain
+        return frozenset(call for call in self.makers if self.is_left(call) or ends_in_vain(call))
+
+    def is_left(self, call: libcst.CSTNode) -> bool:
+        """
+        Tell whether nothing in sight starts what a call gives, or a plain ``with`` enters it.
+
+        What becomes of it says so (``Uses.managers``). Only of one that goes out of sight it is read back from there
+        whether other code may start it (``flow``), since that follows dependencies, fixtures and generators too.
+        """
+        if call not in self._left:
+            self._left[call] = self._is_left(self._sites[call])
+        return self._left[call]
+
+    def _is_left(self, site: Site[libcst.Call]) -> bool:
+        match self._analysis.facts.uses.manager_of(site):
+            case "started" | "called":
+                return False
+            case "used":  # the conversion begins it, or nothing can
+                return site.node not in self._code.awaited and not self._analysis.awaits(site)
+            case "kept":  # what a function returns, its callers may start
+                fates = self._analysis.facts.uses.held.fates(site, is_manager=True)
+                return any(isinstance(fate.node, libcst.Call) for fate in fates if fate.kind == "entered")
+            case "lost":
+                return self._transactions.is_left(site.node)
+        return True
 
     def is_end_of_reported(self, site: Site[libcst.Call]) -> bool:
         """Tell whether a call is one of a transaction that has an entry, or may be."""

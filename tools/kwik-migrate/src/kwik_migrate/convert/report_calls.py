@@ -27,8 +27,9 @@ to be another one that has the method, or when everything that gets the coroutin
 
 A function that is given to a thread, an executor, ``partial``, ``map`` or ``sorted`` is called too, and so is
 ``getattr(x, "load")(1)``. The analysis follows neither, except for the functions of the project that are known, and for
-the methods of a session or of kwik that a thread or an executor gets. Of any other method of these two, the entry says
-what the object is.
+the methods of kwik or of a known session that are named. That a thread gets a coroutine function has an entry here all
+the same, unless several of them use one session. The result of a function whose wrapper runs its coroutine in an event
+loop, as that of a command does, is none.
 
 The first two do not report an object that is known: a module, an object of a library, or one of a class of Python or
 of the project that has the method, also through variables, attributes, items, loops, ``with``, the values that the
@@ -42,7 +43,8 @@ the analysis reports the place where it is given or named, and so is one that a 
 only a call that the entry of that place does not name has its own.
 
 **CV030** and **CV034** are the places that ``Analysis.blocked`` has for them: this module only says what to do. All
-that one lambda or generator expression uses is one entry.
+that one lambda or generator expression uses is one entry. So is what the threads of one statement do with a session at
+the same time, and what a class does where a plain ``with`` enters and leaves it.
 
 None of these three codes is for what an entry of the special rewrites covers: a call that ends a transaction which
 nothing starts, or which was started and is ended without ``await`` (``CV032``); one that makes a sync session in async
@@ -122,6 +124,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 import libcst
+from libcst.metadata import ParentNodeProvider
 
 from kwik_migrate.convert import contexts, findings, names
 from kwik_migrate.convert.advice import Advice, shown
@@ -277,10 +280,26 @@ class _Report:
             if item.code in {"CV030", "CV034"} and item.cause is None and not is_told:
                 # A lambda or generator expression has to become another one, whatever it uses. So has a function that
                 # runs in a thread.
-                place = item.within or (item.holder if self._is_in_thread(item) else (item.site, item.target))
-                found.setdefault((item.code, place), []).append(item)
+                key: object = item.within or (item.holder if self._is_in_thread(item) else (item.site, item.target))
+                if item.reason == findings.AT_THE_SAME_TIME:
+                    key = self._statement_at(item.site) or key
+                elif item.reason == contexts.SPECIAL_METHOD and item.holder.endswith(names.PLAIN_WITH):
+                    key = item.holder.rpartition(".")[0]  # the class has to be another context manager
+                found.setdefault((item.code, key), []).append(item)
         for (code, _), items in found.items():
             yield self._context(items) if code == "CV030" else self._generator(items, readers)
+
+    @cached_property
+    def _calls_by_place(self) -> dict[CallSite, libcst.Call]:
+        return {self._unresolved.place_of(site): site.node for site in self._code.calls}
+
+    def _statement_at(self, place: CallSite) -> libcst.CSTNode | None:
+        """Return the statement with a call: the threads that it starts together have one entry."""
+        node: libcst.CSTNode | None = self._calls_by_place.get(place)
+        parents = self._symbols.index.modules[place.module].wrapper.resolve(ParentNodeProvider)
+        while node is not None and not isinstance(node, libcst.BaseSmallStatement | libcst.BaseStatement):
+            node = parents.get(node)
+        return node
 
     def _is_in_thread(self, item: Blocked) -> bool:
         return item.holder in self._analysis.reach.in_threads and item.reason != findings.NEEDS_SYNC
@@ -329,6 +348,12 @@ class _Report:
             message = IN_THREAD.format(holder, _all_of(items))
         elif reason in findings.PLACES.values():
             message = f"`{holder}` uses {_all_of(items)} {reason}"
+        elif reason == findings.AT_THE_SAME_TIME:
+            is_one = len({one.target for one in items}) == 1
+            message = f"`{holder}` uses {_all_of(items)}: {reason if is_one else findings.ALL_AT_THE_SAME_TIME}"
+        elif reason == own == contexts.SPECIAL_METHOD and holder.endswith(names.PLAIN_WITH):
+            owner = holder.rpartition(".")[0]
+            message = f"`{owner}` uses {_all_of(items)} where a plain `with` enters or leaves it, which cannot await"
         elif reason == own:
             article = "an" if reason[0] in "aeiou" else "a"
             message = f"`{holder}` uses `{target}` and cannot await it: it is {article} {reason}"

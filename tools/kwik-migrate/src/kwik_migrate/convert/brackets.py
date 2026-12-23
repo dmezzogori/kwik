@@ -1,5 +1,5 @@
 """
-Lists between brackets: the names of an import, the arguments of a type, the items of a ``with``.
+Lists between brackets: the names of an import, the arguments of a type, the items of a ``with``; and parentheses.
 
 An item is one with the comments about it: those on the lines above it, and the one at the end of its line. LibCST
 keeps them in the white space after the comma before it, together with the layout of the list.
@@ -18,6 +18,14 @@ if TYPE_CHECKING:
     Space = libcst.BaseParenthesizableWhitespace
 
 NO_SPACE = libcst.SimpleWhitespace("")
+PRIMARIES = (libcst.Name, libcst.Attribute, libcst.Call, libcst.Subscript)
+"""What can be called, or stand after ``await`` or before a dot, without parentheses."""
+OPEN, CLOSE = libcst.LeftParen(), libcst.RightParen()
+
+
+def primary(node: libcst.BaseExpression) -> libcst.BaseExpression:
+    """Return an expression with parentheses around it when it needs them to be called, awaited or read from."""
+    return node if isinstance(node, PRIMARIES) or node.lpar else node.with_changes(lpar=[OPEN], rpar=[CLOSE])
 
 
 @dataclass(frozen=True)

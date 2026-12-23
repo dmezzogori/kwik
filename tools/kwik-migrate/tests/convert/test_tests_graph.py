@@ -1911,7 +1911,7 @@ def test_a_call_graph_with_more_calls(tmp_path: Path) -> None:
                 "    made(partial(crud_users.get, entity_id=2))\n    return 1\n"
             ),
             "def test_a(one): ...\n",
-            ["CV030", "CV010"],
+            ["CV030", "CV011"],
         ),
         # The place has an entry for another coroutine.
         (

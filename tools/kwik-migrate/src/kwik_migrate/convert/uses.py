@@ -15,14 +15,16 @@ from dataclasses import astuple, dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 import libcst
+import libcst.matchers as m
 
-from kwik_migrate.convert import names
-from kwik_migrate.convert.calls import CallEdge
+from kwik_migrate.convert import arguments, names
+from kwik_migrate.convert.arguments import argument
+from kwik_migrate.convert.calls import CallEdge, reference_to
 from kwik_migrate.convert.decorators import Decorators
 from kwik_migrate.convert.families import is_store_session
-from kwik_migrate.convert.flow import STARTS
-from kwik_migrate.convert.held import Held, coroutines_in
-from kwik_migrate.convert.inference import argument, without_subscript
+from kwik_migrate.convert.held import Held
+from kwik_migrate.convert.inference import without_subscript
+from kwik_migrate.convert.loops import CALL_FUNCTIONS, FOR_THE_LOOP, started_loop
 from kwik_migrate.convert.resolve import (
     CONVERTED_OWNERS,
     OWNERS,
@@ -44,8 +46,10 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.calls import CallGraph, ValueReference
+    from kwik_migrate.convert.held import Manager
     from kwik_migrate.convert.scopes import Binding, Scope
     from kwik_migrate.convert.sites import Code
+    from kwik_migrate.convert.sites import Use as ValueUse
     from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
     from kwik_migrate.convert.values import Value
 
@@ -64,6 +68,8 @@ KINDS_OF_PARTS: dict[State, Literal["sync", "async", "either"]] = {
     State.ASYNC: "async",
     State.DOUBT: "either",
 }
+ENGINE_CONNECT = ("AsyncEngine", "connect")
+"""The class and the name of the method that opens a connection, which ``with`` closes; a session keeps its own."""
 AWAITED_LATER = "await"
 """Stands for what runs a coroutine that a variable holds, when that is an ``await`` of the variable."""
 SYNC_SESSION_CONTEXTS = frozenset(name for name, cls in names.SESSION_CONTEXTS.items() if cls == names.SESSION)
@@ -93,7 +99,7 @@ class Use:
 
     A call of a function of the ``project`` gives a coroutine when that function is converted, one of a coroutine of
     ``kwik`` always. One of a ``session`` does when its session is async: each factory in ``needs`` is then rewritten.
-    ``passes`` has the factories of the sessions that are given to a coroutine. A ``loop`` is a call of ``asyncio.run``,
+    ``passes`` has the factories of the sessions that are given to a coroutine. A ``loop`` is a call as ``asyncio.run``,
     which fails where an event loop runs already, and has to be an ``await`` there. A ``consumer`` needs a sync engine,
     connection or session: the use fails when the one it is given is async. So does a ``maker``, which makes a sync
     session, or a factory of them, of whatever it is given. What is ``started`` is a connection that ``with`` enters
@@ -129,6 +135,9 @@ class Use:
     """What to write instead, when it is made of the code itself."""
     is_offload: bool = False
     """The call runs a coroutine of ``kwik``, or of a ``session``, in a thread: it is replaced, not awaited."""
+
+    is_called: bool = False
+    """An ``await`` of the calls of its function starts it, unless that function becomes a coroutine."""
 
     @property
     def holder(self) -> str:
@@ -212,12 +221,37 @@ class Uses:
     decorators: Decorators
     held: Held = field(repr=False)
     """What becomes of the coroutines that are not awaited where they are made."""
+    managers: Mapping[libcst.CSTNode, Manager] = field(repr=False)
+    """What becomes of the connections and transactions that are neither awaited nor entered there."""
+    returned: tuple[Use, ...] = field(repr=False)
+    """Those that a function gives back, and that nothing in sight uses."""
+    begun: tuple[Use, ...] = field(repr=False)
+    """
+    Those that only a plain ``with``, or what does the same, enters, of a session that the callers give.
+
+    They are not awaited where they are made.
+    """
+    values: tuple[tuple[Use, ValueReference], ...] = field(repr=False)
+    """The coroutines of kwik and of sessions that are named and not called, each with the place that does so."""
+    entered: frozenset[libcst.CSTNode] = field(repr=False)
+    """What ``async with`` enters in the source, with each part of it that may give the value."""
     symbols: SymbolIndex = field(repr=False)
 
     @property
     def run_by(self) -> Mapping[libcst.CSTNode, str]:
         """What runs the coroutine of a call it is given, by the call; a variable may hold it in between."""
         return self.held.runners
+
+    def shares_session(self, call: libcst.Call, scope: Scope) -> bool:
+        """Tell whether the call that a thread makes passes an object with a session, or is a method of one."""
+        run, symbols = call_in_thread(call, scope, self.symbols), self.symbols
+        given = [] if run is None else given_to(run)
+        parts = [symbols.origins.sessions_in(symbols.origins.value(n, scope), symbols.type_of(n, scope)) for n in given]
+        return any(part.state != State.SYNC for found in parts for _, part in found)
+
+    def manager_of(self, site: Site[libcst.Call]) -> Manager:
+        """Return what becomes of a context manager that a call gives, also one that ``await`` cannot start."""
+        return self.managers.get(site.node) or self.held.manager(site)
 
     def sites_of(self, value: Value) -> frozenset[CallSite]:
         """Return the factories a value comes from."""
@@ -254,6 +288,13 @@ def find_uses(
         tuple(finder.handed),
         finder.decorators,
         finder.held,
+        finder.managers,
+        tuple(finder.returned),
+        tuple(finder.begun),
+        tuple(finder.values),
+        frozenset(
+            part for item in graph.code.entered if item.node in graph.code.awaited for part in parts_of(item.node)
+        ),
         symbols,
     )
 
@@ -287,9 +328,13 @@ class _Finder:
         self._excluded = excluded
         self._calls = {site.node: site for site in graph.code.calls if not site.is_quoted}
         self._entered = {site.node for site in graph.code.entered}
-        self._opened = {connect for node in self._entered if (connect := connection_with_options(node)) is not None}
-        """The calls of ``connect`` whose connection gets options before ``with`` enters it."""
-        self._entered_later = set(self._find_entered_later())
+        self._opened = {call for node in self._entered for call in connection_with_options(node)}
+        """The calls of ``connect`` whose connection gets options before ``with`` enters it, with those of options."""
+        self.managers: dict[libcst.CSTNode, Manager] = {}
+        self.returned: list[Use] = []
+        self.begun: list[Use] = []
+        self.values: list[tuple[Use, ValueReference]] = []
+        self._offloaded: set[libcst.CSTNode] = set()
         self._readers: dict[libcst.CSTNode, str] = {}
         self._callbacks: set[libcst.CSTNode] = set()
         self._known: frozenset[CallSite] = frozenset()
@@ -303,11 +348,17 @@ class _Finder:
         self.in_run_sync = {node for node, site in self._calls.items() if not self._callbacks.isdisjoint(site.within)}
         for site in self._calls.values():
             self._read_call(site)
-        for site in self._code.entered:
-            if (manager := self._async_manager(site)) is not None:
-                self._add(site, "enter", "kwik", manager)  # like one of kwik, it needs no session to be async
+        for entered in self._code.entered:
+            if (manager := self._async_manager(entered)) is not None:
+                self._add(entered, "enter", "kwik", manager)  # like one of kwik, it needs no session to be async
             else:
-                self._read_entered(site)
+                self._read_entered(entered)
+        for named in self._code.named:
+            self._read_value(*named)
+        self._read_given()
+
+    def _read_given(self) -> None:
+        """Read what calls pass, and what makes a session without a type that shows it."""
         callees: dict[libcst.CSTNode, list[str]] = {}
         for edge in self._graph.edges:
             if edge.kind in {"call", "unproven", "thread"}:
@@ -356,6 +407,7 @@ class _Finder:
         is_today: bool = False,
         fix: str | None = None,
         is_offload: bool = False,
+        is_called: bool = False,
     ) -> None:
         """Add a use of what ``target`` names; ``values`` are the sessions it depends on."""
         values = list(values)
@@ -386,6 +438,7 @@ class _Finder:
                 runner=self.held.runners.get(site.node),
                 fix=fix,
                 is_offload=is_offload,
+                is_called=is_called,
             )
         )
 
@@ -407,8 +460,8 @@ class _Finder:
     def _read_call(self, site: Site[libcst.Call]) -> None:
         call, scope = site.node, site.scope
         self._read_factory(site)
-        if self._symbols.resolve(call.func, scope) == names.ASYNCIO_RUN:
-            self._add(site, "await", "loop", names.ASYNCIO_RUN)
+        if (starter := started_loop(call, scope, self._symbols)) is not None:
+            self._add(site, "await", "loop", starter)
         self._read_sync_object(site)
         self._read_offload(site)
         self._read_listener(site)
@@ -416,7 +469,7 @@ class _Finder:
         if found is None:
             if (callee := self._decorated(site)) is not None:
                 self._add(site, "await", "project", callee.name, passes=self._passed(call, scope))
-            else:
+            elif not self._read_choice(site):
                 self._read_untold(site)
                 self._read_mixed(site)
             return
@@ -429,6 +482,25 @@ class _Finder:
         elif found.owner is not None:
             self._read_session_method(site, found.owner, found.target)
 
+    def _read_choice(self, site: Site[libcst.Call]) -> bool:
+        """Add a call of one of several coroutines, as in ``(t.rollback if failed else t.commit)()``, if all are."""
+        choices = (libcst.IfExp, libcst.BooleanOperation, libcst.NamedExpr)
+        if not isinstance(site.node.func, choices):
+            return False
+        parts = [part for part in parts_of(site.node.func) if not isinstance(part, choices)]
+        found = [self._resolved(replace(site, node=site.node.with_changes(func=part))) for part in parts]
+        kwik = [one.target for one in found if one is not None and one.kind == "kwik"]
+        methods = [f"{one.owner}.{one.target}" for one in found if one is not None and one.kind == "session_awaitable"]
+        if len(kwik) == len(parts) and all(map(self._symbols.manifest.is_coroutine, kwik)):
+            self._add(site, "await", "kwik", kwik[0], passes=self._passed(site.node, site.scope))
+        elif len(methods) == len(parts) and names.OPENS not in methods:
+            holders = [part.value for part in parts if isinstance(part, libcst.Attribute)]
+            values = [self._symbols.origins.value(holder, site.scope) for holder in holders]
+            self._add(site, "await", "session", methods[0], values=values)
+        else:
+            return False
+        return True
+
     def _read_session_method(self, site: Site[libcst.Call], owner: str, method: str) -> None:
         """Add the call of a method of a session, engine, connection or transaction that is async."""
         call = site.node
@@ -436,41 +508,25 @@ class _Finder:
         func, scope = self._symbols.callee(call.func, site.scope)
         if known is None or not isinstance(func, libcst.Attribute):
             return
-        if call in self._opened or (known.context_manager and call in self._entered_later):
-            return  # ``async with`` opens it, itself or what gives it the options
+        if call in self._opened:
+            return  # ``async with`` opens what gives it the options
         target, values = f"{owner}.{method}", [self._symbols.origins.value(func.value, scope)]
         is_today = self._symbols.origins.is_async_today(func.value, scope)
-        is_manager = known.context_manager or connection_with_options(call) is not None
+        is_manager = known.context_manager or bool(connection_with_options(call))
         if is_manager and call in self._entered:
             self._add(site, "enter", "session", target, values=values, is_today=is_today)
         elif self._gives_started(call, owner, method):
             self._add_started(site, target, values)
-        elif known.awaitable or (owner != "AsyncEngine" and known.context_manager and self._is_kept(site)):
-            self._add(site, "await", "session", target, values=values, is_today=is_today)
-
-    def _find_entered_later(self) -> Iterable[libcst.BaseExpression]:
-        """
-        Yield what is started after it is made: it cannot be open by then.
-
-        ``async with`` enters it through a variable, an ``AsyncExitStack`` does, or a call of its method ``start``.
-        """
-        entered = [site for site in self._code.entered if site.node in self._code.awaited]
-        starts = [(part, site.scope) for site in entered for part in parts_of(site.node)]
-        for call, site in self._calls.items():
-            match call.func:
-                case libcst.Attribute(attr=libcst.Name(value=names.ENTER_ASYNC)):
-                    given = [arg.value for arg in call.args]
-                case libcst.Attribute(value=receiver, attr=libcst.Name(value=method)) if method in STARTS:
-                    given = [receiver]
-                case _:
-                    continue
-            parts = [part for node in given for part in parts_of(node)]
-            yield from parts
-            starts += [(part, site.scope) for part in parts]
-        for node, scope in starts:
-            if isinstance(node, libcst.Name):
-                _, bindings = self._symbols.possible_bindings(node.value, scope)
-                yield from (one.value for one in bindings if isinstance(one, Assigned) and one.value is not None)
+        elif known.awaitable or (owner != "AsyncEngine" and known.context_manager):
+            manager = None
+            if known.context_manager:
+                manager = self.managers[call] = "used" if call in self._code.awaited else self.held.manager(site)
+            is_left = manager in {"started", "entered", "kept"} or (manager == "lost" and not known.awaitable)
+            self._add(site, "await", "session", target, values=values, is_called=manager == "called", is_today=is_today)
+            if is_left:
+                use, is_given = self.uses.pop(), GivenByCallers(site.caller) in values[0].conditions
+                self.begun += [use] if is_given and manager in {"entered", "kept"} else []
+                self.returned += [use] if manager == "kept" else []
 
     def _read_offload(self, site: Site[libcst.Call]) -> None:
         """
@@ -480,11 +536,12 @@ class _Finder:
         where it is named, since nothing awaits it there.
         """
         call = call_in_thread(site.node, site.scope, self._symbols)
-        if call is None and (call := _call_in_executor(site.node, site.scope, self._symbols)) is not None:
+        if call is None and (call := self._call_in_executor(site)) is not None:
             site = replace(site, node=call.func, anchor=call.func)
         found = None if call is None else self._resolved(replace(site, node=call))
         if call is None or found is None:
             return
+        self._offloaded.add(call.func)
         if found.kind == "kwik" and self._symbols.manifest.is_coroutine(found.target):
             self._add_mixed(site, call, found.target)
             self._add(site, "await", "kwik", found.target, passes=self._passed(call, site.scope), is_offload=True)
@@ -492,29 +549,32 @@ class _Finder:
             values = [self._symbols.origins.value(call.func.value, site.scope)]
             self._add(site, "await", "session", f"{found.owner}.{found.target}", values=values, is_offload=True)
 
-    def _is_kept(self, site: Site[libcst.Call]) -> bool:
+    def _read_value(self, site: Site[libcst.BaseExpression], how: ValueUse, call: libcst.Call | None) -> None:
         """
-        Tell whether a transaction is begun and dropped, or kept in a variable that ``with`` does not enter.
+        Add a coroutine of kwik, or of a session, that is named and not called: something else calls it.
 
-        An async one begins when it is awaited or entered. Code whose session is an async one already may do so in
-        another place, and so may what calls a function that returns the variable.
+        One that a thread runs is an offload, and a variable that has one is followed by the calls of the variable.
         """
-        if site.node in self._code.statements:
-            return True
-        if isinstance(site.node.func, libcst.Attribute) and self._symbols.origins.is_async_today(
-            site.node.func.value, site.scope, or_named=True
-        ):
-            return False
-        items = [item.node for item in self._code.entered if item.scope is site.scope]
-        items = [item.target if isinstance(item, libcst.NamedExpr) else item for item in items]
-        raw = self._symbols.raw_functions.get(site.scope)
-        items += [one for value in (raw.returned if raw is not None else ()) for one in coroutines_in(value)]
-        elsewhere = {item.value for item in items if isinstance(item, libcst.Name)}
-        return any(
-            isinstance(binding, Assigned) and binding.value is site.node and name not in elsewhere
-            for name, bindings in site.scope.bindings.items()
-            for binding in bindings
-        )
+        is_method = isinstance(site.node, libcst.Attribute)
+        name = None if is_method else self._symbols.resolve(site.node, site.scope)
+        if site.is_quoted or site.node in self._offloaded or self._code.is_bound(site.node):
+            return
+        if not is_method and not self._symbols.manifest.is_coroutine(name or ""):
+            return
+        found = self._resolved(replace(site, node=libcst.Call(site.node)))
+        if found is None or (found.kind == "kwik" and not self._symbols.manifest.is_coroutine(found.target)):
+            return
+        if found.kind not in {"kwik", "session_awaitable"}:
+            return
+        of_session = found.kind == "session_awaitable" and isinstance(site.node, libcst.Attribute)
+        values = [self._symbols.origins.value(site.node.value, site.scope)] if of_session else []
+        target = f"{found.owner}.{found.target}" if of_session else found.target
+        self._add(site, "await", "session" if of_session else "kwik", target, values=values)
+        reference = reference_to(target, site, how, call, self._code, self._symbols)
+        self.values.append((self.uses.pop(), reference))
+
+    def _call_in_executor(self, site: Site[libcst.Call]) -> libcst.Call | None:
+        return arguments.call_in_executor(site.node, lambda node: self._symbols.resolve(node, site.scope))
 
     # -- started connections -----------------------------------------------------------------------------------
 
@@ -526,26 +586,53 @@ class _Finder:
     def _add_started(self, site: Site[libcst.BaseExpression], target: str, values: Iterable[Value]) -> None:
         """Add a connection that is started already by the time that ``with`` enters it."""
         name = next((alias for item, alias in self._code.aliases if item is site.node), None)
-        self._add(site, "enter", "started", target, values=values, fix=_unentered(site.node, name))
+        is_own = any(made == ENGINE_CONNECT for _, made in self._connections(site.node, site.scope))
+        fix = _unentered(site.node, name, is_own=is_own)
+        self._add(site, "enter", "started", target, values=values, fix=fix)
 
     def _is_started(self, node: libcst.BaseExpression, scope: Scope) -> bool:
-        """Tell whether a connection comes from a coroutine, also through a variable, and not from the engine."""
+        """
+        Tell whether a connection is started already, by a coroutine that gives it or by the ``await`` that it gets.
+
+        The ``with`` of one that starts it itself is right.
+        """
+        return any(
+            made in names.STARTED_CONNECTIONS or self.managers.get(call) in {"used", "lost"}
+            for call, made in self._connections(node, scope)
+        )
+
+    def _connections(
+        self, node: libcst.BaseExpression, scope: Scope, seen: frozenset[libcst.CSTNode] = frozenset()
+    ) -> Iterator[tuple[libcst.Call, tuple[str, str]]]:
+        """
+        Yield the calls that may give a connection, each with the class and the name of the method.
+
+        It may come through variables, attributes and functions of the project, and be one with other options.
+        """
+        if node in seen:
+            return
+        symbols = self._symbols
+        made: list[tuple[libcst.BaseExpression | None, Scope]] = []
         match node:
-            case libcst.Await(
-                expression=libcst.Call(func=libcst.Attribute(value=holder, attr=libcst.Name(value=method)))
-            ):
-                owner = CONVERTED_OWNERS.get(self._symbols.origins.value(holder, scope).kind or "")
-                return (owner, method) in names.STARTED_CONNECTIONS
+            case libcst.Await(expression=inner):
+                made = [(inner, scope)]
+            case libcst.Call(func=func):
+                if isinstance(func, libcst.Attribute):
+                    owner = CONVERTED_OWNERS.get(symbols.origins.value(func.value, scope).kind or "") or ""
+                    method = owner, func.attr.value
+                    if method == ENGINE_CONNECT or method in names.STARTED_CONNECTIONS:
+                        yield node, method
+                    made = [(func.value, scope)] if method == ("AsyncConnection", names.OPTIONS) else []
+                made += [(value, r.scope) for r in symbols.definitions_behind(func, scope) for value in r.returned]
             case libcst.Name(value=name):
-                _, bindings = self._symbols.possible_bindings(name, scope)
-                made = [(b.value, b.scope) for b in bindings if isinstance(b, Assigned) and b.value is not None]
-                # A call that is not awaited yet will be.
-                return any(
-                    self._is_started(libcst.Await(value) if isinstance(value, libcst.Call) else value, at)
-                    for value, at in made
-                    if not isinstance(value, libcst.Name)
-                )
-        return False
+                _, bindings = symbols.possible_bindings(name, scope)
+                made = [(one.value, one.scope) for one in bindings if isinstance(one, Assigned)]
+            case libcst.Attribute(value=holder, attr=libcst.Name(value=name)):
+                bindings = [one for one, _ in symbols.attribute_bindings(symbols.type_of(holder, scope) or "", name)]
+                made = [(one.value, one.scope) for one in bindings if isinstance(one, Assigned)]
+        for value, at in made:
+            if value is not None:
+                yield from self._connections(value, at, seen | {node})
 
     # -- sync objects ------------------------------------------------------------------------------------------
 
@@ -620,7 +707,7 @@ class _Finder:
         for node in given_to(call):
             for value in _inside(self._symbols.origins.value(node, site.scope)):
                 if is_mixed(value):
-                    source = node.value if is_any_item(node) else node  # type: ignore[attr-defined]
+                    source = node.value if isany_item(node) else node  # type: ignore[attr-defined]
                     given = replace(site, node=source, anchor=source)
                     self._add(given, "await", "session", target, values=[value], is_mixed=True)
                     break
@@ -673,7 +760,8 @@ class _Finder:
 
     def _add_entered(self, site: Site[libcst.BaseExpression], target: str, value: Value) -> None:
         if self._is_started(site.node, site.scope) and site.node not in self._code.awaited:
-            self._add_started(site, target, [value])
+            is_call = isinstance(site.node, libcst.Call)
+            self._add_started(site, f"{code_of(site.node.func)}(...)" if is_call else code_of(site.node), [value])
         else:
             is_today = self._symbols.origins.is_async_today(site.node, site.scope)
             self._add(site, "enter", "session", target, values=[value], is_today=is_today)
@@ -800,22 +888,20 @@ def handed_to(value: Value, holder: str) -> frozenset[str]:
     return frozenset(name for name in found if holder.startswith(f"{name}.{LOCALS}."))
 
 
-def connection_with_options(node: libcst.CSTNode) -> libcst.Call | None:
+def connection_with_options(node: libcst.CSTNode) -> tuple[libcst.Call, ...]:
     """
-    Return ``engine.connect()`` in ``engine.connect().execution_options(...)``, None for any other expression.
+    Return what is before the last options in ``engine.connect().execution_options(...)``: nothing in any other call.
 
     An async connection takes options only once it is open, and ``async with`` cannot enter it then: the engine has to
-    take them.
+    take them. They may be given in several calls, of which the last one of these is ``engine.connect()``.
     """
     match node:
-        case libcst.Call(
-            func=libcst.Attribute(
-                value=libcst.Call(func=libcst.Attribute(attr=libcst.Name(value="connect"))) as connect,
-                attr=libcst.Name(value=names.OPTIONS),
-            )
-        ):
-            return connect
-    return None
+        case libcst.Call(func=libcst.Attribute(value=libcst.Call() as holder, attr=libcst.Name(value=names.OPTIONS))):
+            if m.matches(holder.func, m.Attribute(attr=m.Name("connect"))):
+                return (holder,)
+            others = connection_with_options(holder)
+            return (holder, *others) if others else ()
+    return ()
 
 
 def factories_of(value: Value, symbols: SymbolIndex) -> frozenset[CallSite]:
@@ -839,15 +925,21 @@ def _made_by(bindings: Iterable[Binding]) -> tuple[str, str]:
     return "", ""
 
 
-def _unentered(node: libcst.BaseExpression, name: str | None) -> str:
-    """Return what takes the place of a ``with`` that enters a started connection."""
+def _unentered(node: libcst.BaseExpression, name: str | None, *, is_own: bool) -> str:
+    """Return what takes the place of a ``with`` that enters a started connection, and closes one of its own."""
     node = node.with_changes(lpar=[], rpar=[])
     match node:
         case libcst.Call(func=libcst.Attribute(value=libcst.Call() as holder) as func):
             first = libcst.Await(holder, lpar=[libcst.LeftParen()], rpar=[libcst.RightParen()])
             node = node.with_changes(func=func.with_changes(value=first))
-    text = f"await {code_of(node)}" if isinstance(node, libcst.Call) else code_of(node)
-    return f"write `{text if name is None else f'{name} = {text}'}`, without a `with`"
+    text, is_call = code_of(node), isinstance(node, libcst.Call)
+    if not is_call and name is None:
+        by_hand = f", and close the connection by hand with `await {text}.close()`" if is_own else ""
+        return f"leave the `with` out{by_hand}"
+    name = "connection" if name is None and is_own else name
+    text = f"await {text}" if is_call else text
+    written = f"write `{text if name is None else f'{name} = {text}'}`, without a `with`"
+    return f"{written}, and close it with `await {name}.close()`" if is_own else written
 
 
 def is_mixed(value: Value) -> bool:
@@ -869,53 +961,15 @@ def given_to(call: libcst.Call) -> list[libcst.BaseExpression]:
 
 
 def call_in_thread(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> libcst.Call | None:
-    """
-    Return the call that a thread makes, None when ``call`` starts none or does not show what the thread runs.
-
-    It has the arguments of ``partial``, when the function is in one, with those of ``call``.
-    """
-    given = argument(call, 0, "func") if symbols.resolve(call.func, scope) in names.THREAD_OFFLOADS else None
-    if given is None:
-        return None
-    return _call_of(given, [arg for arg in call.args if arg.value is not given], scope, symbols)
-
-
-def _call_in_executor(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> libcst.Call | None:
-    """Return the call that an executor makes of the function it is given, as in ``pool.submit(session.commit)``."""
-    method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
-    place = names.PASSED_ARGUMENTS[method] if method in names.THREAD_CONSUMER_METHODS else None
-    given = None if place is None else argument(call, place)
-    return None if given is None else _call_of(given, call.args[place + 1 :], scope, symbols)
-
-
-def _call_of(
-    given: libcst.BaseExpression, args: Sequence[libcst.Arg], scope: Scope, symbols: SymbolIndex
-) -> libcst.Call | None:
-    """Return the call of a function, which may be in ``partial``, with ``args``."""
-    if isinstance(given, libcst.Call) and symbols.resolve(given.func, scope) == names.PARTIAL:
-        function = argument(given, 0)
-        if function is None:
-            return None
-        return libcst.Call(function, joined_arguments([arg for arg in given.args if arg.value is not function], args))
-    return libcst.Call(given, args)
-
-
-def joined_arguments(bound: Sequence[libcst.Arg], given: Sequence[libcst.Arg]) -> list[libcst.Arg]:
-    """
-    Return the arguments of the call that ``partial`` makes of those it has and those it is ``given``.
-
-    What it has comes first, but for the named arguments, which come last and which it is given again.
-    """
-    again = {arg.keyword.value for arg in given if arg.keyword is not None}
-    args = [*(arg for arg in bound if arg.keyword is None or arg.keyword.value not in again), *given]
-    return sorted(args, key=lambda arg: arg.keyword is not None or arg.star == "**")
+    """Return the call that a thread makes, None when ``call`` starts none or does not show what the thread runs."""
+    return arguments.call_in_thread(call, lambda node: symbols.resolve(node, scope))
 
 
 ANY = libcst.Name("_")
 """The index of an item that is not known, in the calls that are made here."""
 
 
-def is_any_item(node: libcst.BaseExpression) -> bool:
+def isany_item(node: libcst.BaseExpression) -> bool:
     """Tell whether an expression is not in the source, and stands for any item of a container."""
     match node:
         case libcst.Subscript(slice=[libcst.SubscriptElement(slice=libcst.Index(value=value))]):
@@ -923,7 +977,8 @@ def is_any_item(node: libcst.BaseExpression) -> bool:
     return False
 
 
-def _any_item(node: libcst.BaseExpression) -> libcst.BaseExpression:
+def any_item(node: libcst.BaseExpression) -> libcst.BaseExpression:
+    """Return an expression that stands for any item of a container."""
     return libcst.Subscript(node, [libcst.SubscriptElement(libcst.Index(ANY))])
 
 
@@ -957,17 +1012,18 @@ def _given_by(call: libcst.Call, function: libcst.BaseExpression, name: str) -> 
     if name in names.STARTED_THREADS:
         return _in_thread(call, names.STARTED_THREADS[name])
     if key == "key" and name in names.KEY_CALLERS:
-        return [libcst.Arg(_any_item(other)) for other in others[:1]]
+        return [libcst.Arg(any_item(other)) for other in others[:1]]
     if key == "key" and method == "sort" and isinstance(call.func, libcst.Attribute):
-        return [libcst.Arg(_any_item(call.func.value))]
+        return [libcst.Arg(any_item(call.func.value))]
     if place is None:
         return []
     if names.PASSED_ITEMS.get(name) == place or (method == "map" and place == 0 and not name.startswith("builtins.")):
-        return [libcst.Arg(_any_item(other)) for other in others]
+        return [libcst.Arg(any_item(other)) for other in others]
     if name == names.PASSED_UNPACKED:
-        return [libcst.Arg(_any_item(other), star="*") for other in others]
-    if names.PASSED_ARGUMENTS.get(method) == place:
-        return [arg for arg in call.args if arg not in positional[: place + 1]]
+        return [libcst.Arg(any_item(other), star="*") for other in others]
+    if names.PASSED_ARGUMENTS.get(method) == place or (name in CALL_FUNCTIONS and place == 0):
+        given = [arg for arg in call.args if arg not in positional[: place + 1]]
+        return [arg for arg in given if name not in CALL_FUNCTIONS or arguments.keyword_of(arg) not in FOR_THE_LOOP]
     return []
 
 

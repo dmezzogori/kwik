@@ -18,18 +18,20 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.annotations import RETURN
-from kwik_migrate.convert.brackets import NO_SPACE, Listed
+from kwik_migrate.convert.arguments import direct_call, keyword_of
+from kwik_migrate.convert.brackets import Listed
 from kwik_migrate.convert.calls import CallGraph
 from kwik_migrate.convert.class_checks import classes_named
 from kwik_migrate.convert.codes import entry
-from kwik_migrate.convert.inference import argument, without_subscript
+from kwik_migrate.convert.inference import without_subscript
+from kwik_migrate.convert.loops import in_its_place
 from kwik_migrate.convert.mentions import NameReader
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.scopes import Imported
 from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
 from kwik_migrate.convert.transform import Hook
 from kwik_migrate.convert.type_names import type_names
-from kwik_migrate.convert.uses import call_in_thread, connection_with_options, joined_arguments
+from kwik_migrate.convert.uses import call_in_thread, connection_with_options
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -239,13 +241,13 @@ class CoreRewrites(Hook):
         """Await a coroutine, in the place of what ran it in another way."""
         site, analysis = self.context.at(original), self.context.analysis
         if site in analysis.offload_sites:
-            return self._keeping_comments(original, _direct_call(original, updated, self._extra(original)))
+            return self._keeping_comments(original, direct_call(original, updated, self._extra(original)))
         if site in analysis.loop_sites:
-            place = _place_of(original, argument(original, 0, "main"))
-            return self._keeping_comments(original, self.context.awaited(original, updated, updated.args[place].value))
+            value = in_its_place(original, updated, self.context.scope, self.context.symbols)
+            return self._keeping_comments(original, self.context.awaited(original, updated, value))
         if site in analysis.await_sites:
             return self.context.awaited(original, updated)
-        if site in analysis.enter_sites and connection_with_options(original) is not None:
+        if site in analysis.enter_sites and connection_with_options(original):
             return _with_options_first(updated)
         return updated
 
@@ -350,6 +352,8 @@ def _with_options_first(updated: libcst.Call) -> libcst.Call:
     """Return ``engine.execution_options(...).connect()`` for ``engine.connect().execution_options(...)``."""
     options = cast("libcst.Attribute", updated.func)
     connect = cast("libcst.Call", options.value)
+    if connection_with_options(connect):
+        connect = _with_options_first(connect)
     engine = cast("libcst.Attribute", connect.func)
     inner = connect.with_changes(
         func=engine.with_changes(attr=options.attr),
@@ -379,35 +383,6 @@ class _Comments(libcst.CSTVisitor):
 
 
 # -- the arguments of a call in a thread -----------------------------------------------------------------------
-
-
-def _place_of(call: libcst.Call, value: libcst.BaseExpression | None) -> int:
-    return next(place for place, arg in enumerate(call.args) if arg.value is value)
-
-
-def _direct_call(original: libcst.Call, updated: libcst.Call, extra: frozenset[str]) -> libcst.Call:
-    """Return the call that the thread makes of its function, without the arguments ``extra``, which are for it."""
-    given = argument(original, 0, "func")
-    place = _place_of(original, given)
-    function, bound = updated.args[place].value, []
-    late = [arg for other, arg in enumerate(updated.args) if other != place and _keyword(arg) not in extra]
-    if isinstance(given, libcst.Call) and isinstance(function, libcst.Call):  # of ``partial``
-        place = _place_of(given, argument(given, 0))
-        bound = [arg for other, arg in enumerate(function.args) if other != place]
-        function = function.args[place].value
-    args = _on_one_line(joined_arguments(bound, late))
-    return updated.with_changes(func=function, args=args, whitespace_before_args=NO_SPACE)
-
-
-def _keyword(arg: libcst.Arg) -> str | None:
-    return None if arg.keyword is None else arg.keyword.value
-
-
-def _on_one_line(args: Sequence[libcst.Arg]) -> list[libcst.Arg]:
-    """Return arguments that come from several calls on one line."""
-    comma = libcst.Comma(whitespace_after=libcst.SimpleWhitespace(" "))
-    plain = [arg.with_changes(comma=comma, whitespace_after_arg=NO_SPACE) for arg in args]
-    return [*plain[:-1], *(arg.with_changes(comma=libcst.MaybeSentinel.DEFAULT) for arg in plain[-1:])]
 
 
 # -- the items of a with ---------------------------------------------------------------------------------------
@@ -441,7 +416,7 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
         symbol = manifest.symbols.get(target.target) if is_kwik else None
         if symbol is None or site.is_quoted:
             continue
-        given = {*symbol.optional_params, *(_keyword(arg) for arg in call.args)}
+        given = {*symbol.optional_params, *(keyword_of(arg) for arg in call.args)}
         if lacking := [name for name in symbol.added_params if name not in given]:
             listed = " and ".join(f"`{name}`" for name in lacking)
             line = symbols.span_of(site.module, site.node).line

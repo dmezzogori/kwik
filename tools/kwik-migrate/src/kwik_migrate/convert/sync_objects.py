@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Literal
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.inference import argument, without_subscript
+from kwik_migrate.convert.arguments import argument, call_in_started_thread, run_elsewhere
+from kwik_migrate.convert.inference import without_subscript
 from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.values import State
 
@@ -35,10 +36,20 @@ class SyncNeed:
 
 def sync_need(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> SyncNeed | None:
     """
-    Return what a call needs a sync object for, None when it is not known to need one.
+    Return what a call, or what it runs in a thread, needs a sync object for, None when it is not known to need one.
 
     One that is given the class of async sessions, as ``sessionmaker(e, class_=AsyncSession)``, needs an async one.
     """
+
+    def resolve(node: libcst.BaseExpression) -> str | None:
+        return symbols.resolve(node, scope)
+
+    run = run_elsewhere(call, resolve) or call_in_started_thread(call, resolve)
+    need = None if run is None else _need_of(run, scope, symbols)
+    return need if need is not None and need.kind == "consumer" else _need_of(call, scope, symbols)
+
+
+def _need_of(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> SyncNeed | None:
     if _makes_async_sessions(call, scope, symbols):
         return None
     func = call.func

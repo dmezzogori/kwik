@@ -343,6 +343,11 @@ class LimitedReader(CallableReader):
         self._begin()
         return super().read(expression, scope)
 
+    @override
+    def given(self, expression: libcst.BaseExpression, scope: Scope) -> list[Thing]:
+        self._begin()
+        return super().given(expression, scope)
+
     def _begin(self) -> None:
         """Start with a new question."""
         self._left = MAX_READS

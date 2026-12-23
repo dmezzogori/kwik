@@ -20,7 +20,7 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.resolve import is_transparent
 from kwik_migrate.convert.scopes import Assigned, Defined
-from kwik_migrate.convert.wrappers import NOT_AWAITED, calls_of, doings, without_await
+from kwik_migrate.convert.wrappers import IN_A_THREAD, NOT_AWAITED, calls_of, doings, in_threads, without_await
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Code, Site
     from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
+
+    Calls = tuple[libcst.Call, ...]
 
 
 @dataclass(frozen=True, eq=False)
@@ -320,14 +322,10 @@ class Decorators:
         for one, kind in running.items():
             if (raw := one.wrapper) is None:
                 continue
-            calls = without_await(raw, one.name, self._symbols) if is_async[one] else calls_of(raw, one.name)
-            if not calls_of(raw, one.name):
+            every, calls, does = self._calls_in(raw, one.name, stack)
+            if not every:
                 return False  # what it gives is not of the function
-            if is_async[one]:
-                does = (NOT_AWAITED,) if calls else ()
-            else:
-                does = doings(raw, one.name, of_generator=stack.of_generator)
-            stack.wrappers.append(Around(raw, calls_of(raw, one.name)))
+            stack.wrappers.append(Around(raw, every))
             below = stack.plain if any(is_async.values()) and not kind else None
             if does:
                 stack.around.append(Around(raw, calls, doings=does, below=below))
@@ -338,6 +336,17 @@ class Decorators:
         stack.running |= {one.wrapper.name for one in running if one.wrapper is not None}
         stack.kinds, stack.plain = frozenset(kinds), plain
         return True
+
+    def _calls_in(self, wrapper: RawFunction, function: str, stack: Stack) -> tuple[Calls, Calls, tuple[str, ...]]:
+        """Return the calls of a function in its wrapper, those that have to change, and what is done around them."""
+        calls = calls_of(wrapper, function)
+        if wrapper.node.asynchronous is None:
+            return calls, calls, doings(wrapper, function, of_generator=stack.of_generator)
+        if not calls:  # one that awaits it as well has the thread for the functions that stay sync
+            threads = in_threads(wrapper, function, self._symbols)
+            return tuple(threads.values()), tuple(threads), (IN_A_THREAD,)
+        left = without_await(wrapper, function, self._symbols)
+        return calls, left, (NOT_AWAITED,) if left else ()
 
     def _is_plain(self, given: Given) -> bool:
         """Tell whether calling a wrapper runs its body, with the function that the decorator is given."""

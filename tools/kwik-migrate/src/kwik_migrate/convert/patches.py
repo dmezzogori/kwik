@@ -53,10 +53,9 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.uses import CallSite
 
 Form = Literal["path", "object", "multiple", "setattr"]
-MODULES = ("unittest.mock", "mock")
 FORMS: dict[str, Form] = {"patch": "path", "patch.object": "object", "patch.multiple": "multiple"}
 """The functions of ``unittest.mock`` and the methods of ``mocker`` that patch; ``patch.dict`` replaces no function."""
-FUNCTIONS = {f"{module}.{name}": form for module in MODULES for name, form in FORMS.items()}
+FUNCTIONS = {f"{module}.{name}": form for module in names.MOCK_MODULES for name, form in FORMS.items()}
 SETATTR = "setattr"
 """The method of ``monkeypatch``, and of what its ``context()`` gives: no other object has one of that name."""
 MOCKERS = frozenset({"mocker", "class_mocker", "module_mocker", "package_mocker", "session_mocker"})
@@ -64,15 +63,15 @@ MOCKERS = frozenset({"mocker", "class_mocker", "module_mocker", "package_mocker"
 MOCKER_TYPES = frozenset({"pytest_mock.MockerFixture", "pytest_mock.plugin.MockerFixture", "pytest_mock.MockFixture"})
 PLAIN_MOCKS = frozenset(
     f"{module}.{name}"
-    for module in MODULES
+    for module in names.MOCK_MODULES
     for name in ("Mock", "MagicMock", "NonCallableMock", "NonCallableMagicMock")
 )
-AUTOSPECS = frozenset(f"{module}.create_autospec" for module in MODULES)
-ASYNC_MOCKS = AUTOSPECS | {f"{module}.AsyncMock" for module in MODULES}
+AUTOSPECS = frozenset(f"{module}.create_autospec" for module in names.MOCK_MODULES)
+ASYNC_MOCKS = AUTOSPECS | {f"{module}.AsyncMock" for module in names.MOCK_MODULES}
 """What makes a mock that is right in the place of a coroutine function."""
 MOCKS = PLAIN_MOCKS | ASYNC_MOCKS
 LITERALS = (libcst.BaseString, libcst.BaseNumber, libcst.BaseDict, libcst.BaseList, libcst.BaseSet, libcst.Tuple)
-DEFAULTS = frozenset(f"{module}.DEFAULT" for module in MODULES)
+DEFAULTS = frozenset(f"{module}.DEFAULT" for module in names.MOCK_MODULES)
 """What stands for the mock that ``patch`` makes itself."""
 ASYNC_MOCK = "unittest.mock.AsyncMock"
 SPECS = ("autospec", "spec", "spec_set")
@@ -904,7 +903,7 @@ class Patches:
         """Return the name of what a call makes; ``mocker`` has the classes of ``unittest.mock`` as attributes."""
         func = call.func
         if isinstance(func, libcst.Attribute) and self.is_mocker(func.value, scope):
-            return f"{MODULES[0]}.{func.attr.value}"
+            return f"{names.MOCK_MODULES[0]}.{func.attr.value}"
         return self._symbols.resolve(func, scope)
 
 

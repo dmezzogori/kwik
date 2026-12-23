@@ -43,6 +43,10 @@ SHARED_BY = (
 """An engine that becomes async."""
 SPEC = "class Spec:\n    def __init__(self, fetch):\n        self.fetch = fetch\n"
 FETCH = f"def fetch(ctx):\n    return {KWIK}\n"
+IN_THREAD = "asyncio.to_thread(load)"
+RETRY = "def retry(fn):\n    return fn()\n"
+SYNC_USERS = "async def users(s: Session):\n    s.scalar(1)\n"
+"""A coroutine function that awaits what it does with its session from now on."""
 REGISTRY = (
     "HANDLERS = {}\ndef on(key):\n    def keep(fn):\n        HANDLERS[key] = fn  # CV022\n        return fn\n"
     "    return keep\n"
@@ -241,12 +245,12 @@ MEETINGS = [
     Meeting("CV010", f"{GIVEN_X}t = session.begin()  # CV032\n    x.t = t\n    x.t.commit()\n"),
     Meeting("CV010", f"{GIVEN_X}t = session.begin()\n    x.t = t\n    t.commit()\n"),
     Meeting(
-        "CV030",
+        "CV032",
         (
             f"{ROUTE}with Unit(session):\n        pass\nclass Unit:\n    def __init__(self, session: Session):\n"
             "        self.session = session\n    def __enter__(self):\n"
-            "        self.t = self.session.begin()  # CV032\n"
-            "    def __exit__(self, *_):\n        self.t.commit()\n"
+            "        self.tx = self.session.begin()  # CV030\n"
+            "    def __exit__(self, *_):\n        self.tx.commit()\n"
         ),
     ),
     Meeting("CV010", f"{WITH_X}x.t = session.begin()  # CV032\n    made(x.t.commit())\n"),
@@ -259,12 +263,117 @@ MEETINGS = [
         ),
     ),
     Meeting("CV021", f"{WITH_X}x.t = session.begin()  # CV032\n    x.t.execute(1)  # CV010\n"),
+    # A connection is open where it is put, so only what is called on it has to be awaited, when that is in sight.
+    Meeting("CV032", f"{SHARED_BY}{GIVEN_X}x.conn = shared.connect()\n    x.conn.execute(1)  # CV010\n"),
+    # In a function that stays sync, that is what has to change first.
+    Meeting(
+        "CV032",
+        (
+            f"{SHARED_BY}def f():\n    with contextlib.closing(shared.connect()) as c:  # CV022\n        c.scalar(1)\n"
+        ).replace("shared =", "import contextlib\nshared ="),
+    ),
+    # A transaction in a list is begun where it is made and ended elsewhere: two calls need an ``await``.
+    # In a second run it may be begun there.
+    Meeting("CV022", f"{GIVEN_X}x.append(session.begin())  # CV032\n    x[0].commit()  # CV010\n", again="CV010"),
     # One that the analysis has begun with ``await`` if it could.
     Meeting(
         "CV032",
         (
             f"{ROUTE}made(Unit(session))\nclass Unit:\n    def __init__(self, session: Session):\n"
             "        session.begin_nested()  # CV030\n"
+        ),
+    ),
+    # -- beside threads, event loops and methods that are values
+    # What the threads of one statement do with a session at the same time is one thing to mend; what a single thread
+    # gives back is one more coroutine that nothing awaits.
+    Meeting(
+        "CV010",
+        (
+            f"{READ}{ROUTE}a = asyncio.to_thread(session.scalar, 1)  # CV030\n"
+            "    b = [asyncio.to_thread(read, session), asyncio.to_thread(read, session)]  # CV030\n"
+            "    made(asyncio.gather(a, *b))\n"
+        ),
+    ),
+    Meeting("CV022", f"async {LOAD.replace('return', 'return await')}async def f():\n    await {IN_THREAD}  # CV010\n"),
+    Meeting(
+        "CV024",
+        f"{ROUTE}with Session(eng) as own:  # CV024\n        made(asyncio.to_thread(own.scalar, 1))\n    {KWIK}\n",
+    ),
+    Meeting(
+        "CV030",
+        (
+            f"{ROUTE}event.listen(session, 'after_commit', on)  # CV072\n    {KWIK}\n"
+            "def on(s):\n    made(asyncio.to_thread(s.scalar, 1))\n    s.begin_nested()\n"
+        ),
+    ),
+    # An event loop in the place of which the coroutine is awaited, whatever the object is; and one that has its entry.
+    Meeting("CV010", f"{REPO}{GIVEN_X}asyncio.run(x.load(1))\n"),
+    Meeting(
+        "CV010",
+        f"{SYNC_USERS}{GIVEN_X}with asyncio.Runner() as loop:\n        loop.run(users(session))  # CV022\n",
+    ),
+    Meeting(
+        "CV030",
+        (
+            f"{SYNC_USERS}{ROUTE}{KWIK}\n"
+            "    event.listen(session, 'after_commit', lambda s: asyncio.run(users(s)))  # CV072\n"
+        ),
+    ),
+    # What is done with a sync session that async code makes: that is where to begin.
+    Meeting(
+        "CV022",
+        f"{SYNC_USERS}{ROUTE}with Session(eng) as own:  # CV024\n        asyncio.run(users(own))\n    {KWIK}\n",
+    ),
+    Meeting(
+        "CV032",
+        (
+            f"{ROUTE}with Session(eng) as own:  # CV024\n        t = own.begin()\n        own.scalar(1)\n"
+            f"        t.commit()\n    {KWIK}\n"
+        ),
+    ),
+    # A listener that is replaced, and the transaction that it ends, which is begun outside.
+    Meeting(
+        "CV010",
+        (
+            f"{GIVEN_X}x.t = session.begin_nested()  # CV032\n"
+            "    event.listen(session, 'after_commit', lambda s: x.t.commit())  # CV072\n"
+        ),
+    ),
+    # The analysis knows what is done with a method of kwik or of a session, as with a function of the project.
+    Meeting("CV010", f"{ROUTE}made(list(map(session.scalar, 'ab')))  # CV030\n"),
+    Meeting("CV010", f"{ROUTE}made(partial(session.scalar, 1))  # CV011\n"),
+    Meeting("CV010", f"{ROUTE}load = partial(session.scalar, 1)  # CV022\n    return load()\n"),
+    Meeting("CV010", f"{ROUTE}return asyncio.gather(*map(session.scalar, 'ab'))\n"),
+    Meeting("CV010", "async def f(c):\n    g = partial(crud_users.get, context=c)\n    return await g(entity_id=1)\n"),
+    Meeting("CV010", f"{RETRY}{ROUTE}return retry(session.commit)  # CV022\n"),
+    Meeting("CV030", f"{RETRY.replace('fn()', 'fn()  # CV022')}{ROUTE}return retry(lambda: session.scalar(1))\n"),
+    # A script that starts a coroutine with its session: what the session is made for, and the function around it.
+    Meeting(
+        "CV021",
+        (
+            f"{SYNC_USERS}def script():\n    with create_session(create_engine(1)) as s:\n"
+            "        asyncio.run(users(s))  # CV022\n"
+        ),
+    ),
+    # So it is when it takes the function out of a table, or a helper gets it: such a script has to change.
+    *(
+        Meeting(
+            "CV021",
+            (
+                f"{SYNC_USERS}JOBS = [users]\nasync def go(step, s):\n    await step(s)\n"
+                "def script():\n    with create_session(create_engine(1)) as s:\n"
+                f"        asyncio.run({call})  # CV022\n"
+            ),
+            again=again,
+        )
+        # In a second run it is not known that the function was a coroutine always, and nothing calls it from the table.
+        for call, again in (("JOBS[0](s)", None), ("go(users, s)", "CV011 CV022"))
+    ),
+    Meeting(
+        "CV021",
+        (
+            f"{READ}JOBS = [read]  # CV022\n{ROUTE}read(session)\n"
+            "def script():\n    with create_session(create_engine(1)) as s:\n        JOBS[0](s)\n"
         ),
     ),
     # -- beside a sync session that async code makes
@@ -931,11 +1040,11 @@ ALONE = (
     "def f(x):\n    x.load(1)  # CV010\n    made(lambda: load())  # CV030\n"
     "from fastapi import FastAPI\nmade(FastAPI(on_startup=[lambda: made()]))  # CV011\n"
     "import requests\nasync def g():\n    requests.get(1)  # CV070\n"
-    f"{ROUTE}print(session.begin())  # CV032\n    Session(eng)  # CV024\n"
+    f"{ROUTE}made.append(session.begin())  # CV032\n    Session(eng)  # CV024\n"
     f"{ROUTE}made(session.bulk_save_objects([]))  # CV025\n    any(load() for _ in 'ab')  # CV034\n"
     "    sqlalchemy.inspect(made()).session  # CV035\n    book = session.get(Book, 1)\n    session.expire(book)\n"
     "    made(book.id)  # CV037\n    session.query(Book)  # CV039\n"
-    "    event.listen(session, 'after_commit', made)  # CV072\n    asyncio.to_thread(session.commit)  # CV022\n"
+    "    event.listen(session, 'after_commit', made)  # CV072\n    asyncio.to_thread(session.commit)  # CV030\n"
     "    made(isinstance(made(), Session))  # CV033\n"
 )
 """Code with each entry that is left elsewhere."""
@@ -1104,6 +1213,7 @@ def test_entries_of_a_second_run(tmp_path: Path) -> None:
     # Of what nothing calls in sight, the caller may know by now; what calls the others has them, wherever they stand.
     for name, before, after in (("alone", "CV022", "CV011"), ("alone", "CV030", "CV010"), ("alone", "CV034", "CV010")):
         codes[name][codes[name].index(before)] = after
+    codes["alone"].remove("CV032")  # what gets the transaction may begin it by now
     codes["test_alone"][codes["test_alone"].index("CV054")] = "CV010"
     codes["test_alone"].remove("CV050")
     codes |= {

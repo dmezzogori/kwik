@@ -6,8 +6,10 @@ import pytest
 from kwik_migrate.convert.analysis import Analysis
 from kwik_migrate.convert.resolve import Resolved
 
-from .conftest import resolve_in
-from .snippets import KWIK, READ, ROUTE, awaited, blocked, codes, names, source_analysis
+from tests.conftest import write
+
+from .conftest import analyse_, resolve_in
+from .snippets import KWIK, READ, ROUTE, awaited, blocked, codes, copy_converted, names, source_analysis
 
 ENGINES = (
     "from sqlalchemy import Engine\nfrom sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine\n"
@@ -81,6 +83,514 @@ def test_a_call_with_sessions_that_both_stay_sync(tmp_path: Path) -> None:
     """The factory of the second one is not rewritten, since nothing async needs it."""
     a = source_analysis(tmp_path, f"{COPY}{ROUTE}copy(Session(eng), create_session(create_engine(1)))\n")
     assert (a.to_async, a.split_needed, a.blocked, a.entries) == (frozenset(), {}, (), ())
+
+
+SIZE = "def count(s: Session):\n    return s.scalar(1)\n"
+NIGHTLY = "async def nightly(s: Session):\n    return await s.run_sync(count)\n"
+RUN_BY_RUN_SYNC = "gets a sync session as a function run by `run_sync`"
+
+
+@pytest.mark.parametrize(
+    ("source", "body", "way"),
+    [
+        (f"{SIZE}{NIGHTLY}", "return count(session)\n", RUN_BY_RUN_SYNC),
+        (f"{SIZE}{NIGHTLY}", "return asyncio.to_thread(count, session)\n", RUN_BY_RUN_SYNC),
+        (f"{READ}{SIZE.replace('s.scalar(1)', 'read(s)')}{NIGHTLY}", "return count(session)\n", RUN_BY_RUN_SYNC),
+        (f"{SIZE}{NIGHTLY}def total(s: Session):\n    return count(s)\n", "return total(session)\n", RUN_BY_RUN_SYNC),
+        (
+            f"{SIZE}event.listen(Session, 'before_flush', count)\n",
+            "count(session)\n",
+            "gets a sync session as an event handler of SQLAlchemy",
+        ),
+    ],
+)
+def test_a_function_that_sqlalchemy_calls_too(tmp_path: Path, source: str, body: str, way: str) -> None:
+    """What calls it with the sync session inside an async one keeps it sync, and async code has only the async one."""
+    a = source_analysis(tmp_path, f"{source}{ROUTE}{body}")
+    assert names(a) == set()
+    assert codes(a) == ["CV020"] * len(a.split_needed)
+    assert f"`app.m.count` is reached from `app.m.route`, which is async, and {way}" in [e.message for e in a.entries]
+    assert {code for _, code in blocked(a)} == {"CV020"}
+
+
+def test_a_background_task_that_run_sync_runs_too(tmp_path: Path) -> None:
+    """The event loop runs it with the session that it is added with."""
+    route = (
+        "@router.get('/')\ndef route(tasks: BackgroundTasks, session: Session):\n    tasks.add_task(count, session)\n"
+    )
+    a = source_analysis(tmp_path, f"from fastapi import BackgroundTasks\n{SIZE}{NIGHTLY}{route}")
+    assert (codes(a), names(a), a.split_needed) == (["CV020"], set(), {"app.m.count": ("app.m.count", "app.m.count")})
+
+
+@pytest.mark.parametrize(
+    ("source", "body"),
+    [
+        (f"{SIZE}{NIGHTLY}", "count(session.sync_session)\n"),
+        (f"{SIZE}{NIGHTLY}", "count(Session(eng))\n"),
+        (f"{SIZE.replace('.scalar(1)', '.info')}{NIGHTLY}", "count(session)\n"),
+        (f"{SIZE}async def daily(s: Session):\n    await s.run_sync(lambda x: count(x))\n{NIGHTLY}", "return 1\n"),
+    ],
+)
+def test_a_function_that_only_gets_sync_sessions(tmp_path: Path, source: str, body: str) -> None:
+    """It is right as it is, and so is one that awaits nothing on what it gets."""
+    a = source_analysis(tmp_path, f"{source}{ROUTE}{body}")
+    assert (names(a), a.split_needed, a.blocked, a.entries) == (set(), {}, (), ())
+
+
+def test_a_test_of_a_function_that_run_sync_runs(tmp_path: Path) -> None:
+    """The session of the test becomes async, and the function keeps needing a sync one."""
+    write(tmp_path / "tests/test_m.py", "from app.m import count\n\n\ndef test_count(session):\n    count(session)\n")
+    a = source_analysis(tmp_path, f"{SIZE}{NIGHTLY}")
+    [entry] = a.entries
+    assert (entry.code, a.split_needed) == ("CV054", {})
+    assert "stays sync for `app.m.count`" in entry.message
+
+
+SYNC = "async def sync(s: Session):\n    s.add(1)\n    s.commit()\n"
+OF_CONTEXT = "async def sync(ctx: Context):\n    crud_users.get(entity_id=1, context=ctx)\n    ctx.session.flush()\n"
+OF_ENGINE = "async def sync(e: sqlalchemy.Engine):\n    create_session(e).flush()\n"
+OF_REPO = (
+    "class Repo:\n    def __init__(self, s: Session):\n        self.s = s\n"
+    "    async def sync(self):\n        self.s.flush()\n"
+)
+SCRIPT = f"{SYNC}def script():\n    with session_scope(engine=create_engine(1)) as s:\n        {{}}\n"
+MADE = "def script():\n    s = create_session(create_engine(1))\n    asyncio.run(sync({}))\n"
+HANDS_ON = f"{SYNC}def run(s: Session):\n    asyncio.run(sync(s))\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "place"),
+    [
+        (SCRIPT.format("asyncio.run(sync(s))"), "sync(s)"),
+        (SCRIPT.format("asyncio.new_event_loop().run_until_complete(sync(s=s))"), "sync(s=s)"),
+        (SCRIPT.format("job = sync(s)\n        asyncio.run(job)"), "sync(s)"),
+        (SCRIPT.format("anyio.run(sync, s, backend='asyncio')"), "sync"),
+        (SCRIPT.format("anyio.run(partial(sync, s))"), "sync"),
+        (f"{SYNC}{MADE.format('s')}", "sync(s)"),
+        (f"{SYNC}{MADE.replace('create_session(', 'create_session_factory(').format('s()')}", "sync(s())"),
+        (f"{OF_CONTEXT}{MADE.format('Context(s, None)')}", "sync(Context(s, None))"),
+        (f"{OF_ENGINE}{MADE.format('create_engine(1)')}", "sync(create_engine(1))"),
+        (f"{OF_REPO}{MADE.replace('sync', 'Repo(s).sync').format('')}", "Repo(s).sync()"),
+        # Nothing async leads to what gets the session here, so it is a sync one.
+        (f"{HANDS_ON}def script():\n    run(create_session(create_engine(1)))\n", "sync(s)"),
+        (HANDS_ON, "sync(s)"),
+    ],
+)
+def test_sync_code_that_gives_its_session_to_a_coroutine(tmp_path: Path, source: str, place: str) -> None:
+    """The function awaits what it does with the session from now on, and the code that starts it stays sync."""
+    a = source_analysis(tmp_path, source)
+    assert (names(a), blocked(a), codes(a)) == (set(), [(place, "CV022")], ["CV022"])
+    assert awaited(a)
+    [entry] = a.entries
+    assert "sync` a sync engine or session, where an async one is needed" in entry.message
+    assert "async def" in (entry.fix or "")
+
+
+IN_SCRIPT = "def script():\n    with session_scope(engine=create_engine(1)) as s:\n        {}"
+MAIN_OF = "async def main():\n            {}\n        asyncio.run(main())\n"
+MAIN_IN = f"{SYNC}{IN_SCRIPT.format(MAIN_OF)}"
+MAKE = "def make():\n    s = create_session(create_engine(1))\n    return s\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "places", "giver"),
+    [
+        (MAIN_IN.format("await sync(s)"), ["sync(s)"], "script"),
+        (MAIN_IN.format("await asyncio.gather(sync(s), sync(s=s))"), ["sync(s)", "sync(s=s)"], "script"),
+        (
+            MAIN_IN.format("async def go():\n                await sync(s)\n            await go()"),
+            ["sync(s)"],
+            "script",
+        ),
+        # What the callers of the code around it give is a sync one as well.
+        *(
+            (
+                f"{SYNC}def run({s}):\n    async def main():\n        await sync(s)\n    asyncio.run(main())\n",
+                ["sync(s)"],
+                "run",
+            )
+            for s in ("s: Session", "s")
+        ),
+        # The function that awaits may have made it, or called what does.
+        (f"{SYNC}{MAKE}async def main():\n    await sync(make())\n", ["sync(make())"], "make"),
+        (
+            f"{SYNC}{MAKE.replace('def make', 'async def main').replace('return s', 'await sync(s)')}",
+            ["sync(s)"],
+            "main",
+        ),
+        (
+            f"{SYNC}s = create_session(create_engine(1))\nasync def main():\n    await sync(s)\nasyncio.run(main())\n",
+            ["sync(s)"],
+            "",
+        ),
+    ],
+)
+def test_a_main_function_that_gets_the_session_around_it(
+    tmp_path: Path, source: str, places: list[str], giver: str
+) -> None:
+    """The function in the script awaits, and what makes the session stays sync: the script has the one entry."""
+    a = source_analysis(tmp_path, source)
+    assert (names(a), blocked(a), codes(a)) == (set(), [(place, "CV022") for place in places], ["CV022"])
+    name = f"app.m.{giver}".removesuffix(".")
+    assert f"`{name}` gives `app.m.sync` a sync engine or session" in a.entries[0].message
+
+
+@pytest.mark.parametrize(
+    ("start", "count"),
+    [("anyio.run(main)", 1), ("job = main()\n    asyncio.run(job)", 1), ("asyncio.run(sleep())\n    main()", 0)],
+)
+def test_what_runs_the_function_that_gets_the_session_around_it(tmp_path: Path, start: str, count: int) -> None:
+    """Nothing tells which session the callers give, unless the code starts an event loop for this very function."""
+    source = f"{SYNC}async def sleep(): ...\ndef run(s: Session):\n    async def main():\n        await sync(s)\n"
+    assert codes(source_analysis(tmp_path, f"{source}    {start}\n")) == ["CV022"] * count
+
+
+GET_DB = "from typing import Annotated\ndef get_db():\n    s = create_session(create_engine(1))\n    yield s\n"
+GET_DB += "    s.close()\n"
+
+
+@pytest.mark.parametrize(
+    ("parameters", "later"),
+    [
+        ("s: Annotated[Session, Depends(get_db)]", []),
+        ("s: Session = Depends(get_db)", []),
+        ("s: Session", ["CV022"]),
+        ("other: Annotated[Session, Depends(get_db)], s: Session", ["CV022"]),
+    ],
+)
+def test_a_session_that_a_dependency_gives_to_a_coroutine(tmp_path: Path, parameters: str, later: list[str]) -> None:
+    """The dependency gives an async one once it is converted, and then nothing is left to say of the function."""
+    a = source_analysis(tmp_path / "first", f"{SYNC}{GET_DB}def run({parameters}):\n    asyncio.run(sync(s))\n")
+    assert codes(a) == ["CV022"]
+    assert codes(analyse_(copy_converted(a, tmp_path / "second"))) == later
+
+
+def test_a_main_function_that_gets_what_a_session_factory_out_of_sight_gives(tmp_path: Path) -> None:
+    """Only what makes the factory tells whether its sessions are sync ones."""
+    main = "async def main(app):\n    await sync(app.state.SessionLocal())\n"
+    assert source_analysis(tmp_path / "unknown", f"{SYNC}{main}").entries == ()
+    made = "def script():\n    make = create_session_factory(create_engine(1))\n    async def main():\n"
+    a = source_analysis(tmp_path / "known", f"{SYNC}{made}        await sync(make())\n    asyncio.run(main())\n")
+    assert "`app.m.script` gives `app.m.sync` a sync engine or session" in a.entries[0].message
+
+
+def test_a_main_function_that_gets_an_object_with_the_session(tmp_path: Path) -> None:
+    """What calls the function has the entry, and what the function gives on has no second one."""
+    job = "class Job:\n    def __init__(self):\n        self.s = create_session(create_engine(1))\n"
+    job += (
+        "    async def main(self):\n        await sync(self.s)\n    def run(self):\n        asyncio.run(self.main())\n"
+    )
+    [entry] = source_analysis(tmp_path, f"{SYNC}{job}").entries
+    assert "`app.m.Job.run` gives `app.m.Job.main` a sync engine or session" in entry.message
+
+
+DB = (
+    "class Db:\n    def __init__(self):\n        self.engine = create_engine(1)\n"
+    "        self.session = create_session(self.engine)\n    def reset(self):\n"
+)
+
+
+@pytest.mark.parametrize(
+    "again",
+    [
+        "        self.engine = self.session.get_bind()\n        self.session = create_session(self.engine)\n",
+        (
+            "        self.session = create_session(self.session.bind)\n"
+            "    def more(self):\n        self.session = create_session(self.session.bind)\n"
+        ),
+    ],
+)
+def test_a_main_function_that_gets_a_session_made_of_the_one_before(tmp_path: Path, again: str) -> None:
+    """Each factory needs the other one then, so none of them is the last."""
+    a = source_analysis(tmp_path, f"{SYNC}{DB}{again}db = Db()\nasync def main():\n    await sync(db.session)\n")
+    assert blocked(a) == [("sync(db.session)", "CV022")]
+    [entry] = a.entries
+    assert "`app.m.Db.__init__` gives `app.m.sync` a sync engine or session" in entry.message
+
+
+def test_a_main_function_that_uses_the_session_around_it_too(tmp_path: Path) -> None:
+    """What makes the session has an entry for that already, which covers the function that gets it."""
+    a = source_analysis(tmp_path, MAIN_IN.format("s.flush()\n            await sync(s)"))
+    assert codes(a) == ["CV022"]
+    assert ("sync(s)", "CV022") in blocked(a)
+    assert "a session that `app.m.script.<locals>.main` uses" in a.entries[0].message
+
+
+GO = "async def go(s):\n    await sync(s)\n"
+JOB_OF = "class Job:\n    def __init__(self, session):\n        self.s = session\n"
+JOB_OF += "    async def run(self):\n        await sync(self.s)\n"
+SHOW = "async def show(s: Session):\n    print(s.info)\n"
+BY_KIND = (
+    "import inspect\nfrom sqlalchemy.ext.asyncio import AsyncSession\ndef by_kind(fn):\n"
+    "    async def later(s: AsyncSession):\n        await s.flush()\n        return await fn(s)\n"
+    "    def now(s: Session):\n        return fn(s)\n    return later if inspect.iscoroutinefunction(fn) else now\n"
+    "@by_kind\ndef load(s: Session):\n    return s.scalar(1)\n@by_kind\nasync def more(s: AsyncSession):\n"
+    "    return await s.scalar(1)\n@router.get('/')\nasync def route(session: AsyncSession):\n    await more(session)\n"
+)
+FLUSH = "def flush(s: Session):\n    s.flush()\n"
+IN_MAIN = IN_SCRIPT.replace("def script()", "if __name__ == '__main__'")
+UNTYPED = [
+    (GO, "asyncio.run(go(s))", "go(s)", "sync"),
+    (GO, "anyio.run(go, s)", "go", "sync"),
+    (GO.replace("await sync", "print(1)\n    await sync"), "job = go(s)\n        asyncio.run(job)", "go(s)", "sync"),
+    (GO.replace("sync(s)", "asyncio.gather(sync(s))"), "asyncio.run(go(s))", "go(s)", "sync"),
+    (GO.replace("(s):", "(*, s=None):"), "asyncio.run(go(s=s))", "go(s=s)", "sync"),
+    (f"{GO}async def main(s):\n    await go(s)\n", "asyncio.run(main(s))", "main(s)", "sync"),
+    (JOB_OF, "asyncio.run(Job(s).run())", "Job(s).run()", "sync"),
+    # the function is given too, or comes from a table, an object or a decorator that keeps it
+    ("async def go(s, step):\n    await step(s)\n", "asyncio.run(go(s, sync))", "go(s, sync)", "sync"),
+    ("def go(step, s):\n    asyncio.run(step(s))\n", "go(sync, s)", "go(sync, s)", "sync"),
+    (
+        "async def go(s, steps):\n    for step in steps:\n        await step(s)\n",
+        "asyncio.run(go(s, [sync]))",
+        "go(s, [sync])",
+        "sync",
+    ),
+    ("JOBS = {'a': sync}\n", "asyncio.run(JOBS[made](s))", "JOBS[made](s)", "sync"),
+    ("JOBS = [sync]\n", "for job in JOBS:\n            asyncio.run(job(s))", "job(s)", "sync"),
+    (
+        (
+            "JOBS = {}\ndef job(fn):\n    JOBS[fn.__name__] = fn\n    return fn\n"
+            "@job\nasync def later(s: Session):\n    s.scalar(1)\n"
+        ),
+        "asyncio.run(JOBS['later'](s))",
+        "JOBS['later'](s)",
+        "later",
+    ),
+    (
+        (
+            "JOBS = {}\ndef job(fn):\n    JOBS[fn.__name__] = fn\n    return fn\n"
+            "if made:\n    @job\n    async def later(s: Session):\n        s.scalar(1)\n"
+            "else:\n    async def later(s: Session):\n        s.scalar(2)\n"
+        ),
+        "asyncio.run(JOBS['later'](s))",
+        "JOBS['later'](s)",
+        "later",
+    ),
+    (
+        (
+            "class Job:\n    async def run(self, s: Session):\n        s.scalar(1)\n"
+            "JOBS = [Job()]\nasync def go(s):\n    for job in JOBS:\n        await job.run(s)\n"
+        ),
+        "asyncio.run(go(s))",
+        "go(s)",
+        "Job.run",
+    ),
+    # a plain function becomes a coroutine when an ``async def`` one calls it
+    (f"{FLUSH}async def go(s):\n    flush(s)\n", "asyncio.run(go(s))", "go(s)", "flush"),
+]
+
+
+@pytest.mark.parametrize(("script", "giver"), [(IN_SCRIPT, "app.m.script"), (IN_MAIN, "app.m")])
+@pytest.mark.parametrize(("functions", "start", "place", "needs"), UNTYPED)
+def test_a_sync_session_that_a_coroutine_gives_on(  # noqa: PLR0913, PLR0917
+    tmp_path: Path, functions: str, start: str, place: str, needs: str, script: str, giver: str
+) -> None:
+    """Nothing says what it gets, and it gives it to a function that awaits: the call in the script has the entry."""
+    a = source_analysis(tmp_path, f"{SYNC}{functions}{script.format(start)}\n")
+    assert (blocked(a), codes(a)) == ([(place, "CV022")], ["CV022"])
+    [entry] = a.entries
+    assert f"`{giver}` gives `app.m.{needs}` a sync engine or session" in entry.message
+    assert "`kwik.database.create_async_session`" in (entry.fix or "")
+
+
+@pytest.mark.parametrize(
+    ("source", "places"),
+    [
+        (GO, []),
+        (f"{GO}def script():\n    asyncio.run(go(create_async_session(1)))\n", []),
+        (f"{GO}async def main():\n    await go(create_session(engine))\n", ["go(create_session(engine))"]),
+        (f"{GO.replace('sync(s)', 'made(s)')}{IN_SCRIPT.format('asyncio.run(go(s))')}\n", []),
+        (f"{GO.replace('sync(s)', 'sync(made(s))')}{IN_SCRIPT.format('asyncio.run(go(s))')}\n", []),
+        (f"{SHOW}{GO.replace('await sync', 'await show')}{MADE.replace('sync(', 'go(').format('s')}", []),
+        # what async code runs too has a finding of its own, and a wrapper for coroutine functions does not run
+        (f"def go(s: Session):\n    (lambda: sync(s))()\n{ROUTE}go(session)\n{IN_SCRIPT.format('go(s)')}\n", []),
+        (f"{BY_KIND}def go(s):\n    return load(s)\n{IN_SCRIPT.format('go(s)')}\n", []),
+        # one entry, where the session is given to what awaits it, or where the script gives both
+        (f"{HANDS_ON}{IN_SCRIPT.format('run(s)')}\n", ["sync(s)"]),
+        (f"{GO}{IN_SCRIPT.format('asyncio.run(sync(s))')}\n        asyncio.run(go(s))\n", ["sync(s)", "go(s)"]),
+        # what is kept is not run with it, or with another one
+        (f"JOBS = {{'a': sync}}\n{IN_SCRIPT.format('made(JOBS, s)')}\n", []),
+        (f"JOBS = {{'a': sync}}\n{ROUTE}return JOBS['a'](session)\n{IN_SCRIPT.format('s.scalar(1)')}\n", []),
+        # the route gives an async one
+        (f"{GO}{ROUTE}return go(session)\n{IN_SCRIPT.format('asyncio.run(go(s))')}\n", ["go(s)"]),
+    ],
+)
+def test_where_a_session_that_is_given_on_has_an_entry(tmp_path: Path, source: str, places: list[str]) -> None:
+    """Only a session that is sync for certain, and that reaches a function which awaits something on it, has one."""
+    a = source_analysis(tmp_path, f"from kwik.database import create_async_session\n{ENGINES}{SYNC}{source}")
+    assert (blocked(a), codes(a)) == ([(place, "CV022") for place in places], ["CV022"] * bool(places))
+
+
+WITH_ENGINE = "async def go(e):\n    with create_session(e) as s:\n        s.scalar(1)\n"
+JOB = (
+    "class Job:\n    def __init__(self, e):\n        self.e = e\n    async def go(self):\n"
+    "        with session_scope(engine=self.e) as s:\n            s.scalar(1)\n"
+)
+WITH_SCOPE = "async def go(old):\n    with session_scope(session=old) as s:\n        s.scalar(1)\n"
+MAKES = f"{USED}def make(e{{}}) -> Session:\n    return create_session(e)\n{ROUTE}make(engine).flush()\n"
+MAKES += "def script():\n    return make(create_engine(1))\n"
+GIVES_ENGINE = [
+    (f"{WITH_ENGINE}def script():\n    asyncio.run(go(create_engine(1)))\n", "go(create_engine(1))", "script"),
+    (f"{WITH_ENGINE}def script():\n    anyio.run(go, create_engine(1))\n", "go", "script"),
+    (
+        f"{WITH_ENGINE}async def main():\n    e = create_engine(1)\n    await go(e)\nasyncio.run(main())\n",
+        "go(e)",
+        "main",
+    ),
+    (f"{WITH_ENGINE}engine = create_engine(1)\nasync def main():\n    await go(engine)\n", "go(engine)", "main"),
+    (
+        f"{WITH_ENGINE}def run(e):\n    asyncio.run(go(e))\ndef script():\n    run(create_engine(1))\n",
+        "run(create_engine(1))",
+        "script",
+    ),
+    (f"{JOB}def script():\n    asyncio.run(Job(create_engine(1)).go())\n", "Job(create_engine(1)).go()", "script"),
+    (f"{WITH_SCOPE}def script():\n    asyncio.run(go(create_session(1)))\n", "go(create_session(1))", "script"),
+    # another caller gives an async one
+    *((MAKES.format(annotation), "make(create_engine(1))", "script") for annotation in ("", ": Engine")),
+    (
+        f"{USED}{WITH_ENGINE}{ROUTE}return go(engine)\ndef script():\n    asyncio.run(go(create_engine(1)))\n",
+        "go(create_engine(1))",
+        "script",
+    ),
+]
+
+
+@pytest.mark.parametrize(("source", "place", "giver"), GIVES_ENGINE)
+def test_code_that_gives_a_sync_engine_to_a_rewritten_factory(
+    tmp_path: Path, source: str, place: str, giver: str
+) -> None:
+    """Nothing in the function says what the engine is, and it makes an async session with it from now on."""
+    a = source_analysis(tmp_path, f"{ENGINES if 'engine)' in source else ''}{source}")
+    assert (blocked(a), codes(a)) == ([(place, "CV022")], ["CV022"])
+    [entry] = a.entries
+    assert f"`app.m.{giver}` gives " in entry.message
+    assert "`kwik.database.create_async_engine`" in (entry.fix or "")
+
+
+@pytest.mark.parametrize(
+    ("source", "made"),
+    [
+        (f"{WITH_ENGINE}def script():\n    asyncio.run(go(eng))\n", "create_session(e)"),
+        (f"{WITH_ENGINE}def run(e):\n    asyncio.run(go(e))\ndef script():\n    run(eng)\n", "create_session(e)"),
+        (f"{WITH_SCOPE}def script():\n    asyncio.run(go(Session(eng)))\n", "session_scope(session=old)"),
+    ],
+)
+def test_a_factory_that_gets_what_no_conversion_changes(tmp_path: Path, source: str, made: str) -> None:
+    """It stays sync, so the script works as before, and the factory has the one entry, and none where it is given."""
+    a = source_analysis(tmp_path, source)
+    assert (blocked(a)[0], codes(a), a.factory_sites) == ((made, "CV020"), ["CV020"], {})
+
+
+def test_a_test_that_gives_a_sync_session_to_a_rewritten_factory(tmp_path: Path) -> None:
+    """The call has a record already, for the function that it calls, and gets no second one."""
+    go = "    def go(self):\n        with session_scope(session=self.s) as t:\n            t.scalar(1)\n"
+    repo = f"class Repo:\n    def __init__(self, s):\n        self.s = s\n{go}class More(Repo):\n{go}"
+    repo += "def pick(s: Session) -> Repo:\n    return More(s)\n"
+    test = "from app.m import eng, pick\nfrom sqlalchemy.orm import Session\n"
+    write(tmp_path / "tests/test_m.py", f"{test}\n\ndef test_go():\n    pick(Session(eng)).go()\n")
+    a = source_analysis(tmp_path, f"{repo}{ROUTE}pick(session).go()\n")
+    places = [text for text, _ in blocked(a)]
+    assert (codes(a), len(places)) == (["CV054"], len(set(places)))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"{WITH_ENGINE}def script():\n    asyncio.run(go(create_async_engine(1)))\n",
+        f"{WITH_ENGINE}def script(e):\n    asyncio.run(go(e))\n",
+        f"{WITH_ENGINE}async def main(e: AsyncEngine):\n    await go(e)\n",
+        f"{JOB}async def main(job: Job):\n    await job.go()\n",
+        f"{WITH_ENGINE}async def log(e, n):\n    print(e)\n    await go(n)\nasyncio.run(log(eng, 1))\n",
+        "def go(e):\n    with create_session(e) as s:\n        s.scalar(1)\ndef script():\n    go(create_engine(1))\n",
+        f"{WITH_SCOPE}async def main(app):\n    await go(app.state.SessionLocal())\n",
+    ],
+)
+def test_code_that_gives_an_engine_as_it_should(tmp_path: Path, source: str) -> None:
+    """The engine is an async one, or may be, or nothing async is made with it."""
+    a = source_analysis(tmp_path, f"from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine\n{source}")
+    assert (a.blocked, a.entries) == ((), ())
+
+
+def test_sync_code_that_starts_what_becomes_a_coroutine(tmp_path: Path) -> None:
+    """The coroutine is run as before, but by a function that needs an async session now: also in the next run."""
+    start = "async def notify(n):\n    return n\ndef start(s: Session):\n    s.flush()\n    return notify(1)\n"
+    source = f"{start}{ROUTE}return start(session)\ndef run(s: Session):\n    asyncio.run(start(s))\n"
+    a = source_analysis(tmp_path, source)
+    assert (names(a), blocked(a)) == ({"route", "start"}, [("start(s)", "CV022")])
+    assert "`app.m.run` gives `app.m.start` a sync engine or session" in a.entries[0].message
+
+
+def test_a_main_block_that_gives_its_session_to_a_coroutine(tmp_path: Path) -> None:
+    """It has one entry, whatever it gives to how many functions."""
+    main = "if __name__ == '__main__':\n    s = create_session(create_engine(1))\n"
+    main += "    asyncio.run(sync(s))\n    asyncio.run(more(s))\n"
+    a = source_analysis(tmp_path, f"{SYNC}{SYNC.replace(' sync(', ' more(')}{main}")
+    [entry] = a.entries
+    assert entry.code == "CV022"
+    assert "`app.m` gives `app.m.sync`, `app.m.more` a sync engine or session" in entry.message
+
+
+MAIN = "async def main():\n    async with async_session_scope(session=1) as s:\n        await sync(s)\n"
+WITH_SYNC_ENGINE = OF_ENGINE.replace("create_session(e).flush()", f"await {KWIK}\n    e.connect().execute(1)")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        SCRIPT.replace("s.commit()", "s.info").format("asyncio.run(sync(s))"),
+        SCRIPT.format("asyncio.run(sync(create_async_session(1)))"),
+        f"{WITH_SYNC_ENGINE}{MADE.format('create_engine(1)')}",
+        f"{HANDS_ON.replace('Session', 'AsyncSession').replace('s.commit()', 'await s.commit()')}",
+        f"{SYNC}{MAIN}def script():\n    asyncio.run(main())\n",
+    ],
+)
+def test_sync_code_that_starts_a_coroutine_as_it_should(tmp_path: Path, source: str) -> None:
+    """The function gets an async session, or awaits nothing on the one it gets."""
+    imports = "from kwik.database import async_session_scope, create_async_session\n"
+    imports += "from sqlalchemy.ext.asyncio import AsyncSession\n"
+    a = source_analysis(tmp_path, f"{imports}{source}")
+    assert (names(a), a.blocked, a.entries) == (set(), (), ())
+
+
+OLD = "def script():\n    run(Session(eng))\n"
+MORE = "async def more(s: Session):\n    await sync(s)\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        HANDS_ON,
+        HANDS_ON.replace("run(s: Session)", "run(s)"),
+        HANDS_ON.replace("asyncio.run(sync(s))", "anyio.run(sync, s)"),
+        HANDS_ON.replace("asyncio.run(sync(s))", "def inner():\n        asyncio.run(sync(s))\n    inner()"),
+        f"{HANDS_ON.replace('asyncio.run(sync(s))', 'asyncio.run(more(s))')}{MORE}",
+        f"{OF_CONTEXT}def run(s: Session):\n    asyncio.run(sync(Context(session=s, user=None)))\n",
+    ],
+)
+def test_a_coroutine_that_gets_the_session_of_sync_code(tmp_path: Path, source: str) -> None:
+    """Its session is a sync one as before, and when async code calls it too, it has to be split."""
+    source += OLD
+    a = source_analysis(tmp_path, source)
+    if "Context" not in source:  # what kwik does with a context is a coroutine whatever it has
+        assert (a.await_sites, a.retyped_functions, a.blocked, a.entries) == ({}, {}, (), ())
+    given = "Context(session=session, user=None)" if "Context" in source else "session"
+    a = source_analysis(
+        tmp_path, f"{source}@router.get('/')\nasync def route(session: Session):\n    await sync({given})\n"
+    )
+    assert "app.m.sync" in a.split_needed
+    assert "CV020" in codes(a)
+
+
+def test_a_test_that_gives_its_session_to_a_coroutine(tmp_path: Path) -> None:
+    """The application is converted as if the test was not there, and the test needs an async session then."""
+    source = "import asyncio\nfrom app.m import sync\nfrom sqlalchemy.orm import Session\n\n\ndef test_a():\n"
+    source += "    with Session() as s:\n        asyncio.run(sync(s))\n"
+    source += "\n\ndef test_b(sync_session):\n    asyncio.run(sync(sync_session))\n"
+    write(tmp_path / "tests/test_m.py", source)
+    a = source_analysis(tmp_path, SYNC)
+    assert (awaited(a), codes(a)) == (["s.commit()"], ["CV054", "CV054"])
+    assert a.sync_tests == {"tests.test_m.test_a": ("app.m.sync",), "tests.test_m.test_b": ("app.m.sync",)}
 
 
 KNOWN = (
@@ -753,6 +1263,16 @@ def test_the_transactions_of_an_async_session(tmp_path: Path, body: str, sites: 
     """Their methods are coroutines, and one that is not entered begins when it is awaited; who gets one decides."""
     a = source_analysis(tmp_path, f"{ROUTE}{body}\n")
     assert (awaited(a), a.blocked) == (sites, ())
+
+
+def test_the_transaction_that_a_session_has(tmp_path: Path) -> None:
+    """What gives it is no coroutine, and what ends it is one."""
+    body = "session.get_transaction().rollback()\n    t = session.get_nested_transaction()\n    t.commit()\n"
+    body += "    session.connection().get_transaction().close()\n    session.in_transaction()\n"
+    a = source_analysis(tmp_path, f"{ROUTE}{body}")
+    ends = ["session.get_transaction().rollback()", "t.commit()", "session.connection().get_transaction().close()"]
+    assert awaited(a) == [*ends[:2], ends[2].removesuffix(".get_transaction().close()"), ends[2]]
+    assert (a.blocked, a.entries) == ((), ())
 
 
 def test_a_method_that_an_async_transaction_lacks(tmp_path: Path) -> None:

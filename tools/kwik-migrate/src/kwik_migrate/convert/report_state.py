@@ -545,6 +545,9 @@ class _Rules:
         # What an event handler gives the wrong session is right with the one that the handler is given.
         in_handlers = {item.target for item in self._analysis.blocked if item.reason == findings.OF_HANDLER}
         covered |= in_handlers - self._analysis.out_of_sight.keys()
+        # One that calls a coroutine function from a table has to change, as the entry of the table says.
+        of_kept = {site.caller for site in self._code.calls if site.node in self._analysis.of_kept}
+        covered |= of_kept - self._analysis.out_of_sight.keys()
         passed_on = self._analysis.passed_on
         covered |= {name for names in passed_on.values() for name in names} - self._analysis.out_of_sight.keys()
         covered |= self._analysis.unresolved.dropping
@@ -614,7 +617,9 @@ class _Rules:
                 continue
             method = method_of(ASYNC_SESSION, call.method, self._symbols.manifest)
             is_used = method is None or method.awaitable or method.context_manager
-            if is_used and not self._is_told(call, method):
+            # What code of 2.0 keeps of an async session, and awaits elsewhere, is no use of a sync one.
+            is_held = self._place(call.site.module, call.site.node) in self._analysis.run_sites
+            if is_used and not is_held and not self._is_told(call, method):
                 text = self._shown(call.site.module, call.site.node.func)
                 needs = call.needs if call.state == "unchanged" else frozenset()
                 found.append(use(call.site, text, needs, is_sync=call.state == "sync"))

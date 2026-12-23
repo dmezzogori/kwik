@@ -92,12 +92,17 @@ def test_a_question_for_a_coroutine_function_is_no_use(tmp_path: Path) -> None:
 
 
 def test_a_coroutine_in_a_thread(tmp_path: Path) -> None:
-    """The call of the thread is replaced where its result is awaited or run, and converts nothing around it."""
+    """
+    The call of the thread is replaced where its result is awaited or run, and converts nothing around it.
+
+    One that uses a session has to be awaited where it starts, since others could use the session at the same time.
+    """
     kwik, commit = f"asyncio.to_thread({KWIK.replace('(', ', ', 1)}", "asyncio.to_thread(session.commit)"
     source = f"@router.get('/')\nasync def f(session: Session):\n    await asyncio.gather({kwik}, {commit})\n"
     source += f"    job = {commit}\n    await job\n    return await {kwik}\n"
     analysis = source_analysis(tmp_path, source)
-    assert [text_at(analysis, site) for site in analysis.offload_sites] == [kwik, commit, commit, kwik]
+    assert [text_at(analysis, site) for site in analysis.offload_sites] == [kwik, kwik]
+    assert blocked(analysis) == [(commit, "CV030"), (commit, "CV030")]
     assert (analysis.await_sites, names(analysis), codes(analysis)) == ({}, set(), [])
 
 
@@ -107,7 +112,7 @@ def test_a_thread_whose_result_goes_elsewhere(tmp_path: Path) -> None:
     source = f"def g():\n    return {kwik}\n@router.get('/')\nasync def f(session: Session):\n    return {commit}\n"
     analysis = source_analysis(tmp_path, source)
     assert (analysis.offload_sites, names(analysis)) == ({}, set())
-    assert blocked(analysis) == [(kwik, "CV022"), (commit, "CV022")]
+    assert blocked(analysis) == [(kwik, "CV022"), (commit, "CV030")]
     assert all("it runs in a thread, where nothing awaits it" in entry.message for entry in analysis.entries)
 
 
@@ -124,7 +129,7 @@ def test_a_sync_session_that_only_a_thread_uses(tmp_path: Path) -> None:
     # a coroutine of kwik cannot use it there
     given = "crud_users.get, context=Context(session=s)"
     analysis = source_analysis(tmp_path / "kwik", f"{made.replace('s.commit', given)}{calls}")
-    expected = [("create_session(engine)", "CV022"), (f"asyncio.to_thread({given})", "CV022")]
+    expected = [("create_session(engine)", "CV022"), (f"asyncio.to_thread({given})", "CV030")]
     assert blocked(analysis) == expected
 
 
@@ -1810,13 +1815,20 @@ def test_what_kwik_awaits_and_cannot_be_a_coroutine(tmp_path: Path, body: str) -
         "sqlalchemy.MetaData().reflect(bind=engine)",
         "sqlalchemy.Table('x', Base.metadata, autoload_with=engine)",
         "sqlalchemy.Table('x', Base.metadata, autoload_with=session.connection())",
+        # in a thread, which the engine that becomes async cannot be used in either
+        "asyncio.to_thread(Base.metadata.create_all, engine)",
+        "asyncio.to_thread(partial(Base.metadata.create_all, bind=engine))",
+        "made.submit(Base.metadata.create_all, engine)",
+        "threading.Thread(target=Base.metadata.create_all, args=(engine,))",
+        "threading.Thread(target=Base.metadata.create_all, kwargs={'bind': engine})",
+        "threading.Timer(3, Base.metadata.create_all, [engine])",
     ],
 )
 def test_a_function_that_needs_a_sync_object(tmp_path: Path, use: str) -> None:
     """What becomes async cannot be given to it: ``run_sync`` gives it the sync one."""
     source = (
-        "from alembic.migration import MigrationContext\nfrom app.models import Base\nengine = create_engine(1)\n"
-        f"{ROUTE}create_session(engine).flush()\n    {use}\n"
+        "import threading\nfrom alembic.migration import MigrationContext\nfrom app.models import Base\n"
+        f"engine = create_engine(1)\n{ROUTE}create_session(engine).flush()\n    {use}\n"
     )
     a = source_analysis(tmp_path, source)
     assert blocked(a) == [(use, "CV030")]
@@ -2310,6 +2322,7 @@ def test_a_name_with_a_sync_and_an_async_definition(tmp_path: Path) -> None:
     source = f"{READ}if made():\n    async def f(s): ...\nelse:\n    def f(s):\n        read(s)\n"
     a = source_analysis(tmp_path, source, kept="from app.m import f\ndef report():\n    f(made())\n")
     assert a.pinned["app.m.read"] == "app.kept.report"
+    assert a.split_needed == {"app.m.read": ("app.m.f", "app.kept.report")}
 
 
 def test_the_first_root_by_name_is_reported(tmp_path: Path) -> None:

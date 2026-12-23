@@ -96,8 +96,6 @@ class Code:
     """What is awaited, or entered with ``async with``, already."""
     started: list[Site[libcst.BaseExpression]] = field(default_factory=list)
     """The same with the scope of each."""
-    awaited_names: list[tuple[libcst.Name, Scope]] = field(default_factory=list)
-    """The variables that are awaited, each with the scope of the code that does it."""
     in_annotations: set[libcst.Call] = field(default_factory=set)
     """The calls in annotations and type aliases, where Python allows no ``await``."""
     annotations: dict[tuple[libcst.Call, Scope], tuple[libcst.BaseExpression, Scope]] = field(default_factory=dict)
@@ -289,8 +287,6 @@ class _Collector(libcst.CSTVisitor):
 
     def visit_Await(self, node: libcst.Await) -> None:
         self._note_awaited(node.expression)
-        names = [part for part in parts_of(node.expression) if isinstance(part, libcst.Name)]
-        self.code.awaited_names += [(name, self.scope) for name in names]
 
     def visit_With(self, node: libcst.With) -> None:
         if node.asynchronous is not None:

@@ -2040,7 +2040,7 @@ LOOPS = {
     "a function that a coroutine calls": ("asyncio.run(load(n))", "tell(1)", True),
     "one that is converted for something else as well": (f"{GET}\n    asyncio.run(load(n))", "pick(1)", True),
     "one that starts it in another way too": (
-        "asyncio.run(load(n))\n    asyncio.new_event_loop().run_until_complete(load(n))",
+        "asyncio.run(load(n))\n    asyncio.run(*[load(n)])",
         "tell(1)",
         False,
     ),
@@ -2189,6 +2189,30 @@ def test_a_task_that_is_left_has_one_entry(tmp_path: Path, line: str, codes: lis
         split = convert_files(tmp_path / "split", files | left.files | {"pyproject.toml": SUPPORT["pyproject.toml"]})
         assert split.codes == codes
         assert convert_files(tmp_path / "split", {"pyproject.toml": SUPPORT["pyproject.toml"]}).codes == codes
+
+
+GIVES_AWAY = [
+    "log(asyncio.gather(asyncio.to_thread(db.scalar, 1), asyncio.to_thread(db.scalar, 2)))",
+    "log(asyncio.to_thread(Base.metadata.create_all, db.get_bind()))",
+    "log(list(map(db.scalar, x)))",
+    "log(db.scalar)",
+    "log(db.begin_nested())",
+    "log.t = db.begin_nested()\n        log.t.commit()",
+    "log.c = db.connection()\n        log.c.execute(1)",
+]
+"""What a task does with its session that nothing follows: a thread, a function or an object gets it."""
+
+
+@pytest.mark.parametrize("code", REASONS)
+@pytest.mark.parametrize("line", GIVES_AWAY)
+def test_a_task_that_gives_its_session_away(tmp_path: Path, line: str, code: str) -> None:
+    """It is left for that, whatever else keeps it from being split, and nothing else is said of the line."""
+    body = PLAIN_BODY if code in {"CV040", "CV043"} else PLAIN_BODY.partition("\n")[2]
+    source = f"import asyncio\nfrom app.models import Base\n{REASONS[code]}{body}        {line}\n"
+    files = SUPPORT | {"src/app/tasks.py": HEADER + source, "src/app/models.py": "from kwik.models import Base\n"}
+    left = convert_files(tmp_path / "left", files)
+    assert left.codes == ["CV042" if code == "CV043" else code]
+    assert convert_files(tmp_path / "again", files | left.files).codes == left.codes
 
 
 PASSES = "def call(function, *args):\n    function(*args)\ndef put(session: Session):\n    session.scalar(1)\n"

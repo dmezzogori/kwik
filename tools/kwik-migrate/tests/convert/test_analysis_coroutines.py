@@ -210,29 +210,17 @@ AFTERWARDS = "async def go(session: Session):\n    job = prepare(session)\n    {
         (
             "",
             "job = Job()\n    job.coro = notify(1)\n    return job",
-            AFTERWARDS.format("return await job.coro"),
+            AFTERWARDS.format("return await getattr(job, 'coro')"),
             "`job.coro`",
         ),
-        (
-            "",
-            "jobs = {}\n    jobs['a'] = notify(1)\n    return jobs",
-            AFTERWARDS.format("return await job['a']"),
-            "`return jobs`",
-        ),
-        ("", "return 1, notify(1)", AFTERWARDS.format("return await job[1]"), "`return 1, notify(1)`"),
-        (
-            "",
-            "return [notify(n) for n in 'ab']",
-            AFTERWARDS.format("return await asyncio.gather(*job)"),
-            "`return [notify(n)",
-        ),
+        ("", "return 1, notify(1)", AFTERWARDS.format("made(job[1])"), "`made(...)`"),
         ("", "job = notify(1)\n    return lambda: job", AFTERWARDS.format("return await job()"), "`lambda: job`"),
         ("", "coro = notify(1)\n    coro.close()", GO, "`coro.close`"),
         ("JOBS = []\n", "JOBS.append(notify(1))", AFTERWARDS.format("return await JOBS[0]"), "`JOBS.append(...)`"),
         (
             "class Own:\n    def __init__(self, coro):\n        self.coro = coro\n",
             "return Own(notify(1))",
-            AFTERWARDS.format("return await job.coro"),
+            AFTERWARDS.format("return await getattr(job, 'coro')"),
             "`self.coro`",
         ),
         ("class Own(Job): ...\n", "return Own(notify(1)) if work() == 8 else None", GO, "`Own(...)`"),
@@ -334,9 +322,24 @@ def test_what_a_route_returns(tmp_path: Path, returned: str) -> None:
     assert codes(a) == ["CV011"]
 
 
+@pytest.mark.parametrize(
+    ("body", "go"),
+    [
+        ("jobs = {}\n    jobs['a'] = notify(1)\n    return jobs", "return await job['a']"),
+        ("return 1, notify(1)", "return await job[1]"),
+        ("return [notify(n) for n in 'ab']", "return await asyncio.gather(*job)"),
+    ],
+)
+def test_a_coroutine_that_the_callers_await(tmp_path: Path, body: str, go: str) -> None:
+    """The function gives it to them in a container, as before."""
+    a = prepared(tmp_path, "", body, AFTERWARDS.format(go))
+    assert (names(a), awaited(a), a.entries) == ({"prepare"}, ["session.flush()", "prepare(session)"], ())
+    assert_runs_as_before(a, "go")
+
+
 def test_the_annotations_around_a_coroutine_that_goes_out_of_sight(tmp_path: Path) -> None:
     """They change like others in code that is not converted, unless it cannot await: then it was reported before."""
-    keep = "    job = Job()\n    job.coro = notify(1)\n    return job.coro\n"
+    keep = "    job = Job()\n    job.coro = notify(1)\n    return job\n"
     a = source_analysis(tmp_path, f"{START}@router.get('/')\ndef route(session: Session):\n{keep}")
     assert (a.retyped_functions, a.blocked) == ({"app.m.route": ("session",)}, ())
     held = f"def held(session: Session):\n{keep.replace('notify(1)', 'start(session)')}"
@@ -568,7 +571,7 @@ def test_a_function_that_is_converted_because_it_holds_one(tmp_path: Path) -> No
 
 def test_what_was_a_coroutine_of_a_function_that_becomes_one(tmp_path: Path) -> None:
     """It may go out of sight like that of a function that was one before; a result may not."""
-    go = AFTERWARDS.format("return await job.coro")
+    go = AFTERWARDS.format("return await getattr(job, 'coro')")
     a = prepared(
         tmp_path, STARTED.format("notify(n)"), "job = Job()\n    job.coro = start(session)\n    return job", go
     )

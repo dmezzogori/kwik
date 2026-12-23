@@ -8,6 +8,7 @@ factories and session context managers of kwik are rows of the table, but what t
 from __future__ import annotations
 
 import builtins
+from typing import Literal
 
 SESSION = "sqlalchemy.orm.Session"
 SESSIONMAKER = "sqlalchemy.orm.sessionmaker"
@@ -144,17 +145,21 @@ MAKERS = {SESSION: SESSIONMAKER, ASYNC_SESSION: ASYNC_SESSIONMAKER}
 
 BEGINS = frozenset({"begin", "begin_nested", "begin_twophase"})
 """The methods that begin a transaction; a session has no ``begin_twophase``."""
-TRANSACTIONS = {
-    (cls, method): made
-    for cls, made in (
-        (SESSION, SESSION_TRANSACTION),
-        (CONNECTION, TRANSACTION),
-        (ASYNC_SESSION, ASYNC_SESSION_TRANSACTION),
-        (ASYNC_CONNECTION, ASYNC_TRANSACTION),
-    )
-    for method in BEGINS
+TRANSACTIONS_OF = {
+    SESSION: SESSION_TRANSACTION,
+    CONNECTION: TRANSACTION,
+    ASYNC_SESSION: ASYNC_SESSION_TRANSACTION,
+    ASYNC_CONNECTION: ASYNC_TRANSACTION,
 }
+"""The class of the transactions of each of these."""
+TRANSACTIONS = {(cls, method): made for cls, made in TRANSACTIONS_OF.items() for method in BEGINS}
 """The transactions that a call of a method, an ``await`` of it, and ``with`` all give."""
+CURRENT_TRANSACTIONS = {
+    (cls, method): made
+    for cls, made in TRANSACTIONS_OF.items()
+    for method in ("get_transaction", "get_nested_transaction")
+}
+"""Those that are begun already, which a plain method gives."""
 TRANSACTION_METHODS = {
     "AsyncSessionTransaction": frozenset({"commit", "rollback"}),
     "AsyncTransaction": frozenset({"close", "commit", "prepare", "rollback"}),
@@ -172,6 +177,7 @@ METHOD_RESULTS = {
     (ASYNC_ENGINE, "connect"): ASYNC_CONNECTION,
     (ASYNC_ENGINE, OPTIONS): ASYNC_ENGINE,
     **TRANSACTIONS,
+    **CURRENT_TRANSACTIONS,
 }
 """What a call of a method gives, by the class that defines it."""
 
@@ -203,7 +209,8 @@ The coroutines that give a connection which is started already.
 Only one that is not can be entered with ``async with``, and none can be with ``with``.
 """
 
-GIVE_CONNECTIONS = frozenset({"AsyncEngine.connect", "AsyncSession.connection", f"AsyncConnection.{OPTIONS}"})
+OPENS = "AsyncEngine.connect"
+GIVE_CONNECTIONS = frozenset({OPENS, "AsyncSession.connection", f"AsyncConnection.{OPTIONS}"})
 """The coroutines that give a connection, whose own methods are coroutines then."""
 
 CLASS_ALIASES = {
@@ -331,6 +338,7 @@ CLIENT = "client"
 KWIK_APP = "kwik_app"
 """The fixture of kwik with the application that this client sends its requests to."""
 IDENTITY_CLIENT = "kwik.testing.client.IdentityAwareTestClient"
+MOCK_MODULES = ("unittest.mock", "mock")
 CLIENT_COROUTINES = frozenset(
     {"delete", "get", "head", "options", "patch", "post", "put", "query", "request", "send"},
 )
@@ -424,17 +432,34 @@ COROUTINE_CONSUMERS = frozenset(
 CREATE_TASK = "asyncio.create_task"
 GATHER = "asyncio.gather"
 """The one that runs all its arguments; of the others, it is the first one, or one of these names."""
+CALL_COROUTINE_FUNCTIONS = DEPENDENCY_MARKERS | {
+    *("kwik.database.after_commit", "kwik.runner.AsyncRunner.run", "kwik.runner.AsyncRunner.script"),
+    *("anyio.run", "anyio.from_thread.run", "asgiref.sync.async_to_sync", "starlette.background.BackgroundTask"),
+}
+"""The functions that call a coroutine function they are given, and await it."""
+START = "start"
+CALL_COROUTINE_METHODS = frozenset(
+    {
+        *("add_task", START, "start_soon", "add_event_handler", "add_exception_handler"),
+        *("push_async_callback", "push_async_exit"),
+    }
+)
+"""The methods of applications, background tasks, task groups and ``AsyncExitStack`` that do the same."""
 COROUTINE_ARGUMENTS = frozenset({"arg", "awaitable", "coro", "coro_or_future", "fs", "fut", "future", "main"})
 CONSUMERS_OF_MANY = frozenset({"asyncio.wait", "asyncio.as_completed"})
 """Those of them that take a list of coroutines, or another container of them, as one argument."""
 COROUTINE_CONSUMER_METHODS = frozenset({"create_task", "ensure_future", RUN_UNTIL_COMPLETE, "start_soon"})
 """The methods of event loops and task groups that do the same."""
+WAIT_FOR_ONE = frozenset({"asyncio.wait_for", "asyncio.shield"})
+"""Those that do nothing else at the same time, when they are awaited at once."""
 TAKE_COROUTINES = frozenset({"kwik.bridge.wait", "kwik.runner.AsyncRunner.run"})
 """The functions of kwik that run a coroutine; to any other one, it is a value like others."""
-TAKE_COROUTINE_FUNCTIONS = ("anyio.", "fastapi.", "kwik.", "starlette.", "trio.")
+TAKE_COROUTINE_FUNCTIONS = ("anyio.", "asgiref.sync.async_to_sync", "fastapi.", "kwik.", "starlette.", "trio.")
 """The libraries that await what a function gives which they are given, where that is a coroutine function."""
 STARTING_METHODS = frozenset({"start_soon", "start_task_soon"})
 """The methods of the task groups and portals of these that do, by their names alone."""
+ASKS_FOR_AWAITABLE = frozenset({"inspect.isawaitable", "inspect.iscoroutine", "asyncio.iscoroutine"})
+"""What code asks of a value that may be a coroutine, before it awaits it."""
 COROUTINE_MEMBERS = frozenset(
     {"close", "send", "throw", "__await__", *(f"cr_{part}" for part in ("await", "code", "frame", "running"))}
 )
@@ -569,6 +594,8 @@ ASYNC_MAKERS = frozenset(
     }
 )
 """What makes an object of one of the async classes in 1.x too."""
+NEED_ASYNC = frozenset({ASYNC_SESSION, ASYNC_SESSIONMAKER, *ASYNC_FACTORIES.values()})
+"""What makes an async object of another one, and fails with a sync one."""
 
 EVENT_DECORATOR = "sqlalchemy.event.listens_for"
 EVENT_LISTEN = "sqlalchemy.event.listen"
@@ -580,13 +607,22 @@ AFTER_COMMIT_EVENTS = frozenset({"after_commit", "after_transaction_end"})
 """The events of a session that ``kwik.database.after_commit`` is for."""
 CONTEXT_MANAGER = "contextlib.contextmanager"
 ASYNC_CONTEXT_MANAGER = "contextlib.asynccontextmanager"
-ENTER_ASYNC = "enter_async_context"
-"""The method of ``contextlib.AsyncExitStack`` that does what ``async with`` does."""
 CLOSING = "contextlib.closing"
 NULL_CONTEXT = "contextlib.nullcontext"
 """A context manager for ``with`` and for ``async with``."""
 GIVE_THEIR_ARGUMENT = frozenset({CLOSING, NULL_CONTEXT})
 """The context managers that give what they get."""
+ENTERS: dict[str, Literal["run", "entered"]] = {"enter_async_context": "run", "enter_context": "entered"}
+"""
+The methods of ``contextlib.AsyncExitStack`` and ``ExitStack`` that do what ``async with`` and ``with`` do.
+
+The one ``run``s what it is given, as ``held`` says it, and by the other one it is ``entered``.
+"""
+PLAIN_ENTER = "__enter__"
+PLAIN_WITH = (f".{PLAIN_ENTER}", ".__exit__")
+"""How the names of the methods end that a plain ``with`` calls."""
+STARTS = frozenset({START, "__aenter__"})
+"""The methods of a transaction or connection that do what ``await`` does."""
 ABSTRACT = "abc.abstractmethod"
 
 GETATTR = "builtins.getattr"
@@ -616,7 +652,6 @@ AWAITABLES = frozenset(
 ASKS_FOR_COROUTINE = frozenset(
     {"inspect.iscoroutinefunction", "asyncio.iscoroutinefunction", "asgiref.sync.iscoroutinefunction"}
 )
-ASKS_FOR_AWAITABLE = frozenset({"inspect.isawaitable", "inspect.iscoroutine", "asyncio.iscoroutine"})
 TASK_RUNNERS = frozenset(
     f"asyncio.{name}" for name in ("Runner", "TaskGroup", "get_event_loop", "get_running_loop", "new_event_loop")
 )
@@ -647,9 +682,12 @@ MAKES_DICTIONARY = frozenset({"builtins.dict", "collections.OrderedDict", "colle
 """Those of them that make a dictionary: a loop over one gives its keys."""
 MAKES_NO_OBJECT = MAKES_TABLE | {"builtins.open", "builtins.str", "json.load", "json.loads"}
 """The functions whose results are no objects of the project, and have none of its functions as an attribute."""
-JOINED_ITEMS = frozenset({ENUMERATE, "builtins.zip"})
+JOINED_ITEMS = frozenset({ENUMERATE, "builtins.zip", "itertools.zip_longest"})
 """Those whose items are tuples of the items of their arguments."""
 CHAINED_ITEMS = "itertools.chain"
+FLATTENED_ITEMS = "itertools.chain.from_iterable"
+BATCHED_ITEMS = "itertools.batched"
+MAPPED_ITEMS = "builtins.map"
 ITEM_METHODS = frozenset({"get", "pop", "popleft", "setdefault"})
 """The methods of a container that give one of its items."""
 HARMLESS_METHODS = frozenset({"clear", "count", "discard", "index", "keys", "remove", "reverse", "sort"})
@@ -657,7 +695,11 @@ HARMLESS_METHODS = frozenset({"clear", "count", "discard", "index", "keys", "rem
 SAME_ITEMS_METHODS = frozenset({"copy", "values"})
 PAIR_METHOD = "items"
 """The method of a dictionary whose items are tuples with an item of it."""
+PAIR_ITEM_METHOD = "popitem"
+"""The one that gives such a tuple."""
 
+SET_ITEM_METHODS = frozenset({"setitem", "delitem"})
+"""The methods of ``monkeypatch`` that change an item, whose key is the second argument."""
 REPLACING_METHODS = frozenset({"setattr", "object", "patch"})
 """The methods that put a value in the place of an attribute: those of ``monkeypatch``, and of ``mocker.patch``."""
 REPLACING_FUNCTIONS = frozenset(

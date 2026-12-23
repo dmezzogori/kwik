@@ -1766,7 +1766,8 @@ def test_the_session_of_a_kwik_context_is_async(tmp_path: Path) -> None:
         ("async with aengine.connect() as x: ...", names.ASYNC_CONNECTION),
         ("async with aengine.begin() as x: ...", names.ASYNC_CONNECTION),
         ("x = await asession.connection()", names.ASYNC_CONNECTION),
-        ("x = asession.connection()", None),
+        # a coroutine in right code, of which nothing is called; code of 1.x takes it for the connection
+        ("x = asession.connection()", names.ASYNC_CONNECTION),
         ("with other.connect() as x: ...", None),
     ],
 )

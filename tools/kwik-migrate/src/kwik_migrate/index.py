@@ -26,6 +26,11 @@ TOO_DEEP = (
     "cannot read file: its tree is too deep, as that of an `elif`, a sum, a text in parts or a chain of calls with "
     "hundreds of links is"
 )
+UNREADABLE = (
+    "cannot read file, because of an error in LibCST: it raises one for a lambda in parentheses without a space before "
+    "it, which has to be written `return (lambda: 1)`"
+)
+"""What is said of a ``TypeError``: Python reads that code."""
 
 
 @dataclass(frozen=True)
@@ -133,6 +138,9 @@ class ProjectIndex:
             return
         except libcst.ParserSyntaxError as exc:
             self.parse_errors.append(Entry("PARSE", path, exc.raw_line, f"cannot parse file: {exc.message}"))
+            return
+        except TypeError as exc:
+            self.parse_errors.append(Entry("PARSE", path, 1, f"{UNREADABLE}: {exc}"))
             return
         name = module_name(path, root)
         if name in self.modules:

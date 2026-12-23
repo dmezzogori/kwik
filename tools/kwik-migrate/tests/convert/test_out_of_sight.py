@@ -618,3 +618,12 @@ def test_a_function_that_passes_its_session_on(tmp_path: Path, source: str, use:
     # What a sync session is given to in this way is right as it is.
     main = f"{RETRY}def main():\n    with_retry(step, Session(eng))\n"
     assert "edit" not in {entry.severity for entry in kept(source_analysis(tmp_path / "b", f"{source}{main}"))}
+
+
+def test_a_long_chain_of_callers(tmp_path: Path) -> None:
+    """What the object of a method is that the last of many functions calls is followed as far as that is safe."""
+    count = 200
+    first = "class Shelf:\n    def fetch(self, s: Session):\n        s.scalar(1)\ndef f0(x, s):\n    x.fetch(s)\n"
+    steps = "".join(f"def f{number}(x, s):\n    f{number - 1}(x, s)\n" for number in range(1, count))
+    a = source_analysis(tmp_path, f"{first}{steps}{ROUTE}session.flush()\n    f{count - 1}(made(), session)\n")
+    assert "app.m.Shelf.fetch" in a.out_of_sight

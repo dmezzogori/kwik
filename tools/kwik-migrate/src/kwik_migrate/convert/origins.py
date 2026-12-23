@@ -464,7 +464,8 @@ class Origins:
     def _compute(self, expression: libcst.BaseExpression, scope: Scope, given: Given) -> Value:
         match expression:
             case libcst.NamedExpr(value=value) | libcst.Await(expression=value):
-                return self._value(value, scope, given)
+                run = self._symbols.run_in_thread(value, scope) if isinstance(value, libcst.Call) else None
+                return self._value(run or value, scope, given)
             case libcst.IfExp(body=left, orelse=right) | libcst.BooleanOperation(left=left, right=right):
                 return unite(self._values((left, right), scope, given))
             case libcst.Attribute():
@@ -665,6 +666,12 @@ class Origins:
         if param.default is not None:
             return unite([declared, self._declared(self._value(param.default, function.enclosing, ()), type_)])
         return contain([declared]) if function.parameters[position][0].startswith("var_") else declared
+
+    def is_injected(self, function: RawFunction, position: int) -> bool:
+        """Tell whether a dependency gives a function the parameter at a position, and not what calls it."""
+        param = function.parameters[position][1]
+        annotation = None if param.annotation is None else param.annotation.annotation
+        return self._dependencies(param.default, function.enclosing, annotation, function.outer) is not None
 
     def _given_to_factories(self, function: RawFunction, name: str) -> list[Site]:
         """

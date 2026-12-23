@@ -15,16 +15,16 @@ from typing import TYPE_CHECKING
 
 import libcst
 
-from kwik_migrate.convert import names
+from kwik_migrate.convert import arguments, names
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, method_of, resolve_call
 from kwik_migrate.convert.sync_objects import SyncNeed, listened, may_be_inside, sync_need, value_behind
-from kwik_migrate.convert.uses import CallSite, call_in_thread, handed_to, is_mixed
+from kwik_migrate.convert.uses import CallSite, call_in_thread, given_to, handed_to, is_mixed
 from kwik_migrate.convert.values import ANYTHING, ASYNC, LITERAL_NONE, PLAIN, SYNC, UNPROVEN, Handed, State, pack
 from kwik_migrate.convert.values import Site as FactorySite
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Iterator, Mapping
+    from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
     from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.calls import CallGraph
@@ -116,6 +116,9 @@ def _declared(function: FunctionInfo, position: int, symbols: SymbolIndex) -> Va
 
 class UntypedReader:
     """Follows the async objects that calls pass."""
+
+    FOLLOWED = State.ASYNC
+    """The state of these objects."""
 
     def __init__(  # noqa: PLR0913
         self,
@@ -294,23 +297,29 @@ class UntypedReader:
                 if function.scope.self_name is not None:
                     yield read, function, ((function.scope.self_name, holder),)
         for site in (*self._calls.get(scope, ()), *self._handed.get(scope, ())):
-            if only is not None and site.node not in only:
-                continue
-            yield from ((site, *handler) for handler in self._handler_of(site.node, scope, given))
-            call = call_in_thread(site.node, scope, self._symbols) or site.node
-            callees = self._callees.get(site.node) or ()
-            if handler is not None and not callees:
-                callees = tuple(self._found_by_value(site.node, scope, given, handler))
-            for function, passing in self._run_by(call, callees):
-                values = self._symbols.origins.passed(function, passing, scope, given)
-                bare = ((name, self._bare(value, scope)) for name, value in values)
-                kept = tuple((name, value) for name, value in bare if value != PLAIN)
-                known = {name for name, _ in kept}
-                settled = [(name, replace(value, conditions=frozenset())) for name, value in values if value.is_sync]
-                others = () if handler is None else [(name, value) for name, value in settled if name not in known]
-                # A function in this one sees its variables, whatever it is given.
-                if kept or function.enclosing is scope:
-                    yield site, function, (*kept, *others)
+            if only is None or site.node in only:
+                yield from ((site, *one) for one in self._handler_of(site.node, scope, given))
+                yield from ((site, *one) for one in self.passed_by(site, given, handler=handler))
+
+    def passed_by(
+        self, site: Site[libcst.Call], given: Given = (), *, handler: str | None = None
+    ) -> Iterator[tuple[RawFunction, Given]]:
+        """Yield the functions that a call gives async objects to, with what they are given."""
+        scope = site.scope
+        call = call_in_thread(site.node, scope, self._symbols) or site.node
+        callees = self._callees.get(site.node) or ()
+        if handler is not None and not callees:
+            callees = tuple(self._found_by_value(site.node, scope, given, handler))
+        for function, passing in self._run_by(call, callees):
+            values = self._symbols.origins.passed(function, passing, scope, given)
+            bare = ((name, self._bare(value, scope)) for name, value in values)
+            kept = tuple((name, value) for name, value in bare if value != PLAIN)
+            known = {name for name, _ in kept}
+            settled = [(name, replace(value, conditions=frozenset())) for name, value in values if value.is_sync]
+            others = () if handler is None else [(name, value) for name, value in settled if name not in known]
+            # A function in this one sees its variables, whatever it is given.
+            if kept or function.enclosing is scope:
+                yield function, (*kept, *others)
 
     def _handler_of(self, call: libcst.Call, scope: Scope, given: Given) -> Iterator[tuple[RawFunction, Given]]:
         """Yield the method ``x.write`` in ``event.listen(target, "...", x.write)``, with ``x`` as its object."""
@@ -370,19 +379,21 @@ class UntypedReader:
             # A call of a factory is replaced, so what kwik does in its own is of no matter.
             if site.node in self._factories and scope.name not in names.FACTORY_RESULTS:
                 values = (self._symbols.origins.value_for(arg.value, scope, given) for arg in site.node.args)
-                if any(self._bare(value, scope).state == State.ASYNC for value in values):
+                if any(self._bare(value, scope).state == self.FOLLOWED for value in values):
                     self.stale.add(self._factories[site.node])
-            func = site.node.func
-            if (site.node, "await") in self._known:
+            # What a thread calls is awaited as well.
+            call = arguments.run_elsewhere(site.node, lambda node: self._symbols.resolve(node, scope)) or site.node
+            func = call.func
+            if not {(site.node, "await"), (func, "await")}.isdisjoint(self._known):
                 continue
             yield from self._needs_in(site, scope, given)
             if not isinstance(func, libcst.Attribute):
                 continue
-            if (site.node, "enter") in self._known or site.node in self._settled:
+            if (site.node, "enter") in self._known or call in self._settled:
                 continue
             holder = self._value(func.value, scope, given)
             is_entered = any(item.node is site.node for item in self._entered.get(scope, ()))
-            if (holder.state == State.ASYNC or is_mixed(holder)) and self._is_unproven(site):
+            if (holder.state == State.ASYNC or is_mixed(holder)) and self._is_unproven(replace(site, node=call)):
                 target = awaitable_name(func.attr.value, holder.kind, self._symbols, is_entered=is_entered)
                 if target is None and site.node in self._code.statements:  # a transaction that is begun and dropped
                     target = awaitable_name(func.attr.value, holder.kind, self._symbols, is_entered=True)
@@ -565,3 +576,86 @@ class SyncReader(UntypedReader):
     def _bare(self, value: Value, scope: Scope) -> Value:  # noqa: ARG002
         """Return a value that is sync or has a sync object, and any other as a plain one."""
         return replace(value, conditions=frozenset()) if value.is_sync else PLAIN
+
+
+class LeftReader(UntypedReader):
+    """
+    Follows what stays sync instead, to the factories that make an async object of it, and to where one is needed.
+
+    That is what is sync for certain, and what the factories in ``rewritten`` make, which are here those that stay as
+    they are. What the callers of a function give, or an object of unknown making has, may be async, and does not count.
+    """
+
+    FOLLOWED = State.SYNC
+
+    def __init__(  # noqa: PLR0913
+        self,
+        symbols: SymbolIndex,
+        graph: CallGraph,
+        uses: Uses,
+        rewritten: AbstractSet[CallSite],
+        *,
+        stuck: AbstractSet[str],
+        kept: Mapping[Site[libcst.Call], Sequence[str]],
+    ) -> None:
+        """
+        Follow the calls of ``graph``, and those in ``kept`` of functions that are values, with these.
+
+        Of those in ``stuck``, which async code runs and which would have to await but cannot, one that says what it
+        gets is not read: it has findings of its own.
+        """
+        super().__init__(symbols, graph, uses, rewritten, frozenset())
+        for site, functions in kept.items():
+            self._callees[site.node] = [*self._callees.get(site.node, ()), *functions]
+        today = [
+            site
+            for site in graph.code.calls
+            if not site.is_quoted and symbols.resolve(site.node.func, site.scope) in names.NEED_ASYNC
+        ]
+        self.async_today = {self._at(site): site.caller for site in today}
+        """The calls that make an async object of another one before this run, each with the code around it."""
+        self._factories |= {site.node: self._at(site) for site in today}
+        self._stuck = stuck
+        self._all_wrappers = {name for wrappers in graph.wrappers.values() for name in wrappers}
+        self.typed: set[tuple[Site[libcst.Call], str]] = set()
+        """The calls in what is read that give one to a function which says that it gets an async one, with that."""
+
+    def gives_something(self, site: Site[libcst.Call]) -> bool:
+        """Tell whether a call passes something that stays sync, whatever it calls."""
+        origins, scope = self._symbols.origins, site.scope
+        return any(self._bare(origins.value(node, scope), scope) != PLAIN for node in given_to(site.node))
+
+    def passed_by(
+        self, site: Site[libcst.Call], given: Given = (), *, handler: str | None = None
+    ) -> Iterator[tuple[RawFunction, Given]]:
+        """Note the calls whose function says that it gets another kind; that of a wrapper is what it is around."""
+        for function, values in super().passed_by(site, given, handler=handler):
+            name = function.scope.name
+            is_typed = name not in self._all_wrappers and any(
+                self._has(value, State.SYNC) and self._is_typed(function, parameter) for parameter, value in values
+            )
+            if is_typed:
+                self.typed.add((site, name))
+            if not is_typed or name not in self._stuck:
+                yield function, values
+
+    def _has(self, value: Value, state: State, type_: str | None = None) -> bool:
+        return any(part.state == state for _, part in self._symbols.origins.sessions_in(value, type_))
+
+    def _is_typed(self, function: RawFunction, name: str) -> bool:
+        """Tell whether a parameter is or has an async session or the like, whoever calls the function."""
+        info = self._symbols.function_of[function.scope]
+        types = {parameter.name: parameter.type for parameter in info.parameters}
+        type_ = info.class_name if name == function.scope.self_name else types.get(name)
+        own = self._symbols.origins.value(libcst.Name(name), function.scope)
+        return self._has(own, State.ASYNC, type_)
+
+    def _bare(self, value: Value, scope: Scope) -> Value:
+        # What a session factory gives is as that is, so its own call says nothing.
+        made = {one for one in value.conditions if isinstance(one, FactorySite) and one.factory != names.SESSIONMAKER}
+        sites = self._uses.sites_of(replace(value, conditions=frozenset(made)))
+        is_left = value.state == State.ASYNC and bool(sites) and sites <= self._rewritten
+        if value.state == State.SYNC or is_left:
+            return SYNC.of_kind(value.kind)
+        is_known = value.state != State.ASYNC and (value.given is not None or value.item is not None)
+        return super()._bare(value, scope) if is_known else PLAIN

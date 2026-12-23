@@ -421,30 +421,25 @@ def test_offloaded_sessions(tmp_path: Path, body: str, expected: str | None) -> 
 
 USES_ENGINE = "def used():\n    with engine.connect() as c:\n        c.scalar(1)\n"
 IN_THREADS = "await asyncio.to_thread(c.scalar, 1)\n    await asyncio.to_thread(c.commit)"
-GIVES_CONNECTION = [
-    # what the connection does later needs an ``await`` too, also in a thread, in another function or without one
-    (f"c = await asyncio.to_thread(engine.connect)\n    {IN_THREADS}", "engine"),
-    ("c = await asyncio.to_thread(partial(engine.connect))\n    c.scalar(1)\n    c.commit()", "engine"),
-    ("job = asyncio.to_thread(engine.connect)\n    c = await job\n    c.scalar(1)", "engine"),
-    ("c, d = await asyncio.gather(asyncio.to_thread(engine.connect), made())\n    c.scalar(1)", "engine"),
-    ("c = await asyncio.to_thread(engine.connect)\n    write(c)", "engine"),
-    (f"c = await asyncio.to_thread(ctx.session.connection)\n    {IN_THREADS}", "session"),
-    # an executor, of which nothing shows what it gives back
+IN_EXECUTORS = [
+    # nothing shows what these give back
     ("await loop.run_in_executor(None, engine.connect)", "engine"),
     ("await loop.run_in_executor(None, ctx.session.commit)", "session"),
     ("await loop.run_in_executor(None, partial(ctx.session.scalar, 1))", "session"),
     ("pool.submit(ctx.session.scalar, 1)", "session"),
     ("await loop.run_in_executor(None, partial(crud_users.get, entity_id=1, context=ctx))", "session"),
 ]
+CONNECTION_HEADER = (
+    "import asyncio\nfrom functools import partial\nfrom kwik.database import create_engine\n"
+    f"from vendor import loop, made, pool\n{USERS}engine = create_engine(1)\n"
+)
+WRITES = "def write(c):\n    c.scalar(1)\n"
 
 
-@pytest.mark.parametrize(("body", "of"), GIVES_CONNECTION)
+@pytest.mark.parametrize(("body", "of"), IN_EXECUTORS)
 def test_a_thread_that_is_left(tmp_path: Path, body: str, of: str) -> None:
     """The engine that only a thread uses stays sync, and an async one, like a session, has the one entry there."""
-    header = (
-        "import asyncio\nfrom functools import partial\nfrom kwik.database import create_engine\n"
-        f"from vendor import loop, made, pool\n{USERS}engine = create_engine(1)\n"
-    ) + ("def write(c):\n    c.scalar(1)\n" if "write" in body else "")
+    header = f"{CONNECTION_HEADER}{WRITES if 'write' in body else ''}"
     function = f"async def f(ctx):\n    {body}\n"
     alone = convert_files(tmp_path / "alone", {"src/app/m.py": f"{header}{function}"})
     assert alone.files["src/app/m.py"] == f"{header}{function}"
@@ -454,6 +449,39 @@ def test_a_thread_that_is_left(tmp_path: Path, body: str, of: str) -> None:
     assert [entry.message.partition(": ")[2] for entry in shared.entries] == [
         "it runs in a thread, where nothing awaits it"
     ]
+
+
+GIVES_CONNECTION = [
+    # what the connection does later is awaited too, also in a thread; what a helper does with it has its own entry
+    (f"c = await asyncio.to_thread(engine.connect)\n    {IN_THREADS}", "await c.scalar(1)\n    await c.commit()", []),
+    ("c = await asyncio.to_thread(partial(engine.connect))\n    c.scalar(1)", "await c.scalar(1)", []),
+    ("c = await asyncio.to_thread(engine.connect)\n    write(c)", "write(c)", ["CV022"]),
+]
+
+
+@pytest.mark.parametrize(("body", "uses", "codes"), GIVES_CONNECTION)
+def test_a_thread_that_gives_a_connection(tmp_path: Path, body: str, uses: str, codes: list[str]) -> None:
+    """The coroutine takes its place when the engine is async, and what the thread gave has the same type."""
+    source = f"{CONNECTION_HEADER}{WRITES if 'write' in body else ''}{USES_ENGINE}async def f(ctx):\n    {body}\n"
+    project = convert_files(tmp_path, {"src/app/m.py": source})
+    expected = f"async def f(ctx):\n    c = await engine.connect()\n    {uses}\n"
+    assert project.files["src/app/m.py"].endswith(expected)
+    assert project.codes == codes
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "c = await asyncio.to_thread(engine.connect)\n    made(c)",
+        "job = asyncio.to_thread(engine.connect)\n    c = await job\n    c.scalar(1)",
+        "c, d = await asyncio.gather(asyncio.to_thread(engine.connect), made())\n    c.scalar(1)",
+    ],
+)
+def test_an_engine_that_only_a_thread_uses(tmp_path: Path, body: str) -> None:
+    """It works as before, where nothing shows what is done with its connection."""
+    source = f"{CONNECTION_HEADER}async def f(ctx):\n    {body}\n"
+    project = convert_files(tmp_path, {"src/app/m.py": source})
+    assert (project.files["src/app/m.py"], project.entries) == (source, [])
 
 
 @pytest.mark.parametrize(
@@ -483,13 +511,14 @@ def test_threads_and_connections_of_kwik_2(tmp_path: Path, body: str) -> None:
 
 
 def test_a_thread_that_gives_options_to_a_connection(tmp_path: Path) -> None:
-    """It gives the connection back, so the call stays there too, although the block around it is converted."""
-    gives = "d = await asyncio.to_thread(c.execution_options, x=1)"
-    body = f"with engine.connect() as c:\n        {gives}\n        d.scalar(1)"
+    """It gives the connection back, which is awaited then like the one that the block has."""
+    body = "with engine.connect() as c:\n        {}\n        {}d.scalar(1)"
     header = "import asyncio\nfrom kwik.database import create_engine\nengine = create_engine(1)\n"
-    project = convert_files(tmp_path, {"src/app/m.py": f"{header}async def f():\n    {body}\n"})
-    assert project.files["src/app/m.py"].endswith(f"async def f():\n    async {body}\n")
-    assert project.codes == ["CV022"]
+    source = f"{header}async def f():\n    {body.format('d = await asyncio.to_thread(c.execution_options, x=1)', '')}\n"
+    project = convert_files(tmp_path, {"src/app/m.py": source})
+    expected = body.format("d = await c.execution_options(x=1)", "await ")
+    assert project.files["src/app/m.py"].endswith(f"async def f():\n    async {expected}\n")
+    assert project.codes == []
 
 
 def test_an_offload_in_code_that_stays_sync(tmp_path: Path) -> None:

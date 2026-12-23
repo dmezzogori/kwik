@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, TypeGuard
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.findings import MIXED, NEEDS_ASYNC, NEEDS_SYNC
+from kwik_migrate.convert.findings import GIVEN_SYNC_ONE, MIXED, NEEDS_ASYNC, NEEDS_SYNC
 from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.inference import without_subscript
 from kwik_migrate.convert.scopes import Entered
@@ -95,7 +95,7 @@ class SyncSessions:
     @cached_property
     def _for_coroutines(self) -> set[libcst.BaseExpression]:
         """The sessions that a call gives to a coroutine function which needs an async one: the analysis says so."""
-        at = {item.site for item in self._analysis.blocked if item.reason == NEEDS_ASYNC}
+        at = {item.site for item in self._analysis.blocked if item.reason in {NEEDS_ASYNC, GIVEN_SYNC_ONE}}
         calls = [site for site in self._code.calls if at and self._at(site.module, site.node) in at]
         given = [(node, site.scope) for site in calls for node in given_to(site.node)]
         found = {node for node, _ in self._flow.behind(*given)}

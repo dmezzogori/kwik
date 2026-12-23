@@ -1,0 +1,397 @@
+"""Tests for methods of kwik and of sessions that something else calls: a thread, an event loop, a table."""
+
+from pathlib import Path
+
+import pytest
+
+from .conftest import analyse_, write_files
+from .snippets import Project, blocked, convert_files
+
+HEADER = (
+    "import asyncio\nimport anyio\nfrom functools import partial\nfrom fastapi import APIRouter\n"
+    "from fastapi.concurrency import run_in_threadpool\nfrom kwik.crud import Context, crud_users\n"
+    "from kwik.database import create_engine, create_session\nfrom sqlalchemy import Engine\n"
+    "from sqlalchemy.ext.asyncio import AsyncSession\nfrom sqlalchemy.orm import Session\n"
+    "from vendor import loop, made\nrouter = APIRouter()\nengine = create_engine(1)\n"
+    "def used():\n    with engine.connect() as c:\n        c.scalar(1)\n"
+    "@router.get('/used')\ndef uses():\n    used()\n"
+)
+"""A module whose engine becomes async."""
+F = "@router.get('/')\nasync def f(session: Session, ctx: Context, qs):\n    "
+
+
+def convert_function(tmp_path: Path, body: str, before: str = "") -> tuple[str, Project]:
+    """Convert an ``async def`` route, and return its body with the project."""
+    source = f"{HEADER}{before}{F}{body}\n"
+    project = convert_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": source})
+    start = F.replace("session: Session", "session: AsyncSession")
+    return project.files["src/app/m.py"].partition(start)[2].removesuffix("\n"), project
+
+
+def records(tmp_path: Path, body: str, before: str = "") -> list[tuple[str, str | None, str, str | None]]:
+    """Return what the analysis leaves in such a function: the code, that of its finding, why, and what to do."""
+    write_files(tmp_path, {"src/app/m.py": f"{HEADER}{before}{F}{body}\n"})
+    analysis = analyse_(tmp_path)
+    return [
+        (text, code, item.reason, item.fix)
+        for (text, code), item in zip(blocked(analysis), analysis.blocked, strict=True)
+    ]
+
+
+# -- threads ---------------------------------------------------------------------------------------------------
+
+LOAD = "def load(s: Session):\n    return s.scalar(1)\n"
+CONN = "def conn_of(s: Session):\n    return s.connection()\n"
+MAKE = "def make():\n    return create_session(engine)\n"
+TYPED = [
+    # what the thread gave is what the coroutine gives, with its type
+    (
+        "",
+        "c = await asyncio.to_thread(session.connection)\n    c.execute(1)",
+        "c = await session.connection()\n    await c.execute(1)",
+    ),
+    (
+        "",
+        "c = await run_in_threadpool(engine.connect)\n    await run_in_threadpool(c.execute, 1)\n    c.close()",
+        "c = await engine.connect()\n    await c.execute(1)\n    await c.close()",
+    ),
+    (
+        CONN,
+        "c = await asyncio.to_thread(conn_of, session)\n    c.execute(1)",
+        "c = await conn_of(session)\n    await c.execute(1)",
+    ),
+    # a factory of sessions stays in the thread, and gives an async one
+    (
+        MAKE,
+        "s = await asyncio.to_thread(make)\n    s.flush()",
+        "s = await asyncio.to_thread(make)\n    await s.flush()",
+    ),
+    # nothing else runs while one of these waits
+    (
+        "",
+        "return await asyncio.wait_for(asyncio.to_thread(session.scalar, 1), 3)",
+        "return await asyncio.wait_for(session.scalar(1), 3)",
+    ),
+    (
+        "",
+        "return await asyncio.shield(asyncio.to_thread(crud_users.get, entity_id=1, context=ctx))",
+        "return await asyncio.shield(crud_users.get(entity_id=1, context=ctx))",
+    ),
+    (LOAD, "return await asyncio.to_thread(partial(load), session)", "return await load(session)"),
+]
+
+
+@pytest.mark.parametrize(("before", "body", "expected"), TYPED)
+def test_a_thread_that_is_awaited_at_once(tmp_path: Path, before: str, body: str, expected: str) -> None:
+    """The coroutine takes its place, and what it gives is used as what the coroutine gives."""
+    found, project = convert_function(tmp_path, body, before)
+    assert (found, project.entries) == (expected, [])
+
+
+SESSION_CALL = "asyncio.to_thread(session.scalar, 1)"
+LOADS = "asyncio.to_thread(load, session)"
+AT_THE_SAME_TIME = [
+    (f"job = {SESSION_CALL}\n    return await job", [SESSION_CALL]),
+    (f"return await asyncio.gather({SESSION_CALL}, {LOADS})", [SESSION_CALL, LOADS]),
+    ("return await asyncio.gather(*[asyncio.to_thread(session.scalar, q) for q in qs])", [SESSION_CALL[:-2] + "q)"]),
+    (f"job = asyncio.create_task({SESSION_CALL})\n    return await job", [SESSION_CALL]),
+    (f"return {SESSION_CALL}", [SESSION_CALL]),
+    (
+        "job = asyncio.to_thread(crud_users.get, entity_id=1, context=ctx)\n    return await job",
+        ["asyncio.to_thread(crud_users.get, entity_id=1, context=ctx)"],
+    ),
+]
+
+
+@pytest.mark.parametrize(("body", "calls"), AT_THE_SAME_TIME)
+def test_threads_that_share_a_session(tmp_path: Path, body: str, calls: list[str]) -> None:
+    """Coroutines in their place would use the session at the same time, so each stays and is a record."""
+    found = records(tmp_path / "records", body, LOAD)
+    assert [(text, code) for text, code, *_ in found] == [(call, "CV030") for call in calls]
+    assert all("cannot run two statements at the same time" in reason for _, _, reason, _ in found)
+    assert all("one call after the other" in (fix or "") for *_, fix in found)
+    assert convert_function(tmp_path / "converted", body, LOAD)[0] == body
+
+
+def test_threads_that_share_nothing(tmp_path: Path) -> None:
+    """Each function has a session of its own, and all of them may run at the same time."""
+    own = "def load():\n    with create_session(engine) as s:\n        return s.scalar(1)\n"
+    body = "return await asyncio.gather(asyncio.to_thread(load), asyncio.to_thread(load))"
+    found, project = convert_function(tmp_path, body, own)
+    assert (found, project.entries) == ("return await asyncio.gather(load(), load())", [])
+
+
+BULK = "call it on the sync one: `await session.run_sync(lambda sync: sync.bulk_save_objects(...))`"
+LEFT = [
+    ("await asyncio.to_thread(session.bulk_save_objects, [])", "CV025", BULK),
+    ("t = await asyncio.to_thread(session.begin)", "CV032", "write `await session.begin()` in the place of the thread"),
+    ("await loop.run_in_executor(None, session.begin_nested)", "CV032", "write `await session.begin_nested()`"),
+    ("await loop.run_in_executor(None, session.commit)", "CV022", "await it in the event loop"),
+]
+
+
+@pytest.mark.parametrize(("body", "code", "fix"), LEFT)
+def test_a_thread_that_no_coroutine_replaces(tmp_path: Path, body: str, code: str, fix: str) -> None:
+    """The async session has no such method, or it does nothing in a thread: there is one entry."""
+    found, project = convert_function(tmp_path, body)
+    [entry] = project.entries
+    assert (found, entry.code) == (body, code)
+    assert (entry.fix or "").startswith(fix)
+
+
+ORDERS = [
+    ("await run_in_threadpool(partial(load, s=made(1)), made(2))", None),
+    ("await run_in_threadpool(partial(load, x=made(1)), session, x=made(2))", None),
+    ("await run_in_threadpool(partial(load, x=made(1)), session)", "await load(session, x=made(1))"),
+    ("await run_in_threadpool(partial(load, made(1)), s=made(2))", "await load(made(1), s=made(2))"),
+]
+
+
+@pytest.mark.parametrize(("body", "expected"), ORDERS)
+def test_the_order_of_the_arguments_in_a_thread(tmp_path: Path, body: str, expected: str | None) -> None:
+    """Without ``partial``, the call evaluates its arguments as they were, or it stays and has an entry."""
+    load = "def load(x, s: Session):\n    return s.scalar(x)\n"
+    found, project = convert_function(tmp_path, body, load)
+    assert found == (expected or body)
+    assert project.codes == ([] if expected else ["CV022"])
+    assert expected or "evaluated in another order" in project.entries[0].message
+
+
+GETS = [
+    ("s", "await run_in_threadpool(s.commit)", "`AsyncSession.commit`"),
+    ("s", "await loop.run_in_executor(None, s.commit)", "`AsyncSession.commit`"),
+    ("s: Engine", "await run_in_threadpool(s.connect)", "`AsyncEngine.connect`"),
+]
+
+
+@pytest.mark.parametrize(("parameter", "body", "method"), GETS)
+def test_a_thread_that_gets_an_object_without_an_async_type(
+    tmp_path: Path, parameter: str, body: str, method: str
+) -> None:
+    """Only the calls show that it is async, as for a method that is called without a thread."""
+    given = "engine" if "Engine" in parameter else "session"
+    _, project = convert_function(tmp_path, f"await go({given})", f"async def go({parameter}):\n    {body}\n")
+    [entry] = project.entries
+    assert entry.code == "CV022"
+    assert f"`app.m.go` uses {method} without awaiting: async code gives it the object" in entry.message
+
+
+def test_a_thread_that_runs_a_coroutine_function(tmp_path: Path) -> None:
+    """It gives back a coroutine that nothing awaits: an earlier run, or somebody after it, made the function one."""
+    source = f"{HEADER}async def load(s: AsyncSession):\n    await s.commit()\n"
+    source += "async def g(s: AsyncSession):\n    await asyncio.to_thread(load, s)\n"
+    [entry] = convert_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": source}).entries
+    assert (entry.code, "which `asyncio.to_thread` gets" in entry.message) == ("CV010", True)
+    source = source.replace(
+        "await asyncio.to_thread(load, s)", "await asyncio.gather(asyncio.to_thread(load, s), made())"
+    )
+    [entry] = convert_files(tmp_path / "both", {"pyproject.toml": "", "src/app/m.py": source}).entries
+    assert (entry.code, "cannot run two statements at the same time" in entry.message) == ("CV030", True)
+
+
+def test_a_dispatcher_with_a_thread_for_the_others(tmp_path: Path) -> None:
+    """What it gives to the thread is no coroutine function then, which only the code around it shows."""
+    source = (
+        f"{HEADER}class End:\n    async def refuse(self):\n        return 1\n    async def go(self, name):\n"
+        "        handler = getattr(self, name, self.refuse)\n        if asyncio.iscoroutinefunction(handler):\n"
+        "            return await handler()\n        return await run_in_threadpool(handler)\n"
+    )
+    assert "CV022" not in convert_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": source}).codes
+
+
+# -- event loops -----------------------------------------------------------------------------------------------
+
+LOOPS = [
+    ("return loop.run_until_complete(notify(1))", "return await notify(1)"),
+    ("return asyncio.new_event_loop().run_until_complete(future=notify(1))", "return await notify(1)"),
+    ("return asyncio.Runner(debug=True).run(notify(1))", "return await notify(1)"),
+    ("return anyio.run(notify, 1, backend='asyncio')", "return await notify(1)"),
+    ("return anyio.run(partial(notify, n=1))", "return await notify(n=1)"),
+    ("return anyio.from_thread.run(notify, 1)", "return await notify(1)"),
+    ("return anyio.run(crud_users.get, 1, ctx)", "return await crud_users.get(1, ctx)"),
+    ("return async_to_sync(notify)(1) + 1", "return (await notify(1)) + 1"),
+    ("return asyncio.run_coroutine_threadsafe(notify(1), loop).result()", "return await notify(1)"),
+    ("job = notify(1)\n    return loop.run_until_complete(job)", "job = notify(1)\n    return await job"),
+    # a function that is not a name, an attribute, a call or an item is called in parentheses
+    ("return anyio.run(notify if qs else other, 1)", "return await (notify if qs else other)(1)"),
+    ("return anyio.run((qs or notify), 1)", "return await (qs or notify)(1)"),
+    ("return anyio.run(partial(qs or notify, 1))", "return await (qs or notify)(1)"),
+    ("return anyio.run(lambda: notify(1))", "return await (lambda: notify(1))()"),
+    ("return anyio.run({1: notify}[1], 1)", "return await {1: notify}[1](1)"),
+    # a call that gives the function, or the coroutine, stays as a whole
+    ("return anyio.run(partial(made(qs), 1))", "return await made(qs)(1)"),
+    ("return async_to_sync(made(qs))(1)", "return await made(qs)(1)"),
+    ("return async_to_sync(made())()", "return await made()()"),
+    ("return asyncio.Runner().run(made(qs))", "return await made(qs)"),
+    ("return asyncio.Runner().run(made())", "return await made()"),
+    ("return async_to_sync(notify if qs else other)(1)", "return await (notify if qs else other)(1)"),
+]
+SYNC = "@router.get('/')\ndef f(session: Session, ctx: Context, qs):\n    session.flush()\n    "
+ASYNC = "@router.get('/')\nasync def f(session: AsyncSession, ctx: Context, qs):\n    await session.flush()\n    "
+NOTIFY = "async def notify(n):\n    return n\nasync def other(n):\n    return -n\n"
+STARTS = f"from asgiref.sync import async_to_sync\n{NOTIFY}{SYNC}"
+
+
+@pytest.mark.parametrize(("body", "expected"), LOOPS)
+def test_an_event_loop_in_a_function_that_becomes_a_coroutine(tmp_path: Path, body: str, expected: str) -> None:
+    """None can run where one runs already, so the coroutine is awaited in its place, as for ``asyncio.run``."""
+    project = convert_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": f"{HEADER}{STARTS}{body}\n"})
+    assert project.files["src/app/m.py"].partition(ASYNC)[2] == f"{expected}\n"
+    assert project.entries == []
+
+
+LAMBDAS = [
+    ("anyio.run(lambda: notify(1))", None),
+    ("anyio.from_thread.run(partial(lambda n: notify(n) if qs else other(n), 1))", None),
+    ("async_to_sync(lambda: crud_users.get(1, ctx))()", None),
+    # what a lambda needs the result of, or gives to something else, stays a finding
+    ("anyio.run(lambda: made(crud_users.get(1, ctx)))", "crud_users.get(1, ctx)"),
+    ("anyio.run(lambda: [crud_users.get(n, ctx) for n in qs][0])", "crud_users.get(n, ctx)"),
+    ("anyio.run(notify, made(lambda: other(1)))", "other(1)"),
+]
+
+
+@pytest.mark.parametrize(("body", "left"), LAMBDAS)
+def test_a_lambda_that_an_event_loop_calls(tmp_path: Path, body: str, left: str | None) -> None:
+    """The coroutine that it gives is awaited, as it was by the loop, so nothing in it has to change."""
+    write_files(tmp_path, {"src/app/m.py": f"{HEADER}{STARTS}return {body}\n"})
+    assert blocked(analyse_(tmp_path)) == ([] if left is None else [(left, "CV030")])
+
+
+@pytest.mark.parametrize(
+    ("body", "fix"),
+    [
+        ("with asyncio.Runner() as r:\n        return r.run(notify(1))", "leave the runner out"),
+        ("return asyncio.run_coroutine_threadsafe(notify(1), loop).result(3)", "in the place of the call"),
+        # a variable has what starts the loop, or what waits for it
+        ("call = async_to_sync(notify)\n    return call(1)", "in the place of the call"),
+        (
+            "job = asyncio.run_coroutine_threadsafe(notify(1), loop)\n    return job.result()",
+            "in the place of the call",
+        ),
+        ("return anyio.run(*qs)", "in the place of the call"),
+        # only of ``partial`` it is known that the call gives a function with these arguments
+        ("return anyio.run(made(qs))", "in the place of the call"),
+        ("return anyio.run(made())", "in the place of the call"),
+        ("return anyio.run(made(qs), 1)", "in the place of the call"),
+        ("return anyio.from_thread.run(made())", "in the place of the call"),
+        ("return anyio.run(partial(*qs))", "in the place of the call"),
+    ],
+)
+def test_an_event_loop_that_stays(tmp_path: Path, body: str, fix: str) -> None:
+    """Where more than the call has to change, or the call does not show the coroutine, there is one entry."""
+    project = convert_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": f"{HEADER}{STARTS}{body}\n"})
+    assert project.files["src/app/m.py"].partition(ASYNC)[2] == f"{body}\n"
+    [entry] = project.entries
+    assert (entry.code, "it fails where an event loop runs already" in entry.message) == ("CV022", True)
+    assert fix in (entry.fix or "")
+
+
+def test_a_class_that_runs_coroutines_with_a_runner(tmp_path: Path) -> None:
+    """It is there for sync code, and stays so, also when a test asks what it does in an event loop."""
+    source = (
+        f"{HEADER}async def notify(n):\n    return n\nclass Own:\n    def run(self, coro):\n"
+        "        with asyncio.Runner() as runner:\n            return runner.run(coro)\n"
+        "async def in_loop():\n    Own().run(notify(1))\n"
+    )
+    project = convert_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": source})
+    assert "    def run(self, coro):\n        with asyncio.Runner() as runner:" in project.files["src/app/m.py"]
+    assert project.entries == []
+
+
+def test_an_event_loop_in_a_variable_of_the_module(tmp_path: Path) -> None:
+    """The function that calls it is in the event loop, and the module has nothing that fails."""
+    source = f"{HEADER}{STARTS.replace(SYNC, '')}call = async_to_sync(notify)\n{SYNC}return call(1)\n"
+    [entry] = convert_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": source}).entries
+    assert (entry.code, entry.message.partition(":")[0]) == ("CV022", "`app.m.f` calls `asgiref.sync.async_to_sync`")
+
+
+def test_event_loops_of_code_that_stays_sync(tmp_path: Path) -> None:
+    """A script starts one as before, and so does a method of the project that has such a name."""
+    own = "class Own:\n    def run_until_complete(self, n):\n        return n\n"
+    source = f"{HEADER}from asgiref.sync import async_to_sync\nasync def notify(n):\n    return n\n{own}"
+    source += "def script():\n    loop.run_until_complete(notify(1))\n    anyio.run(notify, 1)\n"
+    source += "def other():\n    call = async_to_sync(notify)\n    call(1)\n"
+    kept = f"{source}{SYNC}return Own().run_until_complete(1)\n"
+    project = convert_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": kept})
+    assert "    loop.run_until_complete(notify(1))\n    anyio.run(notify, 1)\n" in project.files["src/app/m.py"]
+    assert project.files["src/app/m.py"].endswith("return Own().run_until_complete(1)\n")
+    assert project.entries == []
+
+
+# -- methods that are named and not called ---------------------------------------------------------------------
+
+GET = "`kwik.crud.autocrud.AutoCRUD.get` becomes a coroutine, and in "
+VALUES = [
+    ("g = partial(crud_users.get, context=ctx)\n    return g(entity_id=1)", "CV022", f"{GET}`app.m.f` it is kept"),
+    (
+        "t = {'a': crud_users.get}\n    return t['a'](entity_id=1, context=ctx)",
+        "CV022",
+        f"{GET}`app.m.f` a table has it",
+    ),
+    ("made(crud_users.get)", "CV011", f"{GET}`app.m.f` it is named here and not called"),
+    ("made([session.scalar])", "CV022", "`AsyncSession.scalar` becomes a coroutine, and in `app.m.f` a table has it"),
+    ("return call(session.commit)", "CV022", "`app.m.call`, which gets it, calls it without awaiting it"),
+    ("add, flush = session.add, session.flush\n    flush()", "CV022", "`AsyncSession.flush` becomes a coroutine"),
+    ("get = session.scalar\n    return list(map(get, qs))", "CV022", "`AsyncSession.scalar` becomes a coroutine"),
+    ("made.end = session.commit\n    made.end()", "CV011", "`AsyncSession.commit` becomes a coroutine"),
+    # only a task group, whose ``start`` is awaited, is known to await what it gets
+    ("made.start(session.commit)", "CV011", "`AsyncSession.commit` becomes a coroutine"),
+]
+CALLS = "def call(fn):\n    return fn()\nasync def wait(fn):\n    return await fn()\n"
+
+
+@pytest.mark.parametrize(("body", "code", "message"), VALUES)
+def test_a_method_that_is_given_as_a_value(tmp_path: Path, body: str, code: str, message: str) -> None:
+    """It is a coroutine function in 2.0, like a function of the project that becomes one, also in the next run."""
+    found, project = convert_function(tmp_path / "first", body, CALLS)
+    assert found == body
+    for entries in (project.entries, convert_files(tmp_path / "second", project.files).entries):
+        assert [entry.code for entry in entries] == [code]
+        assert message in entries[0].message
+
+
+def test_a_method_that_is_a_callback(tmp_path: Path) -> None:
+    """What is known to call it does not await it, which is a record for a later report."""
+    for number, body in enumerate(("return list(map(session.scalar, qs))", "return sorted(qs, key=session.scalar)")):
+        [(text, code, reason, _)] = records(tmp_path / str(number), body)
+        assert (text, code, reason) == ("session.scalar", "CV030", "callback that is called without being awaited")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "g = partial(crud_users.get, context=ctx)\n    return await g(entity_id=1)",
+        "t = {'a': crud_users.get}\n    return await t['a'](entity_id=1, context=ctx)",
+        "return await wait(session.commit)",
+        "made.add_task(session.commit)",
+        "made.setitem(made.overrides, crud_users.get, 1)",
+        "made.overrides.pop(crud_users.get, None)",
+        "return callable(session.commit)",
+        "jobs = [q(1) for q in (session.scalar, session.scalars)]\n    return await asyncio.gather(*jobs)",
+        "made(session.add)",
+    ],
+)
+def test_a_method_that_is_given_to_what_awaits_it(tmp_path: Path, body: str) -> None:
+    """Right code of 2.0 comes back as it is."""
+    source = f"{HEADER}{CALLS}{F}{body}\n".replace("session: Session", "session: AsyncSession")
+    source = source.replace("create_engine", "create_async_engine").partition("def used")[0]
+    source += f"{CALLS}{F}{body}\n".replace("session: Session", "session: AsyncSession")
+    project = convert_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": source})
+    assert (project.files["src/app/m.py"], project.entries) == (source, [])
+
+
+@pytest.mark.parametrize(
+    "body", ["threading.Thread(target=s.commit).start()", "made(map(s.scalar, 'ab'))", "do = [s.commit]\n    do[0]()"]
+)
+def test_a_function_that_only_names_a_method_and_that_both_sides_run(tmp_path: Path, body: str) -> None:
+    """It gets a session of either kind, so it has to be split, as when it calls the method."""
+    source = f"import threading\n{HEADER}def both(s: Session):\n    {body}\n"
+    source += "@router.get('/')\ndef f(s: Session):\n    both(s)\n"
+    files = {"pyproject.toml": '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n', "src/app/m.py": source}
+    files["src/app/kept.py"] = (
+        "from sqlalchemy import create_engine\nfrom sqlalchemy.orm import Session\nfrom app.m import both\n"
+        "def main():\n    both(Session(create_engine('x')))\n"
+    )
+    [entry] = convert_files(tmp_path, files).entries
+    assert (entry.code, entry.message.partition(" is reached")[0]) == ("CV020", "`app.m.both`")

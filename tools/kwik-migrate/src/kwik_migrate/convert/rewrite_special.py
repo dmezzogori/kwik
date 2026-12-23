@@ -34,23 +34,31 @@ with``. It raises at the first call.
 
 from __future__ import annotations
 
+from dataclasses import astuple
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import libcst
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.arguments import run_elsewhere
+from kwik_migrate.convert.brackets import primary
 from kwik_migrate.convert.callables import CallableReader
-from kwik_migrate.convert.findings import _names
-from kwik_migrate.convert.flow import END_OF_CONNECTIONS, PLAIN_ENTER, STARTS
+from kwik_migrate.convert.findings import _names, shortened
+from kwik_migrate.convert.flow import END_OF_CONNECTIONS
 from kwik_migrate.convert.inference import argument, without_subscript
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, OWNERS, method_of
+from kwik_migrate.convert.scopes import ADDING
 from kwik_migrate.convert.sites import parts_of
 from kwik_migrate.convert.symbols import FunctionInfo
-from kwik_migrate.convert.transform import CLOSE, OPEN, PRIMARIES, Hook
+from kwik_migrate.convert.transform import Hook
+from kwik_migrate.convert.uses import CallSite, any_item
 
 if TYPE_CHECKING:
     from kwik_migrate.convert.callables import Thing
+    from kwik_migrate.convert.called import Called
     from kwik_migrate.convert.resolve import Resolved
+    from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.symbols import ClassInfo
     from kwik_migrate.convert.transform import ModuleContext
 
@@ -107,6 +115,7 @@ ENTER = (
     "enter it with `async with`: it cannot be awaited. To end a transaction by hand, use "
     "`transaction = await {0}.begin()`, with `{0} = {1}`"
 )
+BEGIN_HERE = "write `await {0}` in the place of the thread, or enter `{0}` itself with `async with`"
 ENTER_SCOPE = "enter `async_session_scope(...)`, or `rolled_back_session(...)`, itself with `async with`"
 ENTER_RESULT = (
     "enter the result with `async with` where `{0}` is used, and leave `{0}` as it is: nothing is begun before that"
@@ -122,6 +131,11 @@ ENTER_CONNECTION = (
 ENTER_BEGUN = (
     "`await` has begun it by then: leave the `with` out, and await its `commit()` or `rollback()`; or take the `await` "
     "from `{}`, and enter the transaction with `async with`"
+)
+GIVEN_AWAY = "`{}` opens `{}` and gives it to `{}`, where nothing shows that it is an async connection"
+AWAIT_USES = (
+    "await its methods where they are called, as in `await connection.scalar(...)`, and close it with "
+    "`await connection.close()`; what needs a sync connection runs with `await connection.run_sync(...)`"
 )
 ENTER_CLOSING = "enter `{}` itself with `async with`, which closes it"
 AWAIT_END = (
@@ -191,6 +205,9 @@ class SpecialRewrites(Hook):
         """Tell whether the code keeps the sync objects it has."""
         return self._analysis.stays(self.context.owner, self.context.module.name)
 
+    def _at(self, module: str, node: libcst.CSTNode) -> CallSite:
+        return CallSite(module, *astuple(self._symbols.span_of(module, node)))
+
     def _async_owner(self, call: libcst.Call) -> Resolved | None:
         return self._analysis.async_method(call, self.context.owner, self.context.scope)
 
@@ -229,6 +246,7 @@ class SpecialRewrites(Hook):
             self._note_question(original)
         if original not in self._makers:
             self._note_missing(original, updated)
+        self._note_in_thread(original)
         self._note_closing(original, updated, name)
         self._note_sync_session(original)
         return updated
@@ -281,17 +299,37 @@ class SpecialRewrites(Hook):
     def _note_missing(self, call: libcst.Call, updated: libcst.Call) -> None:
         """Report a method that the async class lacks."""
         func, found = call.func, self._async_owner(call)
-        if found is None or found.kind != "session_unknown" or found.target in {QUERY, *STARTS}:
+        if found is None or found.kind != "session_unknown" or found.target in {QUERY, *names.STARTS}:
             return
-        receiver = libcst.ensure_type(updated.func, libcst.Attribute).value
+        self._report_unknown(call, func, libcst.ensure_type(updated.func, libcst.Attribute).value, found)
+
+    def _report_unknown(
+        self, call: libcst.Call, func: libcst.BaseExpression, receiver: libcst.BaseExpression, found: Resolved
+    ) -> None:
+        """Report a method that the async class lacks, with its object as ``receiver`` once it is converted."""
         message = f"`{self._caller}` calls `{self._shown(func)}`, and `{found.owner}` has no such method"
         fix = RUN_SYNC.format(self._shown(_member(receiver, names.RUN_SYNC)), found.target)
         fix += MANY_ROWS if found.target.startswith("bulk_") else ""
         if found.owner in names.TRANSACTION_METHODS:
-            fix = END_IT.format(self._shown(_primary(receiver)))
-        elif found.owner == "AsyncEngine":
-            fix = OPEN_CONNECTION.format(found.target)
-        self.context.report("CV025", call, message, fix)
+            fix = END_IT.format(self._shown(primary(receiver)))
+        is_engine = found.owner == "AsyncEngine"
+        self.context.report("CV025", call, message, OPEN_CONNECTION.format(found.target) if is_engine else fix)
+
+    def _note_in_thread(self, call: libcst.Call) -> None:
+        """Report a method that a thread calls, which the async class lacks or which begins nothing there."""
+        run = run_elsewhere(call, lambda node: self._symbols.resolve(node, self.context.scope))
+        found = None if run is None else self._async_owner(run)
+        if run is None or found is None or not isinstance(run.func, libcst.Attribute):
+            return
+        known = method_of(found.owner or "", found.target, self.context.manifest)
+        if found.kind == "session_unknown" and found.target not in names.STARTS:
+            self._report_unknown(call, run.func, run.func.value, found)
+        elif known is not None and known.context_manager and not known.awaitable:
+            message = f"{HAS.format(self._caller, self._shown(run))}, and a thread that calls it begins nothing"
+            is_engine = found.owner == "AsyncEngine"
+            opened = f"await {self._shown(libcst.Call(_member(run.func.value, CONNECT)))}"
+            fix = ENTER.format("connection", opened) if is_engine else BEGIN_HERE.format(self._shown(run))
+            self.context.report("CV032", call, message, self._in_coroutine(self.context.owner, fix))
 
     def _note_started(self, call: libcst.Call) -> None:
         """Note a transaction that ``await`` begins, or a connection that it opens: no ``with`` can enter it then."""
@@ -304,6 +342,9 @@ class SpecialRewrites(Hook):
 
     def _note_closing(self, call: libcst.Call, updated: libcst.Call, name: str) -> None:
         """Report a context manager that closes an async object without awaiting it."""
+        is_told = bool(call.args) and self.context.at(call.args[0].value) in self._analysis.reported
+        if is_told:
+            return  # what makes the object cannot stand there: the function has to change first
         if name == names.CLOSING and call.args and (cls := self._async_class(call.args[0].value)) is not None:
             message = f"`{self._caller}` has `{self._shown(call)}`, which does not await what closes an async object"
             fix = ENTER_CLOSING.format(self._shown(updated.args[0].value))
@@ -314,11 +355,13 @@ class SpecialRewrites(Hook):
         is_bare = isinstance(self.context.parents[-1], libcst.Expr)
         match self._makers[call], updated.func:
             case "factory", libcst.Attribute(value=receiver):
-                fix = ENTER.format("session", self._shown(libcst.Call(_primary(receiver))))
+                fix = ENTER.format("session", self._shown(libcst.Call(primary(receiver))))
             case "engine", libcst.Attribute(value=receiver):
                 fix = ENTER.format("connection", f"await {self._shown(libcst.Call(_member(receiver, CONNECT)))}")
             case "scope", _:
                 fix = ENTER_SCOPE
+            case "open", _:
+                fix = ENTER_CONNECTION
             case _:
                 fix = (AWAIT_BARE if is_bare else START).format(self._shown(updated))
         self._held[call] = self.context.owner, fix
@@ -327,7 +370,9 @@ class SpecialRewrites(Hook):
         """Report an async context manager that is not started, or may not be, or that is ended without ``await``."""
         found, caller = self._transactions, self.context.module.name if owner is None else owner.name
         ended = found.ended.get(call)
-        if found.is_left(call):
+        if self._analysis.held_managers.is_left(call):
+            if self._facts.uses.managers.get(call) == "started":
+                return
             why = "does not enter it with `async with`"
             if call in self._entered_with(call)[1:]:
                 return
@@ -338,35 +383,84 @@ class SpecialRewrites(Hook):
                 holder = "" if ended.owner is owner else f"`{ended.caller}` calls "
                 why = f"nothing in sight starts it before {holder}`{self._shown(ended.node)}`"
         else:
+            self._report_given_on(call, owner, fix)
             return
-        method = PLAIN_ENTER if ended is None else ended.node.func.attr.value
+        method = names.PLAIN_ENTER if ended is None else ended.node.func.attr.value
         if (ended is None or ended.owner is not owner) and self._is_returned(call, owner):
-            fix = (ENTER_RESULT if method == PLAIN_ENTER else START_RESULT).format(caller.rpartition(".")[2], method)
+            fix = (ENTER_RESULT if method == names.PLAIN_ENTER else START_RESULT).format(
+                caller.rpartition(".")[2], method
+            )
         elif method == END_OF_CONNECTIONS and call in found.started and self._makers[call] == "session":
-            fix = self._in_coroutine(ended.owner, END_IT.format(self._shown(_primary(ended.node.func.value))))
-        elif method != PLAIN_ENTER and call in found.started:
+            fix = self._in_coroutine(ended.owner, END_IT.format(self._shown(primary(ended.node.func.value))))
+        elif method != names.PLAIN_ENTER and call in found.started:
             fix = self._in_coroutine(ended.owner, AWAIT_END.format(self._shown(ended.node)))
         else:
             fix = self._in_coroutine(owner, fix)
         self.context.report("CV032", call, f"{HAS.format(caller, self._shown(call))}, and {why}", fix)
+
+    def _report_given_on(self, call: libcst.Call, owner: FunctionInfo | ClassInfo | None, fix: str) -> None:
+        """
+        Report a transaction that only calls put out of sight, in code that is sync in the source.
+
+        What gets it there got one that has begun. An ``async def`` may leave that to the function on purpose.
+        """
+        places = [node for node, _ in self._lost_at(call)]
+        is_old = isinstance(owner, FunctionInfo) and not owner.is_async
+        if is_old and places and all(isinstance(place, libcst.Call) for place in places):
+            has = HAS.format(owner.name, self._shown(call))
+            message = f"{has}, and gives it to `{shortened(places[0])}`, where nothing shows that it is begun"
+            self.context.report("CV032", call, message, self._in_coroutine(owner, fix))
 
     def _entered_with(self, call: libcst.Call) -> list[libcst.BaseExpression]:
         """Return the transactions of which a ``with`` enters one, such as ``call``: one ``async with`` mends them."""
         found = self._transactions
         item, _ = found.entered.get(call, (call, None))
         held = [part for part in parts_of(item) if self._makers.get(part, "scope") != "scope"]
-        return [part for part in held if found.is_left(part)]
+        return [part for part in held if self._analysis.held_managers.is_left(part)]
 
     def _report_started(self, call: libcst.Call, owner: FunctionInfo | ClassInfo | None, fix: str) -> None:
-        """Report what ``await`` starts where it is made, when a ``with`` enters it."""
+        """Report what ``await`` starts where it is made, when a ``with`` enters it, or when it goes out of sight."""
         node, scope = self._transactions.entered.get(call, (call, None))
-        is_another = call.func.attr.value == BEGIN_NESTED and node in self._code.awaited
-        if scope is None or is_another:
-            return
         caller = self.context.module.name if owner is None else owner.name
+        if scope is None:
+            if (place := self._out_of_sight(call)) is not None:
+                message = GIVEN_AWAY.format(caller, self._shown(call), shortened(place))
+                self.context.report("CV032", call, message, AWAIT_USES)
+            return
+        is_another = call.func.attr.value == BEGIN_NESTED and node in self._code.awaited
+        if is_another or self._at(scope.module, node) in self._analysis.reported:
+            return
         holder = "" if scope.name == caller else f"`{scope.name}` "
         message = f"{HAS.format(caller, self._shown(call))}, and {holder}enters it after `await` has started it"
         self.context.report("CV032", call, message, fix)
+
+    def _lost_at(self, call: libcst.Call) -> list[tuple[libcst.CSTNode, Scope]]:
+        """Return the places, in their order, where it is no longer known what is done with what a call gives."""
+        if self._facts.uses.managers.get(call) != "lost":
+            return []
+        site = next(site for site in self._code.calls if site.node is call)
+        fates = [fate for fate in self._facts.uses.held.fates(site, is_manager=True) if fate.kind == "lost"]
+        fates.sort(key=lambda fate: self._at(fate.scope.module, fate.node))
+        return [(fate.node, fate.scope) for fate in fates]
+
+    @cached_property
+    def _called_on(self) -> list[Called]:
+        """The calls of methods of objects that are not known, each of which has an entry."""
+        found = [one.called for one in self._analysis.unresolved.found]
+        return [called for called in found if isinstance(called.func, libcst.Attribute)]
+
+    def _out_of_sight(self, call: libcst.Call) -> libcst.CSTNode | None:
+        """Return what gets a connection that ``await`` opens, when nothing shows there what is called on it."""
+        for node, scope in self._lost_at(call):
+            is_place, place = isinstance(node, libcst.Attribute | libcst.Subscript | libcst.Call), node
+            func = getattr(node, "func", None)
+            if isinstance(func, libcst.Attribute) and func.attr.value in ADDING:
+                place = any_item(func.value)
+            is_told = any(called.func.value.deep_equals(place) for called in self._called_on)
+            if is_place and not is_told and self._symbols.origins.value(place, scope).kind is None:
+                is_closing = isinstance(node, libcst.Call) and self._symbols.resolve(node.func, scope) == names.CLOSING
+                return None if is_closing else node  # that has an entry of its own
+        return None
 
     def _is_returned(self, call: libcst.Call, owner: FunctionInfo | ClassInfo | None) -> bool:
         """Tell whether a function returns what a call in it gives; ``__enter__`` is not one that code calls by name."""
@@ -457,10 +551,5 @@ class SpecialRewrites(Hook):
         return manifest.is_coroutine(thing.name) or (known is not None and known.awaitable and not self._stays)
 
 
-def _primary(node: libcst.BaseExpression) -> libcst.BaseExpression:
-    """Return an object with parentheses around it where a member or a call of it needs them."""
-    return node if isinstance(node, PRIMARIES) else node.with_changes(lpar=[OPEN], rpar=[CLOSE])
-
-
 def _member(node: libcst.BaseExpression, name: str) -> libcst.Attribute:
-    return libcst.Attribute(_primary(node), libcst.Name(name))
+    return libcst.Attribute(primary(node), libcst.Name(name))

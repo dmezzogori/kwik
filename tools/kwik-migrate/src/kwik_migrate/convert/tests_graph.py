@@ -46,6 +46,7 @@ import libcst.matchers as m
 from libcst.helpers import get_full_name_for_node
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.brackets import PRIMARIES
 from kwik_migrate.convert.callables import UNKNOWN, CallableReader, Passing, Thing
 from kwik_migrate.convert.calls import CallGraph, ValueReference
 from kwik_migrate.convert.clients import Clients
@@ -56,7 +57,7 @@ from kwik_migrate.convert.models import Models
 from kwik_migrate.convert.origins import ASYNC_CLASSES
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.scopes import GET_FIXTURE, LOCALS, Derived, Received
-from kwik_migrate.convert.transform import PRIMARIES, Hook
+from kwik_migrate.convert.transform import Hook
 from kwik_migrate.convert.values import Handed, State
 
 if TYPE_CHECKING:

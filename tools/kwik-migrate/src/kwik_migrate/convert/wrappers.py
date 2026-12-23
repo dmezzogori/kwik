@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 import libcst
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.arguments import argument, run_elsewhere
+from kwik_migrate.convert.loops import KEPT_RUNNER, RUNNER_RUN, started_loop
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -29,6 +31,8 @@ RUNS_AFTER = "runs code after it"
 READS = "works on what it gives"
 RETURNS = "may return something else"
 NOT_AWAITED = "does not await it"
+IN_A_THREAD = "runs it in a thread"
+TO_ASYNC = "asgiref.sync.sync_to_async"
 
 
 def calls_of(wrapper: RawFunction, function: str) -> tuple[libcst.Call, ...]:
@@ -61,7 +65,7 @@ def run_by(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> tuple[libcs
     when nothing says what the object is, and a class of the project has a method of that name.
     """
     func, name = call.func, symbols.resolve(call.func, scope)
-    if name not in names.COROUTINE_CONSUMERS:
+    if name not in names.COROUTINE_CONSUMERS and started_loop(call, scope, symbols) not in {RUNNER_RUN, KEPT_RUNNER}:
         if not isinstance(func, libcst.Attribute) or func.attr.value not in names.COROUTINE_CONSUMER_METHODS:
             return ()
         cls = symbols.type_of(func.value, scope)
@@ -101,6 +105,18 @@ def without_await(wrapper: RawFunction, function: str, symbols: SymbolIndex) -> 
     variables = {node.value for node in run if isinstance(node, libcst.Name)}
     settled = {*run, *(value for name, value in code.assigned if name in variables)}
     return tuple(call for call in code.calls if call not in settled)
+
+
+def in_threads(wrapper: RawFunction, function: str, symbols: SymbolIndex) -> dict[libcst.Call, libcst.Call]:
+    """Return the calls that have a thread call ``function`` in a wrapper, each with the call that the thread makes."""
+    code = _Calls(function)
+    wrapper.node.body.visit(code)
+    made = {call: run_elsewhere(call, lambda node: symbols.resolve(node, wrapper.scope)) for call in code.others}
+    for call in code.others:
+        if isinstance(call.func, libcst.Call) and symbols.resolve(call.func.func, wrapper.scope) == TO_ASYNC:
+            given = argument(call.func, 0, "func")
+            made[call] = None if given is None else libcst.Call(given, call.args)
+    return {call: one for call, one in made.items() if one is not None and calls_function(one.func, function)}
 
 
 def doings(wrapper: RawFunction, function: str, *, of_generator: bool = False) -> tuple[str, ...]:

@@ -192,6 +192,13 @@ STATEMENTS = (
     "def fire(one):\n        return {s}.execute(1)\n    event.listen(Session, 'x', fire)",
     "t += 1 if isinstance({s}, Session) else 2",
     "t += asked({s}, engine)",
+    # What is entered or ended in another place than where it is made.
+    "n6 = nested({s})\n    t += n6.rollback()",
+    "n7 = [{s}.begin_nested()]\n    t += n7[0].rollback()",
+    "t += nested({s}).rollback()",
+    "c5 = engine.connect()\n    with c5:\n        t += c5.execute(1)",
+    "with linked() as c6:\n        t += c6.execute(1)",
+    "t += Unit({s}).run()",
 )
 # These come last in a function, so that the others are what they were without them.
 CAUGHT = "\n    except LookupError:\n        t += "
@@ -329,6 +336,21 @@ def on_change(session: Session):
 
 if not event.contains(Session, "x", on_change):
     event.listen(Session, "x", on_change)
+
+def nested(session: Session):
+    return session.begin_nested()
+
+def linked():
+    return engine.connect()
+
+class Unit:
+    def __init__(self, session: Session):
+        self.session = session
+    def run(self):
+        self.nested = self.session.begin_nested()
+        return self.end()
+    def end(self):
+        return self.nested.rollback()
 
 def add(session: Session, count, more=0):
     return session.execute(count) * 10 + more
@@ -648,6 +670,7 @@ NAMES += (
 NAMES += ("audit", "measure", "register", "both", "hidden", "raw_session", "get_db", "loose", "chain", "Loose")
 NAMES += ("clocked", "Db", "Old", "add")
 NAMES += ("copied", "Dual", "Record", "several", "pair", "held", "given", "saving", "counted", "named")
+NAMES += ("nested", "linked", "Unit")
 NAMES += ("Box", "atick", "echo", "schedule", "begun", "handed")
 NAMES += ("made_by", "made_of", "again", "retried", "engine_for", "Engines", "THINGS")
 NAMES += ("listened", "Audit", "asked", "on_change")
@@ -1263,6 +1286,15 @@ class StartedConnection:
         return SyncSession.execute(self, statement)
 
 
+class AsyncConnection(AsyncSession):
+    """A connection of an engine, which is opened when it is awaited or entered: only once."""
+
+    def __await__(self) -> Iterator[None]:
+        """Open it."""
+        yield from ()
+        return StartedConnection(self.name)
+
+
 class SyncTransaction:
     """A transaction that has begun."""
 
@@ -1356,7 +1388,7 @@ class Engine:
     def connect(self) -> object:
         """Return a connection, which has what a session has here."""
         _log("connect")
-        return (AsyncSession if self.is_async else SyncSession)(self)
+        return (AsyncConnection if self.is_async else SyncSession)(self)
 
 
 class SyncEngine(Engine):
@@ -1820,12 +1852,14 @@ def check_entries(first: Analysis, result: ConvertResult, second: Analysis, last
     async: it is the same use of the same coroutine, or a call of a function that has one. The body of a task that was
     split has another name. A hook leaves to the analysis what that reports, and may be the one that reports it in the
     second run. Of a function that nothing in sight runs, it only knows then that the session is an async one. A
-    function that stays sync, and that had an entry for something in it, may be reported as a whole.
+    function that stays sync, and that had an entry for something in it, may be reported as a whole. Of one that makes
+    a session which stays sync, for whatever reason, it is said what it gives that session to.
     """
     now = names_after(first)
     known = {(entry.code, now(entry.message.split("`")[1])) for entry in result.entries}
     left = {(now(item.holder), item.target) for item in first.blocked}
     holders = {holder for holder, _ in left}
+    makers = {now(item.holder) for item in first.blocked if item.site in first.facts.uses.factories}
     for entry in last.entries:
         holder = entry.message.split("`")[1]
         if entry.severity == "edit" and (entry.code, holder) not in known:
@@ -1836,7 +1870,7 @@ def check_entries(first: Analysis, result: ConvertResult, second: Analysis, last
                 assert holder in holders or holder not in map(now, first.in_event_loop), entry
                 continue
             assert places, entry
-            assert all(place in left or place[1] in holders for place in places), entry
+            assert all(place in left or place[0] in makers or place[1] in holders for place in places), entry
 
 
 def _covers(entry: Entry, item: Blocked, analysis: Analysis) -> bool:

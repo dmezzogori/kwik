@@ -198,6 +198,36 @@ def _overrides(symbols: SymbolIndex) -> dict[str, tuple[str, ...]]:
     return {method: tuple(sorted(others)) for method, others in sorted(found.items())}
 
 
+def reference_to(  # noqa: PLR0913, PLR0917
+    function: str,
+    site: Site[libcst.BaseExpression],
+    use: Use,
+    call: libcst.Call | None,
+    code: Code,
+    symbols: SymbolIndex,
+) -> ValueReference:
+    """Return the reference to a function that is named at a place of ``code.named``."""
+    given, receiver = site.node, call
+    while (
+        receiver in code.receivers
+        and argument(receiver, 0) is given
+        and symbols.resolve(receiver.func, site.scope) in GIVEN_BACK
+    ):
+        given, receiver = receiver, code.receivers[receiver]
+    return ValueReference(
+        function=function,
+        holder=site.caller,
+        module=site.module,
+        span=symbols.span_of(site.module, site.node),
+        use=use,
+        node=site.node,
+        call=call,
+        receiver=receiver,
+        table=code.tables.get(site.node),
+        within=site.within,
+    )
+
+
 class _Builder:
     """Finds the edges of a project."""
 
@@ -247,31 +277,7 @@ class _Builder:
             return
         for info in self.symbols.functions_behind(site.node, site.scope):
             if PROPERTIES.isdisjoint(info.decorators):
-                self.references.append(
-                    ValueReference(
-                        function=info.name,
-                        holder=site.caller,
-                        module=site.module,
-                        span=self.symbols.span_of(site.module, site.node),
-                        use=use,
-                        node=site.node,
-                        call=call,
-                        receiver=self._receiver(site, call),
-                        table=self.code.tables.get(site.node),
-                        within=site.within,
-                    )
-                )
-
-    def _receiver(self, site: Site[libcst.BaseExpression], call: libcst.Call | None) -> libcst.Call | None:
-        """Return the call that gets a function given to ``call``, which may only wrap it."""
-        given: libcst.CSTNode = site.node
-        while (
-            call in self.code.receivers
-            and argument(call, 0) is given
-            and self.symbols.resolve(call.func, site.scope) in GIVEN_BACK
-        ):
-            given, call = call, self.code.receivers[call]
-        return call
+                self.references.append(reference_to(info.name, site, use, call, self.code, self.symbols))
 
     def _add_methods(self, site: Site[libcst.CSTNode], cls: str | None, methods: Sequence[str]) -> None:
         if cls is not None and cls in self.symbols.classes:

@@ -29,16 +29,11 @@ if TYPE_CHECKING:
     Placed = tuple[libcst.BaseExpression, Scope]
     """An expression with the scope that evaluates it."""
 
-STARTS = frozenset({"start", "__aenter__"})
-"""The methods of a transaction or connection that do what ``await`` does."""
-PLAIN_ENTER = "__enter__"
 EnteredWith = Literal["async", "sync"]
 END_OF_CONNECTIONS = "close"
 """A coroutine of the async transaction of a connection, and nothing that the one of a session has."""
-ENDS = frozenset({"commit", "rollback", END_OF_CONNECTIONS, PLAIN_ENTER})
+ENDS = frozenset({"commit", "rollback", END_OF_CONNECTIONS, names.PLAIN_ENTER})
 """The methods of a sync transaction that an async one has as coroutines, or not at all."""
-ENTER = "enter_context"
-"""The method of ``contextlib.ExitStack`` that does what a plain ``with`` does."""
 
 
 class Flow:
@@ -94,7 +89,7 @@ class Flow:
             return "sync", found[0].name
         if cls and (entry := symbols.async_entry(cls)) is not None:
             return "async", entry
-        return ("sync", plain) if cls and (plain := symbols.find_method(cls, PLAIN_ENTER)) else None
+        return ("sync", plain) if cls and (plain := symbols.find_method(cls, names.PLAIN_ENTER)) else None
 
     def _sources(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[Placed]:
         """Yield what an expression takes its value from; for a function, what it returns."""
@@ -287,7 +282,7 @@ class Transactions:
         starts, begun = [(site.node, site.scope) for site in self._code.started], set()
         for site in self._code.calls:
             match site.node.func:
-                case libcst.Attribute(value=value, attr=libcst.Name(value=method)) if method in STARTS:
+                case libcst.Attribute(value=value, attr=libcst.Name(value=method)) if method in names.STARTS:
                     starts.append((value, site.scope))
                 case libcst.Attribute(attr=libcst.Name(value=method)) if method in names.BEGINS and self._awaits(site):
                     begun.add(site.node)
@@ -305,7 +300,9 @@ class Transactions:
         for site in self._code.calls:
             match site.node.func:
                 case libcst.Attribute(value=value, attr=libcst.Name(value=method)) if method in ENDS:
-                    if method == PLAIN_ENTER or (site.node not in self.started and site.node not in self._passed_on):
+                    if method == names.PLAIN_ENTER or (
+                        site.node not in self.started and site.node not in self._passed_on
+                    ):
                         calls[value, site.scope] = site
         starts = sorted(calls, key=lambda start: self._settles(calls[start]))
         return {node: calls[start] for node, start in self.behind(*starts).items()}
@@ -355,5 +352,5 @@ class Transactions:
     def _starts_nothing(self, func: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether a function out of sight is taken not to start what it is given, nor to pass it on."""
         name = self._symbols.resolve(func, scope) or ""
-        is_enter = isinstance(func, libcst.Attribute) and func.attr.value == ENTER
+        is_enter = isinstance(func, libcst.Attribute) and names.ENTERS.get(func.attr.value) == "entered"
         return is_enter or (name.startswith("builtins.") and name not in names.CONTAINERS)
