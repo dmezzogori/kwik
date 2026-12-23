@@ -6,9 +6,10 @@ mock without a coroutine of that name fails there, and so does an object of a cl
 A mock is reported once, for the first test that has it, and so is a class whose objects are such fakes:
 
 - where a coroutine of kwik gets it as its session or context, an application as its ``seed_db``, or a function or class
-  that awaits one of its methods: also through an attribute that the constructor sets, through the functions
-  that it is passed on to, and through ``partial`` or a call that runs the function in a thread. Two things do not
-  count, since they do not run: a coroutine that the test patches, and a method of another mock in the same call;
+  that awaits one of its methods: also in a context or a ``SimpleNamespace``, which a function of the tests may make,
+  through an attribute that the constructor sets, through the functions that it is passed on to, and through
+  ``partial`` or a call that runs the function in a thread. Two things do not count, since they do not run: a
+  coroutine that the test patches, and a method of another mock in the same call;
 - where it takes the place of an object with coroutines, because a test patches that, assigns it to an attribute of an
   object of the project, or overrides a dependency.
 
@@ -104,6 +105,8 @@ ANY = "*"
 OF_KWIK = {"context": ("session", ANY), "session": (ANY,)}
 """What the coroutines of kwik await of their arguments."""
 CONTEXT_FIELDS = ("session", "user")
+NAMESPACE = "types.SimpleNamespace"
+"""What takes the place of a context in some tests."""
 RETURNED = "return_value"
 OF_MOCKS = frozenset({RETURNED, names.SIDE_EFFECT, "called", "call_count", "call_args", "call_args_list"})
 ASSERTS, MAGIC = "assert_", "__"
@@ -145,6 +148,8 @@ class _Doubles:
         self._calls: dict[RawFunction, list[tuple[libcst.Call, str, set[str]]]] = {}
         self._reported: set[libcst.Call | str] = set()
         """The calls that make mocks, and the names of the classes of fakes."""
+        self._entered: dict[RawFunction, tuple[libcst.Call, Scope]] = {}
+        """The functions whose value was read last, each with the call: what that gives it is in its value."""
 
     def read(self) -> Iterator[Entry]:
         """Yield the entries, for all modules of the tests."""
@@ -301,9 +306,11 @@ class _Doubles:
         return {name: value for name, value in given.items() if value is not None}
 
     def _field(self, call: libcst.Call, name: str, scope: Scope) -> libcst.BaseExpression | None:
-        """Return the argument that an object keeps under a name: a context, or one of a class like a dataclass."""
+        """Return the argument that an object keeps under a name: a context, a namespace, or one like a dataclass."""
         symbols = self._symbols
         cls = symbols.canonical(symbols.resolve(without_subscript(call.func), scope) or "")
+        if cls == NAMESPACE:
+            return argument(call, None, name)
         fields = CONTEXT_FIELDS if cls == names.CONTEXT else ()
         if cls in symbols.classes and self._constructor(cls) is None:
             fields = (*symbols.declared_fields(cls),)
@@ -452,6 +459,7 @@ class _Doubles:
         if call in self._patches.given:
             return [self._patches.given[call]]
         functions = self._symbols.definitions_behind(call.func, scope)
+        self._entered |= dict.fromkeys(functions, (call, scope))
         return [(given, raw.scope) for raw in functions for given in raw.yielded or raw.returned]
 
     def _assigned(
@@ -471,7 +479,12 @@ class _Doubles:
                     yield value, at
                 case Received(function=function, position=position):
                     call = self._patches.injected(function, position)
-                    yield from [] if call is None else [(call, function.enclosing)]
+                    if call is not None:
+                        yield call, function.enclosing
+                    elif function in self._entered:
+                        helper, at = self._entered[function]
+                        name = function.parameters[position][1].name.value
+                        yield from ((given, at) for one, given in self._given(helper, function).items() if one == name)
 
     def _last(self, name: libcst.Name, scope: Scope, bindings: Sequence[Binding]) -> Sequence[Binding]:
         """Return the last binding of a name before the place that reads it; all where they are not in the same code."""

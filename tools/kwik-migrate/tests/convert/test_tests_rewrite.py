@@ -759,6 +759,7 @@ def circle(repo: Repo, number=1): return circle(repo, 0) if number else repo.cou
 shared = Repo()
 """
 DOUBLES = """
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, create_autospec, patch
 import pytest
 from kwik.crud import Context
@@ -787,6 +788,7 @@ class Mine:
     def __init__(self): self.repo = Repo()
 class Missing(LookupError): ...
 def make_repo(): return MagicMock()
+def context_of(session, user=None): return SimpleNamespace(session=session, user=user)
 async def give(*_): return 1
 @pytest.fixture
 def repo(): return Mock()
@@ -799,6 +801,8 @@ def with_flush():
 def right():
     mock = MagicMock(spec=Repo)
     yield mock
+@pytest.fixture
+def namespace(): return SimpleNamespace(session=Mock(), user=None)
 """
 
 
@@ -841,6 +845,12 @@ def right():
             total(FakeContext())
             total(Context(session=MagicMock(), user=None))
             total(Context(FakeSession(), None))
+            total(SimpleNamespace(session=MagicMock(), user=None))
+            total(SimpleNamespace(session=FakeSession()))
+            total(namespace)
+            total(context_of(MagicMock()))
+            total(context_of(session=FakeSession(), user=1))
+            held = context_of(made); total(held)
             add(MagicMock())
             shelf.repo = MagicMock()
             shelf.repo = Fake()
@@ -890,6 +900,11 @@ def right():
             named(MagicMock())
             named(Fake())
             total(Context(session=MagicMock(spec=AsyncSession), user=None))
+            total(SimpleNamespace(session=MagicMock(spec=AsyncSession), user=None))
+            total(SimpleNamespace(session=session, user=MagicMock()))
+            total(SimpleNamespace(session=AsyncMock()))
+            total(context_of(session, user=MagicMock()))
+            total(context_of(MagicMock(spec=AsyncSession)))
             print(MagicMock())
             with patch.object(crud_books, "create"): add(MagicMock())
             with patch.object(crud_books, "create"): crud_books.create(obj_in=1, context=MagicMock())
@@ -917,7 +932,7 @@ def test_objects_that_are_given(tmp_path: Path, given: str, code: str | None) ->
     """A mock or a fake is reported where code gets it that awaits a method which gives no coroutine there."""
     lines = dedent(given).strip().splitlines()
     tests = [
-        "def test_a(session, mocker, repo, right, unknown, with_flush):\n"
+        "def test_a(session, mocker, repo, right, unknown, with_flush, namespace):\n"
         "    made = Mock()\n    other = Mock()\n    context = Context(MagicMock(), None)\n"
         f"    shelf = Annotated(Repo())\n    {line}\n"
         for line in lines
