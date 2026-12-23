@@ -125,10 +125,11 @@ class ClientUses:
         inside = m.Name() | m.Attribute() | m.Call()
         listening = analysis.listeners.replaced.calls
         told = {node for one in (*listening, *(site.node for site in threads)) for node in m.findall(one, inside)}
-        # The analysis rewrites the thread of what it knows by itself, or reports it.
+        # The analysis rewrites the thread of what it knows by itself, or reports it: by the call or by the function.
         known = analysis.reported | analysis.offload_sites.keys()
         for site in threads:
-            if site_of(site.node, module, symbols) not in known:
+            given = [arg.value for arg in site.node.args if isinstance(arg.value, libcst.Name | libcst.Attribute)]
+            if known.isdisjoint(site_of(node, module, symbols) for node in (site.node, *given)):
                 yield Finding("CV061", site.node, IN_THREADS, CONCURRENTLY)
         yield from self._entered(code)
         said = set[tuple[int, str]]()
@@ -298,11 +299,16 @@ class ClientUses:
         return isinstance(target, libcst.Name)
 
     def _is_followed(self, call: libcst.Call, scope: Scope) -> bool:
-        """Tell whether what a call is given is followed into it, or cannot be used there for a request."""
+        """
+        Tell whether what a call is given is followed into it, or cannot be used there for a request.
+
+        The code of the application is not read for clients.
+        """
         symbols = self._symbols
-        if self._patches.is_patch(call, scope) or symbols.functions_behind(call.func, scope):
+        if self._patches.is_patch(call, scope) or (symbols.resolve(call.func, scope) or "").startswith(FOLLOWED):
             return True
-        classes = symbols.classes_named(call.func, scope)
-        if classes:
-            return any(symbols.find_method(cls, "__init__") in symbols.functions for cls in classes)
-        return (symbols.resolve(call.func, scope) or "").startswith(FOLLOWED)
+        functions = {info.name for info in symbols.functions_behind(call.func, scope)}
+        if not functions:
+            functions = {symbols.find_method(cls, "__init__") for cls in symbols.classes_named(call.func, scope)}
+        modules = {symbols.functions[name].module for name in functions if name in symbols.functions}
+        return bool(modules) and modules <= self._clients.code.keys()

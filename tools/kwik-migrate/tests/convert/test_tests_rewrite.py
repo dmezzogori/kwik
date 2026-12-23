@@ -1386,6 +1386,29 @@ def test_uses_of_the_client(tmp_path: Path, uses: str, code: str | None) -> None
 
 
 @pytest.mark.parametrize(
+    ("given", "code"),
+    [
+        ("status(client)", "CV011"),
+        ("Api(client).status()", "CV011"),
+        ("assert Api(1).check(client)", "CV011"),
+        ("status(client.get('/'))", None),
+        ("status(1); Api(1)", None),
+    ],
+)
+def test_a_client_that_the_application_gets(tmp_path: Path, given: str, code: str | None) -> None:
+    """Its code is not read for clients: what it does with one has to be looked at, as in a helper for tests there."""
+    helper = (
+        "def status(client): return client.get('/').status_code\nclass Api:\n"
+        "    def __init__(self, client): self.client = client\n    def status(self): return status(self.client)\n"
+        "    def check(self, client): return status(client)\n"
+    )
+    source = f"from app.testing import Api, status\ndef test_a(client):\n    {given}\n"
+    files = APP | {"src/app/testing.py": helper, "tests/test_a.py": source}
+    found = of_tests(convert_files(tmp_path, {name: dedent(text).lstrip() for name, text in files.items()}))
+    assert entries_at(found, "test_a", source) == ({} if code is None else {given: code})
+
+
+@pytest.mark.parametrize(
     ("call", "codes"),
     [
         ("wrap(lambda: services.add_book(MagicMock()))", "CV030 CV050"),
@@ -1415,9 +1438,11 @@ def test_a_client_in_a_thread_that_the_analysis_knows(tmp_path: Path) -> None:
         "asyncio.to_thread(self.identity.token_for, None)",
         "Thread(target=self.identity.token_for).start()",
         "await asyncio.to_thread(identity.token_for, None)",
+        "ThreadPoolExecutor().submit(self.identity.token_for, None)",
     ]
     source = (
-        "import asyncio\nfrom threading import Thread\nimport pytest\n"
+        "import asyncio\nfrom concurrent.futures import ThreadPoolExecutor\nfrom threading import Thread\n"
+        "import pytest\n"
         "from kwik.testing import IdentityAwareTestClient\n"
         "class TestIn:\n    @pytest.fixture(autouse=True)\n    def setup(self, client):\n"
         "        self.identity = IdentityAwareTestClient(client)\n"
