@@ -51,6 +51,7 @@ async def open_session(  # noqa: PLR0913
     store: AuthSessionStore,
     impersonator_user_id: int | None = None,
     parent_session_id: str | None = None,
+    continues: AuthSession | None = None,
     now: datetime | None = None,
 ) -> Token:
     """
@@ -58,6 +59,10 @@ async def open_session(  # noqa: PLR0913
 
     An impersonation session passes the impersonator and the impersonator's own session, so
     revoking that session also revokes this one.
+
+    ``continues`` is a session of the user that this one goes on from, instead of a login: it
+    takes over the ``created_at``, by which a store limits the age of a session, and expires no
+    later than that one does now. The other session stays as it is.
 
     Raises:
         ValueError: If ``impersonator_user_id`` is given without ``parent_session_id``.
@@ -67,11 +72,12 @@ async def open_session(  # noqa: PLR0913
         msg = "An impersonation session needs the impersonator's parent_session_id"
         raise ValueError(msg)
     now = now or datetime.now(UTC)
+    expires_at = _refresh_expiry(now, settings)
     record = AuthSession(
         id=_new_id(),
         user_id=user_id,
-        created_at=now,
-        expires_at=_refresh_expiry(now, settings),
+        created_at=now if continues is None else continues.created_at,
+        expires_at=expires_at if continues is None else min(expires_at, _whole_seconds(continues.expires_at)),
         refresh_token_id=_new_id(),
         impersonator_user_id=impersonator_user_id,
         parent_session_id=parent_session_id,

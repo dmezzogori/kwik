@@ -327,7 +327,7 @@ Wire the store in with the `make_store` factory shown above. `self.db.bind` is t
 - Impersonating while already impersonating is refused with `403`, with or without a store.
 - Impersonating a user who holds permissions the caller lacks is refused with `403` (see below).
 - Without a store, the impersonation token and the token `stop_impersonating` returns expire when the caller's original token does, so the pair cannot be used to renew a token.
-- `POST /login/stop_impersonating` revokes the child session and opens a fresh session for the impersonator. The impersonator's own session, possibly in use in another tab, is left alone. It answers `401` if the child or the parent is no longer active.
+- `POST /login/stop_impersonating` revokes the child session and opens a fresh session for the impersonator. The impersonator's own session, possibly in use in another tab, is left alone; the fresh one takes over its `created_at` and expires no later, so the hard cap of the store counts from the login. It answers `401` if the child or the parent is no longer active.
 - An impersonation ends when the impersonator no longer holds the impersonation permission: each request with such a token is refused with `401`, with or without a store, and a refresh revokes the child session. `POST /login/stop_impersonating` still works and gives the impersonator their own token.
 - That the target holds no permission the impersonator lacks is checked again at `POST /login/refresh`, and not on each request: a target who gains one stays within reach until the access token expires. Without a store there is no refresh, so it holds until the impersonation token ends.
 - Revoking the parent revokes the children, so the store's `revoke` must cascade.

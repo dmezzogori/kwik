@@ -172,6 +172,22 @@ async def test_open_impersonation_requires_parent(settings: BaseKwikSettings, st
         await open_session(user_id=USER_ID, impersonator_user_id=ADMIN_ID, settings=settings, store=store)
 
 
+async def test_open_session_that_continues_another_keeps_its_age_and_expires_no_later(
+    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime
+) -> None:
+    """A session that goes on from another is as old as that one, and the earlier of the two expiries is its own."""
+    lifetime = timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES)
+    token = await open_session(user_id=USER_ID, settings=settings, store=store, now=now)
+    short = await _record(store, _sid(token, settings))
+    long = replace(short, expires_at=now + lifetime * 2)
+    later = now + ONE_HOUR
+
+    for continued, expiry in ((short, short.expires_at), (long, later + lifetime)):
+        token = await open_session(user_id=USER_ID, settings=settings, store=store, continues=continued, now=later)
+        record = await _record(store, _sid(token, settings))
+        assert (record.created_at, record.expires_at) == (now, expiry)
+
+
 async def test_refresh_rotates_and_extends(
     settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime
 ) -> None:

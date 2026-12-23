@@ -167,10 +167,11 @@ async def stop_impersonating(
     Stop impersonating and return a token for the impersonator.
 
     With an auth session store, this revokes the impersonation session and opens a fresh session
-    for the impersonator; the impersonator's own session, which may be in use elsewhere, is left
-    alone. Otherwise it returns a plain access token for the impersonator, which expires when
-    the impersonation token would have: impersonating and stopping does not renew a token. An
-    impersonator who no longer holds the permission to impersonate can stop all the same.
+    for the impersonator, which is as old as the impersonator's own session and expires no later;
+    that one, which may be in use elsewhere, is left alone. Otherwise it returns a plain access
+    token for the impersonator, which expires when the impersonation token would have. Either way,
+    impersonating and stopping does not renew a token. An impersonator who no longer holds the
+    permission to impersonate can stop all the same.
 
     Raises:
         TokenValidationError: If the token is not an impersonation token.
@@ -200,7 +201,7 @@ async def stop_impersonating(
     if child is None or parent is None or not parent.is_active(now=now):
         raise InvalidBearerTokenError
     await revoke_session(session_id=child.id, store=store, now=now)
-    return await open_session(user_id=impersonator_user_id, settings=settings, store=store, now=now)
+    return await open_session(user_id=impersonator_user_id, settings=settings, store=store, continues=parent, now=now)
 
 
 @login_router.post("/reset-password")

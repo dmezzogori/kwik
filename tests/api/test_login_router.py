@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 MIN_JWT_TOKEN_LENGTH = 50
 SECONDS_PER_MINUTE = 60
 NO_GRACE_SECONDS = 0
+LONG_AGO = timedelta(days=80)
+SOON = timedelta(hours=1)
 USER_ID_WITHOUT_SESSION = 1
 LEAVER_PASSWORD = "leaverpassword123"
 LOGIN_URL = "/api/v1/login/access-token"
@@ -637,6 +639,30 @@ class TestLoginRouter:
         admin_record = await auth_store.get(admin_sid)
         assert admin_record is not None
         assert admin_record.revoked_at is None
+
+    async def test_stop_impersonating_goes_on_with_the_age_of_the_impersonators_session(
+        self,
+        client: KwikClient,
+        settings: BaseKwikSettings,
+        regular_user: User,
+        auth_store: InMemoryAuthSessionStore,
+    ) -> None:
+        """The new session counts from the login of the impersonator, so a store's limit on the age of one holds."""
+        admin = await _login(client, settings)
+        parent = await auth_store.get(decode_token(token=admin["access_token"], settings=settings).sid)
+        assert parent is not None
+        aged = replace(parent, created_at=parent.created_at - LONG_AGO, expires_at=parent.created_at + SOON)
+        await auth_store.update(aged)
+        child = await _impersonate(client, admin["access_token"], regular_user.id)
+
+        response = await client.post(STOP_IMPERSONATING_URL, headers=_bearer(child["access_token"]))
+
+        assert response.status_code == HTTPStatus.OK
+        record = await auth_store.get(decode_token(token=response.json()["access_token"], settings=settings).sid)
+        assert record is not None
+        assert record.id != aged.id
+        assert record.created_at == aged.created_at
+        assert record.expires_at == aged.expires_at.replace(microsecond=0)
 
     async def test_stop_impersonating_refused_when_parent_revoked(
         self,

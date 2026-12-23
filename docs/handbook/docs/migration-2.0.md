@@ -1278,7 +1278,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.auth.memory.InMemoryAuthSessionStore.revoke_user` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.revoke_user`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.rotate` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.rotate`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.update` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.update`. |
-| `kwik.auth.service.open_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.open_session`. |
+| `kwik.auth.service.open_session` | function | coroutine | Awaited; the store is an async store. New parameters, passed by keyword: `continues`. Also importable as `kwik.auth.open_session`. |
 | `kwik.auth.service.refresh_session` | function | coroutine | Awaited; the store is an async store. New parameters, passed by keyword: `context`. Also importable as `kwik.auth.refresh_session`. |
 | `kwik.auth.service.require_active_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.require_active_session`. |
 | `kwik.auth.service.revoke_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_session`. |
