@@ -53,7 +53,7 @@ async def seed(session: AsyncSession, settings: BaseKwikSettings) -> None:
 
 With no store the access token has no session, is valid until `ACCESS_TOKEN_EXPIRE_MINUTES` (default 10,080, seven days) and cannot be revoked one by one. `POST /login/refresh` and `POST /login/logout` answer `501`.
 
-The tokens kwik's endpoints issue in this mode carry a fingerprint of the account's password hash (the `pwd` claim), so they stop working when that password is changed or reset. A token you mint yourself with `create_token` carries it only if you pass `password_hash=`.
+The tokens kwik's endpoints issue in this mode carry a fingerprint of the account's password hash (the `pwd` claim), so they stop working when that password is changed or reset. That includes the token with which the user makes the change: after `PUT /users/me/password` the client has to log in again with the new password. A token you mint yourself with `create_token` carries it only if you pass `password_hash=`.
 
 ## Turning sessions on {#sessions-on}
 

@@ -122,7 +122,13 @@ async def update_my_password(
     token: current_token,
     store: AuthSessions,
 ) -> User:
-    """Update current user's password and revoke their other sessions."""
+    """
+    Update current user's password and revoke their other sessions.
+
+    The session of the request goes on. Without an auth session store there is none, and the
+    token of the request ends with the old password like every other token of the user: log in
+    again with the new password.
+    """
     updated = await crud_users.change_password(user_id=user.id, obj_in=obj_in, context=context)
     await revoke_user_sessions(user_id=updated.id, store=store, except_session_id=token.sid)
     return updated
