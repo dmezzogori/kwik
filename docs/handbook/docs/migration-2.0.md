@@ -367,6 +367,9 @@ These rules of authentication and access are new:
 - The privilege escalation guard refuses more: a new name for a permission, and taking away from others what the caller
   lacks. See [Privilege escalation guard](authentication.md#escalation-guard).
 
+`ApiKey.last_used_at` is no longer exact: it may be a minute old, because a request writes it only when the stored time
+is older than that.
+
 Raise `kwik.exceptions.BadRequestError` where you raised a `ValueError` to answer 400 with a text for the client. It is
 a `ValueError` too, and the one that kwik raises for a wrong filter or sort field and a wrong path of an upload. Any
 other `ValueError` still gets a 400, but logs a warning, and kwik 3 will answer it with 500: look for

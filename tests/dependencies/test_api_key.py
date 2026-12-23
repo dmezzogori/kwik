@@ -22,7 +22,7 @@ from kwik.testing.client import KwikClient
 from kwik.testing.fixtures import bind_app_sessions
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +32,8 @@ KEY_PREFIX = "kwk_"
 KEY_BYTES = 48
 SUFFIX_LENGTH = 4
 ONE_SECOND = timedelta(seconds=1)
+READ_ONLY = 1
+READ_AND_WRITE = 2
 
 
 def _make_key() -> tuple[str, str]:
@@ -131,6 +133,22 @@ class TestVerifyApiKeyValid:
 
         await session.refresh(api_key)
         assert api_key.last_used_at is not None
+
+    async def test_statements_of_a_request(
+        self, client: KwikClient, session: KwikAsyncSession, count_statements: Callable[[], int]
+    ) -> None:
+        """One reads the key with its user; the first request within a minute sends another, for the time of the use."""
+        user = await _create_user(session)
+        plaintext, key_hash = _make_key()
+        await _create_api_key(session, user, plaintext, key_hash)
+        statements = []
+
+        for _ in range(2):
+            before = count_statements()
+            await client.get("/test/protected", headers={"X-API-Key": plaintext})
+            statements.append(count_statements() - before)
+
+        assert statements == [READ_AND_WRITE, READ_ONLY]
 
 
 class TestVerifyApiKeyRejection:

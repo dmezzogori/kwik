@@ -16,17 +16,43 @@ user without triggering the JWT dependency chain.
 from __future__ import annotations
 
 import hashlib
-from datetime import UTC, datetime
-from typing import Annotated
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Annotated, Final
 
 from fastapi import Depends, Header, HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 
 from kwik.crud import Context, UserCtx
+from kwik.database import after_commit, async_session_scope
 from kwik.models.api_key import ApiKey
-from kwik.models.user import User
 
 from .session import Session  # noqa: TC001
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+LAST_USED_INTERVAL: Final[timedelta] = timedelta(minutes=1)
+"""How old ``ApiKey.last_used_at`` becomes before a request writes it again."""
+
+
+async def _record_use(sessions: Callable[[], AsyncSession], key_id: int, used_at: datetime) -> None:
+    """
+    Write when a key was used, in a short transaction of its own that waits for nobody.
+
+    Requests with one key come at the same time. If each wrote the time in its own transaction, they would run one after
+    the other, each with a connection of the pool. So a row that another transaction holds is left as it is, and so is
+    a time that another request has written meanwhile.
+    """
+    is_old = or_(ApiKey.last_used_at.is_(None), ApiKey.last_used_at <= used_at - LAST_USED_INTERVAL)
+    # The lock that an update needs: it lets others insert rows that refer to the key.
+    free = select(ApiKey.id).where(ApiKey.id == key_id, is_old).with_for_update(skip_locked=True, key_share=True)
+    async with async_session_scope(session=sessions(), commit=True) as session:
+        await session.execute(
+            update(ApiKey).where(ApiKey.id == free.scalar_subquery()).values(last_used_at=used_at),
+            execution_options={"synchronize_session": False},
+        )
 
 
 async def _verify_api_key(
@@ -46,9 +72,11 @@ async def _verify_api_key(
     4. Key is not expired (``expires_at`` is null or in the future).
     5. Linked user is active.
 
-    On success, updates ``last_used_at``, stores the resolved user on
-    ``request.state.api_key_user``, and returns a
-    ``Context(session, user)`` for the CRUD services the endpoint calls.
+    On success, stores the resolved user on ``request.state.api_key_user``,
+    and returns a ``Context(session, user)`` for the CRUD services the endpoint
+    calls. When ``last_used_at`` is older than ``LAST_USED_INTERVAL``, it is
+    written once the request has committed, so no lock is held while the
+    endpoint runs; a request that fails does not write it.
 
     Args:
         request: The incoming HTTP request (used to store resolved user).
@@ -91,15 +119,16 @@ async def _verify_api_key(
             detail="API key has expired",
         )
 
-    user = await session.get(User, api_key.user_id)
-    if user is None or not user.is_active:
+    # The query for the key has loaded its user.
+    user = api_key.user
+    if not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="API key owner is inactive",
         )
 
-    api_key.last_used_at = now
-    await session.flush()
+    if api_key.last_used_at is None or api_key.last_used_at <= now - LAST_USED_INTERVAL:
+        after_commit(session, _record_use, request.app.state.SessionLocal, api_key.id, now)
 
     # Store user on request state so has_permission can resolve it
     # without triggering the JWT dependency chain.

@@ -36,6 +36,8 @@ MODULES = (
 SHARED_MODULE = "kwik._security_core"
 SECURITY_COROUTINES = {"_assert_acting_account_active", "authenticate_from_token", "verify_password_reset_token"}
 CHECK_PERMISSIONS = "has_permission.<locals>.check_permissions"
+# New in 2.0 and called only by the module itself, so the table does not list them.
+INTERNAL = {("dependencies.api_key", "_record_use")}
 
 ROOT = next(parent for parent in Path(__file__).resolve().parents if (parent / "pyproject.toml").is_file())
 TOOL_ROOT = ROOT / "tools" / "kwik-migrate"
@@ -125,7 +127,9 @@ def test_table_lists_every_coroutine_of_the_modules() -> None:
     for module in MODULES:
         defined = defined_coroutines(module)
         assert defined, module
-        assert {qualname for listed, qualname in COROUTINES if listed == module} == defined, module
+        assert set(COROUTINES).isdisjoint(INTERNAL)
+        listed = {qualname for name, qualname in [*COROUTINES, *INTERNAL] if name == module}
+        assert listed == defined, module
     assert set(LISTED) - set(COROUTINES) == {("dependencies.permissions", CHECK_PERMISSIONS)}
 
 
