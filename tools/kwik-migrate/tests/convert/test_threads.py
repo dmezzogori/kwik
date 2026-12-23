@@ -241,6 +241,33 @@ def test_a_function_that_a_thread_gives_to_another_one(tmp_path: Path) -> None:
     assert found[0]
 
 
+PLAIN_ENGINE = "sqlalchemy.create_engine('x')"
+RUNS_WITH = [
+    # what it makes itself stays sync, and what nothing says anything of is no async session
+    (f"with Session({PLAIN_ENGINE}) as s:\n        fn(s)", "", "CV021"),
+    ("own = create_engine(1)\n    fn(create_session(own))", "", "CV021"),
+    (f"def inner(do):\n        do(Session({PLAIN_ENGINE}))\n    inner(fn)", "", "CV021"),
+    ("fn(made())", "", "CV021"),
+    # the engine that others use becomes async, and the thread may be given the session
+    ("fn(create_session(engine))", "", "CV030"),
+    ("fn(*args)", ", session", "CV030"),
+    ("fn(Session(args[0]))", ", engine", "CV030"),
+]
+
+
+@pytest.mark.parametrize("start", ["made.submit(run, load{})", "threading.Thread(target=run, args=(load{},)).start()"])
+@pytest.mark.parametrize(("body", "more", "code"), RUNS_WITH)
+def test_the_session_that_a_function_in_a_thread_gives_to_another_one(
+    tmp_path: Path, body: str, more: str, code: str, start: str
+) -> None:
+    """The function has to be edited only when an async one gets there, in both runs."""
+    before = f"import sqlalchemy\nimport threading\n{LOAD}def run(fn, *args):\n    {body}\n"
+    _, project = convert_function(tmp_path / "first", f"session.flush()\n    {start.format(more)}", before)
+    again = convert_files(tmp_path / "again", {"pyproject.toml": ""} | project.files)
+    for entries in (project.entries, again.entries):
+        assert [entry.code for entry in entries if entry.message.startswith("`app.m.load`")] == [code]
+
+
 def test_a_thread_that_runs_a_coroutine_function(tmp_path: Path) -> None:
     """It gives back a coroutine that nothing awaits: an earlier run, or somebody after it, made the function one."""
     source = f"{HEADER}async def load(s: AsyncSession):\n    await s.commit()\n"

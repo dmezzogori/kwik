@@ -185,10 +185,10 @@ class References:
 
         Of a method and those that take its place, it is the one that leaves the most to do.
         """
-        node, call = self._passing(reference)
+        node, call = self.passing(reference)
         return None if call is None else self._given(call, node, self._scope(reference))
 
-    def _passing(self, reference: ValueReference) -> tuple[libcst.BaseExpression, libcst.Call | None]:
+    def passing(self, reference: ValueReference) -> tuple[libcst.BaseExpression, libcst.Call | None]:
         """Return the call that gets a function, with the argument that is the function or its ``partial``."""
         scope, node, call = self._scope(reference), reference.node, reference.call
         while call is not None and self._symbols.resolve(call.func, scope) == names.PARTIAL:
@@ -201,7 +201,7 @@ class References:
 
         None when a function of the project that gets it is a coroutine itself, or does something around the call.
         """
-        node, call = self._passing(reference)
+        node, call = self.passing(reference)
         return call if call is not None and self._gives_back(call, node, self._scope(reference)) else None
 
     def _gives_back(self, call: libcst.Call, node: libcst.BaseExpression, scope: Scope) -> bool:
@@ -355,10 +355,22 @@ class References:
         yield from (call for _, _, uses in self._named_from(reference) for call, _ in uses.given)
         yield from (call for call, _ in self.tables.given_to(reference.node))
 
+    def calls_in(
+        self, call: libcst.Call, node: libcst.BaseExpression, scope: Scope
+    ) -> Iterator[tuple[RawFunction, libcst.Call]]:
+        """Yield the calls of ``node``, an argument of a call, that the functions which get it make, each with that."""
+        for receiver, name, _ in self._named_in([(call, node, scope)]):
+            yield from ((receiver, found) for found in calls_of(receiver, name))
+
     def _named_from(self, reference: ValueReference) -> Iterator[tuple[RawFunction, str, _Uses]]:
         """Yield the functions that get one, also from each other, with each name that it has there and its uses."""
-        node, given = self._passing(reference)
-        pending = [] if given is None else [(given, node, self._scope(reference))]
+        node, given = self.passing(reference)
+        yield from self._named_in([] if given is None else [(given, node, self._scope(reference))])
+
+    def _named_in(
+        self, pending: list[tuple[libcst.Call, libcst.BaseExpression, Scope]]
+    ) -> Iterator[tuple[RawFunction, str, _Uses]]:
+        """Yield the same for the arguments of some calls, each with the scope of its call."""
         seen: set[tuple[RawFunction, str | None]] = set()
         while pending:
             call, node, scope = pending.pop()

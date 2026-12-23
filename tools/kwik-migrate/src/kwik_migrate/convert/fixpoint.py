@@ -951,6 +951,7 @@ class Facts:
             is_run = consumer_of(reference, self.symbols) in CALLED and (
                 with_threads or not is_run_in_thread(reference, self.symbols)
             )
+            is_run = is_run and not self._gets_own_session(reference)
             # What another method of its class does with a private method is all that is ever done with it.
             is_helper = reference.function in self.roots.helpers
             is_followed = reference not in handed or follow(handed[reference].edge)
@@ -963,6 +964,26 @@ class Facts:
         for name, others in self.idle.items() if not with_idle else ():
             found[name] = {callee: None for callee in found[name] if callee not in others}
         return {name: tuple(callees) for name, callees in found.items()}
+
+    def _gets_own_session(self, reference: ValueReference) -> bool:
+        """
+        Tell whether a thread gives a function to one in sight that calls it, and that gives it no async session.
+
+        In ``pool.submit(run, purge)``, that depends on ``run``: one that it makes itself, of an engine of its own,
+        stays sync. The thread may give it a session or an engine, and it may use an engine that others use too.
+        """
+        node, thread = self.references.passing(reference)
+        made = self.threads.get(thread)
+        if made is None:
+            return False
+        scope = self.symbols.scope_named(reference.holder, reference.module, reference.span)
+        calls = [*self.references.calls_in(made, node, scope)]
+        given = [(one, function.scope) for function, call in calls for one in given_to(call)]
+        return bool(given) and not any(
+            value.state == State.ASYNC and (at is scope or not _is_made_in(at, value))
+            for one, at in (*given, *((one, scope) for one in given_to(made)))
+            for value in (self.symbols.origins.value(one, at),)
+        )
 
     def _idle_awaits(self, function: str) -> bool:
         """Tell whether a sync variant around a function uses a session or a coroutine, not counting the function."""
@@ -1282,6 +1303,12 @@ def _starts_from(node: libcst.BaseExpression, starts: Collection[str]) -> bool:
     while isinstance(node, libcst.Attribute):
         node = node.value
     return isinstance(node, libcst.Name) and node.value in starts
+
+
+def _is_made_in(scope: Scope, value: Value) -> bool:
+    """Tell whether code makes a session and the like of an engine that it makes too: nothing else has them."""
+    made = [getattr(need, "factory", "") for need in value.conditions if getattr(need, "scope", None) is scope]
+    return len(made) == len(value.conditions) and any(names.FACTORY_RESULTS.get(one) == names.ENGINE for one in made)
 
 
 def nearest(
