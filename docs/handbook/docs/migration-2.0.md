@@ -1012,7 +1012,9 @@ raises nothing, and as an entry of `pytest_plugins` it gives no fixtures. Use `k
 
 `WorkerClient` was also the way to a client of another application than that of `kwik_app`. In 2.0, write a fixture that
 starts that application with `LifespanTask(app)` of `kwik.testing.lifespan`, and gives a `KwikClient(app)` of
-`kwik.testing` inside `async with bind_app_sessions(app, session):` of `kwik.testing.fixtures`.
+`kwik.testing` inside `async with bind_app_sessions(app, session):` of `kwik.testing.fixtures`. `session` has to be the
+fixture of that name, since a session that the test makes itself is refused, and as it does not read again what it
+holds, the test calls `await session.refresh(x)` for an object `x` that it reads after a request.
 
 <!-- api-table:start -->
 
