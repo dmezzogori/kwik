@@ -142,7 +142,7 @@ def is_settled(item: Blocked, first: Analysis, second: Analysis) -> bool:
     - A function of a test under a decorator that is not known: the test shows by itself what that does.
     - A function that the framework calls as well, and that a split task gives away: what is a function like others by
       then may register it.
-    - A function that a dependency gives the session: it is an async one by then, and right for the coroutine.
+    - A function that a dependency gives the session: it is an async one by then, and right for a coroutine function.
     """
     facts = first.facts
     if (
@@ -155,7 +155,8 @@ def is_settled(item: Blocked, first: Analysis, second: Analysis) -> bool:
     is_of_task = item.target in facts.roots.async_roots and facts.is_in_split_task(item.holder)
     is_alone = item.reason == findings.IN_TABLE and (is_of_test or is_given_back or is_of_task)
     is_decorated = is_of_test and item.reason == findings.UNDER_DECORATOR
-    is_injected = item.reason in {findings.PASSES_ASYNC, findings.PASSES_ASYNC_ONE} and facts.is_injected(item.holder)
+    is_passed = item.reason in {findings.PASSES_ASYNC, findings.PASSES_ASYNC_ONE}
+    is_injected = is_passed and item.target in facts.asynchronous and facts.is_injected(item.holder)
     is_handed_on = item.reason == findings.PASSES_ASYNC and item.target not in facts.reaching
     is_shared = item.reason == findings.SHARED or is_handed_on or is_injected
     return is_alone or is_decorated or is_shared or item.target == SESSIONMAKER
@@ -214,8 +215,9 @@ def check_nothing_is_forgotten(
         if any(one.type in RETYPED and one.annotation not in RETYPED for one in info.parameters)
     } - second.in_event_loop
     named = {name for entry in last.entries for name in re.findall(r"`([^`]+)`", entry.message)}
-    # A class that a plain ``with`` enters has one entry for both of its methods.
-    named |= {f"{name}{end}" for name in named for end in PLAIN_WITH}
+    # A class that a plain ``with`` enters has one entry for both of its methods, which begins with its name.
+    entered = {entry.message.split("`")[1] for entry in last.entries if entry.code == "CV030"}
+    named |= {f"{name}{end}" for name in entered for end in PLAIN_WITH}
     # One that makes a sync session has one that speaks for the functions which enter it: they change once it has.
     managers = {item.holder for item in second.blocked if item.reason == findings.MANAGES and item.cause is None}
     named |= {caller for name in managers & named for caller in callers.get(name, ())}

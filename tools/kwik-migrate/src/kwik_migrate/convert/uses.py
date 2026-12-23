@@ -12,6 +12,7 @@ as such a call.
 from __future__ import annotations
 
 from dataclasses import astuple, dataclass, field, replace
+from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -47,7 +48,7 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.calls import CallGraph, ValueReference
     from kwik_migrate.convert.held import Manager
-    from kwik_migrate.convert.scopes import Binding, Scope
+    from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.sites import Code
     from kwik_migrate.convert.sites import Use as ValueUse
     from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
@@ -526,11 +527,32 @@ class _Finder:
             if known.context_manager:
                 manager = self.managers[call] = "used" if call in self._code.awaited else self.held.manager(site)
             is_left = manager in {"started", "entered", "kept"} or (manager == "lost" and not known.awaitable)
+            is_left = is_left or (manager is not None and self._is_of_entered_fixture(site))
             self._add(site, "await", "session", target, values=values, is_called=manager == "called", is_today=is_today)
             if is_left:
                 use, is_given = self.uses.pop(), GivenByCallers(site.caller) in values[0].conditions
                 self.begun += [use] if is_given and manager in {"entered", "kept"} else []
                 self.returned += [use] if manager == "kept" else []
+
+    def _is_of_entered_fixture(self, site: Site[libcst.Call]) -> bool:
+        """Tell whether a fixture gives what a call makes to ``async with``, which only opens one that is not open."""
+        function = self._symbols.raw_functions.get(site.scope)
+        is_entered = function is not None and function in self._entered_fixtures
+        return is_entered and any(value is site.node for value in self.held.given_by(function))
+
+    @cached_property
+    def _entered_fixtures(self) -> set[RawFunction | None]:
+        """The fixtures of which ``async with`` enters the value in each function that requests them."""
+        symbols, awaited = self._symbols, self._code.awaited
+        items = [site for site in self._code.entered if isinstance(site.node, libcst.Name) and site.node in awaited]
+        entered = {(site.scope, libcst.ensure_type(site.node, libcst.Name).value) for site in items}
+        found: dict[RawFunction | None, set[bool]] = {}
+        for scope, function in symbols.raw_functions.items() if entered else ():
+            for name in symbols.fixture_parameters(function):
+                for one in symbols.fixtures_filling(function, name):
+                    if one is not None:
+                        found.setdefault(one.function, set()).add((scope, name) in entered)
+        return {function for function, are_entered in found.items() if are_entered == {True}}
 
     def _read_offload(self, site: Site[libcst.Call]) -> None:
         """

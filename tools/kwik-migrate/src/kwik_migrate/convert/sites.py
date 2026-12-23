@@ -80,8 +80,8 @@ class Code:
     """The names and dotted names used as values, each with the call that it is an argument of."""
     tables: dict[libcst.BaseExpression, libcst.BaseExpression] = field(default_factory=dict)
     """For each of these names in a list, tuple, set or dictionary, however deep, the outermost one."""
-    receivers: dict[libcst.Call, libcst.Call] = field(default_factory=dict)
-    """For each call that is an argument of another one, that other call."""
+    receivers: dict[libcst.BaseExpression, libcst.Call] = field(default_factory=dict)
+    """For each call, tuple and list that is an argument of a call, that call."""
     bound: set[libcst.CSTNode] = field(default_factory=set)
     """The names in a lambda or comprehension that it binds itself, whatever the scope around it binds them to."""
     loops: dict[libcst.Name, libcst.BaseExpression] = field(default_factory=dict)
@@ -338,7 +338,7 @@ class _Collector(libcst.CSTVisitor):
                 self._refer(right, use, call)
             case libcst.NamedExpr(value=value):
                 self._refer(value, use, call)
-            case libcst.Call() if call is not None:
+            case libcst.Call() | libcst.Tuple() | libcst.List() if call is not None:
                 self.code.receivers[node] = call
 
     def on_visit(self, node: libcst.CSTNode) -> bool:

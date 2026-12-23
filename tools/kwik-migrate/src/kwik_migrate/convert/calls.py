@@ -207,6 +207,11 @@ def reference_to(  # noqa: PLR0913, PLR0917
     symbols: SymbolIndex,
 ) -> ValueReference:
     """Return the reference to a function that is named at a place of ``code.named``."""
+    table = code.tables.get(site.node)
+    around = None if table is None else code.receivers.get(table)
+    if around is not None and symbols.resolve(around.func, site.scope) in names.STARTED_THREADS:
+        # ``Thread(target=run, args=(load,))`` gives it on as ``pool.submit(run, load)`` does, and no table has it.
+        table, call, use = None, around, "argument"
     given, receiver = site.node, call
     while (
         receiver in code.receivers
@@ -223,7 +228,7 @@ def reference_to(  # noqa: PLR0913, PLR0917
         node=site.node,
         call=call,
         receiver=receiver,
-        table=code.tables.get(site.node),
+        table=table,
         within=site.within,
     )
 

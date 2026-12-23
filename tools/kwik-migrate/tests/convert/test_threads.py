@@ -228,6 +228,19 @@ def test_an_object_whose_method_a_thread_runs(  # noqa: PLR0913, PLR0917
     assert (entry.code, f"`app.m.Worker.run` {said}" in entry.message) == (code, True)
 
 
+def test_a_function_that_a_thread_gives_to_another_one(tmp_path: Path) -> None:
+    """The tuple with the arguments of a thread is no table: it is as with a pool, in both runs."""
+    before = "import threading\ndef load(s: Session):\n    s.scalar(1)\ndef run(fn):\n    fn(create_session(engine))\n"
+    found = []
+    for number, start in enumerate(("made.submit(run, load)", "threading.Thread(target=run, args=(load,)).start()")):
+        _, project = convert_function(tmp_path / f"first{number}", f"load(session)\n    {start}", before)
+        again = convert_files(tmp_path / f"again{number}", {"pyproject.toml": ""} | project.files)
+        found.append([(one.code, one.message, one.fix) for one in (*project.entries, *again.entries)])
+    assert found[0] == found[1]
+    assert {code for code, *_ in found[0]} & {"CV011", "CV022"} == set()
+    assert found[0]
+
+
 def test_a_thread_that_runs_a_coroutine_function(tmp_path: Path) -> None:
     """It gives back a coroutine that nothing awaits: an earlier run, or somebody after it, made the function one."""
     source = f"{HEADER}async def load(s: AsyncSession):\n    await s.commit()\n"

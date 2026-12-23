@@ -658,6 +658,22 @@ def test_what_is_put_back_where_it_is_from(tmp_path: Path, place: str, again: st
     assert project.entries == []
 
 
+FIXTURE = "import pytest\n@pytest.fixture\ndef opening(engine):\n    return engine.connect()\n"
+ENTERS_IT = "async def test_a(opening):\n    async with opening as c:\n        await c.commit()\n"
+
+
+def test_a_connection_of_a_fixture_that_every_test_enters(tmp_path: Path) -> None:
+    """Right code of 2.0 comes back as it is: ``async with`` opens the connection."""
+    source = f"{FIXTURE}{ENTERS_IT}"
+    project = convert_files(tmp_path / "all", {"tests/test_m.py": source})
+    assert (project.files["tests/test_m.py"], project.entries) == (source, [])
+    # Another test uses it as code of 1.x does, for which it has to be open.
+    source += "def test_b(opening):\n    opening.commit()\n"
+    project = convert_files(tmp_path / "one", {"tests/test_m.py": source})
+    assert "    return await engine.connect()\n" in project.files["tests/test_m.py"]
+    assert project.codes == ["CV032"]
+
+
 # -- calls that give something to await ------------------------------------------------------------------------
 
 LATER = "async def later(n):\n    return n\n"
