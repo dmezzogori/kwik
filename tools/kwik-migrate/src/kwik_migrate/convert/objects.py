@@ -233,7 +233,7 @@ class ObjectReader:
             if depth < MAX_DEPTH:
                 walker.run_function(info.node, given)
             values = frozenset(value for value in walker.returned if objects_in(frozenset({value})))
-            self._gives_back[key] = GivenBack(values, walker.own, walker.left_added, walker.left)
+            self._gives_back[key] = GivenBack(values, walker.own, walker.left_added, walker.left, walker.left_saved)
         return self._gives_back[key]
 
     def loaded_by(self, function: str, depth: int) -> set[str]:
@@ -266,6 +266,8 @@ class _Walker(CallReader):
         self.returned: Values = NOTHING
         self.left_added: set[Key] = set()
         """What is added to the session, and not flushed, where the function ends."""
+        self.left_saved: set[Key] = set()
+        """What is committed there."""
         self.left: dict[str, set[Entity | None]] = {}
         """What the objects that it got as new ones are there, by their parameter: None for one without a name."""
         self._expires = False
@@ -324,6 +326,7 @@ class _Walker(CallReader):
 
         self.returned |= change(values, with_noted)
         self.left_added |= state.added()
+        self.left_saved |= state.saved | state.fresh
         objects = set().union(*map(objects_in, state.values.values()))
         for key, parameter in self.own.items():
             if parameter:
@@ -470,11 +473,13 @@ class _Walker(CallReader):
 
     def _try(self, node: libcst.Try | libcst.TryStar) -> None:
         raised: State | None = self.state.copy()
+        begun, self._begun = self._begun, []
         for statement in self._statements(node.body):
             if self._state is None:
                 break
             self._statement(statement)
-            raised = join([raised, self._state])
+            raised = join([raised, *self._begun, self._state])
+        self._begun = begun
         if self._state is not None and node.orelse is not None:
             self._run(node.orelse)
         ends = [self._state]

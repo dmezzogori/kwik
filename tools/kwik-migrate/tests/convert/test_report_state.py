@@ -3686,6 +3686,75 @@ def test_attribute_read_after_rollback(tmp_path: Path, body: str) -> None:
     check_body(tmp_path, body, before=out)
 
 
+COMMITS = """
+def save(session: Session, one):
+    session.add(one)
+    session.commit()
+    {}
+    return one
+class Repo:
+    def __init__(self, session: Session):
+        self.session = session
+    def add(self, book: Book) -> Book:
+        return save(self.session, book)
+"""
+LATER = "session.add(Book())\ntry:\n    session.commit()\nexcept ValueError:\n    session.rollback()\n"
+SAVES = "for title in given:\n    try:\n        {}\n    except ValueError:\n        session.rollback()"
+
+
+@pytest.mark.parametrize("then", ["pass", "session.refresh(one)"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"book = save(session, Book(title='x'))\n{LATER}return book.title  # CV037",
+        f"book = Repo(session).add(Book(title='x'))\n{LATER}return book.title  # CV037",
+        f"book = Book(title='x')\nsave(session, book)\n{LATER}return book.title  # CV037",
+        f"done = []\n{SAVES.format('done.append(save(session, Book()))')}\nreturn [b.title for b in done]  # CV037",
+        f"last = None\n{SAVES.format('last = save(session, Book())')}\nreturn last and last.title  # CV037",
+        # What fails in the helper is not written, and leaves the session with its values.
+        *(
+            f"book = Book()\ntry:\n    {save}\nexcept ValueError:\n    session.rollback()\n    return book.title"
+            for save in ("save(session, book)", "book = save(session, book)", "Repo(session).add(book)")
+        ),
+        (
+            "for title in given:\n    book = Book(title=title)\n    try:\n        save(session, book)\n"
+            "    except ValueError:\n        session.rollback()\n        made(book.title)"
+        ),
+    ],
+)
+def test_what_a_helper_commits_and_a_rollback_after_it(tmp_path: Path, body: str, then: str) -> None:
+    """The next transaction does not undo it, so it is expired like everything else in the session."""
+    check_body(tmp_path, body, before=f"from app.models import Book, Shelf\n{COMMITS.format(then)}")
+
+
+COUNTING = (
+    "for title in given:\n    self.session.add(Book(title=title))\n    try:\n        self.session.commit()\n"
+    "        {}\n    except ValueError:\n        self.session.rollback()\n        {}"
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"{COUNTING.format('self.created += 1', 'self.errors.append(title)')}\nreturn self.created",
+        f"{COUNTING.format('self.last = title', 'self.last = None; self.errors.append(title)')}\nreturn self.last",
+        "self.created += 1\nself.session.expire_all()\nself.created += 1",
+        f"stats = Stats()\n{COUNTING.format('stats.created += 1', 'stats.errors.append(title)')}\nreturn stats",
+        f"book = self.session.get(Book, 1)\n{COUNTING.format('self.created += 1', 'made(book.title)  # CV037')}",
+        f"item = self.session.get(vendor.Item, 1)\n{COUNTING.format('item.size = 1', 'made(item.name)  # CV037')}",
+    ],
+)
+def test_the_attributes_of_a_service_after_a_rollback(tmp_path: Path, body: str) -> None:
+    """Only an object of a model expires, and what a query gives is one, whatever class it has."""
+    source = (
+        "import vendor\nfrom app.models import Book, Shelf\nclass Stats:\n    def __init__(self):\n"
+        "        self.created, self.errors = 0, []\nclass Importer:\n    def __init__(self, session: Session):\n"
+        "        self.session, self.created, self.errors, self.last = session, 0, [], None\n"
+        f"    def run(self, given):\n{indent(body, '        ')}\n"
+    )
+    check_body(tmp_path, "return Importer(session).run(given)", before=source)
+
+
 def test_message_on_an_attribute_read_after_rollback(tmp_path: Path) -> None:
     """It is the one of an expiration, with the line of the rollback."""
     [entry] = check_body(tmp_path, f"{BOOK}session.rollback()\nreturn book.title  # CV037")

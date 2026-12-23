@@ -560,12 +560,14 @@ class GivenBack:
 
     ``own`` has those that it made, with an empty text, and those that it got, with their parameter; it has ``added``
     some to the session. ``left`` has what may have become of each one that it got, None where that is not known.
+    ``saved`` has those that it has committed: a rollback of its caller does not undo them.
     """
 
     values: Values
     own: Mapping[Key, str]
     added: Collection[Key]
     left: Mapping[str, Collection[Entity | None]]
+    saved: Collection[Key]
 
 
 def join(states: Iterable[State | None]) -> State | None:

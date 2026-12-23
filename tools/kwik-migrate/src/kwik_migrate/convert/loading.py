@@ -174,6 +174,8 @@ class CallReader(ABC):
         self._runs_in_loop = function is not None and reader.sessions.runs_in_loop(function.name)
         self._state: State | None = State()
         """None where the function does not get."""
+        self._begun: list[State] = []
+        """What holds where a call begins a transaction, in which it may fail."""
         self._expired: dict[tuple[str, str], tuple[libcst.Call, str]] = {}
         """The relationships that were expired by their names, by that of the object: the call, and its class."""
         self._is_test = scope.module in reader.symbols.test_modules
@@ -242,6 +244,7 @@ class CallReader(ABC):
             return self._on_session(node, session)
         if (self.state.is_idle or self.state.fresh) and self._may_use_session(node):
             self.state.begin()
+            self._begun.append(self.state.copy())
         if (connected := self._connection_call(node)) is not None:
             return connected
         if isinstance(func, libcst.Attribute):
@@ -262,7 +265,11 @@ class CallReader(ABC):
         return self._function_call(node, func)
 
     def _may_use_session(self, node: libcst.Call) -> bool:
-        """Tell whether a call gets a session, or an object that has one, or is a method of such an object."""
+        """
+        Tell whether a call gets a session, or an object that has one, or is a method of such an object.
+
+        That is enough, whatever the function does with it: ``self._note(title)`` counts for a service with a session.
+        """
         symbols, func = self._symbols, node.func
         for one in (*([func.value] if isinstance(func, libcst.Attribute) else ()), *(arg.value for arg in node.args)):
             cls = self._type(one) or ""
@@ -489,13 +496,20 @@ class CallReader(ABC):
         if not known:
             return NOTHING
         self._note_source(node)
-        for key in given_back:
-            self.own.setdefault(key, "")
+        for key in {one.key for one in known if one.at == at}:
+            self._make_again(key)
+        self._own(given_back, {here(one).key for one in objects_in(back.values) if one.key in back.saved})
         added = {here(one) for one in objects_in(back.values) if one.key in back.added and one.key in back.own}
         if added:
             self.state.values[name := f"{ITEMS}{at}"] = frozenset(added)
             self.state.tracks[name] = Track(is_added=True)
         return found
+
+    def _own(self, keys: set[Key], saved: set[Key]) -> None:
+        """Note what the function has from another one, which has committed what is ``saved``: the last transaction."""
+        for key in keys:
+            self.own.setdefault(key, "")
+        self.state.fresh |= keys & saved
 
     def _note_source(self, node: libcst.Call) -> None:
         """Note the call that gives a test an object which one place makes: an attribute may have that object too."""
@@ -662,9 +676,15 @@ class CallReader(ABC):
         state.values = {name: change_some(values, added, written) for name, values in state.values.items()}
 
     def _classes_under(self, name: str) -> set[str | None]:
-        """Return the classes of the objects that a name may hold, None among them for one that is not known."""
-        known = {one.cls for one in self.state.objects(name)}
-        return known or {self._symbols.type_of(libcst.parse_expression(name), self._scope)}
+        """
+        Return the classes of the objects that a name may hold, None among them for one that is not known.
+
+        An object of a class of the project that is no model has no row, as a service with ``self.session``.
+        """
+        if known := {one.cls for one in self.state.objects(name)}:
+            return known
+        cls = self._symbols.type_of(libcst.parse_expression(name), self._scope)
+        return set() if cls in self._symbols.classes and not self._models.is_mapped(cls) else {cls}
 
     def _expire_all(self, node: libcst.Call, is_left: Callable[[Entity], bool]) -> None:
         """Remove the values of all objects of the session but those that are left as they are."""
@@ -700,6 +720,11 @@ class CallReader(ABC):
 
         What the transaction has added leaves the session, and is like a new one: it keeps its values, and loads
         nothing. In a test that is also what its fixtures give.
+
+        Which statement of a ``try`` has failed is not known. One that comes after ``commit()`` may have, so a new
+        object has an entry in the handler then, also when only the commit fails; so do the objects of a chunk that a
+        loop writes at once and empties. There is no entry after ``commit()``, ``refresh(x)`` and ``rollback()`` in a
+        row, or for what a function commits and does not give back.
         """
         state = self.state
         if state.is_idle:
