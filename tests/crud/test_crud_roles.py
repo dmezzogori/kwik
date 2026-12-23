@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy.exc import MultipleResultsFound
 
 from kwik.core.enum import Permissions
 from kwik.crud import crud_roles, crud_users
@@ -732,24 +731,16 @@ class TestRoleCRUD:
         assert gamma_idx < beta_idx < alpha_idx
 
     async def test_get_multi_with_multi_field_sort(self, role_factory: RoleFactory, admin_context: UserCtx) -> None:
-        """Test get_multi with multi-field sorting (name desc, then id asc)."""
-        await role_factory(name="same_name")
-        await role_factory(name="same_name")
-        await role_factory(name="different_name")
+        """Test get_multi with multi-field sorting (is_active desc, then id asc)."""
+        await role_factory(name="inactive", is_active=False)
+        await role_factory(name="first_active")
+        await role_factory(name="second_active")
 
-        sort_params = [("name", "desc"), ("id", "asc")]
+        sort_params = [("is_active", "desc"), ("id", "asc")]
         _count, sorted_roles = await crud_roles.get_multi(sort=sort_params, context=admin_context)
 
-        test_roles = [r for r in sorted_roles if r.name in ["same_name", "different_name"]]
-
-        min_expected_roles = 3
-        same_name_count = 2
-        assert len(test_roles) >= min_expected_roles
-        assert test_roles[0].name == "same_name"
-
-        same_name_roles = [r for r in test_roles if r.name == "same_name"]
-        assert len(same_name_roles) == same_name_count
-        assert same_name_roles[0].id < same_name_roles[1].id
+        expected = ["first_active", "second_active", "inactive"]
+        assert [r.name for r in sorted_roles if r.name in expected] == expected
 
     async def test_get_multi_with_sort_and_pagination(self, role_factory: RoleFactory, admin_context: UserCtx) -> None:
         """Test get_multi with sorting combined with pagination."""
@@ -803,12 +794,3 @@ class TestRoleCRUD:
         active_z_idx = active_names.index("active_z")
         active_a_idx = active_names.index("active_a")
         assert active_z_idx < active_a_idx
-
-
-async def test_get_by_name_with_two_roles_of_the_name_raises(role_factory: RoleFactory, admin_context: UserCtx) -> None:
-    """Role names are not unique; a name two roles share is refused as 1.x refuses it."""
-    await role_factory(name="shared_name")
-    await role_factory(name="shared_name")
-
-    with pytest.raises(MultipleResultsFound):
-        await crud_roles.get_by_name(name="shared_name", context=admin_context)

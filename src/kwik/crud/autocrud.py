@@ -247,6 +247,14 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         The lookup applies ``select_options`` without ``populate_existing``: a found row that the session already
         holds gets the attributes the options load that it had not loaded, and keeps the attributes it had loaded as
         they were.
+
+        When `create` raises ``DuplicatedEntityError``, as those of roles and permissions do for a name that another
+        transaction has created since the lookup, the lookup runs again.
+
+        Raises:
+            DuplicatedEntityError: If the record exists and ``raise_on_error`` is set, or if `create` raises it for a
+                record that the filters do not find
+
         """
         stmt = select(self.model).options(*self.select_options)
         for key, value in filters.items():
@@ -255,8 +263,13 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         obj_db: ModelType | None = one_or_none(await self._all(stmt, context))
         if obj_db is None:
-            obj_db = await self.create(obj_in=obj_in, context=context)
-        elif raise_on_error:
+            try:
+                return await self.create(obj_in=obj_in, context=context)
+            except DuplicatedEntityError:
+                obj_db = one_or_none(await self._all(stmt, context))
+                if obj_db is None:
+                    raise
+        if raise_on_error:
             raise DuplicatedEntityError
         return obj_db
 

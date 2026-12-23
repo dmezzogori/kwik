@@ -46,9 +46,9 @@ def user_factory(admin_context: UserCtx) -> UserFactory:
     """
     Return an async factory of test users, created through ``crud_users`` in the session of `admin_context`.
 
-    ``admin=True`` creates a new ``admin`` role holding every built-in permission and assigns it to the user, once
-    however often ``roles`` names it too. The factory assigns only the roles it creates itself: a name in ``roles`` it
-    does not create raises ``ValueError``, as in 1.x, before anything is inserted.
+    ``admin=True`` assigns the ``admin`` role, which holds every built-in permission, to the user, once however often
+    ``roles`` names it too; the role is created when there is none. The factory assigns no other role: another name in
+    ``roles`` raises ``ValueError``, as in 1.x, before anything is inserted.
 
     Example:
         async def test_user_creation(user_factory):
@@ -71,14 +71,14 @@ def user_factory(admin_context: UserCtx) -> UserFactory:
         if email is None:
             email = f"{name.lower()}@test.com"
 
-        # Each role once, refused before anything is inserted when the factory does not create it.
+        # Each role once, refused before anything is inserted when the factory does not assign it.
         role_names = list(dict.fromkeys([*(roles or []), *([ADMIN_ROLE] if admin else [])]))
         for role_name in role_names:
             if role_name != ADMIN_ROLE or not admin:
                 msg = f"Role '{role_name}' not found for user '{name}'"
                 raise ValueError(msg)
 
-        created_roles = {ADMIN_ROLE: await add_admin_role(admin_context)} if admin else {}
+        assigned_roles = {ADMIN_ROLE: await add_admin_role(admin_context)} if admin else {}
 
         # Users are created without a user in the context; role assignments are made by the admin.
         no_user_context = Context(session=admin_context.session, user=None)
@@ -94,7 +94,7 @@ def user_factory(admin_context: UserCtx) -> UserFactory:
         )
 
         for role_name in role_names:
-            await crud_roles.assign_user(role=created_roles[role_name], user=user, context=admin_context)
+            await crud_roles.assign_user(role=assigned_roles[role_name], user=user, context=admin_context)
 
         return await load_user(admin_context.session, user.id)
 
@@ -106,7 +106,8 @@ def role_factory(admin_context: UserCtx) -> RoleFactory:
     """
     Return an async factory of test roles, created through ``crud_roles`` in the session of `admin_context`.
 
-    Each name in ``permissions`` gets a new permission, which the role holds.
+    The role holds a permission for each name in ``permissions``, created when there is none of the name. The name of
+    the role must be a new one, as ``crud_roles.create`` asks.
 
     Example:
         async def test_role_creation(role_factory):
@@ -123,12 +124,14 @@ def role_factory(admin_context: UserCtx) -> RoleFactory:
     ) -> Role:
         """Create a test role with the specified parameters."""
         names = dict.fromkeys(permissions or [])  # each name once, in order
-        created = [
-            await crud_permissions.create(obj_in=PermissionDefinition(name=permission), context=admin_context)
+        held = [
+            await crud_permissions.create_if_not_exist(
+                obj_in=PermissionDefinition(name=permission), context=admin_context, filters={"name": permission}
+            )
             for permission in names
         ]
         role = await crud_roles.create(obj_in=RoleDefinition(name=name, is_active=is_active), context=admin_context)
-        for permission in created:
+        for permission in held:
             await crud_roles.assign_permission(role=role, permission=permission, context=admin_context)
         return await load_role(admin_context.session, role.id)
 

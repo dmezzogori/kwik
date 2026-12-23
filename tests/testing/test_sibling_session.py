@@ -242,16 +242,16 @@ class TestTheSessionOfTheTest:
     ) -> None:
         """Whatever needs the connection fails at once; after a commit of the sibling the same works."""
         async with sibling_session as sibling:
-            await add_and_flush(sibling, role)
+            await rename(sibling, role)
             with pytest.raises(pytest.fail.Exception, match=rf"{IN_TRANSACTION}.*commit or roll back"):
                 await use(session, role)
-            assert await count_roles(sibling, ADDED) == ONE_ROLE
+            assert await count_roles(sibling, NEW) == ONE_ROLE
 
             session.expunge_all()
             await sibling.commit()
             await use(session, role)
 
-        assert await count_roles(session, ADDED) >= ONE_ROLE
+        assert await count_roles(session, NEW) == ONE_ROLE
 
     @pytest.mark.parametrize(
         "end",

@@ -20,7 +20,7 @@ from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import selectinload
 
 from kwik.crud import crud_permissions, crud_roles, crud_users
-from kwik.models import Role, RolePermission, User, UserRole
+from kwik.models import Role, User, UserRole
 from kwik.schemas import RoleDefinition, RoleProfile
 
 if TYPE_CHECKING:
@@ -527,28 +527,3 @@ class TestFreshUserCount:
 
         assert "permissions" not in inspect(role).unloaded
         assert [p.name for p in role.permissions] == ["docs:count"]
-
-    async def test_role_reads_list_each_object_once_with_duplicate_links(
-        self,
-        user_factory: UserFactory,
-        role_factory: RoleFactory,
-        admin_context: UserCtx,
-    ) -> None:
-        """Two link rows for the same pair do not return an object twice."""
-        session = admin_context.session
-        role = await role_factory(name="doubled_role", permissions=["docs:double"])
-        permission = role.permissions[0]
-        user = await user_factory(name="doubleduser")
-        session.add_all(
-            [UserRole(user_id=user.id, role_id=role.id, creator_user_id=admin_context.user.id) for _ in range(2)]
-        )
-        session.add(RolePermission(role_id=role.id, permission_id=permission.id, creator_user_id=admin_context.user.id))
-        await session.flush()
-
-        assert [u.id for u in await crud_roles.get_users_with(role=role, context=admin_context)] == [user.id]
-        assert [p.id for p in await crud_roles.get_permissions_assigned_to(role=role, context=admin_context)] == [
-            permission.id
-        ]
-        assert [
-            r.id for r in await crud_permissions.get_roles_assigned_to(permission=permission, context=admin_context)
-        ] == [role.id]

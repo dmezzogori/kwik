@@ -1,0 +1,350 @@
+"""
+Names of roles and permissions are unique, and so are assignments, also when two transactions write at the same time.
+
+The first transaction writes and stays open; the second finds nothing, writes the same, and waits for the first in the
+database. When the first has committed, the second gets the answer that it would have had after it: an entity of that
+name exists, or the assignment is there already. Its transaction can go on.
+
+The tests use `concurrent_client`, so all that they write is on a database that is dropped after each of them.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from http import HTTPStatus
+from typing import TYPE_CHECKING
+
+import pytest
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
+
+from kwik.crud import Context, crud_permissions, crud_roles, crud_users
+from kwik.crud._duplicates import refuse_duplicate
+from kwik.exceptions import DuplicatedEntityError
+from kwik.models import Permission, Role, RolePermission, UserRole
+from kwik.schemas import PermissionDefinition, PermissionUpdate, RoleDefinition, RoleUpdate
+from kwik.testing import IdentityAwareTestClient
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from kwik.crud import UserCtx
+    from kwik.models import Base, User
+    from kwik.testing.client import KwikClient
+
+    type Write[T] = Callable[[UserCtx], Awaitable[T]]
+
+ROLES_PATH = "/api/v1/roles/"
+PERMISSIONS_PATH = "/api/v1/permissions/"
+TAKEN = "taken"
+OTHER = "other"
+ONE_ROW = 1
+NO_ROW = 0
+ONE_USER = 1
+NO_USER = 0
+# Only ends a test that would otherwise hang.
+WAIT_LIMIT = 30.0
+POLL_SECONDS = 0.02
+WAITING = text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
+
+
+async def create_role(context: UserCtx) -> Role:
+    """Create the role `TAKEN`."""
+    return await crud_roles.create(obj_in=RoleDefinition(name=TAKEN, is_active=True), context=context)
+
+
+async def create_permission(context: UserCtx) -> Permission:
+    """Create the permission `TAKEN`."""
+    return await crud_permissions.create(obj_in=PermissionDefinition(name=TAKEN), context=context)
+
+
+async def create_missing_role(context: UserCtx, *, raise_on_error: bool = False) -> Role:
+    """Create the role `TAKEN` unless there is one."""
+    return await crud_roles.create_if_not_exist(
+        obj_in=RoleDefinition(name=TAKEN, is_active=True),
+        context=context,
+        filters={"name": TAKEN},
+        raise_on_error=raise_on_error,
+    )
+
+
+async def create_missing_permission(context: UserCtx, *, raise_on_error: bool = False) -> Permission:
+    """Create the permission `TAKEN` unless there is one."""
+    return await crud_permissions.create_if_not_exist(
+        obj_in=PermissionDefinition(name=TAKEN),
+        context=context,
+        filters={"name": TAKEN},
+        raise_on_error=raise_on_error,
+    )
+
+
+class Writers:
+    """Two transactions of the application's own sessions, whose writes meet in the database."""
+
+    def __init__(self, client: KwikClient, user: User) -> None:
+        """Write through the session factory of `client`, as `user`."""
+        self.sessions = client.app.state.SessionLocal
+        self.user = user
+
+    async def commit[T](self, write: Write[T]) -> T:
+        """Run `write` in a transaction of its own and commit it."""
+        async with self.sessions.begin() as session:
+            return await write(Context(session=session, user=self.user))
+
+    async def count(self, model: type[Base]) -> int:
+        """Count the rows of an association table, or the rows of an entity named `TAKEN`."""
+        statement = select(func.count()).select_from(model)
+        if model in {Role, Permission}:
+            statement = statement.where(model.name == TAKEN)
+        async with self.sessions() as session:
+            return await session.scalar(statement)
+
+    async def _until_one_waits(self) -> None:
+        """Return when a transaction waits for the lock of another one."""
+        async with asyncio.timeout(WAIT_LIMIT):
+            while True:
+                async with self.sessions() as session:
+                    if await session.scalar(WAITING):
+                        return
+                await asyncio.sleep(POLL_SECONDS)
+
+    async def meet[T](self, first: Write[object], second: Awaitable[T]) -> T:
+        """Run `first`, start `second`, which has to wait for it, commit the first, and return what `second` does."""
+        async with self.sessions.begin() as session:
+            await first(Context(session=session, user=self.user))
+            waiting = asyncio.ensure_future(second)
+            await self._until_one_waits()
+        return await waiting
+
+
+@pytest.fixture
+def writers(concurrent_client: KwikClient, admin_user: User) -> Writers:
+    """Return the writers on the database of `concurrent_client`."""
+    return Writers(concurrent_client, admin_user)
+
+
+creations = pytest.mark.parametrize(
+    ("create", "model"), [(create_role, Role), (create_permission, Permission)], ids=["role", "permission"]
+)
+idempotent_creations = pytest.mark.parametrize(
+    ("create", "create_missing", "model"),
+    [(create_role, create_missing_role, Role), (create_permission, create_missing_permission, Permission)],
+    ids=["role", "permission"],
+)
+
+
+@creations
+async def test_a_name_is_created_once(writers: Writers, create: Write[Role | Permission], model: type[Base]) -> None:
+    """Of two creations at the same time the second is refused, and what its transaction writes after it is saved."""
+
+    async def create_and_go_on(context: UserCtx) -> None:
+        with pytest.raises(DuplicatedEntityError):
+            await create(context)
+        await crud_roles.create(obj_in=RoleDefinition(name=OTHER, is_active=True), context=context)
+
+    await writers.meet(create, writers.commit(create_and_go_on))
+
+    assert await writers.count(model) == ONE_ROW
+    assert await writers.commit(lambda context: crud_roles.get_by_name(name=OTHER, context=context)) is not None
+
+
+@creations
+async def test_an_update_to_a_taken_name_is_refused(
+    writers: Writers, create: Write[Role | Permission], model: type[Base]
+) -> None:
+    """The object keeps its name, stays readable, and the transaction goes on."""
+    crud, definition, change = (
+        (crud_roles, RoleDefinition(name=OTHER, is_active=True), RoleUpdate)
+        if model is Role
+        else (crud_permissions, PermissionDefinition(name=OTHER), PermissionUpdate)
+    )
+    await writers.commit(create)
+
+    async def rename(context: UserCtx) -> None:
+        other = await crud.create(obj_in=definition, context=context)
+        with pytest.raises(DuplicatedEntityError):
+            await crud.update(entity_id=other.id, obj_in=change(name=TAKEN), context=context)
+        assert other.name == OTHER
+
+    await writers.commit(rename)
+
+    assert await writers.count(model) == ONE_ROW
+    assert await writers.commit(lambda context: crud.get_by_name(name=OTHER, context=context)) is not None
+
+
+@idempotent_creations
+async def test_create_if_not_exist_returns_what_the_other_created(
+    writers: Writers,
+    create: Write[Role | Permission],
+    create_missing: Write[Role | Permission],
+    model: type[Base],
+) -> None:
+    """The second of two calls at the same time returns the row of the first."""
+    found = await writers.meet(create, writers.commit(create_missing))
+
+    assert found.name == TAKEN
+    assert await writers.count(model) == ONE_ROW
+
+
+@idempotent_creations
+async def test_create_if_not_exist_raises_on_what_the_other_created(
+    writers: Writers,
+    create: Write[Role | Permission],
+    create_missing: Callable[..., Awaitable[Role | Permission]],
+    model: type[Base],
+) -> None:
+    """With `raise_on_error` the second of two calls at the same time is refused."""
+    with pytest.raises(DuplicatedEntityError):
+        await writers.meet(create, writers.commit(lambda context: create_missing(context, raise_on_error=True)))
+
+    assert await writers.count(model) == ONE_ROW
+
+
+async def test_create_if_not_exist_refuses_a_name_that_its_filters_do_not_find(admin_context: UserCtx) -> None:
+    """A role of the name that the filters leave out is not returned for the one that was asked for."""
+    await create_role(admin_context)
+
+    with pytest.raises(DuplicatedEntityError):
+        await crud_roles.create_if_not_exist(
+            obj_in=RoleDefinition(name=TAKEN, is_active=False),
+            context=admin_context,
+            filters={"name": TAKEN, "is_active": "false"},
+        )
+
+
+@pytest.mark.parametrize(
+    ("create", "model", "path", "body"),
+    [
+        (create_role, Role, ROLES_PATH, {"name": TAKEN, "is_active": True}),
+        (create_permission, Permission, PERMISSIONS_PATH, {"name": TAKEN}),
+    ],
+    ids=["role", "permission"],
+)
+async def test_the_route_answers_conflict(  # noqa: PLR0913, PLR0917 - fixtures and parameters
+    writers: Writers,
+    concurrent_client: KwikClient,
+    admin_user: User,
+    create: Write[Role | Permission],
+    model: type[Base],
+    path: str,
+    body: dict[str, object],
+) -> None:
+    """A creation at the same time as another of the name answers 409, as one after it does."""
+    request = IdentityAwareTestClient(concurrent_client).post_as(admin_user, path, json=body)
+
+    response = await writers.meet(create, request)
+
+    assert response.status_code == HTTPStatus.CONFLICT
+    assert await writers.count(model) == ONE_ROW
+
+
+async def test_a_user_is_assigned_once(
+    writers: Writers, concurrent_client: KwikClient, admin_user: User, regular_user: User
+) -> None:
+    """Of two assignments at the same time both succeed and one row is written, which can be removed."""
+    role = await writers.commit(create_role)
+    path = f"{ROLES_PATH}{role.id}/users"
+    before = await writers.count(UserRole)
+    users = IdentityAwareTestClient(concurrent_client)
+
+    response = await writers.meet(
+        lambda context: crud_roles.assign_user(role=role, user=regular_user, context=context),
+        users.post_as(admin_user, path, json={"user_id": regular_user.id}),
+    )
+
+    assert response.status_code == HTTPStatus.OK
+    assert response.json()["user_count"] == ONE_USER
+    assert await writers.count(UserRole) == before + ONE_ROW
+
+    removed = await users.delete_as(admin_user, f"{path}/{regular_user.id}")
+    assert removed.status_code == HTTPStatus.OK
+    assert await writers.count(UserRole) == before
+
+
+async def test_a_permission_is_assigned_once(writers: Writers, concurrent_client: KwikClient, admin_user: User) -> None:
+    """Of two assignments at the same time both succeed and one row is written, which can be removed."""
+    role = await writers.commit(create_role)
+    permission = await writers.commit(create_permission)
+    path = f"{ROLES_PATH}{role.id}/permissions"
+    before = await writers.count(RolePermission)
+    users = IdentityAwareTestClient(concurrent_client)
+
+    response = await writers.meet(
+        lambda context: crud_roles.assign_permission(role=role, permission=permission, context=context),
+        users.post_as(admin_user, path, json={"permission_id": permission.id}),
+    )
+
+    assert response.status_code == HTTPStatus.OK
+    assert await writers.count(RolePermission) == before + ONE_ROW
+
+    removed = await users.delete_as(admin_user, f"{path}/{permission.id}")
+    assert removed.status_code == HTTPStatus.OK
+    assert await writers.count(RolePermission) == before
+
+
+async def test_an_assignment_at_the_same_time_reaches_the_loaded_collections(
+    writers: Writers, regular_user: User
+) -> None:
+    """The user and the role of the second transaction have each other in what they had loaded."""
+    role = await writers.commit(create_role)
+
+    async def assign_loaded(context: UserCtx) -> tuple[list[int], list[int]]:
+        held_role = await crud_roles.get_if_exist(entity_id=role.id, context=context)
+        held_user = await crud_users.get_if_exist(entity_id=regular_user.id, context=context)
+        await context.session.refresh(held_role, ["users"])
+        await context.session.refresh(held_user, ["roles"])
+        await crud_roles.assign_user(role=held_role, user=held_user, context=context)
+        return [user.id for user in held_role.users], [each.id for each in held_user.roles]
+
+    users, roles = await writers.meet(
+        lambda context: crud_roles.assign_user(role=role, user=regular_user, context=context),
+        writers.commit(assign_loaded),
+    )
+
+    assert users == [regular_user.id]
+    assert roles == [role.id]
+
+
+async def test_a_user_is_removed_at_the_same_time(
+    writers: Writers, concurrent_client: KwikClient, admin_user: User, regular_user: User
+) -> None:
+    """Of two removals at the same time both succeed."""
+    role = await writers.commit(create_role)
+    await writers.commit(lambda context: crud_roles.assign_user(role=role, user=regular_user, context=context))
+
+    response = await writers.meet(
+        lambda context: crud_roles.remove_user(role=role, user=regular_user, context=context),
+        IdentityAwareTestClient(concurrent_client).delete_as(
+            admin_user, f"{ROLES_PATH}{role.id}/users/{regular_user.id}"
+        ),
+    )
+
+    assert response.status_code == HTTPStatus.OK
+    assert response.json()["user_count"] == NO_USER
+
+
+async def test_other_violations_are_not_duplicates(admin_context: UserCtx) -> None:
+    """A violation of a foreign key, of a primary key or of another model's constraint stays an `IntegrityError`."""
+    session = admin_context.session
+    role = await create_role(admin_context)
+    unknown_id = 0
+
+    with pytest.raises(IntegrityError):
+        async with refuse_duplicate(session, UserRole):
+            session.add(UserRole(user_id=unknown_id, role_id=role.id, creator_user_id=admin_context.user.id))
+    with pytest.raises(IntegrityError):
+        async with refuse_duplicate(session, Permission):
+            session.add(Role(name=TAKEN, is_active=True, creator_user_id=admin_context.user.id))
+
+    assert (await crud_roles.get_by_name(name=TAKEN, context=admin_context)).id == role.id
+
+
+async def test_what_was_pending_before_the_block_is_not_its_duplicate(admin_context: UserCtx) -> None:
+    """What the session had to write before the block is written before it, and fails as it would without it."""
+    session = admin_context.session
+    await create_role(admin_context)
+    session.add(Role(name=TAKEN, is_active=True, creator_user_id=admin_context.user.id))
+
+    with pytest.raises(IntegrityError):
+        async with refuse_duplicate(session, Role):
+            pytest.fail("the block must not run")

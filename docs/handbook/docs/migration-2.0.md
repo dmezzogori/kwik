@@ -1141,15 +1141,18 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.crud.context.NoUserCtx` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.crud.NoUserCtx`. |
 | `kwik.crud.context.UserCtx` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.crud.UserCtx`. |
 | `kwik.crud.permissions.CRUDPermission` | class | unchanged | Bases: `kwik.crud.autocrud.AutoCRUD`. |
+| `kwik.crud.permissions.CRUDPermission.create` | method | coroutine | Raises DuplicatedEntityError when a permission of the name exists. Also importable as `kwik.crud.crud_permissions.create`, `kwik.crud.permissions.crud_permissions.create`. |
 | `kwik.crud.permissions.CRUDPermission.delete` | method | coroutine | Also importable as `kwik.crud.crud_permissions.delete`, `kwik.crud.permissions.crud_permissions.delete`. |
 | `kwik.crud.permissions.CRUDPermission.get_by_name` | method | coroutine | Also importable as `kwik.crud.crud_permissions.get_by_name`, `kwik.crud.permissions.crud_permissions.get_by_name`. |
 | `kwik.crud.permissions.CRUDPermission.get_roles_assignable_to` | method | coroutine | Also importable as `kwik.crud.crud_permissions.get_roles_assignable_to`, `kwik.crud.permissions.crud_permissions.get_roles_assignable_to`. |
 | `kwik.crud.permissions.CRUDPermission.get_roles_assigned_to` | method | coroutine | Takes context. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_permissions.get_roles_assigned_to`, `kwik.crud.permissions.crud_permissions.get_roles_assigned_to`. |
 | `kwik.crud.permissions.CRUDPermission.purge_all_roles` | method | coroutine | Also importable as `kwik.crud.crud_permissions.purge_all_roles`, `kwik.crud.permissions.crud_permissions.purge_all_roles`. |
+| `kwik.crud.permissions.CRUDPermission.update` | method | coroutine | Raises DuplicatedEntityError when another permission has the new name. Also importable as `kwik.crud.crud_permissions.update`, `kwik.crud.permissions.crud_permissions.update`. |
 | `kwik.crud.permissions.crud_permissions` | instance | unchanged | Instance of `kwik.crud.permissions.CRUDPermission`. Also importable as `kwik.crud.crud_permissions`. |
 | `kwik.crud.roles.CRUDRole` | class | unchanged | Bases: `kwik.crud.autocrud.AutoCRUD`. |
 | `kwik.crud.roles.CRUDRole.assign_permission` | method | coroutine | Also importable as `kwik.crud.crud_roles.assign_permission`, `kwik.crud.roles.crud_roles.assign_permission`. |
 | `kwik.crud.roles.CRUDRole.assign_user` | method | coroutine | Also importable as `kwik.crud.crud_roles.assign_user`, `kwik.crud.roles.crud_roles.assign_user`. |
+| `kwik.crud.roles.CRUDRole.create` | method | coroutine | Raises DuplicatedEntityError when a role of the name exists. Also importable as `kwik.crud.crud_roles.create`, `kwik.crud.roles.crud_roles.create`. |
 | `kwik.crud.roles.CRUDRole.get_by_name` | method | coroutine | Also importable as `kwik.crud.crud_roles.get_by_name`, `kwik.crud.roles.crud_roles.get_by_name`. |
 | `kwik.crud.roles.CRUDRole.get_permissions_assignable_to` | method | coroutine | Also importable as `kwik.crud.crud_roles.get_permissions_assignable_to`, `kwik.crud.roles.crud_roles.get_permissions_assignable_to`. |
 | `kwik.crud.roles.CRUDRole.get_permissions_assigned_to` | method | coroutine | Takes context. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_roles.get_permissions_assigned_to`, `kwik.crud.roles.crud_roles.get_permissions_assigned_to`. |
@@ -1159,6 +1162,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.crud.roles.CRUDRole.remove_all_users` | method | coroutine | Also importable as `kwik.crud.crud_roles.remove_all_users`, `kwik.crud.roles.crud_roles.remove_all_users`. |
 | `kwik.crud.roles.CRUDRole.remove_permission` | method | coroutine | Also importable as `kwik.crud.crud_roles.remove_permission`, `kwik.crud.roles.crud_roles.remove_permission`. |
 | `kwik.crud.roles.CRUDRole.remove_user` | method | coroutine | Also importable as `kwik.crud.crud_roles.remove_user`, `kwik.crud.roles.crud_roles.remove_user`. |
+| `kwik.crud.roles.CRUDRole.update` | method | coroutine | Raises DuplicatedEntityError when another role has the new name. Also importable as `kwik.crud.crud_roles.update`, `kwik.crud.roles.crud_roles.update`. |
 | `kwik.crud.roles.crud_roles` | instance | unchanged | Instance of `kwik.crud.roles.CRUDRole`. Also importable as `kwik.crud.crud_roles`. |
 | `kwik.crud.users._CRUDUsers` | class | unchanged | Bases: `kwik.crud.autocrud.AutoCRUD`. |
 | `kwik.crud.users._CRUDUsers.admin_reset_password` | method | coroutine | Also importable as `kwik.crud.crud_users.admin_reset_password`, `kwik.crud.users.crud_users.admin_reset_password`. |

@@ -20,6 +20,7 @@ COMMON = """
 import asyncio
 from contextlib import suppress
 from datetime import datetime
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import func, insert, select, text
@@ -33,7 +34,7 @@ NAME = "kwik-test-task"
 
 
 async def count(session):
-    return await session.scalar(select(func.count()).select_from(Role).where(Role.name == NAME))
+    return await session.scalar(select(func.count()).select_from(Role).where(Role.name.startswith(NAME)))
 
 
 @pytest.fixture
@@ -45,7 +46,7 @@ def values(admin_user):
 def add_role(admin_user):
     async def add_role(**options):
         async with runner.transaction(**options) as session:
-            session.add(Role(name=NAME, is_active=True, creator_user_id=admin_user.id))
+            session.add(Role(name=f"{NAME}-{uuid4()}", is_active=True, creator_user_id=admin_user.id))
             await session.flush()
 
     return add_role
@@ -159,7 +160,8 @@ async def test_what_an_older_block_writes_while_a_younger_one_is_open(session, v
 async def test_a_flush_of_several_statements_during_which_a_younger_block_fails(session, values):
     is_open, is_flushed, has_ended = (asyncio.Event() for _ in range(3))
     # Every second row has a time of its own, so that none can share a statement with the one before.
-    rows = [values | {"creation_time": datetime(2026, 1, 1)} if number % 2 else values for number in range(20)]
+    times = [{"creation_time": datetime(2026, 1, 1)} if number % 2 else {} for number in range(20)]
+    rows = [values | {"name": f"{NAME}-{number}"} | time for number, time in enumerate(times)]
 
     async def commit():
         async with runner.transaction() as older:

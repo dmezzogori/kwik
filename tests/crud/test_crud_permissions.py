@@ -28,19 +28,16 @@ class TestPermissionCRUD:
         assert created_permission.name == "test_permission"
         assert created_permission.id is not None
 
-    async def test_create_permission_duplicate_name_allowed(self, admin_context: UserCtx) -> None:
-        """Test that creating permissions with duplicate names is allowed."""
-        # Create first permission
+    async def test_create_permission_duplicate_name_refused(self, admin_context: UserCtx) -> None:
+        """Test that a second permission of a name is refused, and that the session can go on."""
         permission_data = PermissionDefinition(name="duplicate_permission")
-        perm1 = await crud_permissions.create(obj_in=permission_data, context=admin_context)
+        created = await crud_permissions.create(obj_in=permission_data, context=admin_context)
 
-        # Create second permission with same name (should be allowed)
-        permission_data2 = PermissionDefinition(name="duplicate_permission")
-        perm2 = await crud_permissions.create(obj_in=permission_data2, context=admin_context)
+        with pytest.raises(DuplicatedEntityError):
+            await crud_permissions.create(obj_in=permission_data, context=admin_context)
 
-        # Both permissions should exist with different IDs
-        assert perm1.id != perm2.id
-        assert perm1.name == perm2.name == "duplicate_permission"
+        found = await crud_permissions.get_by_name(name="duplicate_permission", context=admin_context)
+        assert found is created
 
     async def test_get_permission_by_id(self, permission_factory: PermissionFactory, admin_context: UserCtx) -> None:
         """Test getting a permission by ID."""
@@ -422,26 +419,15 @@ class TestPermissionCRUD:
     async def test_get_multi_with_multi_field_sort(
         self, permission_factory: PermissionFactory, admin_context: UserCtx
     ) -> None:
-        """Test get_multi with multi-field sorting (name desc, then id asc)."""
-        await permission_factory(name="same_name_permission")
-        await permission_factory(name="same_name_permission")
-        await permission_factory(name="different_name_permission")
+        """Test get_multi with multi-field sorting (name desc, then id asc); names are unique, so the first decides."""
+        names = ["b_sorted_permission", "a_sorted_permission", "c_sorted_permission"]
+        for name in names:
+            await permission_factory(name=name)
 
         sort_params = [("name", "desc"), ("id", "asc")]
         _count, sorted_permissions = await crud_permissions.get_multi(sort=sort_params, context=admin_context)
 
-        test_permissions = [
-            p for p in sorted_permissions if p.name in ["same_name_permission", "different_name_permission"]
-        ]
-
-        min_expected_permissions = 3
-        same_name_count = 2
-        assert len(test_permissions) >= min_expected_permissions
-        assert test_permissions[0].name == "same_name_permission"
-
-        same_name_permissions = [p for p in test_permissions if p.name == "same_name_permission"]
-        assert len(same_name_permissions) == same_name_count
-        assert same_name_permissions[0].id < same_name_permissions[1].id
+        assert [p.name for p in sorted_permissions if p.name in names] == sorted(names, reverse=True)
 
     async def test_get_multi_with_sort_and_pagination(
         self, permission_factory: PermissionFactory, admin_context: UserCtx

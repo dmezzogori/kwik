@@ -2,8 +2,9 @@
 The parameters in kwik 1.18.0 of what becomes a coroutine in 2.0, frozen here because its source becomes that of 2.0.
 
 They are written as in a ``def``, without ``self`` and annotations, and with ``...`` for every default. None stands for
-a method that is optional, and that only the docstring of its protocol describes. This prints the rows of the table,
-when it is run in ``tools/kwik-migrate`` with ``uv run python``::
+a method that is optional, and that only the docstring of its protocol describes. `create` and `update` of the CRUD
+classes for roles and permissions are inherited in 1.18, and have the parameters of `AutoCRUD`. This prints the other
+rows of the table, when it is run in ``tools/kwik-migrate`` with ``uv run python``::
 
     import ast, io, subprocess, tarfile
     from kwik_migrate.convert.manifest import Manifest
@@ -112,13 +113,16 @@ PARAMETERS: dict[str, str | None] = {
     "kwik.crud.autocrud.AutoCRUD.get_if_exist": "*, entity_id, context",
     "kwik.crud.autocrud.AutoCRUD.get_multi": "*, skip=..., limit=..., sort=..., context, **filters",
     "kwik.crud.autocrud.AutoCRUD.update": "*, entity_id, obj_in, context",
+    "kwik.crud.permissions.CRUDPermission.create": "*, obj_in, context",
     "kwik.crud.permissions.CRUDPermission.delete": "*, entity_id, context",
     "kwik.crud.permissions.CRUDPermission.get_by_name": "*, name, context",
     "kwik.crud.permissions.CRUDPermission.get_roles_assignable_to": "*, permission, context",
     "kwik.crud.permissions.CRUDPermission.get_roles_assigned_to": "*, permission",
     "kwik.crud.permissions.CRUDPermission.purge_all_roles": "*, permission_id, context",
+    "kwik.crud.permissions.CRUDPermission.update": "*, entity_id, obj_in, context",
     "kwik.crud.roles.CRUDRole.assign_permission": "*, role, permission, context",
     "kwik.crud.roles.CRUDRole.assign_user": "*, role, user, context",
+    "kwik.crud.roles.CRUDRole.create": "*, obj_in, context",
     "kwik.crud.roles.CRUDRole.get_by_name": "*, name, context",
     "kwik.crud.roles.CRUDRole.get_permissions_assignable_to": "*, role, context",
     "kwik.crud.roles.CRUDRole.get_permissions_assigned_to": "*, role",
@@ -128,6 +132,7 @@ PARAMETERS: dict[str, str | None] = {
     "kwik.crud.roles.CRUDRole.remove_all_users": "*, role, context",
     "kwik.crud.roles.CRUDRole.remove_permission": "*, role, permission, context",
     "kwik.crud.roles.CRUDRole.remove_user": "*, role, user, context",
+    "kwik.crud.roles.CRUDRole.update": "*, entity_id, obj_in, context",
     "kwik.crud.users._CRUDUsers.admin_reset_password": "*, user_id, password, context",
     "kwik.crud.users._CRUDUsers.authenticate": "*, email, password, context",
     "kwik.crud.users._CRUDUsers.change_password": "*, user_id, obj_in, context",

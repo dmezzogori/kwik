@@ -9,6 +9,7 @@ from sqlalchemy import func, inspect, select
 
 from kwik._security_core import check_password
 from kwik.core.enum import Permissions
+from kwik.exceptions import DuplicatedEntityError
 from kwik.models import Role, RolePermission, User, UserRole
 from kwik.schemas import RoleProfile
 from kwik.testing import assert_max_queries
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
 DEFAULT_PASSWORD = "testpassword123"
 ADMIN_ROLE = "admin"
 ONE_ASSIGNMENT = 1
+# The admin of the plugin, who has the role already, and the one that the factory adds.
+ADMINS = 2
 # An admin has a role with every built-in permission. With statements for each of those it takes more than fifty.
 MAX_ADMIN_STATEMENTS = 25
 
@@ -77,7 +80,7 @@ class TestUserFactory:
         """
         Test that admin context is used when creating admin users or users with roles.
 
-        An admin user gets a new `admin` role holding every built-in permission, created and assigned by the admin of
+        An admin user gets the `admin` role, which holds every built-in permission, assigned by the admin of
         `admin_context`, in its session.
         """
         _user = await user_factory(name="testadmin", admin=True)
@@ -90,11 +93,11 @@ class TestUserFactory:
         assert await check_password(DEFAULT_PASSWORD, _user.hashed_password)
         assert _user in admin_context.session
 
-        # Its role was created and assigned by the admin of `admin_context`, with every permission
+        # Its role is the one of the admin of `admin_context`, who assigned it, with every permission
         assert [role.name for role in _user.roles] == [ADMIN_ROLE]
         role = _user.roles[0]
         assert role.creator_user_id == admin_context.user.id
-        assert RoleProfile.model_validate(role).user_count == ONE_ASSIGNMENT
+        assert RoleProfile.model_validate(role).user_count == ADMINS
         assert {permission.name for permission in role.permissions} == {member.value for member in Permissions}
         link_creators = await admin_context.session.scalars(
             select(UserRole.creator_user_id).where(UserRole.user_id == _user.id)
@@ -216,6 +219,24 @@ class TestRoleFactory:
             select(RolePermission.creator_user_id).where(RolePermission.role_id == _role.id)
         )
         assert set(link_creators.all()) == {admin_context.user.id}
+
+    async def test_role_factory_shares_the_permissions_of_a_name(self, role_factory: RoleFactory) -> None:
+        """Two roles with a permission of one name hold the same one, and a built-in one is the one that exists."""
+        names = ["posts:read", Permissions.user_read]
+        first = await role_factory(name="first", permissions=names)
+        second = await role_factory(name="second", permissions=names)
+
+        assert {permission.id for permission in first.permissions} == {
+            permission.id for permission in second.permissions
+        }
+        assert {permission.name for permission in first.permissions} == set(names)
+
+    async def test_role_factory_refuses_a_name_that_exists(self, role_factory: RoleFactory) -> None:
+        """A second role of the name is not made."""
+        await role_factory(name="editor")
+
+        with pytest.raises(DuplicatedEntityError):
+            await role_factory(name="editor")
 
 
 class TestPermissionFactory:

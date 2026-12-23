@@ -11,11 +11,14 @@ need nothing loaded; they go by the active roles only, while ``user.roles`` has 
 An update through CRUD unloads the relationships that its ``select_options`` do not name: see ``AutoCRUD.update``.
 
 The relationships are also ``viewonly``: a change to one of them is not saved. ``crud_roles`` assigns and removes.
+
+The names of roles and permissions are unique, by the indexes ``ix_roles_name`` and ``ix_permissions_name``, and so is
+the pair of each association, by ``uq_users_roles_user_id_role_id`` and ``uq_roles_permissions_role_id_permission_id``.
 """
 
 from __future__ import annotations
 
-from sqlalchemy import Boolean, ForeignKey, String, func, select
+from sqlalchemy import Boolean, ForeignKey, String, UniqueConstraint, func, select
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, column_property, mapped_column, relationship
 
@@ -67,7 +70,7 @@ class Role(Base, RecordInfoMixin):
     __tablename__ = "roles"
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
-    name: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
     users: Mapped[list[User]] = relationship(
@@ -91,6 +94,7 @@ class UserRole(Base, RecordInfoMixin):
     """Database model for user-role associations with record tracking."""
 
     __tablename__ = "users_roles"
+    __table_args__ = (UniqueConstraint("user_id", "role_id", name="uq_users_roles_user_id_role_id"),)
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
@@ -112,7 +116,7 @@ class Permission(Base, RecordInfoMixin):
     __tablename__ = "permissions"
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
-    name: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
 
     roles: Mapped[list[Role]] = relationship(
         "Role",
@@ -126,6 +130,7 @@ class RolePermission(Base, RecordInfoMixin):
     """Database model for role-permission associations with record tracking."""
 
     __tablename__ = "roles_permissions"
+    __table_args__ = (UniqueConstraint("role_id", "permission_id", name="uq_roles_permissions_role_id_permission_id"),)
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     role_id: Mapped[int] = mapped_column(ForeignKey("roles.id"), nullable=False)

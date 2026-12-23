@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 ROLE_NAME = "kwik-test-app-client"
 SYNC_ROLE_NAME = "kwik-test-sync-session"
 SIBLING_ROLE_NAME = "kwik-test-sibling-session"
+LOST_ROLE_NAME = "kwik-test-lost"
 THREAD_NAME = "kwik-test-thread"
 STARTUP = "startup"
 SHUTDOWN = "shutdown"
@@ -780,9 +781,10 @@ async def test_sibling_session_shares_the_connection_of_the_test(
         assert await count_roles(sibling, ROLE_NAME) == ONE_ROLE
         sibling.add(Role(name=SIBLING_ROLE_NAME, is_active=True, creator_user_id=admin_user.id))
         await sibling.commit()
-        sibling.add(Role(name=SIBLING_ROLE_NAME, is_active=True, creator_user_id=admin_user.id))
+        sibling.add(Role(name=LOST_ROLE_NAME, is_active=True, creator_user_id=admin_user.id))
         await sibling.flush()
 
     # What the sibling did not commit is gone when its block ends.
     assert await count_roles(session, SIBLING_ROLE_NAME) == ONE_ROLE
+    assert await count_roles(session, LOST_ROLE_NAME) == NO_ROLE
     assert await count_roles_outside(engine, SIBLING_ROLE_NAME) == NO_ROLE

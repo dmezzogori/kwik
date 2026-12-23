@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from kwik.testing.client import KwikClient
 
 ROLE_NAME = "kwik-test-override"
+REQUEST_ROLE_NAME = "kwik-test-override-request"
 OVERRIDDEN = "overridden"
 CLIENT_HEADER = "x-from-override"
 OWN_THREAD_PREFIX = "kwik-test-own"
@@ -222,10 +223,11 @@ async def test_session(client: KwikClient, session: KwikAsyncSession, engine: As
     assert session.info[OVERRIDDEN]
     assert (await client.get(ROLES_PATH, params={"name": ROLE_NAME})).json() == {"count": 1}
 
-    await client.post(ROLES_PATH, params={"name": ROLE_NAME, "creator_id": admin_user.id})
+    await client.post(ROLES_PATH, params={"name": REQUEST_ROLE_NAME, "creator_id": admin_user.id})
 
-    assert await count_roles(session, ROLE_NAME) == len(("the fixture's", "the request's"))
-    assert await count_roles_outside(engine, ROLE_NAME) == 0
+    for name in (ROLE_NAME, REQUEST_ROLE_NAME):
+        assert await count_roles(session, name) == 1
+        assert await count_roles_outside(engine, name) == 0
 
 
 @pytest.mark.parametrize("run", ["first", "second"])

@@ -1313,6 +1313,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.crud.permissions.CRUDPermission.create"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_permissions.create", "kwik.crud.permissions.crud_permissions.create"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Raises DuplicatedEntityError when a permission of the name exists"
+
+[[symbol]]
 name = "kwik.crud.permissions.CRUDPermission.delete"
 kind = "method"
 fate = "coroutine"
@@ -1378,6 +1391,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.crud.permissions.CRUDPermission.update"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_permissions.update", "kwik.crud.permissions.crud_permissions.update"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Raises DuplicatedEntityError when another permission has the new name"
+
+[[symbol]]
 name = "kwik.crud.permissions.crud_permissions"
 kind = "instance"
 fate = "unchanged"
@@ -1428,6 +1454,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole.create"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_roles.create", "kwik.crud.roles.crud_roles.create"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Raises DuplicatedEntityError when a role of the name exists"
 
 [[symbol]]
 name = "kwik.crud.roles.CRUDRole.get_by_name"
@@ -1545,6 +1584,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole.update"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_roles.update", "kwik.crud.roles.crud_roles.update"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Raises DuplicatedEntityError when another role has the new name"
 
 [[symbol]]
 name = "kwik.crud.roles.crud_roles"

@@ -6,8 +6,11 @@ from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
 
 import pytest
+from sqlalchemy import select
 
 from kwik.core.enum import Permissions
+from kwik.exceptions import DuplicatedEntityError
+from kwik.models import Permission, UserRole
 from kwik.schemas import RoleProfile
 from kwik.testing import assert_max_queries
 from kwik.testing.scenario import Scenario, ScenarioResult
@@ -466,3 +469,26 @@ async def test_a_role_can_be_inactive(session: KwikAsyncSession, admin_user: Use
     assert {role.name: role.is_active for role in result.users["john"].roles} == {"former": False, "editor": True}
     assert not result.roles["former"].is_active
     assert result.users["john"].permissions == []
+
+
+async def test_what_exists_is_used(session: KwikAsyncSession, admin_user: User) -> None:
+    """A role gets the built-in permission of the name, and an admin user the role that the seeded admin has."""
+    result = await (
+        Scenario()
+        .with_role("reader", permissions=[Permissions.user_read])
+        .with_admin_user(name="alice")
+        .build(session=session, admin_user=admin_user)
+    )
+
+    built_in = await session.scalars(select(Permission).where(Permission.name == Permissions.user_read))
+    assert result.roles["reader"].permissions == [built_in.one()]
+    holders = await session.scalars(
+        select(UserRole.user_id).where(UserRole.role_id == result.roles[ADMIN_ROLE].id).order_by(UserRole.id)
+    )
+    assert holders.all() == [admin_user.id, result.users["alice"].id]
+
+
+async def test_a_role_of_a_name_that_exists_is_refused(session: KwikAsyncSession, admin_user: User) -> None:
+    """The role `admin` exists from the seed on."""
+    with pytest.raises(DuplicatedEntityError):
+        await Scenario().with_role(ADMIN_ROLE).build(session=session, admin_user=admin_user)

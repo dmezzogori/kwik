@@ -495,7 +495,7 @@ class TestAfterRequest:
         async def add_role(on: AsyncSession) -> None:
             assert on is session
             seen.append(("add", await on.scalar(select(Role.name).where(Role.id == role.id))))
-            on.add(Role(name=ADDED, is_active=True, creator_user_id=role.creator_user_id))
+            on.add(Role(name=f"{ADDED}-{len(seen)}", is_active=True, creator_user_id=role.creator_user_id))
 
         async def rename_role(on: AsyncSession) -> None:
             seen.append(("rename", await on.scalar(select(Role.name).where(Role.id == role.id))))

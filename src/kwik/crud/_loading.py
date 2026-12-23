@@ -56,7 +56,7 @@ async def roles_with_user_count(session: AsyncSession, statement: Select[Role]) 
     rows = (await session.execute(statement.add_columns(Role.user_count))).unique().all()
     for role, user_count in rows:
         set_committed_value(role, _USER_COUNT, user_count)
-    return list(dict.fromkeys(role for role, _ in rows))
+    return [role for role, _ in rows]
 
 
 async def reload_loaded(session: AsyncSession, instance: Base, attribute: str) -> None:

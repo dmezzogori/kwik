@@ -8,17 +8,24 @@ for a role the session already holds, without unloading what else it has loaded.
 role's users or permissions returns the role reloaded, and loads again every collection of the role, users and
 permissions involved that the session holds loaded, so none of them is left stale; a collection that is not loaded
 stays unloaded.
+
+Names are unique, and so are assignments. `create` and `update` raise ``DuplicatedEntityError`` for a name that another
+role has, and an assignment that exists already is left as it is, also when another transaction makes it at the same
+time. In both cases the transaction of the context can go on.
 """
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import TYPE_CHECKING, ClassVar
 
 from sqlalchemy import inspect, literal, or_, select
 
+from kwik.exceptions import DuplicatedEntityError
 from kwik.models import Permission, Role, RolePermission, User, UserRole
 from kwik.schemas import RoleDefinition, RoleUpdate
 
+from ._duplicates import refuse_duplicate
 from ._loading import one_or_none, reload_loaded, roles_with_user_count
 from .autocrud import AutoCRUD
 from .context import UserCtx
@@ -68,20 +75,43 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
             await context.session.refresh(reloaded, loaded)
         return reloaded
 
+    async def create(self, *, obj_in: RoleDefinition, context: UserCtx) -> Role:
+        """
+        Create a role as `AutoCRUD.create` does.
+
+        Raises:
+            DuplicatedEntityError: If a role of the name exists
+
+        """
+        async with refuse_duplicate(context.session, Role):
+            return await super().create(obj_in=obj_in, context=context)
+
+    async def update(self, *, entity_id: int, obj_in: RoleUpdate, context: UserCtx) -> Role:
+        """
+        Update a role as `AutoCRUD.update` does.
+
+        Raises:
+            EntityNotFoundError: If the role does not exist
+            DuplicatedEntityError: If another role has the new name
+
+        """
+        async with refuse_duplicate(context.session, Role):
+            return await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
+
     async def get_by_name(self, *, name: str, context: UserCtx) -> Role | None:
         """Get role by name, with its current ``user_count`` loaded."""
         stmt = select(Role).where(Role.name == name).options(*self.select_options)
         return one_or_none(await self._all(stmt, context))
 
     async def get_users_with(self, *, role: Role, context: UserCtx) -> list[User]:
-        """Get all users associated with a specific role, each once, in assignment order, in one query."""
+        """Get all users associated with a specific role, in assignment order, in one query."""
         stmt = (
             select(User)
             .join(UserRole, UserRole.user_id == User.id)
             .where(UserRole.role_id == role.id)
             .order_by(UserRole.id)
         )
-        return list((await context.session.scalars(stmt)).unique().all())
+        return list((await context.session.scalars(stmt)).all())
 
     async def get_users_without(self, *, role_id: int, context: UserCtx) -> list[User]:
         """Get all users not involved in the given role, including users with no role."""
@@ -93,14 +123,14 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
         return list((await context.session.scalars(stmt)).all())
 
     async def get_permissions_assigned_to(self, *, role: Role, context: UserCtx) -> list[Permission]:
-        """Get all permissions assigned to a specific role, each once, in assignment order, in one query."""
+        """Get all permissions assigned to a specific role, in assignment order, in one query."""
         stmt = (
             select(Permission)
             .join(RolePermission, RolePermission.permission_id == Permission.id)
             .where(RolePermission.role_id == role.id)
             .order_by(RolePermission.id)
         )
-        return list((await context.session.scalars(stmt)).unique().all())
+        return list((await context.session.scalars(stmt)).all())
 
     async def get_permissions_assignable_to(self, *, role: Role, context: UserCtx) -> list[Permission]:
         """Get all permissions not assigned to the specified role."""
@@ -133,14 +163,15 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
         existing = (await context.session.scalars(stmt)).one_or_none()
 
         if existing is None:
-            # Create new role-permission association
+            # Create new role-permission association, unless another transaction has made it since
             role_permission = RolePermission(
                 role_id=role.id,
                 permission_id=permission.id,
                 creator_user_id=context.user.id,
             )
-            context.session.add(role_permission)
-            await context.session.flush()
+            with suppress(DuplicatedEntityError):
+                async with refuse_duplicate(context.session, RolePermission):
+                    context.session.add(role_permission)
             await reload_loaded(context.session, permission, "roles")
 
         return await self._reload_role(role, context)
@@ -176,14 +207,15 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
         existing = (await context.session.scalars(stmt)).one_or_none()
 
         if existing is None:
-            # Create new user-role association
+            # Create new user-role association, unless another transaction has made it since
             user_role = UserRole(
                 role_id=role.id,
                 user_id=user.id,
                 creator_user_id=context.user.id,
             )
-            context.session.add(user_role)
-            await context.session.flush()
+            with suppress(DuplicatedEntityError):
+                async with refuse_duplicate(context.session, UserRole):
+                    context.session.add(user_role)
             await reload_loaded(context.session, user, "roles")
 
         return await self._reload_role(role, context)

@@ -210,6 +210,8 @@ class Scenario:
         """
         Build the scenario by creating all specified entities, and load them with their relationships.
 
+        A permission that exists is used as it is, and admin users get the ``admin`` role that exists.
+
         Args:
             session: Database session to use for creation
             admin_user: Admin user to use for creating entities (required for roles/permissions)
@@ -220,6 +222,7 @@ class Scenario:
 
         Raises:
             ValueError: If scenario configuration is invalid or admin_user is required but not provided
+            DuplicatedEntityError: If a role of a name given to `with_role` exists
 
         """
         result = ScenarioResult()
@@ -237,11 +240,12 @@ class Scenario:
             msg = "admin_user is required for scenarios with permissions, roles, admin users, or role assignments"
             raise ValueError(msg)
 
-        # Create custom permissions first
+        # Create custom permissions first; one that exists, as the built-in ones do, is used as it is
         for permission_name in self._custom_permissions:
-            permission = await crud_permissions.create(
+            permission = await crud_permissions.create_if_not_exist(
                 obj_in=PermissionDefinition(name=permission_name),
                 context=admin_context,
+                filters={"name": permission_name},
             )
             result.permissions[permission_name] = permission
 
@@ -282,7 +286,7 @@ class Scenario:
                     context=admin_context,
                 )
 
-        # Create admin role if any admin users are specified
+        # Get the admin role if any admin users are specified
         if ADMIN_ROLE not in result.roles and any(spec.admin for spec in self._user_specs):
             result.roles[ADMIN_ROLE] = await add_admin_role(admin_context)
 

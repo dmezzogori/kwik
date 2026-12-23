@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from sqlalchemy import insert, literal, select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.orm import selectinload, undefer
 
 from kwik.core.enum import Permissions
@@ -55,17 +56,22 @@ async def load_role(session: AsyncSession, role_id: int) -> Role:
 
 async def add_admin_role(context: UserCtx) -> Role:
     """
-    Create an `admin` role holding every built-in permission that the database has, as the context's user.
+    Return the `admin` role holding every built-in permission that the database has, as the context's user.
 
-    One statement links the permissions, filling the columns that ``crud_roles.assign_permission`` sets
-    (``creator_user_id``; the timestamps come from their server default). The role is returned without them loaded.
+    The role is created when there is none, and gets the permissions that it lacks. One statement links them, filling
+    the columns that ``crud_roles.assign_permission`` sets (``creator_user_id``; the timestamps come from their server
+    default). The role is returned without them loaded.
     """
-    role = await crud_roles.create(obj_in=RoleDefinition(name=ADMIN_ROLE, is_active=True), context=context)
+    role = await crud_roles.create_if_not_exist(
+        obj_in=RoleDefinition(name=ADMIN_ROLE, is_active=True), context=context, filters={"name": ADMIN_ROLE}
+    )
     built_in = select(literal(role.id), Permission.id, literal(context.user.id)).where(
         Permission.name.in_([permission.value for permission in Permissions])
     )
     await context.session.execute(
-        insert(RolePermission).from_select(["role_id", "permission_id", "creator_user_id"], built_in)
+        postgresql_insert(RolePermission)
+        .from_select(["role_id", "permission_id", "creator_user_id"], built_in)
+        .on_conflict_do_nothing(index_elements=["role_id", "permission_id"])
     )
     return role
 

@@ -1,0 +1,60 @@
+"""
+Writes that the database may refuse because their values exist already.
+
+A check before a write does not see what another transaction writes at the same time; the unique constraints and unique
+indexes of the table do. `refuse_duplicate` gives their refusal the error that the check raises.
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING
+
+from sqlalchemy import UniqueConstraint, inspect
+from sqlalchemy.exc import IntegrityError
+
+from kwik.exceptions import DuplicatedEntityError
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from kwik.models import Base
+
+__all__ = ["refuse_duplicate"]
+
+
+def _unique_names(model: type[Base]) -> set[str]:
+    """Return the names of the unique constraints and unique indexes of `model`'s table, without its primary key."""
+    table = model.__table__
+    constraints = {constraint.name for constraint in table.constraints if isinstance(constraint, UniqueConstraint)}
+    return constraints | {index.name for index in table.indexes if index.unique}
+
+
+@asynccontextmanager
+async def refuse_duplicate(session: AsyncSession, model: type[Base]) -> AsyncGenerator[None, None]:
+    """
+    Run the block, which writes rows of `model`, in a savepoint, and flush the session at its end.
+
+    When a unique constraint or unique index of `model` refuses a write, only the savepoint is rolled back: the
+    transaction can go on, and the objects that the block had changed are read again. Any other error of the database
+    is raised as it is, also when the primary key refuses the row, or a constraint that the model does not declare.
+
+    Raises:
+        DuplicatedEntityError: If a row with the same unique values exists.
+
+    """
+    # `begin_nested` flushes too: what was pending before the block is not part of it.
+    await session.flush()
+    try:
+        async with session.begin_nested():
+            yield
+            await session.flush()
+    except IntegrityError as error:
+        violated = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+        if violated not in _unique_names(model):
+            raise
+        for changed in [held for held in session.identity_map.values() if inspect(held).expired]:
+            await session.refresh(changed)
+        raise DuplicatedEntityError from error

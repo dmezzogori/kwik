@@ -6,6 +6,9 @@ are read with `get_roles_assigned_to`, which queries through the context's sessi
 `get_roles_assignable_to` returns, come with their current ``user_count`` loaded, so they serialize as role profiles.
 `purge_all_roles` and `delete` load again the collections the session holds loaded on the permission and on the
 roles it leaves, so none of them is left stale.
+
+Names are unique. `create` and `update` raise ``DuplicatedEntityError`` for a name that another permission has, also
+when another transaction creates it at the same time; the transaction of the context can go on.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from sqlalchemy import inspect, select
 from kwik.models import Permission, Role, RolePermission
 from kwik.schemas import PermissionDefinition, PermissionUpdate
 
+from ._duplicates import refuse_duplicate
 from ._loading import reload_loaded, roles_with_user_count
 from .autocrud import AutoCRUD
 from .context import UserCtx
@@ -32,6 +36,29 @@ class CRUDPermission(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permiss
         """Get a permission by name, if any."""
         stmt = select(Permission).where(Permission.name == name)
         return (await context.session.scalars(stmt)).one_or_none()
+
+    async def create(self, *, obj_in: PermissionDefinition, context: UserCtx) -> Permission:
+        """
+        Create a permission as `AutoCRUD.create` does.
+
+        Raises:
+            DuplicatedEntityError: If a permission of the name exists
+
+        """
+        async with refuse_duplicate(context.session, Permission):
+            return await super().create(obj_in=obj_in, context=context)
+
+    async def update(self, *, entity_id: int, obj_in: PermissionUpdate, context: UserCtx) -> Permission:
+        """
+        Update a permission as `AutoCRUD.update` does.
+
+        Raises:
+            EntityNotFoundError: If the permission does not exist
+            DuplicatedEntityError: If another permission has the new name
+
+        """
+        async with refuse_duplicate(context.session, Permission):
+            return await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
 
     async def _get_role_associations(self, *, permission_id: int, context: UserCtx) -> list[RolePermission]:
         """Get all associations of a permission."""
@@ -77,7 +104,7 @@ class CRUDPermission(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permiss
         return await super().delete(entity_id=entity_id, context=context)
 
     async def get_roles_assigned_to(self, *, permission: Permission, context: UserCtx) -> list[Role]:
-        """Get all roles assigned to a specific permission, each once, in assignment order, in one query."""
+        """Get all roles assigned to a specific permission, in assignment order, in one query."""
         stmt = (
             select(Role)
             .join(RolePermission, RolePermission.role_id == Role.id)
