@@ -105,11 +105,12 @@ class HeldReads:
             reads = [site for site in code.reads if not site.within and site.node.attr.value in self._unloaded]
             yield from self._read(code, reads) if reads else ()
 
-    def is_loaded_again(self, function: FunctionInfo, cause: Cause, read: libcst.Attribute) -> bool:
-        """Tell whether a request between a call and a read in a function loads what is read: a plain column."""
+    def is_loaded_again(self, function: FunctionInfo, cause: Cause, read: libcst.Attribute | libcst.Call) -> bool:
+        """Tell whether a request between a call and a read in a function loads what is read: plain columns."""
         start = START if cause.function else self._span(function.module, cause.call)[1]
         end = self._span(function.module, read)[0]
-        requests = () if read.attr.value in self._unloaded else self._requests.get(function.name, ())
+        is_unloaded = isinstance(read, libcst.Attribute) and read.attr.value in self._unloaded
+        requests = () if is_unloaded else self._requests.get(function.name, ())
         return any(start <= at <= end for at in requests)
 
     @cached_property
@@ -282,13 +283,30 @@ class HeldReads:
             case libcst.Name() | libcst.Attribute():
                 return self._held_under(value, scope)
             case libcst.Call() if value not in self._graph.clients.responses:
-                if self._symbols.resolve(value.func, scope) in self._symbols.classes:
-                    is_held = variable is not None and self._is_added(variable, scope)
-                else:
-                    place_ = CallSite(scope.module, *astuple(self._symbols.span_of(scope.module, value)))
-                    is_held = place_ in self._analysis.await_sites or value in self._analysis.facts.graph.code.awaited
-                return Held(self._model_of(value, scope)) if is_held else None
+                return self._given_together(value, scope) or self._given_alone(value, scope, variable)
         return None
+
+    def _given_alone(self, call: libcst.Call, scope: Scope, variable: str | None) -> Held | None:
+        """Return the object that a call gives: one that it makes, and that is added, or one that it is awaited for."""
+        if self._symbols.resolve(call.func, scope) in self._symbols.classes:
+            is_held = variable is not None and self._is_added(variable, scope)
+        else:
+            place = CallSite(scope.module, *astuple(self._symbols.span_of(scope.module, call)))
+            is_held = place in self._analysis.await_sites or call in self._analysis.facts.graph.code.awaited
+        return Held(self._model_of(call, scope)) if is_held else None
+
+    def _given_together(self, call: libcst.Call, scope: Scope) -> Held | None:
+        """Return the tuple that a function of the project gives wherever it returns, None for any other call."""
+        symbols, name = self._symbols, self._graph.calls.get(call, "")
+        functions = symbols.definitions_of(name) or symbols.definitions_behind(call.func, scope)
+        values = [(value, raw.scope) for raw in functions for value in raw.returned]
+        key = (code_of(call.func), scope)
+        if not values or key in self._reading or not all(isinstance(value, libcst.Tuple) for value, _ in values):
+            return None
+        self._reading.add(key)
+        found = _same([self.held(*one) for one in values])
+        self._reading.discard(key)
+        return found
 
     def _held_under(self, holder: libcst.Name | libcst.Attribute, scope: Scope) -> Held | None:
         """Return the object that a name has, whatever function binds it, or an attribute."""

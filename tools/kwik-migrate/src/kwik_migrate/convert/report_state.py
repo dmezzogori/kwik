@@ -25,7 +25,15 @@ from kwik_migrate.convert.held_reads import GET_PERMISSIONS, HeldReads
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.loading import dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE
-from kwik_migrate.convert.objects import WITH_QUERY, Expiration, LazyRead, NameRead, ObjectReader, StaleRead
+from kwik_migrate.convert.objects import (
+    WITH_QUERY,
+    Expiration,
+    LazyRead,
+    NameRead,
+    ObjectReader,
+    StaleObject,
+    StaleRead,
+)
 from kwik_migrate.convert.resolve import method_of
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, OUTSIDE_TESTS
 from kwik_migrate.convert.scopes import Assigned, bound_names
@@ -110,6 +118,7 @@ WITHOUT = "{}, which {}: the object from line {} does not have it"
 UNCERTAIN = "{}, which {}: it is not certain that the object from line {} has it"
 OF_CONTEXT = "{}, which {}: kwik loads none of the relationships of the user of a context"
 OF_GIVEN = "{}, which {}: it is not certain that the function gets the object with it"
+OF_NEW = "{}, which {}: `{}` gives it an object that it has just made and flushed"
 CLASS_UNKNOWN = (
     "`{}` may read a relationship that is not loaded: some model has one of that name, and the class of the object "
     "from line {} is not known"
@@ -118,6 +127,7 @@ LOAD_WITH = "load it with the object: {}"
 UNDER = "`.{}` on the option that loads `{}`, repeated if that one goes on,"
 IN_OPTIONS = "the options of the statement or of `get`"
 LOAD_BEFORE = "load it before, by its name: `{}`"
+GIVE_VALUE = "or give the new object a value there, as `{}({}=...)`"
 SESSION = "session"
 WITH_FIXTURE = f", with the fixture `{SESSION}`"
 """What a test does that has no session."""
@@ -133,6 +143,10 @@ REFRESH_HERE = "load it again here, with `await {}` in its place"
 BY_NAME = "`{}` raises when the name is that of a relationship which is not loaded: {}"
 ASK_CLASS = "ask the class, `hasattr(type({}), {})`, and load what is read"
 
+STALE_OBJECT = (
+    "`{}` reads the attributes of `{}` after `{}` on line {}, which may have removed their values: an async session "
+    "cannot load them on access"
+)
 STALE = "`{}` is read after `{}` on line {}, which may {}: an async session cannot load it on access"
 EXPIRED = "have removed its value"
 FLUSHED = "leave the value that the database made there"
@@ -395,10 +409,12 @@ class _Rules:
         ``Computed``), and on any flush for a ``column_property`` and for an attribute that was assigned SQL. An insert
         gives the other values back. When the class is not known, it is an attribute with the name of such a one of some
         model. After ``expire(x)`` or ``expire_all()``, it is any attribute that nothing loaded again, the primary key
-        and relationships included. In a test that is also an object from a fixture or a factory, an item of a tuple or
-        a list of these, and there a request of kwik's client loads the columns again, and so does whatever gives an
-        object of that class, or calls code that loads one: it may be the same. What a test gives to ``delete`` is no
-        longer in the session, and an expiration leaves it as it is. A relationship that
+        and relationships included, and a call of ``model_validate(x)`` reads all of them. In a test that is also an
+        object from a fixture or a factory, an item of a tuple or a list of these, or of a tuple that a function gives,
+        and there a request of kwik's client loads the columns again, and so does whatever gives an object of that
+        class, or calls code that loads one: it may be the same, unless the call gets it by the ``id`` of another object
+        or by another number. What a test gives to ``delete`` is no longer in the session, and an expiration leaves it
+        as it is. A relationship that
         ``expire(x, ["shelf"])`` names has its entry there when the function neither reads it nor loads it again: who
         reads it later cannot do it. Any object of the class that it gets with the relationship counts for that.
 
@@ -407,6 +423,9 @@ class _Rules:
         one that a method of an async session or of a CRUD class gives, or that the function makes and flushes. Those
         of kwik apply ``select_options``; the methods of the project are read for what they load, with the functions
         that make their statements. To assign a collection reads the old one, and ``lazy="write_only"`` never loads.
+        A function that gets an object from the one that has just made and flushed it, also through others, has a
+        ``CV045`` that is a review: no query has loaded anything with that object, whatever its mapping says, but others
+        may give the function one that a query gave.
 
         The relationships of the models of kwik that are ``lazy="raise"`` in 2.0 count on any object whose class is
         certain, with a sync session too; ``User.permissions`` reads two of them. Kwik loads none with the user of a
@@ -424,26 +443,28 @@ class _Rules:
         statement has ``lazyload(...)`` for a relationship, the option that the entry names has to replace it.
 
         Not seen: a relationship of the project on an object that comes from elsewhere, and ``user_count`` of such a
-        role. An object that is expired, or refreshed as a whole, under another name, or that is in a collection then; a
+        role; one on a new object that a function gives back or has in a list, or that a test gives to the application.
+        An object that another function expires, or all of them, as ``forget(session)`` or ``rename(book, context)`` may
+        do. An object that is expired, or refreshed as a whole, under another name, or that is in a collection then; a
         value that a flush leaves out of an object in a collection. The objects of a list that a loop leaves out, unless
         what the loop goes over, or the assignment of its variable, has a slice or the condition of a comprehension, or
         an empty list. What is in a dictionary, as with ``by_id = {b.id: b for b in found}``, or put into a list without
         a name, as in ``(one if flag else two).append(book)``. In a test, an object of a fixture whose class is not
-        known, and an expiration in a helper or a fixture. The way back over a one-to-one relationship whose key is
-        not called ``<name>_id``. An object from ``session.merge``, ``partitions()`` or ``mappings()``, that ``delete``
-        of a CRUD class of kwik gives back, or that a relationship adds to the session; one that ``get`` finds there,
-        where its options do nothing. What ``model_validate(x)`` or a response model reads, an attribute of a subclass
-        on an object loaded as its base, deferred columns and ``load_only``, what ``lazyload`` switches off, association
-        proxies, and any other property or method that reads an attribute, which ``prepare lazy-loads`` lists;
-        ``getattr`` and a collection that ``setattr`` assigns. What an insert leaves out where the mapper has
-        ``eager_defaults: False``. A model outside the project or inside a function, and a relationship made by
-        ``backref`` or ``declared_attr``. A flush by a query, a commit, another function or a method of kwik, the
-        expiration by ``rollback()``, and any with a sync session, after which what raises has to be loaded again. What
-        ``first, *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and ``+`` give, what is more than four
-        relationships away, and a variable that may hold very many different values. The defaults, decorators and base
-        classes of functions and classes inside the function, or what these read. What ``.query(...)`` gives has a code
-        of its own. What a helper of the tests makes with a factory of kwik, and what a function expires by names that
-        are not written out.
+        known, and an expiration in a helper or a fixture. The way back over a one-to-one relationship whose key is not
+        called ``<name>_id``. An object from ``session.merge``, ``partitions()`` or ``mappings()``, that ``delete`` of a
+        CRUD class of kwik gives back, or that a relationship adds to the session; one that ``get`` finds there, where
+        its options do nothing. What a response model reads, and ``model_validate(x)`` of an object that is not expired
+        as a whole, an attribute of a subclass on an object loaded as its base, deferred columns and ``load_only``, what
+        ``lazyload`` switches off, association proxies, and any other property or method that reads an attribute, which
+        ``prepare lazy-loads`` lists; ``getattr`` and a collection that ``setattr`` assigns. What an insert leaves out
+        where the mapper has ``eager_defaults: False``. A model outside the project or inside a function, and a
+        relationship made by ``backref`` or ``declared_attr``. A flush by a query, a commit, another function or a
+        method of kwik, the expiration by ``rollback()``, and any with a sync session, after which what raises has to be
+        loaded again. What ``first, *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and ``+`` give, what is more
+        than four relationships away, and a variable that may hold very many different values. The defaults, decorators
+        and base classes of functions and classes inside the function, or what these read. What ``.query(...)`` gives
+        has a code of its own. What a helper of the tests makes with a factory of kwik, and what a function expires by
+        names that are not written out.
         """
         held = HeldReads(self._analysis)
         reader = ObjectReader(self._sessions, held)
@@ -455,14 +476,21 @@ class _Rules:
             is_test, is_async = info.module in self._facts.test_modules, self._sessions.runs_in_loop(info.name)
             for read in reader.read(info):
                 if read.node not in unloaded:
+                    unloaded |= {read.node} if isinstance(read, LazyRead) else set()
                     yield from self._of_read(info, read, held, is_test=is_test, is_async=is_async)
+        for info, maker, read in reader.read_new():
+            if read.node not in unloaded and not is_inside(info.name, self._analysis.excluded):
+                unloaded.add(read.node)
+                yield self._new_entry(info, maker, read, is_async=self._sessions.runs_in_loop(info.name))
 
     def _of_read(
         self, info: FunctionInfo, read: Found, held: HeldReads, *, is_test: bool, is_async: bool
     ) -> Iterator[Entry]:
         """Yield the entry for what a function reads or leaves without a value."""
         match read:
-            case StaleRead() if not (read.may_have or held.is_loaded_again(info, read.cause, read.node)):
+            case StaleRead() | StaleObject() if not (
+                read.may_have or held.is_loaded_again(info, read.cause, read.node)
+            ):
                 yield self._stale_entry(info, read)
             case Expiration() if info.pytest_role is None:
                 yield self._expired_entry(info, read)
@@ -471,15 +499,19 @@ class _Rules:
             case LazyRead() if not is_test or read.missing[0].stage != "given":
                 yield self._lazy_entry(info, read, is_async=is_async)
 
-    def _stale_entry(self, info: FunctionInfo, read: StaleRead) -> Entry:
-        module, name = info.module, dotted(read.node.value)
-        effect, fix = (FLUSHED, LOAD_FLUSHED) if read.cause.is_flush else (EXPIRED, LOAD_AGAIN)
-        cause = read.cause
+    def _stale_entry(self, info: FunctionInfo, read: StaleRead | StaleObject) -> Entry:
+        module, cause = info.module, read.cause
+        effect, fix = (FLUSHED, LOAD_FLUSHED) if cause.is_flush else (EXPIRED, LOAD_AGAIN)
         place = f"{cause.line} of `{cause.function}`" if cause.function else cause.line
-        message = STALE.format(self._shown(module, read.node), cause.code, place, effect)
-        line = self._line(module, read.node.attr)
         session = self._one_session(info, set() if cause.function else self._sessions_named_in(info, cause.call))
-        call = REFRESH.format(session, name or "...", read.node.attr.value)
+        if isinstance(read, StaleObject):
+            line, shown_ = self._line(module, read.node), (self._shown(module, one) for one in (read.node, read.given))
+            message = STALE_OBJECT.format(*shown_, cause.code, place)
+            call = f"{session}.refresh({dotted(read.given) or '...'})"
+        else:
+            line = self._line(module, read.node.attr)
+            message = STALE.format(self._shown(module, read.node), cause.code, place, effect)
+            call = REFRESH.format(session, dotted(read.node.value) or "...", read.node.attr.value)
         return self._entry("CV037", module, line, message, fix.format(f"await {call}"))
 
     def _by_name_entry(self, info: FunctionInfo, read: NameRead) -> Entry:
@@ -506,6 +538,15 @@ class _Rules:
             fix = QUERY_APART if read.lazy == DYNAMIC else self._load(info, read, is_async=is_async)
         code = "CV045" if read.doubt is None else "CV038"
         return self._entry(code, module, self._line(module, read.node.attr), message, fix)
+
+    def _new_entry(self, info: FunctionInfo, maker: str, read: LazyRead, *, is_async: bool) -> Entry:
+        """Return the entry for what a function reads of an object that ``maker`` has just made, and gives it."""
+        reads = READS.format(self._shown(info.module, read.node), read.relationship)
+        message = OF_NEW.format(reads, HOW_LOADED.get(read.lazy, LAZY), maker)
+        cls, attribute = read.relationship.split(".")
+        fix = f"{self._load(info, read, is_async=is_async)}, {GIVE_VALUE.format(cls, attribute)}"
+        found = self._entry("CV045", info.module, self._line(info.module, read.node.attr), message, fix)
+        return replace(found, severity="review")
 
     def _load(self, info: FunctionInfo, read: LazyRead, *, is_async: bool) -> str:
         """Return what loads a relationship: the options of each object that has some, or else a refresh by name."""

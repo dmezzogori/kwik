@@ -158,9 +158,19 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
      registry of the application is followed, whether a decorator fills it or a call such as `bus.on("name", load)`: its
      entry stays until the code that calls its functions awaits them, and then those that call that code have one.
 
+   It may ask one thing that the first report did not: a function that was `async def` in 1.x already, and that a
+   library gets, as in `Scheduler(on_tick=count_books)`, has a `CV011` now, since the tool cannot tell it from those
+   that it converted. When the library awaits it, there is nothing to do; with the function in `async_roots`, the entry
+   is gone.
+
 6. **Run the tests.** With the testing plugin of kwik 2.0 a coroutine that nobody awaits fails the test. When a test
    fails, look for its `review` entries first, then at the others of the first report, and start the application, its
    tasks and its scripts once.
+
+   No report lists this one: an object that a test added and flushed comes back from `session.get` without a query, and
+   so without its relationships, whatever their `lazy` says. The function of the application that reads them is right,
+   and the test gives it an object that has them: `await session.refresh(shelf, ["books"])` before the call, or
+   `session.expunge(shelf)`, after which the function loads it with a query.
 
 When the first conversion went wrong in many places, go back to the commit before it, correct the settings or the 1.x
 code, and convert again. The page *Migrating to kwik 2.0* of the kwik handbook lists what changes for each public name.

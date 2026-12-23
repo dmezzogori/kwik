@@ -1600,6 +1600,43 @@ def test_assignment_to_a_collection(tmp_path: Path, body: str) -> None:
     check_body(tmp_path, body)
 
 
+OUT = "class Out(BaseModel):\n    title: str\n"
+WHOLE = "Out.model_validate(book)"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"{BOOK}session.expire(book)\nreturn {WHOLE}  # CV037",
+        f"{BOOK}session.expire_all()\nreturn Out.model_validate(book, from_attributes=True)  # CV037",
+        f"{BOOK}session.expire_all()\nreturn Out.model_validate(obj=book)  # CV037",
+        f"{FOUND}session.expire_all()\nreturn [{WHOLE} for book in found]  # CV037",
+        "session.expire(given)\nreturn Out.model_validate(given)  # CV037",
+        f"{BOOK}if flag:\n    session.expire(book)\nreturn {WHOLE}  # CV037",
+        # Each time that somebody has to load it, and not again for what is loaded with that.
+        f"{BOOK}session.expire(book)\nmade({WHOLE})  # CV037\nreturn {WHOLE}, book.title",
+        f"{BOOK}session.expire(book)\nmade({WHOLE})  # CV037\nsession.expire(book)\nreturn book.title  # CV037",
+        f"{BOOK}session.expire(book)\nmade(book.title)  # CV037\nreturn {WHOLE}  # CV037",
+        f"{BOOK}session.expire(book)\nsession.refresh(book)\nreturn {WHOLE}",
+        f"{BOOK}session.expire(book)\nbook = session.get(Book, 1)\nreturn {WHOLE}",
+        f"{BOOK}session.expire(book)\nbook.title = 'x'\nsession.flush()\nreturn {WHOLE}",
+        f"book = Book()\nsession.expire_all()\nreturn {WHOLE}",
+        f"{BOOK}session.expire(book)\nreturn made(book), Out.model_validate(given), Out.model_construct(book)",
+        # Nothing says that the class reads the attribute.
+        f"{BOOK}session.expire(book, ['title'])\nreturn {WHOLE}",
+        f"{BOOK}return {WHOLE}",
+    ],
+)
+def test_an_expired_object_whose_attributes_a_schema_reads(tmp_path: Path, body: str) -> None:
+    """``model_validate`` reads them one by one, as any other code would."""
+    entries = check(tmp_path, f"{OBJECTS}{OUT}{ROUTE}{indent(body, '    ').strip()}\n", models=MODELS, crud=CRUD)
+    for entry in entries:
+        is_whole = "model_validate" in entry.message
+        assert is_whole == ("` reads the attributes of `" in entry.message)
+        assert "refresh(" in (entry.fix or "")
+        assert not is_whole or '["' not in (entry.fix or "")
+
+
 INSERT = "session.add(book)\nsession.flush()\n"
 
 
@@ -1665,6 +1702,67 @@ def test_relationship_of_an_object_made_here(tmp_path: Path, body: str) -> None:
     """A flush writes an object and loads none of the relationships that it was not given."""
     first = "from app.models import Part, Tag\n"
     check_body(tmp_path, f"volume = Volume()\npart = Part()\n{body}" if "volume" in body else body, before=first)
+
+
+GIVES_NEW = (
+    "def add(session: Session, given):\n    book = Book(title='x')\n    session.add(book)\n    session.flush()\n"
+)
+FILL = "def fill(book: Book, session: Session):\n    "
+SHOP = "class Shop:\n    def __init__(self, session: Session):\n        self.session = session\n"
+NEW = "new = {}\n    session.add(new)\n    session.flush()\n    fill(new, session)"
+
+
+@pytest.mark.parametrize(
+    ("gives", "gets"),
+    [
+        ("fill(book, session)", f"{FILL}book.labels.clear()  # CV045"),
+        ("return fill(session=session, book=book)", f"{FILL}return [one.text for one in book.labels]  # CV045"),
+        ("fill(book, session)", "def fill(one, session: Session):\n    made(one.labels, one.labels)  # CV045"),
+        ("fill(book)", "async def fill(book):\n    book.labels = []  # CV045"),
+        ("start(book, session)", f"def start(book, session):\n    fill(book, session)\n{FILL}book.labels  # CV045"),
+        ("again(book, 1)", "def again(book: Book, n):\n    made(book.labels)  # CV045\n    again(book, n + 1)"),
+        ("Shop(session).fill(book)", f"{SHOP}    def fill(self, book: Book):\n        return book.labels  # CV045"),
+        ("Shop.fill(Shop(session), book)", f"{SHOP}    def fill(self, book):\n        return book.labels  # CV045"),
+        # In one place it lacks it, and in another one it has it.
+        ("fill(session.get(Book, 1), session)\n    fill(book, session)", f"{FILL}book.labels  # CV045"),
+        # Loaded in the meantime, by the one that gives it or the one that gets it, or given before.
+        ("session.refresh(book)\n    fill(book, session)", f"{FILL}book.labels"),
+        ("fill(book, session)", f"{FILL}session.refresh(book, ['labels'])\n    book.labels"),
+        ("fill(book, session)", f"{FILL}book.title\n    book = session.get(Book, 1)\n    book.labels"),
+        (NEW.format("Book(labels=[])"), f"{FILL}book.labels"),
+        ("fill(Book(), session)", f"{FILL}book.labels"),
+        # The entry of the first read speaks for the others.
+        ("made(book.labels)  # CV045\n    fill(book, session)", f"{FILL}book.labels"),
+        # It may be None, which takes no query, or have been filled from the other side.
+        ("fill(book, session)", f"{FILL}book.shelf"),
+        (NEW.format("Book()\n    made(Label(book=new))"), f"{FILL}book.labels"),
+        # Another object, one that goes along with others, and what somebody else gets.
+        ("fill(given, session)", f"{FILL}book.labels"),
+        ("fill(*[book, session])", f"{FILL}book.labels"),
+        ("made(book)", f"{FILL}book.labels"),
+    ],
+)
+def test_an_object_that_is_new_to_the_session_and_given_on(tmp_path: Path, gives: str, gets: str) -> None:
+    """No query has loaded anything with it, whatever the mapping says; the entry says who gives such a one."""
+    source = f"{GIVES_NEW}    {gives}\n{gets}\n{GET}def route(session: Session):\n    add(session, made())\n"
+    for entry in check(tmp_path, f"{OBJECTS}{source}", models=MODELS, crud=CRUD):
+        is_told = "gives it an object that it has just made" in entry.message
+        assert (entry.severity, "`app.m.add` gives" in entry.message) == ("review" if is_told else "edit", is_told)
+        assert is_told != ("# CV045" in gives)
+        assert not is_told or "or give the new object a value there, as `Book(labels=...)`" in (entry.fix or "")
+
+
+def test_an_object_that_a_test_has_made_and_given_on(tmp_path: Path) -> None:
+    """The application is right with what it loads itself, so only a helper of the tests has an entry."""
+    tests = (
+        "from app.models import Book\nfrom app.service import fill\n"
+        "def size(book):\n    return len(book.labels)  # CV045\n"
+        "def test_one(session: Session):\n    book = Book()\n    session.add(book)\n    session.flush()\n"
+        "    fill(book, session)\n    assert size(book) == 0\n"
+    )
+    service = f"from app.models import Book\n{FILL}made(book.labels)\n    session.flush()\n"
+    kept = f"from app.models import Book\n{GIVES_NEW}    size(book)\ndef size(book: Book):\n    return book.labels\n"
+    check(tmp_path, LOAD, tests, models=MODELS, crud=CRUD, service=service, kept=kept)
 
 
 def test_relationship_of_an_object_that_was_assigned(tmp_path: Path) -> None:
@@ -2363,6 +2461,9 @@ GET_NEW = GET_ONE.replace("1", "new.id")
         "session.expire_all()\nservice.publish(session, 1)\nassert book.title",
         "session.expire_all()\nservice.Shop(session).publish(1)\nassert book.title",
         "session.expire_all()\nclient.get('/')\nassert book.title",
+        "session.expire_all()\nassert made(Out.model_validate(book))  # CV037",
+        "session.expire_all()\nclient.get('/')\nassert Out.model_validate(book)",
+        "session.expire_all()\nsession.get(Book, 1)\nassert Out.model_validate(book)",
         "session.expire(book)\nsession.get(Book, 1)\nassert book.title",
         # Not by one of another class, by a value, or by a new one.
         "session.expire_all()\nbooks.create(obj_in=1, context=admin_context)\nassert book.title  # CV037",
@@ -2416,6 +2517,57 @@ def test_an_object_of_a_fixture_that_is_expired(tmp_path: Path, body: str) -> No
         f"{GET}def route(session: Session):\n    publish(session, 1)\n    Shop(session).publish(1)\n"
     )
     check(tmp_path, LOAD, tests, models=MODELS, crud=CRUD, service=service)
+
+
+PAIRS = """
+def pair(session: Session):
+    shelf = Shelf(name='a')
+    session.add(shelf)
+    session.flush()
+    return shelf, 'a'
+def nested(session: Session, flag=False):
+    if flag:
+        return 1, pair(session)
+    return 1, (pair(session)[0], 'a')
+def loose():
+    return Shelf(name='a'), 'a'
+def either(session: Session, flag):
+    return pair(session) if flag else None
+def around(session: Session):
+    return around(session)[0], 'a'
+@pytest.fixture
+def make_pair(session, book_factory):
+    def _make():
+        return book_factory(), 1
+    return _make
+def test_all(session):
+    assert nested(session) and either(session, 1)
+"""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "new, _ = pair(session)\nsession.expire_all()\nassert new.name  # CV037",
+        "new, _ = pair(session)\nsession.expire(new)\nassert new.name  # CV037",
+        "_, (new, _) = nested(session)\nsession.expire_all()\nassert new.name  # CV037",
+        "new, _ = make_pair()\nsession.expire_all()\nassert new.title  # CV037",
+        "both = pair(session)\nnew = both[0]\nsession.expire_all()\nassert new.name and both[0].name  # CV037",
+        "new = pair(session)[0]\nsession.expire_all()\nassert new.name  # CV037",
+        # Got after the expiration, loaded again, what is no object, and what the session does not have or may not have.
+        "session.expire_all()\nnew, _ = pair(session)\nassert new.name",
+        "new, _ = pair(session)\nsession.expire_all()\nsession.refresh(new)\nassert new.name",
+        "_, text = pair(session)\nsession.expire_all()\nassert text.name",
+        "new, _ = loose()\nsession.expire_all()\nassert new.name",
+        "new, _ = either(session, 1)\nsession.expire_all()\nassert new.name",
+        "new, _ = around(session)\nsession.expire_all()\nassert new.name",
+    ],
+)
+def test_an_expired_object_that_is_unpacked_from_what_a_function_gives(tmp_path: Path, body: str) -> None:
+    """The function says what it gives at each place, also a function that a fixture gives."""
+    used = [name for name in ("session", "make_pair") if name in body]
+    tests = f"{IN_TESTS}{PAIRS}def test_one({', '.join(used)}):\n{indent(body, '    ')}\n"
+    check(tmp_path, LOAD, tests, models=MODELS, crud=CRUD, service="")
 
 
 def test_an_expired_object_that_the_setup_of_a_class_keeps(tmp_path: Path) -> None:

@@ -50,6 +50,7 @@ from kwik_migrate.convert.loaded import (
 from kwik_migrate.convert.models import MODEL, SELECT_OPTIONS, SQLALCHEMY
 from kwik_migrate.convert.scopes import Assigned, Received
 from kwik_migrate.convert.session_calls import shown
+from kwik_migrate.convert.tables import parameter_of
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -95,6 +96,8 @@ RESULTS: dict[str, Callable[[Rows], Values]] = {
 }
 """What the methods of a session that run a statement take from its rows."""
 CREATE = "create"
+READS_ALL = "model_validate"
+"""The method of a schema of Pydantic that reads the attributes of the object that it is given."""
 BY_KEY = SESSION_GETS | {"get_if_exist"}
 """The methods of sessions and of CRUD classes that get one object by its primary key."""
 KEY = "id"
@@ -180,6 +183,9 @@ class CallReader(ABC):
 
     @abstractmethod
     def _read_by_name(self, node: libcst.Call, objects: Sequence[Entity], names: set[str] | None) -> None: ...
+
+    @abstractmethod
+    def _read_all(self, node: libcst.Call, given: dict[libcst.CSTNode, Values]) -> None: ...
 
     @abstractmethod
     def _write(self, holder: libcst.Name, attribute: str | None, value: libcst.BaseExpression | None) -> None: ...
@@ -304,10 +310,34 @@ class CallReader(ABC):
     ) -> dict[libcst.CSTNode, Values]:
         """Read the arguments of a call; a lambda comes last, and gets ``first``."""
         given = {arg.value: self.value(arg.value) for arg in node.args if not isinstance(arg.value, libcst.Lambda)}
+        self._note_given_on(node, given)
+        if isinstance(node.func, libcst.Attribute) and node.func.attr.value == READS_ALL:
+            self._read_all(node, given)
         for arg in node.args if not skip_lambdas else ():
             if isinstance(arg.value, libcst.Lambda):
                 given[arg.value] = self._lambda(arg.value, first)
         return given
+
+    def _note_given_on(self, node: libcst.Call, given: dict[libcst.CSTNode, Values]) -> None:
+        """Note the functions that get an object which this one has just made: no query loaded anything with it."""
+        made = {
+            arg: one
+            for arg, values in given.items()
+            for one in entities(values)
+            if one.stage == "made" and not one.via and not one.on_access
+        }
+        tests = self._symbols.test_modules
+        for function in self._symbols.definitions_behind(node.func, self._scope) if made else ():
+            is_read = isinstance(node.func, libcst.Attribute) and self._symbols.reads_class(
+                node.func.value, self._scope
+            )
+            is_bound = function.scope.receiver is not None and not (is_read and function.scope.receiver == "instance")
+            for arg, one in made.items() if function.scope.module in tests or not self._is_test else ():
+                if (parameter := parameter_of(function, node, arg, is_bound=is_bound)) is not None:  # type: ignore[arg-type]
+                    # What is reported here is loaded by what the entry asks for.
+                    held = one.held.union(name for keys, name in self.state.noted if one.key in keys)
+                    key = (function.name, parameter, self._reader.maker or self._scope.name)
+                    self._reader.given_new.setdefault(key, replace(one, held=held))
 
     @staticmethod
     def _passed_on(given: dict[libcst.CSTNode, Values]) -> Values:

@@ -23,6 +23,7 @@ import libcst
 from libcst import matchers
 from libcst.matchers import findall
 
+from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.loaded import (
     ITEMS,
     MADE_HERE,
@@ -52,7 +53,7 @@ from kwik_migrate.convert.names import CONTEXT
 from kwik_migrate.convert.scopes import Assigned, Derived, Received, bound_names, parameters_of
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
     from kwik_migrate.convert.held_reads import Held, HeldReads
     from kwik_migrate.convert.loaded import Cause, Key, Note, Value, Values
@@ -74,6 +75,9 @@ PART = matchers.Slice() | matchers.CompIf()
 EMPTY = matchers.List(elements=[]) | matchers.Call(func=matchers.Name("list") | matchers.Name("set"), args=[])
 """What a list begins with that is filled later, with some items or with all of them."""
 EXPIRES = matchers.Call(func=matchers.Attribute(attr=matchers.Name("expire") | matchers.Name("expire_all")))
+
+ALL = "*"
+"""What stands for all attributes of an object in what is reported already."""
 
 Doubt = Literal["class", "loads"]
 
@@ -126,7 +130,17 @@ class Expiration:
     relationships: tuple[str, ...]
 
 
-Found = LazyRead | StaleRead | NameRead | Expiration
+@dataclass(frozen=True)
+class StaleObject:
+    """A call that reads the attributes of an object, its argument ``given``, after ``cause`` removed all of them."""
+
+    node: libcst.Call = field(compare=False)
+    given: libcst.BaseExpression = field(compare=False)
+    cause: Cause
+    may_have: bool = False
+
+
+Found = LazyRead | StaleRead | StaleObject | NameRead | Expiration
 
 
 class ObjectReader:
@@ -141,12 +155,37 @@ class ObjectReader:
         self._gives: dict[tuple[str, int, str | None], Values] = {}
         self._loads: dict[tuple[str, int], set[str]] = {}
         self._constants: dict[tuple[str, int], Values] = {}
+        self.given_new: dict[tuple[str, str, str], Entity] = {}
+        """The objects that a function gets just after they are made: by its name, its parameter, and who made it."""
+        self.maker = ""
+        """What made such an object that the function which is read gets."""
 
-    def read(self, info: FunctionInfo) -> list[Found]:
-        """Return the reads of a function that need a query, in the order in which they are found."""
+    def read(self, info: FunctionInfo, given: Mapping[str, Entity] | None = None) -> list[Found]:
+        """
+        Return the reads of a function that need a query, in the order in which they are found.
+
+        ``given`` has objects that it gets, by their parameter, where more is known of them than their class.
+        """
         walker = _Walker(self, info.scope, 0)
-        walker.run_function(info.node)
+        walker.run_function(info.node, given or {})
         return [*walker.found.values(), *walker.left_expired()]
+
+    def read_new(self) -> Iterator[tuple[FunctionInfo, str, LazyRead]]:
+        """
+        Yield what functions read of objects that are just made, each with the function that made the object.
+
+        It is asked once all functions are read; one that gives such an object on adds to them.
+        """
+        done: set[tuple[str, str, str]] = set()
+        while left := [key for key in self.given_new if key not in done]:
+            for key in left:
+                function, parameter, self.maker = key
+                info = self.symbols.functions[function]
+                for read in self.read(info, {parameter: self.given_new[key]}):
+                    if isinstance(read, LazyRead) and read.doubt is None:
+                        yield info, self.maker, read
+            done.update(left)
+        self.maker = ""
 
     def is_related(self, one: str, other: str) -> bool:
         """Tell whether an object may be of both classes."""
@@ -202,7 +241,7 @@ class _Walker(CallReader):
 
     def left_expired(self) -> list[Expiration]:
         """Return the calls that expire relationships by their names, which are left like that for other code."""
-        told = {one.cause.call for one in self.found.values() if isinstance(one, StaleRead)}
+        told = {one.cause.call for one in self.found.values() if isinstance(one, StaleRead | StaleObject)}
         read = {one.relationship for one in self.found.values() if isinstance(one, LazyRead)}  # under another name
         found: dict[libcst.Call, list[str]] = {}
         for (_, name), (call, cls) in self._expired.items():
@@ -213,13 +252,15 @@ class _Walker(CallReader):
 
     # -- statements --------------------------------------------------------------------------------------------
 
-    def run_function(self, node: libcst.FunctionDef) -> None:
-        """Read the body of a function, whose parameters have the class that their annotation names."""
+    def run_function(self, node: libcst.FunctionDef, given: Mapping[str, Entity] | None = None) -> None:
+        """Read the body of a function; a parameter is what is ``given``, or has the class that its annotation names."""
         self._expires = self._is_test and bool(findall(node.body, EXPIRES))
         outer = self._symbols.raw_functions[self._scope].outer
         for _, param in parameters_of(node.params):
             target = None if param.annotation is None else self._models.named_in(param.annotation.annotation, outer)
-            if target is not None:
+            if (new := (given or {}).get(param.name.value)) is not None:
+                self._bind(param.name.value, frozenset({replace(new, at=self._at(param))}))
+            elif target is not None:
                 name, at = param.name.value, self._at(param)
                 place = "" if target.is_many else name
                 one: Values = frozenset({Entity(target.cls, at, UNSEEN, place, stage="given", on_access=True)})
@@ -695,7 +736,7 @@ class _Walker(CallReader):
         attribute, state, name = node.attr.value, self.state, dotted(node.value)
         keys = frozenset(one.key for one in objects) or frozenset({name})
         left = [one for one in objects if (frozenset({one.key}), attribute) not in state.noted]
-        if (objects and not left) or (keys, attribute) in state.noted:
+        if (objects and not left) or not state.noted.isdisjoint({(keys, attribute), (keys, ALL)}):
             return
         found: LazyRead | StaleRead | None
         if (cause := self._stale(node, name, left)) is not None:
@@ -706,6 +747,19 @@ class _Walker(CallReader):
         if found is not None:
             self.found[node] = found
             state.noted |= {(keys, attribute)}
+
+    def _read_all(self, node: libcst.Call, given: dict[libcst.CSTNode, Values]) -> None:
+        """Note, once for an object, that a call reads all of its attributes when an expiration has removed them."""
+        given_, state = argument(node, 0, "obj"), self.state
+        objects = [one for one in entities(given.get(given_, NOTHING)) if one.stage != "new"]
+        track = state.tracks.get(dotted(given_))
+        left = [one.expired for one in objects if one.expired and not one.held] if track is None else [track.expired]
+        cause = None if track is not None and track.kept else next(iter(left), None)
+        keys = frozenset(one.key for one in objects) or frozenset({dotted(given_)})
+        if cause is not None and given_ is not None and (keys, ALL) not in state.noted:
+            may_have = any(self._may_have_loaded(cause, one.cls, "", objects) for one in objects)
+            self.found[node] = StaleObject(node, given_, cause, may_have)
+            state.noted |= {(keys, ALL)}
 
     def _read_by_name(self, node: libcst.Call, objects: Sequence[Entity], names: set[str] | None) -> None:
         """
