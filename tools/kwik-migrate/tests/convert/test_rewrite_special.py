@@ -982,6 +982,85 @@ def test_a_sync_session_on_an_engine_that_a_helper_gets(
     assert "run_blocking" not in (entry.fix or "")
 
 
+GIVEN_ENGINE = [
+    (
+        "class Store:\n    def __init__(self, e: Engine):\n        self.e = e\n",
+        "Session(self.e)",
+        "Store(engine).load()",
+    ),
+    ("class Store:\n    def __init__(self, e):\n        self.e = e\n", "Session(bind=self.e)", "Store(engine).load()"),
+    ("STORE", "Session(self.e)", "store.load()"),
+    ("def load(e: Engine):\n", "Session(e)", "load(engine)"),
+    ("def load(e):\n", "Session(e)", "load(e=engine)"),
+    ("def load(e=engine):\n", "Session(e)", "load()"),
+    ("def load(app):\n", "Session(app.engine)", "load(Holder(engine))"),
+]
+"""How a function gets an engine, how it makes its session, and how async code calls it."""
+
+
+@pytest.mark.parametrize(("start", "maker", "call"), GIVEN_ENGINE)
+def test_a_sync_session_on_an_engine_that_is_given(tmp_path: Path, start: str, maker: str, call: str) -> None:
+    """The engine is an async one wherever it comes from, so a thread is no help, and the advice ends in no entry."""
+    [store, *_] = GIVEN_ENGINE
+    start, end = (store[0], "store = Store(engine)\n") if start == "STORE" else (start, "")
+    indent = "        " if start.startswith("class") else "    "
+    start += "    def load(self):\n" if start.startswith("class") else ""
+    helpers = (
+        "from kwik.database import create_async_session\nfrom sqlalchemy import Engine\n"
+        f"from sqlalchemy.orm import Session\nfrom app.m import engine\n{start}{indent}with {maker} as s:\n"
+        f"{indent}    return s.scalar(1)\n{end}"
+    )
+    names_ = "Store, store" if end else "Store" if "Store" in call else "load"
+    holder = "class Holder:\n    def __init__(self, engine):\n        self.engine = engine\n"
+    source = f"{MODULE}from app.helpers import {names_}\n{holder}{BEFORE}{call}\n"
+    files = {"src/app/m.py": source, "src/app/helpers.py": helpers}
+    first = convert_files(tmp_path / "first", files)
+    again = convert_files(tmp_path / "again", files | first.files)
+    for entries in (first.entries, again.entries):
+        [entry] = [one for one in entries if one.code != "CV021"]
+        assert (entry.code, "on an async engine, and raises when it uses it" in entry.message) == ("CV024", True)
+        assert "`kwik.database.create_async_session`" in (entry.fix or "")
+    corrected = maker.replace("Session(bind=", "Session(").replace("Session(", "create_async_session(")
+    last = {name: text.replace(maker, corrected) for name, text in first.files.items()}
+    result = convert_files(tmp_path / "corrected", files | last)
+    assert result.entries == []
+    assert result.files["src/app/m.py"].endswith(f"await {call}\n")
+    assert f"async with {corrected} as s:" in result.files["src/app/helpers.py"]
+
+
+def test_a_sync_session_on_an_async_engine_in_a_route_that_awaits_nothing(tmp_path: Path) -> None:
+    """The route stays in its thread, and the session raises there: it is not right as it is, in either run."""
+    store = "class Store:\n    def __init__(self, engine):\n        self.engine = engine\n"
+    store += "    def load(self):\n        with {}(self.engine) as s:\n            return s.scalar(1)\n"
+    route = f"{MODULE}from kwik.database import create_async_session\n{store}"
+    route += "def route():\n    return Store(engine).load()\n"
+    first = convert_files(tmp_path / "first", {"src/app/m.py": route.format("Session")})
+    again = convert_files(tmp_path / "again", first.files)
+    for entries in (first.entries, again.entries):
+        assert [(entry.code, "on an async engine" in entry.message) for entry in entries] == [("CV024", True)]
+    last = first.files["src/app/m.py"].replace("with Session(self", "with create_async_session(self")
+    result = convert_files(tmp_path / "last", {"src/app/m.py": last})
+    assert result.entries == []
+    assert "async def route():\n    return await Store(engine).load()\n" in result.files["src/app/m.py"]
+
+
+def test_a_store_with_a_session_factory_of_the_engine_that_it_is_given(tmp_path: Path) -> None:
+    """All that it makes has the same thing to do, and nothing of it is on a side that stays sync."""
+    source = (
+        f"{MODULE}class Store:\n    def __init__(self, engine):\n        self.engine = engine\n"
+        "        self.make = sessionmaker(engine)\n    def one(self):\n        with Session(self.engine) as s:\n"
+        "            return s.scalar(1)\n    def two(self):\n        with self.make() as s:\n"
+        "            return s.scalar(1)\n"
+        "store = Store(engine)\ndef route():\n    return store.one(), store.two()\n"
+    )
+    entries = convert_files(tmp_path, {"src/app/m.py": source}).entries
+    lines = [source.splitlines()[entry.line - 1].strip() for entry in entries]
+    assert [(entry.code, line) for entry, line in zip(entries, lines, strict=True)] == [
+        ("CV024", "self.make = sessionmaker(engine)"),
+        ("CV024", "with Session(self.engine) as s:"),
+    ]
+
+
 def test_a_sync_session_on_an_async_engine_in_a_thread(tmp_path: Path) -> None:
     """It works in no thread either, also when nothing says what runs the code."""
     for number, call in enumerate(("await run_blocking(lambda: {})", "made(lambda: {})")):
@@ -1325,7 +1404,11 @@ CALLED = "with begun(session):\n        print()"
 ADVICE = [
     ("", "event.listen(session, 'after_transaction_end', x)", KEEPS.format("`session.sync_session`")),
     ("", "event.remove(session or db, 'after_transaction_end', x)", KEEPS.format("`(session or db).sync_session`")),
-    ("", "event.listen(factory, 'after_transaction_end', x)", KEEPS.format("the `sync_session` of each session")),
+    (
+        "",
+        "event.listen(factory, 'after_transaction_end', x)",
+        KEEPS.format("the class `sqlalchemy.orm.Session`, which hears every session, or the `sync_session` of each"),
+    ),
     ("", "event.listen(db, 'after_commit', x)", CALLS.format("db.sync_session")),
     ("", "event.remove(db, 'after_commit', x)", DROPS.format("db.sync_session")),
     ("", "with closing(engine.connect()) as c:\n        print(c)", OPENS),

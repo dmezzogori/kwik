@@ -14,8 +14,10 @@ from kwik_migrate.convert import (
     report_blocking,
     report_calls,
     report_state,
+    report_threads,
     rewrite_core,
     rewrite_special,
+    scoped_sessions,
     tests_graph,
     tests_rewrite,
 )
@@ -50,12 +52,35 @@ REPORTS: tuple[Callable[[Analysis, Config], list[Entry]], ...] = (
     report_calls.report,
     report_blocking.report,
     tests_graph.report,
+    report_threads.report,
+    scoped_sessions.report,
     report_state.report,
     celery.report,
     doubles.report,
     held_reads.report,
 )
 """What adds entries without an edit: each reads the original source, and returns its entries in the order of it."""
+
+CODES_OF: dict[Callable[..., list[Entry]], str] = {
+    rewrite_core.report: "CV023",
+    report_calls.report: "CV010, CV030, CV034 and CV035",
+    report_blocking.report: "CV070 and CV071",
+    tests_graph.report: "CV027, CV054, CV081, CV082 and CV083 for the fixtures of the tests",
+    report_threads.report: "CV073 and CV074",
+    scoped_sessions.report: "CV024 for a `scoped_session`",
+    report_state.report: "CV021, CV036, CV037, CV038, CV039, CV045 and CV080",
+    celery.report: "CV040, CV041, CV042 and CV043",
+    doubles.report: "CV050 for the mocks and fakes of the tests",
+    held_reads.report: "CV053",
+}
+"""The codes of each of them, which are missing when it fails."""
+MAX_REASON = 300
+"""How much of an error a message has."""
+INCOMPLETE = "this list is not complete: it lacks all {}, since `{}` failed with {}"
+LOOK_YOURSELF = (
+    "what these codes are about is in the project as before, and nothing here names it: look for it by hand, and "
+    "report the error to those who maintain kwik-migrate"
+)
 
 CORRECT_IT = (
     "other files expect the converted version of this one: correct it, restore the other files, and convert the "
@@ -93,7 +118,8 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
 
     The analysis decides for the whole project at once, and then each module is rewritten in one pass. When ``root``
     was converted before, nothing changes. A file that cannot be rewritten stays as it is and has a ``PARSE`` entry
-    that says why; the others are converted.
+    that says why; the others are converted. A report that fails costs its own entries: a ``REPORT`` entry for the
+    project says which ones are missing.
     """
     index = ProjectIndex.build(indexed_paths(root, config), root=root, exclude=config.exclude)
     symbols = SymbolIndex.build(index, manifest, tests_path=config.tests_path)
@@ -105,7 +131,7 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
     entries += [
         *(replace(error, fix=CORRECT_IT, severity="edit") for error in index.parse_errors),
         *analysis.entries,
-        *tests_graph.joined(found for report in REPORTS for found in report(analysis, config)),
+        *tests_graph.joined(found for report in REPORTS for found in _entries_of(report, analysis, config, root)),
     ]
     result = ConvertResult({}, entries, {}, {})
     for module in index.iter_modules():
@@ -115,7 +141,7 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
             if source != module.code:
                 _check(module, source)
         except Exception as exc:  # noqa: BLE001 - whatever fails here is about this file alone
-            reason = " ".join(f"{type(exc).__name__}: {exc}".split())
+            reason = _reason(exc)
             entries[:] = [one for one in entries if (one.path, one.code) != (module.path, "CV001")]
             message = f"the file was not converted: {reason}"
             entries.append(Entry("PARSE", module.path, 1, message, CORRECT_IT, severity="edit"))
@@ -127,6 +153,24 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
             result.encodings[module.path] = module.wrapper.module.encoding
     entries.sort()
     return result
+
+
+def _entries_of(
+    report: Callable[[Analysis, Config], list[Entry]], analysis: Analysis, config: Config, root: Path
+) -> list[Entry]:
+    """Return the entries of a report, or the one that says which are missing."""
+    try:
+        return report(analysis, config)
+    except Exception as exc:  # noqa: BLE001 - what fails here changes no source, and the other entries are right
+        name = report.__module__.rpartition(".")[2]
+        message = INCOMPLETE.format(CODES_OF.get(report, f"entries of `{name}`"), name, _reason(exc))
+        return [Entry("REPORT", root, 1, message, LOOK_YOURSELF, severity="edit")]
+
+
+def _reason(error: Exception) -> str:
+    """Return what an error says on one line, or how it begins: some have the whole code of a module."""
+    text = " ".join(f"{type(error).__name__}: {error}".split())
+    return text if len(text) <= MAX_REASON else f"{text[:MAX_REASON]}..."
 
 
 def _check(module: ModuleInfo, source: str) -> None:

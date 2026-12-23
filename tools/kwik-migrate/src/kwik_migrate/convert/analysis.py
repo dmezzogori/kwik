@@ -117,7 +117,16 @@ from kwik_migrate.convert.patches import Patches
 from kwik_migrate.convert.references import RIGHT
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.roots import ALREADY_ASYNC, EXTERNAL_OVERRIDE, FIXTURE, SEED, TEST
+from kwik_migrate.convert.scoped_sessions import ScopedSessions
 from kwik_migrate.convert.scopes import LOCALS
+from kwik_migrate.convert.scripts import (
+    CALLS_COMMAND,
+    entry_points,
+    find_commands,
+    is_in_main,
+    start_of_command,
+    start_of_entry_point,
+)
 from kwik_migrate.convert.sites import parts_of
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.sync_objects import listened, may_be_inside, value_behind
@@ -333,6 +342,11 @@ class Analysis:
         return SyncSessions(self).find()
 
     @cached_property
+    def scoped_sessions(self) -> ScopedSessions:
+        """The sessions of SQLAlchemy that each thread has one of, and what is done with them."""
+        return ScopedSessions(self)
+
+    @cached_property
     def held_managers(self) -> HeldManagers:
         """The async context managers that no ``with`` enters where they are made, and which of them have an entry."""
         return HeldManagers(self)
@@ -452,6 +466,7 @@ def analyse(
         outcome.place_shared()
         outcome.place_factories()
         outcome.place_kept_factories()
+        outcome.place_commands()
         outcome.place_calls()
         tasks = tasks_to_leave(facts, outcome.converted, outcome.blocked.keys())
         if not tasks:
@@ -563,6 +578,8 @@ class _Outcome:
         self.listening: set[tuple[CallSite, str]] = set()
         """The functions of the application that tests make listeners, each with its place."""
         self.flow = Flow(facts.symbols, facts.graph, self.converted)
+        self.commands = find_commands(facts)
+        """The functions that a library calls as a command, each with that: they have one finding, whoever names it."""
         self.managers = self._find_managers()
         self.async_labels = self._async_labels()
         self.split = self._find_split()
@@ -766,7 +783,9 @@ class _Outcome:
             if is_cause and site in facts.failing and factory.code.caller not in self.managers:
                 self._block_shared(factory, facts.failing[site])
             elif is_cause:
-                self._block(factory.code, factory.name, site, detail=findings.SESSION_FOR.format(self.demanded[site]))
+                user = self.demanded[site]
+                detail = findings.OF_ITS_OWN if user == factory.code.caller else findings.SESSION_FOR.format(user)
+                self._block(factory.code, factory.name, site, detail=detail)
             elif not factory.needs.isdisjoint(self.rewritten) or (
                 (site in self.stale or self._gets_async(factory)) and factory.code.caller not in facts.pinned
             ):  # in a pinned function, what gives it the engine is at fault
@@ -1130,7 +1149,7 @@ class _Outcome:
         if holder in self.split:
             return "CV020", findings.PINNED.format(self.split[holder][1]), self._family_key("CV020", holder)
         stay = own if holder in facts.asynchronous else self.final.stays.get(holder)
-        is_main = not is_function and use is not None and findings.is_in_main(use.site, facts.symbols)
+        is_main = not is_function and use is not None and is_in_main(use.site, facts.symbols)
         is_sync_test = is_test and not is_main and (not is_function or (stay is not None and stay.kind in OF_TESTS))
         if is_sync_test:
             return "CV054", findings.OF_TEST, self._test_key(holder)
@@ -1801,7 +1820,7 @@ class _Outcome:
         facts = self.facts
         in_threads = {(edge.node, edge.callee) for edge in facts.graph.edges if edge.kind in {"thread", "run_sync"}}
         called = self._called_families()
-        seen: set[str] = set()
+        seen: set[str] = set(self.commands)
         """Those with a finding, which has to be the only one that says that nothing calls the function."""
         kept: set[str] = set()
         self.covered = {*self.awaited, *self.run, *(site for site, _ in self.blocked)}
@@ -2015,9 +2034,18 @@ class _Outcome:
         site = CallSite(reference.module, *astuple(self.facts.symbols.span_of(reference.module, table)))
         self._note_calls(kept, [reference.node], reference.function)
         code, reason = self._why_kept(kept, findings.KEPT_IN_TABLE)
-        blocked = Blocked(_place_of(reference), reference.function, reference.holder, code, reason)
+        fix = self._await_from(kept, site.module)
+        blocked = Blocked(_place_of(reference), reference.function, reference.holder, code, reason, fix=fix)
         self._record(blocked, ("table", (site, code, reason)))
         return True
+
+    def _await_from(self, kept: Kept, module: str) -> str | None:
+        """Return how the call of what a table has can be awaited, None when no such call is in sight."""
+        if kept.node is None or kept.handling not in findings.AWAIT_CALL:
+            return None
+        line = f"line {self.facts.symbols.span_of(kept.module, kept.node).line}"
+        fix = findings.AWAIT_CALL[kept.handling].format(line if kept.module == module else f"{line} of `{kept.module}`")
+        return fix if self._awaits(self.facts.symbols.functions.get(kept.holder)) else fix + findings.AROUND_CALL
 
     def _place_in_object(self, reference: ValueReference) -> bool | None:
         """
@@ -2253,18 +2281,23 @@ class _Outcome:
             return not is_registered and not has_finding and self.facts.asynchronous.isdisjoint(made)
         return not self.hidden.is_behind(decorator.node, decorator.scope)
 
+    def place_commands(self) -> None:
+        """Record the coroutine functions that ``typer`` or ``click`` calls as a command, also those that were one."""
+        facts = self.facts
+        for name, library in self.commands.items():
+            if self._is_coroutine(name) and not facts.is_test_code(name):
+                info = facts.symbols.functions[name]
+                site, reason = CallSite(info.module, *astuple(info.span)), CALLS_COMMAND.format(library)
+                fix = start_of_command(facts, info, library)
+                self._record(Blocked(site, name, name, "CV022", reason, fix=fix), ("script", name))
+
     def place_entry_points(self) -> None:
         """Record the converted functions that a script or entry point of the project starts."""
-        symbols = self.facts.symbols
-        for entry_point in self.facts.config.entry_points:
-            module, _, path = entry_point.partition(":")
-            if module not in symbols.module_scopes or not all(part.isidentifier() for part in path.split(".")):
-                continue
-            name = symbols.resolve(libcst.parse_expression(path), symbols.module_scopes[module])
+        for name in entry_points(self.facts):
             if name in self.converted and name not in self.facts.roots.async_roots:
-                info = symbols.functions[name]
+                info = self.facts.symbols.functions[name]
                 site = CallSite(info.module, *astuple(info.span))
-                fix = findings.RUN.format(info.node.name.value)
+                fix = start_of_entry_point(self.facts, info)
                 self._record(Blocked(site, name, name, "CV022", findings.ENTRY_POINT, fix=fix), ("script", name))
 
     def _is_unrooted(self, function: str) -> bool:

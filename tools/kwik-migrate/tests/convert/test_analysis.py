@@ -1505,7 +1505,7 @@ def test_a_script_among_the_tests(tmp_path: Path) -> None:
     script = "def main():\n    app_load()\nif __name__ == '__main__':\n    main()\n"
     a = in_tests(tmp_path, APP, script)
     [entry] = a.entries
-    assert (entry.code, entry.fix) == ("CV022", "start it with `runner.script(main)`")
+    assert (entry.code, "call `runner.script(main)` in its place" in (entry.fix or "")) == ("CV022", True)
     assert a.sync_tests == {}
     # Other code of the module is that of the tests.
     assert codes(in_tests(tmp_path, APP, script.replace("if __name__ == '__main__':", "if made():"))) == ["CV054"]
@@ -1632,9 +1632,9 @@ def test_an_entry_point_is_a_sync_caller(tmp_path: Path, table: str) -> None:
     source = f"{LOAD}def start():\n    load()\ndef unused():\n    load()\n"
     files = {"src/app/__init__.py": "from app.m import start\n", "src/app/m.py": HEADER + source}
     a = analyse_(tmp_path, project(tmp_path, files))
-    assert [(e.code, e.fix) for e in a.entries] == [
-        ("CV022", "start it with `runner.script(load)`"),
-        ("CV022", "start it with `runner.script(start)`"),
+    assert [(e.code, (e.fix or "").partition("there that returns ")[2]) for e in a.entries] == [
+        ("CV022", "`runner.run(load)`"),
+        ("CV022", "`runner.run(start)`"),
     ]
     assert a.uncalled == ("app.m.unused",)
     assert names(a) == {"load", "start", "unused"}

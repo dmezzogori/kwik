@@ -3,7 +3,7 @@ The listeners for the end of a transaction on an async session, which has no eve
 
 For one of ``after_commit``, the special rewrites say to call ``kwik.database.after_commit`` in its place, which also
 runs a coroutine function. So the reports say nothing of what such a listener does not await, nor of what blocks in it,
-unless it listens to something else as well.
+unless it listens to something else as well, or code of the application calls it directly too.
 """
 
 from __future__ import annotations
@@ -72,7 +72,7 @@ class Listeners:
     @cached_property
     def replaced(self) -> Replaced:
         """
-        The listeners of a commit, without the functions that are given to another event too.
+        The listeners of a commit, without the functions that are given to another event too, or called directly.
 
         What only their code calls goes where they go.
         """
@@ -96,8 +96,13 @@ class Listeners:
             node = site.node
             if isinstance(node, libcst.Call) and symbols.resolve(node.func, site.scope) == names.EVENT_DECORATOR:
                 added.setdefault(info.name, set()).add(node)
-        lambdas = frozenset(argument(call, 2, "fn") for call in calls if isinstance(call, libcst.Call))
         functions = {name for name, by in added.items() if by <= calls}
+        tests = self._analysis.facts.test_modules
+        called = {
+            edge.callee for edge in self._graph.edges if edge.module not in tests and edge.caller not in functions
+        }
+        lambdas = frozenset(argument(call, 2, "fn") for call in calls if isinstance(call, libcst.Call))
+        functions -= called
         callers: dict[str, set[str]] = {}
         for edge in self._graph.edges:
             callers.setdefault(edge.callee, set()).add(edge.caller)

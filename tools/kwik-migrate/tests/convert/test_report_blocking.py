@@ -742,9 +742,15 @@ TASK = "import celery\n@celery.shared_task\ndef task():\n    asyncio.run(work())
     [
         ("", []),
         ("async def a():\n    await work()\n", ["work -> slow"]),
-        ("@router.get('/')\ndef route():\n    asyncio.run(work())\n", ["work -> slow"]),
+        # An ``await`` takes the place of ``asyncio.run`` where the function becomes a coroutine.
+        (
+            "@router.get('/')\ndef route(session: Session):\n    session.commit()\n    asyncio.run(work())\n",
+            ["work -> slow"],
+        ),
+        # In the thread of a request, and in a script, the event loop is one of its own too.
+        ("@router.get('/')\ndef route():\n    asyncio.run(work())\n", []),
+        ("asyncio.run(work())\n", []),
         ("x = Depends(work)\n", ["work -> slow"]),
-        ("asyncio.run(work())\n", ["work -> slow"]),
         ("TABLE = {'x': work}\n", ["work -> slow"]),
         # Kwik calls a method in the place of one of its own.
         (
@@ -759,7 +765,7 @@ TASK = "import celery\n@celery.shared_task\ndef task():\n    asyncio.run(work())
             ["get -> slow"],
         ),
         ("async def a():\n    slow()\n", ["a -> slow"]),
-        ("async def a():\n    task()\n", ["work -> slow"]),
+        ("async def a():\n    task()\n", ["a -> task -> work -> slow"]),
         (
             (
                 "async def a(s=Depends(f)):\n    s.x()\ndef f():\n    return S()\n"
@@ -1281,7 +1287,7 @@ def test_nothing_in_the_tests(tmp_path: Path) -> None:
 
 
 def test_task_that_a_test_or_a_script_runs(tmp_path: Path) -> None:
-    """A test does not make the code of a task count, and an entry point of the project does."""
+    """Neither makes the code of a task count: only what runs beside other code does."""
     tasks = "import asyncio, time, celery\n@celery.shared_task\ndef task():\n    asyncio.run(work())\n"
     files = {
         "src/app/m.py": tasks + "async def work():\n    time.sleep(1)\n",
@@ -1290,6 +1296,9 @@ def test_task_that_a_test_or_a_script_runs(tmp_path: Path) -> None:
     analysis = analyse_(tmp_path, project(tmp_path, files))
     assert report(analysis, analysis.facts.config) == []
     write(tmp_path / "pyproject.toml", '[project.scripts]\nwork = "app.m:work"\n')
+    analysis = analyse_(tmp_path)
+    assert report(analysis, analysis.facts.config) == []
+    write(tmp_path / "pyproject.toml", '[tool.kwik-migrate]\nasync_roots = ["app.m:work"]\n')
     analysis = analyse_(tmp_path)
     assert chains(report(analysis, analysis.facts.config)) == ["work"]
 

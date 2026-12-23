@@ -1702,7 +1702,7 @@ def test_async_code_that_calls_a_task(tmp_path: Path) -> None:
         "import asyncio\nfrom fastapi import APIRouter\nfrom app.tasks import t, u\nrouter = APIRouter()\n"
         "@router.get('/1')\ndef sent():\n    t.delay(1)\n    u(1)\n"
         "@router.get('/2')\nasync def apart():\n    await asyncio.to_thread(t, 1)\n"
-        "@router.get('/3')\ndef direct():\n    t(1)\n    t.run(1)\n"
+        "@router.get('/3')\ndef direct():\n    t(1)\n    print(1)\n    t.run(1), t.run(2)\n    t.apply((1,))\n"
         "@router.get('/4')\ndef applied():\n    t.apply((1,))\n"
         "@router.get('/5')\ndef signed():\n    t.s(1)()\n    t.s(1).delay()\n"
     )
@@ -1713,7 +1713,9 @@ def test_async_code_that_calls_a_task(tmp_path: Path) -> None:
         "api.py",
         api[: api.index("    t(1)")].count("\n") + 1,
     )
-    assert entry.message.endswith("in `app.api.direct`, `app.api.applied` and `app.api.signed`")
+    assert entry.message.endswith(
+        "in `app.api.direct` (lines 14, 16 and 17), `app.api.applied` (line 20) and `app.api.signed` (line 23)"
+    )
     assert "runner.run(_t_body, x)" in converted.files["src/app/tasks.py"]
     assert _converted(tmp_path).entries == [entry]
 
@@ -1730,7 +1732,7 @@ def test_async_code_that_gives_a_task_away(tmp_path: Path) -> None:
     )
     [entry] = _convert(tmp_path, f"{TASK}TASKS = {{'t': t}}\n", api=api).entries
     assert (entry.code, entry.line) == ("CV042", api[: api.index("    TASKS['t'](1)")].count("\n") + 1)
-    assert entry.message.endswith("in `app.api.kept` and `app.api.given`")
+    assert entry.message.endswith("in `app.api.kept` (line 17) and `app.api.given` (line 20)")
 
 
 EAGER = (

@@ -14,6 +14,7 @@ from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.roots import LAMBDA, SEED
 from kwik_migrate.convert.scopes import Assigned
+from kwik_migrate.convert.scripts import is_in_main, start_in_main
 from kwik_migrate.convert.symbols import ClassInfo
 from kwik_migrate.convert.uses import CallSite, code_of
 
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.fixpoint import Facts, Stay
     from kwik_migrate.convert.roots import Unfollowed
     from kwik_migrate.convert.sites import Site
-    from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
+    from kwik_migrate.convert.symbols import FunctionInfo
     from kwik_migrate.convert.uses import Part
     from kwik_migrate.report import Entry
 
@@ -102,6 +103,7 @@ PASSED_ON = "it is named here and not called: what calls it from there must awai
 ASKED_BY_NAME = "it gets a fixture by a name that is not literal, which may give a coroutine function"
 UNDER_DECORATOR = "a decorator that is not known calls it, and nothing in sight does"
 SESSION_FOR = "it makes a session that `{}` uses, in a function that stays sync"
+OF_ITS_OWN = "it makes a session of its own, in a function that stays sync"
 GIVEN_ASYNC = "it is given an engine or a session that becomes async"
 UNTOLD = "it is a coroutine if the object is a session, which its sources do not settle"
 UNTOLD_ENGINE = "it is a coroutine if the object is an engine, which may be something else as well"
@@ -137,7 +139,6 @@ KINDS = {
     "excluded": "which works on a sync connection",
 }
 
-RUN = "start it with `runner.script({})`"
 AWAIT_IT = "await it in the event loop, or add the function that calls it to `async_roots`"
 ANNOTATE = "annotate the object with its async class, as in `db: AsyncSession`, and convert again"
 ANNOTATE_ENGINE = "give the engine a variable of its own, as in `ending: AsyncEngine = ...`, and convert again"
@@ -147,7 +148,14 @@ AWAIT_HIDDEN = "await the call, once what is between it and the function gives t
 ADD_ROOT = "add it to `async_roots` when what calls it awaits it"
 AWAIT_GIVEN = "await it in `{}`, or give it a function that stays sync"
 AWAIT_ATTRIBUTE = "await what is called from there, or put a function that stays sync in its place"
-AWAIT_TABLE = "await what is called from the table, and add its functions to `async_roots`"
+AWAIT_TABLE = "await what is called from the table"
+AWAIT_CALL = {"called": "await the call in {}", "threaded": "await the call in the place of the thread in {}"}
+AROUND_CALL = ", make the function around it `async def`, and await what calls that"
+EVERY_FUNCTION = (
+    ". Every function of the table has to be a coroutine: add those that use a session to `async_roots`, and write "
+    "`async def` before the others"
+)
+"""One that awaits nothing is converted by no setting, and awaiting what it gives would raise."""
 AWAIT_LOST = "leave it if it is awaited or run from there, and await the call if its result is needed"
 MAY_BE_GIVEN = "`{}` gives an async session to what may be this function, or may call it, in line {}{}"
 GIVEN_BY_DECORATOR = "a decorator gives it to other code in line {}{}, which may call it with an async session"
@@ -335,7 +343,8 @@ class Findings:
                 message = f"`{first.holder}` calls `{first.target}`: {first.reason}"
                 return self._entry("CV022", *place, message, first.fix or "")
             case "script" | "stack":
-                message = f"`{first.target}` becomes a coroutine, and {first.reason}"
+                verb = "is" if first.target in self._facts.asynchronous else "becomes"
+                message = f"`{first.target}` {verb} a coroutine, and {first.reason}"
                 return self._entry("CV022", *place, message, first.fix or "")
             case "kept":
                 message = KEPT_IN_ATTRIBUTE.format(first.target, first.reason)
@@ -401,7 +410,8 @@ class Findings:
         """Return the entry of a table with functions that become coroutines, which it names one by one."""
         become, them = _become(items)
         message = f"{become}, and in `{items[0].holder}` a table has {them}: "
-        return self._entry(items[0].code or "", table.module, table.line, message + items[0].reason, AWAIT_TABLE)
+        fix = (items[0].fix or AWAIT_TABLE) + EVERY_FUNCTION
+        return self._entry(items[0].code or "", table.module, table.line, message + items[0].reason, fix)
 
     def _caller(self, first: Blocked, items: Sequence[Blocked]) -> Entry:
         targets = _names([item.target for item in items])
@@ -411,8 +421,7 @@ class Findings:
             message += f"; also {_names(others)}"
         fix = first.fix or AWAIT_IT
         if first.fix is None and is_in_main(first.site, self._facts.symbols):
-            started = next((item.target for item in items if item.target in self._facts.symbols.functions), "main")
-            fix = RUN.format(started.rpartition(".")[2])
+            fix = start_in_main(self._facts, first.site, [item.target for item in items])
         return self._entry("CV022", first.site.module, first.site.line, message, fix)
 
     def missing_parameters(self) -> Iterator[Entry]:
@@ -498,17 +507,6 @@ class Findings:
         return self._entry("CV011", item.module, item.span.line, f"{item.kind}{where}: {item.problem}", fix)
 
 
-def is_in_main(site: CallSite, symbols: SymbolIndex) -> bool:
-    """Tell whether a place is in the ``if __name__ == "__main__":`` block of its module."""
-    info = symbols.index.modules[site.module]
-    for statement in info.wrapper.module.body:
-        if isinstance(statement, libcst.If) and _is_main_test(statement.test):
-            span = info.wrapper.resolve(PositionProvider)[statement]
-            if span.start.line <= site.line <= span.end.line:
-                return True
-    return False
-
-
 def _line_of_star(wrapper: MetadataWrapper, library: str) -> int:
     """Return the line of ``from library import *``."""
     places = wrapper.resolve(PositionProvider)
@@ -518,16 +516,3 @@ def _line_of_star(wrapper: MetadataWrapper, library: str) -> int:
         if isinstance(node, libcst.ImportFrom) and node.module is not None and code_of(node.module) == library
     )
     return places[found[0]].start.line if found else 1
-
-
-def _is_main_test(test: libcst.BaseExpression) -> bool:
-    match test:
-        case libcst.Comparison(
-            left=left, comparisons=[libcst.ComparisonTarget(operator=libcst.Equal(), comparator=right)]
-        ):
-            sides = (left, right)
-            is_name = any(isinstance(side, libcst.Name) and side.value == "__name__" for side in sides)
-            return is_name and any(
-                isinstance(side, libcst.SimpleString) and side.evaluated_value == "__main__" for side in sides
-            )
-    return False

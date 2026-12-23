@@ -200,11 +200,13 @@ class UnresolvedCalls:
         """
         Tell whether something else says what to do, or that nothing is.
 
-        The special rewrites speak of a transaction that it ends and of a listener that it is in, and the tests of a
-        request of kwik's client, and of what they put in the place of something else.
+        The special rewrites speak of a transaction that it ends, of a listener that it is in and of a scoped session,
+        and the tests of a request of kwik's client, and of what they put in the place of something else.
         """
         analysis, site = self._analysis, called.outer
         if site.node in analysis.patches.settled or self._facts.fixtures.is_request(called.func, called.site.scope):
+            return True
+        if analysis.scoped_sessions.is_use(called.call, called.site.scope):
             return True
         return analysis.held_managers.is_end_of_reported(site) or analysis.listeners.replaced.has(site)
 

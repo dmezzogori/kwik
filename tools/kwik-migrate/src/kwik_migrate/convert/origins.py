@@ -21,6 +21,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import (
+    ENTER_ASYNC,
     FIRST_ITEM,
     argument,
     is_annotated,
@@ -1222,6 +1223,19 @@ class Origins:
 
     # -- context managers --------------------------------------------------------------------------------------
 
+    def _given_by_object(
+        self, context: libcst.BaseExpression, scope: Scope, given: Given, *, is_async: bool
+    ) -> Value | None:
+        """Return what an object of the project gives that only ``async with`` enters, None for any other."""
+        if (manager := self._symbols.async_manager(context, scope)) is not None:
+            return self._value(*manager[:2], given)
+        cls = self._symbols.type_of(context, scope) or ""
+        if cls not in self._symbols.classes or not (is_async or self._symbols.async_entry(cls) is not None):
+            return None
+        instance = self._value(context, scope, given)
+        found = self._called_on(context, ENTER_ASYNC, scope, instance, lambda raw: _with_self(raw, instance))
+        return unite(found) if found else instance
+
     def _entered(self, context: libcst.BaseExpression, scope: Scope, given: Given, *, is_async: bool) -> Value:
         """Return what ``target`` is in ``with context as target``, or in ``async with``."""
         match context:
@@ -1229,8 +1243,9 @@ class Origins:
                 self._symbols.resolve(func, scope) in names.GIVE_THEIR_ARGUMENT
             ):
                 context = value
-        if not isinstance(context, libcst.Call):
-            return self._value(context, scope, given)
+        found = self._given_by_object(context, scope, given, is_async=is_async)
+        if found is not None or not isinstance(context, libcst.Call):
+            return self._value(context, scope, given) if found is None else found
         func = context.func
         callee = self._symbols.resolve(func, scope) or ""
         if callee in names.SESSION_CONTEXTS:

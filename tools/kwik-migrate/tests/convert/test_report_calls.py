@@ -53,7 +53,8 @@ def test_method_of_an_unknown_object(tmp_path: Path) -> None:
     )
     assert entry.fix == (
         "if it is, make `f` an `async def` function, await the call there, and await what calls `f`; or annotate `x` "
-        "with its class, as in `x: Shelf`, in the source before it is converted, and convert that"
+        "with its class, as in `x: Shelf`, in the source before it is converted, and convert that; "
+        "a dry run shows this entry before anything is written"
     )
 
 
@@ -1430,7 +1431,7 @@ def test_stores_of_auth_sessions(tmp_path: Path, body: str, expected: list[str],
 
 
 REPO = f"class Repo:\n    def load(self, key):\n        return {KWIK}\n"
-LATE = "in the source before it is converted, and convert that"
+LATE = "in the source before it is converted, and convert that; a dry run shows this entry before anything is written"
 PROTOCOL = "from typing import Protocol\nclass Loads(Protocol):\n    def load(self, key): ...\n"
 
 
@@ -1704,9 +1705,7 @@ def test_what_to_do_about_a_function_that_is_async_already(tmp_path: Path) -> No
     assert entry.message == (
         "`x.load` in `app.m.f` is `app.m.Repo.load`, a coroutine already, and nothing in sight awaits it"
     )
-    assert entry.fix == (
-        f"{how}; or put the annotations that show what is called in the source before it is converted, and convert that"
-    )
+    assert entry.fix == (f"{how}; or put the annotations that show what is called {LATE}")
     # Where no annotation is needed, there is only one thing to do.
     for name in ("self", "super()"):
         [entry] = entries_of(
@@ -1717,6 +1716,26 @@ def test_what_to_do_about_a_function_that_is_async_already(tmp_path: Path) -> No
         assert entry.fix == how
     [entry] = entries_of(tmp_path / "c", f"{BEFORE}def f():\n    load(1)\n")
     assert entry.fix == how
+
+
+@pytest.mark.parametrize(
+    ("source", "severity"),
+    [
+        (f"{BEFORE}def f():\n    load(1)\n", "edit"),
+        (
+            f"{REPO.replace('def', 'async def').replace('return', 'return await')}def f(x: Repo):\n    x.load(1)\n",
+            "edit",
+        ),
+        # It is not known what is called, or the conversion makes the coroutine and does not see the call.
+        (f"{BEFORE}{REPO}def f(x):\n    x.load(1)\n", "review"),
+        (f"{REPO.replace('def', 'async def').replace('return', 'return await')}def f(x):\n    x.load(1)\n", "review"),
+        ("async def f():\n    partial(crud_users.get, entity_id=1, context=None)()\n", "review"),
+    ],
+)
+def test_what_is_lost_for_certain(tmp_path: Path, source: str, severity: str) -> None:
+    """A function that is known, and that an earlier conversion made a coroutine function, needs its ``await``."""
+    [entry] = entries_of(tmp_path, source)
+    assert (entry.code, entry.severity) == ("CV010", severity)
 
 
 # -- sessions that are not proven to be one -------------------------------------------------------------------
@@ -1732,7 +1751,7 @@ def test_method_of_what_may_be_a_session(tmp_path: Path) -> None:
     )
     assert entry.fix == (
         "if it is, await the call; or annotate `x` with its class, as in `x: Session`, "
-        "in the source before it is converted, and convert that"
+        "in the source before it is converted, and convert that; a dry run shows this entry before anything is written"
     )
 
 

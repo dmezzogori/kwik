@@ -45,6 +45,8 @@ EXPECTED = {
     "CV070": ("edit", "blocking"),
     "CV071": ("edit", "blocking"),
     "CV072": ("edit", "conversion"),
+    "CV073": ("edit", "blocking"),
+    "CV074": ("edit", "blocking"),
     "CV080": ("edit", "conversion"),
     "CV081": ("edit", "test"),
     "CV082": ("review", "test"),

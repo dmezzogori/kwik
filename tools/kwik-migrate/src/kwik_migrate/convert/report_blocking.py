@@ -5,13 +5,14 @@ The blocking calls that run in the event loop (``CV070``), and the handlers of e
 The event loop runs, with all they call in the same thread:
 
 - the functions that are ``async def`` once the project is converted. Not those of ``keep_sync``, which count as any
-  other function does, when async code calls them; and not those that only tasks of Celery are seen to lead to, because
-  a task has the event loop of its worker for itself;
+  other function does, when async code calls them; and not those that only tasks of Celery and scripts are seen to lead
+  to, because these have an event loop for themselves;
 - the methods in the place of those of a library, which stay sync: nothing in sight calls them, and they count as run by
   async code. Not so for those that only the project calls (constructors, context managers of ``contextlib``), for
   those of a client that blocks, which run where it is used, for those that a library runs in a thread, a process or a
   command, and for the methods of a ``TestCase``;
-- the handlers of events of SQLAlchemy, which run with the statement or commit that causes them.
+- the handlers of events of SQLAlchemy, which run with the statement or commit that causes them, but for those that only
+  a task or a script adds.
 
 A route or dependency that stays ``def`` has a thread, and counts when async code calls it. Code of the tests has no
 entries, and what only tests call in the application has none either: what blocks the event loop of a test is harmless.
@@ -68,6 +69,7 @@ from kwik_migrate.convert.contexts import EVENT_HANDLER
 from kwik_migrate.convert.findings import MANY, listed
 from kwik_migrate.convert.inference import UNKNOWN
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, UNITTEST
+from kwik_migrate.convert.session_calls import is_inside
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -161,22 +163,24 @@ class _Report:
 
     def _handlers(self) -> Iterator[_Handler]:
         """
-        Yield the handlers of events, without those that the configuration keeps sync.
+        Yield the handlers of events, without those that the configuration keeps sync, or that a task or script adds.
 
         One that ``after_commit`` of kwik takes the place of has the entry that says so.
         """
         for name, reason in self._facts.sync_only.items():
-            if reason == EVENT_HANDLER and name not in self._facts.kept and name not in self._replaced.functions:
+            is_left = name in self._facts.kept or name in self._replaced.functions or is_inside(name, self._reach.apart)
+            if reason == EVENT_HANDLER and not is_left:
                 info = self._symbols.functions[name]
                 yield _Handler(f"`{name}`", info.module, info.span.line, name)
         for name, site in self._reach.lambdas.items():
-            if site.node in self._replaced.calls:
+            if site.node in self._replaced.calls or is_inside(site.caller, self._reach.apart):
                 continue
             line = int(name.rpartition("<lambda:")[2].partition(":")[0])
             yield _Handler(f"the lambda given to `listen` in `{site.caller}`", site.module, line, name)
         for site in self._code.calls:
-            is_replaced = site.node in self._replaced.calls or self._reach.how_given(site.node, site.scope) != LISTEN
-            if not is_replaced and (found := self._reach.given(site)):
+            is_left = site.node in self._replaced.calls or is_inside(site.caller, self._reach.apart)
+            is_listener = self._reach.how_given(site.node, site.scope) == LISTEN
+            if is_listener and not is_left and (found := self._reach.given(site)):
                 label = f"{_shown(found)}, given to `listen` in `{site.caller}`,"
                 yield _Handler(label, site.module, self._place(site)[0], given=(site, found))
 

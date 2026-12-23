@@ -21,6 +21,7 @@ from kwik_migrate.convert.calls import ValueReference
 from kwik_migrate.convert.fixpoint import own_stay
 from kwik_migrate.convert.inference import KWIK
 from kwik_migrate.convert.scopes import Assigned, Received
+from kwik_migrate.convert.scripts import is_in_main, start_in_main
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.uses import CallSite, call_in_thread
 
@@ -38,12 +39,18 @@ MAX_CODE = 60
 
 AWAIT = "await the call"
 AWAIT_BEFORE_RUN_SYNC = "await it before or after `run_sync`"
+ENTER_ASYNC = (
+    "write `__aenter__` and `__aexit__` in their place, await there, and convert again, which enters the object with "
+    "`async with`"
+)
 FIXES = {
     findings.PLACES["lambda"]: "make the lambda an `async def` function, and await what calls it",
     findings.PLACES["generator"]: "use a list comprehension, which can await in an `async def` function",
     findings.PLACES["annotation"]: "take the call out of the annotation",
     findings.PLACES["run_sync"]: AWAIT_BEFORE_RUN_SYNC,
     contexts.SPECIAL_METHOD: "await it before, and give the object what it needs",
+    "__enter__": ENTER_ASYNC,
+    "__exit__": ENTER_ASYNC,
     contexts.PROPERTY: "make it a method that is a coroutine, or load what it needs before it is read",
     contexts.VALIDATOR: "check it in the route or in a dependency, where it can be awaited",
     contexts.SQLALCHEMY: "await it before, or read it with SQL on what SQLAlchemy gives the function",
@@ -59,12 +66,15 @@ FIXES = {
     contexts.ENGINE_CALLBACK: "await it in the lifespan of the application",
     contexts.BRIDGED: f"give it to `{names.BRIDGE_WAIT}`, which runs it and returns its result",
 }
-"""What to do about a coroutine, by the reason that it cannot be awaited."""
+"""What to do about a coroutine, by the reason that it cannot be awaited, or the method that cannot await it."""
 MANAGER = "make it an `@asynccontextmanager`, which `async with` enters"
 """What to do about a generator that ``contextmanager`` makes a context manager."""
 AWAIT_ELSEWHERE = "await it in an `async def` function, and give this code the result"
 MAKE_ELSEWHERE = "make it in the code that uses it, and give it to this code"
 """What to do about a factory of sessions."""
+IN_PLACE_OF_THREAD = "make `{}` an `async def` with an async session, and await it in the place of the thread"
+OR_LEAVE_IN_THREAD = "; or give it a sync engine of its own, and leave it there"
+"""What to do about a function that runs in a thread: with a coroutine of the project or of kwik, it cannot stay."""
 STAYS_SYNC = "keep a sync version of it for this code, which stays sync for `{}`"
 CONVERT = "make `{}` an `async def` function, and await the call there"
 CONVERT_WITH_CALLERS = "make `{0}` an `async def` function, await the call there, and await what calls `{0}`"
@@ -81,7 +91,7 @@ OF_RUNS = {
 """What to do about a function that is given to something, by the way it is called there."""
 IN_COROUTINE = ", in an `async def` function"
 
-LATE = "in the source before it is converted, and convert that"
+LATE = "in the source before it is converted, and convert that; a dry run shows this entry before anything is written"
 """Where an annotation has to be: a conversion adds no ``await`` for what is ``async def`` already."""
 SHOW = f"put the annotations that show what is called {LATE}"
 IN_EVERY_CLASS = "make the method a coroutine in every class that"
@@ -133,17 +143,46 @@ class Advice:
         # An annotation is no help in a function that cannot await what it would show.
         if item.fix is not None and (own is None or item.fix != findings.ANNOTATE):
             return item.fix
-        if item.site in self._facts.uses.factories:
+        if item.site in self._facts.uses.factories and not self._is_apart(item):
             return MAKE_ELSEWHERE
         is_place = item.reason != own and item.reason in FIXES
         return FIXES[item.reason] if is_place else self._of_context(item.holder)
 
-    def _of_context(self, function: str) -> str:
-        """Return what to do in a function that cannot await because of what it is."""
+    def _of_context(self, function: str, *, is_coroutine: bool = False) -> str:
+        """
+        Return what to do in a function that cannot await because of what it is, or of the thread it runs in.
+
+        ``is_coroutine`` is for the call of a coroutine function, which is more than what a sync session does as well.
+        """
+        if function in self._analysis.reach.in_threads:
+            must_go = is_coroutine or self._cannot_stay(function)
+            text = IN_PLACE_OF_THREAD.format(function.rpartition(".")[2])
+            return text if must_go else text + OR_LEAVE_IN_THREAD
         info = self._symbols.functions.get(function)
         if info is not None and names.CONTEXT_MANAGER in info.decorators:
             return MANAGER
-        return FIXES.get(self._facts.sync_only.get(function, ""), AWAIT_ELSEWHERE)
+        name = function.rpartition(".")[2]
+        return FIXES.get(name) or FIXES.get(self._facts.sync_only.get(function, ""), AWAIT_ELSEWHERE)
+
+    def _is_apart(self, item: Blocked) -> bool:
+        """Tell whether what a function makes is for itself, or for the thread that it runs in."""
+        return item.reason == findings.OF_ITS_OWN or item.holder in self._analysis.reach.in_threads
+
+    def _cannot_stay(self, function: str) -> bool:
+        """
+        Tell whether another engine is no help to a function in a thread.
+
+        It calls a coroutine of the project or of kwik, and not only methods of a session; or it has an engine of its
+        own already, and other code uses what it makes.
+        """
+        used = {item.target for item in self._analysis.blocked if item.holder == function}
+        is_coroutine = self._symbols.manifest.is_coroutine
+        return any(
+            target in self._symbols.functions
+            or is_coroutine(target)
+            or names.FACTORY_RESULTS.get(target) == names.ENGINE
+            for target in used
+        )
 
     def _of_lambda(self, node: libcst.Lambda) -> str:
         """Return what to do in a lambda: one that a library calls can only be a coroutine if that awaits it."""
@@ -225,12 +264,15 @@ class Advice:
     def _in_function(self, site: Site[libcst.CSTNode]) -> str:
         """Return what to do in code that stays sync."""
         facts, function = self._facts, site.caller
+        place = CallSite(site.module, *astuple(self._symbols.span_of(site.module, site.node)))
+        if isinstance(site.node, libcst.Call) and site.owner is None and is_in_main(place, self._symbols):
+            return start_in_main(facts, place, [self._symbols.resolve(site.node.func, site.scope) or ""])
         stays = [own_stay(facts, one, facts.pinned) for one in (function, *facts.families.of(function))]
         stay = next(filter(None, stays), None)
         if stay is None or stay.kind == "task":
             return AWAIT_ELSEWHERE
         if stay.kind == "context":
-            return self._of_context(stay.function)
+            return self._of_context(stay.function, is_coroutine=True)
         if facts.is_test_code(function):
             return findings.FIX_TEST
         return findings.BRIDGE if stay.kind == "external" else STAYS_SYNC.format(stay.detail)

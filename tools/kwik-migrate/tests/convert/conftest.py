@@ -127,6 +127,18 @@ def resolve_snippet(path: Path, snippet: str, where: str | None) -> Resolved | U
 
 
 @pytest.fixture
+def reports_may_fail() -> None:
+    """Let a test have a report that fails, and see what a conversion does about it."""
+
+
+@pytest.fixture(autouse=True)
+def _reports_must_not_fail(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Raise the error of a report in any other test, where it would only be one more entry."""
+    if "reports_may_fail" not in request.fixturenames:
+        monkeypatch.setattr(pipeline, "_entries_of", lambda report, analysis, config, _: report(analysis, config))
+
+
+@pytest.fixture
 def convert_index() -> Path:
     """Return the fixture project with a package of CRUD objects, a store, a service and a keep-sync module."""
     return FIXTURES / "convert_index"

@@ -293,7 +293,10 @@ class _Finder:
         for site in self._calls.values():
             self._read_call(site)
         for site in self._code.entered:
-            self._read_entered(site)
+            if (manager := self._async_manager(site)) is not None:
+                self._add(site, "enter", "kwik", manager)  # like one of kwik, it needs no session to be async
+            else:
+                self._read_entered(site)
         callees: dict[libcst.CSTNode, list[str]] = {}
         for edge in self._graph.edges:
             if edge.kind in {"call", "unproven", "thread"}:
@@ -674,6 +677,20 @@ class _Finder:
         self._add_entered(site, target, value)
         if is_scope and callee is not None:
             self._add_factory(self._calls[node], callee, value)
+
+    def _async_manager(self, site: Site[libcst.BaseExpression]) -> str | None:
+        """
+        Return what makes an object of the project one that only ``async with`` enters, when that is certain.
+
+        It is a function under ``asynccontextmanager``, or the ``__aenter__`` of a class without ``__enter__``. Not
+        certain, and left as it is without an entry, is the context manager of such a function that a helper returns,
+        that an attribute has, or that comes from one of two branches; nor is an object of a class with a base outside
+        the project, which may have ``__enter__``.
+        """
+        if (manager := self._symbols.async_manager(site.node, site.scope)) is not None:
+            return manager[2]
+        cls = self._symbols.type_of(site.node, site.scope)
+        return None if cls is None else self._symbols.async_entry(cls)
 
     def _add_entered(self, site: Site[libcst.BaseExpression], target: str, value: Value) -> None:
         if self._is_started(site.node, site.scope) and site.node not in self._code.awaited:

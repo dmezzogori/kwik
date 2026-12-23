@@ -949,7 +949,7 @@ def test_return_annotations(tmp_path: Path, value: str, expected: str | None) ->
         ("with generated() as x: ...", None),
         ("with plain() as x: ...", None),
         ("async with later_scope() as x: ...", "app.m.A"),
-        ("with later_scope() as x: ...", None),
+        ("with later_scope() as x: ...", "app.m.A"),  # it becomes ``async with``
         ("async with scope() as x: ...", None),
     ],
 )

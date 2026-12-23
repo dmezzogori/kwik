@@ -102,6 +102,10 @@ CODES: dict[str, CodeSpec] = {
     "CV072": CodeSpec(
         "edit", "conversion", "per call", "hand-rolled after-commit listener; use `kwik.database.after_commit`"
     ),
+    "CV073": CodeSpec("edit", "blocking", "per block", "a lock of `threading` is held around an `await`"),
+    "CV074": CodeSpec(
+        "edit", "blocking", "per variable", "a value per thread (`threading.local`) is used by a coroutine"
+    ),
     "CV080": CodeSpec("edit", "conversion", "per import", "import of a removed name"),
     "CV081": CodeSpec("edit", "test", "per fixture", "override of a retyped kwik fixture"),
     "CV082": CodeSpec("review", "test", "per fixture", "override of another kwik fixture"),

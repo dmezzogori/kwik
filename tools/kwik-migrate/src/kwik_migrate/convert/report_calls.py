@@ -20,7 +20,8 @@ to be another one that has the method, or when everything that gets the coroutin
 - the function is ``async def`` already because of an earlier conversion, or because somebody corrected it by hand as an
   entry says, and its coroutine is lost: no conversion adds the ``await`` any more. Such a function names or awaits what
   only 2.0 has, or it awaits a call that may be one of these coroutines, also through a variable or ``partial``, or
-  reads or enters what such a generator gives. ``coroutines`` tells what is lost.
+  reads or enters what such a generator gives. ``coroutines`` tells what is lost. When the function is known, the
+  entry is an ``edit``: all others are a ``review``.
 
 A function that is given to a thread, an executor, ``partial``, ``map`` or ``sorted`` is called too, and so is
 ``getattr(x, "load")(1)``. The analysis follows neither, except for the functions of the project that are known, and for
@@ -45,15 +46,16 @@ None of these three codes is for what an entry of the special rewrites covers: a
 nothing starts, or which was started and is ended without ``await`` (``CV032``); one that makes a sync session in async
 code (``CV024``); and all in a listener that ``kwik.database.after_commit`` takes the place of (``CV072``). Nor are they
 for a task of Celery that is left as it is, whose entry comes first, or for a sync session of its own that an object
-makes for tasks alone: that may block the event loop of a worker, which has nothing else to do. Nor is there a ``CV010``
-for a call on what a star import of a library may hide, by its own name or by that of its class, or on what a factory of
-kwik makes that is a value, as in ``go(create_session)``: the import, or the place of that factory, has the entry
-(``CV011``). A test that is left because it gives its session to code that stays sync has its entry as well
-(``CV054``), and to await what else it does is a part of what that asks for. A ``partial`` has none where a fixture
-gives it, since the graph of the fixtures finds its calls, nor in a place with an entry, as ``request.addfinalizer``.
-What a test puts in the place of a coroutine function is left to ``patches``, and a request of kwik's client that is
-named or in a thread to ``client_uses``. In a second run, what is in a lambda or in a test that stays sync has no
-``CV010`` beside the entry for another coroutine there, which asks for the same.
+makes for tasks and scripts alone: that may block their event loop, which has nothing else to do. A function that runs
+in a thread has one ``CV030`` for all that it does with coroutines, and none for a sync session on an engine of its own.
+Nor is there a ``CV010`` for a call on what a star import of a library may hide, by its own name or by that of its
+class, or on what a factory of kwik makes that is a value, as in ``go(create_session)``: the import, or the place of
+that factory, has the entry (``CV011``). A test that is left because it gives its session to code that stays sync has
+its entry as well (``CV054``), and to await what else it does is a part of what that asks for. A ``partial`` has none
+where a fixture gives it, since the graph of the fixtures finds its calls, nor in a place with an entry, as
+``request.addfinalizer``. What a test puts in the place of a coroutine function is left to ``patches``, and a request of
+kwik's client that is named or in a thread to ``client_uses``. In a second run, what is in a lambda or in a test that
+stays sync has no ``CV010`` beside the entry for another coroutine there, which asks for the same.
 
 **CV011** is here for a lambda that is registered as a handler or background task, as in ``FastAPI(on_startup=[lambda:
 go()])``, when nothing in it has an entry, unless it calls at most ``print`` and the like.
@@ -100,12 +102,14 @@ certain that the code stays sync. A state that a variable holds has one entry, h
 - a method that is called on its class with the object as an argument, and one whose decorator changes its parameters;
 - ``object_session`` that is given to another function, as in ``map(object_session, books)``, and the state of an
   object in ``obj._sa_instance_state``;
-- what a ``with`` enters, as in ``with x.begun()`` around the transaction that a method of the project returns.
+- what a ``with`` enters, as in ``with x.begun()`` around the transaction that a method of the project returns. So is
+  what an ``@asynccontextmanager`` gives, when a helper returns it or an attribute has it, and an object with
+  ``__aenter__`` alone whose class has a base outside the project: a plain ``with`` raises there.
 """
 
 from __future__ import annotations
 
-from dataclasses import astuple
+from dataclasses import astuple, replace
 from typing import TYPE_CHECKING
 
 import libcst
@@ -144,8 +148,7 @@ GIVEN_TO = {
 }
 """What a coroutine is given to, by the reason that this does not await it."""
 
-MAKES_SESSION = findings.SESSION_FOR.partition("{")[0]
-"""How the reason begins for a factory of a session that async code uses."""
+IN_THREAD = "`{}` uses {}, and runs in a thread, where nothing can await"
 
 SYNC_INSIDE = "gives the sync session inside the async one, which can only be used in `run_sync`"
 ASYNC_FOUND = "gives an async session, whose methods have to be awaited"
@@ -223,7 +226,8 @@ class _Report:
             text += f": it is not known which class takes the place of the protocol `{protocol}`"
         else:
             text += f": it is not known what `{self._shown(site.module, self._advice.unknown_in(called))}` is"
-        return self._entry("CV010", self._unresolved.place_of(site), text, self._advice.of_call(found))
+        made = self._entry("CV010", self._unresolved.place_of(site), text, self._advice.of_call(found))
+        return replace(made, severity="edit") if found.is_known and found.is_already else made
 
     # -- places that cannot await ------------------------------------------------------------------------------
 
@@ -233,26 +237,44 @@ class _Report:
         found: dict[tuple[str, object], list[Blocked]] = {}
         told = self._told()
         for item in self._analysis.blocked:
-            is_told = item.site in told or self._is_right_in_tasks(item) or self._analysis.is_in_left_test(item.holder)
+            is_told = item.site in told or self._is_right_apart(item) or self._analysis.is_in_left_test(item.holder)
             if item.code in {"CV030", "CV034"} and item.cause is None and not is_told:
-                # A lambda or generator expression has to become another one, whatever it uses.
-                found.setdefault((item.code, item.within or (item.site, item.target)), []).append(item)
+                # A lambda or generator expression has to become another one, whatever it uses. So has a function that
+                # runs in a thread.
+                place = item.within or (item.holder if self._is_in_thread(item) else (item.site, item.target))
+                found.setdefault((item.code, place), []).append(item)
         for (code, _), items in found.items():
             yield self._context(items) if code == "CV030" else self._generator(items, readers)
 
-    def _is_right_in_tasks(self, item: Blocked) -> bool:
-        """Tell whether something makes a sync session of its own that only tasks of Celery use, as they did before."""
+    def _is_in_thread(self, item: Blocked) -> bool:
+        return item.holder in self._analysis.reach.in_threads and item.reason != findings.NEEDS_SYNC
+
+    def _is_right_apart(self, item: Blocked) -> bool:
+        """
+        Tell whether something makes a sync session of its own that works as before.
+
+        It does when only tasks of Celery and scripts use it, or only a thread with a function that made its engine as
+        well: what that function does with a coroutine has an entry, whatever session it gives it.
+        """
+        factory, reach = self._facts.uses.factories.get(item.site), self._analysis.reach
         users = {other.holder for other in self._analysis.blocked if other.cause == item.site}
-        return item.reason.startswith(MAKES_SESSION) and bool(users) and users <= self._analysis.reach.of_tasks
+        if factory is None or not users:
+            return False
+        given = factory.code.node.args if isinstance(factory.code.node, libcst.Call) else ()
+        is_own = not any(self._analysis.is_async_value(arg.value, factory.code.scope) for arg in given)
+        return users <= reach.apart or (is_own and {item.holder, *users} <= reach.in_threads)
 
     def _told(self) -> set[CallSite]:
         """
         Return the calls of which something else says what to do, or that are right in a test.
 
-        The special rewrites do of those that end a transaction, make a sync session, or are in the listener of a
-        commit. Of the others, a test puts a lambda with them in the place of something.
+        The special rewrites do of those that end a transaction, make a sync session or the factory of a scoped one, or
+        are in the listener of a commit. Of the others, a test puts a lambda with them in the place of something.
         """
-        held, made = self._analysis.held_managers, self._analysis.sync_sessions
+        held, made = (
+            self._analysis.held_managers,
+            {*self._analysis.sync_sessions, *self._analysis.scoped_sessions.factories},
+        )
         replaced, settled = self._analysis.listeners.replaced, self._analysis.patches.settled
         return {
             self._unresolved.place_of(site)
@@ -265,7 +287,9 @@ class _Report:
         item = items[0]
         holder, target, reason = item.holder, item.target, item.reason
         own = self._facts.sync_only.get(holder)
-        if reason in findings.PLACES.values():
+        if self._is_in_thread(item) and item.within is None:
+            message = IN_THREAD.format(holder, _all_of(items))
+        elif reason in findings.PLACES.values():
             message = f"`{holder}` uses {_all_of(items)} {reason}"
         elif reason == own:
             article = "an" if reason[0] in "aeiou" else "a"

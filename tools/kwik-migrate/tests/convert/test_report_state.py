@@ -68,7 +68,8 @@ def check(tmp_path: Path, source: str, tests: str = "", *, tool: str = TOOL, **f
     [
         "return request.app.state.SessionLocal  # CV036",
         "make = request.app.state.SessionLocal  # CV036",
-        "with request.app.state.SessionLocal() as session:  # CV036\n        return session.scalar(1)",
+        # Entered by the conversion, which awaits what the session does.
+        "with request.app.state.SessionLocal() as session:\n        return session.scalar(1)",
         "return made(lambda: request.app.state.SessionLocal())  # CV036",
         "return made(\n        request.app.state\n        .SessionLocal,  # CV036\n    )",
         "return request.app.state.SessionLocal or request.app.state.SessionLocal  # CV036 CV036",
@@ -81,7 +82,8 @@ def check(tmp_path: Path, source: str, tests: str = "", *, tool: str = TOOL, **f
             "async def inner():\n        async with request.app.state.SessionLocal.begin() as session:\n"
             "            made(session)"
         ),
-        "with request.app.state.SessionLocal.begin() as session:  # CV036\n        return session.scalar(1)",
+        "with request.app.state.SessionLocal.begin() as session:\n        return session.scalar(1)",
+        "s = request.app.state.SessionLocal()  # CV036\n    return s.scalar(1)",
         "request.app.state.SessionLocal = made",
         "return request.app.state.settings",
         "return request.state.SessionLocal",
@@ -2943,7 +2945,8 @@ def test_project_with_every_kind_of_entry(tmp_path: Path) -> None:
         "    book = books.get(entity_id=1, context=ctx)\n    book.title = 'x'\n    session.flush()\n"
         "    made(book.changed, book.title)  # CV037\n    return book.shelf.name  # CV045\n"
         "@router.get('/two')\ndef two(session: Session, request: Request):\n"
-        "    with request.app.state.SessionLocal() as other:  # CV036\n        other.scalar(1)\n"
+        "    with request.app.state.SessionLocal() as other:\n        other.scalar(1)\n"
+        "    made(request.app.state.SessionLocal)  # CV036\n"
         "    count = session.query(Book).count()  # CV039\n    return count, [b.title for b in find(session, 'x')]\n"
         "@router.get('/three')\ndef three(session: Session, stmt):\n    for item in session.scalars(stmt):\n"
         "        made(item.shelf)  # CV038\n    book = session.scalar(select(Book).options(selectinload(Book.shelf)))\n"

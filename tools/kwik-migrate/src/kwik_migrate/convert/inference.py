@@ -65,6 +65,13 @@ WITHOUT_MEMBERS = frozenset(
     {"builtins.object", "abc.ABC", *(f"{module}.{name}" for module in TYPING for name in ("Generic", "Protocol"))}
 )
 """External bases that define no method or attribute an application could mean."""
+NEVER_ENTERED = WITHOUT_MEMBERS | {
+    "contextlib.AbstractAsyncContextManager",
+    "pydantic.BaseModel",
+    "pydantic.main.BaseModel",
+}
+"""Those that no plain ``with`` can enter."""
+ENTER, ENTER_ASYNC = "__enter__", "__aenter__"
 
 PROTOCOLS = frozenset(f"{module}.Protocol" for module in TYPING)
 SELF_TYPES = frozenset(f"{module}.Self" for module in TYPING)
@@ -1613,11 +1620,54 @@ class Inference:
             return names.ASYNC_SESSIONMAKER
         return names.SESSIONMAKER if self.is_subclass(cls, names.SESSION) else None
 
+    def async_entry(self, cls: str) -> str | None:
+        """Return the ``__aenter__`` of a class of the project when its objects have no ``__enter__``, else None."""
+        found = self._method(cls, ENTER_ASYNC)
+        order = self._order(cls) if found in self._raw_functions else ()
+        own = [self._raw_classes[one] for one in order if one in self._raw_classes]
+        is_known = own and all(one in self._raw_classes or one in NEVER_ENTERED for one in order)
+        has_other = any(ENTER in raw.scope.bindings or ENTER in raw.writes for raw in own)
+        return found if is_known and not has_other else None
+
+    def async_manager(self, node: libcst.BaseExpression, scope: Scope) -> tuple[libcst.Call, Scope, str] | None:
+        """
+        Return the call that gives an ``@asynccontextmanager`` of the project, with its scope and that function.
+
+        It is the expression itself, or what gives a variable its only value.
+        """
+        if isinstance(node, libcst.Name):
+            binder = None if node.value in scope.inner_names else self._binder(node.value, scope)
+            match [] if binder is None else binder.bindings.get(node.value, []):
+                case [Assigned(value=libcst.Call() as call, scope=at)]:
+                    node, scope = call, at
+        found = self.definitions_behind(node.func, scope) if isinstance(node, libcst.Call) else ()
+        if found and all(raw.node.asynchronous is not None and ASYNC_MANAGER in self._decorated(raw) for raw in found):
+            return node, scope, found[0].name
+        return None
+
+    def _given_by_object(self, cls: str) -> str | None:
+        """Return the class of what ``async with`` binds for an object of a class of the project."""
+        name = self._method(cls, ENTER_ASYNC)
+        if not name or name not in self._raw_functions:
+            return name or None
+        found = self._declared_result(name, frozenset(), is_async=True)
+        if found is None:
+            returned = [value for raw in self.definitions_of(name) for value in raw.returned]
+            selves = {raw.scope.self_name for raw in self.definitions_of(name)}
+            if returned and all(isinstance(value, libcst.Name) and value.value in selves for value in returned):
+                return cls
+            found = join([self._given_type(raw) for raw in self.definitions_of(name)] or [None])
+        return cls if found in SELF_TYPES else found
+
     def _entered_type(self, context: libcst.BaseExpression, scope: Scope, *, is_async: bool) -> str | None:
         """Return the class of ``target`` in ``with context as target``."""
+        if (manager := self.async_manager(context, scope)) is not None:
+            context, scope, _ = manager
         found = self._entered_result(context, scope, is_async=is_async) if isinstance(context, libcst.Call) else None
         if found is None:
             found = self._type(context, scope)
+            if found and found in self._raw_classes and (is_async or self.async_entry(found) is not None):
+                return self._given_by_object(found)
             # A session or connection gives itself; what any other object gives is not known.
             sessions = (names.SESSION, names.ASYNC_SESSION, names.CONNECTION, names.ASYNC_CONNECTION)
             if found and not any(self.is_subclass(found, session) for session in sessions):
@@ -1633,7 +1683,9 @@ class Inference:
         path = self._path(context.func, scope)
         if path == NOTHING or path in names.SESSION_CONTEXTS:
             return path and names.SESSION_CONTEXTS[path]
-        return self._called(context.func, scope, manager=ASYNC_MANAGER if is_async else MANAGER)
+        # A plain ``with`` on an async one becomes ``async with``.
+        found = self._called(context.func, scope, manager=ASYNC_MANAGER)
+        return self._called(context.func, scope, manager=MANAGER) if found is None and not is_async else found
 
     def _own_attribute(self, raw: RawClass, name: str) -> str | None:
         """

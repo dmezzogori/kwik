@@ -1807,7 +1807,7 @@ def converted(path: Path) -> tuple[ConvertResult, Analysis]:
     found = []
     with patch.object(pipeline, "analyse", lambda *args: found.append(analyse(*args)) or found[0]):
         result = convert(path, Config.load(path), Manifest.load())
-    assert "PARSE" not in {entry.code for entry in result.entries}
+    assert {"PARSE", "REPORT"}.isdisjoint(entry.code for entry in result.entries)
     return result, found[0]
 
 

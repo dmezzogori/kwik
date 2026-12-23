@@ -17,7 +17,7 @@ Every step has its ``Place``, which says what can be given to a thread instead.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import astuple, dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -29,8 +29,10 @@ from kwik_migrate.convert.inference import PROPERTIES, argument, without_subscri
 from kwik_migrate.convert.resolve import is_transparent, run_sync_callback
 from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, KEEP_SYNC, TEST
 from kwik_migrate.convert.scopes import LOCALS, Assigned, Received
+from kwik_migrate.convert.scripts import entry_points, find_commands, is_in_main
 from kwik_migrate.convert.several import SeveralClasses
 from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -86,6 +88,11 @@ READERS = names.GENERATOR_CONSUMERS | {"builtins.bytes", "builtins.frozenset", "
 KNOWN_DECORATORS = names.CACHES | names.COROUTINE_DECORATORS | PROPERTIES | {names.CONTEXT_MANAGER}
 """The decorators of libraries that run the function where they are called."""
 
+STARTERS = names.LOOP_STARTERS | names.RUNNER_CALLS | {names.RUN_UNTIL_COMPLETE}
+"""What starts an event loop, by its name or the method of a loop."""
+AT_ONCE = frozenset(f"asyncio.{name}" for name in ("as_completed", "create_task", "ensure_future", "gather", "wait"))
+AT_ONCE_METHODS = frozenset({"create_task", "ensure_future", "run_forever", "serve", "serve_forever", "start_soon"})
+"""What gives an event loop more than one thing to do, by its name or as a method: of a loop, a group or a server."""
 INLINE = (libcst.Lambda, libcst.GeneratorExp, libcst.Call)
 
 Chain = tuple[str, ...]
@@ -259,6 +266,23 @@ class Reach:
             own = {self._symbols.find_method(one, info.node.name.value) for one in self._symbols.family(cls)}
             self._runs_for[cls, function] = function in own or None in own
         return self._runs_for[cls, function]
+
+    @cached_property
+    def given_to_threads(self) -> frozenset[str]:
+        """The functions that something runs in another thread, whoever else calls them."""
+        given = (ref.function for ref in self._graph.references if self._is_given(ref, THREAD))
+        return frozenset(edge.callee for edge in self._graph.edges if edge.kind == "thread").union(given)
+
+    def _is_given(self, ref: ValueReference, how: str) -> bool:
+        """Tell whether what gets a function that is named runs it in one of the ways of ``HOW``."""
+        scope = self._symbols.scope_named(ref.holder, ref.module)
+        return ref.receiver is not None and self.how_given(ref.receiver, scope) == how
+
+    @cached_property
+    def in_threads(self) -> frozenset[str]:
+        """Those of them that the event loop does not run as well, with all that they call."""
+        called = {name: [step.callee for step in steps] for name, steps in self.steps.items()}
+        return frozenset(_closure(self.given_to_threads, called) - self.running.keys())
 
     def runs(self, site: Site[libcst.BaseExpression]) -> bool:
         """Tell whether async code runs a place in its own thread, as far as that is known."""
@@ -576,24 +600,70 @@ class Reach:
 
     def _find_starts(self) -> frozenset[str]:
         kept = {name for name, reason in self._facts.kept.items() if reason == KEEP_SYNC}
-        return frozenset(self.coroutines - kept - self.tests - self.of_tasks)
+        return frozenset(self.coroutines - kept - self.tests - self.apart)
 
     @cached_property
-    def of_tasks(self) -> set[str]:
-        """The functions that only tasks of Celery lead to: the loop of a worker has nothing else to run."""
-        facts, roots = self._facts, self._facts.roots
+    def apart(self) -> set[str]:
+        """
+        The functions that only tasks of Celery and scripts lead to: their event loop has nothing else to run.
+
+        A script is what a ``__main__`` block calls, what ``pyproject.toml`` names, a command of ``typer`` or ``click``,
+        and what code that stays sync gives to ``asyncio.run`` or to a runner. One that starts several coroutines, or a
+        server, has something else to run; and nothing tells what runs a function that it gives away.
+        """
+        facts, roots, tests = self._facts, self._facts.roots, self._facts.test_modules
         called = {name: {*others} for name, others in facts.called.items()}
         for name, steps in self.steps.items():
             called.setdefault(name, set()).update(step.callee for step in steps)
+        started = self._started()
+        for caller, callee in started:
+            called.get(caller, set()).discard(callee)
+        scripts = {*find_commands(facts), *entry_points(facts), *(callee for _, callee in started)} - self.tests
+        given = set()
         for ref in self._graph.references:
-            called.setdefault(ref.holder, set()).add(ref.function)
-        found = _closure(facts.tasks, called)
+            if (ref.holder, ref.function) in started:
+                continue
+            if self._is_given(ref, LISTEN):  # it runs with the session, in the same event loop
+                called.setdefault(ref.holder, set()).add(ref.function)
+            else:
+                given.add((ref.holder, ref.function))
+        found = _closure(scripts, called)
+        for holder, function in given:
+            called.setdefault(holder, set()).add(function)
+        others = {function for holder, function in given if holder in found}
+        found |= _closure(facts.tasks, called)
         registered = {
             name for name, reasons in roots.async_reasons.items() if set(reasons) - {ALREADY_ASYNC, TEST, FIXTURE}
         }
-        started = {entry_point.replace(":", ".") for entry_point in facts.config.entry_points}
-        others = {name for name in called if name not in found and self._module_of(name) not in facts.test_modules}
-        return found - _closure(others | ((registered | started | facts.forced) & found), called)
+        others |= {name for name in called if name not in found and self._module_of(name) not in tests}
+        others |= found.intersection(site.caller for site in self._code.calls if self._starts_several(site))
+        return found - _closure(others | ((registered | facts.forced) & found), called)
+
+    def _started(self) -> set[tuple[str, str]]:
+        """Return the functions that scripts start, each with the code that does, but for what tests start."""
+        facts, symbols, found = self._facts, self._symbols, set()
+        for edge in self._graph.edges:
+            if edge.module not in facts.test_modules:
+                is_in_block = edge.caller == edge.module and is_in_main(
+                    CallSite(edge.module, *astuple(edge.span)), symbols
+                )
+                if is_in_block or self._starts_loop(edge.caller, facts.uses.run_by.get(edge.node)):
+                    found.add((edge.caller, edge.callee))
+        for ref in self._graph.references:
+            if ref.module not in facts.test_modules and ref.receiver is not None:
+                runner = symbols.resolve(ref.receiver.func, symbols.scope_named(ref.holder, ref.module))
+                if self._starts_loop(ref.holder, runner):
+                    found.add((ref.holder, ref.function))
+        return found
+
+    def _starts_loop(self, caller: str, runner: str | None) -> bool:
+        """Tell whether code that stays sync gives a coroutine to what starts an event loop for it."""
+        return runner in STARTERS and caller not in self.coroutines
+
+    def _starts_several(self, site: Site[libcst.Call]) -> bool:
+        func = site.node.func
+        is_method = isinstance(func, libcst.Attribute) and func.attr.value in AT_ONCE_METHODS
+        return is_method or self._symbols.resolve(func, site.scope) in AT_ONCE
 
     def _module_of(self, name: str) -> str:
         """Return the module of a function or class, or the module that a name is one of."""

@@ -318,6 +318,14 @@ MEETINGS = [
             f"def on(s, *_):\n    {KWIK}  # CV030\n"
         ),
     ),
+    # What a direct call of it does is lost, whatever takes the place of the listener.
+    Meeting(
+        "CV010",
+        (
+            f"{ROUTE}event.listen(session, 'after_commit', on)  # CV072\n    on(session)\n    {KWIK}\n"
+            f"def on(s):\n    {KWIK}  # CV030\n"
+        ),
+    ),
     # One for the end of every transaction stays, so there are two things to do.
     Meeting(
         "CV021",
@@ -963,6 +971,16 @@ def test_all_entries_of_a_project(tmp_path: Path) -> None:
     result = converted(tmp_path, MEETINGS)
     assert places(result) == expected(MEETINGS)
     assert result.entries == sorted(result.entries)
+
+
+def test_a_listener_that_a_test_calls(tmp_path: Path) -> None:
+    """That a test or another listener calls it says nothing: in the application, only the event runs it."""
+    listens = "event.listen(session, 'after_commit', on)\n    event.listen(session, 'after_commit', again)\n"
+    source = f"{IMPORTS}{ROUTE}{listens}    {KWIK}\ndef on(s):\n    {KWIK}\ndef again(s):\n    on(s)\n"
+    test = "from app.m import on\ndef test_on(session):\n    on(session)\n"
+    write_files(tmp_path, {"src/app/m.py": source, "src/app/models.py": MODELS, "tests/test_m.py": test})
+    result = convert(tmp_path, Config.load(tmp_path), Manifest.load())
+    assert [entry.code for entry in result.entries if entry.path.stem == "m"] == ["CV072", "CV072"]
 
 
 def entries_of(root: Path, source: str) -> list[Entry]:

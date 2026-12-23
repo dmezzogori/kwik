@@ -68,6 +68,7 @@ DOES = {
     "sqlalchemy.event.remove": "removes a listener for",
     "sqlalchemy.event.contains": "asks for a listener for",
 }
+EVERY_SESSION = f"the class `{names.SESSION}`, which hears every session, or the `sync_session` of each"
 ON_SESSION = (
     f"listen on the class `{names.SESSION}`, whose events fire for the sync session inside every async one, or on the "
     "`sync_session` of each session"
@@ -137,7 +138,10 @@ MAKE_ASYNC = (
     "make an async session, with `kwik.database.create_async_session` on an async engine, and enter it with "
     f"`async with`; or keep the sync one in a function of its own, and await `{names.RUN_BLOCKING}` with that function"
 )
-MAKE_ON_ASYNC = "make an async session, with `kwik.database.create_async_session`, and enter it with `async with`"
+MAKE_ON_ASYNC = (
+    "make it with `kwik.database.create_async_session`, and convert again, which enters it with `async with` and "
+    "awaits its methods"
+)
 """For a sync session on an async engine, which works in no thread."""
 MAKE_FACTORY = (
     "make it with `kwik.database.create_async_session_factory`, and convert again, which enters its sessions with "
@@ -246,7 +250,7 @@ class SpecialRewrites(Hook):
         if ends := listeners.ends(original, owner, scope):
             is_added = DOES[function] == DOES[names.EVENT_LISTEN]
             fix = KEEP if AFTER_END in ends else CALL_AFTER_COMMIT if is_added else GOES
-            fix = fix.format("the `sync_session` of each session" if cls is None else f"`{self._shown(member)}`")
+            fix = fix.format(EVERY_SESSION if cls is None else f"`{self._shown(member)}`")
             self._report_target("CV072", original, target, f"{DOES[function]} {_names(sorted(ends))}", fix)
             return updated
         # What gets an async object from some of its callers has a finding of the analysis at this place.
@@ -400,7 +404,8 @@ class SpecialRewrites(Hook):
             return
         self._reported.add(block)
         caller, shown = self._caller, self._shown(call)
-        if made.has_async_engine and not self._facts.pinned.keys().isdisjoint(made.users):
+        labels = {self._facts.pinned.get(user) for user in made.users}
+        if made.has_async_engine and not labels.isdisjoint(self._facts.sync_roots):
             # Before a conversion, the analysis says so of the engine.
             self.context.report("CV020", block, f"`{caller}` uses `{shown}`: {SHARED}", OWN_SYNC)
         elif made.is_factory:

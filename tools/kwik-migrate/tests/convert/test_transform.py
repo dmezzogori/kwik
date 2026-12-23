@@ -12,6 +12,7 @@ from kwik_migrate.convert.pipeline import convert
 from kwik_migrate.convert.rewrite_core import CoreRewrites
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.transform import FileStats, Hook, ModuleTransformer
+from kwik_migrate.report import Entry
 
 from .conftest import analyse_, project, symbol_row, write_files
 from .snippets import convert_files, convert_module, imported
@@ -276,6 +277,41 @@ def test_the_reports_get_what_is_converted(tmp_path: Path, monkeypatch: pytest.M
     config = Config.load(root)
     convert(root, config, Manifest.load())
     assert seen == [(frozenset({"app.m.page"}), config)]
+
+
+@pytest.mark.usefixtures("reports_may_fail")
+def test_a_report_that_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It costs its own entries, and the list says that these are missing: all else is as without the error."""
+
+    def report(*_: object) -> list[Entry]:
+        msg = "no\nway"
+        raise RuntimeError(msg)
+
+    source = (
+        f"import time\n{USERS}{LOAD}def g(ctx):\n    time.sleep(1)\n    return crud_users.has_roles(user=load(ctx))\n"
+    )
+    whole = convert_files(tmp_path / "whole", {"src/app/m.py": source})
+    assert whole.codes == ["CV070", "CV023"]
+    for name, codes in (("report_blocking", "CV070 and CV071"), ("report_calls", "CV010, CV030, CV034 and CV035")):
+        failing = getattr(pipeline, name)
+        report.__module__ = failing.__name__
+        monkeypatch.setitem(pipeline.CODES_OF, report, pipeline.CODES_OF[failing.report])
+        reports = tuple(report if one is failing.report else one for one in pipeline.REPORTS)
+        with monkeypatch.context() as patched:
+            patched.setattr(pipeline, "REPORTS", reports)
+            result = convert_files(tmp_path / name, {"src/app/m.py": source})
+        assert result.files["src/app/m.py"] == whole.files["src/app/m.py"]
+        [missing] = [entry for entry in result.entries if entry.code == "REPORT"]
+        assert (missing.path, missing.severity) == (tmp_path / name, "edit")
+        lacks = f"this list is not complete: it lacks all {codes}"
+        assert missing.message == f"{lacks}, since `{name}` failed with RuntimeError: no way"
+        left = [code for code in whole.codes if code not in codes]
+        assert [entry.code for entry in result.entries if entry is not missing] == left
+
+
+def test_every_report_has_its_codes() -> None:
+    """What is missing after an error is named by them."""
+    assert list(pipeline.CODES_OF) == list(pipeline.REPORTS)
 
 
 @pytest.mark.parametrize("names", [("m.py",), ("src/m.py", "src/tests/test_m.py")])

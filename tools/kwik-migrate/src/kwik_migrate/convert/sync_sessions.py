@@ -14,12 +14,14 @@ what they call: a sync session of their own is what the report of session state 
 from __future__ import annotations
 
 from dataclasses import astuple, dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, TypeGuard
 
 import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.findings import MIXED, NEEDS_SYNC
+from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.inference import without_subscript
 from kwik_migrate.convert.sync_objects import sync_need
 from kwik_migrate.convert.uses import CallSite
@@ -64,7 +66,7 @@ class SyncSessions:
             if site.is_quoted or site.module in self._facts.test_modules or not (makers := self._makers(site)):
                 continue
             on_async = [(node, at) for node, at in makers if self._gets_async(node, at)]
-            is_run = self._analysis.reach.runs(site) or (on_async and site.caller in self._analysis.in_async_code)
+            is_run = self._analysis.reach.runs(site) or (on_async and site.caller in self._led_to)
             if not is_run or self._is_reported(site, {self._at(at.module, node) for node, at in on_async}):
                 continue
             for node in [node for node, _ in on_async] or [site.node]:
@@ -74,8 +76,25 @@ class SyncSessions:
         return found
 
     def _gets_async(self, call: libcst.Call, scope: Scope) -> bool:
-        is_async = any(self._analysis.is_async_value(arg.value, scope) for arg in call.args)
+        is_async = any(self._is_async(arg.value, scope) for arg in call.args)
         return is_async or self._at(scope.module, call) in self._given_async
+
+    @cached_property
+    def _led_to(self) -> frozenset[str]:
+        """
+        The functions that async code or a request leads to, in whatever thread.
+
+        One counts too that is kept sync because its object has such a session, which is what cannot stay as it is.
+        """
+        starts = self._analysis.in_async_code | self._analysis.in_event_loop
+        return frozenset(nearest({name: name for name in starts}, self._facts.called))
+
+    def _is_async(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether an object is an async one, also when only what a caller passes shows it, as to a constructor."""
+        is_async = self._analysis.is_async_value
+        return is_async(node, scope) or any(
+            isinstance(made, libcst.Call) and is_async(made, at) for made, at in self._flow.behind((node, scope))
+        )
 
     def _at(self, module: str, node: libcst.CSTNode) -> CallSite:
         return CallSite(module, *astuple(self._symbols.span_of(module, node)))

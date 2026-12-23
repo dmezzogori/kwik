@@ -172,16 +172,21 @@ class _Rules:
         """
         Yield ``CV036`` for each read of ``app.state.SessionLocal``, also where it is called.
 
-        One whose session ``async with`` enters, also through ``begin()``, is as 2.0 has it already. One whose call has
-        a finding, or gives the session of a ``query``, has the entry of that. One that has a listener, whose
-        ``begin()`` nothing enters, or that a listener of a commit reads, has that of the special rewrites, and one that
-        gives the session of a function that stays sync has that of the function. The application is an object known to
-        be a FastAPI one, or a name or attribute ``app``.
+        One whose session ``async with`` enters, also through ``begin()``, is as 2.0 has it already, or is once the
+        project is converted. One whose call has a finding, or gives the session of a ``query``, has the entry of that.
+        One that has a listener, whose ``begin()`` nothing enters, or that a listener of a commit reads, has that of the
+        special rewrites, and one that gives the session of a function that stays sync has that of the function. The
+        application is an object known to be a FastAPI one, or a name or attribute ``app``.
 
         Not seen: the state under a name of its own (``state = app.state``), ``getattr``, and an application of another
         name whose class nothing says.
         """
-        entered = {site.node.func for site in self._code.calls if site.node in self._code.awaited}
+        entered = {
+            site.node.func
+            for site in self._code.calls
+            if not site.is_quoted
+            if site.node in self._code.awaited or self._place(site.module, site.node) in self._analysis.enter_sites
+        }
         entered |= {func.value for func in entered if isinstance(func, libcst.Attribute) and func.attr.value == BEGIN}
         calls = {site.node.func: site.node for site in self._code.calls}
         reported = {item.site for item in self._analysis.blocked if item.code is not None}
@@ -209,7 +214,7 @@ class _Rules:
         One that is given to a function which puts a listener on it is one of them.
         """
         given = {arg.value for site in self._code.calls for arg in site.node.args}
-        found: set[libcst.CSTNode] = set()
+        found: set[libcst.CSTNode] = {node for node in self._analysis.scoped_sessions.factories if node is not None}
         for site in self._code.calls:
             call, factory = site.node, None
             if self._symbols.resolve(call.func, site.scope) in names.LISTENER_FUNCTIONS:

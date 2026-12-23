@@ -355,7 +355,7 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
 
 
 def _called_from_loops(analysis: Analysis, starting: Collection[str]) -> Iterator[Entry]:
-    """Yield an entry for each task of ``starting`` that async code calls, at the first place."""
+    """Yield an entry for each task of ``starting`` that async code calls, at the first place, with all the others."""
     facts = analysis.facts
     running = analysis.in_event_loop | analysis.in_async_code
     calls: dict[str, list[CallEdge]] = {}
@@ -364,9 +364,16 @@ def _called_from_loops(analysis: Analysis, starting: Collection[str]) -> Iterato
             calls.setdefault(edge.callee, []).append(edge)
     for name, found in calls.items():
         edges = sorted(found, key=lambda edge: (edge.module, astuple(edge.span)))
-        callers = findings.listed(list(dict.fromkeys(f"`{edge.caller}`" for edge in edges)))
+        lines: dict[str, dict[str, None]] = {}
+        for edge in edges:
+            lines.setdefault(edge.caller, {})[str(edge.span.line)] = None
+        callers = findings.listed([f"`{caller}` ({_lines(at)})" for caller, at in lines.items()])
         path, line = facts.symbols.index.modules[edges[0].module].path, edges[0].span.line
         yield entry("CV042", path, line, CALLED.format(name, callers), SEND)
+
+
+def _lines(numbers: Collection[str]) -> str:
+    return f"{'lines' if len(numbers) > 1 else 'line'} {findings.listed([*numbers])}"
 
 
 def _made_eager(modules: Mapping[str, ModuleInfo]) -> Iterator[Entry]:

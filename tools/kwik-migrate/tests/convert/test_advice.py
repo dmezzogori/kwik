@@ -1,0 +1,234 @@
+"""Tests for what entries tell people to do about threads, tables and context managers, and that it ends in no entry."""
+
+from pathlib import Path
+
+import pytest
+from kwik_migrate.report import Entry
+
+from .snippets import Project, convert_files
+
+IMPORTS = (
+    "import asyncio\nimport threading\nfrom concurrent.futures import ThreadPoolExecutor\n"
+    "from fastapi import APIRouter\nfrom kwik.concurrency import run_blocking\n"
+    "from kwik.crud import Context, crud_users\nfrom kwik.database import create_engine, create_session\n"
+    "from sqlalchemy import event\nfrom sqlalchemy.orm import Session\nfrom vendor import made\n"
+    "router = APIRouter()\nengine = create_engine('x')\npool = ThreadPoolExecutor()\n"
+)
+GET = "crud_users.get(entity_id=1, context=None)"
+ROUTE = f"@router.get('/')\ndef route(session: Session):\n    {GET}\n    "
+SHARED = "@router.get('/s')\ndef shared():\n    with create_session(engine) as s:\n        s.commit()\n"
+"""A route with a session of the engine of the module, which becomes async."""
+OWN = "    with create_session(create_engine('y')) as s:\n        "
+PLACE = "make `{}` an `async def` with an async session, and await it in the place of the thread"
+OR_LEAVE = "; or give it a sync engine of its own, and leave it there"
+
+
+def convert_(tmp_path: Path, source: str, settings: str = "") -> Project:
+    """Convert a module ``app.m`` twice."""
+    return convert_files(tmp_path, {"pyproject.toml": settings, "src/app/m.py": IMPORTS + source})
+
+
+def next_run(tmp_path: Path, result: Project) -> list[Entry]:
+    """Return the entries of a converted project that nobody has corrected."""
+    return convert_files(tmp_path, {"pyproject.toml": ""} | result.files).entries
+
+
+def text_of(entry: Entry, source: str) -> str:
+    """Return the line of the source that an entry is at."""
+    return (IMPORTS + source).splitlines()[entry.line - 1].strip()
+
+
+# -- threads ---------------------------------------------------------------------------------------------------
+
+
+START = ["threading.Thread(target=load).start()", "pool.submit(load)", "threading.Timer(1, load).start()"]
+
+
+@pytest.mark.parametrize("start", START)
+def test_a_thread_with_a_session_of_its_own(tmp_path: Path, start: str) -> None:
+    """With an engine of its own as well, it works as before, and there is nothing to do."""
+    assert convert_(tmp_path, f"def load():\n{OWN}s.commit()\n{SHARED}{ROUTE}{start}\n").entries == []
+
+
+@pytest.mark.parametrize(
+    ("source", "line", "used", "fix"),
+    [
+        # A session of its own that kwik gets: one cause, and one entry.
+        (
+            f"def load():\n{OWN}crud_users.get(entity_id=1, context=Context(session=s, user=None))\n",
+            "crud_users.get(entity_id=1, context=Context(session=s, user=None))",
+            "`kwik.crud.autocrud.AutoCRUD.get`",
+            PLACE.format("load"),
+        ),
+        # Several calls.
+        (
+            f"def load():\n    {GET}\n    crud_users.get_multi(context=None)\n    {GET}\n",
+            GET,
+            "`kwik.crud.autocrud.AutoCRUD.get` and `kwik.crud.autocrud.AutoCRUD.get_multi`",
+            PLACE.format("load"),
+        ),
+        # The engine becomes an async one.
+        (
+            "def load():\n    with create_session(engine) as s:\n        s.commit()\n",
+            "with create_session(engine) as s:",
+            "`kwik.database.create_session`",
+            PLACE.format("load") + OR_LEAVE,
+        ),
+    ],
+)
+def test_a_thread_that_needs_a_coroutine(tmp_path: Path, source: str, line: str, used: str, fix: str) -> None:
+    """The thread has one entry, which says what takes its place, in this run and in the next."""
+    source = f"{source}{SHARED}{ROUTE}pool.submit(load)\n"
+    result = convert_(tmp_path / "first", source)
+    [entry] = result.entries
+    assert (entry.code, text_of(entry, source), entry.fix) == ("CV030", line, fix)
+    assert entry.message == f"`app.m.load` uses {used}, and runs in a thread, where nothing can await"
+    [again] = next_run(tmp_path / "again", result)
+    assert (again.message, again.fix) == (entry.message, entry.fix)
+
+
+def test_a_session_that_a_thread_is_given(tmp_path: Path) -> None:
+    """It is one of the request, and the function calls another one that is converted."""
+    source = (
+        f"def helper(s: Session):\n    s.commit()\ndef load(s: Session):\n    helper(s)\n{ROUTE}helper(session)\n    "
+    )
+    result = convert_(tmp_path / "first", f"{source}pool.submit(load, session)\n")
+    [entry] = result.entries
+    assert (entry.code, entry.fix) == ("CV030", PLACE.format("load"))
+    # What it calls is a coroutine function by then.
+    [again] = next_run(tmp_path / "again", result)
+    assert (again.code, again.severity, again.fix) == ("CV010", "edit", entry.fix)
+
+
+@pytest.mark.parametrize(
+    ("load", "corrected"),
+    [
+        (
+            f"def load():\n{OWN}crud_users.get(entity_id=1, context=Context(session=s, user=None))\n",
+            f"async def load():\n{OWN}crud_users.get(entity_id=1, context=Context(session=s, user=None))\n",
+        ),
+        (
+            "def load():\n    with create_session(engine) as s:\n        s.commit()\n",
+            "async def load():\n    with create_session(engine) as s:\n        s.commit()\n",
+        ),
+    ],
+)
+def test_a_coroutine_in_the_place_of_a_thread(tmp_path: Path, load: str, corrected: str) -> None:
+    """In the source as it was, the conversion does the rest: it enters the session and awaits what uses it."""
+    before = convert_(tmp_path / "before", f"{load}{SHARED}{ROUTE}pool.submit(load)\n")
+    assert [entry.code for entry in before.entries] == ["CV030"]
+    route = ROUTE.replace("def route", "async def route")
+    after = convert_(tmp_path / "after", f"{corrected}{SHARED}{route}await load()\n")
+    assert after.entries == []
+    assert "    async with create_async_session(" in after.files["src/app/m.py"].partition("async def load")[2]
+
+
+def test_an_engine_of_its_own_in_a_thread(tmp_path: Path) -> None:
+    """The other thing to do ends in no entry as well."""
+    load = "def load():\n    with create_session(own) as s:\n        s.commit()\nown = create_engine('y')\n"
+    assert convert_(tmp_path, f"{load}{SHARED}{ROUTE}pool.submit(load)\n").entries == []
+
+
+def test_a_thread_whose_function_a_route_calls_too(tmp_path: Path) -> None:
+    """There its sync session blocks the event loop."""
+    result = convert_(tmp_path, f"def load():\n{OWN}s.commit()\n{SHARED}{ROUTE}load()\n    pool.submit(load)\n")
+    assert [entry.code for entry in result.entries] == ["CV030"]
+
+
+def test_a_session_of_a_thread_that_a_route_uses(tmp_path: Path) -> None:
+    """The one that makes it runs in a thread, and the one that uses it does not."""
+    source = (
+        "class Own:\n    s: Session\n    def __init__(self):\n        self.s = None\n    def load(self):\n"
+        "        self.s = create_session(create_engine('y'))\n"
+        f"{ROUTE}own = Own()\n    pool.submit(own.load)\n    own.s.commit()\n"
+    )
+    [entry] = convert_(tmp_path, source).entries
+    assert (entry.code, entry.fix) == ("CV030", PLACE.format("load"))  # it has an engine of its own already
+
+
+def test_a_session_that_is_made_where_it_is_used(tmp_path: Path) -> None:
+    """The entry of code that cannot await does not name one function twice, nor tell it to give itself something."""
+    source = f"class Rows:\n    def __len__(self):\n    {OWN}    return s.scalar(1)\n{ROUTE}len(Rows())\n"
+    for entry in convert_(tmp_path, source).entries:
+        assert entry.message.count("`app.m.Rows.__len__`") == 1
+        assert "give it to this code" not in (entry.fix or "")
+
+
+# -- tables ----------------------------------------------------------------------------------------------------
+
+
+PER_USER = f"def per_user(kind):\n    return {GET}\n"
+NONE = "def none(kind):\n    return 0\n"
+TABLE = "TABLE = {'none': none, 'user': per_user}\n"
+EVERY = (
+    ". Every function of the table has to be a coroutine: add those that use a session to `async_roots`, and write "
+    "`async def` before the others"
+)
+
+
+@pytest.mark.parametrize(
+    ("caller", "fix"),
+    [
+        (
+            "def discount(name, kind):\n    return TABLE[name](kind)\n",
+            "await the call in line 20, make the function around it `async def`, and await what calls that",
+        ),
+        ("async def discount(name, kind):\n    return TABLE[name](kind)\n", "await the call in line 20"),
+        (
+            "async def discount(name, kind):\n    return pool.submit(TABLE[name], kind)\n",
+            "await the call in the place of the thread in line 20",
+        ),
+        ("", "await what is called from the table"),
+    ],
+)
+def test_a_table_of_functions(tmp_path: Path, caller: str, fix: str) -> None:
+    """One of them that computes only is no coroutine function by itself, and awaiting it would raise."""
+    [entry] = convert_(tmp_path, f"{PER_USER}{NONE}{TABLE}{caller}").entries
+    assert (entry.code, entry.fix) == ("CV022", fix + EVERY)
+
+
+def test_a_table_whose_functions_are_coroutines(tmp_path: Path) -> None:
+    """The advice, carried out as it is written, leaves nothing to say or to convert."""
+    settings = '[tool.kwik-migrate]\nasync_roots = ["app.m:per_user"]\n'
+    caller = "async def discount(name, kind):\n    return await TABLE[name](kind)\n"
+    result = convert_(tmp_path, f"{PER_USER}async {NONE}{TABLE}{caller}{ROUTE}discount('none', 1)\n", settings)
+    assert result.entries == []
+    source = result.files["src/app/m.py"]
+    assert "async def per_user(kind):" in source
+    assert f"    await {GET}\n    await discount('none', 1)\n" in source
+
+
+# -- context managers and listeners ----------------------------------------------------------------------------
+
+
+def test_an_object_that_with_enters(tmp_path: Path) -> None:
+    """Its methods have async counterparts, which is what there is to write."""
+    unit = (
+        "class Unit:\n    def __init__(self, session: Session):\n        self.session = session\n"
+        "    def __enter__(self):\n        return self\n    def __exit__(self, *_):\n        self.session.commit()\n"
+    )
+    route = "@router.get('/')\ndef route(session: Session):\n    with Unit(session) as work:\n        print(work)\n"
+    result = convert_(tmp_path / "first", f"{unit}{route}")
+    [entry] = result.entries
+    fix = "write `__aenter__` and `__aexit__` in their place, await there, and convert again, which enters the object"
+    assert (entry.code, entry.fix) == ("CV030", f"{fix} with `async with`")
+    corrected = result.files["src/app/m.py"].removeprefix(IMPORTS)
+    corrected = corrected.replace("def __enter__", "async def __aenter__").replace(
+        "def __exit__", "async def __aexit__"
+    )
+    corrected = corrected.replace("self.session.commit()", "await self.session.commit()")
+    again = convert_(tmp_path / "again", corrected)
+    assert again.entries == []
+    assert (
+        "async def route(session: AsyncSession):\n    async with Unit(session) as work:" in again.files["src/app/m.py"]
+    )
+
+
+def test_a_listener_on_a_session_factory(tmp_path: Path) -> None:
+    """All sessions may be meant, and the class hears them all."""
+    source = "@router.get('/')\ndef route(app):\n    event.listen(app.state.SessionLocal, 'after_commit', made)\n"
+    [entry] = convert_(tmp_path / "first", source).entries
+    assert entry.code == "CV072"
+    assert "listen on the class `sqlalchemy.orm.Session`, which hears every session" in (entry.fix or "")
+    corrected = source.replace("app.state.SessionLocal", "Session")
+    assert convert_(tmp_path / "again", corrected).entries == []
