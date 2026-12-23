@@ -135,6 +135,29 @@ def test_what_a_call_makes_for_a_dependency(tmp_path: Path, source: str, is_used
         assert (is_async(result, called), said(result.entries)) == (not is_used, [("CV021", "review")] * is_used)
 
 
+INNER = (
+    "def create_app():\n    app = FastAPI()\n    def dependency(context: UserContext):\n        return context.user\n"
+)
+INNER_ROUTE = "    @app.get('/')\n    def route(got = Depends(dependency)):\n        return 1\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "holder"),
+    [
+        (f"{INNER_ROUTE}    return app\n", None),
+        (f"{INNER_ROUTE}    return app, dependency\n", "app.deps.create_app"),
+        (f"{INNER_ROUTE}    made(dependency)\n    return app\n", "app.deps.create_app"),
+        (f"{INNER_ROUTE}    dependency(None)\n    return app\n", "app.deps.create_app"),
+        (f"{INNER_ROUTE}    return dependency\n", "app.deps"),
+    ],
+)
+def test_a_dependency_inside_a_function(tmp_path: Path, body: str, holder: str | None) -> None:
+    """What the function around it gives back is not the dependency, unless it says so."""
+    result = convert_(tmp_path, f"from fastapi import FastAPI\n{INNER}{body}app = create_app()\nmade(app)\n")
+    assert (is_async(result), said(result.entries)) == (holder is None, [("CV021", "review")] * (holder is not None))
+    assert holder is None or f"`{holder}`, line" in (result.entries[0].fix or "")
+
+
 def test_a_dependency_with_subclasses(tmp_path: Path) -> None:
     """They convert together, unless code calls one of them."""
     source = f"{GUARD}class More(Allow):\n    def __call__(self, context: UserContext):\n        {{}}\n"
@@ -180,6 +203,7 @@ def test_what_kwik_does_not_ask_of_a_dependency(tmp_path: Path, source: str, nam
         "async def outer(session: Session):\n    return dependency(session)\n",
         "TABLE = {'a': dependency}\n",
         "def outer():\n    made(dependency)\n",
+        "def outer():\n    return dependency\n",
     ],
 )
 def test_a_dependency_that_code_uses_as_well(tmp_path: Path, other: str) -> None:

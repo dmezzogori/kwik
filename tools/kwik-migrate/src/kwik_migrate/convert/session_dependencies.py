@@ -124,11 +124,20 @@ class _Registered:
         for edge in self._graph.edges:
             if edge.callee == function:
                 return OtherUse(edge.caller, edge.span.line, is_call=True)
+        makers: set[str] = set()
         for one in self._references:
-            is_given_back = function.startswith(f"{one.holder}.{LOCALS}.")
-            if one.function == function and not is_given_back and not self._is_for_fastapi(one.node, one.module):
+            if one.function != function or self._is_for_fastapi(one.node, one.module):
+                continue
+            is_inside = function.startswith(f"{one.holder}.{LOCALS}.")
+            if not is_inside or not isinstance(self._parents(one.module)[one.node], libcst.Return):
                 return OtherUse(one.holder, one.span.line, is_call=False)
-        return next((use for site in self._makers(function) if (use := self._other_use_of(site)) is not None), None)
+            makers.add(one.holder)
+        info = self._symbols.functions[function]
+        if info.class_name is not None and info.node.name.value == CALL:
+            makers = {info.class_name, *self._symbols.subclasses(info.class_name)}
+        calls = self._graph.code.calls if makers else ()
+        made = (site for site in calls if self._symbols.resolve(site.node.func, site.scope) in makers)
+        return next((use for site in made if (use := self._other_use_of(site)) is not None), None)
 
     def is_in_sight(self, function: str) -> bool:
         """
@@ -149,16 +158,6 @@ class _Registered:
             for site in self._graph.code.calls
             if site.node not in known
         )
-
-    def _makers(self, function: str) -> Iterator[Site[libcst.Call]]:
-        """Yield the calls that give a function: of the one around it, or of the class whose ``__call__`` it is."""
-        info, outer = self._symbols.functions[function], function.rpartition(f".{LOCALS}.")[0]
-        classes = {info.class_name, *self._symbols.subclasses(info.class_name)} if info.class_name else set()
-        if outer or info.node.name.value == CALL:
-            for site in self._graph.code.calls:
-                name = self._symbols.resolve(site.node.func, site.scope)
-                if name is not None and name in ({outer} if outer and not classes else classes):
-                    yield site
 
     def _other_use_of(self, made: Site[libcst.Call]) -> OtherUse | None:
         """Return where the result of a call goes, unless that is ``Depends``, at once or by a variable of a module."""
