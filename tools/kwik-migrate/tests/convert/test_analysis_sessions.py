@@ -1435,6 +1435,65 @@ def test_what_is_done_with_a_coroutine_from_a_table(tmp_path: Path, use: str, ex
     assert codes(source_analysis(tmp_path, f"{source}{ASYNC_ROUTE}{use}\n")) == expected
 
 
+THING = "class Thing:\n    async def store(self, db: AsyncSession):\n        await db.scalar(2)\n"
+BY_NAME = (
+    f"from sqlalchemy.ext.asyncio import AsyncSession\n{CSV}{THING}def find(items):\n    return items[0]\n"
+    "def run(x, db):\n    return x.store(db)\n"
+)
+GETS_ONE = {
+    "a dependency": "x = kept\n    {}",
+    "the session": "x = await session.get(Thing, 1)\n    {}",
+    "a function": "x = find(kept)\n    {}",
+    "a loop": "for x in await session.scalars(made(Thing)):\n        {}",
+}
+"""Where code has an object from whose class nothing says."""
+
+
+@pytest.mark.parametrize(
+    ("use", "expected"),
+    [
+        ("await x.store(session)", []),
+        ("await asyncio.gather(x.store(session))", []),
+        ("await asyncio.create_task(x.store(session))", []),
+        ("job = x.store(session); await job", []),
+        ("await run(x, session)", []),
+        ("await x.store(session); x.store(session)", ["CV022"]),
+        ("x.store(session)", ["CV022"]),
+    ],
+)
+@pytest.mark.parametrize("where", GETS_ONE)
+def test_a_method_that_only_its_name_leads_to(tmp_path: Path, where: str, use: str, expected: list[str]) -> None:
+    """Code that awaits what it calls means a coroutine of another class, and not the plain method of that name."""
+    route = ASYNC_ROUTE.replace("Session)", "AsyncSession, kept=Depends(made))")
+    a = source_analysis(tmp_path, f"{BY_NAME}{route}{GETS_ONE[where].format(use)}\n")
+    assert [code for code in codes(a) if code != "CV011"] == expected
+
+
+@pytest.mark.parametrize("annotation", ["x: Thing", "x: 'Thing | None'"])
+def test_a_method_of_a_class_that_is_known(tmp_path: Path, annotation: str) -> None:
+    """The call runs no method of the name that another class has."""
+    source = BY_NAME.replace("async def store", "def store").replace("await db.scalar(2)", "db.add(2)")
+    a = source_analysis(
+        tmp_path, f"{source}{ROUTE.replace('Session,', 'AsyncSession,')}{annotation} = made()\n    x.store(session)\n"
+    )
+    assert codes(a) == []
+
+
+@pytest.mark.parametrize("sync", ["Csv().store(Session(eng))", "with Session(eng) as db:\n        Csv().store(db)"])
+def test_a_method_that_sync_code_calls_and_whose_name_async_code_calls(tmp_path: Path, sync: str) -> None:
+    """The entry says that it goes by the name: the async code may mean the method of another class."""
+    route = ASYNC_ROUTE.replace("Session)", "AsyncSession, x=Depends(made))")
+    a = source_analysis(tmp_path, f"{BY_NAME}{route}x.store(session)\ndef script():\n    {sync}\n")
+    [entry] = [entry for entry in a.entries if entry.code == "CV022"]
+    assert blocked(a) == [("db.scalar(1)", "CV022")]
+    assert entry.message.endswith(
+        "code in sight gives it a sync one, and async code gives one to a method of this name, maybe another"
+    )
+    assert entry.fix == (
+        "if that may be this method, make both async, or keep the code of the sync one apart; if not, nothing is to do"
+    )
+
+
 @pytest.mark.parametrize("typed", ["db", "db: Session"])
 @pytest.mark.parametrize("where", ["a table", "a registry", "a parameter", "a bus", "a loop", "a name in the module"])
 def test_what_else_a_function_does_that_code_finds_elsewhere(tmp_path: Path, where: str, typed: str) -> None:

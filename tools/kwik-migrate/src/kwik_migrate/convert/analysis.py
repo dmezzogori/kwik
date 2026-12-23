@@ -2081,10 +2081,17 @@ class _Outcome:
         reader, (starts, given) = self._reader(), self._untyped_starts()
         # Not all the ``starts``: some only make an async session, and have a sync one of their callers.
         running = {info.scope for info in facts.symbols.function_of.values() if self._runs_async(info)}
-        found, kept = reader.read(starts, given), self._called_elsewhere
+        found = reader.read(starts, given)
         certain = {(use.site, use.target) for use in found}
-        reader_by_name = self._reader(kept)
-        more = reader_by_name.read(starts, given) if self.unseen.methods_by_name else ()
+        named = {
+            node: own
+            for node, own in self.unseen.methods_by_name.items()
+            for site in [facts.calls_at[node]]
+            # Code that awaits the call means a coroutine, and not the plain method of that name.
+            if not self.fates.is_used(node, site.module, site.caller)
+        }
+        reader_by_name = self._reader({**named, **facts.called_elsewhere})
+        more = reader_by_name.read(starts, given) if named else ()
         others = [u for u in more if (u.site, u.target) not in certain and u.need is None and u.listened is None]
         uses = []
         for use in [*found, *others]:
@@ -2146,6 +2153,8 @@ class _Outcome:
             is_mixed = use.is_mixed or (code == "CV022" and is_shared)
             untyped = findings.GIVEN_BY_NAME if use in by_name else findings.UNTYPED
             detail, fix = (findings.MIXED, findings.SEPARATE) if is_mixed else (untyped, fix)
+            if is_mixed and use in by_name:
+                detail, fix = findings.MIXED_BY_NAME, findings.SEPARATE_IF_MEANT
             self._block(use.code, use.target, use.site, detail=detail, fix=fix)
 
     @cached_property

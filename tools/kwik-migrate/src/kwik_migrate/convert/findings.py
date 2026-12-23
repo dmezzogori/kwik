@@ -142,6 +142,7 @@ WRITE_IF = "write `async with` if it is the session itself; if it may be either,
 UNTOLD_ENGINE = "it is a coroutine if the object is an engine, which may be something else as well"
 UNTYPED = "async code gives it the object, and nothing in the function shows that it is an async one"
 GIVEN_BY_NAME = "async code gives one to a method of this name, and nothing in the function shows that it is async"
+MIXED_BY_NAME = "code in sight gives it a sync one, and async code gives one to a method of this name, maybe another"
 PASSES_ASYNC = "it is given a session that becomes async, and stays sync"
 PASSES_ASYNC_ONE = "it is given an async session, engine or connection, and stays sync"
 SHARED_FACTORY = "what it makes is used from `{}`, which runs in the event loop, and from `{}`, which stays sync"
@@ -280,6 +281,7 @@ GIVE_ASYNC_ENGINE = (
     "on such an engine"
 )
 SEPARATE = "make both async, or keep the code of the sync one apart"
+SEPARATE_IF_MEANT = f"if that may be this method, {SEPARATE}; if not, nothing is to do"
 AWAIT_MAIN = "await the coroutine in the place of the call"
 AWAIT_AS_ROOT = (
     "add `{}` to `async_roots`, which awaits the coroutine in the place of the call, and await what calls it from there"
