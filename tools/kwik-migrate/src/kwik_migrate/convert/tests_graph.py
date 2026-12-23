@@ -85,6 +85,10 @@ ENGINE = "engine"
 SCHEMA = "kwik_schema"
 """The fixture of kwik that creates the tables, which ``engine`` did before 2.0."""
 CREATE_ALL = "create_all"
+DEPENDENCY = "dependency"
+"""The attribute of ``Depends(...)`` with the function that it was given."""
+MARKER = Thing("made", "fastapi.Depends")
+"""What stands for a ``Depends(...)`` while its function is looked for."""
 
 
 @dataclass(frozen=True)
@@ -389,6 +393,8 @@ class _Reader(CallableReader):
         self._untyped: libcst.BaseExpression | None = None
         self._tuples: dict[str, tuple[libcst.Tuple, Scope, tuple[_Frame, ...]]] = {}
         """The tuples met so far, by the name of the thing that stands for each."""
+        self._markers: list[tuple[libcst.BaseExpression, Scope, tuple[_Frame, ...]]] | None = None
+        """What the ``Depends(...)`` were given that were met while one is looked for."""
         self._passing_on: dict[RawFunction, list[Thing]] = {}
         """What each fixture gives, where another fixture may be all it gives."""
 
@@ -575,7 +581,22 @@ class _Reader(CallableReader):
                 value=value, slice=[libcst.SubscriptElement(slice=libcst.Index(value=libcst.Integer() as index))]
             ) if self._stops and (expression, scope, frames) not in seen:
                 return self._part(value, scope, (index.evaluated_value,), frames, {*seen, (expression, scope, frames)})
+            case libcst.Attribute(value=marker, attr=libcst.Name(value=method)) if method == DEPENDENCY:
+                if found := self._given_to_marker(marker, scope, frames, seen):
+                    return found
         return super()._read(expression, scope, frames, seen)
+
+    def _given_to_marker(
+        self, marker: libcst.BaseExpression, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]
+    ) -> list[Thing]:
+        """Return what ``Depends(...)`` was given, when an expression can be nothing else than that."""
+        outer, self._markers = self._markers, []
+        things, given = self._read(marker, scope, frames, {*seen}), self._markers
+        self._markers = outer
+        if not things or any(one != MARKER for one in things):
+            return []
+        self.is_through = True
+        return [thing for value, at, inside in given for thing in self._read(value, at, inside, seen)]
 
     def _bound(self, binding: Binding, frames: tuple[_Frame, ...], seen: set[object]) -> Iterable[Thing]:
         if self._stops and isinstance(binding, Derived) and binding.path and not binding.is_rest:
@@ -628,7 +649,7 @@ class _Reader(CallableReader):
     ) -> list[Thing]:
         if isinstance(expression, libcst.Name) and (requested := self._requested(expression, scope)) is not None:
             return self._parameter(*requested, frames, seen)
-        self._untyped = expression if self._stops else None
+        self._untyped = expression if self._stops or self._markers is not None else None
         return super()._reference(expression, scope, frames, seen)
 
     def _type(self, expression: libcst.BaseExpression, scope: Scope) -> str | None:
@@ -650,7 +671,12 @@ class _Reader(CallableReader):
     def _result(self, call: libcst.Call, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]) -> list[Thing]:
         if call in self.known:
             return [Thing("made", self.known[call])]
-        self._untyped = call if self._stops else None  # a function may give back what a fixture gave it
+        if self._markers is not None and self.symbols.resolve(call.func, scope) in names.DEPENDENCY_MARKERS:
+            given = argument(call, 0, DEPENDENCY)
+            self._markers += [] if given is None else [(given, scope, frames)]
+            return [UNKNOWN if given is None else MARKER]
+        # A function may give back what a fixture gave it, or a marker.
+        self._untyped = call if self._stops or self._markers is not None else None
         match call:
             case libcst.Call(
                 func=libcst.Attribute(attr=libcst.Name(value=method)),

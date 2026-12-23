@@ -79,6 +79,8 @@ def with_pure_dependencies(analysis: Analysis, config: Config) -> tuple[Analysis
     kept = analysis.to_async | facts.kept.keys() | facts.in_task.keys() | analysis.excluded
     kept |= analysis.pinned.keys() | analysis.sync_only.keys()
     kept |= {name.replace(":", ".") for name in config.entry_points}
+    # A test that takes a function out of its ``Depends(...)`` does not name it.
+    kept |= {edge.callee for edge in facts.graph.edges} | {one.function for one in facts.fixtures.passed_on}
     found = [
         symbols.functions[name]
         for name, why in reasons.items()
