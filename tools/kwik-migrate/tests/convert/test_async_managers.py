@@ -221,6 +221,10 @@ def test_an_object_with_a_session_of_a_factory_of_1_x(tmp_path: Path) -> None:
             f"def make() -> Unit:\n    return Unit()\ndef f():\n    with make() as it:\n        {USE}\n",
             f"async def f():\n    async with make() as it:\n        await {USE}\n",
         ),
+        (
+            f"def make():\n    return Unit()\ndef f():\n    with make() as it:\n        {USE}\n",
+            f"async def f():\n    async with make() as it:\n        await {USE}\n",
+        ),
         # What a function gives, in a variable.
         (
             "def f():\n    held = scope()\n    with held as s:\n        s.commit()\n",
@@ -299,10 +303,6 @@ WAYS = {
         "from fastapi import APIRouter, Depends\nrouter = APIRouter()\ndef make():\n    return scope\n"
         "@router.get('/')\ndef f(held=Depends(make)):\n    with held() as s:\n        s.commit()\n"
     ),
-    "an object": (
-        "class Unit:\n    async def __aenter__(self): ...\n    async def __aexit__(self, *_): ...\n"
-        "def make():\n    return Unit()\ndef f():\n    with make() as s:\n        print(s)\n"
-    ),
     "a function of a class": (
         "class A:\n    @asynccontextmanager\n    async def open(self):\n        yield 1\n"
         "    def make(self):\n        return self.open()\n"
@@ -331,7 +331,7 @@ def test_a_context_manager_that_comes_another_way(tmp_path: Path, way: str) -> N
     source, holder = WAYS[way], "app.m.A.f" if "class A:" in WAYS[way] else "app.m.f"
     result = convert_(tmp_path / "first", "session", source)
     [entry] = [entry for entry in result.entries if entry.code == "CV022"]
-    manager = {"an object": "app.m.Unit.__aenter__", "a function of a class": "app.m.A.open"}.get(way, "app.db.scope")
+    manager = "app.m.A.open" if way == "a function of a class" else "app.db.scope"
     assert (entry.code, entry.severity, entry.fix) == (
         "CV022",
         "edit",

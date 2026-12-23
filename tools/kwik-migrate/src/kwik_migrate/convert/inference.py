@@ -1703,14 +1703,15 @@ class Inference:
         found = self._entered_result(context, scope, is_async=is_async) if isinstance(context, libcst.Call) else None
         if found is None:
             found = self._type(context, scope)
-            if found and found in self._raw_classes and (is_async or self.async_entry(found) is not None):
-                return self._given_by_object(found)
+            is_own = found in self._raw_classes and (is_async or self.async_entry(found) is not None)
+            if is_own and (given := self._given_by_object(found)) is not None:
+                return given
             # These give themselves; what an object of another library gives is not known.
             if found and not any(self.is_subclass(found, one) for one in ENTERED_AS_ITSELF):
-                enter = self._method(found, ENTER)
+                enter = self._method(found, ENTER_ASYNC if is_async else ENTER)
                 if not enter or enter not in self._raw_functions:
                     return enter if enter == NOTHING else None
-                given = self._declared_result(enter, frozenset())
+                given = self._declared_result(enter, frozenset(), is_async=is_async)
                 return found if given in SELF_TYPES else given
         return names.ASYNC_SESSION if is_async and found == names.SESSION else found
 

@@ -108,14 +108,15 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    For a context manager that you made async, step 5 writes `async with` where the `with` has
 
    - a call of a function with `@asynccontextmanager`,
-   - an object of a class with `__aenter__` and without `__enter__`, or
+   - an object of a class with `__aenter__` and without `__enter__`, also one that a helper or an attribute gives, or
    - a variable that only ever gets one of these,
 
-   and lists the code that cannot await. A `with` that gets such an object another way, as from a helper, an attribute,
-   a parameter or one of two values (`a() if x else b()`), has a `CV022` in the report of step 5 where that step does
-   not change it. No report lists some others, such as a `with` on an object of a class with a base from another package,
-   or on what the state of the application gives (`request.app.state.scope()`). So search the project for the name of
-   each context manager that you made async, and write `async with` wherever a plain `with` still enters it.
+   and lists the code that cannot await. A `with` that gets such an object another way, as from a parameter, one of two
+   values (`a() if x else b()`), or a helper that returns what a function with `@asynccontextmanager` gives, has a
+   `CV022` in the report of step 5 where that step does not change it. No report lists some others, such as a `with` on
+   an object of a class with a base from another package, or on what the state of the application gives
+   (`request.app.state.scope()`). So search the project for the name of each context manager that you made async, and
+   write `async with` wherever a plain `with` still enters it.
 
 5. **Convert again,** into other files, since the first report is still needed.
 

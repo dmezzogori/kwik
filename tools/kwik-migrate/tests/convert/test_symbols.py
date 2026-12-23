@@ -876,9 +876,10 @@ def test_what_a_function_without_an_annotation_gives(tmp_path: Path, value: str,
         ("with Below() as found: ...", "app.m.Below"),
         ("with Holds(store) as found: ...", "app.m.Store"),
         ("async with Later() as found: ...", "app.m.Later"),
+        ("async with OwnSession(1) as found: ...", "app.m.OwnSession"),
         ("async with KwikClient(1) as found: ...", "kwik.testing.KwikClient"),
-        ("with lent_later(store) as found: ...", None),
-        ("with Later() as found: ...", None),
+        ("with lent_later(store) as found: ...", "app.m.Store"),  # it becomes ``async with``
+        ("with Later() as found: ...", "app.m.Later"),
         ("with Gives() as found: ...", None),
         ("with Hook() as found: ...", None),
         ("with store as found: ...", None),
@@ -888,15 +889,15 @@ def test_what_a_context_manager_without_an_annotation_gives(tmp_path: Path, ente
     """It is what the function yields, or what the method of the object returns, which may be the object itself."""
     source = (
         "from contextlib import asynccontextmanager, contextmanager\nfrom typing import Self\n"
-        "from kwik.testing import KwikClient\nfrom vendor import Hook, make\n"
-        "class Store: ...\n@contextmanager\ndef lent(store: Store): yield store\n"
+        "from kwik.testing import KwikClient\nfrom sqlalchemy.ext.asyncio import AsyncSession\n"
+        "from vendor import Hook, make\nclass Store: ...\n@contextmanager\ndef lent(store: Store): yield store\n"
         "@asynccontextmanager\nasync def lent_later(store: Store): yield store\n"
         "class Itself:\n    def __enter__(self): return self\n"
         "class Declared:\n    def __enter__(self) -> Self: ...\nclass Below(Itself): ...\n"
         "class Holds:\n    def __init__(self, store: Store): self.store = store\n"
         "    def __enter__(self): return self.store\n"
         "class Later:\n    async def __aenter__(self): return self\n"
-        "class Gives:\n    def __enter__(self): return make()\n"
+        "class Gives:\n    def __enter__(self): return make()\nclass OwnSession(AsyncSession): ...\n"
         f"async def f(store: Store):\n    {entered}\n    found\n"
     )
     assert local(project(tmp_path, {"src/app/m.py": source}), "app.m.f", "found") == expected
