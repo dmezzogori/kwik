@@ -6,7 +6,7 @@ What counts as one, and what is not seen, is in the docstring of ``report_calls`
 
 from __future__ import annotations
 
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -462,20 +462,28 @@ class UnresolvedCalls:
         texts = (arg.value for call in calls for arg in call.args if isinstance(arg.value, libcst.SimpleString))
         return found | {str(text.evaluated_value).rpartition(".")[2] for text in texts}
 
-    def _is_result(self, node: libcst.BaseExpression, site: Site[libcst.Call]) -> bool:
+    def _is_result(self, node: libcst.BaseExpression, site: Site[libcst.Call], *, is_in_helper: bool = False) -> bool:
         """
-        Tell whether an expression is what a session gives for a statement, or a part of that.
+        Tell whether an expression is what a session gives for a statement, or a part of that, also through a function.
 
         The call of the session is awaited, now or once converted, or it has an entry: what comes after it has none.
         """
         value = value_behind(node, site.scope, self._symbols)
         value = value.expression if isinstance(value, libcst.Await) else value
+        if isinstance(value, libcst.Call) and isinstance(value.func, libcst.Name) and not is_in_helper:
+            helpers = [raw for raw in self._symbols.definitions_behind(value.func, site.scope) if not raw.is_generator]
+            given = [
+                (one, replace(site, module=raw.scope.module, scope=raw.scope))
+                for raw in helpers
+                for one in raw.returned
+            ]
+            return bool(given) and all(self._is_result(one, at, is_in_helper=True) for one, at in given)
         if not isinstance(value, libcst.Call) or not isinstance(value.func, libcst.Attribute):
             return False
         place = CallSite(site.module, *astuple(self._symbols.span_of(site.module, value)))
         is_told = value in self._code.awaited or place in self._explained
         if not is_told or value.func.attr.value not in RUN_STATEMENTS:
-            return self._is_result(value.func.value, site)
+            return self._is_result(value.func.value, site, is_in_helper=is_in_helper)
         return not any(thing.kind == "function" for thing in self.reader.read(value.func, site.scope))
 
     def _is_variable(self, node: libcst.BaseExpression, scope: Scope) -> bool:

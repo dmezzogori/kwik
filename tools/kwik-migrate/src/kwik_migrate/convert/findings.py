@@ -192,11 +192,14 @@ AWAIT_ATTRIBUTE = "await what is called from there, or put a function that stays
 AWAIT_TABLE = "await what is called from the table"
 AWAIT_CALL = {"called": "await the call in {}", "threaded": "await the call in the place of the thread in {}"}
 AROUND_CALL = ", make the function around it `async def`, and await what calls that"
+IN_TESTS_TOO = ", and before what a test puts there"
 EVERY_FUNCTION = (
     ". Every function of the table has to be a coroutine: add those that use a session to `async_roots`, and write "
-    "`async def` before the others"
+    f"`async def` before the others{IN_TESTS_TOO}"
 )
-EVERY_OTHER = ". Every function of the table has to be a coroutine: write `async def` before those that are none"
+EVERY_OTHER = (
+    f". Every function of the table has to be a coroutine: write `async def` before those that are none{IN_TESTS_TOO}"
+)
 """One that awaits nothing is converted by no setting, and awaiting what it gives would raise."""
 AWAIT_LOST = "leave it if it is awaited or run from there, and await the call if its result is needed"
 MAY_BE_GIVEN = "`{}` gives an async session to what may be this function, or may call it, in line {}{}"
@@ -213,7 +216,8 @@ TAKEN_ELSEWHERE = {
 }
 """What is said after it of the first place that is not right, or not in sight."""
 AWAIT_THERE = "await what is called from there"
-AWAIT_REGISTERED = f"{AWAIT_THERE}, and add what the decorator is written on to `async_roots`"
+OTHERS_TOO = "; whatever else is put there has to be a coroutine function then, in tests as well"
+AWAIT_REGISTERED = f"{AWAIT_THERE}, and add what the decorator is written on to `async_roots`{OTHERS_TOO}"
 BY_NAME = "`{0}` may find {1} by a name that is made when it runs: what calls {1} from there must await {1}"
 AWAIT_BY_NAME = (
     f"{AWAIT_THERE}, in an `async def` that its callers await; add those that use a session to "
@@ -552,7 +556,7 @@ class Findings:
         elsewhere = items[0].reason.removeprefix(REGISTERED.format(items[0].holder, "it"))
         message = f"{become}, and {REGISTERED.format(items[0].holder, them)}{elsewhere}"
         code = max(item.code or "" for item in items)  # it is an edit when a call in sight drops one of them
-        fix = AWAIT_THERE if self._are_set(items) else AWAIT_REGISTERED
+        fix = f"{AWAIT_THERE}{OTHERS_TOO}" if self._are_set(items) else AWAIT_REGISTERED
         return self._entry(code, items[0].site.module, items[0].site.line, message, fix)
 
     def _table(self, table: CallSite, items: Sequence[Blocked]) -> Entry:

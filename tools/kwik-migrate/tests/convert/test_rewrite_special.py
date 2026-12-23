@@ -1342,7 +1342,7 @@ MAKES = "from kwik.database import create_engine, create_session\nfrom app.m imp
         ("print(session)", []),
     ],
 )
-@pytest.mark.parametrize("place", ["script", "test"])
+@pytest.mark.parametrize("place", ["script", "main", "test"])
 def test_the_class_of_an_object_that_a_dependency_gives_and_sync_code_too(
     tmp_path: Path, place: str, call: str, asked: list[str]
 ) -> None:
@@ -1350,7 +1350,12 @@ def test_the_class_of_an_object_that_a_dependency_gives_and_sync_code_too(
     script = f"{MAKES}def main():\n    session = create_session(create_engine('x'))\n    {call}\n"
     test = f"{MAKES}def test_a(sync_session):\n    session = sync_session\n    {call}\n"
     files = {"src/app/m.py": ALIAS, "pyproject.toml": '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n'}
-    files |= {"src/app/kept.py": script} if place == "script" else {"tests/test_m.py": test}
+    main = f'{script}if __name__ == "__main__":\n    main()\n'  # no setting has it, and it stays sync as well
+    files |= {
+        "script": {"src/app/kept.py": script},
+        "main": {"src/app/other.py": main},
+        "test": {"tests/test_m.py": test},
+    }[place]
     found = convert_files(tmp_path, files)
     entries = [entry.message for entry in found.entries if entry.code == "CV033"]
     assert entries == [ASKS.format(name, "Session", "AsyncSession") for name in asked]

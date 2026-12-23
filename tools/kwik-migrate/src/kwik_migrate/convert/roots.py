@@ -228,9 +228,14 @@ def find_roots(symbols: SymbolIndex, config: Config, manifest: Manifest) -> Root
 
 
 def is_lost_in_unittest(info: FunctionInfo, symbols: SymbolIndex) -> bool:
-    """Tell whether a function is a coroutine that ``unittest`` runs as a test, and does not await."""
+    """
+    Tell whether a function is a coroutine that ``unittest`` runs as a test, and does not await.
+
+    That is not known of a class of another library, which may await its tests, as ``aiounittest`` does.
+    """
     is_test = info.is_async and info.node.name.value.startswith("test") and _is_run_by_unittest(info, symbols)
-    return is_test and not is_of_unittest(info.class_name or "", symbols, base=AWAITING)
+    bases = _bases_of_unittest(info.class_name or "", symbols) if is_test else []
+    return is_test and all(one.startswith("unittest.") and not one.endswith(AWAITING) for one in bases)
 
 
 def _is_run_by_unittest(info: FunctionInfo, symbols: SymbolIndex) -> bool:
@@ -245,11 +250,13 @@ def is_of_unittest(cls: str, symbols: SymbolIndex, *, base: str = UNITTEST) -> b
 
     ``base`` is how the name of the class of ``unittest`` ends: that of any, or of the one that awaits its tests.
     """
-    return any(
-        one not in symbols.classes and one.endswith(base)
-        for name in (cls, *symbols.subclasses(cls))
-        for one in symbols.order_behind(name)
-    )
+    return any(one.endswith(base) for one in _bases_of_unittest(cls, symbols))
+
+
+def _bases_of_unittest(cls: str, symbols: SymbolIndex) -> list[str]:
+    """Return the classes outside the project with such a name that a class, or one that derives from it, has."""
+    order = (one for name in (cls, *symbols.subclasses(cls)) for one in symbols.order_behind(name))
+    return [one for one in order if one not in symbols.classes and one.endswith(UNITTEST)]
 
 
 def _is_run_from_outside(info: FunctionInfo, symbols: SymbolIndex, bases: _Bases) -> bool:

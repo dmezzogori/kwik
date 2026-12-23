@@ -184,6 +184,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.kept_objects import KeptValue
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.origins import Given
+    from kwik_migrate.convert.raised import Raised
     from kwik_migrate.convert.references import Kept
     from kwik_migrate.convert.roots import Roots
     from kwik_migrate.convert.scopes import RawFunction, Scope
@@ -655,6 +656,8 @@ class _Outcome:
         """The calls that are awaited, entered or run, or have a finding, before it is asked what tables keep."""
         self.passed_factories: frozenset[CallSite] = frozenset()
         self.of_kept: set[libcst.CSTNode] = set()
+        self.raised: set[libcst.BaseExpression] = set()
+        """The names that put a function in a table from which a test gives it to ``pytest.raises``."""
         self.called_there: set[tuple[str, str]] = set()
         """The parameters, each with its function, that get a function which has a finding where it is given."""
         self.in_wrappers: set[tuple[str, str]] = set()
@@ -2828,7 +2831,8 @@ class _Outcome:
                 )
                 self._record(blocked, ("read", place))
         for site, node, calls in plain_lambdas(facts, self._is_plain):
-            found = [one for one in calls if one.node in awaited and one.caller not in asking]
+            knowing = asking | {one.caller for one in calls if one.node not in awaited}
+            found = [one for one in calls if one.caller not in knowing]
             if found:
                 first, caller = min((_at(facts, one), one.caller) for one in found)
                 place = CallSite(site.module, *astuple(facts.symbols.span_of(site.module, node)))
@@ -2990,7 +2994,8 @@ class _Outcome:
             return False
         kept = self._kept(reference)
         is_compared = kept.node is None and self.facts.references.tables.is_compared(reference.node)
-        if kept.handling == "awaited" or (kept.handling == "alone" and (is_compared or self._is_hidden(reference))):
+        is_told = is_compared or reference.node in self.raised or self._is_hidden(reference)
+        if kept.handling == "awaited" or (kept.handling == "alone" and is_told):
             return False
         site = CallSite(reference.module, *astuple(self.facts.symbols.span_of(reference.module, table)))
         code, reason = self._why_kept(kept, findings.KEPT_IN_TABLE, is_new=self._is_new(reference))
@@ -3252,6 +3257,7 @@ class _Outcome:
         for raised in find_raised(self.facts.graph.code, self.facts.symbols):
             code, function = raised.site, raised.function
             calls = [one for one in self.facts.graph.code.calls if function in one.within]
+            calls = [one for one in calls if not self.fates.is_used(one.node, code.module, code.caller)]
             named = [(_at(self.facts, one), one.node.func, one.scope) for one in calls]
             if not isinstance(function, libcst.Lambda):
                 span = self.facts.symbols.span_of(code.module, function)
@@ -3264,8 +3270,18 @@ class _Outcome:
             else:
                 fix = f"{findings.fix_test(code.caller, self.facts.symbols)}; and {fix}"
             for site, expression, scope in named:
-                for target in self._coroutines_behind(expression, scope):
+                for target in self._coroutines_behind(expression, scope) or self._raised_from_table(raised):
                     self._record(Blocked(site, target, code.caller, found, reason, fix=fix), key)
+
+    def _raised_from_table(self, raised: Raised) -> list[str]:
+        """Return the coroutine functions that a test takes from a table for such a call, as from ``parametrize``."""
+        if not isinstance(raised.function, libcst.Name | libcst.Subscript):
+            return []
+        tables = self.facts.references.tables
+        references = [one for one in self.facts.graph.references if self._is_coroutine(one.function)]
+        given = [one for one in references if any(raised.site.node is call for call, _ in tables.given_to(one.node))]
+        self.raised |= {one.node for one in given}
+        return [one.function for one in given]
 
     def _coroutines_behind(self, expression: libcst.BaseExpression, scope: Scope) -> list[str]:
         """Return the coroutine functions that an expression in a test may be."""

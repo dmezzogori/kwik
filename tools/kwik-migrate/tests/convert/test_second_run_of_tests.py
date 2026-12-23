@@ -29,6 +29,7 @@ SCOPE = (
 SCOPES = "from contextlib import asynccontextmanager, contextmanager\n"
 AWAIT_IN_IT = "`await` the call in it"
 BOOK = "`app.services.add_book`"
+PING = "import asyncio\nasync def ping():\n    raise KeyError\n"
 RAISED = "`app.services.add_book` becomes a coroutine, and in `tests.test_m.test_a` `pytest.raises`"
 REPLACES = "def test_a(monkeypatch):\n    monkeypatch.setattr(services, 'add_book', {})  # CV051e CV051e -\n"
 
@@ -454,6 +455,28 @@ RESULTS = (
 )
 
 
+HELPER = (
+    "from sqlalchemy import select\ndef rows_of(session):\n    return session.scalars(select(1))  # CV022e CV022e\n"
+    "def of_unknown(session):\n    return made(session)\n"
+    "def test_a(session):\n    assert rows_of(session).all() == []\n"
+    "    assert of_unknown(session).all() == []  # CV010r CV010r\n"
+)
+
+
+def test_the_result_of_a_statement_that_a_helper_runs(tmp_path: Path) -> None:
+    """The helper has the entry, and the ``all`` of what it gives is no coroutine."""
+    repo = (
+        "from fastapi import APIRouter\nfrom sqlalchemy import select\nfrom sqlalchemy.orm import Session\n"
+        "router = APIRouter()\nclass Repository:\n    def __init__(self, session: Session):\n"
+        "        self.session = session\n    def all(self):\n        return self.session.scalars(select(1)).all()\n"
+        "@router.get('/')\ndef route(session: Session):\n    return Repository(session).all()\n"
+    )
+    write_files(tmp_path, OTHERS | {"src/app/repo.py": repo, CONFTEST: PLUGIN, TEST_FILE: HELPER})
+    for number in range(2):
+        _, entries = run(tmp_path)
+        assert [one for one in entries if one[0] in {"repo", "test_m"}] == said(tmp_path, number)
+
+
 def test_the_result_of_a_statement_next_to_a_repository(tmp_path: Path) -> None:
     """The ``all`` of what a session gives is no coroutine, although a class of the project has one of that name."""
     repo = (
@@ -525,6 +548,43 @@ def export(kind, context):
         ("def test_a():\n    pytest.raises(KeyError, int, 'x')\n    pytest.raises(KeyError)\n", None),
         ("def test_a():\n    pytest.raises(KeyError, lambda: {}['a'])\n", None),
         ("def own():\n    raise KeyError\ndef test_a():\n    pytest.raises(KeyError, own)\n", None),
+        # The lambda runs the coroutine itself.
+        (f"{PING}def test_a():\n    pytest.raises(KeyError, lambda: asyncio.run(ping()))\n", None),
+        (
+            (
+                f"{PING}def test_a():\n    loop = asyncio.new_event_loop()\n"
+                "    pytest.raises(KeyError, lambda: loop.run_until_complete(ping()))\n"
+            ),
+            None,
+        ),
+        (
+            (
+                f"{PING}import unittest\nclass TestA(unittest.TestCase):\n    def test_a(self):\n"
+                "        self.assertRaises(KeyError, lambda: asyncio.run(ping()))\n"
+            ),
+            None,
+        ),
+        (
+            f"{PING}def test_a():\n    pytest.raises(KeyError, lambda: ping())\n",
+            (
+                (
+                    "`tests.test_m.ping` is a coroutine, and in `tests.test_m.test_a` `pytest.raises` calls it without "
+                    "awaiting it"
+                ),
+                "write `with pytest.raises(KeyError):` and `await` the call in it, in an `async def` test",
+            ),
+        ),
+        # A test that gets the function from ``parametrize``.
+        (
+            (
+                "@pytest.mark.parametrize('function', [services.add_book, int])\n"
+                "def test_a(function, admin_context):\n    pytest.raises(KeyError, function, admin_context)\n"
+            ),
+            (
+                f"{RAISED} calls it without awaiting it",
+                "write `with pytest.raises(KeyError):` and `await` the call in it, in an `async def` test",
+            ),
+        ),
     ],
 )
 def test_what_to_write_for_a_function_that_is_expected_to_raise(
@@ -587,6 +647,98 @@ def test_what_to_do_about_a_test_of_unittest(
     result, _ = run(tmp_path)
     found = [(one.message, one.fix) for one in result.entries if one.path.name == "test_m.py"]
     assert found == ([] if expected is None else [expected])
+
+
+@pytest.mark.parametrize(
+    ("base", "count"),
+    [
+        ("aiounittest.AsyncTestCase", 0),
+        ("django.test.TestCase", 0),
+        ("unittest.TestCase", 1),
+        ("unittest.case.TestCase", 1),
+    ],
+)
+def test_a_coroutine_in_a_class_of_tests(tmp_path: Path, base: str, count: int) -> None:
+    """Only of ``unittest`` itself it is known that it awaits no test: a library may have a class that does."""
+    module = base.rpartition(".")[0]
+    source = f"import {module}\nclass Base({base}): ...\nclass TestA(Base):\n    async def test_a(self): ...\n"
+    write_files(tmp_path, OTHERS | {CONFTEST: PLUGIN, TEST_FILE: source})
+    result, _ = run(tmp_path)
+    assert [one.code for one in result.entries if one.path.name == "test_m.py"] == ["CV054"] * count
+
+
+def test_a_plain_function_for_what_awaits_it_only_at_times(tmp_path: Path) -> None:
+    """It is right where the wrapper calls it without ``await``, also when it is a lambda."""
+    both = "async def both(function, wait):\n    if wait:\n        return await function()\n    return function()\n"
+    test = (
+        "from app.running import both\ndef one():\n    return 1\nasync def test_a():\n"
+        "    assert await both(lambda: 1, False)\n    assert await both(one, False)\n"
+    )
+    files = {"src/app/running.py": both, CONFTEST: PLUGIN, TEST_FILE: test}
+    write_files(tmp_path, OTHERS | files)
+    result, _ = run(tmp_path)
+    assert [one for one in result.entries if one.path.name == "test_m.py"] == []
+
+
+@pytest.mark.parametrize("table", ["{'titles': catalogue.titles}", "{'titles': titles}", "[catalogue.titles]"])
+def test_a_plain_function_that_a_test_puts_into_a_table(tmp_path: Path, table: str) -> None:
+    """The application awaits what is in the table, however that names its functions."""
+    running = (
+        f"from app import catalogue\nfrom app.catalogue import titles\nTABLE = {table}\n"
+        "async def export(kind, context):\n    return await TABLE[kind](context)\n"
+    )
+    catalogue = "async def titles(context):\n    return await context.session.scalar(1)\n"
+    test = (
+        "from app import running\ndef plain(context):\n    return 1\nasync def later(context):\n    return 1\n"
+        "def test_a(monkeypatch):\n    monkeypatch.setitem(running.TABLE, 'a', lambda context: 1)\n"
+        "    monkeypatch.setitem(running.TABLE, 'b', plain)\n    monkeypatch.setitem(running.TABLE, 'c', later)\n"
+    )
+    files = {"src/app/running.py": running, "src/app/catalogue.py": catalogue, TEST_FILE: test}
+    write_files(tmp_path, OTHERS | files | {CONFTEST: PLUGIN})
+    result, _ = run(tmp_path)
+    found = [(one.code, one.line, one.fix) for one in result.entries if one.path.name == "test_m.py"]
+    assert found == [("CV022", line, findings.GIVE_ASYNC_TOO) for line in (7, 8)]
+
+
+HANDLING = (
+    "from fastapi import APIRouter\nfrom sqlalchemy.orm import Session\nrouter = APIRouter()\nHANDLERS = {}\n"
+    "def handler(name):\n    def add(function):\n        HANDLERS.setdefault(name, []).append(function)\n"
+    "        return function\n    return add\n"
+    "def fire(name, *args):\n    for handle in HANDLERS.get(name, []):\n        handle(*args)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("registered", "roots", "text"),
+    [
+        (
+            (
+                "@handler('own')\ndef on_own(session: Session):\n    session.flush()\n"
+                "@router.get('/')\ndef route(session: Session):\n    fire('own', session)\n"
+            ),
+            [],
+            "make what else is called there `async def`, in tests as well; or give it",
+        ),
+        (
+            "@handler('own')\ndef on_own(context):\n    crud_books.get(entity_id=1, context=context)\n",
+            [],
+            "; whatever else is put there has to be a coroutine function then, in tests as well",
+        ),
+        (
+            "@handler('own')\ndef on_own(context):\n    crud_books.get(entity_id=1, context=context)\n",
+            ["app.handling.on_own"],
+            "await what is called from there; whatever else is put there has to be a coroutine function then, in tests",
+        ),
+    ],
+)
+def test_what_else_is_in_a_registry(tmp_path: Path, registered: str, roots: list[str], text: str) -> None:
+    """A test may put something there as well: once the application awaits it, that has to be a coroutine function."""
+    source = f"{HANDLING}from app.crud import crud_books\n{registered}"
+    settings = f"[tool.kwik-migrate]\nasync_roots = {roots}\n"
+    write_files(tmp_path, OTHERS | {"src/app/handling.py": source, "pyproject.toml": settings, CONFTEST: PLUGIN})
+    result, _ = run(tmp_path)
+    [fix] = [one.fix or "" for one in result.entries if one.path.name == "handling.py"]
+    assert text in fix
 
 
 def test_what_tests_call_of_the_application_once_somebody_has_corrected_it(tmp_path: Path) -> None:

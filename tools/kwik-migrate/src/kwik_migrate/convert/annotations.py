@@ -233,10 +233,16 @@ class Annotations:
         """The functions that a call gives a sync session, engine or connection, and those that they give it to."""
         facts, symbols = self._facts, self._facts.symbols
         found = {edge.callee for edge in facts.edges if edge.node in facts.uses.sync_calls}
+        calls = [edge for edge in facts.edges if isinstance(edge.node, libcst.Call)]
+        for edge in calls:
+            # What a script makes stays a sync one when nothing rewrites the factory there.
+            scope, value = symbols.scope_named(edge.caller, edge.module), symbols.origins.value
+            made = [facts.uses.sites_of(value(arg.value, scope)) for arg in edge.node.args]
+            if edge.caller not in self._running and any(one and one.isdisjoint(self._rewritten) for one in made):
+                found.add(edge.callee)
         passing = [
             edge
-            for edge in facts.edges
-            if isinstance(edge.node, libcst.Call)
+            for edge in calls
             for scope in (symbols.scope_named(edge.caller, edge.module),)
             for arg in edge.node.args
             if self._is_given(arg.value, scope) and symbols.origins.value(arg.value, scope).state == State.ASYNC

@@ -268,7 +268,7 @@ NONE = "def none(kind):\n    return 0\n"
 TABLE = "TABLE = {'none': none, 'user': per_user}\n"
 EVERY = (
     ". Every function of the table has to be a coroutine: add those that use a session to `async_roots`, and write "
-    "`async def` before the others"
+    "`async def` before the others, and before what a test puts there"
 )
 
 

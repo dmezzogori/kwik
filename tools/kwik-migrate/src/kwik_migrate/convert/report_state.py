@@ -78,7 +78,7 @@ ADD_ROOT = "add it to `async_roots` when async code runs it"
 ONLY_TASKS = "only tasks of Celery that stay sync lead to it"
 AWAIT_THERE = (
     "add it to `async_roots`, await it there, with whatever then calls that code, and make what else is called there "
-    f"`async def`; or {OWN_SESSION.partition(':')[0]}"
+    f"`async def`, in tests as well; or {OWN_SESSION.partition(':')[0]}"
 )
 """What to do about a function that may be given an async session: its entry has to be read, and is no question."""
 SPLIT_THERE = "write an `async def` version of it for that call, and await it there, and keep this one for `{}`"
