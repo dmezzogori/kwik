@@ -897,6 +897,11 @@ def _with_values(
 # -- the conversion --------------------------------------------------------------------------------------------
 
 
+def _outer(name: str) -> str:
+    """Return the name of the function around another one."""
+    return name.rpartition(".<locals>.")[0]
+
+
 def is_of_session(call: libcst.Call) -> bool:
     """Tell whether a call uses the session of a wrapper."""
     return isinstance(call.func, libcst.Attribute) and call.func.attr.value == "execute"
@@ -930,7 +935,9 @@ class ToRun(Hook):
         self.neutral -= {item.site for item in analysis.blocked if item.site in self.left and item.cause is None}
         # What is around a function that has to be split is no matter before that is done.
         graph = analysis.facts.graph
-        around_split = {name for one in analysis.split_needed for name in graph.wrappers.get(one, ())} - wrong
+        around_split = {name for one in analysis.split_needed for name in graph.wrappers.get(one, ())}
+        # A decorator that chooses between two has another one in the original project.
+        around_split = {name for name in around_split if _outer(name) not in map(_outer, wrong)}
         self.neutral |= {
             context.at(site.node)
             for site in graph.code.calls
