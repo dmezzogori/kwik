@@ -1890,8 +1890,7 @@ def test_the_fixtures_of_kwik_that_await(tmp_path: Path) -> None:
 
 def test_what_the_fixtures_of_kwik_request() -> None:
     """The table here says what their code does, for those that kwik has."""
-    sources = Path(__file__).resolve().parents[4] / "src/kwik"
-    testing = sources / "_next/testing" if (sources / "_next/testing").is_dir() else sources / "testing"
+    testing = Path(__file__).resolve().parents[4] / "src/kwik/testing"
     known = Manifest.load().fixtures.keys()
     found = {}
     for path in sorted(testing.rglob("*.py")):

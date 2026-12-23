@@ -3,8 +3,8 @@
 #
 #     scripts/kwik_self_convert.sh [--keep DIR]
 #
-# It needs Docker, for the PostgreSQL of the tests. The 2.0 code is that of this repository; KWIK_2_0=DIR takes another
-# checkout. Before the swap that is the tree that `swap_next.py --into` makes, after it the files as they are.
+# It needs Docker, for the PostgreSQL of the tests. The 2.0 code is that of this repository, with what is not committed;
+# KWIK_2_0=DIR takes another checkout.
 #
 # There are two conversions, each after `prepare query`. The tests alone are converted as those of an application, which
 # has kwik as a library, and these are run. The whole of kwik is converted beside them, for its CRUD modules and its
@@ -22,7 +22,7 @@ set -euo pipefail
 VERSION=v1.18.0
 LIMIT=900 # seconds for one test file; most take less than 30
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
-NEXT=$(cd "${KWIK_2_0:-$ROOT}" && pwd -P)
+KWIK=$(cd "${KWIK_2_0:-$ROOT}" && pwd -P)
 TESTS= # the process group of the tests, while they run
 
 fail() { # MESSAGE STATUS
@@ -53,7 +53,7 @@ case $#:${1:-} in
     KEEP=$2
     mkdir -p "$KEEP"
     WORK=$(cd "$KEEP" && pwd -P)
-    case $WORK/ in "$NEXT"/*) fail "$WORK is inside $NEXT, which is copied there" 2 ;; esac
+    case $WORK/ in "$KWIK"/*) fail "$WORK is inside $KWIK, which is copied there" 2 ;; esac
     [ -z "$(ls -A "$WORK")" ] || fail "$WORK is not empty" 2
     ;;
   *) fail "usage: scripts/kwik_self_convert.sh [--keep DIR]" 2 ;;
@@ -81,7 +81,7 @@ report() {
   uv run -q --project "$ROOT" python "$ROOT/scripts/self_convert_report.py" "$@"
 }
 
-copy_working_tree() { # FROM TO: the files that git knows or would add, as swap_next.py copies them
+copy_working_tree() { # FROM TO: the files that git knows or would add
   mkdir "$2"
   (cd "$1" && git ls-files -z --cached --others --exclude-standard | while IFS= read -r -d '' file; do
     [ ! -f "$file" ] || printf '%s\0' "$file"
@@ -93,11 +93,7 @@ git -C "$ROOT" archive "$VERSION" | tar -xf - -C "$WORK/kwik-1.18"
 cp -R "$WORK/kwik-1.18/tests" "$WORK/kwik-1.18/pyproject.toml" "$WORK/application/"
 touch "$WORK/application/src/app/__init__.py"
 
-if [ -f "$NEXT/scripts/swap_next.py" ]; then
-  (cd "$NEXT" && uv run -q python scripts/swap_next.py --into "$WORK/kwik-2.0") > "$WORK/swap.log"
-else
-  copy_working_tree "$NEXT" "$WORK/kwik-2.0"
-fi
+copy_working_tree "$KWIK" "$WORK/kwik-2.0"
 uv sync -q --frozen --all-groups --directory "$WORK/kwik-2.0"
 
 echo "== kwik $VERSION as the project"
