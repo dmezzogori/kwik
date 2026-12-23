@@ -234,12 +234,12 @@ class OutOfSight:
         for use in self._facts.with_sessions.get(function, ()):
             yield from (name for name in use.takes if function.startswith(f"{name}.{LOCALS}."))
         for reference in self._references.get(function, ()):
-            holder = self._symbols.functions.get(reference.holder)
-            if holder is not None and reference.call is not None:
-                raw = self._symbols.raw_functions[holder.scope]
+            scope = self._symbols.scope_named(reference.holder, reference.module, reference.span)
+            raw = self._symbols.raw_functions.get(scope)
+            if raw is not None and reference.call is not None:
                 is_returned = any(reference.call is one for one in raw.returned)
-                if is_returned and any(map(self._has_own_session(holder.scope), given_to(reference.call))):
-                    yield holder.name
+                if is_returned and any(map(self._has_own_session(scope), given_to(reference.call))):
+                    yield raw.name
 
     def _using_its_object(self, method: str) -> Iterator[str]:
         """Yield the methods that find another one of their object in a table, or by a name, and not by an edge."""

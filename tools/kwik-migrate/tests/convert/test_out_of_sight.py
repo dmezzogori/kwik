@@ -845,6 +845,17 @@ CALLS_HELD = "def total(session: Session):\n    return 1 + held(session)()\n"
             "held",
             "(session, total)",
         ),
+        # The first of two functions of that name.
+        (
+            (
+                f"{PUT}if made():\n    def held(session: Session):\n        return partial(put, session)\n"
+                f"else:\n    def held(session: Session):\n        return made\n{CALLS_HELD}"
+                f"{WITH_JOB}{GO.format('with_job(session, total)')}"
+            ),
+            "total",
+            "held",
+            "(session, total)",
+        ),
         (f"{RETURNING}{CALLS_HELD}T = {{'a': total}}\n{GO.format('T[made()](session)')}", "total", "held", "T[made()]"),
         (
             (
