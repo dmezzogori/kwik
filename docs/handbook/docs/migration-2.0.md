@@ -561,6 +561,10 @@ async def read_label(shelf_id: int, context: UserContext) -> str:
 
 - These calls block: HTTP clients such as `requests`, clients of file storages and mail servers, sync database engines,
   `time.sleep`, reading and writing large files, and long computations.
+- A thread does not take a long computation in Python out of the way. It holds the interpreter's lock and takes turns
+  with the event loop, so when several run at once, all other requests of the worker wait. In 1.x those ran in threads
+  too, and got a larger share. Give such work to a task queue or to another process: see
+  [Async endpoints](writing-endpoints.md#async). More workers help too.
 - The function must not use the session or its objects. Give it plain values.
 - The request keeps its database connection meanwhile, unless it commits before: see
   [What the size limits](database.md#pool-size).

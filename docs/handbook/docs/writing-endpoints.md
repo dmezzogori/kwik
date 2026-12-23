@@ -113,6 +113,8 @@ async def read_project_summary(project_id: int, context: UserContext) -> Respons
 
 Give the function plain values. The session and its objects belong to the event loop and must not be used in the thread. Kwik hashes and checks passwords this way.
 
+A thread helps with calls that wait, and with those that free Python's interpreter lock while they work, as bcrypt does. A long computation in Python holds the lock: its thread takes turns with the event loop, and when several run at once, every other request of the worker waits for its turn. Give such work to a task queue ([`AsyncRunner`](database.md#tasks-and-scripts) is for Celery tasks that use the database) or to another process: `await asyncio.get_running_loop().run_in_executor(processes, compute, values)`, where `processes` is one `ProcessPoolExecutor(mp_context=multiprocessing.get_context("spawn"))` of `concurrent.futures` for the whole application. More workers help too.
+
 A plain `def` endpoint still works for what needs no database: FastAPI runs it in a worker thread.
 
 

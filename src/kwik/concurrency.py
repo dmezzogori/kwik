@@ -26,6 +26,11 @@ async def run_blocking[**P, T](fn: Callable[P, T], /, *args: P.args, **kwargs: P
     go through this function. The caller's context variables are visible to ``fn``, an exception
     raised by ``fn`` is raised to the awaiting caller, and the loop keeps running meanwhile.
 
+    This is for calls that wait, as those of a sync HTTP client, or that free the interpreter's lock while they work, as
+    bcrypt does. A computation in Python holds the lock: its thread takes turns with the event loop, and several at once
+    make every other request of the process wait. Give such work to a task queue (`kwik.runner.AsyncRunner` is for its
+    tasks) or to a process (``loop.run_in_executor`` with a ``concurrent.futures.ProcessPoolExecutor``).
+
     The call runs on AnyIO's default thread limiter, shared with FastAPI's sync handlers and every
     other ``anyio.to_thread`` user in the process.
 
