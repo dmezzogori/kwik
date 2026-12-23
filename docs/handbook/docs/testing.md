@@ -128,6 +128,7 @@ Notes:
 - Supplying `admin_user` to `build(...)` is required when your scenario involves roles, permissions, or admin users.
 - The result gives you dictionaries for `users`, `roles`, and `permissions` by name.
 - The users come with their roles and the roles' permissions loaded, the roles with their permissions.
+- A role must have a new name; `admin` exists with `admin_user`, and admin users of the scenario get that role. A permission that exists is used.
 
 ## Factories: quick entities in tests
 

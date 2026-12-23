@@ -2636,7 +2636,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "prefix is kwik_ by default, and created_at has a time zone"
 
 [[symbol]]
 name = "kwik.models.base.Base"
@@ -2701,7 +2701,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Relationships raise instead of loading lazily; load them with loader options"
+note = "Relationships raise instead of loading lazily; load them with loader options. The name is unique"
 
 [[symbol]]
 name = "kwik.models.user.Role"
@@ -2714,7 +2714,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Relationships raise instead of loading lazily; load them with loader options"
+note = "Relationships raise instead of loading lazily; load them with loader options. The name is unique"
 
 [[symbol]]
 name = "kwik.models.user.RolePermission"
@@ -2727,7 +2727,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "The pair of role and permission is unique"
 
 [[symbol]]
 name = "kwik.models.user.User"
@@ -2753,7 +2753,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "The pair of user and role is unique"
 
 [[symbol]]
 name = "kwik.routers.ApiKeyRouter"

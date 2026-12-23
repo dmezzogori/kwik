@@ -270,7 +270,7 @@ Creates a `User` with configurable attributes. Arguments:
 
 Behavior:
 
-- With `admin=True` it creates a new role `admin` with all of Kwik's permissions and assigns it to the user
+- With `admin=True` it assigns the role `admin`, with all of Kwik's permissions, to the user: the one that `admin_user` has, or a new one when there is none
 - It assigns only roles that it creates itself, so any other name in `roles` raises `ValueError`; create the user with a `Scenario`, or call `crud_roles.assign_user`
 - The user comes with its roles and their permissions loaded
 
@@ -286,7 +286,7 @@ async def test_user_creation(user_factory):
 
 ### role_factory (function)
 
-Creates a `Role` and assigns optional permissions. Each name in `permissions` gets a new permission.
+Creates a `Role` and assigns optional permissions. A permission that exists is used, others are created. The name of the role must be a new one: names are unique, and `admin` exists with `admin_user`.
 
 - `name: str = "test_role"`
 - `is_active: bool = True`
@@ -303,7 +303,7 @@ async def test_role_factory(role_factory):
 
 ### permission_factory (function)
 
-Creates a `Permission` by name.
+Creates a `Permission` by name, which must be a new one.
 
 - `name: str = "test_permission"`
 

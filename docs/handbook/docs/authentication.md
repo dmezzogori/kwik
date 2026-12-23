@@ -316,7 +316,7 @@ Acting on oneself is always allowed. Assigning permissions to roles is not cover
 
 `kwik.routers.ApiKeyRouter` authenticates with an `X-API-Key` header instead of a bearer token, against the hashed keys in the table of `kwik.models.ApiKey`. An endpoint on it gets its context from `ApiKeyContext` and the user from `resolved_user`; `has_permission` works as on an `AuthenticatedRouter`. The key alone decides who makes the request: a bearer token sent with it is not looked at, and `current_user`, `current_token` and `UserContext` answer `401` there.
 
-Your application makes the key and adds the row, with the `user_id` and a `name`: `key_hash` is `hashlib.sha256(key.encode()).hexdigest()`, and `key_suffix` the last four characters of the key. The key itself is not stored.
+Your application makes the key and adds the row, with the `user_id` and a `name`: `key_hash` is `hashlib.sha256(key.encode()).hexdigest()`, and `key_suffix` the last four characters of the key. `prefix` is what your keys begin with, so that people recognise them; it is `kwik_` unless you give another one. The key itself is not stored.
 
 ## Outside FastAPI {#outside-fastapi}
 

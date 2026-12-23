@@ -6,7 +6,8 @@ title: Migrating to kwik 2.0
 
 kwik 2.0 is asynchronous: every public API that touches the database or the auth session store is a coroutine under
 its existing name, and the sessions kwik hands out are SQLAlchemy `AsyncSession` objects. An application changes its
-endpoints, dependencies, CRUD classes, tasks and tests. The tables of kwik and the routes that it ships stay the same.
+endpoints, dependencies, CRUD classes, tasks and tests. The routes that kwik ships stay the same, and
+[its tables](#tables) need one migration.
 
 Plan the work with these sections:
 
@@ -97,6 +98,59 @@ books = session.execute(select(Book).filter(Book.shelf_id == shelf.id)).scalars(
 Correct what the lists name, run the tests after each step, and commit. The two reports do not print a severity: the
 [table of codes][tool-codes] says what is an `edit`. `LZ001` stays in the list when you load a relationship in the
 queries and not in the model.
+
+**Duplicates.** In 2.0 the names of roles and of permissions are unique, and a user has a role only once, as a role has
+a permission. The [migration of the tables](#tables) fails where there are duplicates, which 1.18 could write when two
+requests came at the same time. This lists them:
+
+```sql
+SELECT 'permission' AS what, name, array_agg(id ORDER BY id) AS ids FROM permissions GROUP BY name HAVING count(*) > 1
+UNION ALL
+SELECT 'role', name, array_agg(id ORDER BY id) FROM roles GROUP BY name HAVING count(*) > 1
+UNION ALL
+SELECT 'user of a role', user_id || ', ' || role_id, array_agg(id ORDER BY id)
+FROM users_roles GROUP BY user_id, role_id HAVING count(*) > 1
+UNION ALL
+SELECT 'permission of a role', role_id || ', ' || permission_id, array_agg(id ORDER BY id)
+FROM roles_permissions GROUP BY role_id, permission_id HAVING count(*) > 1;
+```
+
+If there are any, run this in one transaction, or in a revision of Alembic with `op.execute("""...""")`. Nobody gains
+or loses a permission by it:
+
+```sql
+LOCK TABLE permissions, roles, roles_permissions, users_roles IN SHARE ROW EXCLUSIVE MODE;
+
+-- Permissions: the row with the lowest id stays, and the roles that had another one get it.
+UPDATE roles_permissions AS link SET permission_id = kept.id
+FROM permissions AS other JOIN (SELECT name, min(id) AS id FROM permissions GROUP BY name) AS kept USING (name)
+WHERE link.permission_id = other.id AND other.id <> kept.id;
+DELETE FROM permissions AS other USING permissions AS kept WHERE other.name = kept.name AND other.id > kept.id;
+DELETE FROM roles_permissions AS other USING roles_permissions AS kept
+WHERE (other.role_id, other.permission_id) = (kept.role_id, kept.permission_id) AND other.id > kept.id;
+
+-- Roles: of those with the same name, state and permissions the one with the lowest id stays, and gets their users.
+CREATE TEMPORARY TABLE merged_roles ON COMMIT DROP AS
+WITH described AS (
+    SELECT id, name, is_active, ARRAY(
+        SELECT permission_id FROM roles_permissions WHERE role_id = roles.id ORDER BY permission_id
+    ) AS permissions
+    FROM roles
+)
+SELECT other.id, min(kept.id) AS kept_id
+FROM described AS other JOIN described AS kept USING (name, is_active, permissions)
+GROUP BY other.id HAVING min(kept.id) < other.id;
+UPDATE users_roles AS link SET role_id = merged_roles.kept_id FROM merged_roles WHERE link.role_id = merged_roles.id;
+DELETE FROM users_roles AS other USING users_roles AS kept
+WHERE (other.user_id, other.role_id) = (kept.user_id, kept.role_id) AND other.id > kept.id;
+DELETE FROM roles_permissions AS link USING merged_roles WHERE link.role_id = merged_roles.id;
+DELETE FROM roles USING merged_roles WHERE roles.id = merged_roles.id;
+```
+
+Roles that the first query still lists have the same name, but not the same permissions or `is_active`: as one role they
+would give the users of one what only the other has. Give each a name of its own, or the same permissions, and run the
+second one again. If a table of your own refers to a role or a permission, move its rows first, as `users_roles` above:
+the `DELETE` fails otherwise.
 
 **A look ahead.** The conversion can be tried without changing a file, as often as you like:
 
@@ -490,6 +544,37 @@ warning at start if it is not. Behind a connection pooler it may not find out, a
 `creation_time` is in the time of the database and `last_modification_time` in UTC, and rows written by 1.x have both in
 the time of the database. Set the time zone to UTC, and convert the old values if you compare them.
 
+### The tables of kwik {#tables}
+
+Remove the [duplicates](#prepare) first. The migration can run while the application is still on 1.18. With 2.0
+installed `alembic revision --autogenerate` finds the same changes, but without the last argument, which reads the times
+that are stored as UTC:
+
+```python
+def upgrade() -> None:
+    for table in ("permissions", "roles"):
+        op.drop_index(f"ix_{table}_name", table_name=table)
+        op.create_index(f"ix_{table}_name", table, ["name"], unique=True)
+    op.create_unique_constraint("uq_users_roles_user_id_role_id", "users_roles", ["user_id", "role_id"])
+    op.create_unique_constraint(
+        "uq_roles_permissions_role_id_permission_id", "roles_permissions", ["role_id", "permission_id"]
+    )
+    op.alter_column(
+        "api_keys",
+        "created_at",
+        type_=sa.DateTime(timezone=True),
+        postgresql_using="created_at AT TIME ZONE 'UTC'",
+    )
+```
+
+Keep the names: by them kwik knows a duplicate from other errors. `create` and `update` of `crud_roles` and
+`crud_permissions` raise `DuplicatedEntityError` for a name that is taken, and the routes answer 409, also when two
+requests come at the same time. An assignment that exists already is no error, as before.
+
+`ApiKey.created_at` has a time zone now, as the other times of a key had, also in your responses. The default of
+`ApiKey.prefix` is `kwik_`; it was `tbk_`. A key that exists keeps what is stored and goes on working. If your keys begin
+with something else, say so where you make them: `ApiKey(..., prefix="tbk_")`.
+
 ### Auth session stores {#auth-stores}
 
 The five methods of a store and the optional `revoke_user` become `async def`. `Kwik` refuses a store with a method
@@ -756,6 +841,9 @@ async def test_read_shelf(client: KwikClient, shelf: Shelf, admin_user: User) ->
 - The methods of `IdentityAwareTestClient` that send a request, its `token_for`, `Scenario().build(...)`, and what
   `user_factory`, `role_factory` and `permission_factory` give you are awaited.
 - A mock of a function that is a coroutine now has to be an `AsyncMock`.
+- Names are [unique](#tables) in tests too. `role_factory`, `permission_factory` and `Scenario().with_role(...)` raise
+  `DuplicatedEntityError` for a name that exists, also for `admin`, the role of `admin_user`, which the admins of
+  `user_factory(admin=True)` and of a scenario share now. The `permissions` of a role may exist, and are used again.
 
 If you override a fixture of kwik, look up its row under [Fixtures](#fixtures). The report names each override (`CV081`,
 `CV082`). `engine` is an `AsyncEngine` now and no longer creates the tables: `kwik_schema` does. So an override of
@@ -971,6 +1059,8 @@ are worth a test each, one that expects the refusal.
 | `TypeError: ... object does not support the asynchronous context manager protocol` | `async with` on what is sync. In every test at once: your fixture `engine` gives a sync engine. | `with`. For the fixture, [override `kwik_schema`](#tests-client) instead. |
 | `MissingGreenlet: greenlet_spawn has not been called; can't call await_() here`, alone or inside a `StatementError` | An attribute is read that is not loaded: a relationship, a deferred column, or any column after a rollback. | [Load it](#relationships) with the query or with `await session.refresh(...)`. After a rollback, [refresh the object](#sessions). |
 | `InvalidRequestError: 'User.roles' is not available due to lazy='raise'` | A relationship with `lazy="raise"` is read and not loaded. | [Load it](#relationships) with the query or with `await session.refresh(user, ["roles"])`. |
+| `could not create unique index "ix_roles_name"` or another one, when the migration runs | The table has duplicates. | [Remove them](#prepare). |
+| `DuplicatedEntityError` from a factory, a scenario or `crud_roles.create` in a test | The name exists already, as `admin` does from `admin_user` on. | [Give another name](#tests-client). |
 | `ResponseValidationError` with `get_attribute_error` and the name of a field | The response model reads a relationship that is not loaded. | Name it in `select_options`, or in the options of the query. |
 | 400 with "Invalid request", and `ValidationError in GET ...` as a warning in the log | `model_validate` in your endpoint reads a relationship that is not loaded. Its error is a `ValueError`, which kwik answers with a 400. | Name it in `select_options`, or in the options of the query. |
 | `NotImplementedError: asynchronous events are not implemented at this time` | `event.listen` on an async session. | [`after_commit`](#after-commit), and not `sync_session`. |
@@ -1242,16 +1332,16 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.exceptions.users.PasswordTooLongError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. |
 | `kwik.exceptions.users.UserNotFoundError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.UserNotFoundError`. |
 | `kwik.logging.configure_logging` | function | unchanged |  |
-| `kwik.models.api_key.ApiKey` | class | unchanged | Bases: `kwik.models.base.Base`. Also importable as `kwik.models.ApiKey`. |
+| `kwik.models.api_key.ApiKey` | class | unchanged | prefix is kwik_ by default, and created_at has a time zone. Bases: `kwik.models.base.Base`. Also importable as `kwik.models.ApiKey`. |
 | `kwik.models.base.Base` | class | unchanged | Adds awaitable_attrs for async sessions. Bases: `sqlalchemy.ext.asyncio.session.AsyncAttrs`, `sqlalchemy.orm.decl_api.DeclarativeBase`. Also importable as `kwik.models.Base`. |
 | `kwik.models.mixins.RecordInfoMixin` | class | unchanged | Bases: `kwik.models.mixins.TimeStampsMixin`, `kwik.models.mixins.UserMixin`. Also importable as `kwik.models.RecordInfoMixin`. |
 | `kwik.models.mixins.TimeStampsMixin` | class | unchanged | last_modification_time is set by the application clock, in naive UTC. Also importable as `kwik.models.TimeStampsMixin`. |
 | `kwik.models.mixins.UserMixin` | class | unchanged | Also importable as `kwik.models.UserMixin`. |
-| `kwik.models.user.Permission` | class | unchanged | Relationships raise instead of loading lazily; load them with loader options. Bases: `kwik.models.base.Base`, `kwik.models.mixins.RecordInfoMixin`. Also importable as `kwik.models.Permission`. |
-| `kwik.models.user.Role` | class | unchanged | Relationships raise instead of loading lazily; load them with loader options. Bases: `kwik.models.base.Base`, `kwik.models.mixins.RecordInfoMixin`. Also importable as `kwik.models.Role`. |
-| `kwik.models.user.RolePermission` | class | unchanged | Bases: `kwik.models.base.Base`, `kwik.models.mixins.RecordInfoMixin`. Also importable as `kwik.models.RolePermission`. |
+| `kwik.models.user.Permission` | class | unchanged | Relationships raise instead of loading lazily; load them with loader options. The name is unique. Bases: `kwik.models.base.Base`, `kwik.models.mixins.RecordInfoMixin`. Also importable as `kwik.models.Permission`. |
+| `kwik.models.user.Role` | class | unchanged | Relationships raise instead of loading lazily; load them with loader options. The name is unique. Bases: `kwik.models.base.Base`, `kwik.models.mixins.RecordInfoMixin`. Also importable as `kwik.models.Role`. |
+| `kwik.models.user.RolePermission` | class | unchanged | The pair of role and permission is unique. Bases: `kwik.models.base.Base`, `kwik.models.mixins.RecordInfoMixin`. Also importable as `kwik.models.RolePermission`. |
 | `kwik.models.user.User` | class | unchanged | Relationships raise instead of loading lazily; load them with loader options. Bases: `kwik.models.base.Base`. Also importable as `kwik.models.User`. |
-| `kwik.models.user.UserRole` | class | unchanged | Bases: `kwik.models.base.Base`, `kwik.models.mixins.RecordInfoMixin`. Also importable as `kwik.models.UserRole`. |
+| `kwik.models.user.UserRole` | class | unchanged | The pair of user and role is unique. Bases: `kwik.models.base.Base`, `kwik.models.mixins.RecordInfoMixin`. Also importable as `kwik.models.UserRole`. |
 | `kwik.routers.ApiKeyRouter` | class | unchanged | Bases: `fastapi.routing.APIRouter`. |
 | `kwik.routers.AuthenticatedRouter` | class | unchanged | Bases: `fastapi.routing.APIRouter`. |
 | `kwik.runner.AsyncRunner` | class | new | Runs coroutine functions from code that is not async, such as tasks of a task queue and scripts; takes a callable that returns the settings. |

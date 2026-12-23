@@ -33,7 +33,7 @@ class ApiKey(Base):
         id: Auto-increment primary key.
         user_id: FK to the owning user whose permissions the key inherits.
         name: Human-readable label (e.g. "ERP Integration").
-        prefix: Key prefix for recognition (always ``tbk_``).
+        prefix: What the plaintext key begins with, to recognise it; ``kwik_`` unless the application gives its own.
         key_hash: SHA-256 hex digest of the full plaintext key.
         key_suffix: Last 4 characters of the plaintext key.
         expires_at: Optional expiry timestamp; null means never expires.
@@ -49,13 +49,13 @@ class ApiKey(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
-    prefix: Mapped[str] = mapped_column(String(8), nullable=False, default="tbk_")
+    prefix: Mapped[str] = mapped_column(String(8), nullable=False, default="kwik_")
     key_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     key_suffix: Mapped[str] = mapped_column(String(4), nullable=False)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
     user: Mapped[User] = relationship("User", lazy="joined")
 

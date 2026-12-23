@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.0.0] - 2026-12-23
 
-kwik is asynchronous throughout. Every function and method that uses the database or the auth session store is a coroutine under the name that it had, and the sessions are SQLAlchemy `AsyncSession` objects. Applications have to change; [Migrating to kwik 2.0](https://davide.mezzogori.com/kwik/migration-2.0/) explains how, with examples, and lists what happens to every public name. The tables of kwik and its HTTP routes are those of 1.18.
+kwik is asynchronous throughout. Every function and method that uses the database or the auth session store is a coroutine under the name that it had, and the sessions are SQLAlchemy `AsyncSession` objects. Applications have to change; [Migrating to kwik 2.0](https://davide.mezzogori.com/kwik/migration-2.0/) explains how, with examples, and lists what happens to every public name. The HTTP routes of kwik are those of 1.18. Its tables need one migration.
 
 ### Breaking changes
 
@@ -20,6 +20,8 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 - **Relationships have to be loaded before they are read.** `User.roles`, `Role.permissions`, `Role.users` and `Permission.roles` are `lazy="raise"`; the first two came with every user and role until now. `update` unloads the relationships that `select_options` does not name. Use loader options, `select_options` or `refresh`. ([Relationships](https://davide.mezzogori.com/kwik/migration-2.0/#relationships))
 - **`AutoCRUD.get` with `select_options` always reads the row** and refreshes an object that the session holds. In 1.x it returned the object as it was. `create` loads what the options name too: a collection whose rows are added afterwards by their foreign key has to be loaded again. ([CRUD](https://davide.mezzogori.com/kwik/migration-2.0/#crud))
 - **Auth session stores are async**: the methods of `AuthSessionStore`, its optional `revoke_user`, and the functions of `kwik.auth` that use a store. `Kwik` refuses a store with a sync method. ([Auth session stores](https://davide.mezzogori.com/kwik/migration-2.0/#auth-stores))
+- **The names of roles and permissions are unique, and so are their assignments.** The four tables get unique indexes and constraints, so a database needs a migration, and its duplicates have to go first. `create` and `update` of `crud_roles` and `crud_permissions` raise `DuplicatedEntityError` for a name that is taken, also in tests; the routes answer 409, also when two requests come at the same time. ([The tables of kwik](https://davide.mezzogori.com/kwik/migration-2.0/#tables))
+- **`ApiKey.created_at` has a time zone**, as the other times of a key, and the default of `ApiKey.prefix` is `kwik_` in place of `tbk_`. Keys that exist keep what is stored. ([The tables of kwik](https://davide.mezzogori.com/kwik/migration-2.0/#tables))
 - **`seed_db` must be `async def`**, or `Kwik(...)` raises `TypeError`.
 - **On a route with API key authentication, the key alone decides who made the request.** `current_user`, `current_token` and `UserContext` answer 401 there, also when a bearer token is sent along. Use `resolved_user` or `ApiKeyContext`.
 - **Overrides of kwik's private authentication dependencies may no longer reach what they did**: one of `get_token` does not reach `current_user` and `UserContext`. The table of names says what to override.
@@ -71,9 +73,10 @@ An import of one of these names raises an `ImportError` that links to [Removed n
 
 ### Migration
 
-1. On 1.18, load the relationships that your code reads and replace `session.query(...)`, with the help of `kwik-migrate prepare lazy-loads` and `kwik-migrate prepare query`. Your tests prove it before anything else changes.
-2. Run `kwik-migrate convert`, raise the dependency to 2.0, set the two asyncio settings of pytest, and go through the list that the tool writes.
-3. Run the tests and a type checker, then start the application: it names the endpoints and dependencies that still have to become `async def`, and does not start with them. The guide has a [table of errors](https://davide.mezzogori.com/kwik/migration-2.0/#errors) with cause and remedy.
+1. Remove duplicate roles, permissions and assignments from the database, and add the constraints to it. The guide has the SQL and the operations for Alembic.
+2. On 1.18, load the relationships that your code reads and replace `session.query(...)`, with the help of `kwik-migrate prepare lazy-loads` and `kwik-migrate prepare query`. Your tests prove it before anything else changes.
+3. Run `kwik-migrate convert`, raise the dependency to 2.0, set the two asyncio settings of pytest, and go through the list that the tool writes.
+4. Run the tests and a type checker, then start the application: it names the endpoints and dependencies that still have to become `async def`, and does not start with them. The guide has a [table of errors](https://davide.mezzogori.com/kwik/migration-2.0/#errors) with cause and remedy.
 
 ## [1.18.0] - 2026-12-18
 
