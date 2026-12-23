@@ -259,8 +259,7 @@ class _Rules:
         entered |= {func.value for func in entered if isinstance(func, libcst.Attribute) and func.attr.value == BEGIN}
         calls = {site.node.func: site.node for site in self._code.calls}
         used = {func.value: call for func, call in calls.items() if isinstance(func, libcst.Attribute)}
-        reported = {item.site for item in self._analysis.blocked if item.code is not None}
-        reported |= {self._place(site.module, site.node.value) for site in self._reported_queries}
+        reported = self._blocked | {self._place(site.module, site.node.value) for site in self._reported_queries}
         told = {(info, place) for info, uses in self._kept.items() for use in uses for place in use.shared}
         replaced = self._analysis.listeners.replaced
         for site in self._attributes():
@@ -302,6 +301,11 @@ class _Rules:
         parameter = parameter_given(symbols.raw_functions[info.scope], call, node, site.scope, symbols)
         is_async = info.local_types.get(parameter or "") in names.ASYNC_CLASSES.values()
         return is_async or parameter in analysis.retyped_functions.get(info.name, ())
+
+    @cached_property
+    def _blocked(self) -> set[CallSite]:
+        """The places that the conversion leaves, each with an entry of its own."""
+        return {item.site for item in self._analysis.blocked if item.code is not None}
 
     @cached_property
     def _given_to(self) -> dict[libcst.CSTNode, Site[libcst.Call]]:
@@ -492,7 +496,8 @@ class _Rules:
 
         ``CV025`` is for a call that reads the rows of a statement at once, while an option of execution, ``yield_per``
         or ``stream_results``, has the server keep them: an async session, or connection, raises there. The statement
-        may come from a variable, a function of the project or a caller, and the connection may have the option.
+        may come from a variable, a function of the project or a caller, and the connection may have the option. A call
+        that nothing can await has another entry: a sync engine, which that one may ask for, reads such rows as before.
 
         A ``CV045`` can stand at a read that works: where the session has the related object already, after
         ``awaitable_attrs``, and where a comprehension or a lambda loaded the relationship, or another function that of
@@ -502,29 +507,29 @@ class _Rules:
 
         Not seen: a relationship of the project on an object that comes from elsewhere, and ``user_count`` of such a
         role; one on a new object that a function flushes and does not give back, or has in a list, or that a test gives
-        to the application. An object that another function expires, or all of them, as ``forget(session)`` or
-        ``rename(book, context)`` may do. An object that is expired, or refreshed as a whole, under another name, or
-        that is in a collection then; a value that a flush leaves out of an object in a collection. The objects of a
-        list that a loop leaves out, unless what the loop goes over, or the assignment of its variable, has a slice or
-        the condition of a comprehension, or an empty list. What is in a dictionary, as with ``by_id = {b.id: b for b in
-        found}``, or put into a list without a name, as in ``(one if flag else two).append(book)``. In a test, an object
-        of a fixture whose class is not known, and an expiration in a helper or a fixture. The way back over a
-        one-to-one relationship whose key is not called ``<name>_id``. An object from ``session.merge``,
-        ``partitions()`` or ``mappings()``, that ``delete`` of a CRUD class of kwik gives back, or that a relationship
-        adds to the session; one that ``get`` finds there, where its options do nothing. What a response model reads,
-        and ``model_validate(x)`` of an object that is not expired as a whole, an attribute of a subclass on an object
-        loaded as its base, what ``load_only`` leaves out, what ``lazyload`` switches off, association proxies, and any
-        other property or method that reads an attribute, which ``prepare lazy-loads`` lists; ``getattr`` and a
-        collection that ``setattr`` assigns. What an insert leaves out where the mapper has ``eager_defaults: False``. A
-        model outside the project or inside a function, and a relationship made by ``backref`` or ``declared_attr``. A
-        flush by a query, a commit, another function or a method of kwik, the ``rollback()`` of a savepoint or of
-        another function, and any with a sync session, after which what raises has to be loaded again. An option of
-        execution that a session, an engine or a factory is made with, or that comes from the settings. What ``first,
-        *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and ``+`` give, what is more than four relationships
-        away, and a variable that may hold very many different values. The defaults, decorators and base classes of
-        functions and classes inside the function, or what these read. What ``.query(...)`` gives has a code of its own.
-        What a helper of the tests makes with a factory of kwik, and what a function expires by names that are not
-        written out.
+        to the application, or gets from a fixture of the project. An object that another function expires, or all of
+        them, as ``forget(session)`` or ``rename(book, context)`` may do. An object that is expired, or refreshed as a
+        whole, under another name, or that is in a collection then; a value that a flush leaves out of an object in a
+        collection. The objects of a list that a loop leaves out, unless what the loop goes over, or the assignment of
+        its variable, has a slice or the condition of a comprehension, or an empty list. What is in a dictionary, as
+        with ``by_id = {b.id: b for b in found}``, or put into a list without a name, as in ``(one if flag else
+        two).append(book)``. In a test, an object of a fixture whose class is not known, and an expiration in a helper
+        or a fixture. The way back over a one-to-one relationship whose key is not called ``<name>_id``. An object from
+        ``session.merge``, ``partitions()`` or ``mappings()``, that ``delete`` of a CRUD class of kwik gives back, or
+        that a relationship adds to the session; one that ``get`` finds there, where its options do nothing. What a
+        response model reads, and ``model_validate(x)`` of an object that is not expired as a whole, an attribute of a
+        subclass on an object loaded as its base, what ``load_only`` leaves out, what ``lazyload`` switches off,
+        association proxies, and any other property or method that reads an attribute, which ``prepare lazy-loads``
+        lists; ``getattr`` and a collection that ``setattr`` assigns. What an insert leaves out where the mapper has
+        ``eager_defaults: False``. A model outside the project or inside a function, and a relationship made by
+        ``backref`` or ``declared_attr``. A flush by a query, a commit, another function or a method of kwik, the
+        ``rollback()`` of a savepoint or of another function, and any with a sync session, after which what raises has
+        to be loaded again. An option of execution that a session, an engine or a factory is made with, or that comes
+        from the settings. What ``first, *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and ``+`` give, what is
+        more than four relationships away, and a variable that may hold very many different values. The defaults,
+        decorators and base classes of functions and classes inside the function, or what these read. What
+        ``.query(...)`` gives has a code of its own. What a helper of the tests makes with a factory of kwik, and what a
+        function expires by names that are not written out.
         """
         held = HeldReads(self._analysis)
         reader = ObjectReader(self._sessions, held)
@@ -558,7 +563,7 @@ class _Rules:
                 yield self._by_name_entry(info, read)
             case LazyRead() if not is_test or read.missing[0].stage != "given":
                 yield self._lazy_entry(info, read, is_async=is_async)
-            case RowsKept():
+            case RowsKept() if self._place(info.module, read.node) not in self._blocked:
                 yield self._kept_entry(info, read)
 
     def _stale_entry(self, info: FunctionInfo, read: StaleRead | StaleObject) -> Entry:

@@ -3325,7 +3325,7 @@ def test_attribute_read_after_expire(tmp_path: Path, body: str) -> None:
     check_body(tmp_path, body)
 
 
-ADDED = "book = Book(title='x')\nsession.add(book)\n"
+BOOK_ADDED = "book = Book(title='x')\nsession.add(book)\n"
 FAILS = "try:\n    session.flush()\nexcept ValueError:\n    session.rollback()"
 IMPORTS = (
     "for title in given:\n    try:\n        session.add(Book(title=title, shelf_id=shelf.id)){}\n"
@@ -3349,14 +3349,14 @@ IMPORTS = (
         ),
         # What the function has added is written for good by then, in a transaction before this one.
         f"shelf = Shelf(name='x')\nsession.add(shelf)\nsession.commit()\n{IMPORTS.format('  # CV037')}",
-        f"{ADDED}session.commit()\nsession.get(Shelf, 1)\nsession.rollback()\nreturn book.title  # CV037",
-        f"{ADDED}session.flush()\nsession.commit()\nmade(ctx)\nsession.rollback()\nreturn book.title  # CV037",
+        f"{BOOK_ADDED}session.commit()\nsession.get(Shelf, 1)\nsession.rollback()\nreturn book.title  # CV037",
+        f"{BOOK_ADDED}session.flush()\nsession.commit()\nmade(ctx)\nsession.rollback()\nreturn book.title  # CV037",
         # Otherwise it leaves the session, with its values, and loads nothing.
-        f"{ADDED}session.flush()\nsession.rollback()\nreturn book.title, book.labels",
-        f"{ADDED}session.rollback()\nreturn book.title",
-        f"{ADDED}{FAILS}\nreturn book.title",
-        f"{ADDED}try:\n    session.commit()\nexcept ValueError:\n    session.rollback()\nreturn book.title",
-        f"{ADDED}found = [book]\nsession.flush()\nsession.rollback()\nreturn found[0].title",
+        f"{BOOK_ADDED}session.flush()\nsession.rollback()\nreturn book.title, book.labels",
+        f"{BOOK_ADDED}session.rollback()\nreturn book.title",
+        f"{BOOK_ADDED}{FAILS}\nreturn book.title",
+        f"{BOOK_ADDED}try:\n    session.commit()\nexcept ValueError:\n    session.rollback()\nreturn book.title",
+        f"{BOOK_ADDED}found = [book]\nsession.flush()\nsession.rollback()\nreturn found[0].title",
         "book = books.create(obj_in=1, context=ctx)\nctx.session.rollback()\nreturn book.title",
         (
             "for title in given:\n    book = Book(title=title)\n    session.add(book)\n    try:\n"
@@ -3365,7 +3365,7 @@ IMPORTS = (
         # No transaction runs, or only a savepoint ends.
         f"{BOOK}session.commit()\nsession.rollback()\nreturn book.title",
         f"{BOOK}session.rollback()\nsession.refresh(book)\nsession.commit()\nsession.rollback()\nreturn book.title",
-        f"{ADDED}session.commit()\nsession.rollback()\nreturn book.title",
+        f"{BOOK_ADDED}session.commit()\nsession.rollback()\nreturn book.title",
         f"{BOOK}nested = session.begin_nested()\nnested.rollback()\nreturn book.title",
         # Nothing reads it, or it is loaded again.
         f"{BOOK}made(book.title)\nsession.rollback()",

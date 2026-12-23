@@ -87,6 +87,7 @@ CLIENT = (
 PLACE = "import MODULE as target\ndef test_a(monkeypatch, client, x):\n    monkeypatch.setattr(target, 'load', "
 """A test with a client that has a type, and one that puts something in the place of a coroutine function."""
 NEW_BOOK = "book = Book(shelf_id=1)\n    session.add(book)\n    session.flush()\n    "
+STREAMED = "select(Book).execution_options(yield_per=9)"
 OWN_CONTEXT = "of_context(Context(create_session(create_engine(1)), None))"
 
 
@@ -161,6 +162,21 @@ MEETINGS = [
     # The session factory of the application: called in a lambda, and with a query.
     Meeting("CV036", f"{OF_APP}return lambda: app.state.SessionLocal().scalar(1)  # CV030\n"),
     Meeting("CV036", f"{OF_APP}return app.state.SessionLocal().query(Book)  # CV039\n"),
+    # Rows that the server keeps, where nothing can await: a sync engine reads them as before.
+    Meeting(
+        "CV025",
+        (
+            f"{ROUTE}return StreamingResponse(lines(session))\ndef lines(session: Session):\n"
+            f"    for book in session.scalars({STREAMED}):  # CV030\n        yield book.title\n"
+        ),
+    ),
+    Meeting(
+        "CV025",
+        (
+            f"{ROUTE}made(Books(session))\nclass Books:\n    def __init__(self, session: Session):\n"
+            f"        self.all = session.scalars({STREAMED}).all()  # CV030\n"
+        ),
+    ),
     # What the special rewrites say of a call: of its function, or of what makes the session, there is no more to say.
     Meeting("CV021", f"async def run():\n    load()\ndef load():\n    {OWN.replace('own:', 'own:  # CV024')}"),
     Meeting("CV021", f"{ROUTE}save(ctx)\ndef save(ctx: Context):\n    ctx.session.bulk_save_objects([])  # CV025\n"),
