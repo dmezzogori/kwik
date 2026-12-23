@@ -1920,6 +1920,12 @@ FOUND_BY_NAME = {
     "a package": ("import app.jobs\n", "<await>getattr(app.jobs, f'on_{name}')(session)"),
     "globals": (TYPED, "<await>globals()[f'on_{name}'](session)"),
     "a variable of globals": (TYPED, "go = globals()[name]\n    <await>go(session)"),
+    "its own module": (f"import sys\n{TYPED}", "<await>getattr(sys.modules[__name__], 'on_' + name)(session)"),
+    "a variable of its own module": (
+        f"import sys\n{TYPED}this = sys.modules[__name__]\n",
+        "go = getattr(this, f'on_{name}', None)\n    if go is not None:\n        <await>go(session)",
+    ),
+    "a loaded module": ("from sys import modules\n", "<await>getattr(modules['app.jobs'], name)(session)"),
 }
 """What finds a function by its name, and what calls that, before and after somebody has corrected them."""
 

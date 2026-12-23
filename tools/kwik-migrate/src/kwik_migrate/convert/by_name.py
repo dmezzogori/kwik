@@ -2,9 +2,9 @@
 The methods and functions that code finds by a name which is made when it runs.
 
 ``getattr(self, f"on_{kind}")`` and ``dir(self)`` lead to methods that nothing in the source names, so a handler that
-becomes a coroutine may be called from there without an ``await``. So do ``getattr(jobs, name)``, with a module, and
-``globals()[name]`` to functions. Of an object that is not known only the start of the name says which methods it may
-be; and what is called there has to take the arguments.
+becomes a coroutine may be called from there without an ``await``. So do ``getattr(jobs, name)``, with a module, also
+with ``sys.modules[__name__]``, and ``globals()[name]`` to functions. Of an object that is not known only the start of
+the name says which methods it may be; and what is called there has to take the arguments.
 
 Not seen: ``x.__dict__`` and ``vars(x)``, and code of a library that does it.
 """
@@ -100,13 +100,28 @@ class ReadByName:
                 case _:
                     continue
             if start is not None and not site.is_quoted:
-                module, is_any = self._symbols.resolve(holder, site.scope), not start and name == names.GETATTR
+                module, is_any = self._module_of(holder, site.scope), not start and name == names.GETATTR
                 if module in self._symbols.module_scopes:
                     found.append(Read(site, start, module=module, is_any=is_any))
                     continue
                 is_bound = not self._symbols.reads_class(holder, site.scope)
                 found.append(Read(site, start, self._classes_of(holder, site.scope), is_any=is_any, is_bound=is_bound))
         return found + [Read(site, start, module=site.module) for site, start in self._items_of_globals()]
+
+    def _module_of(self, holder: libcst.BaseExpression, scope: Scope) -> str | None:
+        """Return the name of the module that is read, also of ``sys.modules[__name__]``, which is the one around it."""
+        if isinstance(holder, libcst.Name):
+            _, bindings = self._symbols.possible_bindings(holder.value, scope)
+            if len(bindings) == 1 and isinstance(only := bindings[0], Assigned) and only.value is not None:
+                holder, scope = only.value, only.scope
+        match holder:
+            case libcst.Subscript(value=modules, slice=[libcst.SubscriptElement(slice=libcst.Index(value=key))]) if (
+                self._symbols.resolve(modules, scope) == "sys.modules"
+            ):
+                if isinstance(key, libcst.SimpleString):
+                    return str(key.evaluated_value)
+                return scope.module if isinstance(key, libcst.Name) and key.value == "__name__" else None
+        return self._symbols.resolve(holder, scope)
 
     def _items_of_globals(self) -> Iterator[tuple[Site[libcst.Call], str]]:
         """Yield the calls of ``globals()[name]``, also under another name, each with how the names begin."""
