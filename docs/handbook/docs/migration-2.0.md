@@ -9,6 +9,17 @@ its existing name, and the sessions kwik hands out are SQLAlchemy `AsyncSession`
 to every public name. The table below is generated from the data that the `kwik-migrate` tool reads, so the page and
 the tool agree.
 
+## Settings of the tests
+
+On 2.0 the tests and the fixtures of kwik are coroutines that share one event loop. The tests of an application need
+these settings in its `pyproject.toml` for that; without the second one, kwik's testing plugin refuses to run:
+
+```toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+```
+
 ## How to read the table
 
 The **2.0** column gives the fate of a name:
