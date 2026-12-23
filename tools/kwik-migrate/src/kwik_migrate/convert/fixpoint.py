@@ -458,6 +458,40 @@ class Facts:
         return [*{site.node: site for site in sites}.values()]
 
     @cached_property
+    def called_elsewhere(self) -> dict[libcst.CSTNode, dict[str, int]]:
+        """
+        The functions that calls find in a table, an object or a parameter, or as a method of an object in a table.
+
+        Each comes with the number of its parameters that are filled before the first argument of the call.
+        """
+        found: dict[libcst.CSTNode, dict[str, int]] = {}
+        for reference in self.graph.references:
+            for site in self.calls_from(reference):
+                found.setdefault(site.node, {})[reference.function] = self._filled_before(reference)
+        for name in sorted({info.name for _, info in self.graph.code.decorators}):
+            for site in self.calls_from_registry(name):
+                found.setdefault(site.node, {})[name] = 0
+        known = {edge.node for edge in self.graph.edges}
+        for site in self.graph.code.calls:
+            if isinstance(func := site.node.func, libcst.Attribute) and site.node not in known:
+                classes = self.references.tables.classes_given(func.value, site.scope)
+                methods = {self.symbols.find_method(cls, func.attr.value) for cls in classes}
+                if own := sorted(methods & self.symbols.functions.keys()):
+                    found.setdefault(site.node, {}).update(dict.fromkeys(own, 1))
+        return found
+
+    def _filled_before(self, reference: ValueReference) -> int:
+        """Return how many parameters of a function are filled, by their place, before it is called."""
+        symbols, node, call = self.symbols, reference.node, reference.call
+        scope = symbols.scope_named(reference.holder, reference.module)
+        is_bound = isinstance(node, libcst.Attribute) and not symbols.reads_class(node.value, scope)
+        filled = int(is_bound and symbols.functions[reference.function].class_name is not None)
+        while call is not None and symbols.resolve(call.func, scope) == names.PARTIAL:
+            filled += sum(arg.keyword is None for arg in call.args) - 1
+            call = self.graph.code.receivers.get(call)
+        return filled
+
+    @cached_property
     def read_by_name(self) -> ReadByName:
         """What finds the methods that code reads by a name which is made when it runs."""
         return ReadByName(self.symbols, self.graph.code, self.graph.code.awaited | self.uses.run_by.keys())

@@ -565,6 +565,11 @@ class Tables:
         is_whole = all(isinstance(thing.node, TABLES) for thing in tables)
         return found if is_whole and found and found <= self._symbols.classes.keys() else None
 
+    def classes_given(self, node: libcst.BaseExpression, scope: Scope) -> set[str]:
+        """Return the classes of the project of which an expression may give an object that is made in sight."""
+        things = [thing for thing in self._read(node, scope) if isinstance(thing.node, libcst.Call) and not thing.view]
+        return {cls for thing in things if (cls := self._class_of(thing.node, thing.scope)) is not None}
+
     @cached_property
     def _changed(self) -> set[libcst.BaseExpression]:
         """The tables that a call gets, or that are filled under another name: they may have more than is seen."""

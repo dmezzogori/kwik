@@ -1,5 +1,6 @@
 """Tests for sessions of both kinds, in containers, closures and transactions, and for connections and engines."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,18 @@ from kwik_migrate.convert.resolve import Resolved
 from tests.conftest import write
 
 from .conftest import analyse_, resolve_in
-from .snippets import KWIK, READ, ROUTE, awaited, blocked, codes, copy_converted, names, source_analysis
+from .snippets import (
+    KWIK,
+    READ,
+    ROUTE,
+    awaited,
+    blocked,
+    codes,
+    convert_analysed,
+    copy_converted,
+    names,
+    source_analysis,
+)
 
 ENGINES = (
     "from sqlalchemy import Engine\nfrom sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine\n"
@@ -1217,6 +1229,118 @@ def test_a_session_that_is_made_where_nothing_awaits(tmp_path: Path) -> None:
     source = f"{MAKERS}def late(s):\n    s.close()\nclass K:\n    def __init__(self):\n        self.s = Local()\n"
     a = source_analysis(tmp_path, f"{source}        late(self.s)\n{ROUTE}Local().flush()\n    K()\n")
     assert blocked(a) == [("s.close()", "CV022")]
+
+
+STORE = "def store(db, x=0):\n    db.scalar(1)\n"
+ON = "ALL = {}\ndef on(name):\n    def keep(fn):\n        ALL[name] = fn\n        return fn\n    return keep\n"
+BUS = (
+    "class Bus:\n    def __init__(self):\n        self.all = {}\n    def on(self, name, fn):\n"
+    "        self.all.setdefault(name, []).append(fn)\n    def emit(self, name, db):\n"
+    "        for fn in self.all[name]:\n            fn(db, 1)\nbus = Bus()\n"
+)
+STEPS = (
+    "class Steps:\n    def __init__(self):\n        self.all = {'a': self.store}\n    def store(self, db):\n"
+    "        db.scalar(1)\n    def run(self, db):\n        self.all['a'](db)\n"
+)
+CSV = "class Csv:\n    def store(self, db):\n        db.scalar(1)\n"
+FOUND_ELSEWHERE = {
+    "a table": (f"{STORE}ALL = {{'a': store}}\n", "ALL['a']({})"),
+    "a table with a default": (f"{STORE}ALL = {{}}\n", "ALL.get('a', store)({})"),
+    "a table with a partial": (f"{STORE}ALL = {{'a': partial(store, x=1)}}\n", "ALL['a']({})"),
+    "after what a partial gives": ("def store(x, db):\n    db.scalar(1)\nALL = [partial(store, 1)]\n", "ALL[0]({})"),
+    "a registry": (f"{ON}@on('a')\n{STORE}", "ALL['a']({}, 1)"),
+    "a parameter": (f"{STORE}def retry(fn, db):\n    return fn(db, 1)\n", "retry(store, {})"),
+    "all that a parameter is given": (f"{STORE}def retry(fn, *args):\n    return fn(*args)\n", "retry(store, {}, 1)"),
+    "a bus": (f"{STORE}{BUS}bus.on('a', store)\n", "bus.emit('a', {})"),
+    "a loop": (STORE, "for step in (store, made): step({})"),
+    "a method of the object": (STEPS, "Steps().run({})"),
+    "an object in a table": (f"{CSV}ALL = {{'a': Csv(), 'b': Csv()}}\n", "ALL['a'].store({})"),
+    "a loop over objects": (f"{CSV}ALL = [Csv()]\n", "for one in ALL: one.store({})"),
+    "an object that is added": (
+        f"{CSV}ALL = {{}}\ndef add(one):\n    ALL['a'] = one\nadd(Csv())\n",
+        "ALL['a'].store({})",
+    ),
+    "an object that is given": (f"{CSV}def go(one, db):\n    one.store(db)\n", "go(Csv(), {})"),
+    "an object of a class in a table": (f"{CSV}ALL = {{'a': Csv}}\n", "ALL['a']().store({})"),
+}
+
+
+@pytest.mark.parametrize("where", FOUND_ELSEWHERE)
+def test_an_untyped_function_that_code_finds_elsewhere(tmp_path: Path, where: str) -> None:
+    """The call that gives it the session does not name it: what it does there is no less a coroutine."""
+    source, use = FOUND_ELSEWHERE[where]
+    a = source_analysis(tmp_path / "a", f"{source}{ROUTE}{use.format('session')}\n")
+    [entry] = a.entries
+    assert (blocked(a), entry.code) == ([("db.scalar(1)", "CV022")], "CV022")
+    assert "annotate the object with its async class" in (entry.fix or "")
+    # Of a sync one there is nothing to say, and no type is right for both.
+    b = source_analysis(tmp_path / "b", f"{source}{ROUTE}{use.format('Session(eng)')}\n    session.flush()\n")
+    assert b.blocked == ()
+    both = f"{use.format('session')}\n    {use.format('Session(eng)')}"
+    [entry] = source_analysis(tmp_path / "c", f"{source}{ROUTE}{both}\n").entries
+    assert "keep the code of the sync one apart" in (entry.fix or "")
+
+
+@pytest.mark.parametrize("where", FOUND_ELSEWHERE)
+def test_an_annotation_of_a_function_that_code_finds_elsewhere(tmp_path: Path, where: str) -> None:
+    """Once it is annotated, as its entry says, the next one tells to make it a coroutine and to await it there."""
+    source, use = FOUND_ELSEWHERE[where]
+    root = copy_converted(source_analysis(tmp_path / "a", f"{source}{ROUTE}{use.format('session')}\n"), tmp_path / "b")
+    path = root / "src/app/m.py"
+    text = re.sub(r"(def store\(.*?\bdb)\b", r"\1: AsyncSession", path.read_text())
+    path.write_text(f"from sqlalchemy.ext.asyncio import AsyncSession\n{text}")
+    [entry] = convert_analysed(root)[0].entries
+    assert (entry.code, entry.severity) == ("CV021", "edit")
+    assert "add it to `async_roots`, await it there" in (entry.fix or "")
+
+
+ASYNC_ROUTE = "import inspect\n@router.get('/')\nasync def route(session: Session):\n    "
+AWAITING = {
+    "    fn(db": "    await fn(db",
+    "def emit": "async def emit",
+    "    db.scalar": "    return db.scalar",
+    "    self.all['a'](": "    return self.all['a'](",
+    "    one.store(": "    return one.store(",
+}
+"""What the functions of ``FOUND_ELSEWHERE`` are when they give the coroutine to what awaits it."""
+
+
+@pytest.mark.parametrize("where", FOUND_ELSEWHERE)
+def test_an_untyped_function_that_gives_its_coroutine_back(tmp_path: Path, where: str) -> None:
+    """Whoever finds it elsewhere and awaits what it gives is right: there is nothing to say."""
+    source, use = FOUND_ELSEWHERE[where]
+    for before, after in AWAITING.items():
+        source = source.replace(before, after)
+    head, colon, call = use.format("session").rpartition(": ")
+    assert codes(source_analysis(tmp_path, f"{source}{ASYNC_ROUTE}{head}{colon}await {call}\n")) == []
+
+
+@pytest.mark.parametrize(
+    ("use", "expected"),
+    [
+        ("return await run('a', session)", []),
+        ("async with asyncio.TaskGroup() as group:\n        group.create_task({})", []),
+        ("await asyncio.gather({0}, {0})", []),
+        ("x = {}\n    if inspect.isawaitable(x):\n        x = await x", []),
+        ("{}", ["CV022"]),
+        ("await {0}\n    {0}", ["CV022"]),
+        ("made({})", ["CV011"]),
+    ],
+)
+def test_what_is_done_with_a_coroutine_from_a_table(tmp_path: Path, use: str, expected: list[str]) -> None:
+    """One place that drops it is enough, and one that may."""
+    source = "def store(db):\n    return db.scalar(1)\nALL = {'a': store}\n"
+    source += "def run(name, db):\n    return ALL[name](db)\n" if "run(" in use else ""
+    use = use.format("ALL['a'](session)")
+    assert codes(source_analysis(tmp_path, f"{source}{ASYNC_ROUTE}{use}\n")) == expected
+
+
+@pytest.mark.parametrize("given", ["session, 1", "1, session"])
+def test_an_untyped_function_with_its_own_place_for_the_session(tmp_path: Path, given: str) -> None:
+    """The object that a method is of, and what ``partial`` gives it, come before what the call has."""
+    source = "def store(db, x):\n    db.scalar(1)\nALL = {'a': store}\n"
+    a = source_analysis(tmp_path, f"{source}{ROUTE}ALL['a']({given})\n")
+    assert blocked(a) == ([("db.scalar(1)", "CV022")] if given.startswith("session") else [])
 
 
 @pytest.mark.parametrize("use", ["{}, 1", "partial({}, 1)", "{}, args=(1,)"])

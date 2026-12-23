@@ -137,6 +137,7 @@ NEEDS_ASYNC = "it is given a sync session, engine or connection, and needs an as
 UNTOLD = "it is a coroutine if the object is a session, which its sources do not settle"
 UNTOLD_ENGINE = "it is a coroutine if the object is an engine, which may be something else as well"
 UNTYPED = "async code gives it the object, and nothing in the function shows that it is an async one"
+GIVEN_BY_NAME = "async code gives one to a method of this name, and nothing in the function shows that it is async"
 PASSES_ASYNC = "it is given a session that becomes async, and stays sync"
 PASSES_ASYNC_ONE = "it is given an async session, engine or connection, and stays sync"
 SHARED_FACTORY = "what it makes is used from `{}`, which runs in the event loop, and from `{}`, which stays sync"

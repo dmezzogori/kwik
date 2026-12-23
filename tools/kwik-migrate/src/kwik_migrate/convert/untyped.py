@@ -4,13 +4,17 @@ What functions do with an async session, engine or connection that only a call s
 ``def load(db): return db.scalar(1)`` says nothing of ``db``. When a call in async code passes a session, the method is
 a coroutine there; other callers may pass something else, so the call is reported and not awaited. A function is read
 once for each kind of values that calls pass to it, also through other functions, variables, attributes of objects and
-items of containers. What a function is given where it is passed on to something that calls it counts as well.
+items of containers. What a function is given where it is passed on to something that calls it counts as well, and so
+does what a call gives it that finds it in a table, a registry or a parameter, or as a method of an object there.
+
+Not seen: a method of an object that a class out of a table makes with the session, as ``TABLE[key](session).run()``.
 """
 
 from __future__ import annotations
 
 from dataclasses import astuple, dataclass, replace
 from functools import cached_property
+from types import MappingProxyType
 from typing import TYPE_CHECKING, override
 
 import libcst
@@ -130,6 +134,7 @@ class UntypedReader:
         *,
         reported: AbstractSet[CallSite] = frozenset(),
         handlers: Iterable[str] = (),
+        elsewhere: Mapping[libcst.CSTNode, Mapping[str, int]] = MappingProxyType({}),
     ) -> None:
         """
         Follow the calls of ``graph``.
@@ -138,6 +143,7 @@ class UntypedReader:
         function takes it from there. The call of a session factory is none that is rewritten: what it gives is async
         when the session factory is. The calls that are ``reported`` have a finding, which covers what is done with it.
         SQLAlchemy calls the event ``handlers``: one that is defined in a function sees the variables of it.
+        ``elsewhere`` has the functions that calls find where they are kept, as ``Facts.called_elsewhere`` says it.
         """
         self._symbols = symbols
         self._rewritten = rewritten
@@ -145,7 +151,7 @@ class UntypedReader:
         self._pinned = pinned
         self._uses = uses
         self._overrides = graph.overrides
-        self._wrappers = graph.wrappers
+        self._wrappers, self._elsewhere = graph.wrappers, elsewhere
         self._callees: dict[libcst.CSTNode, list[str]] = {}
         for edge in graph.edges:
             if edge.kind in {"call", "unproven", "thread"}:
@@ -310,7 +316,7 @@ class UntypedReader:
         callees = self._callees.get(site.node) or ()
         if handler is not None and not callees:
             callees = tuple(self._found_by_value(site.node, scope, given, handler))
-        for function, passing in self._run_by(call, callees):
+        for function, passing in (*self._run_by(call, callees), *self._run_from(site.node)):
             values = self._symbols.origins.passed(function, passing, scope, given)
             bare = ((name, self._bare(value, scope)) for name, value in values)
             kept = tuple((name, value) for name, value in bare if value != PLAIN)
@@ -348,6 +354,12 @@ class UntypedReader:
             for wrapper in self._wrappers.get(name, ()):
                 for function in self._symbols.definitions_of(wrapper, rebound=True):
                     yield function, call.with_changes(args=[*first, *call.args]) if first else call
+
+    def _run_from(self, call: libcst.CSTNode) -> Iterator[tuple[RawFunction, libcst.Call]]:
+        """Yield the functions that a call finds where they are kept, in the same way: the object is not that of it."""
+        for name, filled in self._elsewhere.get(call, {}).items() if isinstance(call, libcst.Call) else ():
+            args = [libcst.Arg(libcst.Ellipsis())] * filled
+            yield from self._run_by(libcst.Call(libcst.Name("_"), [*args, *call.args]), [name])
 
     def _bare(self, value: Value, scope: Scope) -> Value:
         """
@@ -435,7 +447,10 @@ class UntypedReader:
             (s, one) for table in (self._calls, self._handed) for s, sites in table.items() for one in sites
         ]:
             call = call_in_thread(site.node, scope, self._symbols) or site.node
-            for function, passing in self._run_by(call, self._callees.get(site.node, ())):
+            for function, passing in (
+                *self._run_by(call, self._callees.get(site.node, ())),
+                *self._run_from(site.node),
+            ):
                 found.setdefault(function, []).append((scope, passing))
         return found
 

@@ -121,7 +121,7 @@ from kwik_migrate.convert.contexts import (
     WRAPPER,
     consumer_of,
 )
-from kwik_migrate.convert.coroutines import Coroutines, gives_plain_value
+from kwik_migrate.convert.coroutines import WORST, Coroutines, gives_plain_value
 from kwik_migrate.convert.fixpoint import Facts, FixtureCalls, _around, callers_in, nearest, own_stay, solve
 from kwik_migrate.convert.flow import Flow, Transactions
 from kwik_migrate.convert.given_to_sync import SyncCodeReader, context_session
@@ -1905,7 +1905,7 @@ class _Outcome:
         unknown = [f"`{_name_of(site, symbols)}`" for site in self.facts.uses.decorators.of(info).unknown]
         return findings.HIDDEN.format(", ".join(unknown)) if unknown else findings.UNPROVEN, findings.AWAIT_HIDDEN
 
-    def _reader(self) -> UntypedReader:
+    def _reader(self, elsewhere: Mapping[libcst.CSTNode, Mapping[str, int]] | None = None) -> UntypedReader:
         facts = self.facts
         only_sync = facts.pinned.keys() - facts.on_both_sides
         return UntypedReader(
@@ -1916,6 +1916,7 @@ class _Outcome:
             only_sync,
             reported=self.causes.keys(),
             handlers=self._event_handlers,
+            elsewhere=facts.called_elsewhere if elsewhere is None else elsewhere,
         )
 
     def _untyped_starts(self) -> tuple[list[Scope], list[tuple[RawFunction, Given]]]:
@@ -1999,8 +2000,12 @@ class _Outcome:
         reader, (starts, given) = self._reader(), self._untyped_starts()
         # Not all the ``starts``: some only make an async session, and have a sync one of their callers.
         running = {info.scope for info in facts.symbols.function_of.values() if self._runs_async(info)}
+        found, kept = reader.read(starts, given), self._called_elsewhere
+        certain = {(use.site, use.target) for use in found}
+        more = self._reader(kept).read(starts, given) if kept else ()
+        others = [u for u in more if (u.site, u.target) not in certain and u.need is None and u.listened is None]
         uses = []
-        for use in reader.read(starts, given):
+        for use in [*found, *others]:
             if use.target == names.OPENS and self._is_opened_later(use.code):
                 continue
             if use.listened is not None:
@@ -2014,11 +2019,17 @@ class _Outcome:
                     self._place_listener(use.code, use.target)
                 continue
             uses.append(use)
-        self._place_untyped_uses(uses, only_async=only_async)
+        self._place_untyped_uses(uses, only_async=only_async, by_name=others)
 
-    def _place_untyped_uses(self, uses: Iterable[UntypedUse], *, only_async: AbstractSet[str]) -> None:
-        """Record these uses, but for what is no listener any more; ``only_async`` always get something async."""
-        gone = self._listeners_of_commits()
+    def _place_untyped_uses(
+        self, uses: Iterable[UntypedUse], *, only_async: AbstractSet[str], by_name: Collection[UntypedUse]
+    ) -> None:
+        """
+        Record these uses, but for what is no listener any more.
+
+        The functions ``only_async`` always get something async, and only their names lead to those of ``by_name``.
+        """
+        facts, kept, gone = self.facts, self._called_elsewhere, self._listeners_of_commits()
         for use in uses:
             if not gone.isdisjoint(use.code.within):
                 continue
@@ -2028,10 +2039,11 @@ class _Outcome:
             if use.need is not None and not use.is_mixed:
                 self._place_need(use.code, use.site, use.target, use.need.kind)
                 continue
+            sites = [facts.calls_at[node] for node, names_ in kept.items() if use.code.caller in names_]
             node, resolve = use.code.node, partial(self.facts.symbols.resolve, scope=use.code.scope)
             is_threaded = isinstance(node, libcst.Call) and run_elsewhere(node, resolve) is not None
             # What a thread gives is the coroutine, and not its result, also when it is awaited.
-            fate = "lost" if is_threaded else self.fates.of(node, use.code.module, use.code.caller)
+            fate = "lost" if is_threaded else self._fate_at(use.code)
             if fate == "used":
                 continue  # what calls the function knows that it gives back a coroutine
             if fate == "unknown":
@@ -2041,9 +2053,27 @@ class _Outcome:
             code, _, _ = self._finding(use.code.owner, use.code.caller, None, module=use.code.module)
             fix = findings.ANNOTATE if code == "CV022" else None
             # On the sync side, another call gives it a sync one.
-            is_mixed = use.is_mixed or (code == "CV022" and use.code.caller in self.facts.pinned.keys() - only_async)
-            detail, fix = (findings.MIXED, findings.SEPARATE) if is_mixed else (findings.UNTYPED, fix)
+            callers = {use.code.caller, *(site.caller for site in sites)}
+            is_shared = not callers.isdisjoint(facts.pinned.keys() - only_async) or any(map(self._gives_sync, sites))
+            is_mixed = use.is_mixed or (code == "CV022" and is_shared)
+            untyped = findings.GIVEN_BY_NAME if use in by_name else findings.UNTYPED
+            detail, fix = (findings.MIXED, findings.SEPARATE) if is_mixed else (untyped, fix)
             self._block(use.code, use.target, use.site, detail=detail, fix=fix)
+
+    @cached_property
+    def _called_elsewhere(self) -> dict[libcst.CSTNode, dict[str, int]]:
+        """What calls may run where no edge shows it: the methods that only have the right name count as well."""
+        return {**self.unseen.methods_by_name(), **self.facts.called_elsewhere}
+
+    def _fate_at(self, code: Site[libcst.CSTNode]) -> Fate:
+        """Return what becomes of a coroutine, also of one that is given back to a call which no edge shows."""
+        fate = self.fates.of(code.node, code.module, code.caller)
+        sites = [self.facts.calls_at[node] for node, found in self._called_elsewhere.items() if code.caller in found]
+        fates = {self.fates.of(site.node, site.module, site.caller) for site in sites if fate == "returned"}
+        return next((one for one in WORST if one in fates), fate)
+
+    def _gives_sync(self, site: Site[libcst.Call]) -> bool:
+        return any(self.facts.symbols.origins.holds_sync(node, site.scope) for node in given_to(site.node))
 
     def _listeners_of_commits(self) -> set[libcst.CSTNode]:
         """Return the lambdas that listen for a commit on an async object: ``after_commit`` of kwik replaces them."""

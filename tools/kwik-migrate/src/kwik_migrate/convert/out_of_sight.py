@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, cast
 
 import libcst
 
-from kwik_migrate.convert import findings, names
+from kwik_migrate.convert import findings, names, signatures
 from kwik_migrate.convert.callables import UNTYPED, LimitedReader
 from kwik_migrate.convert.contexts import BRIDGED, EVENT_HANDLER, consumer_of
 from kwik_migrate.convert.inference import without_subscript
@@ -253,6 +253,27 @@ class OutOfSight:
             methods = self._methods_run(site)
             if (methods is None or function in methods) and (is_made_with_one or self.gives_async(site)):
                 yield site
+
+    def methods_by_name(self) -> dict[libcst.CSTNode, dict[str, int]]:
+        """
+        Return the methods that calls of the application may run by their names, in the form of ``called_elsewhere``.
+
+        They are those of the classes that the object may be of, or all that fit the call when that is not known.
+        """
+        named: dict[str, list[FunctionInfo]] = {}
+        for name, info in self._symbols.functions.items():
+            if info.class_name is not None and info.scope.receiver == "instance" and not self._facts.is_test_code(name):
+                named.setdefault(info.node.name.value, []).append(info)
+        found = {}
+        for site in (site for name, own in self._by_method.items() if name in named for site in own):
+            known = self._methods_run(site) if site.module not in self._facts.test_modules else frozenset()
+            fitting = {
+                info.name: 1
+                for info in named[libcst.ensure_type(site.node.func, libcst.Attribute).attr.value]
+                if (signatures.fits(site.node, signatures.of_function(info)) if known is None else info.name in known)
+            }
+            found |= {site.node: fitting} if fitting else {}
+        return found
 
     def _methods_run(self, site: Site[libcst.Call]) -> frozenset[str] | None:
         """Return the methods that a call may run, by all that its object may be; None when that is not known."""
