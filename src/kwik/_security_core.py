@@ -22,6 +22,7 @@ from kwik.core import BCRYPT_MAX_PASSWORD_BYTES
 from kwik.core.password_policy import configure_password_policy, password_min_length  # noqa: F401
 from kwik.exceptions.base import TokenValidationError
 from kwik.exceptions.users import PasswordTooLongError
+from kwik.settings import _access_token_minutes
 
 if TYPE_CHECKING:
     from kwik.settings import BaseKwikSettings
@@ -54,7 +55,8 @@ def create_token(  # noqa: PLR0913
     With ``session_id`` the token also carries ``sid`` and ``typ``, and the response reports
     ``expires_in`` in seconds.
 
-    ``expires_at`` replaces the default expiry of ``ACCESS_TOKEN_EXPIRE_MINUTES`` from now;
+    The token lives for ``ACCESS_TOKEN_EXPIRE_MINUTES``. Unless the application gives a value, that
+    is 15 minutes with a ``session_id`` and seven days without. ``expires_at`` replaces this expiry;
     the impersonation endpoints pass the expiry of the token they were called with, so
     impersonating and stopping never extends a token's life. ``password_hash`` is the stored
     hash of the *acting* account (the impersonator under impersonation); when given, the token
@@ -65,8 +67,9 @@ def create_token(  # noqa: PLR0913
     the permission ``impersonification``, whichever route makes the token: kwik refuses each
     request with it otherwise.
     """
+    minutes = _access_token_minutes(settings, has_session=session_id is not None)
     claims: dict[str, object] = {
-        "exp": expires_at or datetime.now(UTC) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
+        "exp": expires_at or datetime.now(UTC) + timedelta(minutes=minutes),
         "sub": str(user_id),
         "kwik_impersonate": "" if impersonator_user_id is None else str(impersonator_user_id),
     }
@@ -76,7 +79,7 @@ def create_token(  # noqa: PLR0913
     if session_id is not None:
         claims["sid"] = session_id
         claims["typ"] = "access"
-        expires_in = settings.ACCESS_TOKEN_EXPIRE_MINUTES * SECONDS_PER_MINUTE
+        expires_in = minutes * SECONDS_PER_MINUTE
 
     access_token = jwt.encode(claims, settings.SECRET_KEY, algorithm=ALGORITHM)
 

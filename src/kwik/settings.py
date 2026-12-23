@@ -36,6 +36,10 @@ SECRET_KEY_MIN_BYTES: Final[int] = 32
 """Shortest SECRET_KEY accepted in production: HS256 needs a key of at least 256 bits (RFC 7518)."""
 
 
+SESSION_ACCESS_TOKEN_EXPIRE_MINUTES: Final[int] = 15
+"""How long an access token of an auth session lives when nothing gives ``ACCESS_TOKEN_EXPIRE_MINUTES``."""
+
+
 class _KwikDefault:
     """
     Marks a field whose default means that nothing was given, although it is a value that could be given.
@@ -136,7 +140,9 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     # Security settings
     # Required in production, at least SECRET_KEY_MIN_BYTES bytes; generated per process otherwise.
     SECRET_KEY: str = _GENERATED_SECRET_KEY
-    ACCESS_TOKEN_EXPIRE_MINUTES: PositiveInt = 10_080  # 7 days
+    # 7 days without an auth session store. With one, whose sessions a refresh renews, a token lives
+    # SESSION_ACCESS_TOKEN_EXPIRE_MINUTES unless a value is given here, also when that is the default.
+    ACCESS_TOKEN_EXPIRE_MINUTES: Annotated[PositiveInt, _KWIK_DEFAULT] = 10_080
     REFRESH_TOKEN_EXPIRE_MINUTES: PositiveInt = 43_200  # 30 days
     # Seconds during which a just-rotated refresh token is still accepted (lost-response retries).
     REFRESH_REUSE_GRACE_SECONDS: NonNegativeInt = 30
@@ -248,6 +254,13 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
         return self
 
     model_config = _KWIK_SETTINGS_CONFIG
+
+
+def _access_token_minutes(settings: BaseKwikSettings, *, has_session: bool) -> int:
+    """Return how long a new access token lives, one of an auth session or one without."""
+    if has_session and not _is_given(settings, "ACCESS_TOKEN_EXPIRE_MINUTES"):
+        return SESSION_ACCESS_TOKEN_EXPIRE_MINUTES
+    return settings.ACCESS_TOKEN_EXPIRE_MINUTES
 
 
 REDACTED = "**********"

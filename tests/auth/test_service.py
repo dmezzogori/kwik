@@ -30,6 +30,7 @@ from kwik.exceptions import (
 )
 from kwik.schemas import TokenPayload
 from kwik.security import SECONDS_PER_MINUTE, decode_token
+from kwik.settings import SESSION_ACCESS_TOKEN_EXPIRE_MINUTES
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -140,7 +141,7 @@ async def test_open_session_persists_record_and_returns_pair(
     assert (record.impersonator_user_id, record.parent_session_id, record.revoked_at) == (None, None, None)
     assert (access.sub, access.typ, access.kwik_impersonate) == (USER_ID, "access", "")
     assert (refresh.sub, refresh.sid) == (USER_ID, access.sid)
-    assert token.expires_in == settings.ACCESS_TOKEN_EXPIRE_MINUTES * SECONDS_PER_MINUTE
+    assert token.expires_in == SESSION_ACCESS_TOKEN_EXPIRE_MINUTES * SECONDS_PER_MINUTE
 
 
 async def test_open_session_issues_distinct_ids(settings: BaseKwikSettings, store: InMemoryAuthSessionStore) -> None:
@@ -210,7 +211,7 @@ async def test_refresh_rotates_and_extends(
     assert (record.refresh_token_id, record.previous_refresh_token_id, record.rotated_at) == (new.jti, old.jti, later)
     assert record.expires_at == later + timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES)
     assert _sid(second, settings) == old.sid
-    assert second.expires_in == settings.ACCESS_TOKEN_EXPIRE_MINUTES * SECONDS_PER_MINUTE
+    assert second.expires_in == SESSION_ACCESS_TOKEN_EXPIRE_MINUTES * SECONDS_PER_MINUTE
 
 
 async def test_refresh_stores_whole_second_expiry(settings: BaseKwikSettings, store: InMemoryAuthSessionStore) -> None:

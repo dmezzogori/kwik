@@ -653,11 +653,16 @@ with something else, say so where you make them: `ApiKey(..., prefix="tbk_")`.
 
 - What your settings class gives as the default of a field now counts where kwik derives another setting from it: the
   `POSTGRES_*` fields for `SQLALCHEMY_DATABASE_URI`, `APP_ENV` for `DEBUG`, and `APP_ENV` and `BACKEND_WORKERS` for
-  `HOTRELOAD`. So do defaults for `SQLALCHEMY_DATABASE_URI` and `HOTRELOAD` themselves. Until 1.18 kwik read only the
+  `HOTRELOAD`. So do defaults for `SQLALCHEMY_DATABASE_URI` and `HOTRELOAD` themselves. Up to 1.18 kwik read only the
   environment and the arguments there and took its own defaults otherwise. If your class has such defaults, look at the
   values that the application starts with.
 - `ACCESS_TOKEN_EXPIRE_MINUTES` has to be positive and `BACKEND_WORKERS` a number, or the settings raise a
   `ValidationError`. A test that needs an expired token passes `expires_at=` to `create_token`.
+- With an auth session store, an access token lives 15 minutes and not seven days, unless you give
+  `ACCESS_TOKEN_EXPIRE_MINUTES`: in the environment, as an argument, or as a default of your settings class. A client that
+  never calls `/login/refresh` is logged out after 15 minutes, so let it refresh, or give the value. Without a store it
+  stays seven days. The field `ACCESS_TOKEN_EXPIRE_MINUTES` has 10,080 in both cases: read `expires_in` of the answer
+  instead.
 - The errors of the database no longer show the values of a row, which went to the log with them. Code that searches the
   text of an `IntegrityError` for a value has to read `error.orig.diag` instead. `POSTGRES_HIDE_PARAMETERS=False` brings
   them back: see [What a database error says](database.md#error-values).

@@ -84,11 +84,11 @@ app = kwik_app.app
 
 The factory gets the request or the WebSocket, its database session and the settings. It is a plain function, not `async def` and not a generator, and always returns a store. `Kwik` takes a store or a factory, not both. It refuses a store that lacks a method or has one that is not a coroutine function: when it is constructed or, for the store of a factory, at the first request that needs it.
 
-Then set the lifetimes. With sessions, the access token should be short; the refresh token carries the long lifetime:
+With sessions the access token is short, and the refresh token carries the long lifetime. A client that never refreshes has to log in again after 15 minutes:
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
-| `KWIK_ACCESS_TOKEN_EXPIRE_MINUTES` | 10080 | Access token lifetime. Set it to a few minutes (for example 15). |
+| `KWIK_ACCESS_TOKEN_EXPIRE_MINUTES` | 15 | Access token lifetime. A value that you give counts with and without a store; the default without one is 10080. |
 | `KWIK_REFRESH_TOKEN_EXPIRE_MINUTES` | 43200 | Refresh expiry, 30 days. It moves forward on every rotation. |
 | `KWIK_REFRESH_REUSE_GRACE_SECONDS` | 30 | How long the previous refresh token still works after a rotation. |
 

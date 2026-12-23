@@ -28,11 +28,14 @@ from kwik.security import (
     verify_password,
     verify_password_reset_token,
 )
-from kwik.settings import BaseKwikSettings
+from kwik.settings import SESSION_ACCESS_TOKEN_EXPIRE_MINUTES, BaseKwikSettings
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from kwik.crud import NoUserCtx
     from kwik.models import User
+    from kwik.schemas import Token
 
 EMAIL = "test@example.com"
 PASSWORD_HASH = get_password_hash("initial-password-123")
@@ -41,6 +44,8 @@ SESSION_ID = "sess-1"
 TOKEN_ID = "jti-1"
 EXPIRES_AT = datetime(2099, 1, 1, tzinfo=UTC)  # far future: PyJWT's wall-clock exp check never interferes
 SECONDS_PER_MINUTE = 60
+HOUR_MINUTES = 60
+WEEK_MINUTES = 10_080
 THIRTY_DAYS_IN_MINUTES = 43_200
 GRACE_SECONDS = 30
 
@@ -236,7 +241,54 @@ def test_create_token_with_session_carries_sid_and_type(settings: BaseKwikSettin
     payload = decode_token(token=token.access_token, settings=settings)
     assert payload.sid == SESSION_ID
     assert payload.typ == "access"
-    assert token.expires_in == settings.ACCESS_TOKEN_EXPIRE_MINUTES * SECONDS_PER_MINUTE
+    assert token.expires_in == SESSION_ACCESS_TOKEN_EXPIRE_MINUTES * SECONDS_PER_MINUTE
+
+
+class WeekSettings(BaseKwikSettings):
+    """The settings of an application that says that its tokens live a week, as those of kwik do without sessions."""
+
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = WEEK_MINUTES
+
+
+def _lifetime(token: Token, settings: BaseKwikSettings) -> int:
+    """Return for how many minutes from now a new token is valid."""
+    remaining = decode_token(token=token.access_token, settings=settings).exp - datetime.now(UTC).timestamp()
+    return round(remaining / SECONDS_PER_MINUTE)
+
+
+@pytest.mark.parametrize(
+    ("make_settings", "with_session", "without_session"),
+    [
+        (BaseKwikSettings, SESSION_ACCESS_TOKEN_EXPIRE_MINUTES, WEEK_MINUTES),
+        (lambda: BaseKwikSettings(ACCESS_TOKEN_EXPIRE_MINUTES=HOUR_MINUTES), HOUR_MINUTES, HOUR_MINUTES),
+        (lambda: BaseKwikSettings(ACCESS_TOKEN_EXPIRE_MINUTES=WEEK_MINUTES), WEEK_MINUTES, WEEK_MINUTES),
+        (WeekSettings, WEEK_MINUTES, WEEK_MINUTES),
+    ],
+)
+def test_the_default_lifetime_is_short_with_a_session(
+    monkeypatch: pytest.MonkeyPatch,
+    make_settings: Callable[[], BaseKwikSettings],
+    with_session: int,
+    without_session: int,
+) -> None:
+    """A refresh renews such a token; a lifetime that the application gives counts for both, whatever it is."""
+    monkeypatch.delenv("KWIK_ACCESS_TOKEN_EXPIRE_MINUTES", raising=False)
+    settings = make_settings()
+
+    of_a_session = create_token(user_id=USER_ID, session_id=SESSION_ID, settings=settings)
+
+    assert _lifetime(of_a_session, settings) == with_session
+    assert of_a_session.expires_in == with_session * SECONDS_PER_MINUTE
+    assert _lifetime(create_token(user_id=USER_ID, settings=settings), settings) == without_session
+
+
+def test_a_lifetime_from_the_environment_counts_for_a_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As an argument does."""
+    monkeypatch.setenv("KWIK_ACCESS_TOKEN_EXPIRE_MINUTES", str(HOUR_MINUTES))
+
+    token = create_token(user_id=USER_ID, session_id=SESSION_ID, settings=BaseKwikSettings())
+
+    assert token.expires_in == HOUR_MINUTES * SECONDS_PER_MINUTE
 
 
 def test_refresh_token_roundtrip(settings: BaseKwikSettings) -> None:

@@ -214,7 +214,8 @@ class TestImpersonationTokenLifetime:
         original = await _admin_login(legacy_client, settings)
         original_expiry = decode_token(token=original, settings=settings).exp
         # Tokens minted from here on would expire later if they got a fresh lifetime.
-        monkeypatch.setattr(settings, "ACCESS_TOKEN_EXPIRE_MINUTES", settings.ACCESS_TOKEN_EXPIRE_MINUTES * 2)
+        longer = settings.model_copy(update={"ACCESS_TOKEN_EXPIRE_MINUTES": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 2})
+        monkeypatch.setattr(legacy_client.app.state, "settings", longer)
 
         started = await legacy_client.post(
             IMPERSONATE_URL, params={"user_id": regular_user.id}, headers=_bearer(original)
