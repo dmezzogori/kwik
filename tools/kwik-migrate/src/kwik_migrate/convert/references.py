@@ -228,6 +228,11 @@ class References:
         lost = () if parameter is None else without_await(receiver, parameter, self._symbols)
         return given, receiver, parameter, next(iter(lost), None)
 
+    def awaiting_lambdas(self) -> dict[libcst.CSTNode, str]:
+        """Return what each lambda gives that a function of the project gets and awaits, with that function."""
+        given = ((node, self.given_lambda(node)) for node in self._lambdas if isinstance(node, libcst.Lambda))
+        return {node.body: one[1].name for node, one in given if one is not None and one[0].handling == "awaited"}
+
     @cached_property
     def _lambdas(self) -> dict[libcst.BaseExpression, Site[libcst.Call]]:
         """The calls that lambdas are arguments of."""

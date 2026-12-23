@@ -4,13 +4,16 @@ The ``scoped_session(...)`` of a project, which gives a session for each thread 
 All requests share the thread of the event loop, and so its session: what one adds, another one commits. There is one
 entry where it is made, when code of the event loop uses it, or when its factory becomes an async one, whose sessions it
 cannot await. What is done with it needs no entry of its own. In code that has its thread for itself, as a script or a
-route that stays ``def`` has, it is right.
+route that stays ``def`` has, it is right. So it is in tests, which run one at a time, but for one on the engine of a
+fixture that is async in 2.0.
 
-Not seen: one that a library makes, as ``db.session`` of an extension.
+Not seen: one that a library makes, as ``db.session`` of an extension, and one of the tests that gets such an engine
+later, by ``configure``.
 """
 
 from __future__ import annotations
 
+from dataclasses import astuple
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -20,6 +23,7 @@ from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.findings import MANY, listed
 from kwik_migrate.convert.inference import argument, without_subscript
 from kwik_migrate.convert.scopes import Entered
+from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
     from kwik_migrate.convert.analysis import Analysis
@@ -39,6 +43,11 @@ PER_REQUEST = (
     "make a session for each request: take it as a parameter, as `session: Session` of `kwik.dependencies`, or enter "
     "one of the factory with `async with`; or make it an `async_scoped_session(factory, {})` of "
     "`sqlalchemy.ext.asyncio`, with an async factory, and await its methods, `remove()` too"
+)
+IN_TESTS = (
+    "request the fixture `session` in its place, and await its methods; or make it an "
+    "`async_scoped_session(factory, {})` of `sqlalchemy.ext.asyncio`, with an async factory, and await its methods, "
+    "`remove()` too"
 )
 BY_TASK, OWN_SCOPE = "scopefunc=asyncio.current_task", "scopefunc=..."
 
@@ -104,8 +113,11 @@ class ScopedSessions:
         return {
             made: site
             for made, site in self._made.items()
-            if site.module not in self._analysis.facts.test_modules
-            if made in self._users or self._has_async_factory(site)
+            if (
+                self._has_async_engine(site)
+                if site.module in self._analysis.facts.test_modules
+                else made in self._users or self._has_async_factory(site)
+            )
         }
 
     @property
@@ -117,6 +129,20 @@ class ScopedSessions:
         factory = argument(site.node, 0, "session_factory")
         return factory is not None and self._analysis.is_async_value(factory, site.scope)
 
+    def _has_async_engine(self, site: Site[libcst.Call]) -> bool:
+        """Tell whether one of the tests gets a factory on the engine of an async fixture, and that has no entry."""
+        factory, facts = argument(site.node, 0, "session_factory"), self._analysis.facts
+        behind = self._flow.behind((factory, site.scope)) if factory is not None else ()
+        calls = [(node, at) for node, at in behind if isinstance(node, libcst.Call)]
+        return any(
+            facts.fixtures.is_async_fixture(arg.value, at) and self._at(node, at) not in self._analysis.reported
+            for node, at in calls
+            for arg in node.args
+        )
+
+    def _at(self, node: libcst.CSTNode, scope: Scope) -> CallSite:
+        return CallSite(scope.module, *astuple(self._symbols.span_of(scope.module, node)))
+
     def entries(self) -> list[Entry]:
         """Return an entry for each of these."""
         found = []
@@ -125,8 +151,9 @@ class ScopedSessions:
             users = [*users[:MANY], f"{len(users) - MANY} more"] if len(users) > MANY else users
             used = USED.format(listed(users)) if users else ""
             has_scope = argument(site.node, 1, SCOPE) is not None
-            message = MAKES.format(site.caller) + (UNAWAITED if has_scope else SHARED).format(used)
-            fix = PER_REQUEST.format(OWN_SCOPE if has_scope else BY_TASK)
+            is_of_test = site.module in self._analysis.facts.test_modules
+            message = MAKES.format(site.caller) + (UNAWAITED if has_scope or is_of_test else SHARED).format(used)
+            fix = (IN_TESTS if is_of_test else PER_REQUEST).format(OWN_SCOPE if has_scope else BY_TASK)
             place = self._symbols.span_of(site.module, made)
             found.append(entry("CV024", self._symbols.index.modules[site.module].path, place.line, message, fix))
         return found

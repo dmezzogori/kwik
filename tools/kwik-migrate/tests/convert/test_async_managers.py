@@ -312,6 +312,19 @@ WAYS = {
 """Ways from an ``@asynccontextmanager`` to a ``with`` that do not prove what is entered."""
 
 
+def test_a_context_manager_that_a_fixture_gives(tmp_path: Path) -> None:
+    """What runs a test awaits it, so there is nothing to say of what calls it."""
+    conftest = (
+        "import pytest\nfrom contextlib import asynccontextmanager\n@pytest.fixture\ndef scope(session):\n"
+        "    @asynccontextmanager\n    async def _scope():\n        await session.flush()\n        yield session\n"
+        "    return _scope\n"
+    )
+    test = "def test_a(scope):\n    with scope() as found:\n        assert found\n"
+    files = {"src/app/m.py": "", "tests/conftest.py": conftest, "tests/test_m.py": test}
+    [entry] = convert_files(tmp_path, files).entries
+    assert (entry.code, entry.fix) == ("CV022", "write `async with`, in an `async def` function")
+
+
 @pytest.mark.parametrize("way", WAYS)
 def test_a_context_manager_that_comes_another_way(tmp_path: Path, way: str) -> None:
     """The ``with`` stays, and has one entry that names the function; written as it says, it has none."""

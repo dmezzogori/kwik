@@ -713,6 +713,9 @@ CORRECTED = [
         f"{A_LOAD}async def act(function, ns):\n    async def one(n):\n        return await function(n)\n"
         f"    return await asyncio.gather(*(one(n) for n in ns))\n{A_ROUTE}return act(load, kind)  # - CV010e\n"
     ),
+    # what a lambda gives that it is given
+    f"{A_LOAD}{A_RETRY}{A_ROUTE}return retry(lambda: load(1))  # - CV010e\n",
+    f"{A_RETRY}{A_ROUTE}return retry(lambda: crud_users.get(entity_id=1, context=None))  # - CV010e\n",
     # what a plain function gives back, also from one to the next
     f"{A_LOAD}{RETRY}async def act():\n    return await retry(load, 1)\n{A_ROUTE}return act()  # - CV010e\n",
     (

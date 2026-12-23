@@ -1,0 +1,162 @@
+"""Tests for the tests of a project that is converted again: what is still wrong has an entry, also once one is done."""
+
+import re
+from pathlib import Path
+
+import pytest
+
+from .conftest import write_files
+from .test_second_run import run
+from .test_tests_graph import APP
+
+CONFTEST = "tests/conftest.py"
+TEST_FILE = "tests/test_m.py"
+SAID = re.compile(r"  # ((?:CV\w+|-)(?: (?:CV\w+|-))*)$")
+PLUGIN = "pytest_plugins = ('kwik.testing.fixtures',)\n"
+IMPORTS = (
+    "import functools\nimport pytest\nfrom unittest.mock import AsyncMock, Mock\nfrom app import services\n"
+    "from app.crud import crud_books\nfrom app.models import Book\n"
+)
+MAKE = (
+    "@pytest.fixture\ndef make_book(admin_context):\n    def _make(title='x'):\n"
+    "        return crud_books.create(obj_in=1, context=admin_context)\n    return _make\n"
+)
+SCOPE = (
+    "from app.scopes import CONTEXT_MANAGER\n@pytest.fixture\ndef scope(session):\n    @CONTEXT_MANAGER\n"
+    "    def _scope():\n        session.flush()  # CV030e CV030e -\n        yield session\n    return _scope\n"
+)
+SCOPES = "from contextlib import asynccontextmanager, contextmanager\n"
+REPLACES = "def test_a(monkeypatch):\n    monkeypatch.setattr(services, 'add_book', {})  # CV051e CV051e -\n"
+
+STEPS: dict[str, tuple[str, str, dict[str, str]]] = {
+    "a callback that calls what a fixture gives": (
+        f"{MAKE}@pytest.fixture\ndef books(make_book):\n    return list(map(make_book, 'ab'))  # CV030e CV010e -\n",
+        "def test_a(books):\n    assert books\n",
+        {
+            "def books": "async def books",
+            "list(map(make_book, 'ab'))": "[await make_book(title) for title in 'ab']",
+        },
+    ),
+    "a helper of the tests that calls it": (
+        MAKE,
+        (
+            "def check(make):\n    return make()  # CV022e CV010r -\n"
+            "def test_a(make_book):\n    check(make_book)  # - - CV010e\n"
+            "def test_b():\n    check(object)  # - - CV010e\n"
+        ),
+        {"def check": "async def check", "return make()": "return await make()"},
+    ),
+    "a helper of the tests that gets a lambda with it": (
+        MAKE,
+        (
+            "def check(make):\n    return make()\ndef test_a(make_book):\n"
+            "    check(lambda: make_book())  # CV030e CV010r CV010e\n"
+        ),
+        {"def check": "async def check", "return make()": "return await make()"},
+    ),
+    "a test of `unittest` that becomes one of pytest": (
+        MAKE,
+        (
+            "import unittest\nclass TestA(unittest.TestCase):\n    @pytest.fixture(autouse=True)\n"
+            "    def setup(self, make_book):\n        self.make = make_book\n    def helper(self):\n"
+            "        return self.make()  # CV054e CV010e -\n"
+            "    def test_a(self):\n        self.helper()  # - - CV010e\n"
+        ),
+        {"(unittest.TestCase)": "", "def helper": "async def helper", "return self.make()": "return await self.make()"},
+    ),
+    "a generator expression with it": (
+        MAKE,
+        "def test_a(make_book):\n    any(make_book(title) for title in 'ab')  # CV034e CV010e -\n",
+        {
+            "def test_a": "async def test_a",
+            "any(make_book(title) for title in 'ab')": "any([await make_book(title) for title in 'ab'])",
+        },
+    ),
+    "a context manager that a fixture gives": (
+        SCOPE,
+        "def test_a(scope):\n    with scope() as found:  # - - CV022e\n        assert found\n",
+        {
+            "CONTEXT_MANAGER": "asynccontextmanager",
+            "def _scope": "async def _scope",
+            "    session.": "    await session.",
+        },
+    ),
+    "a lambda in the place of a coroutine": (
+        "",
+        REPLACES.format("lambda context: 1"),
+        {"lambda context: 1": "AsyncMock(return_value=1)"},
+    ),
+    "a function in the place of a coroutine": (
+        "",
+        f"def fake(context):\n    return 1\n{REPLACES.format('fake')}",
+        {"def fake": "async def fake"},
+    ),
+    "a plain mock in a test that is left": (
+        "",
+        (
+            "from app.kept import total\ndef test_a(monkeypatch, session):  # CV054e CV054e -\n    total(session)\n"
+            "    monkeypatch.setattr(services, 'add_book', Mock(return_value=1))  # CV051e CV051e -\n"
+        ),
+        {"session)": "sync_session)", " Mock(": " AsyncMock("},
+    ),
+    "an async callable in the place of one of kwik": (
+        f"{PLUGIN}{MAKE}@pytest.fixture\ndef role_factory():  # CV081e CV081e -\n    return make\n",
+        "def test_a(role_factory, make_book):\n    make_book()\n    role_factory()  # - - CV010e\n",
+        {"    return make\n": "    async def _make():\n        return 1\n    return _make\n"},
+    ),
+    "a dependency that a lambda takes the place of": (
+        PLUGIN,
+        (
+            "from app.main import app, get_book\ndef own():\n    return crud_books.get(entity_id=1, context=None)\n"
+            "def test_a(client):\n    app.dependency_overrides[get_book] = lambda: own()  # CV030e CV010r -\n"
+            "    assert client.get('/').json()\n"
+        ),
+        {"lambda: own()": "own"},
+    ),
+}
+"""
+What a test does wrong, and what somebody corrects of it.
+
+A comment has the codes of the entries of its line in the first run, in a second one, and in one after the correction.
+"""
+OTHERS = APP | {
+    "src/app/kept.py": "from sqlalchemy.orm import Session\ndef total(s: Session):\n    return s.scalar(1)\n",
+    "src/app/scopes.py": SCOPES,
+    "src/app/main.py": (
+        "from fastapi import Depends, FastAPI\nfrom app.crud import crud_books\napp = FastAPI()\ndef get_book():\n"
+        "    return crud_books.get(entity_id=1, context=None)\n@app.get('/')\ndef root(book=Depends(get_book)):\n"
+        "    return book\n"
+    ),
+    "pyproject.toml": '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n',
+}
+
+
+def said(root: Path, number: int) -> list[tuple[str, int, str]]:
+    """Return what the comments in the tests say of a run: the first one, the second or the last."""
+    found = []
+    for name in (CONFTEST, TEST_FILE):
+        for line, text in enumerate((root / name).read_text().splitlines(), start=1):
+            if (match := SAID.search(text)) and (code := match[1].split()[number]) != "-":
+                found.append((Path(name).stem, line, code))
+    return found
+
+
+@pytest.mark.parametrize("kind", STEPS)
+def test_what_is_wrong_in_tests_until_somebody_corrects_it(tmp_path: Path, kind: str) -> None:
+    """The second run says it again, and what follows from a correction is corrected or named."""
+    conftest, test, edits = STEPS[kind]
+    conftest = conftest.replace("CONTEXT_MANAGER", "contextmanager")
+    write_files(tmp_path, OTHERS | {CONFTEST: IMPORTS + conftest, TEST_FILE: IMPORTS + test})
+    for number in range(2):
+        result, entries = run(tmp_path)
+        assert [one for one in entries if one[0] in {"conftest", "test_m"}] == said(tmp_path, number)
+    assert result.sources == {}
+    changed = 0
+    for old, new in edits.items():
+        for path in (tmp_path / CONFTEST, tmp_path / TEST_FILE):
+            text = path.read_text()
+            changed += text.count("contextmanager" if old == "CONTEXT_MANAGER" else old)
+            path.write_text(text.replace("contextmanager" if old == "CONTEXT_MANAGER" else old, new))
+    assert changed >= len(edits)
+    _, entries = run(tmp_path)
+    assert [one for one in entries if one[0] in {"conftest", "test_m"}] == said(tmp_path, 2)

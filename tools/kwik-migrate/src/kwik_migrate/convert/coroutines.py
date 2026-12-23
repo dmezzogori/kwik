@@ -214,9 +214,9 @@ class Conversions:
     Finds the functions that are ``async def`` because of a conversion, or may be.
 
     They name what only 2.0 has, or await a coroutine of kwik, a method of an async session, or another function like
-    them, also one that they are given or take out of a table or an object. Or they take the place of a method that kwik
-    awaits only there, or in the tests of a function that kwik's own fixture gives. The others were coroutines before,
-    and code that works awaits what they give.
+    them, also one that they are given or take out of a table or an object, or that a lambda calls which they are given.
+    Or they take the place of a method that kwik awaits only there, or in the tests of a function that kwik's own
+    fixture gives. The others were coroutines before, and code that works awaits what they give.
     """
 
     def __init__(self, facts: Facts) -> None:
@@ -228,7 +228,10 @@ class Conversions:
         self._elsewhere: dict[str, list[Place]] = {}
         """The calls of a function from where it is given or kept, for those that were asked for."""
         uses = [use for use in facts.uses.uses if use.kind in {"kwik", "session"}]
+        self._from_lambdas = facts.references.awaiting_lambdas()
+        """What a lambda gives, with the function that gets the lambda and awaits that."""
         self._shown = {use.holder for use in uses if self._awaits(use.code.node, use.code.module, use.holder)}
+        self._shown |= {self._from_lambdas[use.code.node] for use in uses if use.code.node in self._from_lambdas}
         self._shown |= {name for name in facts.asynchronous if _is_awaited_by_kwik(name, facts)}
         # The project may be kwik itself, whose coroutines the API table names.
         self._shown |= {name for name in facts.asynchronous if facts.manifest.is_coroutine(name)}
@@ -247,6 +250,7 @@ class Conversions:
                 calls = (*self._calls.get(name, ()), *self._calls_elsewhere(name))
                 # What gives the coroutine back leaves it to its callers to await it.
                 pending += [call[-1] for call in calls if self._awaits(*call) or self._fates.of(*call) == "returned"]
+                pending += [self._from_lambdas[call[0]] for call in calls if call[0] in self._from_lambdas]
                 pending += self._facts.families.of(name)
         return self._facts.asynchronous & found
 

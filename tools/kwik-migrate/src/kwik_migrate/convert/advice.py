@@ -175,7 +175,8 @@ class Advice:
             return WRITE_ASYNC
         if site.caller in self._facts.sync_only or site.caller in self._analysis.reach.in_threads:
             return self._of_context(site.caller, is_coroutine=True)
-        return f"{WRITE_ASYNC}{IN_COROUTINE}, and await what calls that"
+        is_called = getattr(site.owner, "pytest_role", None) is None  # what runs tests and fixtures awaits them
+        return f"{WRITE_ASYNC}{IN_COROUTINE}{', and await what calls that' * is_called}"
 
     def _is_apart(self, item: Blocked) -> bool:
         """Tell whether what a function makes is for itself, or for the thread that it runs in."""

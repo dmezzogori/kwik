@@ -96,6 +96,29 @@ def test_a_session_of_code_that_stays_sync(tmp_path: Path) -> None:
     assert entries_of(tmp_path, "", kept=f"{DB}def main():\n    Db.execute(1)\n    Db.commit()\n") == []
 
 
+@pytest.mark.parametrize(
+    ("body", "codes"),
+    [
+        ("Db = scoped_session(create_session_factory(engine))\n    yield Db\n    Db.remove()\n", ["CV024"]),
+        ("factory = create_session_factory(engine)\n    return scoped_session(factory)\n", ["CV024"]),
+        ("return scoped_session(sessionmaker(engine))\n", ["CV030"]),  # what makes the factory has its entry
+        ("return scoped_session(sessionmaker(create_engine('x')))\n", []),
+    ],
+)
+def test_a_session_of_the_tests(tmp_path: Path, body: str, codes: list[str]) -> None:
+    """One at a time runs, so it is shared by nothing, but its sessions are sync ones, and kwik's engine is async."""
+    conftest = (
+        "import pytest\nfrom kwik.database import create_engine, create_session_factory\n"
+        "from sqlalchemy.orm import scoped_session, sessionmaker\npytest_plugins = ('kwik.testing.fixtures',)\n"
+        f"@pytest.fixture\ndef db(engine, kwik_schema):\n    {body}"
+    )
+    files = {"tests/conftest.py": conftest, "tests/test_m.py": "def test_a(db):\n    db.execute(1)\n"}
+    result = convert_files(tmp_path, {"src/app/m.py": ""} | files)
+    assert result.codes == codes
+    fixes = [entry.fix or "" for entry in result.entries if entry.code == "CV024"]
+    assert all("request the fixture `session`" in fix for fix in fixes)
+
+
 def test_a_call_that_has_another_session(tmp_path: Path) -> None:
     """What is not known to be this one keeps its entry."""
     entries = entries_of(tmp_path, f"{DB}{ROUTE}Db.execute(1)\n    made.session.commit()\n")
