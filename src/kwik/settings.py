@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
-from typing import Annotated, Any, Final, Literal, Self
+from typing import Annotated, Final, Literal, Self
 
 from pydantic import (
     AnyHttpUrl,
@@ -19,6 +19,7 @@ from pydantic import (
     PositiveFloat,
     PositiveInt,
     SecretStr,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -33,6 +34,27 @@ _GENERATED_SECRET_KEY: Final[str] = secrets.token_urlsafe(32)
 
 SECRET_KEY_MIN_BYTES: Final[int] = 32
 """Shortest SECRET_KEY accepted in production: HS256 needs a key of at least 256 bits (RFC 7518)."""
+
+
+class _KwikDefault:
+    """
+    Marks a field whose default means that nothing was given, although it is a value that could be given.
+
+    A class that declares the field again, to give another default or the same one, loses the mark.
+    """
+
+
+_KWIK_DEFAULT: Final = _KwikDefault()
+
+
+def _is_given(settings: BaseSettings, name: str) -> bool:
+    """Return whether the field, one marked with `_KWIK_DEFAULT`, has its value from an input or from a subclass."""
+    return name in settings.model_fields_set or _KWIK_DEFAULT not in type(settings).model_fields[name].metadata
+
+
+def _plain(value: object) -> object:
+    """Return the value of a field that a subclass may have declared as a `SecretStr`."""
+    return value.get_secret_value() if isinstance(value, SecretStr) else value
 
 
 _KWIK_SETTINGS_CONFIG: Final = SettingsConfigDict(
@@ -58,40 +80,30 @@ class ServerSettings(BaseSettings):
     BACKEND_HOST: str = "localhost"
     BACKEND_PORT: int = 8080
 
-    BACKEND_WORKERS: int = 1
+    BACKEND_WORKERS: NonNegativeInt = 1  # 0 means 1
     # Seconds gunicorn waits for a worker to stop before killing it; uvicorn's own
     # graceful shutdown is derived from it (KwikUvicornWorker).
     BACKEND_GRACEFUL_TIMEOUT: PositiveInt = 30
-    HOTRELOAD: bool = False
+    # On in development unless given; always off in production and with several workers.
+    HOTRELOAD: Annotated[bool, _KWIK_DEFAULT] = False
     LOG_LEVEL: LOG_LEVELS = "INFO"
 
-    @field_validator("BACKEND_WORKERS", mode="before")
+    @field_validator("BACKEND_WORKERS")
     @classmethod
-    def get_number_of_workers(cls, v: str | int) -> int:
-        """Get the number of workers to use in Uvicorn."""
-        if isinstance(v, str):
-            v = int(v) if v.isdigit() else 1
-        if v:
-            return v
-        return 1
+    def get_number_of_workers(cls, v: int) -> int:
+        """Return the number of workers to start, which is at least one."""
+        return v or 1
 
-    @model_validator(mode="before")
-    @classmethod
-    def derive_hotreload(cls, values: dict[str, Any]) -> dict[str, Any]:
-        """Turn HOTRELOAD off with several workers or outside development, and on when unset otherwise."""
-        backend_workers = values.get("BACKEND_WORKERS", 1)
-        # Convert to int if it's a string
-        if isinstance(backend_workers, str):
-            backend_workers = int(backend_workers) if backend_workers.isdigit() else 1
-        app_env = values.get("APP_ENV", "development")
-        hotreload = values.get("HOTRELOAD")
-
-        if backend_workers > 1 or app_env != "development":
-            values["HOTRELOAD"] = False
-        elif hotreload is None:
-            values["HOTRELOAD"] = True
-
-        return values
+    @model_validator(mode="after")
+    def derive_hotreload(self) -> Self:
+        """Turn HOTRELOAD off with several workers or outside development, and on otherwise unless it is given."""
+        if self.BACKEND_WORKERS > 1 or self.APP_ENV != "development":
+            hotreload = False
+        else:
+            hotreload = self.HOTRELOAD if _is_given(self, "HOTRELOAD") else True
+        if hotreload is not self.HOTRELOAD:
+            self.HOTRELOAD = hotreload
+        return self
 
     model_config = _KWIK_SETTINGS_CONFIG
 
@@ -124,7 +136,7 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     # Security settings
     # Required in production, at least SECRET_KEY_MIN_BYTES bytes; generated per process otherwise.
     SECRET_KEY: str = _GENERATED_SECRET_KEY
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 10_080  # 7 days
+    ACCESS_TOKEN_EXPIRE_MINUTES: PositiveInt = 10_080  # 7 days
     REFRESH_TOKEN_EXPIRE_MINUTES: PositiveInt = 43_200  # 30 days
     # Seconds during which a just-rotated refresh token is still accepted (lost-response retries).
     REFRESH_REUSE_GRACE_SECONDS: NonNegativeInt = 30
@@ -182,31 +194,24 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
             return v
         raise ValueError(v)
 
-    @model_validator(mode="before")
+    @field_validator("SQLALCHEMY_DATABASE_URI", mode="before")
     @classmethod
-    def validate_interdependent_fields(cls, values: dict[str, Any]) -> dict[str, Any]:
-        """Validate fields that depend on other fields (HOTRELOAD is derived by ServerSettings)."""
-        app_env = values.get("APP_ENV", "development")
+    def build_database_uri(cls, v: object, info: ValidationInfo) -> object:
+        """Build the URI from the POSTGRES_* fields, whatever gave them their values, unless one is given."""
+        parts = [f"POSTGRES_{part}" for part in ("USER", "PASSWORD", "SERVER", "PORT", "DB")]
+        if (isinstance(v, str) and v) or not info.data.keys() >= set(parts):
+            # A part is missing when its own validation has failed, which is reported then.
+            return v
+        user, password, server, port, database = (_plain(info.data[part]) for part in parts)
+        address = f"{server}:{port}" if port else server
+        return f"postgresql+psycopg://{user}:{password}@{address}/{database}"
 
-        # Handle DEBUG: opt-in, and never in production
-        if app_env != "development":
-            values["DEBUG"] = False
-
-        # Handle DATABASE_URI
-        db_uri = values.get("SQLALCHEMY_DATABASE_URI")
-        if not isinstance(db_uri, str) or not db_uri:
-            # Build from components
-            port = values.get("POSTGRES_PORT", "5432")
-            user = values.get("POSTGRES_USER", "postgres")
-            password = values.get("POSTGRES_PASSWORD", "root")
-            host = values.get("POSTGRES_SERVER", "db")
-            db_name = values.get("POSTGRES_DB", "db")
-
-            # Build PostgreSQL connection string
-            port_str = f":{port}" if port else ""
-            values["SQLALCHEMY_DATABASE_URI"] = f"postgresql+psycopg://{user}:{password}@{host}{port_str}/{db_name}"
-
-        return values
+    @model_validator(mode="after")
+    def switch_debug_off_in_production(self) -> Self:
+        """Keep tracebacks out of the responses in production, whatever gives DEBUG its value."""
+        if self.DEBUG and self.APP_ENV != "development":
+            self.DEBUG = False
+        return self
 
     @model_validator(mode="after")
     def resolve_expose_docs(self) -> Self:
@@ -220,7 +225,8 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
         """
         Require a configured SECRET_KEY of sufficient length in production.
 
-        Development only warns about a short key, and may run on the generated one.
+        Development only warns about a short key, and may run on the generated one, with a warning when there are
+        several workers.
         """
         key_bytes = len(self.SECRET_KEY.encode("utf-8"))
         if self.APP_ENV == "production":
@@ -234,38 +240,61 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
             logger.warning(
                 f"SECRET_KEY is {key_bytes} bytes; production requires at least {SECRET_KEY_MIN_BYTES}",
             )
+        elif self.SECRET_KEY == _GENERATED_SECRET_KEY and self.BACKEND_WORKERS > 1:
+            logger.warning(
+                f"SECRET_KEY is not set, so each of the {self.BACKEND_WORKERS} workers generates its own and refuses "
+                "the tokens of the others: set KWIK_SECRET_KEY",
+            )
         return self
 
     model_config = _KWIK_SETTINGS_CONFIG
 
 
 REDACTED = "**********"
-_SECRET_NAME_PARTS = ("PASS", "TOKEN", "DSN", "SECRET", "KEY", "CREDENTIAL", "PRIVATE")
-_URL_CREDENTIALS = re.compile(r"^([A-Za-z][\w+.-]*://[^:@/]*:).+@")
+_SECRET_NAME_PARTS = (
+    "PASS",
+    "PWD",
+    "TOKEN",
+    "JWT",
+    "DSN",
+    "SECRET",
+    "KEY",
+    "CREDENTIAL",
+    "PRIVATE",
+    "AUTH",
+    "SALT",
+    "WEBHOOK",
+)
+# The credentials of a URL: a password after the name of a user, which stays, or a name alone, which is then the secret.
+_URL_CREDENTIALS = re.compile(r"([A-Za-z][\w+.-]*://)(?:([^:@/?#]*:)(?!@).+|[^@/?#]+)@")
 
 
 def _redact_value(name: str, value: object) -> object:
     """Return the value to log for one setting, hiding secrets."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
     if isinstance(value, SecretStr):
         return REDACTED
-    if isinstance(value, str):
-        if any(part in name.upper() for part in _SECRET_NAME_PARTS):
-            return REDACTED
-        return _URL_CREDENTIALS.sub(rf"\g<1>{REDACTED}@", value)
     if isinstance(value, dict):
         return {key: _redact_value(str(key), item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple, set, frozenset)):
         return [_redact_value(name, item) for item in value]
-    return value
+    if any(part in name.upper() for part in _SECRET_NAME_PARTS):
+        return REDACTED
+    # The URL types of pydantic are no strings, and show their password too.
+    text = str(value)
+    redacted = _URL_CREDENTIALS.sub(rf"\g<1>\g<2>{REDACTED}@", text)
+    return value if redacted == text else redacted
 
 
 def redacted_settings_dump(settings: BaseKwikSettings) -> dict[str, object]:
     """
     Return ``settings.model_dump()`` with secrets replaced by ``**********``.
 
-    Redacted are ``SecretStr`` values, ``str`` values of fields whose name contains ``PASS``, ``TOKEN``,
-    ``DSN``, ``SECRET``, ``KEY``, ``CREDENTIAL`` or ``PRIVATE`` (case-insensitive), and the password of
-    ``str`` values that are URLs with credentials. The rule is applied inside nested dictionaries (by
-    their own keys) and lists. Numbers and booleans are left as they are. Subclasses inherit the rule.
+    Redacted are ``SecretStr`` values, the values of fields whose name contains ``PASS``, ``PWD``, ``TOKEN``, ``JWT``,
+    ``DSN``, ``SECRET``, ``KEY``, ``CREDENTIAL``, ``PRIVATE``, ``AUTH``, ``SALT`` or ``WEBHOOK`` (case-insensitive), and
+    the credentials in URLs: the password, or the name of the user where there is no password. The rule is applied
+    inside nested dictionaries (by their own keys), lists and sets. Numbers and booleans are left as they are.
+    Subclasses inherit the rule. Declare a secret with another name as a ``SecretStr``.
     """
     return {name: _redact_value(name, value) for name, value in settings.model_dump().items()}

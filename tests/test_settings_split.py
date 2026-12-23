@@ -67,10 +67,9 @@ def test_server_settings_read_the_environment(production_env: pytest.MonkeyPatch
     assert settings.BACKEND_WORKERS == CONFIGURED_WORKERS
 
 
-@pytest.mark.parametrize("raw", ["0", "not-a-number"])
-def test_server_settings_fall_back_to_one_worker(production_env: pytest.MonkeyPatch, raw: str) -> None:
-    """A zero or non-numeric BACKEND_WORKERS means one worker, as in BaseKwikSettings."""
-    production_env.setenv("KWIK_BACKEND_WORKERS", raw)
+def test_server_settings_fall_back_to_one_worker(production_env: pytest.MonkeyPatch) -> None:
+    """A BACKEND_WORKERS of zero means one worker, as in BaseKwikSettings."""
+    production_env.setenv("KWIK_BACKEND_WORKERS", "0")
 
     assert ServerSettings().BACKEND_WORKERS == DEFAULT_WORKERS
 

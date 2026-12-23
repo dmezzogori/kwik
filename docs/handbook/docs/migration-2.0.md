@@ -643,6 +643,13 @@ with something else, say so where you make them: `ApiKey(..., prefix="tbk_")`.
 
 ### Settings and the log {#application-settings}
 
+- What your settings class gives as the default of a field now counts where kwik derives another setting from it: the
+  `POSTGRES_*` fields for `SQLALCHEMY_DATABASE_URI`, `APP_ENV` for `DEBUG`, and `APP_ENV` and `BACKEND_WORKERS` for
+  `HOTRELOAD`. So do defaults for `SQLALCHEMY_DATABASE_URI` and `HOTRELOAD` themselves. Until 1.18 kwik read only the
+  environment and the arguments there and took its own defaults otherwise. If your class has such defaults, look at the
+  values that the application starts with.
+- `ACCESS_TOKEN_EXPIRE_MINUTES` has to be positive and `BACKEND_WORKERS` a number, or the settings raise a
+  `ValidationError`. A test that needs an expired token passes `expires_at=` to `create_token`.
 - The errors of the database no longer show the values of a row, which went to the log with them. Code that searches the
   text of an `IntegrityError` for a value has to read `error.orig.diag` instead. `POSTGRES_HIDE_PARAMETERS=False` brings
   them back: see [What a database error says](database.md#error-values).
