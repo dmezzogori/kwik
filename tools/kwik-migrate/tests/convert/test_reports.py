@@ -98,6 +98,11 @@ WORKER = (
 )
 """A thread that keeps what it is given."""
 STREAMED = "select(Book).execution_options(yield_per=9)"
+LENT = (
+    "from contextlib import AbstractContextManager, contextmanager\n@contextmanager\ndef lent(session):\n"
+    "    yield session\n"
+)
+"""A plain context manager that gives the session that it gets."""
 OWN_CONTEXT = "of_context(Context(create_session(create_engine(1)), None))"
 
 
@@ -1321,6 +1326,18 @@ MEETINGS = [
         (
             f"import threading\n{EXPORT}{ROUTE}EXPORTS['a'](session).run()\n"
             "def more(db):\n    threading.Thread(target=db.commit).start()  # CV030\n"
+        ),
+    ),
+    # What a context manager gives: it stays in its ``with``, and a method that is gone has the entry for that.
+    Meeting(
+        "CV022",
+        f"{LENT}def use(held):\n    with held as s:\n        s.query(Book)  # CV039\n{ROUTE}use(lent(session))\n",
+    ),
+    Meeting(
+        "CV021",
+        (
+            f"{LENT}def use(held: AbstractContextManager[Session]):\n    with held as s:\n"
+            f"        s.scalars({STREAMED})  # CV025\n{ROUTE}use(lent(session))\n"
         ),
     ),
     # A thread of the project has what it is given in ``run``, where a method that is gone has the entry for that.
