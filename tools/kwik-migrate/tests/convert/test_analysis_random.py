@@ -756,6 +756,7 @@ class ToRun(Hook):
         shares = analysis.facts.shares
         holders = {item.holder for item in analysis.blocked if item.holder in shares}
         self.neutral |= {place.site for holder in holders for place in shares[holder] if place.name.endswith(".engine")}
+        self.tasks = {name for name in analysis.facts.in_task if analysis.is_in_left_task(name)}
         self.reported = {item.holder for item in analysis.blocked}
         # One that is not converted and keeps a coroutine, which it cannot await or gives back, may have been reported
         # by an earlier run, for all that is known of it.
@@ -836,8 +837,13 @@ class ToRun(Hook):
         code = libcst.Module([]).code_for_node(node)
         if code.startswith("event.listen("):
             return self.context.scope.name not in self.a.in_event_loop | self.a.pinned.keys() | {"app.others"}
-        is_question = code.startswith(("isinstance(", "type("))
-        return is_question and any(self.at(node).has(site) for site in self.a.class_questions)
+        if not code.startswith(("isinstance(", "type(")):
+            return False
+        # What a task that is left gives a function has the entry of the task.
+        of_task = any(
+            edge.callee == self.context.scope.name for edge in self.a.facts.edges if edge.caller in self.tasks
+        )
+        return of_task or any(self.at(node).has(site) for site in self.a.class_questions)
 
     def leave_WithItem(self, original: libcst.WithItem, updated: libcst.WithItem) -> libcst.WithItem:  # noqa: N802
         """Leave out an object that is entered in a way that is reported."""
