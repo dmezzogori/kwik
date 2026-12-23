@@ -42,10 +42,13 @@ class Result:
     kwik: str
     workers: int
     users: int
+    # What a reader has to know to read the numbers of the scenario.
+    note: str = ""
     runs: list[dict[str, Numbers]] = field(default_factory=list)
     # Why the configuration did not come to its end.
     problem: str = ""
-    notes: list[str] = field(default_factory=list)
+    # What was seen that is no failed request of a run.
+    findings: list[str] = field(default_factory=list)
     load_before: tuple[float, ...] = ()
     load_after: tuple[float, ...] = ()
 
@@ -68,7 +71,7 @@ class Result:
         return not self.problem and not any(self.failures(request) for request in self.labels)
 
     def remarks(self) -> list[str]:
-        """Return what the tables do not say: why there are no numbers, which runs had failures, what Locust said."""
+        """Return what the tables do not say: why there are no numbers, which runs had failures, what else was seen."""
         remarks = [f"NOT MEASURED: {self.problem}"] if self.problem else []
         for request, label in self.labels.items():
             failed = [
@@ -79,7 +82,7 @@ class Result:
             if failed:
                 remarks.append(f"FAILED REQUESTS, {label}: {', '.join(failed)}")
         where = f"{self.scenario}, kwik {self.kwik}, {count(self.workers, 'worker')}"
-        return [f"{where}: {remark}" for remark in remarks + self.notes]
+        return [f"{where}: {remark}" for remark in remarks + self.findings]
 
 
 def read_numbers(file: Path, request: str) -> Numbers | None:
@@ -91,6 +94,17 @@ def read_numbers(file: Path, request: str) -> Numbers | None:
     requests, failures = int(row["Request Count"]), int(row["Failure Count"])
     rps = float(row["Requests/s"]) * (requests - failures) / requests
     return Numbers(requests, failures, rps, float(row["50%"]), float(row["95%"]), float(row["99%"]))
+
+
+def in_order(results: list[Result]) -> list[Result]:
+    """Return the results with 1.18 before 2.0 in each scenario: they are not always measured in this order."""
+    places = {place: number for number, place in enumerate(dict.fromkeys((r.workers, r.scenario) for r in results))}
+    return sorted(results, key=lambda r: (places[r.workers, r.scenario], r.kwik != OLD))
+
+
+def notes(results: list[Result]) -> list[str]:
+    """Return what a reader has to know of the scenarios that were measured."""
+    return [f"{scenario}: {note}" for scenario, note in {r.scenario: r.note for r in results}.items() if note]
 
 
 def show(value: float | None) -> str:
@@ -126,7 +140,7 @@ def result_table(results: list[Result]) -> str:
     """Return the table for the terminal: a row for each configuration and kind of request."""
     header = ["scenario", "kwik", "workers", "users", "requests/s", "p50 ms", "p95 ms", "p99 ms", "failed"]
     rows = [[*header, "requests/s of each run", "load before", "load after"]]
-    for result in results:
+    for result in in_order(results):
         for request, label in result.labels.items():
             medians = [show(result.median(request, number)) for number in ("rps", "p50", "p95", "p99")]
             spread = [str(result.failures(request)), result.rps_of_runs(request)]
@@ -139,10 +153,12 @@ def markdown(conditions: list[str], versions: list[list[str]], results: list[Res
     """Return a page with the conditions and, for each number of workers, a table with the versions side by side."""
     parts = ["## Conditions", "\n".join(f"- {condition}" for condition in conditions), markdown_table(versions)]
     for workers in dict.fromkeys(result.workers for result in results):
-        chosen = [result for result in results if result.workers == workers]
+        chosen = [result for result in in_order(results) if result.workers == workers]
         parts += [f"## {count(workers, 'worker')}", markdown_table(_side_by_side(chosen))]
         parts += ["Each run, and the load average (1, 5 and 15 minutes):", markdown_table(_runs(chosen))]
-    if remarks := [remark for result in results for remark in result.remarks()]:
+    if noted := notes(results):
+        parts += ["## Notes", "\n".join(f"- {note}" for note in noted)]
+    if remarks := [remark for result in in_order(results) for remark in result.remarks()]:
         parts += ["## Remarks", "\n".join(f"- {remark}" for remark in remarks)]
     return "\n\n".join(parts) + "\n"
 

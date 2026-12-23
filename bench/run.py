@@ -46,7 +46,7 @@ from machine import (
     pinned,
     running,
 )
-from report import NEW, OLD, Result, count, markdown, read_numbers, result_table, text_table
+from report import NEW, OLD, Numbers, Result, count, in_order, markdown, notes, read_numbers, result_table, text_table
 
 BENCH = Path(__file__).resolve().parent
 CHECKOUT = BENCH.parent
@@ -58,8 +58,8 @@ LOCUST_VERSION = "2.48.0"
 OLD_TAG = "v1.18.0"
 # Connections of each worker. kwik's default is a pool of 10 and an overflow of 20, for both versions.
 DEFAULT_POOL = 30
-# With its default 1.18 blocks itself under load: see the README. What is above OLD_POOL_SIZE is overflow.
-OLD_POOL, OLD_POOL_SIZE = 45, 20
+# With its default, and with less than 61 connections for 100 users, 1.18 can block itself: see the README.
+OLD_POOL = 65
 # Connections of the scripts, and those that PostgreSQL keeps for administrators.
 SPARE_CONNECTIONS = 20
 PACKAGES = {
@@ -93,21 +93,42 @@ class Scenario:
     items: bool = False
     # Locust's names of the requests where there are several kinds, which then have numbers of their own.
     requests: tuple[str, ...] = ()
+    # What a reader of the tables has to know.
+    note: str = ""
 
     def labels(self) -> dict[str, str]:
         """Return what the tables call each kind of request, by Locust's name of it."""
         return {request: f"{self.name}: {request}" for request in self.requests} or {self.name: self.name}
 
 
+LIST_NOTE = (
+    "1.18 sends eight statements for a request and 2.0 four, because 2.0 no longer loads the roles and permissions of "
+    "every user that it reads. This is part of the difference here and in the scenarios that send the same request."
+)
+STORE_NOTE = (
+    "nearly all that 1.18 loses against `list` is the price of its dependency override, the documented way to such a "
+    "store there: with any override FastAPI works out the dependencies of the route again for each request. 1.18 also "
+    "reads the row of the session twice for each request, 2.0 once. So the ratio says little about async."
+)
+LOGIN_NOTE = "bcrypt works outside of the interpreter's lock, so one worker already uses all CPUs of the server."
+MIXED_NOTE = (
+    "read both rows together. The version that answers `burn` faster gets more of it to do, and `list` pays for that."
+)
+MIXED_RATE_NOTE = (
+    "`burn` is asked for at a fixed rate. As long as both versions keep up with it they do the same slow work, and "
+    "their rows of `list` can be compared."
+)
+
 SCENARIOS = {
     scenario.name: scenario
     for scenario in (
         Scenario("minimal", app="minimal"),
-        Scenario("list"),
-        Scenario("list_store", store=True),
-        Scenario("login", users=20),
-        Scenario("bulk_update", items=True),
-        Scenario("mixed", requests=("list", "burn")),
+        Scenario("list", note=LIST_NOTE),
+        Scenario("list_store", store=True, note=STORE_NOTE),
+        Scenario("login", users=20, note=LOGIN_NOTE),
+        Scenario("bulk_update", users=20, items=True),
+        Scenario("mixed", requests=("list", "burn"), note=MIXED_NOTE),
+        Scenario("mixed_rate", requests=("list", "burn"), note=MIXED_RATE_NOTE),
     )
 }
 
@@ -185,7 +206,8 @@ class Bench:
     def measure(self, scenario: Scenario, kwik: str, workers: int) -> Result:
         """Measure one configuration. What keeps it from its end is in the result, and the next one goes on."""
         users = self.options.users or scenario.users
-        result = Result(scenario.name, scenario.labels(), kwik, workers, users, load_before=os.getloadavg())
+        result = Result(scenario.name, scenario.labels(), kwik, workers, users, scenario.note)
+        result.load_before = os.getloadavg()
         directory = self.raw / f"{scenario.name}-{kwik}-{workers}w"
         directory.mkdir(parents=True)
         try:
@@ -208,12 +230,15 @@ class Bench:
             wait_for_server(server, log, result.workers)
             url = f"http://127.0.0.1:{port}"
             token = self._check_answers(scenario, url)
-            self._run_locust(result, url, token, directory / "warm-up", self.options.warm_up)
+            warm_up = self._run_locust(result, url, token, directory / "warm-up", self.options.warm_up)
+            for name, numbers in warm_up.items():
+                if numbers is None or numbers.failures:
+                    failed = f"{numbers.failures} of {numbers.requests} failed" if numbers else "none came to its end"
+                    result.findings.append(f"requests of the warm-up, {result.labels[name]}: {failed}")
+                    print(f"  warm-up, {name}: {failed}", flush=True)
             refuse_dead_server(server, log, "the warm-up")
             for number in range(1, self.options.runs + 1):
-                files = directory / f"run-{number}"
-                self._run_locust(result, url, token, files, self.options.duration)
-                run = {name: read_numbers(files.with_name(f"{files.name}_stats.csv"), name) for name in result.labels}
+                run = self._run_locust(result, url, token, directory / f"run-{number}", self.options.duration)
                 if None not in run.values():
                     result.runs.append(run)
                     for name, numbers in run.items():
@@ -225,11 +250,10 @@ class Bench:
 
     def _environment(self, scenario: Scenario, result: Result, port: int) -> dict[str, str]:
         """Return the environment of the server and of the seed. What is not here keeps kwik's default."""
-        pool = {}
+        pool: dict[str, str] = {}
         if result.kwik == OLD and not self.options.default_pool:
-            size = min(OLD_POOL_SIZE, self.options.old_pool)
-            pool["KWIK_POSTGRES_POOL_SIZE"] = str(size)
-            pool["KWIK_POSTGRES_MAX_OVERFLOW"] = str(self.options.old_pool - size)
+            # All of them stay open. Those of an overflow are closed when they are not needed, and opened again.
+            pool = {"KWIK_POSTGRES_POOL_SIZE": str(self.options.old_pool), "KWIK_POSTGRES_MAX_OVERFLOW": "0"}
         return environment(
             **pool,
             KWIK_APP_ENV="production",
@@ -270,8 +294,12 @@ class Bench:
                 ask(client, "GET", "/burn")
             return login["access_token"]
 
-    def _run_locust(self, result: Result, url: str, token: str, files: Path, seconds: int) -> None:
-        """Put the server under load for some seconds. The names of what Locust writes begin with `files`."""
+    def _run_locust(self, result: Result, url: str, token: str, files: Path, seconds: int) -> dict[str, Numbers | None]:
+        """
+        Put the server under load for some seconds and return the numbers of each kind of request.
+
+        The names of what Locust writes begin with `files`.
+        """
         users = str(result.users)
         command = [*pinned(self.pinning.locust), "uv", "run", "--no-project", "--python", sys.executable]
         command += ["--with", f"locust=={LOCUST_VERSION}", "locust", "--headless", "--only-summary"]
@@ -296,7 +324,8 @@ class Bench:
             msg = f"requests of {files.name} were still open {OPEN_REQUESTS_SECONDS} seconds after its end"
             raise BenchError(msg)
         if "CPU usage" in text:
-            result.notes.append(f"Locust used more than 90% of a CPU in {files.name} and may be the limit")
+            result.findings.append(f"Locust used more than 90% of a CPU in {files.name} and may be the limit")
+        return {name: read_numbers(files.with_name(f"{files.name}_stats.csv"), name) for name in result.labels}
 
 
 def ask(client: httpx2.Client, method: str, path: str, **request: object) -> object:
@@ -351,7 +380,7 @@ def parse_options() -> argparse.Namespace:
     parser.add_argument("--scenario", required=True, choices=[*SCENARIOS, "all"], **several, help="one, several or all")
     parser.add_argument("--kwik", choices=[OLD, NEW], **several, help="one or both, which is the default")
     parser.add_argument("--workers", type=positive, **several, help="processes of the server; 1 by default")
-    parser.add_argument("--users", type=positive, help="of Locust; 100 by default, 20 for login")
+    parser.add_argument("--users", type=positive, help="of Locust; 100 by default, 20 for login and bulk_update")
     parser.add_argument("--runs", type=positive, default=3, help="3 by default")
     parser.add_argument("--duration", type=positive, default=30, help="seconds of a run; 30 by default")
     parser.add_argument("--warm-up", type=positive, default=5, help="seconds that do not count; 5 by default")
@@ -372,15 +401,28 @@ def parse_options() -> argparse.Namespace:
     return options
 
 
+def check_new_file(file: Path) -> None:
+    """Refuse a file that exists or cannot be made, before anything is measured."""
+    try:
+        is_there = file.exists()
+        file.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        msg = f"{file} cannot be written: {error}"
+        raise BenchError(msg) from error
+    if is_there:
+        msg = f"{file} is there already, and may have text written by hand: move it, or name another"
+        raise BenchError(msg)
+    if not os.access(file.parent, os.W_OK):
+        msg = f"{file} cannot be written: no permission for its directory"
+        raise BenchError(msg)
+
+
 def measure_all(options: argparse.Namespace, results: list[Result]) -> None:
     """Measure what the command line asks for. `results` has what is measured so far, also when this is cut short."""
     by_hand = (options.server_cpus, options.postgres_cpus, options.locust_cpus)
     pinning = choose_pinning(by_hand, wanted=not options.no_pinning)
     if options.markdown:
-        if options.markdown.exists():
-            msg = f"{options.markdown} is there already, and may have text written by hand: move it, or name another"
-            raise BenchError(msg)
-        options.markdown.parent.mkdir(parents=True, exist_ok=True)
+        check_new_file(options.markdown)
     raw = RAW / f"{datetime.now(UTC):%Y-%m-%dT%H%M%SZ}"
     connections = max(options.workers) * max(DEFAULT_POOL, options.old_pool) + SPARE_CONNECTIONS
     with TemporaryDirectory(prefix="kwik-bench-") as name, Postgres(pinning.postgres, connections) as postgres:
@@ -389,7 +431,10 @@ def measure_all(options: argparse.Namespace, results: list[Result]) -> None:
             kwiks = {kwik: old_kwik(scratch) if kwik == OLD else new_kwik() for kwik in options.kwik}
             bench = Bench(options, pinning, postgres, kwiks, raw, scratch)
             print("", *bench.conditions(), "", text_table(bench.versions()), "", f"Files: {raw}", "", sep="\n")
-            todo = list(product(options.workers, options.scenario, options.kwik))
+            # The versions swap their order from one scenario to the next: what changes slowly on the machine, such as
+            # its temperature, then does not always meet the same one second.
+            pairs = enumerate(product(options.workers, options.scenario))
+            todo = [(*pair, kwik) for n, pair in pairs for kwik in options.kwik[:: -1 if n % 2 else 1]]
             for number, (workers, scenario, kwik) in enumerate(todo, start=1):
                 print(f"{number}/{len(todo)}: {scenario}, kwik {kwik}, {count(workers, 'worker')}", flush=True)
                 results.append(bench.measure(SCENARIOS[scenario], kwik, workers))
@@ -412,7 +457,8 @@ def main() -> int:
         return 2
     finally:
         if results:
-            print("", result_table(results), *(remark for result in results for remark in result.remarks()), sep="\n")
+            remarks = [remark for result in in_order(results) for remark in result.remarks()]
+            print("", result_table(results), "", *notes(results), *remarks, sep="\n")
             print(f"\n{(time.monotonic() - started) / 60:.1f} minutes")
     return 0 if all(result.is_clean() for result in results) else 1
 

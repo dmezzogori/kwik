@@ -48,7 +48,9 @@ def exit_on_signals() -> None:
 
     def stop(signum: int, _frame: object) -> NoReturn:
         ignore_signals()
-        print("\nstopping", flush=True)
+        # Not `print`, which fails when the signal comes during another `print`. A closed terminal takes no text at all.
+        with suppress(OSError):
+            os.write(sys.stdout.fileno(), b"\nstopping\n")
         raise SystemExit(128 + signum)
 
     for each in STOP_SIGNALS:
@@ -59,6 +61,25 @@ def ignore_signals() -> None:
     """Ignore Ctrl-C, SIGTERM and SIGHUP from now on: only the cleaning up is left."""
     for each in STOP_SIGNALS:
         signal.signal(each, signal.SIG_IGN)
+
+
+@contextmanager
+def signals_held() -> Iterator[None]:
+    """
+    Let a signal take effect only at the end of the block.
+
+    A process is started and its handle kept in such a block: a signal in between would leave a process that nothing
+    ends. The caller has the block inside of the `try` whose end uses the handle.
+    """
+    came: list[int] = []
+    handlers = {each: signal.signal(each, lambda signum, _frame: came.append(signum)) for each in STOP_SIGNALS}
+    try:
+        yield
+    finally:
+        for each, handler in handlers.items():
+            signal.signal(each, handler)
+        if came:
+            signal.raise_signal(came[0])
 
 
 def environment(**variables: str) -> dict[str, str]:
@@ -80,21 +101,24 @@ def call(*command: str, cwd: Path | None = None, env: dict[str, str] | None = No
     It has a process group of its own, so Ctrl-C reaches only this script, which then ends the command, or lets it come
     `to_the_end` first: a `docker run` that is cut short does not tell whether there is a container.
     """
-    process = subprocess.Popen(  # noqa: S603
-        command,
-        cwd=cwd,
-        env=env or environment(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
+    process = None
     try:
+        with signals_held():
+            process = subprocess.Popen(  # noqa: S603
+                command,
+                cwd=cwd,
+                env=env or environment(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
         output, errors = process.communicate()
     except BaseException:
-        if not to_the_end:
-            signal_group(process, signal.SIGTERM)
-        process.communicate()
+        if process is not None:
+            if not to_the_end:
+                signal_group(process, signal.SIGTERM)
+            process.communicate()
         raise
     if process.returncode != 0:
         name = " ".join(Path(part).name for part in command[:2])
@@ -112,27 +136,34 @@ def running(
 
     It has a process group of its own. At the end the group gets SIGTERM and, after `patience` seconds, SIGKILL.
     """
-    with log.open("wb") as output:
-        process = subprocess.Popen(  # noqa: S603
-            command,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        try:
-            yield process
-        finally:
-            try:
-                signal_group(process, signal.SIGTERM)
-                with suppress(subprocess.TimeoutExpired):
-                    process.wait(timeout=patience)
-            finally:
-                # Also after a clean end, for children that outlived their parent.
-                signal_group(process, signal.SIGKILL)
-                process.wait()
+    process = None
+    try:
+        with log.open("wb") as output, signals_held():
+            process = subprocess.Popen(  # noqa: S603
+                command,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        yield process
+    finally:
+        if process is not None:
+            _end(process, patience)
+
+
+def _end(process: subprocess.Popen, patience: int) -> None:
+    """End the process group that `process` leads."""
+    try:
+        signal_group(process, signal.SIGTERM)
+        with suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=patience)
+    finally:
+        # Also after a clean end, for children that outlived their parent.
+        signal_group(process, signal.SIGKILL)
+        process.wait()
 
 
 def free_port() -> int:
@@ -180,7 +211,10 @@ def parse_cpus(text: str) -> tuple[int, ...]:
     cpus: set[int] = set()
     for part in text.strip().split(","):
         first, _, last = part.partition("-")
-        cpus.update(range(int(first), int(last or first) + 1))
+        numbers = range(int(first), int(last or first) + 1)
+        if not numbers:
+            raise ValueError(text)
+        cpus.update(numbers)
     return tuple(sorted(cpus))
 
 
