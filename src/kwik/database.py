@@ -27,7 +27,7 @@ from sqlalchemy import create_engine as _create_engine
 from sqlalchemy import event
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IllegalStateChangeError
-from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, AsyncSessionTransaction, async_sessionmaker
 from sqlalchemy.ext.asyncio import async_session as _async_session_for
 from sqlalchemy.ext.asyncio import create_async_engine as _create_async_engine
 from sqlalchemy.orm import Session, SessionTransaction, sessionmaker
@@ -41,13 +41,15 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Generator
     from types import TracebackType
 
-    from sqlalchemy.engine import Engine
-    from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+    from sqlalchemy.engine import Engine, ExceptionContext
+    from sqlalchemy.ext.asyncio import AsyncConnection
     from sqlalchemy.pool import Pool
 
     from kwik.settings import BaseKwikSettings
 
 _POOL_RECYCLE_SECONDS = 3600
+# What stands in the text of an error in place of what PostgreSQL says of the row.
+_HIDDEN_VALUES = "(hidden, see POSTGRES_HIDE_PARAMETERS)"
 _PENDING_KEY = "kwik_after_commit"
 _READY_KEY = "kwik_after_commit_ready"
 _END_KEY = "kwik_after_commit_end"
@@ -106,9 +108,10 @@ def _notify_engine_created(engine: Engine | AsyncEngine) -> None:
         callback(engine)
 
 
-def _pool_arguments(settings: BaseKwikSettings, poolclass: type[Pool] | None) -> dict[str, Any]:
-    """Pool arguments from settings; the sizing ones only for a queue pool, the default."""
+def _engine_arguments(settings: BaseKwikSettings, poolclass: type[Pool] | None) -> dict[str, Any]:
+    """Engine arguments from settings; the ones that size the pool only for a queue pool, the default."""
     arguments: dict[str, Any] = {
+        "hide_parameters": settings.POSTGRES_HIDE_PARAMETERS,
         "pool_pre_ping": True,  # Validates connections before use
         "pool_recycle": _POOL_RECYCLE_SECONDS,  # PostgreSQL's idle timeout is often 8 hours
     }
@@ -122,6 +125,32 @@ def _pool_arguments(settings: BaseKwikSettings, poolclass: type[Pool] | None) ->
     if poolclass is not None:
         arguments["poolclass"] = poolclass
     return arguments
+
+
+def _hide_row_values(context: ExceptionContext) -> None:
+    """
+    Take the detail and the context that PostgreSQL adds to an error out of its text.
+
+    They quote values, which `hide_parameters` leaves there: "Key (email)=(...) already exists", or the whole row that
+    violates a constraint. Code that needs them finds them in ``error.orig.diag``.
+    """
+    diagnostics = getattr(context.original_exception, "diag", None)
+    if diagnostics is None:
+        # No error of psycopg.
+        return
+    for quoted in filter(None, (diagnostics.message_detail, diagnostics.context)):
+        for error in filter(None, (context.original_exception, context.sqlalchemy_exception)):
+            error.args = tuple(
+                part.replace(quoted, _HIDDEN_VALUES) if isinstance(part, str) else part for part in error.args
+            )
+
+
+def _prepare_engine(engine: Engine | AsyncEngine, settings: BaseKwikSettings) -> None:
+    """Hide the values of rows in the errors of a new engine, unless the settings show them, and announce the engine."""
+    if settings.POSTGRES_HIDE_PARAMETERS:
+        sync_engine = engine.sync_engine if isinstance(engine, AsyncEngine) else engine
+        event.listen(sync_engine, "handle_error", _hide_row_values)
+    _notify_engine_created(engine)
 
 
 def create_engine(settings: BaseKwikSettings) -> Engine:
@@ -140,12 +169,14 @@ def create_engine(settings: BaseKwikSettings) -> Engine:
     Engine
         Configured SQLAlchemy engine with connection pooling, pre-ping
         validation, and automatic connection recycling. A checkout that finds
-        the pool exhausted fails after POSTGRES_POOL_TIMEOUT seconds. The callbacks
-        registered with ``on_engine_created`` are called with it.
+        the pool exhausted fails after POSTGRES_POOL_TIMEOUT seconds. Its errors
+        leave out the values of the statement and of the row, unless
+        POSTGRES_HIDE_PARAMETERS is off. The callbacks registered with
+        ``on_engine_created`` are called with it.
 
     """
-    engine = _create_engine(settings.SQLALCHEMY_DATABASE_URI, **_pool_arguments(settings, None))
-    _notify_engine_created(engine)
+    engine = _create_engine(settings.SQLALCHEMY_DATABASE_URI, **_engine_arguments(settings, None))
+    _prepare_engine(engine, settings)
     return engine
 
 
@@ -171,14 +202,16 @@ def create_async_engine(
     Returns
     -------
     AsyncEngine
-        The engine; the callbacks registered with ``on_engine_created`` are called with it.
+        The engine, whose errors leave out the values of the statement and of the row unless
+        POSTGRES_HIDE_PARAMETERS is off; the callbacks registered with ``on_engine_created`` are
+        called with it.
 
     """
     url = make_url(settings.SQLALCHEMY_DATABASE_URI)
     if database is not None:
         url = url.set(database=database)
-    engine = _create_async_engine(url, **_pool_arguments(settings, poolclass))
-    _notify_engine_created(engine)
+    engine = _create_async_engine(url, **_engine_arguments(settings, poolclass))
+    _prepare_engine(engine, settings)
     return engine
 
 

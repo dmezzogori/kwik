@@ -112,6 +112,12 @@ Example: with 4 workers and the defaults, the workers can open 4 × 30 = 120 con
 That is more than PostgreSQL's default `max_connections` of 100, so lower the overflow
 (for example `POSTGRES_MAX_OVERFLOW=10`, giving 80) or raise the server's limit.
 
+## What a database error says {#error-values}
+
+The errors of kwik’s engines name the statement, the constraint and the column, but not the values: neither the parameters of the statement nor the detail in which PostgreSQL quotes the row, such as `Key (email)=(...) already exists`. An error that nobody catches goes to the log, and with it would go e-mail addresses and password hashes. `POSTGRES_HIDE_PARAMETERS=False` (`KWIK_POSTGRES_HIDE_PARAMETERS`) shows them, for example in local development; the `settings` fixture of the testing plugin does so too. The first line of an error can still quote one value that PostgreSQL could not read, as in `invalid input syntax for type integer: "abc"`.
+
+Code that needs the values finds them in the error: `error.params`, and `error.orig.diag.message_detail`.
+
 ## Work after a commit {#after-commit}
 
 A mail or a task that is sent before the commit may speak of a row that never comes to exist. `after_commit` runs a callback once the transaction has committed:

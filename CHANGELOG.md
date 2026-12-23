@@ -56,6 +56,7 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 - A user is loaded without roles and permissions, so requests with a bearer token send fewer statements. The token is decoded, its auth session checked and its user loaded once per request, however many dependencies need them.
 - When a client leaves a streaming response during a statement, the last commit can fail. kwik then rolls back and logs one warning.
 - A subclass of `ValueError` that kwik answers with "Invalid request" (400), such as a pydantic `ValidationError` in an endpoint, logs a warning with its class, the method and the path. Its message, which may quote data, is not logged.
+- **The errors of the database leave out the values of the row**: the parameters of the statement, and the detail in which PostgreSQL quotes them. They went to the log with every error that nobody caught. `POSTGRES_HIDE_PARAMETERS=False` shows them, as the `settings` fixture of the testing plugin does.
 - The token for a password reset names its type, `reset`, and `POST /login/reset-password` accepts no other. Reset tokens of 1.18, which name none, work until they expire after 48 hours.
 - `import kwik` no longer imports `kwik.testing`, and with it pytest and Testcontainers. The attribute `kwik.testing` imports it on first use, and `from kwik import *` leaves it out.
 - The command `kwik` finds the application that it is given in the current directory too, as `uvicorn` does. It has the options `--help` and `--version`, and refuses arguments that it does not know.

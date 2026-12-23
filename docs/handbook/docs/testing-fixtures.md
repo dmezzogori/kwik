@@ -38,7 +38,7 @@ Override: if you don’t want a container, override `settings` in your project t
 
 ### settings (session)
 
-Creates `kwik.settings.BaseKwikSettings` configured to use the `postgres` container’s connection info. This is the single source of truth for DB connectivity across the fixtures.
+Creates `kwik.settings.BaseKwikSettings` configured to use the `postgres` container’s connection info. This is the single source of truth for DB connectivity across the fixtures. It sets `POSTGRES_HIDE_PARAMETERS=False`, so a failing statement [shows its values](database.md#error-values).
 
 Provided values:
 

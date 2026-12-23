@@ -641,6 +641,12 @@ requests come at the same time. An assignment that exists already is no error, a
 `ApiKey.prefix` is `kwik_`; it was `tbk_`. A key that exists keeps what is stored and goes on working. If your keys begin
 with something else, say so where you make them: `ApiKey(..., prefix="tbk_")`.
 
+### Settings and the log {#application-settings}
+
+- The errors of the database no longer show the values of a row, which went to the log with them. Code that searches the
+  text of an `IntegrityError` for a value has to read `error.orig.diag` instead. `POSTGRES_HIDE_PARAMETERS=False` brings
+  them back: see [What a database error says](database.md#error-values).
+
 ### Auth session stores {#auth-stores}
 
 The methods of a store become `async def`, and `revoke_user`, which 1.18 could do without, is one that every store has:

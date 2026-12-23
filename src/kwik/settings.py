@@ -154,6 +154,8 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     POSTGRES_POOL_SIZE: PositiveInt = 10  # connections kept open
     POSTGRES_MAX_OVERFLOW: NonNegativeInt = 20  # extra connections opened under load
     POSTGRES_POOL_TIMEOUT: PositiveFloat = 10.0  # seconds a checkout waits before failing
+    # Leave the values of a row (e-mail addresses, password hashes) out of the errors of the database, which are logged.
+    POSTGRES_HIDE_PARAMETERS: bool = True
     SQLALCHEMY_DATABASE_URI: str = ""
 
     # Project settings
