@@ -1,4 +1,4 @@
-"""Static list of lazily loaded relationships and of the model code that reads them."""
+"""Static list of relationships and columns that a read of them loads, and of the model code that reads them."""
 
 from __future__ import annotations
 
@@ -26,10 +26,13 @@ if TYPE_CHECKING:
     from kwik_migrate.index import ModuleInfo, ProjectIndex
 
 RELATIONSHIP_NAMES = frozenset({"sqlalchemy.orm.relationship", "sqlalchemy.orm.relationships.relationship"})
+COLUMN_NAMES = frozenset(f"sqlalchemy.orm.{name}" for name in ("mapped_column", "column_property", "deferred"))
 ANNOTATION_LAZY = {"sqlalchemy.orm.DynamicMapped": "dynamic", "sqlalchemy.orm.WriteOnlyMapped": "write_only"}
 EAGER = frozenset({"joined", "selectin", "subquery", "raise", "raise_on_sql", "noload", "immediate"})
 ASYNC_UNSAFE = frozenset({"dynamic", "write_only"})
 DEFAULT_LAZY = "select"
+DEFERRED = "deferred"
+"""The name of a function and of the option of the others, and here how such a column is loaded."""
 NOT_LITERAL = "lazy value not a literal"
 EAGER_FIX = (
     'use lazy="selectin" or load it explicitly with selectinload/joinedload where it is read, and run the tests after '
@@ -37,6 +40,7 @@ EAGER_FIX = (
     'foreign key are missing afterwards, until `session.refresh(<object>, ["{}"])`'
 )
 READ_FIX = "load the relationship explicitly in the query (selectinload or joinedload) before reading it"
+UNDEFER_FIX = "load the column with the object, with `undefer(...)` in the options of the statement or of `get`"
 COLUMN_FIX = (
     "refresh the object explicitly after the commit, or keep the attribute loaded (expire_on_commit=False, undefer)"
 )
@@ -47,7 +51,7 @@ P95 = 0.95
 
 @dataclass(frozen=True)
 class LazyRelationship:
-    """A relationship that is loaded on first access."""
+    """A relationship that is loaded on first access, or a deferred column."""
 
     model: str
     attribute: str
@@ -99,6 +103,11 @@ class _Collector(libcst.CSTVisitor):
         self.classes: list[_ClassInfo] = []
         self.entries: list[Entry] = []
         self.lazy: list[LazyRelationship] = []
+        self.deferring: dict[str, str] = {}
+        """The functions of the module that return a deferred column, each with what is to say of its option."""
+        self.made: list[tuple[_ClassInfo, LazyRelationship, list[str]]] = []
+        """What a class body gets from a function that may be one of the project, with its names."""
+        self._function = ""
         self._scopes: list[tuple[str, _ClassInfo | None]] = []
         self._names: list[str] = []
         self._method: tuple[_ClassInfo, str, str] | None = None
@@ -133,6 +142,8 @@ class _Collector(libcst.CSTVisitor):
 
     def visit_FunctionDef(self, node: libcst.FunctionDef) -> bool:
         kind, cls = self._scopes[-1] if self._scopes else ("module", None)
+        if not self._scopes:
+            self._function = node.name.value
         self._scopes.append(("function", None))
         if kind == "class" and cls is not None and self._method is None:
             decorators = {d.decorator.value for d in node.decorators if isinstance(d.decorator, libcst.Name)}
@@ -145,6 +156,11 @@ class _Collector(libcst.CSTVisitor):
         self._scopes.pop()
         if self._method is not None and self._method[1] == original_node.name.value and self._scopes[-1][0] == "class":
             self._method = None
+
+    def visit_Return(self, node: libcst.Return) -> None:
+        is_of_function = len(self._scopes) == 1 and isinstance(node.value, libcst.Call)
+        if is_of_function and (note := self._deferral(node.value)) is not None:  # type: ignore[arg-type]
+            self.deferring[f"{self.info.name}.{self._function}"] = note
 
     def visit_AugAssign(self, node: libcst.AugAssign) -> None:
         self._augmented.add(id(node.target))
@@ -162,8 +178,16 @@ class _Collector(libcst.CSTVisitor):
             cls.reads.append((method, node.attr.value, self._line(node)))
 
     def visit_Assign(self, node: libcst.Assign) -> None:
-        if len(node.targets) == 1 and isinstance(node.targets[0].target, libcst.Name):
-            self._relationship(node.targets[0].target.value, None, node.value, node)
+        target = node.targets[0].target
+        if len(node.targets) > 1:
+            return
+        if isinstance(target, libcst.Name):
+            self._relationship(target.value, None, node.value, node)
+        elif not self._scopes and isinstance(target, libcst.Attribute) and isinstance(node.value, libcst.Call):
+            of = target.value.value if isinstance(target.value, libcst.Name) else ""
+            called = self._qualified_names(node.value.func)
+            if (cls := next((cls for cls in self.classes if cls.name == of), None)) is not None:
+                self._column(cls, target.attr.value, node, node.value, called)
 
     def visit_AnnAssign(self, node: libcst.AnnAssign) -> None:
         if isinstance(node.target, libcst.Name) and node.value is not None:
@@ -178,8 +202,11 @@ class _Collector(libcst.CSTVisitor):
     ) -> None:
         if not self._scopes or self._scopes[-1][0] != "class" or not isinstance(value, libcst.Call):
             return
-        cls = self._scopes[-1][1]
-        if cls is None or not RELATIONSHIP_NAMES & set(self._qualified_names(value.func)):
+        cls, called = self._scopes[-1][1], self._qualified_names(value.func)
+        if cls is None:
+            return
+        if not RELATIONSHIP_NAMES.intersection(called):
+            self._column(cls, attribute, node, value, called)
             return
         lazy = self._lazy_of(value, annotation)
         if lazy is None:
@@ -190,6 +217,37 @@ class _Collector(libcst.CSTVisitor):
         cls.rels[attribute] = rel
         self.lazy.append(rel)
         self._report(cls, rel, lazy)
+
+    def _column(
+        self, cls: _ClassInfo, attribute: str, node: libcst.CSTNode, value: libcst.Call, called: list[str]
+    ) -> None:
+        """Report what a class body, or a statement after the class, gives a model, when it is a deferred column."""
+        column = LazyRelationship(cls.qualified, attribute, DEFERRED, self.info.path, self._line(node))
+        if COLUMN_NAMES.isdisjoint(called):
+            self.made.append((cls, column, called))
+        else:
+            self.report_column(cls, column, self._deferral(value))
+
+    def report_column(self, cls: _ClassInfo, column: LazyRelationship, note: str | None) -> None:
+        """Report a column that is deferred when there is a ``note`` on it, which may be empty."""
+        cls.rels[column.attribute] = None if note is None else column
+        if note is not None:
+            where = f"{cls.name}.{column.attribute}"
+            message = f"{where} is a deferred column, which its first read loads with a query{note}"
+            fix = f"load it with the object where it is read, with `undefer({where})` in the options of the statement"
+            self.entries.append(Entry("LZ004", column.path, column.line, message, fix, "review"))
+
+    def _deferral(self, call: libcst.Call) -> str | None:
+        """Return what to say of a deferred column that a call makes, often nothing; None when it makes none."""
+        called = COLUMN_NAMES.intersection(self._qualified_names(call.func))
+        given = {arg.keyword.value: arg.value for arg in call.args if arg.keyword is not None} if called else {}
+        says = {name: value.value if isinstance(value, libcst.Name) else "" for name, value in given.items()}
+        if not called or "True" in {says.get("raiseload"), says.get("deferred_raiseload")}:
+            return None  # to read one that raises fails today, too
+        if "deferred_group" in given or any(name.endswith(f".{DEFERRED}") for name in called):
+            return ""
+        option = says.get(DEFERRED, "False")
+        return None if option == "False" else "" if option == "True" else f" (`{DEFERRED}` is not a literal)"
 
     def _report(self, cls: _ClassInfo, rel: LazyRelationship, lazy: _Lazy) -> None:
         where = f"{cls.name}.{rel.attribute}"
@@ -255,24 +313,37 @@ def _effective(
 
 
 def analyse(index: ProjectIndex) -> tuple[list[LazyRelationship], Report]:
-    """List the lazy relationships of the indexed models and the model code that reads them."""
+    """
+    List the lazy relationships of the indexed models, and report them, the deferred columns and what reads either.
+
+    A column is followed into the function of the project that returns it, unless that is a method or gives it a name.
+    """
     report = Report(root=index.root)
     report.extend(index.parse_errors)
     relationships: list[LazyRelationship] = []
     classes: dict[str, _ClassInfo] = {}
+    collectors: list[_Collector] = []
+    deferring: dict[str, str] = {}
     for module in index.iter_modules():
         collector = _Collector(module)
         module.wrapper.visit(collector)
         relationships.extend(collector.lazy)
-        report.extend(collector.entries)
         classes.update({c.qualified: c for c in collector.classes})
+        collectors.append(collector)
+        deferring |= collector.deferring
+    for collector in collectors:
+        for cls, column, called in collector.made:
+            if (name := next((name for name in called if name in deferring), None)) is not None:
+                collector.report_column(cls, column, deferring[name])
+        report.extend(collector.entries)
     for cls in classes.values():
         lazy = {a: r for a, r in _effective(cls, classes).items() if r is not None}
         for method, attribute, line in cls.reads:
             if (rel := lazy.get(attribute)) is None:
                 continue
-            message = f"{cls.name}.{method} reads lazy relationship {classes[rel.model].name}.{attribute}"
-            report.add(Entry("LZ003", cls.path, line, message, READ_FIX, "review"))
+            what, fix = ("deferred column", UNDEFER_FIX) if rel.lazy == DEFERRED else ("lazy relationship", READ_FIX)
+            message = f"{cls.name}.{method} reads {what} {classes[rel.model].name}.{attribute}"
+            report.add(Entry("LZ003", cls.path, line, message, fix, "review"))
     return relationships, report
 
 

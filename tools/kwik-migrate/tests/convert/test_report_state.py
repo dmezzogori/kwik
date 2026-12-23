@@ -2190,6 +2190,91 @@ def test_relationships_of_the_models_of_kwik(tmp_path: Path, body: str) -> None:
     check_body(tmp_path, body, before=KWIK_MODELS)
 
 
+COUNTS = (
+    "from sqlalchemy.orm import column_property\n"
+    "def count_of(model):\n    return column_property(func.count(model), deferred=True)\n"
+    "def name_of(model):\n    return column_property(model.name)\n"
+)
+TEXTS = (
+    "from kwik.models import Base\nfrom sqlalchemy.orm import Mapped, column_property, deferred, mapped_column\n"
+    "from sqlalchemy.orm import relationship\nfrom app.counts import count_of, name_of\n"
+    "class Page(Base):\n    id: Mapped[int] = mapped_column(primary_key=True)\n    title: Mapped[str]\n"
+    "    body: Mapped[str] = mapped_column(deferred=True)\n    note: Mapped[str] = deferred(mapped_column())\n"
+    "    long: Mapped[str] = mapped_column(deferred_group='texts')\n"
+    "    raising: Mapped[str] = mapped_column(deferred=True, deferred_raiseload=True)\n"
+    "    counted: Mapped[int] = count_of(Base)\n    named: Mapped[str] = name_of(Base)\n"
+    "    upper: Mapped[str] = column_property(func.upper('title'), deferred=True)\n"
+    "class Part(Base):\n    page_id: Mapped[int]\n    page: Mapped[Page] = relationship()\n    note: Mapped[str]\n"
+)
+PAGES = (
+    "from sqlalchemy import select\nfrom sqlalchemy.orm import load_only, selectinload, undefer, undefer_group\n"
+    "from app.texts import Page, Part\n"
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        *(f"return session.get(Page, 1).{name}  # CV045" for name in ("body", "note", "long", "counted", "upper")),
+        "return [page.body for page in session.scalars(select(Page))]  # CV045",
+        "return session.get(Part, 1, options=[selectinload(Part.page)]).page.body  # CV045",
+        "return session.get(Page, 1, options=[load_only(Page.title)]).body  # CV045",
+        "return session.get(Page, 1, options=[undefer_group('others')]).long  # CV045",
+        "page = Page(title='x')\nsession.add(page)\nsession.flush()\nreturn page.body  # CV045",
+        # Only pages have a name like this, and no one else.
+        "return session.get(given, 1).body  # CV038",
+        "return hasattr(session.get(Page, 1), given)  # CV038",
+        # What loads them, and what they do not say.
+        *(
+            f"page = session.get(Page, 1, options=[{option}])\nreturn page.{name}"
+            for option, name in (
+                ("undefer(Page.body)", "body"),
+                ("undefer(Page.counted)", "counted"),
+                ("load_only(Page.title, Page.body)", "body"),
+                ("undefer_group('texts')", "long"),
+            )
+        ),
+        "return session.get(Part, 1, options=[selectinload(Part.page).undefer(Page.body)]).page.body",
+        "return session.get(Part, 1, options=[selectinload(Part.page).load_only(Page.body)]).page.body",
+        "page = session.get(Page, 1)\nsession.refresh(page, ['body', 'counted'])\nreturn page.body, page.counted",
+        "page = session.get(Page, 1)\npage.body = 'x'\nreturn page.body",
+        "page = Page(title='x', body='y')\nsession.add(page)\nsession.flush()\nreturn page.body",
+        "page = Page(title='x')\nreturn page.body",
+        "return session.get(Page, 1).title, session.get(Page, 1).named",
+        "return session.scalar(select(Page.body)), session.scalars(select(Page.body)).all()",
+        "return session.get(Page, 1).raising",  # as in 1.x
+        "return session.get(given, 1).note",  # another model has such a column, too
+        "return given.body",
+    ],
+)
+def test_deferred_columns_are_read_like_relationships(tmp_path: Path, body: str) -> None:
+    """An async session loads none on access, whatever makes the column, and `undefer` or a refresh does."""
+    source = f"{PAGES}{ROUTE}{indent(body, '    ').strip()}\n"
+    check(tmp_path, source, texts=TEXTS, counts=COUNTS)
+
+
+def test_what_is_said_of_a_deferred_column(tmp_path: Path) -> None:
+    """The option is the one for a column, and a new object needs no value for one."""
+    source = (
+        f"{PAGES}{ROUTE}made(session.get(Page, 1).counted)  # CV045\n"
+        "    made(session.get(given, 1).body)  # CV038\n    page = Page(title='x')\n    session.add(page)\n"
+        "    session.flush()\n    return shown(page)\n"
+        "def shown(page: Page):\n    return page.body  # CV045\n"
+    )
+    known, unknown, new = check(tmp_path, source, texts=TEXTS, counts=COUNTS)
+    line = known.line
+    assert known.message == (
+        "`session.get(Page, 1).counted` reads `Page.counted`, which is a deferred column, and an async session loads "
+        f"none on access: the object from line {line} does not have it"
+    )
+    assert known.fix == ("load it with the object: `undefer(Page.counted)` in the options of the statement or of `get`")
+    assert unknown.message == (
+        "`session.get(given, 1).body` may read a deferred column that is not loaded: some model has one of that name, "
+        f"and the class of the object from line {line + 1} is not known"
+    )
+    assert new.fix == 'load it before, by its name: `await session.refresh(page, ["body"])`'
+
+
 MEMBER = (
     "class Member(User):\n    book: Mapped[Book] = relationship()\n    boss: Mapped[User] = relationship()\n"
     "    @property\n    def chief(self) -> User: ...\n"
@@ -3418,8 +3503,8 @@ def test_message_on_an_attribute_whose_name_is_not_written_out(tmp_path: Path) -
     [entry] = check_body(tmp_path, "book = session.get(Book, 1)\nif hasattr(book, given): ...  # CV038\n")
     assert (entry.code, entry.severity) == ("CV038", "review")
     assert entry.message == (
-        "`hasattr(book, given)` raises when the name is that of a relationship which is not loaded: `Book.other` "
-        "and `Book.shelf`"
+        "`hasattr(book, given)` raises when the name is that of a relationship or deferred column which is not loaded: "
+        "`Book.other` and `Book.shelf`"
     )
     assert entry.fix == "ask the class, `hasattr(type(book), given)`, and load what is read"
 

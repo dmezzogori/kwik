@@ -130,7 +130,7 @@ OF_CONTEXT = "{}, which {}: kwik loads none of the relationships of the user of 
 OF_GIVEN = "{}, which {}: it is not certain that the function gets the object with it"
 OF_NEW = "{}, which {}: `{}` gives it an object that it has just made and flushed"
 CLASS_UNKNOWN = (
-    "`{}` may read a relationship that is not loaded: some model has one of that name, and the class of the object "
+    "`{}` may read a {} that is not loaded: some model has one of that name, and the class of the object "
     "from line {} is not known"
 )
 LOAD_WITH = "load it with the object: {}"
@@ -150,7 +150,7 @@ LEFT_EXPIRED = (
     "`{}` removes {}, and nothing here loads that again: an async session cannot load it where it is read later"
 )
 REFRESH_HERE = "load it again here, with `await {}` in its place"
-BY_NAME = "`{}` raises when the name is that of a relationship which is not loaded: {}"
+BY_NAME = "`{}` raises when the name is that of a relationship or deferred column which is not loaded: {}"
 ASK_CLASS = "ask the class, `hasattr(type({}), {})`, and load what is read"
 
 STALE_OBJECT = (
@@ -439,6 +439,7 @@ class _Rules:
         one that a method of an async session or of a CRUD class gives, or that the function makes and flushes. Those
         of kwik apply ``select_options``; the methods of the project are read for what they load, with the functions
         that make their statements. To assign a collection reads the old one, and ``lazy="write_only"`` never loads.
+        A deferred column is read like a relationship.
         A function that gets an object from the one that has just made and flushed it, also through others, has a
         ``CV045`` that is a review: no query has loaded anything with that object, whatever its mapping says, but others
         may give the function one that a query gave.
@@ -474,7 +475,7 @@ class _Rules:
         called ``<name>_id``. An object from ``session.merge``, ``partitions()`` or ``mappings()``, that ``delete`` of a
         CRUD class of kwik gives back, or that a relationship adds to the session; one that ``get`` finds there, where
         its options do nothing. What a response model reads, and ``model_validate(x)`` of an object that is not expired
-        as a whole, an attribute of a subclass on an object loaded as its base, deferred columns and ``load_only``, what
+        as a whole, an attribute of a subclass on an object loaded as its base, what ``load_only`` leaves out, what
         ``lazyload`` switches off, association proxies, and any other property or method that reads an attribute, which
         ``prepare lazy-loads`` lists; ``getattr`` and a collection that ``setattr`` assigns. What an insert leaves out
         where the mapper has ``eager_defaults: False``. A model outside the project or inside a function, and a
@@ -561,7 +562,8 @@ class _Rules:
         module, text, attribute = info.module, self._shown(info.module, read.node), read.node.attr.value
         lines = " or ".join(map(str, sorted({one.at[0] for one in read.missing if one.stage != "given"})))
         if read.doubt == "class":
-            message, fix = CLASS_UNKNOWN.format(text, lines), CHECK_LOADED.format(attribute)
+            what = "deferred column" if read.lazy == DEFERRED else "relationship"
+            message, fix = CLASS_UNKNOWN.format(text, what, lines), CHECK_LOADED.format(attribute)
         else:
             certain, uncertain = (WITHOUT, UNCERTAIN) if lines else (OF_CONTEXT, OF_GIVEN)
             template = certain if read.doubt is None else uncertain
@@ -574,8 +576,9 @@ class _Rules:
         """Return the entry for what a function reads of an object that ``maker`` has just made, and gives it."""
         reads = READS.format(self._shown(info.module, read.node), read.relationship)
         message = OF_NEW.format(reads, HOW_LOADED.get(read.lazy, LAZY), maker)
-        cls, attribute = read.relationship.split(".")
-        fix = f"{self._load(info, read, is_async=is_async)}, {GIVE_VALUE.format(cls, attribute)}"
+        fix = self._load(info, read, is_async=is_async)
+        if read.lazy != DEFERRED:  # the database may make its value
+            fix = f"{fix}, {GIVE_VALUE.format(*read.relationship.split('.'))}"
         found = self._entry("CV045", info.module, self._line(info.module, read.node.attr), message, fix)
         return replace(found, severity="review")
 

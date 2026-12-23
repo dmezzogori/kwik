@@ -41,8 +41,10 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
 ```
 
 1. **Prepare.** The first command lists the relationships that load when they are read, which an async session cannot
-   do: load them with the object, as with `lazy="selectin"`. The second rewrites `session.query(...)` and lists what it
-   leaves. Do what is an `edit`: [the table of codes](#report-codes) has the severities, and so has `--format json`.
+   do: load them with the object, as with `lazy="selectin"`. It lists the deferred columns too, as a `review`: one that
+   nothing reads may stay deferred, and for the others write `undefer(...)` in the statements whose objects they are read
+   from. The second rewrites `session.query(...)` and lists what it leaves. Do what is an `edit`:
+   [the table of codes](#report-codes) has the severities, and so has `--format json`.
 
    Run the tests after each relationship that you change, since `lazy="selectin"` also changes what 1.x code gets,
    without an exception. `session.refresh(shelf)`, which `AutoCRUD.create` does, loads `shelf.books` then, while it is
@@ -205,7 +207,8 @@ code, and convert again. The page *Migrating to kwik 2.0* of the kwik handbook l
 ## `prepare lazy-loads`
 
 `kwik-migrate prepare lazy-loads PATH... [--root DIR] [--format text|json] [--recorded GLOB]` lists the relationships
-that load on first access, which fail with asynchronous sessions, and the model methods that read them.
+and the deferred columns that load on first access, which fail with asynchronous sessions, and the model methods that
+read them.
 `--recorded GLOB` merges the loads the recorder plugin saw while the application's tests ran.
 
 ### Recorder
@@ -427,7 +430,8 @@ Of the `prepare` commands:
 | `PARSE` | review | a file that cannot be read or parsed, skipped; the run continues. `prepare lazy-loads` also reports a file whose module name is already taken by another file (`duplicate module name`), and skips it |
 | `LZ001` | edit | relationship loaded lazily: the default `lazy="select"`, `lazy=True`, an unrecognised or non-literal `lazy` value, or options passed with `**` |
 | `LZ002` | edit | relationship with `lazy="dynamic"` or `lazy="write_only"` (or annotated `DynamicMapped`/`WriteOnlyMapped`), unusable implicitly with asynchronous sessions |
-| `LZ003` | review | a method of the model or of a subclass reads a lazy relationship through `self` |
+| `LZ003` | review | a method of the model or of a subclass reads a lazy relationship or a deferred column through `self` |
+| `LZ004` | review | deferred column: made with `deferred(...)`, or with `deferred=True` or `deferred_group=...`, also by a function of the project that returns it. It may stay deferred: what changes is each statement whose objects it is read from |
 | `LZ010` | info | a listed lazy relationship the tests loaded lazily: count and first call site |
 | `LZ011` | edit | a relationship the tests loaded lazily that is not in the static list, at its first call site |
 | `LZ012` | review | a column attribute (expired or deferred) loaded from the database when read during the tests |
@@ -447,8 +451,11 @@ Of the `prepare` commands:
 ## Limits
 
 - The static list does not see relationships declared with `backref=` (the reverse side), relationships declared
-  under `@declared_attr` on mixins, or assignments to several targets (`a = b = relationship(...)`). The recorder
-  finds them only when the tests exercise them (`LZ011`).
+  under `@declared_attr` on mixins, assignments to several targets (`a = b = relationship(...)`), or a relationship that
+  a statement after the class gives it (`Shelf.books = relationship(...)`). The recorder finds them only when the tests
+  exercise them (`LZ011`). Neither does it see deferred columns that are made in the first three ways, in the type of an
+  `Annotated`, by a method, or by a function that gives the column a name before it returns it. One that a statement
+  after the class gives it is in the list when both are in one module, and `convert` has no entry for what reads it.
 - CapWords names that are imported or not defined in the module are assumed to be mapped classes. An imported name in
   capitals (`ISBN`) is one when `prepare query` also gets the file that defines it, and it is a class with a base class
   there; so give the command all of `src`. Otherwise it is undecidable (`QY012`), as `BOOKS = Table(...)` is. An

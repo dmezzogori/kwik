@@ -790,6 +790,15 @@ class CallReader(ABC):
 
     def _loader(self, node: libcst.Call, option: str, before: Loads, prefix: tuple[Step, ...]) -> Values:
         """Return the options after ``option(...)``, which stands on its own or follows those for ``prefix``."""
+        if option == "undefer_group":
+            groups = {_string(arg.value) for arg in node.args}
+            deferred = self._models.deferred.items()
+            columns = {column for column, group in deferred if not groups.isdisjoint({None, group})}
+            return frozenset({Option(before | Loads(frozenset((*prefix, column) for column in columns)), prefix)})
+        if option == "load_only":  # each argument is a column of the same object
+            steps = {self._step(arg.value) for arg in node.args if arg.keyword is None}
+            paths = frozenset((*prefix, step) for step in steps if step is not None)
+            return frozenset({Option(before | Loads(paths, is_open=None in steps), prefix)})
         if option not in LOADERS | NOT_LOADING | REFUSING:
             return frozenset({Option(before, prefix)})
         loads, path = before, prefix

@@ -195,3 +195,89 @@ def test_plain_writes_are_not_reads_but_augmented_assignment_is(tmp_path: Path) 
     assert [e.message for e in report.entries if e.code == "LZ003"] == [
         "Book.grow reads lazy relationship Book.tags",
     ]
+
+
+DEFERRED = "from sqlalchemy.orm import column_property, deferred, mapped_column\n\n\nclass Shelf:\n    notes = "
+
+
+@pytest.mark.parametrize(
+    ("value", "note"),
+    [
+        ("mapped_column(deferred=True)", ""),
+        ("mapped_column(Text, deferred_group='texts')", ""),
+        ("deferred(mapped_column(Text))", ""),
+        ("column_property(select(1).scalar_subquery(), deferred=True)", ""),
+        ("mapped_column(deferred=IS_LONG)", " (`deferred` is not a literal)"),
+    ],
+)
+def test_deferred_columns_are_listed(tmp_path: Path, value: str, note: str) -> None:
+    """A read of one sends a query of its own, and one that nothing reads may stay deferred: a review."""
+    write(tmp_path / MODELS, f"{DEFERRED}{value}\n")
+    rels, report = _analyse(tmp_path)
+    assert rels == []
+    [entry] = report.entries
+    assert (entry.code, entry.line, entry.severity) == ("LZ004", 5, "review")
+    assert entry.message == f"Shelf.notes is a deferred column, which its first read loads with a query{note}"
+    assert "`undefer(Shelf.notes)`" in (entry.fix or "")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "mapped_column()",
+        "mapped_column(deferred=False)",
+        "column_property(select(1).scalar_subquery())",
+        "deferred(mapped_column(), raiseload=True)",  # to read it raises already
+        "mapped_column(deferred_raiseload=True)",
+        "other.deferred(mapped_column())",
+    ],
+)
+def test_columns_that_no_read_loads_are_not_listed(tmp_path: Path, value: str) -> None:
+    """A column that comes with the object has no entry, and neither has one that 1.x cannot read either."""
+    write(tmp_path / MODELS, f"{DEFERRED}{value}\n")
+    assert _analyse(tmp_path)[1].entries == []
+
+
+def test_a_deferred_column_that_a_function_makes(tmp_path: Path) -> None:
+    """A function of the project that returns one is followed, from another module too, unless it is a method."""
+    write(
+        tmp_path / "src/app/counts.py",
+        "from sqlalchemy.orm import column_property\n\n\n"
+        "def count_of(model):\n    return column_property(count(model), deferred=True)\n\n\n"
+        "def name_of(model):\n    return column_property(model.name)\n",
+    )
+    write(
+        tmp_path / MODELS,
+        "from . import counts\nfrom .counts import count_of, name_of\n\n\nclass Shelf:\n"
+        "    counted: Mapped[int] = count_of(Book)\n    others = counts.count_of(Label)\n    name = name_of(Label)\n",
+    )
+    _, report = _analyse(tmp_path)
+    assert [(e.code, e.path.name, e.line, e.message.partition(" is ")[0]) for e in report.entries] == [
+        ("LZ004", "models.py", 6, "Shelf.counted"),
+        ("LZ004", "models.py", 7, "Shelf.others"),
+    ]
+
+
+def test_a_method_that_reads_a_deferred_column(tmp_path: Path) -> None:
+    """It has the entry of one that reads a relationship, with the option for a column."""
+    write(
+        tmp_path / MODELS,
+        f"{DEFERRED}deferred(mapped_column())\n\n    def start(self):\n        return self.notes[:10]\n",
+    )
+    [_, entry] = _analyse(tmp_path)[1].entries
+    assert (entry.code, entry.message) == ("LZ003", "Shelf.start reads deferred column Shelf.notes")
+    assert "undefer" in (entry.fix or "")
+
+
+def test_a_deferred_column_that_a_model_gets_after_its_class(tmp_path: Path) -> None:
+    """A column that counts the objects of a later class is written so; what a statement in a function sets is none."""
+    count = "column_property(select(1).scalar_subquery(), deferred=True)"
+    write(
+        tmp_path / MODELS,
+        f"from sqlalchemy.orm import column_property\n\n\nclass Shelf:\n    pass\n\n\nShelf.counted = {count}\n"
+        f"Shelf.name = column_property(select(1).scalar_subquery())\nother.counted = {count}\n\n\n"
+        f"def change(Shelf):\n    Shelf.other = {count}\n",
+    )
+    [entry] = _analyse(tmp_path)[1].entries
+    assert (entry.code, entry.line) == ("LZ004", 8)
+    assert entry.message.startswith("Shelf.counted is a deferred column")

@@ -75,6 +75,10 @@ class Target:
     is_many: bool | None
 
 
+def _is_true(call: libcst.Call, option: str) -> bool:
+    return m.matches(argument(call, None, option) or call, m.Name("True"))
+
+
 def models_of(symbols: SymbolIndex) -> Models:
     """Return the mapped classes of a project, which are read once."""
     if symbols.models is None:
@@ -95,6 +99,14 @@ class Models:
             if lazy != WRITE_ONLY:
                 self.lazy_names[attribute] = lazy
         """The names of the relationships that some model does not load with its objects, each with how it is loaded."""
+        plain = {
+            attribute
+            for name, info in symbols.classes.items()
+            for attribute in info.scope.bindings
+            if (name, attribute) not in self.deferred and self.is_mapped(name)
+        }
+        for name in sorted({attribute for _, attribute in self.deferred} - plain):
+            self.lazy_names.setdefault(name, DEFERRED)  # a column has a name like many others: each has to be deferred
         self._by_last_name: dict[str, list[str]] = {}
         for name, info in symbols.classes.items():
             if info.scope.parent is symbols.module_scopes[info.module]:
@@ -164,24 +176,43 @@ class Models:
     # -- relationships -----------------------------------------------------------------------------------------
 
     def lazy(self, cls: str, attribute: str) -> str | None:
-        """Return how a relationship is loaded when it is not loaded with the object, None for any other attribute."""
+        """Return how a relationship or column is loaded when that is not with the object, None for any other."""
         info = self._definition(cls, attribute)
         if info is not None:
+            if (info.name, attribute) in self.deferred:
+                return DEFERRED
             lazy = self._lazy.get((info.name, attribute))
             return None if lazy == WRITE_ONLY else lazy
         return RAISE if self.raises(cls, attribute) else self._of_kwik(names.KWIK_DEFERRED, cls, attribute)
 
     @cached_property
-    def deferred(self) -> frozenset[tuple[str, str]]:
-        """The columns that only a read of them loads: made with ``deferred(...)``, or with the option of that name."""
-        return frozenset(
-            (name, attribute)
-            for name, info in self._symbols.classes.items()
-            for attribute, bindings in info.scope.bindings.items()
-            for call, scope in self._calls_of(bindings)
-            if (made := self._last_name(call.func, scope)) == DEFERRED
-            or (made in MAPPED_BY and m.matches(argument(call, None, DEFERRED) or call, m.Name("True")))
-        )
+    def deferred(self) -> dict[tuple[str, str], str | None]:
+        """
+        The columns that only a read of them loads, each with its group.
+
+        They are made with ``deferred(...)`` or an option, also by a function of the project that returns the call. One
+        that raises when it is read does so in 1.x too.
+        """
+        found: dict[tuple[str, str], str | None] = {}
+        for name, info in self._symbols.classes.items():
+            for attribute, bindings in info.scope.bindings.items():
+                for call, scope in (made for one in self._calls_of(bindings) for made in self._made_by(*one)):
+                    made = self._last_name(call.func, scope)
+                    group = argument(call, None, "deferred_group")
+                    is_deferred = made == DEFERRED or group is not None or _is_true(call, DEFERRED)
+                    group = group or argument(call, None, "group")
+                    is_raising = _is_true(call, "raiseload") or _is_true(call, "deferred_raiseload")
+                    if made in MAPPED_BY and is_deferred and not is_raising:
+                        found[name, attribute] = None if group is None else _string(group)
+        return found
+
+    def _made_by(self, call: libcst.Call, scope: Scope) -> Iterator[tuple[libcst.Call, Scope]]:
+        """Yield a call, and those that a function of the project returns when it is the call of one."""
+        yield call, scope
+        function = self._symbols.functions.get(self._symbols.resolve(call.func, scope) or "")
+        for node in () if function is None else self._symbols.raw_functions[function.scope].returned:
+            if isinstance(node, libcst.Call):
+                yield node, function.scope
 
     def is_deferred(self, cls: str, attribute: str) -> bool:
         """Tell whether an attribute of a class is one of these."""
