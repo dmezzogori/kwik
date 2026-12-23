@@ -174,6 +174,12 @@ OBJECTS = [
         )
         for made in ("SimpleNamespace(load=load)", "Mock(id=1, load=load)", "SimpleNamespace(load=partial(load))")
     ),
+    Left(  # the first entry names both calls
+        f"{MAKES}    return SimpleNamespace(load=load)  # CV011r -\n{ROUTE}return make().load(1)  # - CV010r\n"
+        "def other():\n    return make().load(2)  # - CV010r\n",
+        f"{A_MAKES}    return SimpleNamespace(load=load)\n{A_ROUTE}return await make().load(1)\n"
+        "async def other():\n    return await make().load(2)\n",
+    ),
     Left(
         f"{MAKES}    return Kept(load)  # CV011r -\n"
         "@router.get('/')\ndef route(x=Depends(make)):\n    return x.load(1)  # - CV010r\n",

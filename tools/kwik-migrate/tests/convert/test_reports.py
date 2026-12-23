@@ -103,6 +103,13 @@ LENT = (
     "    yield session\n"
 )
 """A plain context manager that gives the session that it gets."""
+TWO_WRAPPERS = (
+    "import inspect\ndef guard(fn):\n    if inspect.iscoroutinefunction(fn):  # CV033\n        async def outer(db):\n"
+    "            await db.scalar(1)\n            return await fn(db)\n        return outer\n"
+    "    def inner(db):\n        DO\n        return fn(db)\n    return inner\n"
+    f"@guard\ndef rows(s: Session):\n    return s.scalar(1)\n{ROUTE}rows(session)\n"
+)
+"""A decorator with a wrapper for each kind of function, around one that becomes a coroutine function."""
 OWN_CONTEXT = "of_context(Context(create_session(create_engine(1)), None))"
 
 
@@ -1353,6 +1360,23 @@ MEETINGS = [
             "    def run(self):  # CV031\n        with self.given() as s:\n            s.query(Book)  # CV039\n"
             f"{ROUTE}make().scalar(1)\n    Worker(make).start()\n"
         ),
+    ),
+    # The name of a module that the code loads shows a function that is converted: what calls that has to await it.
+    *(
+        Meeting(
+            "CV030",
+            f"def rows(s: Session):\n    return s.scalar(1)\n{ROUTE}rows(session)\n",
+            test=(
+                "from importlib import import_module\nNAME = 'session'\ndef test_a(session, request):\n"
+                f"    import_module('MODULE').rows({given})  # CV010\n"
+            ),
+        )
+        for given in ("session", "request.getfixturevalue(NAME)")
+    ),
+    # The sync wrapper does not run any more: only the question has an entry, and nothing in that wrapper.
+    *(
+        Meeting(left, TWO_WRAPPERS.replace("DO", body), again="")
+        for left, body in (("CV030", "db.commit()"), ("CV039", "db.query(Book)"))
     ),
 ]
 ALONE = (
