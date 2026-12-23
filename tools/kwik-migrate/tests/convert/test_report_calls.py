@@ -483,7 +483,7 @@ DECO = "def deco(fetch):\n    def inner(*a):\n        return fetch(*a)\n    retu
         ("def go(fetch):\n    fetch(1)\ndef to(fetch):\n    go(fetch)\ndef f():\n    to(Shelf().fetch)\n", []),
         ("def go(fetch):\n    fetch(1)\ndef f(x):\n    go(Shelf().fetch)\n    go(x.fetch)\n", ["fetch"]),
         ("def go(fetch):\n    fetch(1)\ndef f(x):\n    go(x.fetch)\n", ["fetch"]),
-        # A route has none there, and another place has it here.
+        # A route has the entry of the analysis where it is given, and a task has it here.
         (
             (
                 f"@router.get('/')\ndef fetch(key):\n    return {KWIK}\n"

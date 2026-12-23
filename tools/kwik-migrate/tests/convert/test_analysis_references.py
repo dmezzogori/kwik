@@ -1636,6 +1636,16 @@ def test_the_items_of_a_registry_that_is_annotated(tmp_path: Path, run: str) -> 
     assert codes(source_analysis(tmp_path, source.format("async ", run.format("await ")))) == []
 
 
+@pytest.mark.parametrize("other", ["made(load, 1)", "{'a': made}.get('b', load)(1)", "made().add(load)"])
+def test_a_function_in_a_table_and_somewhere_else(tmp_path: Path, other: str) -> None:
+    """The entry of the table is about what is called from there: another place that may call it has its own."""
+    a = source_analysis(tmp_path, f"{LOAD}T = [load]\ndef f():\n    {other}\n")
+    assert codes(a) == ["CV022", "CV022"]
+    # Nor does it matter which place comes first.
+    b = source_analysis(tmp_path / "b", f"{LOAD}def f():\n    {other}\nT = [load]\n")
+    assert codes(b) == ["CV022", "CV022"]
+
+
 # -- what the framework calls as well --------------------------------------------------------------------------
 
 IN_REGISTRY = "ALL = {}\ndef on(fn):\n    ALL['a'] = fn\n    return fn\n"

@@ -7,8 +7,11 @@ call for each of them. That a decorator gives a function to other code says less
 way round, a parameter that is called with an async session has to be a coroutine function, and the call an ``await``:
 ``OutOfSight.parameters``.
 
-A method counts by its name, unless all that the object may be is known. Not seen: a function that is given on through a
-second one, and one that something else calls with a session that it makes itself.
+A method counts by its name, unless all that the object may be is known. A function that only passes its session on, to
+one that uses it, counts in its place (``passing``).
+
+Not seen: a function that is given on through a second one, one that passes its session on to a function without types,
+and one that something else calls with a session of its own making.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ from kwik_migrate.convert.contexts import BRIDGED, EVENT_HANDLER, consumer_of
 from kwik_migrate.convert.inference import without_subscript
 from kwik_migrate.convert.scopes import Assigned, Derived, Received
 from kwik_migrate.convert.tables import parameter_of, table_of
-from kwik_migrate.convert.uses import handed_to
+from kwik_migrate.convert.uses import given_to, handed_to
 from kwik_migrate.convert.values import State
 from kwik_migrate.convert.wrappers import calls_of
 
@@ -120,7 +123,11 @@ class OutOfSight:
     def _given_by_callers(
         self, node: libcst.BaseExpression, scope: Scope, seen: set[object]
     ) -> Iterator[tuple[libcst.BaseExpression, Site[libcst.Call]]]:
-        """Yield what callers give the parameter that ``node`` is, or is an attribute of, when it has no type."""
+        """
+        Yield what callers give the parameter that ``node`` is, or is an attribute of, when it has no type.
+
+        One of the sync side has the session that each of its callers gives it: async code may be one of them.
+        """
         attributes: list[libcst.Name] = []
         while isinstance(node, libcst.Attribute):
             attributes.insert(0, node.attr)
@@ -135,7 +142,7 @@ class OutOfSight:
             kind, param = function.parameters[binding.position]
             if param.annotation is not None and not kind.startswith("var_"):
                 type_ = self._symbols.annotated_type(param.annotation.annotation, function.outer)
-                if type_ is not None and type_ not in UNTYPED:
+                if type_ is not None and type_ not in UNTYPED and function.name not in self._facts.pinned:
                     continue
             for passing in self._facts.graph.callers.get(function, ()):
                 if (site := self._sites.get(passing.call)) is not None:  # type: ignore[arg-type]
@@ -158,6 +165,53 @@ class OutOfSight:
                 found[name] = findings.MAY_BE_GIVEN.format(site.caller, line, self._of(site.module, name))
         return found
 
+    def _edges_with_session(self, without: Collection[str]) -> Iterator[tuple[str, str]]:
+        """Yield each function that gives a session on, which it gets itself, with the one that it calls so."""
+        symbols, origins = self._symbols, self._symbols.origins
+        for edge in self._facts.graph.edges:
+            if edge.caller in without or edge.callee in without or edge.caller not in symbols.functions:
+                continue
+            scope = symbols.functions[edge.caller].scope
+            given = given_to(edge.node) if isinstance(edge.node, libcst.Call) else ()
+            values = (
+                value
+                for node in given
+                for _, value in origins.sessions_in(origins.value(node, scope), symbols.type_of(node, scope))
+            )
+            if any(value.kind == names.SESSION and not self._facts.uses.sites_of(value) for value in values):
+                yield edge.caller, edge.callee
+
+    def passing(self, functions: Iterable[str], *, without: Collection[str]) -> dict[str, tuple[str, ...]]:
+        """
+        Return the functions that pass a session on until one of ``functions`` uses it, each with what it calls so.
+
+        Those ``without`` are known to have a session of one kind, and are not passed.
+        """
+        found: dict[str, list[str]] = {}
+        callers: dict[str, list[str]] = {}
+        for caller, callee in self._edges_with_session(without):
+            callers.setdefault(callee, []).append(caller)
+        pending, seen = [*functions], set[str]()
+        for name in pending:  # it grows
+            if name not in seen:
+                seen.add(name)
+                callers.setdefault(name, []).extend(set(self._using_its_object(name)) - {*without})
+                pending += callers.get(name, ())
+                for caller in callers.get(name, ()):
+                    found.setdefault(caller, []).append(name)
+        return {name: tuple(callees) for name, callees in found.items()}
+
+    def _using_its_object(self, method: str) -> Iterator[str]:
+        """Yield the methods that find another one of their object in a table, or by a name, and not by an edge."""
+        cls = self._symbols.functions[method].class_name
+        nodes = [reference.node for reference in self._references.get(method, ())] if cls is not None else []
+        sites = [site for node in nodes for site in self._facts.references.tables.calls_of(node)]
+        if cls is not None and (site := self._facts.read_by_name.place_of(method)) is not None:
+            sites.append(site)
+        for site in sites:
+            if site.caller != method and getattr(site.owner, "class_name", None) in self._symbols.family(cls or ""):
+                yield site.caller
+
     def given_in(self, handlers: Collection[str], functions: Iterable[str]) -> Iterator[tuple[Site[libcst.Call], str]]:
         """Yield the calls in some event ``handlers`` that may give one of these functions an async session."""
         for name in functions if handlers else ():
@@ -179,15 +233,18 @@ class OutOfSight:
 
     def _giving(self, function: str) -> Iterator[Site[libcst.Call]]:
         """Yield the calls with an async session that may run a function, or give it to what does."""
-        for reference in self._references.get(function, ()):
-            yield from filter(self.gives_async, self._calls_with(reference))
-        yield from filter(self.gives_async, self._calls_from_registry(function))
         info = self._symbols.functions[function]
+        # An object may have the session that it was made with.
+        family = () if info.class_name is None else self._symbols.family(info.class_name)
+        is_made_with_one = any(self.gives_async(site) for cls in family for site in self._made.get(cls, ()))
+        named = [site for reference in self._references.get(function, ()) for site in self._calls_with(reference)]
+        for site in (*named, *self._calls_from_registry(function)):
+            if is_made_with_one or self.gives_async(site):
+                yield site
         if info.class_name is None:
             return
-        # An object may have the session that it was made with.
-        own = [site for cls in self._symbols.family(info.class_name) for site in self._made.get(cls, ())]
-        is_made_with_one = any(map(self.gives_async, own))
+        if is_made_with_one and (site := self._facts.read_by_name.place_of(function)) is not None:
+            yield site
         for site in self._by_method.get(info.node.name.value, ()):
             methods = self._methods_run(site)
             if (methods is None or function in methods) and (is_made_with_one or self.gives_async(site)):
@@ -231,20 +288,28 @@ class OutOfSight:
 
     def _calls_with(self, reference: ValueReference) -> Iterator[Site[libcst.Call]]:
         """
-        Yield the calls that get a function where it is named, and those of what has it from there.
+        Yield the calls of what has a function from where it is named, and those that get it there.
 
         SQLAlchemy gives a function that it gets for an event, or for ``run_sync``, the sync session, and the bridge of
         kwik what follows the function in the call.
         """
+        references, tables = self._facts.references, self._facts.references.tables
         is_lent = consumer_of(reference, self._symbols) in {EVENT_HANDLER, BRIDGED}
-        is_listening = reference.function in self._facts.listening and any(self._facts.references.receiving(reference))
-        call = None if is_lent or is_listening or reference.receiver in self._in_run_sync else reference.call
+        is_listening = reference.function in self._facts.listening and any(references.receiving(reference))
+        if is_lent or is_listening or reference.receiver in self._in_run_sync:
+            return
+        yield from tables.calls_of(reference.node)
+        # An object that has the function may be one of which nothing says what it is.
+        for attribute in tables.attributes_with(reference.node):
+            yield from (site for read in tables.unknown_reads(attribute) for site in tables.calls_of(read))
+        call = reference.call
         while call is not None:
             if call in self._sites:
                 yield self._sites[call]
+            if call in self._results:
+                yield self._results[call]  # ``table.get(key, function)(session)``
             call = self._code.receivers.get(call)
-        yield from self._facts.references.tables.calls_of(reference.node)
-        for function, parameter in () if is_listening else self._facts.references.receiving(reference):
+        for function, parameter in references.receiving(reference):
             yield from (self._sites[call] for call in calls_of(function, parameter) if call in self._sites)
 
     def _calls_from_registry(self, function: str) -> Iterator[Site[libcst.Call]]:
@@ -264,6 +329,11 @@ class OutOfSight:
             return place.scope.module, place.node
         unknown = self._facts.uses.decorators.of(self._symbols.functions[function]).unknown
         return (unknown[0].module, unknown[0].node) if unknown else None
+
+    @cached_property
+    def _results(self) -> dict[libcst.CSTNode, Site[libcst.Call]]:
+        """The calls of what another call gives, by that one."""
+        return {site.node.func: site for site in self._sites.values() if isinstance(site.node.func, libcst.Call)}
 
     @cached_property
     def _in_run_sync(self) -> set[libcst.CSTNode | None]:

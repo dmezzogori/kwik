@@ -92,7 +92,6 @@ from kwik_migrate.convert.annotations import Annotations
 from kwik_migrate.convert.beside_session import tasks_to_leave
 from kwik_migrate.convert.blocking import BlockingCalls
 from kwik_migrate.convert.blocking_reach import Reach
-from kwik_migrate.convert.by_name import ReadByName
 from kwik_migrate.convert.calls import is_finalizer
 from kwik_migrate.convert.class_checks import class_checks
 from kwik_migrate.convert.contexts import (
@@ -115,7 +114,7 @@ from kwik_migrate.convert.out_of_sight import OutOfSight
 from kwik_migrate.convert.patches import Patches
 from kwik_migrate.convert.references import RIGHT
 from kwik_migrate.convert.resolve import Resolved, resolve_call
-from kwik_migrate.convert.roots import ALREADY_ASYNC, CONFIGURED, EXTERNAL_OVERRIDE, FIXTURE, SEED, TEST
+from kwik_migrate.convert.roots import ALREADY_ASYNC, EXTERNAL_OVERRIDE, FIXTURE, SEED, TEST
 from kwik_migrate.convert.scopes import ADDING, LOCALS
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.sync_objects import listened
@@ -127,7 +126,7 @@ from kwik_migrate.convert.values import ASYNC, SYNC, State
 from kwik_migrate.convert.wrappers import calls_of
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
     from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.calls import CallEdge, ValueReference
@@ -287,6 +286,11 @@ class Analysis:
     """
     The functions that stay sync, use a session that they are given, and may be given an async one by code that is not
     in sight, each with the place that gives one away: the end of a sentence for ``CV021``.
+    """
+    passed_on: dict[str, tuple[str, ...]]
+    """
+    Those of them, and of what they call, that only pass the session on, each with the functions that get it so: these
+    have it from there, and no entry of their own.
     """
     given_away: dict[str, str]
     """Those of the others that a decorator gives to such code, each with the place, as the end of a sentence too."""
@@ -486,6 +490,7 @@ def analyse(
         stores=facts.stores,
         uncalled=outcome.uncalled(),
         out_of_sight=(out_of_sight := outcome.out_of_sight()),
+        passed_on=outcome.passed_on(out_of_sight),
         given_away=outcome.given_away(out_of_sight),
         of_kept=frozenset(outcome.of_kept),
         blocked=(),
@@ -503,6 +508,8 @@ def _in_order(sites: Mapping[CallSite, str]) -> dict[CallSite, str]:
 
 
 ASYNC_ALREADY = frozenset(names.ASYNC_CLASSES.values())
+OF_VALUES = frozenset({"lambda", "table", "value"})
+"""The findings about a function that is no call: by the place that names it."""
 DROPS = frozenset({"called", "threaded"})
 """What is done with a function whose coroutine nothing awaits there."""
 OF_TESTS = frozenset({"external", "sync"})
@@ -1037,6 +1044,10 @@ class _Outcome:
     # -- what is not awaited -----------------------------------------------------------------------------------
 
     def _record(self, blocked: Blocked, key: Key) -> None:
+        if blocked.holder in self.split and key[0] in OF_VALUES:  # each version of it has functions of one kind
+            reason = findings.PINNED.format(self.split[blocked.holder][1])
+            blocked = replace(blocked, code="CV020", reason=reason, fix=None)
+            key = self._family_key("CV020", blocked.holder)
         self.blocked.setdefault((blocked.site, blocked.target), (blocked, key))
 
     def _block(  # noqa: PLR0913
@@ -1697,10 +1708,9 @@ class _Outcome:
                 continue
             # What a function of the project makes of another one is in the table, and not that one.
             table = None if facts.references.given_to(reference) is not None else reference.table
-            is_reported = self._place_in_object(reference) if table is None else self._place_in_table(reference, table)
-            if is_reported is not None:
+            is_followed = self._place_in_object(reference) if table is None else self._place_in_table(reference, table)
+            if is_followed is not None:
                 kept.add(function)
-                seen |= {function} if is_reported else set()
             elif not self._place_received(reference) and function not in seen and not self._is_hidden(reference):
                 seen.add(function)
                 self._place_value(reference, is_called=facts.families.of(function)[0] in called)
@@ -1716,9 +1726,9 @@ class _Outcome:
         return (self._kept(reference) if given is None else given).handling in DROPS
 
     def _is_of_framework(self, function: str) -> bool:
-        """Tell whether a registration in sight makes a function a root; one of the configuration is awaited there."""
+        """Tell whether a registration, or the configuration, makes a function a root: what calls it awaits it."""
         reasons = {*self.facts.roots.async_reasons.get(function, ())} - {ALREADY_ASYNC}
-        return bool(reasons) and reasons.isdisjoint({CONFIGURED, TEST, FIXTURE}) and function not in self.facts.forced
+        return bool(reasons) and reasons.isdisjoint({TEST, FIXTURE}) and function not in self.facts.forced
 
     def _is_hidden(self, reference: ValueReference) -> bool:
         """Tell whether a star import may hide what gets a function: that import has the entry."""
@@ -1765,7 +1775,26 @@ class _Outcome:
         That other code gives one of them a sync session does not matter: it needs both then. One that an event handler
         gives it has its finding there.
         """
-        return self.unseen.reasons(self._with_given_session, handlers=self._handlers)
+        return self.unseen.reasons([*self._with_given_session, *self._passing], handlers=self._handlers)
+
+    @cached_property
+    def _passing(self) -> dict[str, tuple[str, ...]]:
+        """The functions that give such a function the session, and may get it themselves, each with those."""
+        facts, own = self.facts, self._with_given_session
+        settled = self.converted | facts.asynchronous | self.final.running | facts.in_task.keys() | facts.excluded
+        found = self.unseen.passing(own, without=settled | self._handlers.keys()) if own else {}
+        return {name: callees for name, callees in sorted(found.items()) if name not in own}
+
+    def passed_on(self, given: Collection[str]) -> dict[str, tuple[str, ...]]:
+        """Return the functions that those ``given`` a session out of sight pass it on to, by the one that does."""
+        found = {name: self._passing[name] for name in given if name in self._passing}
+        for callees in [*found.values()]:
+            pending = [*callees]
+            for name in pending:  # it grows
+                if name in self._passing and name not in found:
+                    found[name] = self._passing[name]
+                    pending += found[name]
+        return found
 
     @cached_property
     def _with_given_session(self) -> list[str]:
@@ -1861,7 +1890,7 @@ class _Outcome:
         if table in self.facts.graph.code.compared:
             return False
         kept = self._kept(reference)
-        if kept.handling == "awaited":
+        if kept.handling == "awaited" or (kept.handling == "alone" and self._is_hidden(reference)):
             return False
         site = CallSite(reference.module, *astuple(self.facts.symbols.span_of(reference.module, table)))
         self._note_calls(kept, [reference.node], reference.function)
@@ -2128,10 +2157,8 @@ class _Outcome:
         """
         facts, functions = self.facts, self.facts.symbols.functions
         methods = [name for name in self.uncalled() if functions[name].class_name is not None]
-        settled = facts.graph.code.awaited | facts.uses.run_by.keys()
-        reads = ReadByName(facts.symbols, facts.graph.code, settled) if methods else None
         for name in methods:
-            site = None if reads is None else reads.place_of(name)
+            site = facts.read_by_name.place_of(name)
             if site is not None and site.caller not in self.unseen.asking and site.caller not in facts.in_task:
                 blocked = Blocked(_at(facts, site), name, site.caller, "CV011", findings.BY_NAME)
                 self._record(blocked, ("by name", (_at(facts, site), functions[name].class_name)))

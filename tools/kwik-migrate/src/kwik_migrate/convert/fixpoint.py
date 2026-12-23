@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Literal
 import libcst
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.by_name import ReadByName
 from kwik_migrate.convert.contexts import (
     CALLED,
     VARIANT,
@@ -370,6 +371,11 @@ class Facts:
     def registries(self) -> Registries:
         """What finds where the decorators of the project keep a function, or give it to other code."""
         return Registries(self.symbols, self.uses.decorators, self.references.runs)
+
+    @cached_property
+    def read_by_name(self) -> ReadByName:
+        """What finds the methods that code reads by a name which is made when it runs."""
+        return ReadByName(self.symbols, self.graph.code, self.graph.code.awaited | self.uses.run_by.keys())
 
     @cached_property
     def open(self) -> frozenset[str]:

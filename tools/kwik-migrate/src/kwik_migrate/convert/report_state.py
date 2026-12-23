@@ -32,7 +32,7 @@ from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Collection, Iterable, Iterator, Mapping
 
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.calls import ValueReference
@@ -61,7 +61,10 @@ OTHER_OBJECT = (
 NOTHING_TO_DO = "its session needs no change while it stays sync"
 ADD_ROOT = "add it to `async_roots` when async code runs it"
 ONLY_TASKS = "only tasks of Celery that stay sync lead to it"
-AWAIT_THERE = f"add it to `async_roots`, and await it there, or {OWN_SESSION.partition(':')[0]}"
+AWAIT_THERE = (
+    "add it to `async_roots`, await it there, with whatever then calls that code, and make what else is called there "
+    f"`async def`; or {OWN_SESSION.partition(':')[0]}"
+)
 """What to do about a function that may be given an async session: its entry has to be read, and is no question."""
 SPLIT_THERE = "write an `async def` version of it for that call, and await it there, and keep this one for `{}`"
 """What to do when it is given a sync one as well."""
@@ -517,6 +520,8 @@ class _Rules:
         # What an event handler gives the wrong session is right with the one that the handler is given.
         in_handlers = {item.target for item in self._analysis.blocked if item.reason == findings.OF_HANDLER}
         covered |= in_handlers - self._analysis.out_of_sight.keys()
+        passed_on = self._analysis.passed_on
+        covered |= {name for names in passed_on.values() for name in names} - self._analysis.out_of_sight.keys()
         # Of a method, the analysis may have an entry for what kwik or a library does with it.
         at = {(item.path, item.line) for item in self._analysis.entries if item.code in OWN_FINDINGS}
         found: dict[FunctionInfo, list[_Use]] = {}
@@ -530,6 +535,10 @@ class _Rules:
                 continue
             if use.is_refused or not self._is_right(info, is_own=use.is_own):
                 found.setdefault(info, []).append(use)
+        for name in sorted(passed_on.keys() & self._analysis.out_of_sight.keys() - covered):
+            info = self._symbols.functions[name]
+            if info not in found:
+                found[info] = [self._passing_use(info, passed_on[name])]
         return found
 
     @cached_property
@@ -544,6 +553,12 @@ class _Rules:
         }
         others = run - left
         return frozenset(filter(facts.is_test_code, self._reached_from(left) - self._reached_from(others)))
+
+    def _passing_use(self, info: FunctionInfo, callees: Collection[str]) -> _Use:
+        """Return where a function first gives its session to one of ``callees``, which use it."""
+        edges = [edge for edge in self._facts.graph.edges if edge.caller == info.name and edge.callee in callees]
+        site = next(site for site in self._code.calls if any(edge.node is site.node for edge in edges))
+        return _Use(site, self._shown(site.module, site.node.func), is_own=False, shared=frozenset())
 
     def _session_uses(self) -> list[_Use]:
         """Return where a session is used, in the order of the source."""

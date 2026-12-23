@@ -471,6 +471,18 @@ MEETINGS = [
             f"{ROUTE}read(session)\n    go(read, session)\n    go(made, session)\n"
         ),
     ),
+    # In a function that is split, what it does with another one goes with either version.
+    *(
+        Meeting(
+            "CV022",
+            (
+                f"def fetch(s: Session):\n    {KWIK}\n{ROUTE}both(session)\n"
+                f"def both(s: Session):  # CV020\n    s.scalar(1)\n    {use}\n"
+            ),
+            kept="def main():\n    both(Session(eng))\n",
+        )
+        for use in ("[fetch][0](s)", "made(fetch, s)")
+    ),
     # A star import that may hide what gets a function, or is written on it: more is known once it has moved.
     Meeting(
         "CV022",
@@ -482,6 +494,13 @@ MEETINGS = [
     Meeting(
         "CV022",
         (f"from vendor import *  # CV011\nfrom kwik.crud import crud_users\nown = APIRouter()\n@own.get('/')\n{FETCH}"),
+    ),
+    Meeting(
+        "CV022",
+        (
+            f"{SPEC}from vendor import *  # CV011\nfrom kwik.crud import crud_users\n{FETCH}"
+            "ALL = [Spec(fetch)]\ndef f():\n    ALL[0].fetch(1)  # CV010\n"
+        ).replace("fetch", "take"),
     ),
     # A function that a listener calls, and that a decorator keeps for others, or that they give away.
     Meeting(

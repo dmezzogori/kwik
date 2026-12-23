@@ -57,6 +57,45 @@ def line_of(source: str, text: str) -> int:
             ),
             "svc.put(",
         ),
+        # A method that its object keeps, with the session that the object has.
+        *(
+            (
+                (
+                    f"class Notes:\n    def __init__(self, session: Session):\n        self.session = session\n"
+                    f"        self.steps = {{}}\n        {keeps}\n    def put(self):\n        self.session.execute(1)\n"
+                    f"    def go(self):\n        self.steps['a']()\n{GO.format('Notes(session).go()')}"
+                ),
+                "self.steps['a']()",
+            )
+            for keeps in ("self.steps['a'] = self.put", "self.steps.update(a=self.put)")
+        ),
+        (f"{PUT}{GO.format("{'a': made}.get('b', put)(session, 1)")}", "{'a': made}.get("),
+        (
+            (
+                f"{PUT}class Spec:\n    def __init__(self, work): self.work = work\n"
+                f"def loose(one, db: Session):\n    one.work(db, 1)\n"
+                f"{GO.format('one = Spec(put); loose(one, session)')}"
+            ),
+            "one.work(db, 1)",
+        ),
+        # What gets both is used from a script too.
+        (
+            (
+                f"{PUT}class Spec:\n    def __init__(self, work): self.work = work\n"
+                "    def run(self, session: Session):\n        self.work(session, 1)\n"
+                f"def main():\n    Spec(made).run(Session(eng))\n{GO.format('Spec(put).run(session)')}"
+            ),
+            "self.work(session, 1)",
+        ),
+        # A method that its object finds by a name.
+        (
+            (
+                "class Notes:\n    def __init__(self, session: Session):\n        self.session = session\n"
+                "    def on_put(self):\n        self.session.execute(1)\n    def go(self, kind):\n"
+                f"        getattr(self, f'on_{{kind}}')()\n{GO.format('Notes(session).go(1)')}"
+            ),
+            "getattr(self",
+        ),
         # The session is that of the function around it, whatever runs this one.
         (
             f"{PUT}{ROUTE}def work():\n        made(put, session, 1)\n    made(work)\n    session.scalar(1)\n",
@@ -547,3 +586,35 @@ def test_a_parameter_that_known_functions_are_given(tmp_path: Path) -> None:
     assert KWIK in source
     assert (names(a), codes(a)) == ({"load", "route"}, ["CV022"])
     assert ["`app.m.put`" in entry.message for entry in kept(a)] == [True]
+
+
+# -- functions that only pass their session on -----------------------------------------------------------------
+
+STEP = "def step(session: Session):\n    {}\n"
+HELD = f"{HOLDER}    def go(self):\n        self.put(1)\n"
+IN_TABLE = HELD.replace("self.session = session\n", "self.session = session; self.steps = {'a': self.put}\n")
+IN_TABLE = IN_TABLE.replace("        self.put(1)\n", "        self.steps['a'](1)\n")
+BY_NAME = HELD.replace("        self.put(1)\n", "        getattr(self, f'pu{self.x}')(1)\n")
+
+
+@pytest.mark.parametrize(
+    ("source", "use"),
+    [
+        (f"{PUT}{STEP.format('put(session, 1)')}", "put"),
+        (f"{PUT}def deep(db: Session):\n    put(db, 1)\n{STEP.format('deep(session)')}", "deep"),
+        (f"{HELD}{STEP.format('Notes(session).go()')}", "Notes(session).go"),
+        (f"{HELD}{STEP.format('notes = Notes(session)\n    notes.go()')}", "notes.go"),
+        (f"{IN_TABLE}{STEP.format('Notes(session).go()')}", "Notes(session).go"),
+        (f"{BY_NAME}{STEP.format('Notes(session).go()')}", "Notes(session).go"),
+    ],
+)
+def test_a_function_that_passes_its_session_on(tmp_path: Path, source: str, use: str) -> None:
+    """The one that is given away has the entry, and not those that it calls: they are converted with it."""
+    given = f"{RETRY}{GO.format('with_retry(step, session)')}"
+    a = source_analysis(tmp_path / "a", f"{source}{given}")
+    [entry] = kept(a)
+    assert entry.message.startswith(f"`app.m.step` stays sync and uses a session, as in `{use}`: `app.m.route` gives")
+    assert entry.severity == "edit"
+    # What a sync session is given to in this way is right as it is.
+    main = f"{RETRY}def main():\n    with_retry(step, Session(eng))\n"
+    assert "edit" not in {entry.severity for entry in kept(source_analysis(tmp_path / "b", f"{source}{main}"))}
