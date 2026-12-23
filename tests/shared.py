@@ -1,8 +1,4 @@
-"""
-Fixtures and helpers shared by the 1.x and the 2.0 test suites.
-
-They have no 2.0 counterpart: the 1.x root conftest star-imports this module, and the 2.0 one activates it as a plugin.
-"""
+"""Fixtures and helpers for the whole test suite, a plugin that the root conftest activates."""
 
 from __future__ import annotations
 
@@ -18,8 +14,6 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
     from loguru import Message
-
-__all__ = ["loguru_messages", "production_env"]
 
 MARKER_PREFIX = "kwik-test-commit:"
 

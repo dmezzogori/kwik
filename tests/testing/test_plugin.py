@@ -31,11 +31,8 @@ if TYPE_CHECKING:
 
 REGULAR_USER_EMAIL = "regular@example.com"
 API_TABLE = ("tools", "kwik-migrate", "src", "kwik_migrate", "data", "kwik_2_0.toml")
-# The packages whose public names the API table lists, and where the 2.0 ones are.
-PUBLIC_PACKAGES = {
-    "testing": "kwik.testing",
-    "testing.fixtures": "kwik.testing.fixtures",
-}
+# The packages whose public names the API table lists.
+PUBLIC_PACKAGES = ("kwik.testing", "kwik.testing.fixtures")
 
 # Loads the plugin and makes any test that reaches for the container fail loudly.
 NO_CONTAINER_CONFTEST = '''
@@ -318,9 +315,9 @@ def test_every_name_the_api_table_keeps_is_exported(pytestconfig: pytest.Config)
     symbols = tomllib.loads(table_path.read_text("utf-8"))["symbol"]
     kept = {path for row in symbols if row["fate"] != "removed" for path in (row["name"], *row["aliases"])}
 
-    for package, module_name in PUBLIC_PACKAGES.items():
-        module = import_module(module_name)
-        prefix = f"kwik.{package}."
+    for package in PUBLIC_PACKAGES:
+        module = import_module(package)
+        prefix = f"{package}."
         names = {path.removeprefix(prefix) for path in kept if path.startswith(prefix)}
         # A dotted rest is a method or a name of a submodule; a leading underscore marks a fixture that is internal.
         public = {name for name in names if "." not in name}

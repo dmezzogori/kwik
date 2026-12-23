@@ -1,1 +1,1 @@
-"""Tests for the 2.0 API endpoints."""
+"""Tests for the API endpoints."""

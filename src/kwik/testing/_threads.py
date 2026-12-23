@@ -1,4 +1,4 @@
-"""The thread-name prefixes the testing client's leak check allows, shared by every version of the fixtures."""
+"""The thread-name prefixes that the leak check of the testing client allows."""
 
 from __future__ import annotations
 

@@ -24,9 +24,6 @@ from kwik.crud import crud_users
 from kwik.dependencies import api_key, context, permissions, token, users
 
 PACKAGE = "kwik"
-
-# The table names every callable under its canonical package, whichever package this suite tests.
-TABLE_PACKAGE = "kwik"
 MODULES = (
     "dependencies.api_key",
     "dependencies.context",
@@ -57,10 +54,10 @@ def listed_coroutines() -> list[tuple[str, str]]:
     with TABLE_PATH.open("rb") as handle:
         symbols = tomllib.load(handle)["symbol"]
     return [
-        (module, symbol["name"].removeprefix(f"{TABLE_PACKAGE}.{module}."))
+        (module, symbol["name"].removeprefix(f"{PACKAGE}.{module}."))
         for symbol in symbols
         for module in MODULES
-        if symbol["name"].startswith(f"{TABLE_PACKAGE}.{module}.")
+        if symbol["name"].startswith(f"{PACKAGE}.{module}.")
         and symbol["kind"] == "function"
         and symbol["fate"] in {"coroutine", "new"}
     ]
@@ -186,7 +183,7 @@ def test_bearer_scheme_is_an_http_bearer_without_auto_error() -> None:
 
 
 def test_package_exports_the_public_names() -> None:
-    """The package exports the same names as the 1.x package."""
+    """The package exports the names it has exported since 1.x, and no others."""
     assert set(dependencies.__all__) == PUBLIC_NAMES
     for name in PUBLIC_NAMES:
         assert hasattr(dependencies, name)

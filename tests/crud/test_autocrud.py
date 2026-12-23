@@ -1,5 +1,5 @@
 """
-Tests for the 2.0 `AutoCRUD`: coroutine operations with explicit reload semantics.
+Tests for `AutoCRUD`: coroutine operations with explicit reload semantics.
 
 Without `select_options`, `get` answers from the identity map. With them, `get` reloads the object with the options,
 even when the session already holds it. `create` and `update` flush, then reload what they return with the options,

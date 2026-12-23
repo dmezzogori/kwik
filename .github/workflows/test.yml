@@ -87,8 +87,7 @@ jobs:
       run: uv sync --all-groups
 
     - name: Run the runner tests
-      # By name, since the file moves when the 2.0 suite replaces the 1.x one.
-      run: uv run pytest -k test_runner --no-cov
+      run: uv run pytest tests/test_runner.py --no-cov
 
   package-test:
     name: Test clean package installation

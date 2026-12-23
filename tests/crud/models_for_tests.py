@@ -1,5 +1,5 @@
 """
-Models the 2.0 CRUD tests run against, on kwik's declarative base so that `kwik_schema` creates their tables.
+Models the CRUD tests run against, on kwik's declarative base so that `kwik_schema` creates their tables.
 
 `Parent` has a deferred column with a server default, its timestamps and its children; `Child` belongs to a parent.
 `Shelf` maps its `books` with `lazy="joined"`, so every select of shelves joins their books.

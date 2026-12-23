@@ -10,7 +10,7 @@ repos:
     - id: ruff-format
 - repo: local
   hooks:
-    # A forgotten await is the commonest bug in the async port.
+    # A forgotten await is the commonest bug in async code.
     - id: check-coroutines
       name: check for missed awaits
       language: system

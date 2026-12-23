@@ -1,4 +1,4 @@
-"""Fixtures for the tests of the 2.0 testing package."""
+"""Fixtures for the tests of the testing package."""
 
 from __future__ import annotations
 
