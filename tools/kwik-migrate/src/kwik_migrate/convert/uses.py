@@ -247,6 +247,8 @@ class Uses:
     """What becomes of the coroutines that are not awaited where they are made."""
     managers: Mapping[libcst.CSTNode, Manager] = field(repr=False)
     """What becomes of the connections and transactions that are neither awaited nor entered there."""
+    settled: frozenset[libcst.CSTNode] = field(repr=False)
+    """What a plain ``with`` enters rightly, by what all calls in sight give, where an annotation allows both kinds."""
     returned: tuple[Use, ...] = field(repr=False)
     """Those that a function gives back, and that nothing in sight uses."""
     begun: tuple[Use, ...] = field(repr=False)
@@ -315,6 +317,7 @@ def find_uses(
         finder.decorators,
         finder.held,
         finder.managers,
+        frozenset(finder.settled),
         tuple(finder.returned),
         tuple(finder.begun),
         tuple(finder.values),
@@ -359,6 +362,7 @@ class _Finder:
         self._opened = {call for node in self._entered for call in connection_with_options(node)}
         """The calls of ``connect`` whose connection gets options before ``with`` enters it, with those of options."""
         self.managers: dict[libcst.CSTNode, Manager] = {}
+        self.settled: set[libcst.CSTNode] = set()
         self.returned: list[Use] = []
         self.begun: list[Use] = []
         self.values: list[tuple[Use, ValueReference]] = []
@@ -920,6 +924,8 @@ class _Finder:
             around = around.parent
         found = frozenset().union(*given)
         is_settled = len(value.entered) > 1 and bool(given) and all(given) and found.isdisjoint(NEED_ASYNC_WITH)
+        if is_settled:
+            self.settled.add(node)
         return found if is_settled else found | value.entered
 
     def _ways_into(self, value: Value) -> frozenset[WithKind | None]:

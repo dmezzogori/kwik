@@ -529,6 +529,26 @@ def test_an_annotation_that_allows_both_with_calls_that_settle_it(tmp_path: Path
     assert found.codes == []
 
 
+CHOSEN = {
+    "a conditional": "    held = lent(session) if own else session\n    with held as s:\n        count(s)\n",
+    "the first that is there": "    with own or lent(session) as s:\n        count(s)\n",
+    "a variable that is set again": (
+        "    if own:\n        session = lent(session)\n    with session as s:\n        count(s)\n"
+    ),
+}
+"""What a function without types enters: a session or a context manager."""
+
+
+@pytest.mark.parametrize("way", CHOSEN)
+def test_a_choice_without_an_annotation(tmp_path: Path, way: str) -> None:
+    """No annotation allows both there, and no call settles which it is: the ``with`` keeps its entry."""
+    before = f"def count(session: Session):\n    return session.scalar(1)\ndef use(session, own):\n{CHOSEN[way]}"
+    source = in_function("use(session, session)", before=before)
+    found = convert_ways(tmp_path, m=source)
+    assert entered(found.files["src/app/m.py"]) == entered(source)
+    assert [entry.code for entry in found.entries if entry.severity == "edit"] == ["CV022"]
+
+
 NOT_CONTRADICTED = {
     "a session": given("Session", "use(session)"),
     "no call": given("Session", "session.scalar(1)"),
