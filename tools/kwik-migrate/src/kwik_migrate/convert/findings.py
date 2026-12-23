@@ -266,7 +266,9 @@ AWAIT_ASKED = (
     "when the fixture is async, request it by a parameter or with `@pytest.mark.usefixtures(...)`; when it gives a "
     "coroutine function, await what a call of the value returns"
 )
-AWAIT_OF_FIXTURE = "await the call, and make what each fixture of the name gives a coroutine function"
+AWAIT_OF_FIXTURE = (
+    "await the call, and make each function that it may get from a fixture or a `Depends(...)` a coroutine function"
+)
 USE_SYNC = "use `{}` in the place of `{}`"
 OWN_FIXTURE = "give this test a fixture of its own on `{}`"
 INSTEAD = " in the place of {}"

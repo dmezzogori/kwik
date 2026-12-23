@@ -57,6 +57,8 @@ from kwik_migrate.convert.models import Models
 from kwik_migrate.convert.origins import ASYNC_CLASSES
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.scopes import GET_FIXTURE, LOCALS, Assigned, Derived, Entered, Received
+from kwik_migrate.convert.tables import Tables
+from kwik_migrate.convert.tables import Thing as Taken
 from kwik_migrate.convert.transform import Hook
 from kwik_migrate.convert.values import Handed, State
 
@@ -705,6 +707,56 @@ class _Reader(CallableReader):
         return None
 
 
+class _TablesOfTests(Tables):
+    """
+    Finds what tables, marks and loops give the tests, for the markers in them.
+
+    Also read are the tables that a fixture gives, and what tests give a function that they have from a fixture. Not
+    read are the parameters of a lambda and the ``params`` of a fixture.
+    """
+
+    def __init__(
+        self, symbols: SymbolIndex, graph: CallGraph, reader: _Reader, calls: Mapping[libcst.Call, str]
+    ) -> None:
+        self._reader = reader
+        self._calling: dict[str, list[tuple[libcst.Call, Scope]]] = {}
+        """The calls that only fixtures explain, by the function that they run."""
+        for site in graph.code.calls:
+            if site.node in calls:
+                self._calling.setdefault(calls[site.node], []).append((site.node, site.scope))
+        super().__init__(symbols, graph, lambda *_: None)
+
+    def markers(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[Taken]:
+        """Yield what may give a ``Depends(...)``: names and calls, also of what is called out of a table."""
+        for one in self._read(node, scope):
+            yield one
+            if isinstance(one.node, libcst.Call):
+                # What it is given is of another scope, and seldom says which function the marker has.
+                yield from (
+                    Taken(libcst.Call(other.node), other.scope) for other in self._read(one.node.func, one.scope)
+                )
+
+    def _bound(self, binding: Binding) -> frozenset[Taken]:
+        found = super()._bound(binding)
+        if not isinstance(binding, Received):
+            return found
+        function, name = binding.function, binding.function.parameters[binding.position][1].name.value
+        calls = [(one.call, one.scope) for one in self._callers.get(function, ()) if one.call is not None]
+        calls += self._calling.get(function.name, [])
+        given = [
+            (arg.value, scope)
+            for call, scope in calls
+            for arg in call.args
+            if self._parameter(function, call, arg.value) == name
+        ]
+        if name in self._symbols.fixture_parameters(function):
+            fixtures = [one.function for one in self._reader.filling(function, name) if one is not None]
+            given += [
+                (value, one.scope) for one in fixtures if one is not None for value in (*one.yielded, *one.returned)
+            ]
+        return found.union(*(self._read(*one) for one in given))
+
+
 # -- what the tests do with it ---------------------------------------------------------------------------------
 
 
@@ -742,6 +794,8 @@ class _Builder:
         self._unproven: dict[libcst.Call, tuple[str, ...]] = {}
         self._alike: dict[str, set[str]] = {}
         self._coroutines: set[str] = set()
+        self._of_markers: list[tuple[libcst.Call, list[tuple[libcst.BaseExpression, Scope]]]] = []
+        """The calls of ``marker.dependency`` of which nothing says so far what the marker is, each with the marker."""
 
     def build(self) -> FixtureGraph:
         """Return the graph."""
@@ -760,6 +814,7 @@ class _Builder:
             if site.module in self._modules and not site.is_quoted and not self._is_resolved(site):
                 unresolved[site.module].append(site)
                 self._read_call(site)
+        self._read_markers()
         passed_on = tuple(self._passed_on())
         replacing = self._replacing if self._has_kwik else None
         clients = Clients(self._symbols, self._reader, self._graph.code, replacing, unresolved)
@@ -843,10 +898,12 @@ class _Builder:
     def _read_call(self, site: Site[libcst.Call]) -> None:
         """Note what a call leads to, when a fixture gives its callee."""
         things = self._reader.things(site.node.func, site.scope)
-        if not self._reader.is_through:
-            return
         functions = list(dict.fromkeys(filter(None, map(self._function, things))))
         of_kwik = list(dict.fromkeys(filter(None, map(self._coroutine_of_kwik, things))))
+        if not self._reader.is_through or not (functions or of_kwik):
+            markers = [*self._markers_behind(site.node.func, site.scope)]
+            self._of_markers += [(site.node, markers)] if markers else []
+            return
         is_known = all(self._function(thing) or self._coroutine_of_kwik(thing) for thing in things)
         is_known = is_known and all(map(self._is_transparent, functions))
         if is_known and of_kwik and all(map(self._may_be_coroutine, functions)):
@@ -858,8 +915,35 @@ class _Builder:
             self._calls[site.node] = first
             if others:
                 self._alike.setdefault(first, set()).update(others)
-        elif functions or of_kwik:
+        else:
             self._unproven[site.node] = (*functions, *of_kwik)
+
+    def _read_markers(self) -> None:
+        """
+        Note what a call of ``marker.dependency`` may run, when a table, a mark or a loop gives the ``Depends(...)``.
+
+        As for a function out of a table, nothing proves that the call gives a coroutine.
+        """
+        tables = _TablesOfTests(self._symbols, self._graph, self._reader, self._calls) if self._of_markers else None
+        for call, markers in self._of_markers if tables is not None else ():
+            functions = dict[str, None]()
+            for one in (one for marker, scope in markers for one in tables.markers(marker, scope)):
+                things = self._reader.things(libcst.Attribute(one.node, libcst.Name(DEPENDENCY)), one.scope)
+                functions |= dict.fromkeys(filter(None, map(self._function, things)))
+            if functions:
+                self._unproven[call] = tuple(sorted(functions))
+
+    def _markers_behind(
+        self, func: libcst.BaseExpression, scope: Scope
+    ) -> Iterator[tuple[libcst.BaseExpression, Scope]]:
+        """Yield the markers whose ``.dependency`` a call runs, read there or for a variable."""
+        match func:
+            case libcst.Attribute(value=marker, attr=libcst.Name(value=method)) if method == DEPENDENCY:
+                yield marker, scope
+            case libcst.Name(value=name):
+                for one in self._symbols.possible_bindings(name, scope)[1]:
+                    if isinstance(one, Assigned) and isinstance(one.value, libcst.Attribute):
+                        yield from self._markers_behind(one.value, one.scope)
 
     def _function(self, thing: Thing) -> str | None:
         """Return the function of the project that a call of a thing runs."""

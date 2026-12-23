@@ -116,3 +116,70 @@ def test_what_a_marker_was_given_is_passed_on(tmp_path: Path) -> None:
     [entry] = [entry for entry in found.entries if "tests" in entry.path.parts]
     assert (entry.code, "`app.guards.requires_book.<locals>._check`" in entry.message) == ("CV011", True)
     assert "    def _check() -> str: return name\n" in found.files["src/app/guards.py"]
+
+
+OUT_OF_TABLES = """import pytest
+from app.guards import LOADED, requires_book, requires_name
+def guard(number=1): return requires_book(number)
+GUARDS = {"x": guard}
+NAMES = {"y": requires_name}
+MARKERS = [guard(1), pytest.param(requires_book(2), id="two")]
+@pytest.fixture
+def several(): return [guard(1), LOADED]
+@pytest.fixture
+def check_marker(admin_context):
+    def _check(name, marker): return marker.dependency(admin_context)
+    return _check
+"""
+
+
+@pytest.mark.parametrize(
+    ("lines", "function"),
+    [
+        ("@pytest.mark.parametrize('marker', [guard(1), LOADED])\nmarker.dependency(admin_context)", "_check"),
+        ("@pytest.mark.parametrize('marker', MARKERS)\nmarker.dependency(admin_context)", "_check"),
+        ("@pytest.mark.parametrize('name, marker', [('a', guard())])\nmarker.dependency(admin_context)", "_check"),
+        ("@pytest.mark.parametrize('marker', [guard])\nmarker(1).dependency(admin_context)", "_check"),
+        ("first, second = guard(1), requires_name('a')\nfirst.dependency(admin_context)", "_check"),
+        ("first, second = requires_name('a'), LOADED\nsecond.dependency(admin_context)", "load"),
+        ("for one in [guard(1), LOADED]: one.dependency(admin_context)", "_check"),
+        ("[one.dependency(admin_context) for one in (requires_name('a'), LOADED)]", "load"),
+        ("GUARDS['x'](1).dependency(admin_context)", "_check"),
+        ("made = GUARDS['x'](1)\nmade.dependency(admin_context)", "_check"),
+        ("[guard(1), LOADED][1].dependency(admin_context)", "_check"),
+        ("several[1].dependency(admin_context)", "_check"),
+        ("for one in several: one.dependency(admin_context)", "_check"),
+        ("check = GUARDS['x'](1).dependency\ncheck(admin_context)", "_check"),
+    ],
+)
+def test_a_marker_out_of_a_table(tmp_path: Path, lines: str, function: str) -> None:
+    """The call has the entry of a call of the function out of the same table, and names what it may run."""
+    marks, _, body = lines.rpartition("\n") if lines.startswith("@") else ("", "", lines)
+    parameters = ", ".join(
+        ["admin_context", "several", *(["name"] if "name, " in marks else []), *(["marker"] if marks else [])]
+    )
+    inside = "".join(f"    {line}\n" for line in body.splitlines())
+    test = f"{OUT_OF_TABLES}{marks}\ndef test_a({parameters}):\n{inside}"
+    found = of_tests(convert_files(tmp_path, APP | {"src/app/guards.py": GUARDS.lstrip(), TEST_FILE: test}))
+    assert found.files[TEST_FILE] == test
+    [entry] = [entry for entry in found.entries if "tests" in entry.path.parts]
+    assert (entry.code, entry.line) == ("CV022", len(test.splitlines()))
+    assert f"{function}` without awaiting" in entry.message
+
+
+def test_a_marker_that_the_helper_of_a_fixture_gets(tmp_path: Path) -> None:
+    """What the tests give the helper is known by their calls of it."""
+    test = f"{OUT_OF_TABLES}def test_a(check_marker):\n    check_marker('a', guard(1))\n"
+    found = of_tests(convert_files(tmp_path, APP | {"src/app/guards.py": GUARDS.lstrip(), TEST_FILE: test}))
+    [entry] = [entry for entry in found.entries if "tests" in entry.path.parts]
+    assert (entry.code, "return marker.dependency" in test.splitlines()[entry.line - 1]) == ("CV022", True)
+
+
+def test_a_marker_of_a_plain_function_out_of_a_table(tmp_path: Path) -> None:
+    """There is nothing to await."""
+    body = "for one in [requires_name('a'), requires_name('b')]: one.dependency()\nNAMES['y']('a').dependency()"
+    lines = "".join(f"    {line}\n" for line in body.splitlines())
+    test = f"{OUT_OF_TABLES}def test_a(unknown):\n{lines}    [one.dependency() for one in unknown]\n"
+    found = of_tests(convert_files(tmp_path, APP | {"src/app/guards.py": GUARDS.lstrip(), TEST_FILE: test}))
+    assert (found.files[TEST_FILE], [e for e in found.entries if "tests" in e.path.parts]) == (test, [])
+    assert "    def _check() -> str: return name\n" in found.files["src/app/guards.py"]
