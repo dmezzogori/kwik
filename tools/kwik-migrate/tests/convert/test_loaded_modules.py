@@ -186,6 +186,52 @@ def test_the_code_of_a_request(tmp_path: Path) -> None:
     assert (entry.code, entry.line) == ("CV030", 4)
 
 
+WITH_ENGINE = (
+    "from importlib import import_module\nfrom fastapi import APIRouter, Depends\nfrom kwik.database import "
+    "create_engine, create_session_factory\nfrom sqlalchemy.orm import Session\nengine = create_engine('x')\n"
+    "SessionLocal = create_session_factory(engine)\ndef get_db():\n    with SessionLocal() as session:\n"
+    "        yield session\nrouter = APIRouter()\nPLUGIN = import_module('vendor.plugin')\n@router.get('/')\n"
+    "def route(session: Session = Depends(get_db)):\n    session.scalar(1)\n"
+)
+OWN_ENGINE = "a sync engine of its own"
+OWN_FACTORY = "a sync session factory of its own"
+
+
+@pytest.mark.parametrize(
+    ("line", "gets", "given"),
+    [
+        ("PLUGIN.fill(engine)", "engine", OWN_ENGINE),
+        ("PLUGIN.fill('labels', bind=engine)", "engine", OWN_ENGINE),
+        ("PLUGIN.fill(SessionLocal)", "session factory", OWN_FACTORY),
+        (
+            "PLUGIN.fill(engine, session)",
+            "session or connection and an async engine",
+            f"the sync one, as with `await session.run_sync(lambda sync: PLUGIN.fill(...))` and {OWN_ENGINE}",
+        ),
+    ],
+)
+def test_an_engine_or_a_factory_that_becomes_async(tmp_path: Path, line: str, gets: str, given: str) -> None:
+    """It has no `run_sync`, and what works on a sync one needs one of its own."""
+    [entry] = convert_files(tmp_path, {"src/app/m.py": f"{WITH_ENGINE}    {line}\n"}).entries
+    assert (entry.code, entry.severity) == ("CV030", "edit")
+    assert entry.message == (
+        f"`app.m.route` uses `fill`: it is from a module that the code loads itself, and it gets an async {gets}"
+    )
+    assert entry.fix == (
+        f"when it stays sync, give it {given}; when it is `async def`, as after a conversion, await the call"
+    )
+
+
+@pytest.mark.parametrize("parameter", ["engine", "engine: Engine"])
+def test_the_engine_of_a_test(tmp_path: Path, parameter: str) -> None:
+    """The fixture of kwik gives an async one in 2.0, also to a script that a test loads."""
+    source = (
+        f"from sqlalchemy import Engine\n{LOADING}FILL = load().fill\ndef test_it({parameter}):\n    FILL(engine)\n"
+    )
+    [entry] = convert_files(tmp_path, {"tests/test_it.py": source, "src/app/m.py": ""}).entries
+    assert (entry.code, OWN_ENGINE in (entry.fix or "")) == ("CV030", True)
+
+
 def test_a_function_that_finds_the_plugin(tmp_path: Path) -> None:
     """The call of what it gives has the entry, whatever the function of the plugin becomes."""
     source = (
@@ -246,18 +292,39 @@ def test_a_class_in_a_variable(tmp_path: Path, lines: tuple[str, ...]) -> None:
         ("assert [one async for one in load().rows(session)]",),
         ("rows = load().rows(session)", "async for one in rows:", "    assert one"),
         ("def start():", "    return load().fill(session)", "await start()"),
-        # An engine and a factory have no ``run_sync``, and what gets them may keep them.
+        # What gets an async engine or factory may keep it.
         ("engine = create_async_engine('x')", "load().set_up(engine)", "load().add(async_sessionmaker(engine))"),
+        ("engine = sqlalchemy.create_engine('x')", "load().fill(engine)", "load().fill(sessionmaker(engine))"),
     ],
 )
 def test_right_code_of_2_0(tmp_path: Path, lines: tuple[str, ...]) -> None:
     """What an entry asks for, and a coroutine that is awaited here or later, has none."""
     body = "".join(f"    {line}\n" for line in lines)
     source = (
-        "import asyncio\nfrom sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine\n"
+        "import asyncio, sqlalchemy\nfrom sqlalchemy.orm import sessionmaker\n"
+        "from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine\n"
         f"{LOADING}"
         f"async def test_it(session: AsyncSession):\n{body}"
     )
+    done = convert_files(tmp_path, {"tests/test_it.py": source, "src/app/m.py": ""})
+    assert (done.entries, done.files["tests/test_it.py"]) == ([], source)
+
+
+@pytest.mark.parametrize("name", ["engine: AsyncEngine", "make: async_sessionmaker[AsyncSession]"])
+def test_a_plugin_that_gets_an_async_one(tmp_path: Path, name: str) -> None:
+    """Code of 2.0 may give it one that comes from its callers."""
+    source = (
+        "from importlib import import_module\nfrom sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, "
+        f"async_sessionmaker\ndef set_up(app, {name}, plugin: str):\n"
+        f"    import_module(plugin).set_up(app, {name.partition(':')[0]})\n"
+    )
+    done = convert_files(tmp_path, {"src/app/m.py": source})
+    assert (done.entries, done.files["src/app/m.py"]) == ([], source)
+
+
+def test_an_async_test_that_gives_a_plugin_the_engine(tmp_path: Path) -> None:
+    """Without an annotation, that it is `async def` shows that the fixture of kwik is the one of 2.0."""
+    source = f"{LOADING}async def test_it(engine):\n    load().set_up(engine)\n"
     done = convert_files(tmp_path, {"tests/test_it.py": source, "src/app/m.py": ""})
     assert (done.entries, done.files["tests/test_it.py"]) == ([], source)
 

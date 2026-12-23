@@ -18,6 +18,7 @@ from itertools import takewhile
 from typing import TYPE_CHECKING, Any, Literal
 
 import libcst
+from libcst.metadata import PositionProvider
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import (
@@ -1036,7 +1037,13 @@ class Origins:
             return SYNC
         found = derive(values)
         made = found if found.state == State.DOUBT else ASYNC.needing(found.conditions)
+        if self._is_quoted(call, scope):
+            return replace(made, state=State.DOUBT)  # nothing rewrites the call there
         return made.needing([Site(scope, call, factory)])
+
+    def _is_quoted(self, call: libcst.Call, scope: Scope) -> bool:
+        """Tell whether a call is in a quoted annotation, whose code has no place of its own in the source."""
+        return call not in self._symbols.index.modules[scope.module].wrapper.resolve(PositionProvider)
 
     def _from_maker(
         self, call: libcst.Call, maker: str, scope: Scope, given: Given, *, is_async: bool = False
@@ -1055,7 +1062,9 @@ class Origins:
         if others.state == State.DOUBT:
             return derive([factory, *bound])
         made = factory.needing(others.conditions)  # an async session needs an async engine
-        return made if is_async else made.needing([Site(scope, call, names.SESSIONMAKER)])
+        if is_async or self._is_quoted(call, scope):
+            return made
+        return made.needing([Site(scope, call, names.SESSIONMAKER)])
 
     def _passed_to(self, function: RawFunction, call: libcst.Call, scope: Scope, given: Given) -> Given:
         """Return what a call of a function or method passes, with the object whose method it is."""

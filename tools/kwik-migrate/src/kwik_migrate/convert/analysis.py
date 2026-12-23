@@ -1226,7 +1226,7 @@ class _Outcome:
         code = use.code
         is_awaited = use.may_be is not None and self.fates.is_used(code.node, code.module, code.caller)
         if not is_awaited and not any(map(self._is_coroutine, use.may_be or ())):
-            why = findings.NEEDS_SYNC if use.may_be is None else findings.LOADED
+            why = findings.NEEDS_SYNC if use.may_be is None else findings.LOADED.format(use.gets)
             self._place_need(code, use.site, use.target, use.kind, reason=why, is_today=use.is_today, fix=use.fix)
 
     def _place_need(  # noqa: PLR0913

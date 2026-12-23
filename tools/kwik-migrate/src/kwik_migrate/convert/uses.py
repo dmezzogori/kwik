@@ -64,12 +64,9 @@ The innermost code around a call: the ``body`` of its function, where a comprehe
 that cannot await. ``run_sync`` is a lambda that ``run_sync`` calls with a sync session.
 """
 
-KEPT = frozenset({names.ENGINE, names.SESSIONMAKER})
+KEPT = {names.ENGINE: "engine", names.SESSIONMAKER: "session factory"}
 """What has no ``run_sync``, and may be kept for later by what gets it, as by a plugin that is added."""
-GIVE_SYNC_ONE = (
-    "when it stays sync, give it the sync one, as with `{}`; when it is `async def`, as after a conversion, await the "
-    "call"
-)
+GIVE_SYNC_ONE = "when it stays sync, give it {}; when it is `async def`, as after a conversion, await the call"
 SET_THERE = (
     "set it in a function that gets the sync connection and runs the command of Alembic too, and have `run_sync` call "
     "that: `{}`"
@@ -158,6 +155,8 @@ class Use:
     """What to do, when it is made of the code itself."""
     may_be: frozenset[str] | None = None
     """The functions of the project that one of a loaded module is, by the name of the module; None for no such one."""
+    gets: str = ""
+    """What such a function is given, as an entry says it: ``session or connection``, ``engine``."""
     is_offload: bool = False
     """The call runs a coroutine of ``kwik``, or of a ``session``, in a thread: it is replaced, not awaited."""
 
@@ -443,6 +442,7 @@ class _Finder:
         is_today: bool = False,
         fix: str | None = None,
         may_be: frozenset[str] | None = None,
+        gets: str = "",
         is_offload: bool = False,
         is_called: bool = False,
     ) -> None:
@@ -475,6 +475,7 @@ class _Finder:
                 runner=self.held.runners.get(site.node),
                 fix=fix,
                 may_be=may_be,
+                gets=gets,
                 is_offload=is_offload,
                 is_called=is_called,
             )
@@ -737,17 +738,39 @@ class _Finder:
             self._read_loaded(site)
 
     def _read_loaded(self, site: Site[libcst.Call]) -> None:
-        """Add the call of a function of a module that the code loads itself, when it gets an async object."""
+        """
+        Add the call of a function of a module that the code loads itself, when it gets an async object.
+
+        An engine or a session factory counts only where this run makes it async, since right code of 2.0 gives one to
+        a plugin. So a second run says nothing more of one that the first has made async.
+        """
         given = [arg.value for arg in site.node.args if not arg.star and not self._code.is_bound(arg.value)]
         values = {one: self._symbols.origins.value(one, site.scope) for one in given}
-        found = [one for one, value in values.items() if value.state == State.ASYNC and value.kind not in KEPT]
+        found = [one for one, value in values.items() if value.state == State.ASYNC]
+        found = [
+            one for one in found if values[one].kind not in KEPT or not self._is_async_now(one, values[one], site.scope)
+        ]
         if not found or (site.owner is not None and is_read_with_async_for(site.node, site.owner.node)):
             return
         if loaded := self._modules.loaded(site.node.func, site.scope):
             func = without_subscript(site.node.func)
             target = func.attr.value if isinstance(func, libcst.Attribute) else code_of(func)
-            fix, may_be = through_run_sync(site.node, found[0]), self._modules.functions(loaded, func)
-            self._add_consumer(site, "consumer", target, found, fix=GIVE_SYNC_ONE.format(fix), may_be=may_be)
+            gets, fix = _for_loaded(site.node, {one: KEPT.get(values[one].kind or "") for one in found})
+            may_be = self._modules.functions(loaded, func)
+            self._add_consumer(site, "consumer", target, found, fix=fix, may_be=may_be, gets=gets)
+
+    def _is_async_now(self, node: libcst.BaseExpression, value: Value, scope: Scope) -> bool:
+        """
+        Tell whether an object is of an async class before this run, also one that a parameter with that class gets.
+
+        A fixture of kwik has its class of 2.0 here, and a plain test that does not annotate it may be one of 1.x.
+        """
+        functions, type_ = self._symbols.functions, self._symbols.type_of(node, scope)
+        givers = [functions.get(one.function) for one in value.conditions if isinstance(one, GivenByCallers)]
+        plain = [one for info in givers if info is not None and not info.is_async for one in info.parameters]
+        is_of_kwik = any(one.fixture and one.annotation is None and one.type == type_ for one in plain)
+        is_named = self._symbols.origins.is_async_class(type_) and not is_of_kwik
+        return is_named or self._symbols.origins.is_async_today(node, scope)
 
     def _read_set(self, target: libcst.BaseExpression, site: Site[libcst.BaseExpression]) -> None:
         """Add an async connection that is set for the ``env.py`` of Alembic, which is sync code."""
@@ -768,6 +791,7 @@ class _Finder:
         *,
         fix: str | None = None,
         may_be: frozenset[str] | None = None,
+        gets: str = "",
     ) -> None:
         """Add a call that needs a sync object, when one of those it is ``given`` is async, or becomes it."""
         given = (node for node in given if not self._code.is_bound(node))
@@ -776,7 +800,7 @@ class _Finder:
         if found:
             is_today = any(self._symbols.origins.is_async_today(node, site.scope) for node in found)
             passed = [values[node] for node in found]
-            self._add(site, "await", kind, target, values=passed, is_today=is_today, fix=fix, may_be=may_be)
+            self._add(site, "await", kind, target, values=passed, is_today=is_today, fix=fix, may_be=may_be, gets=gets)
 
     def _decorated(self, site: Site[libcst.Call]) -> FunctionInfo | None:
         """Return the function a call leads to when only its decorators, which give its coroutine, hide it."""
@@ -1127,6 +1151,15 @@ def _unentered(node: libcst.BaseExpression, name: str | None, *, is_own: bool) -
     text = f"await {text}" if is_call else text
     written = f"write `{text if name is None else f'{name} = {text}'}`, without a `with`"
     return f"{written}, and close it with `await {name}.close()`" if is_own else written
+
+
+def _for_loaded(call: libcst.Call, found: Mapping[libcst.BaseExpression, str | None]) -> tuple[str, str]:
+    """Return what a function of a loaded module gets, each with its kind in ``KEPT`` or None, and what to do."""
+    first = next((one for one, kind in found.items() if kind is None), None)
+    instead = {kind: f"a sync {kind} of its own" for kind in found.values() if kind is not None}
+    if first is not None:
+        instead = {"session or connection": f"the sync one, as with `{through_run_sync(call, first)}`"} | instead
+    return " and an async ".join(instead), GIVE_SYNC_ONE.format(" and ".join(instead.values()))
 
 
 def is_mixed(value: Value) -> bool:

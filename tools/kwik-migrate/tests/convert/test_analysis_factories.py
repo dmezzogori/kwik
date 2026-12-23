@@ -11,6 +11,7 @@ from .conftest import analyse_, check_invariants, project
 from .snippets import (
     HEADER,
     ROUTE,
+    Project,
     assert_nothing_left,
     blocked,
     codes,
@@ -1256,3 +1257,42 @@ def test_a_constructor_that_a_library_leads_to_as_well(tmp_path: Path, other: st
     a = source_analysis(tmp_path, f"{REPO}{other}{ROUTE}return Repo(session).all()\n")
     assert "Repo.all" in names(a)
     assert ("app.m.Repo.__init__" in a.retyped_functions) == is_retyped
+
+
+# -- a call in a quoted annotation -----------------------------------------------------------------------------
+
+
+def quoted(tmp_path: Path, annotation: str) -> Project:
+    """Convert a route whose parameter has a quoted annotation."""
+    source = (
+        "from typing import Annotated\nfrom fastapi import APIRouter, Depends\n"
+        "from kwik.database import create_engine, create_session, create_session_factory\n"
+        "from sqlalchemy.orm import Session\nengine = create_engine(1)\nSessionLocal = create_session_factory(engine)\n"
+        "Db = 'Annotated[Session, Depends(create_session_factory(engine))]'\nrouter = APIRouter()\n"
+        "@router.get('/')\ndef read(s: Annotated[Session, Depends(lambda: SessionLocal())]):\n    s.scalar(1)\n"
+        f"@router.get('/a')\ndef route(s: '{annotation}'):\n    return s.scalar(1)\n"
+    )
+    return convert_files(tmp_path, {"src/app/m.py": source})
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "Annotated[Session, Depends(create_session_factory(engine))]",
+        "Annotated[Session, Depends(create_session_factory(create_engine(1)))]",
+        "Annotated[Session, Depends(lambda: create_session(engine))]",
+        "Db",
+    ],
+)
+def test_a_factory_that_a_quoted_annotation_calls(tmp_path: Path, annotation: str) -> None:
+    """Nothing rewrites the call there, so it is not known what comes from it."""
+    done = quoted(tmp_path, annotation)
+    assert len(done.entries) == 1
+    assert f"def route(s: '{annotation}'):\n    return s.scalar(1)" in done.files["src/app/m.py"]
+
+
+def test_a_session_factory_that_a_quoted_annotation_calls(tmp_path: Path) -> None:
+    """That call stays as it is anywhere, and gives an async session once the factory does."""
+    done = quoted(tmp_path, "Annotated[Session, Depends(lambda: SessionLocal())]")
+    assert done.entries == []
+    assert "    return await s.scalar(1)" in done.files["src/app/m.py"]

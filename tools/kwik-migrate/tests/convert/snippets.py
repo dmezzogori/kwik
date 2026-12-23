@@ -33,6 +33,7 @@ from kwik_migrate.convert.names import PLAIN_WITH, SESSIONMAKER
 from kwik_migrate.convert.pipeline import ConvertResult, convert
 from kwik_migrate.convert.rewrite_core import CoreRewrites
 from kwik_migrate.convert.transform import ModuleTransformer
+from kwik_migrate.convert.uses import KEPT
 from kwik_migrate.report import Entry
 from libcst import matchers
 
@@ -143,6 +144,7 @@ def is_settled(item: Blocked, first: Analysis, second: Analysis) -> bool:
     - A function that the framework calls as well, and that a split task gives away: what is a function like others by
       then may register it.
     - A function that a dependency gives the session: it is an async one by then, and right for a coroutine function.
+    - An engine or a session factory that a function of a loaded module gets: right code gives it an async one too.
     """
     facts = first.facts
     if (
@@ -159,7 +161,8 @@ def is_settled(item: Blocked, first: Analysis, second: Analysis) -> bool:
     is_injected = is_passed and item.target in facts.asynchronous and facts.is_injected(item.holder)
     is_handed_on = item.reason == findings.PASSES_ASYNC and item.target not in facts.reaching
     is_shared = item.reason == findings.SHARED or is_handed_on or is_injected
-    return is_alone or is_decorated or is_shared or item.target == SESSIONMAKER
+    is_for_loaded = item.reason in {findings.LOADED.format(kind) for kind in KEPT.values()}
+    return is_alone or is_decorated or is_shared or is_for_loaded or item.target == SESSIONMAKER
 
 
 def is_compared_by_place(one: Entry) -> bool:
