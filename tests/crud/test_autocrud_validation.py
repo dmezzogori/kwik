@@ -214,7 +214,8 @@ class TestAutoCRUDValidation:
                 self.__orig_bases__ = (AutoCRUD,)  # No generic args
                 super().__init__()
 
-        with pytest.raises(ValueError, match="Model type must be specified via generic type parameters"):
+        parameters = r"AutoCRUD\[Context, Model, CreateSchema, UpdateSchema, PrimaryKeyType\]$"
+        with pytest.raises(ValueError, match=f"Model type must be specified via generic type parameters: {parameters}"):
             TestCRUDEmptyArgs()
 
     async def test_get_multi_model_without_primary_key(self, no_user_context: NoUserCtx) -> None:

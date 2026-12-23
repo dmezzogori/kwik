@@ -14,14 +14,7 @@ from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from kwik._callables import describe_callable, is_coroutine_callable, is_sync_function
-
-# The time zone check lives in a module of its own; its names stay importable from here.
-from kwik.applications._time_zone import (  # noqa: F401
-    TIME_ZONE_CHECK_CONNECT_TIMEOUT_SECONDS,
-    TIME_ZONE_CHECK_TIMEOUT_SECONDS,
-    _read_database_time_zone,
-    _warn_if_database_time_zone_is_not_utc,
-)
+from kwik.applications._time_zone import _warn_if_database_time_zone_is_not_utc
 from kwik.auth.store import _check_store, _check_store_factory
 from kwik.core.password_policy import configure_password_policy
 from kwik.database import (

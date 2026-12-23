@@ -112,11 +112,9 @@ class UploadSettings(BaseSettings):
 
 class BaseKwikSettings(ServerSettings, UploadSettings):
     """
-    Base settings class that users can extend with custom settings.
+    The settings of a kwik application; derive a class from it to add settings of your own.
 
-    This replaces the original Settings class and provides the same functionality
-    while allowing users to extend it with their own settings. The server fields come from
-    `ServerSettings` and the upload fields from `UploadSettings`.
+    The server fields come from `ServerSettings` and the upload fields from `UploadSettings`.
     """
 
     # Framework core settings (APP_ENV, BACKEND_HOST and BACKEND_PORT come from ServerSettings)

@@ -49,7 +49,7 @@ from loguru import logger as _logger
 # Valid log levels
 LOG_LEVELS = Literal["TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL"]
 
-# Default format similar to the original CustomFormatter
+# The time, the level, the module with its file and line, and the message
 DEFAULT_FORMAT = "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name} [{file.name}:{line}] | {message}"
 
 # Get log level from environment or default to INFO

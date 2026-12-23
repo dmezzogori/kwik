@@ -106,7 +106,7 @@ async def purge_all_roles(permission_id: int, context: UserContext) -> Permissio
     Does not delete the permission itself.
 
     Raises:
-        NotFound: If the provided permission does not exist
+        EntityNotFoundError: If the provided permission does not exist
 
     Permissions required:
         * `permission_delete`
@@ -125,7 +125,7 @@ async def delete_permission(permission_id: int, context: UserContext) -> Permiss
     Delete a permission and remove all existing associations of it to any role.
 
     Raises:
-        NotFound: If the provided permission does not exist
+        EntityNotFoundError: If the provided permission does not exist
 
     Permissions required:
         * `permission_delete`

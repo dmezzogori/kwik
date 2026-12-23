@@ -191,7 +191,7 @@ async def assign_permission_to_role(role_id: int, assignment: RolePermissionAssi
     is therefore the right to administer access control; grant the pair to administrators only.
 
     Raises:
-        NotFound: If the provided role or permission does not exist
+        EntityNotFoundError: If the provided role or permission does not exist
 
     Permissions required:
         * `role_update`
@@ -218,7 +218,7 @@ async def remove_permission_from_role(role_id: int, permission_id: int, context:
     Remove a permission from a role.
 
     Raises:
-        NotFound: If the provided role or permission does not exist
+        EntityNotFoundError: If the provided role or permission does not exist
 
     Permissions required:
         * `role_update`
@@ -250,7 +250,7 @@ async def assign_user_to_role(
     Assign a user to a role.
 
     Raises:
-        NotFound: If the provided role or user does not exist
+        EntityNotFoundError: If the provided role or user does not exist
         AccessDeniedError: If the role grants permissions the caller lacks
 
     Permissions required:
@@ -279,7 +279,7 @@ async def remove_user_from_role(role_id: int, user_id: int, context: UserContext
     Remove a user from a role.
 
     Raises:
-        NotFound: If the provided role or user does not exist
+        EntityNotFoundError: If the provided role or user does not exist
 
     Permissions required:
         * `role_update`
@@ -308,7 +308,7 @@ async def remove_all_permissions_from_role(role_id: int, context: UserContext) -
     Does not delete the role itself.
 
     Raises:
-        NotFound: If the provided role does not exist
+        EntityNotFoundError: If the provided role does not exist
 
     Permissions required:
         * `role_delete`
@@ -336,7 +336,7 @@ async def remove_all_users_from_role(role_id: int, context: UserContext) -> Role
     Does not delete the role itself.
 
     Raises:
-        NotFound: If the provided role does not exist
+        EntityNotFoundError: If the provided role does not exist
 
     Permissions required:
         * `role_delete`

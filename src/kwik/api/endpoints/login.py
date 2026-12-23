@@ -53,7 +53,7 @@ async def login_access_token(
     response also carries a refresh token; otherwise it returns a plain access token.
 
     Raises:
-        IncorrectCredentials: If the provided credentials are incorrect
+        AuthenticationFailedError: If the provided credentials are incorrect
 
     """
     user = await crud_users.authenticate(email=form_data.username, password=form_data.password, context=context)

@@ -64,7 +64,7 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 ### Removed
 
 - `kwik.crud.autocrud._sort_query`: use `kwik.crud.sort_query`.
-- The module `kwik.testing.fixtures.worker_client`, with `WorkerClient` and `WorkerClientRegistry`. The fixture `client` does their work, and the fixtures and `DEFAULT_ALLOWED_THREAD_PREFIXES` are in `kwik.testing.fixtures`.
+- The names of the module `kwik.testing.fixtures.worker_client`, among them `WorkerClient` and `WorkerClientRegistry`; the module itself is still there, empty. The fixture `client` does their work, and the fixtures and `DEFAULT_ALLOWED_THREAD_PREFIXES` are in `kwik.testing.fixtures`.
 - `IdentityAwareTestClient._get_auth_token`: use `token_for`. The login with the password form, which `IdentityAwareTestClient` fell back to without settings, is gone as well.
 
 An import of one of these names raises an `ImportError` that links to [Removed names](https://davide.mezzogori.com/kwik/migration-2.0/#removed-names).

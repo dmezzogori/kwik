@@ -40,10 +40,10 @@ class CRUDPermission(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permiss
 
     async def purge_all_roles(self, *, permission_id: int, context: UserCtx) -> Permission:
         """
-        Deprecate a permission by name.
+        Remove a permission from every role that has it, and return it; the permission itself stays.
 
         Raises:
-            NotFound: If the provided permission does not exist
+            EntityNotFoundError: If the provided permission does not exist
 
         """
         # Retrieve the permission
@@ -70,7 +70,7 @@ class CRUDPermission(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permiss
         Remove all the associations between the permission and the roles associated with it.
 
         Raises:
-            NotFound: If the provided permission does not exist
+            EntityNotFoundError: If the provided permission does not exist
 
         """
         await self.purge_all_roles(permission_id=entity_id, context=context)

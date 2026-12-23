@@ -43,6 +43,11 @@ __all__ = ["AutoCRUD", "NoDatabaseConnectionError", "sort_query"]
 if not TYPE_CHECKING:
     __getattr__ = removed_names(__name__, {"_sort_query": "kwik.crud.sort_query"})
 
+_NO_PARAMETERS = (
+    "Model type must be specified via generic type parameters: "
+    "AutoCRUD[Context, Model, CreateSchema, UpdateSchema, PrimaryKeyType]"
+)
+
 
 class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, UpdateSchemaType: BaseModel, PkType]:
     """Complete CRUD implementation combining create, read, update, and delete operations."""
@@ -68,11 +73,9 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             if args:
                 self.model = args[1]
             else:
-                msg = "Model type must be specified via generic type parameters: AutoCRUD[Model, Create, Update]"
-                raise ValueError(msg)
+                raise ValueError(_NO_PARAMETERS)
         else:
-            msg = "Model type must be specified via generic type parameters: AutoCRUD[Model, Create, Update]"
-            raise ValueError(msg)
+            raise ValueError(_NO_PARAMETERS)
 
         # Check for audit trail fields using SQLAlchemy introspection
         model_columns = inspect(self.model).columns
@@ -206,7 +209,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         return count, await self._all(stmt, context)
 
     async def get_if_exist(self, *, entity_id: PkType, context: Ctx) -> ModelType:
-        """Get record by entity ID or raise NotFound exception if it doesn't exist."""
+        """Get record by entity ID or raise `EntityNotFoundError` if it doesn't exist."""
         r = await self.get(entity_id=entity_id, context=context)
         if r is None:
             raise self._missing_entity_error(entity_id)
