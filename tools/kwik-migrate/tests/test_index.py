@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from kwik_migrate.index import ProjectIndex
+from kwik_migrate.index import ProjectIndex, src_is_package
 
 from .conftest import write
 
@@ -110,3 +110,59 @@ def test_duplicate_module_name_keeps_first_and_reports_the_other(tmp_path: Path)
     assert index.modules["app.m"].path == first
     assert [(e.code, e.path) for e in index.parse_errors] == [("PARSE", second)]
     assert "duplicate module name" in index.parse_errors[0].message
+
+
+APP, IN_SRC, NEXT_TO = "from app.b import x\n", "from src.app.b import x\n", "from .b import x\n"
+REDIS = "from redis import Redis\nclient = Redis()\n"
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ({"src/app/a.py": APP}, False),
+        ({"src/app/a.py": "import src.app.b\n"}, True),
+        ({"src/app/a.py": "from src import app\n"}, True),
+        ({"src/app/a.py": NEXT_TO}, False),
+        ({"src/app/a.py": NEXT_TO, "src/__init__.py": ""}, True),
+        ({"src/app/a.py": NEXT_TO, "tests/test_a.py": IN_SRC}, True),
+        ({"src/app/a.py": NEXT_TO, "tests/test_a.py": APP, "src/__init__.py": ""}, False),
+        # A relative import that leads to it.
+        ({"src/app/a.py": "from ..other.c import x\n", "src/other/c.py": ""}, True),
+        ({"src/a.py": "from . import app\n"}, True),
+        ({"src/app/a.py": "from ..missing import x\n"}, False),
+        # The code counts before the tests, and the form that it has more often.
+        ({"src/app/a.py": APP, "tests/test_a.py": IN_SRC * 2}, False),
+        ({"src/app/a.py": IN_SRC, "tests/test_a.py": APP * 2}, True),
+        ({"src/app/a.py": APP * 2, "src/app/c.py": IN_SRC}, False),
+        ({"src/app/a.py": APP, "src/app/c.py": IN_SRC * 2}, True),
+        # A module in ``src`` itself.
+        ({"src/a.py": "from c import x\n", "src/c.py": "def x(): ...\n", "src/__init__.py": ""}, False),
+        ({"src/a.py": "from c import x\n", "src/c.py": "x: int = 1\n", "src/__init__.py": ""}, False),
+        # A library of the same name.
+        ({"src/a.py": REDIS * 2 + "from src.redis import client\n", "src/redis.py": REDIS}, True),
+        ({"src/app/a.py": f"import logging\n{NEXT_TO}", "src/logging.py": "", "src/__init__.py": ""}, True),
+        ({"src/alembic/env.py": "from alembic import context\n", "src/__init__.py": ""}, True),
+        # What cannot be read says nothing.
+        ({"src/app/a.py": f"{APP}def f(:\n", "tests/test_a.py": IN_SRC}, True),
+        ({"app/a.py": APP}, False),
+    ],
+)
+def test_what_a_project_imports_tells_whether_src_is_a_package(
+    tmp_path: Path, files: dict[str, str], *, expected: bool
+) -> None:
+    """The names of the modules are those of the imports, or of ``src/__init__.py`` where all of these are relative."""
+    for name, text in {"src/app/b.py": "", **files}.items():
+        write(tmp_path / name, text)
+    assert src_is_package(tmp_path) == expected
+    index = ProjectIndex.build([tmp_path / "src"], root=tmp_path)
+    assert "src.app.b" in index.modules if expected else "app.b" in index.modules
+
+
+def test_a_file_in_src_that_has_the_name_of_another_one(tmp_path: Path) -> None:
+    """Both are read: nothing imports it by that name, which is of the package or of the file at the root."""
+    names = ("conftest.py", "src/conftest.py", "src/app.py", "src/app/m.py", "src/app/__init__.py", "src/seed.py")
+    for name in names:
+        write(tmp_path / name, "")
+    index = ProjectIndex.build([tmp_path / "src", tmp_path / "conftest.py"], root=tmp_path)
+    assert index.parse_errors == []
+    assert set(index.modules) == {"conftest", "src.conftest", "src.app", "app", "app.m", "seed"}

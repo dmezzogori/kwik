@@ -424,6 +424,14 @@ class Inference:
         symbol = self.manifest.symbols.get(name)
         return names.SPELLINGS.get(name, name) if symbol is None else symbol.name
 
+    def own_name(self, path: str) -> str:
+        """Return the name used here for one that code or a text may have in another form: see ``ImportRoots``."""
+        return path if self._imports is None else self._imports.own_name(path)
+
+    def name_in_setting(self, name: str) -> str:
+        """Return the same for a name in the settings, which also has the form ``module:function``."""
+        return name if self._imports is None else self._imports.own_name(name, is_setting=True)
+
     def mro(self, cls: str) -> list[str]:
         """
         Return the method resolution order of a class.
@@ -1272,7 +1280,7 @@ class Inference:
         scope = self.module_scopes.get(module)
         if scope is not None and self._binds(scope, name):
             return self._name_in(scope, name)
-        path = f"{module}.{name}"
+        path = self.own_name(f"{module}.{name}")
         if scope is not None or module in self._packages:
             return path if self._is_module(path) else None
         return self.canonical(path)
@@ -1307,7 +1315,7 @@ class Inference:
             return self._method(name, attribute)
         if self._is_module(name):
             return self._import(name, attribute)
-        path = self.canonical(f"{name}.{attribute}")
+        path = self.canonical(self.own_name(f"{name}.{attribute}"))
         symbol = self.manifest.symbols.get(name)
         if path in self.manifest.symbols or symbol is None or symbol.kind == "module":
             return path
@@ -2495,7 +2503,7 @@ class Inference:
                 return None
             listed += names_
         # A test may name one by the directory of tests that it lies in, as it may import it.
-        return [name if self._imports is None else self._imports.prefix(scope.module, name) + name for name in listed]
+        return [name if self._imports is None else self._imports.full_name(scope.module, name) for name in listed]
 
     @cached_property
     def _plugin_order(self) -> dict[str, int]:

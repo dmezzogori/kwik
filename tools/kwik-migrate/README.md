@@ -356,7 +356,8 @@ back. Ctrl-C changes none either, unless the files are being written: then the c
 
 They are in the project's `pyproject.toml`, all of them optional. A list on the command line extends that of the file,
 and a single value replaces it. A name has to be the place where something is defined, not one that a module imports it
-under; one that the tool finds nowhere is told on standard error.
+under; one that the tool finds nowhere is told on standard error. For what is in `src`, both `app.tools` and
+`src.app.tools` are right, whichever of them the imports of the project have; the report has that one.
 
 ```toml
 [tool.kwik-migrate]

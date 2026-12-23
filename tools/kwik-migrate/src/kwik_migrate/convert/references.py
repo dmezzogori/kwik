@@ -171,7 +171,7 @@ class References:
 
     def _at_path(self, path: str) -> list[str]:
         """Return the functions at a dotted path in quotes, which starts with the name of a module."""
-        module, _, rest = path.rpartition(".")
+        module, _, rest = self._symbols.own_name(path).rpartition(".")
         while module and module not in self._symbols.module_scopes:
             module, _, last = module.rpartition(".")
             rest = f"{last}.{rest}"

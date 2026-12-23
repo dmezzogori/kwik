@@ -18,6 +18,7 @@ from libcst.metadata import (
     QualifiedNameSource,
 )
 
+from kwik_migrate.index import SRC_DIR
 from kwik_migrate.report import Entry, Report, display_path
 
 if TYPE_CHECKING:
@@ -347,6 +348,7 @@ def analyse(index: ProjectIndex) -> tuple[list[LazyRelationship], Report]:
     return relationships, report
 
 
+IN_SRC = f"{SRC_DIR}."
 _Site = tuple[str, int]
 
 
@@ -419,15 +421,17 @@ def merge_recorded(
     summarises the identity-map probe and ``LZ014`` reports a recorder failure (one entry per distinct message):
     loads may be missing from the recording.  The first call site is the smallest ``(path, line)``.  The recorder
     stores absolute call sites; the report renders them relative to ``root``, as the static entries.
+
+    A class of ``src/app`` is one of ``app`` or of ``src.app``, as what the tests ran imports it.
     """
-    static = {(r.model, r.attribute): r for r in rels}
+    static = {(r.model.removeprefix(IN_SRC), r.attribute): r for r in rels}
     grouped = _Recorded()
     for record in recorded:
         grouped.add(record)
     report = Report(root=root)
     for (owner, attribute), sites in grouped.relationships.items():
         path, line = min(sites)
-        rel = static.get((owner, attribute))
+        rel = static.get((owner.removeprefix(IN_SRC), attribute))
         if rel is not None:
             name = f"{owner.rpartition('.')[2]}.{attribute}"
             first = display_path(Path(path), root)

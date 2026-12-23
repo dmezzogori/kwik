@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import fnmatch
 import os
+import re
+import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -16,13 +19,14 @@ from libcst.metadata import MetadataWrapper
 from kwik_migrate.report import Entry, display_path
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
 
 DEFAULT_EXCLUDES = frozenset({".venv", "venv", "node_modules", "build", "dist", "site-packages", "__pycache__"})
 ALEMBIC = "alembic"
 """The directory of the migrations, as the documentation of Alembic calls it."""
 SRC_DIR = "src"
-MIN_SRC_PARTS = 3  # src/<pkg>/<module>.py
+DEFINITION = r"^(?:(?:async +)?def +|class +)?{}\b"
+"""What a line begins with that gives a module a name, unless an import does."""
 MAX_NESTING = 250
 """How deep the tree of any file may be: LibCST visits about 300 levels."""
 TOO_DEEP = (
@@ -87,18 +91,96 @@ class _Excludes:
 READ_ALL = _Excludes()
 
 
-def module_name(path: Path, root: Path) -> str:
-    """Return the dotted module name of ``path``: from ``root/src`` for ``src/<pkg>/…``, else from ``root``."""
+def _inside(directory: Path) -> set[str]:
+    """Return the names of the modules and directories in a directory; none when it cannot be read or is not there."""
+    try:
+        return {one.name.removesuffix(".py") for one in directory.iterdir()}
+    except OSError:
+        return set()
+
+
+def gives(directory: Path, top: str, names: Iterable[str]) -> bool:
+    """
+    Tell whether ``from top import names`` takes something that is in a directory.
+
+    A library may have that name too, as ``redis`` where there is a ``redis.py``: what is taken from it tells.
+    """
+    place = directory / top
+    inside = _inside(place)
+    file = place / "__init__.py" if place.is_dir() else directory / f"{top}.py"
+    text = file.read_text("utf-8", errors="replace") if file.is_file() else ""
+    return any(one in inside or re.search(DEFINITION.format(re.escape(one)), text, re.MULTILINE) for one in names)
+
+
+def src_is_package(root: Path) -> bool:
+    """
+    Tell whether a project imports what is in ``src`` as ``src.app``, and not as ``app``.
+
+    The code in ``src`` says so, by what most of its imports do, and where all of them are relative, that of the whole
+    project with its tests. Where these do not say it either, there is a file ``src/__init__.py`` or none.
+    """
+    root = root.resolve()
+    sources = root / SRC_DIR
+    if not sources.is_dir():
+        return False
+    for directory in (sources, root):
+        files = iter_python_files([directory], root=root)
+        found = Counter(as_package for file in files for as_package in _imports_from_src(file, sources))
+        if found:
+            return found[True] > found[False]
+    return (sources / "__init__.py").is_file()
+
+
+def _imports_from_src(file: Path, sources: Path) -> Iterator[bool]:
+    """Yield for each import of a file that takes something out of ``src`` whether it takes ``src`` for a package."""
+    try:
+        tree = ast.parse(file.read_bytes())
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return  # the index reports it
+    imports = list[tuple[str, list[str]]]()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports += [(alias.name, []) for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            above = "." * node.level
+            if file.is_relative_to(sources) and node.level == len(file.relative_to(sources).parts):
+                above = f"{SRC_DIR}."  # a relative import that leads to it
+            imports.append((f"{above}{node.module or ''}".removesuffix("."), [alias.name for alias in node.names]))
+    inside = _inside(sources)
+    for path, taken in imports:
+        top, _, rest = path.partition(".")
+        names = [rest.partition(".")[0]] if rest else taken
+        if top == SRC_DIR and not inside.isdisjoint(names):
+            yield True
+        elif top in inside - sys.stdlib_module_names and gives(sources, top, names):
+            yield False
+
+
+def module_name(path: Path, root: Path, *, is_from_root: bool = False) -> str:
+    """Return the dotted module name of ``path``: from ``root/src`` for what is in it, else, or if so, from ``root``."""
     try:
         parts = list(path.relative_to(root).parts)
     except ValueError:
         parts = [path.name]
-    if len(parts) >= MIN_SRC_PARTS and parts[0] == SRC_DIR:
+    if len(parts) > 1 and parts[0] == SRC_DIR and not is_from_root:
         parts = parts[1:]
     parts[-1] = parts[-1].removesuffix(".py")
     if parts[-1] == "__init__":
         parts.pop()
-    return ".".join(parts) if parts else root.name
+    return ".".join(parts) if parts else path.parent.name
+
+
+def module_names(files: Iterable[Path], root: Path, *, is_from_root: bool) -> dict[Path, str]:
+    """
+    Return the name by which a project imports each of its files, from ``root`` alone if so, as ``module_name`` does.
+
+    A file in ``src`` itself that has the name of another one, as ``src/conftest.py`` has beside ``conftest.py``, or
+    ``src/app.py`` beside ``src/app/``, is named from ``root``.
+    """
+    names = {file: module_name(file, root, is_from_root=is_from_root) for file in files}
+    taken = Counter(names.values())
+    hidden = (file for file, name in names.items() if taken[name] > 1 and file.parent == root / SRC_DIR)
+    return names | {file: module_name(file, root, is_from_root=True) for file in hidden}
 
 
 @dataclass
@@ -110,6 +192,8 @@ class ProjectIndex:
     root: Path | None = None
     excluded: dict[Path, str] = field(default_factory=dict)
     """The Python files that the settings leave out, each with what does it."""
+    src_is_package: bool = False
+    """Whether the names of the modules in ``src`` begin with ``src``, as ``src_is_package`` finds it."""
 
     def iter_modules(self) -> Iterator[ModuleInfo]:
         """Iterate over the modules, ordered by name."""
@@ -127,10 +211,11 @@ class ProjectIndex:
         an ``env.py`` or a directory ``versions``. Another one is code, whatever its name.
         """
         root = root.resolve()
-        index = cls(root=root)
+        index = cls(root=root, src_is_package=src_is_package(root))
         excludes = _Excludes(exclude, without_migrations=without_migrations)
-        for file in iter_python_files(paths, root=root, excludes=excludes, excluded=index.excluded):
-            index._add(file, root)
+        files = list(iter_python_files(paths, root=root, excludes=excludes, excluded=index.excluded))
+        for file, name in module_names(files, root, is_from_root=index.src_is_package).items():
+            index._add(file, name, root)
         return index
 
     def left_out(self) -> list[str]:
@@ -156,7 +241,7 @@ class ProjectIndex:
         name = max(depths, key=depths.__getitem__, default="")
         return name if depths.get(name, 0) > MAX_NESTING else None
 
-    def _add(self, path: Path, root: Path) -> None:
+    def _add(self, path: Path, name: str, root: Path) -> None:
         try:
             data = path.read_bytes()
             wrapper = MetadataWrapper(libcst.parse_module(data))
@@ -172,7 +257,6 @@ class ProjectIndex:
         except TypeError as exc:
             self.parse_errors.append(Entry("PARSE", path, 1, f"{UNREADABLE}: {exc}"))
             return
-        name = module_name(path, root)
         if name in self.modules:
             kept = display_path(self.modules[name].path, root)
             self.parse_errors.append(

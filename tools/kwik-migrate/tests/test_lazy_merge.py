@@ -8,6 +8,8 @@ from kwik_migrate.cli import main
 from kwik_migrate.index import ProjectIndex
 from kwik_migrate.prepare.lazy_static import analyse, merge_recorded
 
+from .conftest import write
+
 USAGE_ERROR = 2
 SHELF_LOADS = 2
 FIRST_LINE = 4
@@ -66,6 +68,19 @@ def test_merge_marks_exercised_and_unknown(lazy_project: Path) -> None:
         },
     ]
     assert merge_recorded(rels, recorded).counts() == {"LZ010": 1, "LZ011": 1}
+
+
+@pytest.mark.parametrize(("imports", "recorded"), [("app", "src.app"), ("src.app", "app"), ("src.app", "src.app")])
+def test_a_class_that_the_tests_import_by_another_name(tmp_path: Path, imports: str, recorded: str) -> None:
+    """Tests may import ``src/app`` as ``src.app`` where the code says ``app``, or the other way round."""
+    book = "class Book(Base):\n    shelf: Mapped[Shelf] = relationship()\n"
+    source = f"from {imports}.base import Base\nfrom sqlalchemy.orm import Mapped, relationship\n{book}"
+    write(tmp_path / "src/app/models.py", source)
+    write(tmp_path / "src/app/base.py", "Base = 1\n")
+    rels, _ = analyse(ProjectIndex.build([tmp_path / "src"], root=tmp_path))
+    assert [rel.model for rel in rels] == [f"{imports}.models.Book"]
+    load = _relationship(f"{recorded}.models.Book", "shelf", FIRST_LINE)
+    assert merge_recorded(rels, [load]).counts() == {"LZ010": 1}
 
 
 def test_exercised_relationship_reports_count_and_first_call_site(lazy_project: Path) -> None:

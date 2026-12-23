@@ -430,7 +430,7 @@ class Patches:
             return
         if form == "multiple":
             name = self._text(target, scope) or self._symbols.resolve(target, scope) or code_of(target)
-            if name.partition(".")[0] in {*self._packages, KWIK}:
+            if self._symbols.own_name(name).partition(".")[0] in {*self._packages, KWIK}:
                 self._find(site, Finding("CV050", call, SEVERAL.format(name), CHECK_EACH))
         elif form == "path":
             yield self._at_path(site, self._text(target, scope), target, argument(call, 1, "new"))
@@ -487,7 +487,8 @@ class Patches:
         """Return what a dotted path leads to, from the longest module that it names; ``target`` is its source."""
         if path is None:
             return _Replaced(site, code_of(target), None, site.scope, None, value, site.node)
-        module, _, rest = path.rpartition(".")
+        own = self._symbols.own_name(path)
+        module, _, rest = own.rpartition(".")
         while module and module not in self._symbols.module_scopes:
             module, _, last = module.rpartition(".")
             rest = f"{last}.{rest}"
@@ -495,7 +496,7 @@ class Patches:
         if module and all(part.isidentifier() and not iskeyword(part) for part in rest.split(".")):
             node = cast("libcst.Name | libcst.Attribute", libcst.parse_expression(rest))
             scope = self._symbols.module_scopes[module]
-        return _Replaced(site, path, node, scope, path, value, site.node)
+        return _Replaced(site, path, node, scope, own, value, site.node)
 
     def _text(self, node: libcst.BaseExpression, scope: Scope, depth: int = 0) -> str | None:
         """Return the text of a string, also of an f-string with constants in it; None when it is not known."""

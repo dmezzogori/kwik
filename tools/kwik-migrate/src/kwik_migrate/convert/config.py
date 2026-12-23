@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from kwik_migrate.convert.manifest import Manifest
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
 SECTION = "kwik-migrate"
 
@@ -185,6 +185,12 @@ class Config:
             entry_points=_entry_points(data),
             **single,
         )
+
+    def with_names(self, own_name: Callable[[str], str]) -> Config:
+        """Return the settings with another name for each module, function and class of the project."""
+        keys = (*FUNCTION_KEYS, "stores", "entry_points")
+        names: dict[str, Any] = {key: tuple(map(own_name, getattr(self, key))) for key in keys}
+        return replace(self, runner=self.runner and own_name(self.runner), **names)
 
     def matches_keep_sync(self, qualified_name: str) -> bool:
         """Return whether the function ``qualified_name`` is configured to stay synchronous."""

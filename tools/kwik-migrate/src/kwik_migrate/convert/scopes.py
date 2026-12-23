@@ -482,8 +482,8 @@ class _Collector(libcst.CSTVisitor):
     def visit_MatchMapping(self, node: libcst.MatchMapping) -> None:
         self._bind_pattern(node.rest)
 
-    def _prefix(self, path: str, names: Sequence[str] = ()) -> str:
-        return "" if self.imports is None else self.imports.prefix(self.module.name, path, names)
+    def _full_name(self, path: str, names: Sequence[str] = ()) -> str:
+        return path if self.imports is None else self.imports.full_name(self.module.name, path, names)
 
     def _load(self, path: str) -> None:
         parts = path.split(".")
@@ -496,13 +496,12 @@ class _Collector(libcst.CSTVisitor):
 
     def visit_Import(self, node: libcst.Import) -> None:
         for alias in node.names:
-            path = get_full_name_for_node(alias.name) or ""
-            prefix = self._prefix(path)
-            path = f"{prefix}{path}"
+            written = get_full_name_for_node(alias.name) or ""
+            path = self._full_name(written)
             self._load(path)
             if alias.asname is None:
-                top = path.removeprefix(prefix).partition(".")[0]
-                self.scope.bind(top, Imported(f"{prefix}{top}"))
+                top, dot, rest = written.partition(".")
+                self.scope.bind(top, Imported(path.removesuffix(f"{dot}{rest}") if path.endswith(written) else top))
             else:
                 self._bind_target(alias.asname.name, Imported(path))
 
@@ -511,7 +510,7 @@ class _Collector(libcst.CSTVisitor):
         if path is not None and not node.relative:
             aliases = () if isinstance(node.names, libcst.ImportStar) else node.names
             taken = [get_full_name_for_node(alias.name) or "" for alias in aliases]
-            path = f"{self._prefix(path, taken)}{path}"
+            path = self._full_name(path, taken)
         self._load(path or "")
         if isinstance(node.names, libcst.ImportStar):
             self.scope.stars.append((path, self.scope.tick()))

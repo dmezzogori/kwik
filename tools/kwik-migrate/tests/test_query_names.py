@@ -71,6 +71,7 @@ FILES = {
     "src/app/models/one.py": "from app.models.two import *\nfrom app.models.registry import *\n",
     "src/app/models/two.py": "from app.models.one import *\n",
 }
+READ = "def read(session):\n    return session.query(ISBN).filter(ISBN.shelf_id == 1).all()\n"
 TRANSLATED = "session.execute(select({}).filter({}.shelf_id == 1)).scalars().unique().all()"
 
 
@@ -108,6 +109,16 @@ def test_a_model_with_a_name_in_capitals(tmp_path: Path, imports: str, name: str
     codes, new = codes_of(tmp_path, source)
     assert codes == ["QY001"]
     assert TRANSLATED.format(name, name) in new
+
+
+@pytest.mark.parametrize("name", ["models.isbn", "models", "models.every"])
+def test_a_model_of_a_project_that_imports_src(tmp_path: Path, name: str) -> None:
+    """Its modules have the names of its imports, which begin with ``src`` too."""
+    files = {**FILES, "src/app/crud.py": f"from app.{name} import ISBN\n{READ}"}
+    for path, text in files.items():
+        write(tmp_path / path, dedent(text).lstrip().replace("from app.", "from src.app."))
+    report, _, _ = query.run([tmp_path / "src"], root=tmp_path)
+    assert [entry.code for entry in report.entries] == ["QY001"]
 
 
 def test_a_column_of_such_a_model(tmp_path: Path) -> None:

@@ -150,6 +150,7 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
 def _convert(index: ProjectIndex, config: Config, manifest: Manifest, root: Path) -> ConvertResult:
     """Convert the modules of an index of the project at ``root``."""
     symbols = SymbolIndex.build(index, manifest, tests_path=config.tests_path)
+    config = config.with_names(symbols.name_in_setting)
     fixtures = tests_graph.FixtureGraph.build(symbols, config, manifest)
     roots = tests_rewrite.without_settled_overrides(find_roots(symbols, config, manifest), fixtures, symbols)
     analysis = analyse(symbols, roots, config, manifest, fixtures)

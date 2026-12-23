@@ -19,10 +19,10 @@ import libcst.matchers as m
 from libcst.helpers import get_absolute_module_from_package_for_import, get_full_name_for_node
 from libcst.metadata import BuiltinAssignment, MetadataWrapper, ScopeProvider
 
-from kwik_migrate.index import module_name
+from kwik_migrate.index import module_name, module_names, src_is_package
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Collection, Iterable, Iterator, Mapping
     from pathlib import Path
 
     from libcst.metadata import BaseAssignment, Scope
@@ -51,9 +51,10 @@ _Definition = tuple[libcst.ClassDef, _Module] | Literal["other", "unknown"]
 class ModelNames:
     """Tells which dotted names are models."""
 
-    def __init__(self, files: Iterable[Path] = (), *, root: Path | None = None) -> None:
+    def __init__(self, files: Collection[Path] = (), *, root: Path | None = None) -> None:
         """Note the module of each file; a name that two files have says nothing."""
-        self._root = None if root is None else root.resolve()
+        root = None if root is None else root.resolve()
+        self._names = {} if root is None else module_names(files, root, is_from_root=src_is_package(root))
         self._files: dict[str, Path | None] = {}
         for path in files:
             name = self._module_of(path)
@@ -61,7 +62,7 @@ class ModelNames:
         self._read: dict[str, _Module | None] = {}
 
     def _module_of(self, path: Path) -> str:
-        return module_name(path, self._root or path.parent)
+        return self._names.get(path) or module_name(path, path.parent)
 
     def imported(self, assignment: BaseAssignment, path: Path) -> str | None:
         """Return the dotted name of what an import in the file ``path`` binds, None for anything else."""

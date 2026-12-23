@@ -116,7 +116,7 @@ class SymbolIndex(Inference):
             info.name for info in index.iter_modules() if info.path.is_relative_to(tests) or info.path == conftest
         )
         """The modules in the path of the tests, with the conftest at the root of the project."""
-        imports = ImportRoots(index.modules, tests_path)
+        imports = ImportRoots(index, self.test_modules)
         collected = {module.name: collect(module, imports) for module in index.iter_modules()}
         super().__init__(collected, manifest, imports)
         self.index = index

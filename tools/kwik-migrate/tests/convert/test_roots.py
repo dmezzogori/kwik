@@ -713,6 +713,8 @@ SHARED = "class BaseTest:\n    def helper(self): ...\n"
             {"src/base/__init__.py": SHARED, "tests/base.py": "", "tests/test_m.py": "from base import BaseTest\n"},
             "base",
         ),
+        ({"src/base.py": "", "tests/base.py": SHARED, "tests/test_m.py": "from base import BaseTest\n"}, "tests.base"),
+        ({"src/base.py": SHARED, "tests/test_m.py": "from base import BaseTest\n"}, "base"),
         ({"tests/redis/test_m.py": "from redis import BaseTest\n", "tests/conftest.py": ""}, None),
         ({"src/app/base.py": SHARED, "src/app/other.py": "from base import BaseTest\n"}, None),
         # Only the path of the tests has such directories, and the standard library is never hidden.
