@@ -98,6 +98,8 @@ class HeldReads:
         """Whether what was read last is a property of kwik that reads relationships."""
         self._reading: set[tuple[str, Scope]] = set()
         """The names that are followed to their values: one that leads to itself says nothing."""
+        self._last_requests: dict[Scope, Place | None] = {}
+        """The answers of ``_last_before_yield``, which many tests ask of the same fixture."""
 
     def read(self) -> Iterator[tuple[Site[libcst.Attribute], str, Place]]:
         """Yield the reads in all modules, each with the name of the object and the end of the request before it."""
@@ -168,12 +170,15 @@ class HeldReads:
 
     def _last_before_yield(self, function: FunctionInfo) -> Place | None:
         """Return the end of the last request that a fixture sends before the test runs, None without one."""
+        if function.scope in self._last_requests:
+            return self._last_requests[function.scope]
         raw = self._symbols.raw_functions[function.scope]
         inside = {one for inner in m.findall(raw.node.body, m.FunctionDef()) for one in m.findall(inner, m.Yield())}
         yields = [one for one in m.findall(raw.node.body, m.Yield()) if one not in inside]
         starts = [self._span(function.module, one)[0] for one in yields]
         found = [at for at in self._requests.get(function.name, ()) if all(at <= start for start in starts)]
-        return max(found, default=None)
+        last = self._last_requests[function.scope] = max(found, default=None)
+        return last
 
     @cached_property
     def _sending(self) -> set[libcst.CSTNode]:

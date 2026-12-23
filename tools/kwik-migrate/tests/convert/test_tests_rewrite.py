@@ -2,6 +2,7 @@
 
 import inspect
 import re
+import time
 from pathlib import Path
 from textwrap import dedent, indent
 
@@ -2804,6 +2805,24 @@ def test_reads_after_a_request_of_what_is_kept(
     )
     found = converted(tmp_path, test_a=source)
     assert entries_at(found, "test_a", source) == ({read: "CV053"} if is_reported else {})
+
+
+MANY = 100
+SECONDS = 6
+"""The limit of CPU time for these tests: they take two, and more than ten when the fixture is read for each test."""
+
+
+def test_many_tests_with_one_long_fixture(tmp_path: Path) -> None:
+    """The requests of a fixture are looked for once, and not for each test that reads an object after them."""
+    source = (
+        "import pytest\nfrom app.crud import crud_books\n"
+        f"@pytest.fixture\ndef book(admin_context): return {CREATED}\n"
+        "@pytest.fixture\ndef shown(client, book):\n" + "    client.get('/')\n" * MANY
+    ) + "".join(f"def test_{number}(book, shown):\n    assert book.pages\n" for number in range(MANY))
+    start = time.process_time()
+    found = converted(tmp_path, test_a=source)
+    assert time.process_time() - start < SECONDS
+    assert [entry.code for entry in found.entries] == ["CV053"] * MANY
 
 
 @pytest.mark.parametrize(
