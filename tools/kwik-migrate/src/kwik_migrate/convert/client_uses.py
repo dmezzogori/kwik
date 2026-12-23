@@ -41,6 +41,11 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.tests_graph import FixtureGraph
 
+OF_APP = m.Attribute(value=m.SaveMatchedNode(m.DoNotCare(), "client"), attr=m.Name("app"))
+OPENS_SOCKET = m.Attribute(
+    value=m.SaveMatchedNode(m.Call(args=[m.Arg(OF_APP)]), "made"), attr=m.Name("websocket_connect")
+)
+"""``TestClient(client.app).websocket_connect``."""
 FOLLOWED = ("builtins.", "kwik.")
 """What takes a client and does nothing with it that has to be awaited, or awaits it."""
 
@@ -111,8 +116,10 @@ INSTEAD = {
     "wait_shutdown": OF_LIFESPAN,
     "wait_startup": OF_LIFESPAN,
     "websocket_connect": (
-        "kwik's client opens no websockets to an application: make a `fastapi.testclient.TestClient(kwik_app.app)` by "
-        "hand for this one, in a test without `client`"
+        "write `with TestClient(client.app).websocket_connect(...)`, with the one of `fastapi.testclient`: the "
+        "application has the sessions of the test there too. The end of the block cancels the route, and a statement "
+        "that is cut off breaks the connection of the test: receive what the route sends last before that. What "
+        "`session` holds is not read again after it, so `await session.refresh(x)` before the test reads `x`"
     ),
 }
 NAMED = "`{}` is named here and not called: in 2.0 a call of it gives a coroutine, and nothing shows what awaits that"
@@ -199,10 +206,11 @@ class ClientUses:
     def _made(self, code: Code) -> Iterator[Finding]:
         """Yield the clients that are made by hand and stay."""
         own = self._analysis.own_apps
+        sockets = self._for_sockets(code)
         for site in code.calls:
             name = self._symbols.resolve(site.node.func, site.scope) or ""
             is_client = any(self._symbols.is_subclass(name, cls) for cls in names.TEST_CLIENTS)
-            if not is_client or site.caller in self._clients.removed:
+            if not is_client or site.caller in self._clients.removed or site.node in sockets:
                 continue
             if (fixture := self.made_by_hand.get(site.caller)) is not None:
                 is_for_one = scope_of(fixture) == FUNCTION
@@ -216,6 +224,12 @@ class ClientUses:
                     yield Finding("CV061", site.node, BY_HAND, f"{LEAVE_OWN}{fix}", "review")
                 else:
                     yield Finding("CV061", site.node, BY_HAND, fix)
+
+    def _for_sockets(self, code: Code) -> set[libcst.BaseExpression]:
+        """Return each ``TestClient(client.app)`` that only opens a websocket, as the entry for that says."""
+        found = [(m.extract(site.node.func, OPENS_SOCKET), site.scope) for site in code.calls]
+        nodes = [(cast("dict[str, libcst.BaseExpression]", one), scope) for one, scope in found if one is not None]
+        return {one["made"] for one, scope in nodes if self._is_client(one["client"], scope)}
 
     def _without_settings(self, code: Code) -> Iterator[Finding]:
         """Yield the clients that send requests as a user, and get no settings to sign its tokens with."""

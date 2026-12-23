@@ -267,6 +267,24 @@ def test_the_members_that_only_a_sync_client_has(tmp_path: Path) -> None:
     assert "call a function that is no coroutine function without `await`" in of_portal[0]
     [of_state] = [fix for fix in fixes if "`client.app.state`" in fix]
     assert "have the application read it from `request.app.state` in the place of `request.state`" in of_state
+    [of_socket] = [fix for fix in fixes if "TestClient(client.app).websocket_connect(...)" in fix]
+    assert "`await session.refresh(x)`" in of_socket
+    assert "receive what the route sends last before that" in of_socket
+
+
+def test_a_websocket_beside_the_client(tmp_path: Path) -> None:
+    """What the entry says to write has none itself, unlike the client for another application or for requests."""
+    lines = """
+        with TestClient(client.app).websocket_connect("/") as socket: print(socket)
+        with TestClient(other.app).websocket_connect("/") as socket: print(socket)
+        TestClient(client.app).get("/")
+        both = TestClient(client.app)
+    """
+    lines = dedent(lines).strip().splitlines()
+    source = f"{HOOKS.lstrip()}def test_a(client, other):\n" + "".join(f"    {line}\n" for line in lines)
+    at = entries_at(converted(tmp_path, test_a=source), "test_a", source)
+    assert at.pop("def other(): return TestClient(FastAPI())") == "CV061"
+    assert at == dict.fromkeys(lines[1:], "CV061")
 
 
 @pytest.mark.parametrize("member", ["portal.call(later, None)", "wait_startup()", "app_state.clear()", "close()"])
