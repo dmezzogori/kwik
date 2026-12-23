@@ -401,11 +401,20 @@ class _Collector(libcst.CSTVisitor):
                 is_rest = isinstance(element, libcst.StarredElement)
                 self._bind_target(element.value, _part_of(binding, step, is_rest=is_rest))
         elif isinstance(target, libcst.Subscript) and isinstance(target.value, libcst.Name):
-            source = binding.value if isinstance(binding, Assigned) else None
-            if source is not None:
-                place = target.slice[0].slice
-                key = place.value if isinstance(place, libcst.Index) and len(target.slice) == 1 else None
-                self.scope.added.setdefault(target.value.value, []).append(Derived(source, self.scope, (), key))
+            self._note_subscript(target.value.value, target, binding)
+
+    def _note_subscript(self, name: str, target: libcst.Subscript, binding: Binding) -> None:
+        """Note what ``name[key] = value`` adds, also as one of several targets that share a value."""
+        place = target.slice[0].slice
+        key = place.value if isinstance(place, libcst.Index) and len(target.slice) == 1 else None
+        match binding:
+            case Assigned(value=source) if source is not None:
+                path: tuple[int | None, ...] = ()
+            case Derived(source=source, path=path) if path:
+                pass
+            case _:
+                return
+        self.scope.added.setdefault(name, []).append(Derived(source, self.scope, path, key))
 
     def _owner_of(self, receiver: libcst.BaseExpression) -> RawClass | None:
         """Return the class whose instance ``receiver`` is, when it is the ``self`` of an enclosing method."""

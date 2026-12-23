@@ -520,6 +520,8 @@ MODEL_TABLE = "__table__"
 """The attribute of a model with its table."""
 TABLE_METHODS = frozenset({"create", "drop"})
 """The methods of a table that do."""
+ONLY_OF_ENGINES = frozenset({"dispose"})
+"""The methods of an engine that an object of another kind, such as a cache, does not have."""
 SYNC_OBJECT_KEYWORD = "autoload_with"
 """The argument of ``Table``, and of what reads tables from a database, that does."""
 SYNC_MAKERS = (SESSION, SESSIONMAKER)

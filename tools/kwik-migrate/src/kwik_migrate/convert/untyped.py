@@ -18,9 +18,9 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, method_of, resolve_call
-from kwik_migrate.convert.sync_objects import SyncNeed, listened, sync_need
+from kwik_migrate.convert.sync_objects import SyncNeed, listened, may_be_inside, sync_need, value_behind
 from kwik_migrate.convert.uses import CallSite, call_in_thread, handed_to, is_mixed
-from kwik_migrate.convert.values import ANYTHING, ASYNC, LITERAL_NONE, PLAIN, UNPROVEN, Handed, State, pack
+from kwik_migrate.convert.values import ANYTHING, ASYNC, LITERAL_NONE, PLAIN, SYNC, UNPROVEN, Handed, State, pack
 from kwik_migrate.convert.values import Site as FactorySite
 
 if TYPE_CHECKING:
@@ -62,13 +62,29 @@ class UntypedUse:
     listened: libcst.BaseExpression | None = None
 
 
+@dataclass(frozen=True)
+class Run:
+    """
+    What runs a function: an event ``handler``, or other code.
+
+    With ``is_told``, a call on the way has the finding for the session that the function is given.
+    """
+
+    handler: str | None = None
+    is_told: bool = False
+
+
+ELSEWHERE = Run()
+
+
 def awaitable_name(method: str, kind: str | None, symbols: SymbolIndex, *, is_entered: bool) -> str | None:
     """
     Return the name of a method that is awaited, or entered with ``async with``, on an object of ``kind``.
 
-    Without a known kind, it may be that of a session, an engine or a connection, unless it may be ``ANYTHING``.
+    Without a known kind, it may be that of a session, an engine or a connection. When it may be ``ANYTHING``, it is
+    one only by the name of a method that nothing else has.
     """
-    if kind == ANYTHING:
+    if kind == ANYTHING and method not in names.ONLY_OF_ENGINES:
         return None
     owner = CONVERTED_OWNERS.get(kind or "")
     for candidate in CONVERTED_OWNERS.values() if owner is None else (owner,):
@@ -177,10 +193,24 @@ class UntypedReader:
         self._settled = graph.code.awaited
         self._code = graph.code
         self._needs: dict[libcst.Call, SyncNeed | None] = {}
-        self._handlers = tuple(handlers)
+        self._handlers = dict.fromkeys(handlers)
         self._factories = {factory.code.node: site for site, factory in uses.factories.items() if site not in rewritten}
         self.stale: set[CallSite] = set()
         """The factories that are not rewritten and make something of an async object, among those in what is read."""
+        self.in_handlers: dict[str, str] = {}
+        """The functions that get an async object from an event handler, directly or not, each with the handler."""
+        self.elsewhere: set[str] = set()
+        """Those that get one from other code."""
+        self.found_for: dict[str, str] = {}
+        """The methods that a handler calls of an object whose class only its value says, each with the handler."""
+        self.async_uses: set[libcst.CSTNode] = set()
+        """
+        The calls in what handlers run that are of an async object, by what the code is given or its annotations.
+
+        Not where a call in ``giving``, or one of a session around the handler, leads there: that one has the finding.
+        """
+        self.giving: set[libcst.CSTNode] = set()
+        """The calls in the code of handlers that pass on an async session, or make an object with one."""
 
     def read(self, starts: Iterable[Scope], given: Iterable[tuple[RawFunction, Given]] = ()) -> list[UntypedUse]:
         """
@@ -189,17 +219,24 @@ class UntypedReader:
         ``given`` has functions with async objects that no call in sight gives them.
         """
         found: dict[tuple[CallSite, str, bool], UntypedUse] = {}
-        read: dict[RawFunction, set[Given]] = {}
-        pending = [*given, *(reached for scope in starts for reached in self._reached_from(scope, ()))]
+        read: dict[tuple[RawFunction, bool, bool], set[Given]] = {}
+        pending = [(function, values, ELSEWHERE) for function, values in given]
+        pending += [reached for scope in starts for reached in self._reached_from(scope, (), ELSEWHERE)]
         while pending:
-            function, values = pending.pop()
-            readings = read.setdefault(function, set())
+            function, given_here, run = pending.pop()
+            values = self._with_event(function.scope, given_here)
+            readings = read.setdefault((function, run.handler is None, run.is_told), set())
             if values in readings or len(readings) == MAX_READINGS:
                 continue
             readings.add(values)
+            if run.handler is None:
+                self.elsewhere.add(function.name)
+            else:
+                self.in_handlers.setdefault(function.name, run.handler)
+                self.async_uses.update(() if run.is_told else self._async_calls(function.scope, values))
             for use in self._uses_in(function.scope, values):
                 found.setdefault((use.site, use.target, not use.is_mixed), use)
-            pending += self._reached_from(function.scope, values)
+            pending += self._reached_from(function.scope, values, run)
         return [found[key] for key in sorted(found)]
 
     @cached_property
@@ -211,21 +248,72 @@ class UntypedReader:
                 found.setdefault(function.enclosing, []).append(function)
         return found
 
-    def _reached_from(self, scope: Scope, given: Given) -> Iterator[tuple[RawFunction, Given]]:
-        """Yield the functions that code gives async objects to, and the event handlers that see its variables."""
-        yield from ((function, values) for _, function, values in self._passed(scope, given))
-        for handler in self._handlers_in.get(scope, ()):
-            seen = [name for name in scope.bindings if name not in handler.scope.bindings]
-            values = ((name, self._value(libcst.Name(name), scope, given)) for name in seen)
-            yield handler, tuple((name, value) for name, value in values if value != PLAIN)
+    def _reached_from(self, scope: Scope, given: Given, run: Run) -> Iterator[tuple[RawFunction, Given, Run]]:
+        """
+        Yield the functions that code gives async objects to, and the event handlers that see its variables.
+
+        Each comes with what runs it, which for what the code calls is what runs the code.
+        """
+        for site, function, values in self._passed(scope, given, handler=run.handler):
+            if run.handler is not None and self._gives_session(site, given):
+                self.giving.add(site.node)
+            is_told = run.is_told or site.node in self.giving or site.node in self._uses.taken
+            is_handler = function.name in self._handlers
+            yield function, values, Run(function.name) if is_handler else Run(run.handler, is_told)
+        for inner in self._handlers_in.get(scope, ()):
+            seen = [libcst.Name(name) for name in scope.bindings if name not in inner.scope.bindings]
+            seen = [name for name in seen if not may_be_inside(name, scope, self._symbols)]
+            values = ((name.value, self._value(name, scope, given)) for name in seen)
+            yield inner, tuple((name, value) for name, value in values if value != PLAIN), Run(inner.name)
+
+    def _with_event(self, scope: Scope, given: Given) -> Given:
+        """Return what a function is given: an event handler gets what is sync, but for what ``partial`` gives it."""
+        function = self._symbols.raw_functions.get(scope) if scope.name in self._handlers else None
+        own = [] if function is None else [param.name.value for _, param in function.parameters]
+        known = dict(given)
+        return (*given, *((name, SYNC) for name in own if name != scope.self_name and name not in known))
+
+    def _gives_session(self, site: Site[libcst.CSTNode], given: Given) -> bool:
+        """Tell whether a call passes on a session or a context, or is of an object that the same code makes of one."""
+        call = site.node
+        args = list(call.args) if isinstance(call, libcst.Call) else []
+        if isinstance(call, libcst.Call) and isinstance(call.func, libcst.Attribute):
+            maker = value_behind(call.func.value, site.scope, self._symbols)
+            args += maker.args if isinstance(maker, libcst.Call) else ()
+        values = [self._value(arg.value, site.scope, given) for arg in args]
+        return any(
+            value.state == State.ASYNC or self._symbols.is_subclass(value.cls or "", names.CONTEXT) for value in values
+        )
+
+    def _async_calls(self, scope: Scope, given: Given) -> Iterator[libcst.Call]:
+        """Yield the calls of a method of an async object."""
+        for site in self._calls.get(scope, ()):
+            func = site.node.func
+            if isinstance(func, libcst.Attribute) and self._value(func.value, scope, given).state == State.ASYNC:
+                yield site.node
+
+    def _found_by_value(self, call: libcst.Call, scope: Scope, given: Given, handler: str) -> Iterator[str]:
+        """Yield the method that a call in the code of an event handler runs, when only the value of its object says."""
+        if isinstance(call.func, libcst.Attribute):
+            holder = self._value(call.func.value, scope, given)
+            method = self._symbols.find_method(holder.cls or "", call.func.attr.value)
+            if method in self._symbols.functions:
+                self.found_for.setdefault(method, handler)
+                yield method
 
     def _passed(
-        self, scope: Scope, given: Given, *, only: AbstractSet[libcst.CSTNode] | None = None
+        self,
+        scope: Scope,
+        given: Given,
+        *,
+        only: AbstractSet[libcst.CSTNode] | None = None,
+        handler: str | None = None,
     ) -> Iterator[tuple[Site[libcst.CSTNode], RawFunction, Given]]:
         """
         Yield the functions that the code of a function gives async objects to, where, and what they are given.
 
-        With ``only``, no other calls are read.
+        With ``only``, no other calls are read. In what an event ``handler`` runs, the value of an object says which
+        method is called when nothing else does.
         """
         for read, name in self._reads.get(scope, ()):
             holder = self._bare(self._symbols.origins.value_for(read.node.value, scope, given), scope)
@@ -237,7 +325,10 @@ class UntypedReader:
                 continue
             yield from ((site, *handler) for handler in self._handler_of(site.node, scope, given))
             call = call_in_thread(site.node, scope, self._symbols) or site.node
-            for function, passing in self._run_by(call, self._callees.get(site.node, ())):
+            callees = self._callees.get(site.node) or ()
+            if handler is not None and not callees:
+                callees = tuple(self._found_by_value(site.node, scope, given, handler))
+            for function, passing in self._run_by(call, callees):
                 values = self._symbols.origins.passed(function, passing, scope, given)
                 bare = ((name, self._bare(value, scope)) for name, value in values)
                 kept = tuple((name, value) for name, value in bare if value != PLAIN)

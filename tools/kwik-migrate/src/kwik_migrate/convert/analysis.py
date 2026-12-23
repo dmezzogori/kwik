@@ -109,15 +109,17 @@ from kwik_migrate.convert.given_to_sync import SyncCodeReader, context_session
 from kwik_migrate.convert.held_managers import HeldManagers
 from kwik_migrate.convert.hidden_names import HiddenNames
 from kwik_migrate.convert.inference import argument
+from kwik_migrate.convert.kept_objects import kept_values, reads
 from kwik_migrate.convert.listeners import Listeners
+from kwik_migrate.convert.origins import CONTEXT_SESSION
 from kwik_migrate.convert.out_of_sight import OutOfSight
 from kwik_migrate.convert.patches import Patches
 from kwik_migrate.convert.references import RIGHT
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.roots import ALREADY_ASYNC, EXTERNAL_OVERRIDE, FIXTURE, SEED, TEST
-from kwik_migrate.convert.scopes import ADDING, LOCALS
+from kwik_migrate.convert.scopes import LOCALS
 from kwik_migrate.convert.symbols import FunctionInfo
-from kwik_migrate.convert.sync_objects import listened
+from kwik_migrate.convert.sync_objects import listened, may_be_inside, value_behind
 from kwik_migrate.convert.sync_sessions import BEGIN, SyncSessions
 from kwik_migrate.convert.tasks import is_task
 from kwik_migrate.convert.untyped import UntypedReader, awaitable_name, given_to_wrapper
@@ -135,12 +137,13 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.fixpoint import Solution
     from kwik_migrate.convert.given_to_sync import Arrival
     from kwik_migrate.convert.inference import FixtureAt
+    from kwik_migrate.convert.kept_objects import KeptValue
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.origins import Given
     from kwik_migrate.convert.references import Kept
     from kwik_migrate.convert.roots import Roots
     from kwik_migrate.convert.scopes import RawFunction, Scope
-    from kwik_migrate.convert.sites import Code, Site
+    from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import ClassInfo, Span, SymbolIndex
     from kwik_migrate.convert.sync_sessions import SyncSession
     from kwik_migrate.convert.tasks import Task
@@ -305,11 +308,13 @@ class Analysis:
     """The findings made here, in their order."""
     facts: Facts = field(repr=False, compare=False)
     """What the analysis was made from."""
+    flow: Flow = field(repr=False, compare=False)
+    """What the values of the converted project come from."""
 
     @cached_property
     def transactions(self) -> Transactions:
         """What becomes of the transactions of the project; to find it, all its code is read, and so once for all."""
-        return Transactions(Flow(self.facts.symbols, self.facts.graph, self.to_async), self.awaits, self.settles)
+        return Transactions(self.flow, self.awaits, self.settles)
 
     @cached_property
     def listeners(self) -> Listeners:
@@ -496,6 +501,7 @@ def analyse(
         blocked=(),
         entries=(),
         facts=facts,
+        flow=outcome.flow,
     )
     outcome.leave_replaced(found)
     blocked, entries = outcome.findings()
@@ -555,6 +561,7 @@ class _Outcome:
         """What the tests give to ``request.addfinalizer``, each with the call."""
         self.listening: set[tuple[CallSite, str]] = set()
         """The functions of the application that tests make listeners, each with its place."""
+        self.flow = Flow(facts.symbols, facts.graph, self.converted)
         self.managers = self._find_managers()
         self.async_labels = self._async_labels()
         self.split = self._find_split()
@@ -564,6 +571,8 @@ class _Outcome:
         """The fixtures that themselves give their session to code that stays sync."""
         self.stale: set[CallSite] = set()
         """The factories that stay sync, and that a caller gives an engine or session which becomes async."""
+        self.reader: UntypedReader
+        """What followed the calls for ``stale``, with its notes on event handlers."""
         self._rewrite_stale()
         self.hidden = HiddenNames(facts.symbols)
         self.unseen = OutOfSight(facts, self.rewritten, self._runs_async)
@@ -725,11 +734,11 @@ class _Outcome:
     def _rewrite_stale(self) -> None:
         """Add the factories that are given what becomes async by a caller, where that is all their function makes."""
         while True:
-            reader = self._reader()
-            reader.read(*self._untyped_starts())
-            more = {site for site in reader.stale if site in self.facts.makers and site not in self.final.failed}
+            self.reader = self._reader()
+            self.reader.read(*self._untyped_starts())
+            self.stale = self.reader.stale
+            more = {site for site in self.stale if site in self.facts.makers and site not in self.final.failed}
             if not more:
-                self.stale = reader.stale
                 return
             self.rewritten = self._find_rewritten({*self.rewritten, *more})
 
@@ -764,17 +773,35 @@ class _Outcome:
         self.causes = {site: item for (site, _), item in self.blocked.items()}
 
     def place_kept_factories(self) -> None:
-        """Record the sync objects that async code may take out of a container which an attribute has."""
+        """
+        Record the sync objects that async code may take out of where they are kept, when they are not followed there.
+
+        That is a table which an attribute has, and whatever a function puts one in that it gets.
+        """
         facts = self.facts
-        for target, value in _put_in_attributes(facts.graph.code):
-            sites = facts.makes(value.node, value.scope) - self.rewritten
-            found = {site: facts.uses.factories[site] for site in sorted(sites) if site in facts.uses.factories}
-            inner = {need for factory in found.values() for need in factory.needs}
-            for site, factory in found.items() if self._is_near_async(value.owner) else ():
-                if site not in inner and factory.name in names.ASYNC_FACTORIES:
+        left = {site: one for site, one in facts.uses.factories.items() if site not in self.rewritten}
+        for kept in kept_values(facts.symbols, facts.graph.code) if left else ():
+            made = facts.makes(kept.value.node, kept.value.scope) & left.keys()
+            behind = self.flow.behind((kept.value.node, kept.value.scope))
+            places = ((node, at.module) for node, at in behind if isinstance(node, libcst.Call))
+            given = {CallSite(at, *astuple(facts.symbols.span_of(at, node))) for node, at in places} & left.keys()
+            given -= made
+            is_of_attribute = kept.is_table and isinstance(kept.target, libcst.Attribute)
+            sites = {*made} if made and is_of_attribute and self._is_near_async(kept.value.owner) else set()
+            sites |= given if given and self._is_read(kept) else set()
+            for site in sorted(sites - {need for one in sites for need in left[one].needs}):
+                factory = left[site]
+                if factory.name in names.ASYNC_FACTORIES:
                     fix = findings.in_its_place("call", factory.name)
-                    blocked = Blocked(site, factory.name, factory.code.caller, "CV011", code_of(target), fix=fix)
+                    blocked = Blocked(site, factory.name, factory.code.caller, "CV011", code_of(kept.target), fix=fix)
                     self._record(blocked, ("kept", site))
+
+    def _is_read(self, kept: KeptValue) -> bool:
+        """Tell whether code in the event loop, or what makes an async object for it, reads what a value is put in."""
+        symbols = self.facts.symbols
+        code = [(info.node.body, info.scope) for info in symbols.function_of.values() if self._runs_async(info)]
+        made = [self.facts.uses.factories[site].code for site in sorted(self.rewritten)]
+        return any(reads(kept, node, scope, symbols) for node, scope in [*code, *((m.node, m.scope) for m in made)])
 
     def _is_near_async(self, owner: FunctionInfo | ClassInfo | None) -> bool:
         """Tell whether a function, or another method of its class, runs in the event loop."""
@@ -899,7 +926,10 @@ class _Outcome:
         elif use.is_mixed:
             self._block(use.code, use.target, use.site, use=use, detail=findings.MIXED, fix=findings.SEPARATE)
         elif use.is_untold:
-            self._block(use.code, use.target, use.site, use=use, detail=findings.UNTOLD, fix=findings.ANNOTATE)
+            is_engine = use.target in names.ONLY_OF_ENGINES
+            detail = findings.UNTOLD_ENGINE if is_engine else findings.UNTOLD
+            fix = findings.ANNOTATE_ENGINE if is_engine else findings.ANNOTATE
+            self._block(use.code, use.target, use.site, use=use, detail=detail, fix=fix)
         elif not self._is_one_method(use):
             reason, fix = self._why_hidden(use.target, use.code.node)
             self._block(use.code, use.target, use.site, use=use, detail=reason, fix=fix)
@@ -911,7 +941,7 @@ class _Outcome:
 
     def _place_need(self, code: Site[libcst.CSTNode], site: CallSite, target: str, kind: str) -> None:
         """Record a call that needs a sync object, and gets an async one."""
-        if kind == "consumer" and code.caller in self._handlers:
+        if kind == "consumer" and self._handler_of(code.caller) is not None:
             self._place_in_handler(site, target, code.caller)  # it cannot await ``run_sync``
             return
         # An ``await`` would not help, so it does not matter whether one can stand there.
@@ -1426,7 +1456,7 @@ class _Outcome:
                 else:
                     self._place_listener(use.code, use.target)
                 continue
-            if use.need is None and use.code.caller in self._handlers:
+            if use.need is None and self._handler_of(use.code.caller) is not None:
                 self._place_in_handler(use.site, use.target, use.code.caller)
                 continue
             if use.need is not None and not use.is_mixed:
@@ -1498,28 +1528,26 @@ class _Outcome:
         """
         Record what event handlers do with an async session that is not the one they are given.
 
-        Of an object that gets a sync session from some code and an async one from other code, at most the listener has
-        a finding: that its handler uses ``self.session``, and loses what it writes to an async one, is not reported.
+        Of an object that some code makes with a sync session, it is reported only when another call in sight makes one
+        with an async session. It is not of a context that no annotation names, as in ``def install(ctx)`` with a
+        listener on ``ctx.session``.
         """
         facts, handlers = self.facts, self._handlers
         known = {site for site, _ in self.blocked}
 
         for use in facts.uses.uses:
             is_open = use.holder in handlers and use.is_of_session and use.place == "body" and use.site not in known
-            func = use.code.node.func if isinstance(use.code.node, libcst.Call) else None
-            used = [func.value] if isinstance(func, libcst.Attribute) else []
-            # An earlier run made the engine of a module async: nothing says of a use of it that it still becomes so.
-            of_module = [node for node in used if isinstance(node, libcst.Name)]
-            is_async = any(facts.symbols.type_of(node, use.code.scope) in ASYNC_ALREADY for node in of_module)
-            is_async = is_async or self._is_any_async(use.takes)
-            if is_open and (is_async or self._has_own_async(use.holder, used, annotations)):
+            if is_open and self._uses_around(use, annotations):
                 self._place_in_handler(use.site, use.target, use.holder)
+        # Where a method uses the session of its object, that is the one entry: the calls of the method have none.
+        reported = {item.holder for item, _ in self.blocked.values() if item.reason == findings.OF_HANDLER}
         for edge in facts.graph.edges:
-            is_open = edge.caller in handlers and edge.callee in facts.reaching and not edge.within
-            given = [arg.value for arg in edge.node.args] if isinstance(edge.node, libcst.Call) else []
-            if is_open and (self._gives_around(edge) or self._has_own_async(edge.caller, given, annotations)):
+            is_open = edge.caller in handlers and edge.callee in facts.reaching - reported and not edge.within
+            if is_open and (
+                self._gives_around(edge) or self._has_own_async(edge.caller, self._given_in(edge), annotations)
+            ):
                 self._place_in_handler(CallSite(edge.module, *astuple(edge.span)), edge.callee, edge.caller)
-        given_away = {*self._with_given_session} - handlers.keys()  # those have a finding of their own
+        given_away = {*self._with_given_session} - handlers.keys() - reported  # those have a finding of their own
         for site, name in self.unseen.given_in(handlers, sorted(given_away)):
             self._place_in_handler(_at(facts, site), name, site.caller)
         for reference in facts.graph.references:
@@ -1531,13 +1559,50 @@ class _Outcome:
                 site = CallSite(reference.module, *astuple(facts.symbols.span_of(reference.module, call)))
                 self._place_in_handler(site, reference.function, reference.holder)
 
+    def _uses_around(self, use: Use, annotations: Annotations) -> bool:
+        """Tell whether a use in what an event handler runs is of an async session that the handler is not given."""
+        symbols, scope = self.facts.symbols, use.code.scope
+        func = use.code.node.func if isinstance(use.code.node, libcst.Call) else None
+        if not isinstance(func, libcst.Attribute):
+            return self._is_any_async(use.takes)
+        if may_be_inside(func.value, scope, symbols):
+            return False
+        value = value_behind(func.value, scope, symbols)
+        if use.code.node in self.reader.async_uses and _is_of_self(value, symbols.functions[use.holder]):
+            return True  # other code may make an object of the class with a sync session
+        # An earlier run made the engine of a module async: nothing says of a use of it that it still becomes so. The
+        # session of a context has an async type as well, and is the one that the handler made the context with.
+        is_of_context = isinstance(value, libcst.Attribute) and self._is_context(value.value, scope)
+        is_async = isinstance(func.value, libcst.Name) and symbols.type_of(func.value, scope) in ASYNC_ALREADY
+        return (
+            (is_async and not is_of_context)
+            or self._is_any_async(use.takes)
+            or self._has_own_async(use.holder, [value], annotations)
+        )
+
+    def _is_context(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        return self.facts.symbols.is_subclass(self.facts.symbols.type_of(node, scope) or "", names.CONTEXT)
+
+    def _given_in(self, edge: CallEdge) -> Iterator[libcst.BaseExpression]:
+        """Yield what a call gives a function, also in a context or to the object of a method, which the code makes."""
+        symbols, scope = self.facts.symbols, self.facts.symbols.functions[edge.caller].scope
+        calls = [edge.node]
+        for call in calls:  # it grows
+            if isinstance(call, libcst.Call):
+                given = [value_behind(arg.value, scope, symbols) for arg in call.args]
+                yield from given
+                made = [node for node in given if self._is_context(node, scope)]
+                made += [value_behind(node, scope, symbols) for node in given_to(call)[len(call.args) :]]
+                calls += [node for node in made if isinstance(node, libcst.Call) and node not in calls]
+
     def _is_any_async(self, functions: Iterable[str]) -> bool:
         return any(self._has_async_session(self.facts.symbols.functions[name]) for name in functions)
 
     def _gives_around(self, edge: CallEdge) -> bool:
         """Tell whether a call of a function that uses a session gives it an async one of the functions around."""
         is_used = edge.callee in self.facts.reaching and not edge.within
-        return is_used and self._is_any_async(self.facts.uses.taken.get(edge.node, ()))
+        is_given = edge.node in self.reader.giving or self._is_any_async(self.facts.uses.taken.get(edge.node, ()))
+        return is_used and is_given
 
     def _is_of_event(self, edge: CallEdge) -> bool:
         """Tell whether a call is of a method of an object that has what an event handler is given: a sync session."""
@@ -1555,7 +1620,8 @@ class _Outcome:
         those of an object that is made with the session which the handler is given.
         """
         facts, functions = self.facts, self.facts.symbols.functions
-        found = {name: name for name, reason in facts.sync_only.items() if reason == EVENT_HANDLER}
+        found = self._left_sync(self.reader.found_for)
+        found |= {name: name for name, reason in facts.sync_only.items() if reason == EVENT_HANDLER}
         calls: dict[str, list[CallEdge]] = {}
         for edge in facts.graph.edges:
             calls.setdefault(edge.caller, []).append(edge)
@@ -1569,29 +1635,61 @@ class _Outcome:
                     pending.append(edge.callee)
         return found
 
+    def _left_sync(self, functions: Mapping[str, str]) -> dict[str, str]:
+        """Return the part of a table of functions with those that are no coroutine functions."""
+        left_out = self.converted | self.facts.asynchronous
+        return {name: value for name, value in functions.items() if name not in left_out}
+
+    @cached_property
+    def _given_by_handlers(self) -> dict[str, str]:
+        """The functions that only event handlers give an async object, each with the handler."""
+        given = self._left_sync(self.reader.in_handlers)
+        return {name: handler for name, handler in given.items() if name not in self.reader.elsewhere}
+
+    def _handler_of(self, function: str) -> str | None:
+        """Return the event handler that has to use what it is given where a function uses an async object."""
+        return self._handlers.get(function) or self._given_by_handlers.get(function)
+
     def _has_own_async(self, method: str, nodes: Iterable[libcst.BaseExpression], annotations: Annotations) -> bool:
-        """Tell whether one of ``nodes`` is a session of the object of a method, ``self.session``, async in each."""
+        """
+        Tell whether one of ``nodes`` is a session of the object of a method, ``self.session``, async in each.
+
+        A context that the object has counts as well.
+        """
         symbols, info = self.facts.symbols, self.facts.symbols.functions[method]
         for node in nodes:
             holder = node.value if isinstance(node, libcst.Attribute) else None
             if holder is None or info.class_name is None or not _is_of_self(holder, info):
                 continue
             cls = info.class_name if isinstance(holder, libcst.Name) else symbols.type_of(holder, info.scope) or ""
-            if symbols.is_subclass(cls, names.CONTEXT) or annotations.has_async(cls, node.attr.value):
+            is_of_context = symbols.is_subclass(cls, names.CONTEXT) and node.attr.value == CONTEXT_SESSION
+            if is_of_context or self._is_context(node, info.scope) or annotations.has_async(cls, node.attr.value):
                 return True
         return False
 
     def _place_in_handler(self, site: CallSite, target: str, holder: str) -> None:
-        fix = self._use_given(self._handlers[holder], findings.USE_GIVEN, holder=holder)
+        fix = self._use_given(self._handler_of(holder) or holder, findings.USE_GIVEN, holder=holder)
         self._record(Blocked(site, target, holder, "CV030", findings.OF_HANDLER, fix=fix), ("", holder))
 
     def _use_given(self, handler: str, fix: str, *, holder: str) -> str:
         """Return what the code of ``holder``, run by an event handler, has to do instead of using an async object."""
-        info = self.facts.symbols.functions[handler]
-        given = [one.name for one in info.parameters if one.name != info.scope.self_name] or ["session"]
+        given = self._given_to_handler(handler) or ["session"]
         # Those of ``after_insert`` are ``mapper, connection, target``.
-        name = next((name for name in given if name.startswith(NAMES_OF_GIVEN)), given[0])
+        name = next((name for name in given if name.lstrip("_").startswith(NAMES_OF_GIVEN)), given[0])
         return fix.format("the handler" if handler == holder else f"the handler `{handler}`", name)
+
+    def _given_to_handler(self, handler: str) -> list[str]:
+        """Return the parameters that SQLAlchemy fills: not those that ``partial`` does where the handler is given."""
+        symbols, info = self.facts.symbols, self.facts.symbols.functions[handler]
+        own = [one.name for one in info.parameters if one.name != info.scope.self_name]
+        bound: set[str] = set()
+        for one in self.facts.graph.references:
+            call = one.call if one.function == handler else None
+            scope = symbols.scope_named(one.holder, one.module)
+            if call is not None and symbols.resolve(call.func, scope) == names.PARTIAL:
+                named = {arg.keyword.value for arg in call.args if arg.keyword is not None}
+                bound |= {*named, *own[: len(call.args) - len(named) - 1]}
+        return [name for name in own if name not in bound]
 
     def place_wrappers(self) -> None:
         """Record what the decorators of converted functions do around the coroutine without awaiting it."""
@@ -2390,20 +2488,6 @@ class _Outcome:
         before.blocked = {}
         before.place_calls(with_values=False)
         return before._to_edit()  # noqa: SLF001
-
-
-def _put_in_attributes(code: Code) -> Iterator[tuple[libcst.Attribute, Site[libcst.BaseExpression]]]:
-    """Yield what is put in a container that an attribute has, as in ``self.x[key] = value``, with the attribute."""
-    for target, value in code.stored:
-        if isinstance(target, libcst.Subscript) and isinstance(target.value, libcst.Attribute):
-            yield target.value, value
-    for site in code.calls:
-        match site.node:
-            case libcst.Call(
-                func=libcst.Attribute(value=libcst.Attribute() as holder, attr=libcst.Name(value=method)),
-                args=[*_, last],
-            ) if method in ADDING:
-                yield holder, replace(site, node=last.value, anchor=last.value)
 
 
 def _keys(key: Key) -> list[Key]:

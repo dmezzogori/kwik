@@ -620,7 +620,8 @@ class _Finder:
         if not any(method is not None and method.awaitable for method in methods):
             return
         value = self._symbols.origins.value(func.value, site.scope)
-        if value.state == State.ASYNC and value.kind not in {ANYTHING, *CONVERTED_OWNERS}:
+        is_open = value.kind != ANYTHING or func.attr.value in names.ONLY_OF_ENGINES
+        if value.state == State.ASYNC and is_open and value.kind not in CONVERTED_OWNERS:
             self._add(site, "await", "session", func.attr.value, values=[value], is_untold=True)
 
     def _read_mixed(self, site: Site[libcst.Call]) -> None:

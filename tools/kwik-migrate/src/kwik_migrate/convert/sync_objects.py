@@ -55,23 +55,31 @@ def listened(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> libcst.Ba
     """
     Return the object that a call of a function for listeners is about, None for any other call.
 
-    None also when the target may be the sync object inside an async one, as in ``e.sync_engine if x else e``, also
-    through a variable: the code knows of both.
+    None also when the target may be the sync object inside an async one: the code knows of both.
     """
     if symbols.resolve(call.func, scope) not in names.LISTENER_FUNCTIONS:
         return None
     target = argument(call, 0, "target")
-    values = [target]
-    if isinstance(target, libcst.Name):
-        _, bindings = symbols.possible_bindings(target.value, scope)
+    return None if target is None or may_be_inside(target, scope, symbols) else target
+
+
+def may_be_inside(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> bool:
+    """
+    Tell whether an expression may be the sync object inside an async one, also through a variable.
+
+    So it may in ``e.sync_engine if x else e``.
+    """
+    values: list[libcst.BaseExpression | None] = [node]
+    if isinstance(node, libcst.Name):
+        _, bindings = symbols.possible_bindings(node.value, scope)
         values += [binding.value for binding in bindings if isinstance(binding, Assigned)]
     for one in values:  # it grows
         match one:
             case libcst.IfExp(body=left, orelse=right):
                 values += [left, right]
             case libcst.Attribute(attr=libcst.Name(value=name)) if name in names.SYNC_LINKS:
-                return None
-    return target
+                return True
+    return False
 
 
 def _need_of_method(

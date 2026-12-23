@@ -524,9 +524,10 @@ class Origins:
     def _put_in(self, added: Derived) -> Value:
         """Return a container of what some code adds to another one, by key when the key is written out."""
         value, key = self._value(added.source, added.scope, ()), _constant(added.key)
-        if isinstance(key, str):
-            return pack_by_key([(key, value)])
-        return value if added.path and value.item is not None else contain([self._taken(added, ())])
+        if added.path and added.key is None and value.item is not None:
+            return value  # all the items of it
+        taken = self._taken(added, ())
+        return pack_by_key([(key, taken)]) if isinstance(key, str) else contain([taken])
 
     def _function(self, name: str) -> Value:
         """Return what is known of a function or class that is a value: a function that gives a session makes them."""
@@ -824,7 +825,8 @@ class Origins:
         match args:
             case [type_, value] if callee == names.CAST:
                 cls = self._followed(self._symbols.annotated_type(type_, scope))
-                return self._with_items(self._declared(self._value(value, scope, given), cls), type_, scope)
+                found = self._declared(self._value(value, scope, given), cls).of_kind(self._kind(cls))
+                return self._with_items(found, type_, scope)
             case [value] if callee == names.NULL_CONTEXT:
                 return self._value(value, scope, given)
             case [factory, *_] if callee == names.PARTIAL:
