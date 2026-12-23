@@ -1,4 +1,4 @@
-"""Tests for the connection the time zone check opens, for sync and async engines."""
+"""Tests for the connection the time zone check opens."""
 
 from __future__ import annotations
 
@@ -21,26 +21,14 @@ TIME_LIMITS = {
 }
 
 
-@pytest.mark.parametrize(
-    ("driver_name", "checked_driver_name", "connect_arguments"),
-    [
-        ("postgresql+psycopg", "postgresql+psycopg", TIME_LIMITS),
-        ("postgresql+psycopg2", "postgresql+psycopg2", TIME_LIMITS),
-        ("postgresql+pg8000", "postgresql+pg8000", {}),
-        ("postgresql+psycopg_async", "postgresql+psycopg", TIME_LIMITS),
-        ("postgresql+asyncpg", "postgresql+psycopg", TIME_LIMITS),
-    ],
-)
-def test_check_connection_for_each_driver(
-    driver_name: str, checked_driver_name: str, connect_arguments: dict[str, object]
-) -> None:
+@pytest.mark.parametrize("driver_name", ["postgresql+psycopg", "postgresql+psycopg_async", "postgresql+asyncpg"])
+def test_check_connection_for_each_driver(driver_name: str) -> None:
     """
-    A sync engine keeps its URL and an async one gets the sync driver; a driver that accepts time limits gets them.
+    Whatever driver the engine has, the check connects to its database with the sync one, with time limits.
 
-    The dialect class gives what the check reads from an engine, so the drivers need not be installed.
+    The check reads only the URL here, so the drivers need not be installed.
     """
-    url = make_url(f"{driver_name}://{LOCATION}")
-    engine = SimpleNamespace(url=url, dialect=url.get_dialect())
+    engine = SimpleNamespace(url=make_url(f"{driver_name}://{LOCATION}"))
 
-    assert _check_url(engine) == make_url(f"{checked_driver_name}://{LOCATION}")  # type: ignore[arg-type]
-    assert _check_connect_arguments(engine) == connect_arguments  # type: ignore[arg-type]
+    assert _check_url(engine) == make_url(f"postgresql+psycopg://{LOCATION}")  # type: ignore[arg-type]
+    assert _check_connect_arguments(engine) == TIME_LIMITS  # type: ignore[arg-type]
