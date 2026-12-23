@@ -1,5 +1,5 @@
 """
-The contract of the 2.0 test plugin and of the lazy-raise emulation the 2.0 suite runs under.
+The contract of the 2.0 test plugin.
 
 Every coroutine test and every async fixture runs on one event loop per test session; a project that does not set
 `asyncio_mode = "auto"` and `asyncio_default_fixture_loop_scope = "session"` gets a usage error; a coroutine that is
@@ -9,76 +9,16 @@ never awaited fails its test.
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import ForeignKey, create_engine, event, select
-from sqlalchemy.exc import InvalidRequestError
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, selectinload, sessionmaker
 
-from tests.support import lazy_raise_listener
 from tests.testing.inner_run import LIMIT_SECONDS
-
-if TYPE_CHECKING:
-    from collections.abc import Generator
 
 PLUGIN = "kwik.testing.plugin"
 MODE_SETTING = "asyncio_mode"
 LOOP_SCOPE_SETTING = "asyncio_default_fixture_loop_scope"
 SETTINGS = f"[pytest]\n{MODE_SETTING} = auto\n{LOOP_SCOPE_SETTING} = session\n"
 FORGOTTEN_AWAIT = "async def f(): pass\ndef test_x():\n    f()\n"
-CHILD_COUNT = 2
-
-
-class _Base(DeclarativeBase):
-    """Declarative base of the local models; their tables live only in an in-memory SQLite database."""
-
-
-class Parent(_Base):
-    """A parent row with children."""
-
-    __tablename__ = "lazy_raise_parent"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    children: Mapped[list[Child]] = relationship(back_populates="parent")
-
-
-class Child(_Base):
-    """A child row of a parent."""
-
-    __tablename__ = "lazy_raise_child"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    parent_id: Mapped[int] = mapped_column(ForeignKey(Parent.id))
-    parent: Mapped[Parent] = relationship(back_populates="children")
-
-
-class LazyRaiseSession(Session):
-    """A session class that carries the lazy-raise listener."""
-
-
-@pytest.fixture
-def sqlite_sessions() -> Generator[sessionmaker[Session], None, None]:
-    """Sessions on an in-memory SQLite database holding one parent with two children, without the listener."""
-    engine = create_engine("sqlite://")
-    _Base.metadata.create_all(engine)
-    factory = sessionmaker(engine)
-    with factory.begin() as session:
-        session.add(Parent(children=[Child() for _ in range(CHILD_COUNT)]))
-    try:
-        yield factory
-    finally:
-        engine.dispose()
-
-
-@pytest.fixture
-def lazy_raise_sessions(sqlite_sessions: sessionmaker[Session]) -> Generator[sessionmaker[Session], None, None]:
-    """Return the same sessions, of a local session class that carries `lazy_raise_listener`."""
-    event.listen(LazyRaiseSession, "do_orm_execute", lazy_raise_listener)
-    try:
-        yield sessionmaker(sqlite_sessions.kw["bind"], class_=LazyRaiseSession)
-    finally:
-        event.remove(LazyRaiseSession, "do_orm_execute", lazy_raise_listener)
 
 
 @pytest.fixture(scope="session")
@@ -158,22 +98,3 @@ def test_never_awaited_coroutine_fails(pytester: pytest.Pytester) -> None:
     pytester.makepyfile(FORGOTTEN_AWAIT)
 
     pytester.runpytest("-p", PLUGIN).assert_outcomes(failed=1)
-
-
-def test_lazy_raise_listener_on_local_models(lazy_raise_sessions: sessionmaker[Session]) -> None:
-    """Under the listener a relationship not loaded by the query raises; loaded by an eager option it reads."""
-    with lazy_raise_sessions() as session:
-        parent = session.scalars(select(Parent)).one()
-        with pytest.raises(InvalidRequestError, match="lazy='raise'"):
-            _ = parent.children
-
-    with lazy_raise_sessions() as session:
-        parent = session.scalars(select(Parent).options(selectinload(Parent.children))).one()
-        assert len(parent.children) == CHILD_COUNT
-
-
-def test_lazy_raise_is_inert_outside_test_databases(sqlite_sessions: sessionmaker[Session]) -> None:
-    """The autouse emulation acts only on the test databases; a session on another database lazy-loads."""
-    with sqlite_sessions() as session:
-        parent = session.scalars(select(Parent)).one()
-        assert len(parent.children) == CHILD_COUNT

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from sqlalchemy import JSON, ForeignKey, String, delete, event, inspect, literal, select, update
-from sqlalchemy.exc import InvalidRequestError
+from sqlalchemy.exc import StatementError
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import (
     DeclarativeBase,
@@ -32,7 +32,6 @@ from kwik.models import Permission, Role
 from kwik.testing import is_refresh
 from kwik.testing.client import fail_on_pending_changes
 from kwik.testing.refresh import refresh_held_objects
-from tests import support
 from tests.crud.models_for_tests import Child, Parent
 
 if TYPE_CHECKING:
@@ -215,7 +214,7 @@ async def test_loaded_relationships_and_deferred_columns_are_unloaded(session: K
     await refresh_held_objects(session)
 
     assert {"children", "notes"} <= inspect(parent).unloaded
-    with pytest.raises(InvalidRequestError, match="lazy='raise'"):
+    with pytest.raises(StatementError, match="MissingGreenlet"):
         _ = parent.children
     await session.refresh(parent, ["children", "notes"])
     assert [child.name for child in parent.children] == [OLD]
@@ -472,11 +471,8 @@ async def test_the_statements_of_mapped_eager_loads_count_as_refresh(
     session: KwikAsyncSession,
     app_session: KwikAsyncSession,
     statements: list[tuple[str, bool]],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A relationship the mapping itself loads is loaded again, by a statement that is marked too."""
-    # The suite makes every relationship a query does not name raise, those the mapping loads included; not here.
-    monkeypatch.setattr(support, "_TEST_DATABASE_PORTS", set())
     writer = Writer(name=OLD, works=[Novel(title=OLD, pages=OLD_PAGES)])
     session.add(writer)
     await session.flush()

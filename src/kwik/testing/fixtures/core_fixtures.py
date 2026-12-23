@@ -48,9 +48,6 @@ if TYPE_CHECKING:
     from kwik.database import KwikAsyncSession
     from kwik.models import User
 
-# The ports of the test databases the fixtures run against; test-side listeners act only on sessions bound to them.
-_TEST_DATABASE_PORTS: set[int] = set()
-
 _POSTGRES_IMAGE = "postgres:15-alpine"
 _POSTGRES_PORT = 5432
 _DATABASE = "kwik_test"
@@ -74,12 +71,10 @@ def postgres() -> Generator[PostgresContainer, None, None]:
 
 @pytest.fixture(scope="session")
 def settings(postgres: PostgresContainer) -> BaseKwikSettings:
-    """Return settings for the test container, and mark its port as a test database's."""
-    port = postgres.get_exposed_port(_POSTGRES_PORT)
-    _TEST_DATABASE_PORTS.add(int(port))
+    """Return settings for the test container."""
     return BaseKwikSettings(
         POSTGRES_SERVER=postgres.get_container_host_ip(),
-        POSTGRES_PORT=str(port),
+        POSTGRES_PORT=str(postgres.get_exposed_port(_POSTGRES_PORT)),
         POSTGRES_DB=_DATABASE,
         POSTGRES_USER=_USER,
         POSTGRES_PASSWORD=_PASSWORD,

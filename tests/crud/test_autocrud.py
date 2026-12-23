@@ -12,16 +12,15 @@ from typing import TYPE_CHECKING, ClassVar
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import event, inspect, select, update
-from sqlalchemy.orm import Session, joinedload, selectinload, undefer
+from sqlalchemy import inspect, select, update
+from sqlalchemy.orm import joinedload, selectinload, undefer
 
 from kwik.crud import AutoCRUD, Context, NoUserCtx
 from kwik.exceptions import DuplicatedEntityError, EntityNotFoundError
 from tests.crud.models_for_tests import DEFAULT_NOTES, Book, Child, Parent, Shelf
-from tests.support import _ORM_EXECUTE, _lazy_raise_on_test_databases
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable
 
     from sqlalchemy.sql.base import ExecutableOption
 
@@ -110,16 +109,6 @@ class ShelfCRUD(AutoCRUD[NoUserCtx, Shelf, ShelfCreate, ShelfUpdate, int]):
 def context(session: KwikAsyncSession) -> NoUserCtx:
     """Return a context over the test's session, without a user."""
     return Context(session=session, user=None)
-
-
-@pytest.fixture
-def mapped_loading() -> Generator[None, None, None]:
-    """Suspend the lazy-raise emulation for the test, so relationships load as their mapping says."""
-    event.remove(Session, _ORM_EXECUTE, _lazy_raise_on_test_databases)
-    try:
-        yield
-    finally:
-        event.listen(Session, _ORM_EXECUTE, _lazy_raise_on_test_databases)
 
 
 async def _parent_with_children(session: KwikAsyncSession) -> Parent:
@@ -371,7 +360,6 @@ async def test_joined_collection_options_work_on_every_path(context: NoUserCtx) 
     assert [len(item.children) for item in page] == [len(CHILD_NAMES), 0]
 
 
-@pytest.mark.usefixtures("mapped_loading")
 async def test_a_mapping_that_joins_a_collection_works_on_every_path(context: NoUserCtx) -> None:
     """A collection the mapping loads with `lazy="joined"` leaves every path working without options."""
     crud = ShelfCRUD()

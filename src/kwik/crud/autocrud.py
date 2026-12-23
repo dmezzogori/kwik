@@ -139,8 +139,9 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         Without ``select_options`` an object the session already holds is returned without a query. With them, the
         row is selected with the options and ``populate_existing``: the options load what a held object has not
-        loaded, and ``populate_existing`` refreshes what it has, so the object matches the row. With autoflush on, the
-        held object's pending changes are flushed first and survive; with autoflush off, the reload overwrites them.
+        loaded, and ``populate_existing`` refreshes what it has, so the object matches the row. A loaded relationship
+        that the options do not name is unloaded, as `update` describes. With autoflush on, the held object's pending
+        changes are flushed first and survive; with autoflush off, the reload overwrites them.
         A subclass that reads the row another way overrides `_get`, and may differ from this: `CRUDRole` reads a held
         role without ``populate_existing`` and refreshes only its ``user_count``.
         """
@@ -207,7 +208,11 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         return r
 
     async def create(self, *, obj_in: CreateSchemaType, context: Ctx) -> ModelType:
-        """Create new record from schema data, flush it, and return it reloaded with ``select_options``."""
+        """
+        Create new record from schema data, flush it, and return it reloaded with ``select_options``.
+
+        A relationship that neither the options nor the mapping load is not loaded on the returned object.
+        """
         obj_in_data = obj_in.model_dump()
 
         if context.user is not None and self.record_creator_user_id:
@@ -254,6 +259,11 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         The record is fetched through ``get_if_exist``, so a subclass that overrides it (to scope the rows, for
         example) scopes ``update`` too; with ``select_options`` that fetch loads them, before the reload does again.
         An update that replaces a whole collection needs that collection loaded first: name it in ``select_options``.
+
+        The reload unloads every relationship that was loaded before, except those that ``select_options`` name or that
+        the mapping itself loads. It does the same to the objects in the relationships that the options name: with
+        ``selectinload(User.roles)`` alone, the roles come back without their permissions. So name all that you read
+        after the update in ``select_options``, or load it again with a select that has the loader option.
         """
         db_obj = await self.get_if_exist(entity_id=entity_id, context=context)
         update_data = obj_in.model_dump(exclude_unset=True)

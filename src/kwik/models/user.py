@@ -1,4 +1,17 @@
-"""Database models for user management and permissions."""
+"""
+Database models for user management and permissions.
+
+The relationships between users, roles and permissions are mapped with ``lazy="raise"``: one that was not loaded raises
+``InvalidRequestError`` when it is read, instead of running a query of its own. Load what you read with the query, as in
+``select(User).options(selectinload(User.roles).selectinload(Role.permissions))``, which also fills a user that the
+session already holds. ``await session.refresh(user, ["roles"])`` loads the roles without their permissions, so
+``user.permissions`` still raises after it. ``crud_users.get_permissions`` and ``crud_users.get_roles`` run a query and
+need nothing loaded; they go by the active roles only, while ``user.roles`` has the inactive ones too.
+
+An update through CRUD unloads the relationships that its ``select_options`` do not name: see ``AutoCRUD.update``.
+
+The relationships are also ``viewonly``: a change to one of them is not saved. ``crud_roles`` assigns and removes.
+"""
 
 from __future__ import annotations
 
@@ -28,7 +41,7 @@ class User(Base):
         primaryjoin="User.id==UserRole.user_id",
         secondaryjoin="UserRole.role_id==Role.id",
         viewonly=True,
-        lazy="selectin",
+        lazy="raise",
     )
 
     @hybrid_property
@@ -38,6 +51,8 @@ class User(Base):
 
         A deactivated role is held by no one, so it grants nothing. ``roles`` itself
         stays the raw assignment list, inactive roles included.
+
+        It reads ``roles`` and the ``permissions`` of each active role, and raises when one of them is not loaded.
         """
         permissions = []
         for role in self.roles:
@@ -61,13 +76,14 @@ class Role(Base, RecordInfoMixin):
         primaryjoin="Role.id==UserRole.role_id",
         secondaryjoin="UserRole.user_id==User.id",
         viewonly=True,
+        lazy="raise",
     )
 
     permissions: Mapped[list[Permission]] = relationship(
         "Permission",
         secondary="roles_permissions",
         viewonly=True,
-        lazy="selectin",
+        lazy="raise",
     )
 
 
@@ -102,6 +118,7 @@ class Permission(Base, RecordInfoMixin):
         "Role",
         secondary="roles_permissions",
         viewonly=True,
+        lazy="raise",
     )
 
 

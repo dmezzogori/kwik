@@ -2,8 +2,8 @@
 Tests for the database fixtures of the 2.0 testing plugin.
 
 Each test's work is rolled back, commits included; an application bound to the test's session sees its data; the
-seeded users exist and come back with their roles and permissions loaded; and the 2.0 suite runs under the lazy-raise
-emulation, so a relationship a query did not load raises when read.
+seeded users exist and come back with their roles and permissions loaded; and a relationship of kwik's models that a
+query did not load raises when it is read.
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ from kwik.core.enum import Permissions
 from kwik.database import KwikAsyncSession, create_async_engine
 from kwik.models import Role, User
 from kwik.testing.fixtures import bind_app_sessions, core_fixtures, rolled_back_session, seed_admin_user
-from kwik.testing.fixtures.core_fixtures import _TEST_DATABASE_PORTS
 from tests.support import admin_id
 from tests.testing.inner_run import LIMIT_SECONDS
 
@@ -131,18 +130,13 @@ async def test_seed_admin_user_returns_the_existing_admin(
     assert {permission.name for permission in seeded.permissions} == {member.value for member in Permissions}
 
 
-async def test_lazy_raise_emulation_is_active(session: KwikAsyncSession) -> None:
-    """On the test database a relationship the query did not load raises when read."""
+async def test_a_relationship_that_the_query_did_not_load_raises(session: KwikAsyncSession) -> None:
+    """The mapping of kwik's models says so, and the fixtures leave it as it is."""
     user = (await session.scalars(select(User))).first()
     assert user is not None
 
     with pytest.raises(InvalidRequestError, match="lazy='raise'"):
         _ = user.roles
-
-
-def test_settings_point_at_a_test_database(settings: BaseKwikSettings) -> None:
-    """The settings name the container's port, which the lazy-raise emulation acts on."""
-    assert int(settings.POSTGRES_PORT) in _TEST_DATABASE_PORTS
 
 
 def test_engine_registry_holds_the_engine(
@@ -167,7 +161,6 @@ async def test_engine_registry_holds_every_engine_kwik_creates(
 
 def test_settings_fixture_ignores_the_environment_superuser(monkeypatch: pytest.MonkeyPatch) -> None:
     """The seeded admin's email does not depend on the environment, so `admin_id` always finds it."""
-    monkeypatch.setattr(core_fixtures, "_TEST_DATABASE_PORTS", set())
     monkeypatch.setenv("KWIK_FIRST_SUPERUSER", ENVIRONMENT_SUPERUSER)
     container = SimpleNamespace(get_exposed_port=lambda _port: DATABASE_PORT, get_container_host_ip=lambda: "localhost")
 
