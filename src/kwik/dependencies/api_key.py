@@ -94,7 +94,7 @@ def _record_use(session: orm.Session) -> None:
     A handler of the event ``after_commit``. The request has succeeded, so a failure is only logged, in one line, and a
     request that is cancelled meanwhile still runs the callbacks of ``kwik.database.after_commit``.
     """
-    use = session.info[_USE_KEY]
+    use = session.info.get(_USE_KEY)
     # The release of a savepoint is no commit, and after a rollback the session has another transaction.
     if use is None or session.in_nested_transaction() or session.get_transaction() is not use[0]:
         return

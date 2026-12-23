@@ -56,8 +56,10 @@ DEFAULT_FORMAT = "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name} [{file.n
 # Get log level from environment or default to INFO
 DEFAULT_LEVEL = os.getenv("KWIK_LOG_LEVEL", "INFO")
 
-# The handler that loguru adds when it is imported.
+# The handler that loguru adds when it is imported, unless LOGURU_AUTOINIT is one of these words. Then the first handler
+# of the application has the number.
 _LOGURU_HANDLER_ID = 0
+_NO_LOGURU_HANDLER = frozenset({"0", "false", "no", "n", "nok", "off"})
 
 
 def _remove_handler(handler_id: int) -> None:
@@ -67,7 +69,8 @@ def _remove_handler(handler_id: int) -> None:
 
 
 # Only the default handler: the application may have added its own before it imported kwik.
-_remove_handler(_LOGURU_HANDLER_ID)
+if os.getenv("LOGURU_AUTOINIT", "").lower() not in _NO_LOGURU_HANDLER:
+    _remove_handler(_LOGURU_HANDLER_ID)
 # The handler of kwik, which `configure_logging` replaces.
 _handler_id = _logger.add(
     sys.stderr,
