@@ -191,6 +191,11 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    fails, look for its `review` entries first, then at the others of the first report, and start the application, its
    tasks and its scripts once.
 
+   Two errors do not name their cause. FastAPI raises a `ResponseValidationError` with `get_attribute_error` when the
+   response model of a route reads what is not loaded, and gives the name of the field alone: look for it in the list of
+   `prepare lazy-loads`, which also has the properties of a model that read a relationship. When `model_validate` does
+   that in the code of the route, nothing is raised: the response has the status 400 and says "Invalid request".
+
    No report lists this one: an object that a test added and flushed comes back from `session.get` without a query, and
    so without its relationships, whatever their `lazy` says. The function of the application that reads them is right,
    and the test gives it an object that has them: `await session.refresh(shelf, ["books"])` before the call, or
