@@ -9,13 +9,16 @@ one too, and so is one that a fixture of the test sends once the object is there
 that is written out where it is unpacked, or that a fixture gives, or in an attribute of an object of the tests, as
 ``setup`` sets them: then all that other functions give that attribute has to be such an object.
 
+``HeldReads.held`` tells the same of any expression, for the reads that an expiration leaves without a value: a
+``CV037`` of ``report_state``.
+
 Nothing is said here of an object that a test adds or changes and does not flush before a request: the client of 2.0
 fails the test at once then, names the objects and says what to do.
 """
 
 from __future__ import annotations
 
-from dataclasses import astuple
+from dataclasses import astuple, dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -23,6 +26,7 @@ import libcst
 import libcst.matchers as m
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.callables import Thing
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.models import DYNAMIC, models_of
@@ -73,6 +77,14 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
     return [*found.values()]
 
 
+@dataclass(frozen=True)
+class Held:
+    """An object that the session holds, with its ``model`` when that is known, or a tuple with ``items``."""
+
+    model: str | None = None
+    items: tuple[Held | None, ...] = ()
+
+
 class HeldReads:
     """Finds these reads in the tests of a converted project."""
 
@@ -83,6 +95,8 @@ class HeldReads:
         self._models = models_of(self._symbols)
         self.is_property = False
         """Whether what was read last is a property of kwik that reads relationships."""
+        self._reading: set[tuple[str, Scope]] = set()
+        """The names that are followed to their values: one that leads to itself says nothing."""
 
     def read(self) -> Iterator[tuple[Site[libcst.Attribute], str, Place]]:
         """Yield the reads in all modules, each with the name of the object and the end of the request before it."""
@@ -232,41 +246,68 @@ class HeldReads:
     def _gives_held_object(
         self, binding: Assigned | Received, holder: libcst.Name | libcst.Attribute, site: Site[libcst.Attribute]
     ) -> bool:
-        """Tell whether what a name or attribute gets is an object that the session holds."""
-        attribute = site.node.attr.value
+        """Tell whether what a name or attribute gets is an object that the session holds, with what is read of it."""
+        found, attribute = self._held_by(binding, holder, site.scope), site.node.attr.value
+        return all(
+            one is not None and not one.items and (one.model is None or self._is_unloaded(one.model, attribute))
+            for one in found
+        )
+
+    def held(self, value: libcst.BaseExpression, scope: Scope, variable: str | None = None) -> Held | None:
+        """
+        Return the object of the session that an expression in a test gives, or a tuple with some; None for others.
+
+        ``variable`` is what the value is assigned to: a function may add it to the session by that name.
+        """
+        match value:
+            case libcst.Await(expression=inner):
+                return self.held(inner, scope, variable)
+            case libcst.Tuple(elements=elements) if not any(isinstance(one, libcst.StarredElement) for one in elements):
+                return Held(items=tuple(self.held(one.value, scope) for one in elements))
+            case libcst.Subscript(
+                value=inner, slice=[libcst.SubscriptElement(slice=libcst.Index(value=libcst.Integer() as index))]
+            ):
+                found, place = self.held(inner, scope), index.evaluated_value
+                return found.items[place] if found is not None and place < len(found.items) else None
+            case libcst.Name() | libcst.Attribute():
+                return self._held_under(value, scope)
+            case libcst.Call() if value not in self._graph.clients.responses:
+                if self._symbols.resolve(value.func, scope) in self._symbols.classes:
+                    is_held = variable is not None and self._is_added(variable, scope)
+                else:
+                    place_ = CallSite(scope.module, *astuple(self._symbols.span_of(scope.module, value)))
+                    is_held = place_ in self._analysis.await_sites or value in self._analysis.facts.graph.code.awaited
+                return Held(self._model_of(value, scope)) if is_held else None
+        return None
+
+    def _held_under(self, holder: libcst.Name | libcst.Attribute, scope: Scope) -> Held | None:
+        """Return the object that a name has, whatever function binds it, or an attribute."""
+        if isinstance(holder, libcst.Name):
+            _, bindings = self._symbols.possible_bindings(holder.value, scope)
+            bindings = bindings if len(bindings) == 1 else []
+        else:
+            bindings = self._bindings(holder, scope)
+        if (key := (code_of(holder), scope)) in self._reading:
+            return None
+        self._reading.add(key)
+        items = [one for binding in bindings for one in self._items(binding)]
+        found = [held for one in items for held in self._held_by(one, holder, scope)]
+        self._reading.discard(key)
+        return _same(found)
+
+    def _held_by(self, binding: Binding, holder: libcst.Name | libcst.Attribute, scope: Scope) -> Sequence[Held | None]:
+        """Return the objects that a binding may give to a name or attribute, one for each fixture that may fill it."""
         if isinstance(binding, Assigned) and binding.value is not None:
-            return self._gives_held(binding.value, binding.scope, attribute, code_of(holder))
-        fixtures = self._graph.behind(holder, site.scope)
-        return bool(fixtures) and all(self._is_held_fixture(one, attribute) for one in fixtures)
+            return [self.held(binding.value, binding.scope, code_of(holder))]
+        fixtures = self._graph.behind(holder, scope) if isinstance(binding, Received) else ()
+        return [self._held_fixture(one) for one in fixtures] or [None]
 
-    def _is_held_fixture(self, fixture: Fixture | None, attribute: str) -> bool:
-        """Tell whether a fixture gives an object that the session holds."""
+    def _held_fixture(self, fixture: Fixture | None) -> Held | None:
+        """Return the object of the session that a fixture gives."""
         if fixture is None or fixture.function is None or not self._graph.awaits(fixture):
-            return False
+            return None
         raw = self._symbols.raw_functions[self._symbols.functions[fixture.function].scope]
-        given = raw.yielded if raw.is_generator else raw.returned
-        return bool(given) and all(self._gives_held(value, raw.scope, attribute, None) for value in given)
-
-    def _gives_held(self, value: libcst.BaseExpression, scope: Scope, attribute: str, variable: str | None) -> bool:
-        """Tell whether an expression gives an object of the session whose ``attribute`` a request unloads."""
-        if isinstance(value, libcst.Await):
-            value = value.expression
-        if isinstance(value, libcst.Name):
-            _, bindings = self._symbols.possible_bindings(value.value, scope)
-            made = as_assigned(bindings[0]) if len(bindings) == 1 else None
-            if isinstance(made, Assigned) and made.value is not None:
-                return self._gives_held(made.value, made.scope, attribute, value.value)
-            fixtures = self._graph.behind(value, scope) if isinstance(made, Received) else ()
-            return bool(fixtures) and all(self._is_held_fixture(one, attribute) for one in fixtures)
-        if not isinstance(value, libcst.Call) or value in self._graph.clients.responses:
-            return False
-        model = self._model_of(value, scope)
-        if model is not None and not self._is_unloaded(model, attribute):
-            return False
-        if self._symbols.resolve(value.func, scope) in self._symbols.classes:
-            return variable is not None and self._is_added(variable, scope)
-        place = CallSite(scope.module, *astuple(self._symbols.span_of(scope.module, value)))
-        return place in self._analysis.await_sites or value in self._analysis.facts.graph.code.awaited
+        return _same([self.held(value, raw.scope) for value in (raw.yielded if raw.is_generator else raw.returned)])
 
     def _is_added(self, variable: str, scope: Scope) -> bool:
         """Tell whether a function adds what a variable or an attribute has to a session."""
@@ -301,16 +342,26 @@ class HeldReads:
             return of_kwik.value_type
         if (type_ := symbols.type_of(call, scope)) is not None:
             return type_
-        if not isinstance(func, libcst.Attribute) or func.attr.value not in WITH_MODEL:
-            return None
-        crud = symbols.type_of(func.value, scope)
-        return self._models.model_of(crud) if crud is not None and self._models.is_crud(crud) else None
+        crud = symbols.type_of(func.value, scope) if isinstance(func, libcst.Attribute) else None
+        if crud is not None and self._models.is_crud(crud):
+            return self._models.model_of(crud) if func.attr.value in WITH_MODEL else None
+        match self._graph.things(call, scope):  # what a factory of the project makes
+            case [Thing(kind="instance", name=cls)] if self._models.is_mapped(cls):
+                return cls
+        return None
 
     def _is_unloaded(self, model: str, attribute: str) -> bool:
         """Tell whether a request unloads an attribute of a model: a relationship or a deferred column."""
         first, *others = self._models.reads(model, attribute)
         self.is_property = bool(others)
         return self._models.is_deferred(model, first) or self._models.lazy(model, first) not in {None, DYNAMIC}
+
+
+def _same(found: Sequence[Held | None]) -> Held | None:
+    """Return the object that several values are: one without a class where they differ, None where one is no object."""
+    if not found or None in found:
+        return None
+    return found[0] if all(one == found[0] for one in found) else Held()
 
 
 def _runs_there(within: Iterable[libcst.BaseExpression]) -> bool:

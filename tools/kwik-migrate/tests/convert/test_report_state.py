@@ -2307,6 +2307,79 @@ def test_relationships_of_kwik_in_a_test(tmp_path: Path) -> None:
     check(tmp_path, LOAD, KWIK_MODELS + tests)
 
 
+IN_TESTS = (
+    "import pytest\nfrom app import service\nfrom app.crud import books\nfrom app.models import Book, Shelf\n"
+    "from sqlalchemy import select\n"
+    "@pytest.fixture\ndef book_factory(session):\n    def _make(title='a'):\n        book = Book(title=title)\n"
+    "        session.add(book)\n        session.flush()\n        return book\n    return _make\n"
+    "@pytest.fixture\ndef book(book_factory):\n    return book_factory()\n"
+    "@pytest.fixture\ndef stock(session, book):\n    shelf = Shelf(name='a')\n    session.add(shelf)\n"
+    "    session.flush()\n    yield shelf, book\n"
+    "@pytest.fixture\ndef shelf(stock):\n    return stock[0]\n"
+)
+"""Fixtures of a project that give objects whose class no annotation names."""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "book = book_factory()\nsession.expire_all()\nassert book.id  # CV037\nassert book.title and book.id  # CV037",
+        "session.expire_all()\nassert book.title  # CV037",
+        "assert book.title\nsession.expire_all()\nassert book.shelf  # CV037",
+        "shelf, book = stock\nsession.expire_all()\nassert shelf.name == book.title  # CV037 CV037",
+        "session.expire_all()\nassert stock[1].title and shelf.name  # CV037 CV037",
+        "found = [book_factory(one) for one in 'ab']\nsession.expire_all()\nassert [x.title for x in found]  # CV037",
+        "if made():\n    session.expire_all()\nassert book.title  # CV037",
+        "session.expire(book)\nassert book.title  # CV037",
+        "session.expire(book, ['title'])\nassert book.id and book.title  # CV037",
+        "session.expire_all()\nother = book_factory()\nassert other.title and book.title  # CV037",
+        # What the session has deleted, or got later, and what no expiration removes.
+        "books.delete(entity_id=book.id, context=admin_context)\nsession.expire_all()\nassert made(book.id)",
+        "session.expire_all()\nbook = book_factory()\nassert book.title",
+        "session.expire_all()\nassert book.text() and book.LIMIT",
+        # Loaded again, by a statement, a CRUD class, the application or a request; a relationship is not.
+        "session.expire_all()\nsession.refresh(book)\nassert book.title",
+        "session.expire_all()\nassert session.get(Book, 1).title == book.title\nassert book.shelf  # CV037",
+        "session.expire_all()\nsession.scalars(select(Book)).all()\nassert book.title",
+        "session.expire_all()\nbooks.get(entity_id=1, context=admin_context)\nassert book.title",
+        "session.expire_all()\nassert service.find(session, 1).title == book.title",
+        "session.expire_all()\nservice.publish(session, 1)\nassert book.title",
+        "session.expire_all()\nservice.Shop(session).publish(1)\nassert book.title",
+        "session.expire_all()\nclient.get('/')\nassert book.title",
+        "session.expire(book)\nsession.get(Book, 1)\nassert book.title",
+        # Not by one of another class, by a value, or by a new one.
+        "session.expire_all()\nbooks.create(obj_in=1, context=admin_context)\nassert book.title  # CV037",
+        "session.expire_all()\nsession.get(Shelf, 1)\nassert book.title  # CV037",
+        "session.expire_all()\nsession.scalars(select(Book.title)).all()\nassert book.title  # CV037",
+    ],
+)
+def test_an_object_of_a_fixture_that_is_expired(tmp_path: Path, body: str) -> None:
+    """A test holds it by a name whose class only the fixtures show, and an async session does not load it on access."""
+    requests = "session, client, admin_context, book_factory, book, stock, shelf"
+    used = [name for name in requests.split(", ") if re.search(rf"\b{name}\b", body)]
+    tests = f"{IN_TESTS}def test_one({', '.join(used)}):\n{indent(body, '    ')}\n"
+    service = (
+        "from app.models import Book\ndef find(session: Session, key):\n    return session.get(Book, key)\n"
+        "def publish(session: Session, key):\n    find(session, key).title = 'b'\n    session.flush()\n"
+        "class Shop:\n    def __init__(self, session: Session):\n        self.session = session\n"
+        "    def publish(self, key):\n        publish(self.session, key)\n"
+        f"{GET}def route(session: Session):\n    publish(session, 1)\n    Shop(session).publish(1)\n"
+    )
+    check(tmp_path, LOAD, tests, models=MODELS, crud=CRUD, service=service)
+
+
+def test_an_expired_object_that_the_setup_of_a_class_keeps(tmp_path: Path) -> None:
+    """The entry says how to load it, with the session of the test."""
+    tests = (
+        "class TestOne:\n    @pytest.fixture(autouse=True)\n    def setup(self, session, book_factory):\n"
+        "        self.session, self.book = session, book_factory()\n"
+        "    def test_one(self, session):\n        session.expire_all()\n        assert self.book.title  # CV037\n"
+    )
+    [entry] = check(tmp_path, LOAD, IN_TESTS + tests, models=MODELS, crud=CRUD, service="")
+    assert "`self.book.title` is read after `session.expire_all()`" in entry.message
+    assert '`await session.refresh(self.book, ["title"])`' in (entry.fix or "")
+
+
 def test_relationships_of_what_the_factories_of_kwik_give(tmp_path: Path) -> None:
     """They load some of them, which the API table names; a factory of the project with such a name is another one."""
     tests = (

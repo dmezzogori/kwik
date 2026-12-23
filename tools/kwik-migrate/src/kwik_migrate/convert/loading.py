@@ -93,7 +93,8 @@ RESULTS: dict[str, Callable[[Rows], Values]] = {
     "scalar": lambda rows: rows.first,
 }
 """What the methods of a session that run a statement take from its rows."""
-CRUD_ONE = frozenset({"get", "get_if_exist", "create", "create_if_not_exist", "update"})
+CREATE = "create"
+CRUD_ONE = frozenset({"get", "get_if_exist", CREATE, "create_if_not_exist", "update"})
 CRUD_MANY = "get_multi"
 SHARED = (
     "the `select_options` of `{}`, unless they have it, which the statement of `{}` has to apply: "
@@ -139,6 +140,13 @@ class CallReader(ABC):
         """None where the function does not get."""
         self._expired: dict[tuple[str, str], tuple[libcst.Call, str]] = {}
         """The relationships that were expired by their names, by that of the object: the call, and its class."""
+        self._is_test = scope.module in reader.symbols.test_modules
+        self.loads: set[str] = set()
+        """The classes of what the function loads, also through others that it calls."""
+        self._loaded: dict[Cause, set[str]] = {}
+        """The classes of what a test loads after each expiration, which may be the objects that this one expired."""
+        self._deleted: set[str] = set()
+        """The names that a test gives to a method ``delete``: an expiration leaves what is no longer in the session."""
 
     @property
     def state(self) -> State:
@@ -165,6 +173,8 @@ class CallReader(ABC):
 
     def _call(self, node: libcst.Call) -> Values:
         func = node.func
+        if self._is_test and isinstance(func, libcst.Attribute) and func.attr.value == "delete":
+            self._deleted |= {name.value for arg in node.args for name in findall(arg.value, Name())}
         session = self._sessions.read(node)
         if session is not None:
             self.value(func.value)  # type: ignore[attr-defined]
@@ -199,7 +209,9 @@ class CallReader(ABC):
         if isinstance(func, libcst.Name) and (made := self._made_by_factory(node, func.value)):
             return made
         if name in self._symbols.functions:
-            return without_entities(self._reader.given_by(name, self._depth)) or self._passed_on(given)
+            found = without_entities(self._reader.given_by(name, self._depth))
+            self._note_loaded(self._reader.loaded_by(name, self._depth))
+            return found or self._passed_on(given)
         if name.startswith(SQLALCHEMY):
             found = self._sqlalchemy(node, name, given)
             return self._passed_on(given) if found is None else found
@@ -339,6 +351,8 @@ class CallReader(ABC):
     def _objects(self, models: Values, loads: Loads, node: libcst.Call, place: str | None = "") -> Values:
         """Return an object of each of some models."""
         at = self._at(node)
+        if not (isinstance(node.func, libcst.Attribute) and node.func.attr.value == CREATE):
+            self._note_loaded({model.cls for model in models if isinstance(model, Model) and model.cls is not None})
         return frozenset(
             Entity(model.cls, at, loads, None if model.is_alias else place)
             for model in models
@@ -377,19 +391,38 @@ class CallReader(ABC):
 
     def _expire_all(self, node: libcst.Call) -> None:
         cause, state = self._cause(node), self.state
+        self._loaded[cause] = set()
+        left = {name for name in (*state.values, *state.tracks) if name.partition(".")[0] in self._deleted}
         for name, values in state.values.items():
-            state.values[name] = change(
-                values, lambda one: one if one.stage == "new" else replace(one, held=NAMES, expired=cause)
-            )
+            if name not in left:
+                state.values[name] = change(
+                    values, lambda one: one if one.stage == "new" else replace(one, held=NAMES, expired=cause)
+                )
         for name in state.tracks:
-            if not state.is_new(name):
+            if not state.is_new(name) and name not in left:
                 state.tracks[name] = Track(expired=cause)
         state.noted, state.expired = frozenset(), cause
+
+    def _note_loaded(self, classes: set[str]) -> None:
+        self.loads |= classes
+        for loaded in self._loaded.values() if self._is_test else ():
+            loaded.update(classes)
+
+    def _may_have_loaded(self, cause: Cause, cls: str | None, attribute: str) -> bool:
+        """
+        Tell whether a test got an object of a class since an expiration, which has an attribute with a value then.
+
+        It may be the same object, which the session loads again; a relationship takes a loader option for that.
+        """
+        loaded = self._loaded.get(cause, ()) if cls is not None and self._models.lazy(cls, attribute) is None else ()
+        return any(self._reader.is_related(one, cls or "") for one in loaded)
 
     def _reload(self, node: libcst.Call, given: dict[libcst.CSTNode, Values], *, is_refresh: bool) -> None:
         """Read ``refresh(x)`` or ``expire(x)``, of some attributes or of all."""
         holder, attributes = argument(node, 0, "instance"), argument(node, 1, "attribute_names")
         names, state, cause = _strings(attributes), self.state, self._cause(node)
+        if not is_refresh:
+            self._loaded[cause] = set()
         name, objects = dotted(holder), given.get(holder, NOTHING)
         keys = {one.key for one in entities(objects)}
         if is_refresh and names is not None:
@@ -493,6 +526,7 @@ class CallReader(ABC):
         if declared is not None and (model is None or not self._symbols.is_subclass(model, declared.cls or "")):
             model = declared.cls
         made = self._reader.given_by(method, self._depth, cls)
+        self._note_loaded(self._reader.loaded_by(method, self._depth))
         given = frozenset(value for value in made if not isinstance(value, Model))
         parameters = {info.local_types.get(parameter.name) for parameter in info.parameters}
         if not given and declared is not None and declared.cls not in parameters:

@@ -392,7 +392,10 @@ class _Rules:
         ``Computed``), and on any flush for a ``column_property`` and for an attribute that was assigned SQL. An insert
         gives the other values back. When the class is not known, it is an attribute with the name of such a one of some
         model. After ``expire(x)`` or ``expire_all()``, it is any attribute that nothing loaded again, the primary key
-        and relationships included. In a test, a request of kwik's client loads the columns again. A relationship that
+        and relationships included. In a test that is also an object from a fixture or a factory, an item of a tuple or
+        a list of these, and there a request of kwik's client loads the columns again, and so does whatever gives an
+        object of that class, or calls code that loads one: it may be the same. What a test gives to ``delete`` is no
+        longer in the session, and an expiration leaves it as it is. A relationship that
         ``expire(x, ["shelf"])`` names has its entry there when the function neither reads it nor loads it again: who
         reads it later cannot do it.
 
@@ -421,7 +424,8 @@ class _Rules:
         value that a flush leaves out of an object in a collection. The objects of a list that a loop leaves out, unless
         what the loop goes over, or the assignment of its variable, has a slice or the condition of a comprehension, or
         an empty list. What is in a dictionary, as with ``by_id = {b.id: b for b in found}``, or put into a list without
-        a name, as in ``(one if flag else two).append(book)``. The way back over a one-to-one relationship whose key is
+        a name, as in ``(one if flag else two).append(book)``. In a test, an object of a fixture whose class is not
+        known, and an expiration in a helper or a fixture. The way back over a one-to-one relationship whose key is
         not called ``<name>_id``. An object from ``session.merge``, ``partitions()`` or ``mappings()``, that ``delete``
         of a CRUD class of kwik gives back, or that a relationship adds to the session; one that ``get`` finds there,
         where its options do nothing. What ``model_validate(x)`` or a response model reads, an attribute of a subclass
@@ -437,7 +441,8 @@ class _Rules:
         of its own. What a fixture or a helper of the tests makes with a factory of kwik, and what a function expires by
         names that are not written out.
         """
-        reader, held = ObjectReader(self._sessions), HeldReads(self._analysis)
+        held = HeldReads(self._analysis)
+        reader = ObjectReader(self._sessions, held)
         # To load the attribute after the request, as the entry for that says, does for whatever else is wrong there.
         unloaded = {site.node for site, _, _ in held.read()}
         for info in self._symbols.function_of.values():
@@ -453,7 +458,7 @@ class _Rules:
     ) -> Iterator[Entry]:
         """Yield the entry for what a function reads or leaves without a value."""
         match read:
-            case StaleRead() if not held.is_loaded_again(info, read.cause.call, read.node):
+            case StaleRead() if not (read.may_have or held.is_loaded_again(info, read.cause.call, read.node)):
                 yield self._stale_entry(info, read)
             case Expiration() if info.pytest_role is None:
                 yield self._expired_entry(info, read)

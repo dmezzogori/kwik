@@ -54,6 +54,7 @@ from kwik_migrate.convert.scopes import Assigned, Derived, bound_names, paramete
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from kwik_migrate.convert.held_reads import Held, HeldReads
     from kwik_migrate.convert.loaded import Cause, Note, Value, Values
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.session_calls import SessionCalls
@@ -72,6 +73,7 @@ PART = matchers.Slice() | matchers.CompIf()
 """What leaves items of a list out."""
 EMPTY = matchers.List(elements=[]) | matchers.Call(func=matchers.Name("list") | matchers.Name("set"), args=[])
 """What a list begins with that is filled later, with some items or with all of them."""
+EXPIRES = matchers.Call(func=matchers.Attribute(attr=matchers.Name("expire") | matchers.Name("expire_all")))
 
 Doubt = Literal["class", "loads"]
 
@@ -96,10 +98,15 @@ class LazyRead:
 
 @dataclass(frozen=True)
 class StaleRead:
-    """A read of an attribute that ``cause`` left without a value; the assignment of a collection is one too."""
+    """
+    A read of an attribute that ``cause`` left without a value; the assignment of a collection is one too.
+
+    A test ``may_have`` loaded it again since, with an object of that class.
+    """
 
     node: libcst.Attribute = field(compare=False)
     cause: Cause
+    may_have: bool = False
 
 
 @dataclass(frozen=True)
@@ -125,12 +132,14 @@ Found = LazyRead | StaleRead | NameRead | Expiration
 class ObjectReader:
     """Reads the functions of a project."""
 
-    def __init__(self, sessions: SessionCalls) -> None:
-        """Read the functions of the project of ``sessions``."""
+    def __init__(self, sessions: SessionCalls, held: HeldReads | None = None) -> None:
+        """Read the functions of the project of ``sessions``; ``held`` knows what the fixtures of its tests give."""
         self.sessions = sessions
+        self.held = held
         self.symbols = sessions.symbols
         self.models = models_of(self.symbols)
         self._gives: dict[tuple[str, int, str | None], Values] = {}
+        self._loads: dict[tuple[str, int], set[str]] = {}
         self._constants: dict[tuple[str, int], Values] = {}
 
     def read(self, info: FunctionInfo) -> list[Found]:
@@ -153,8 +162,13 @@ class ObjectReader:
                 walker = _Walker(self, info.scope, depth + 1, receiver)
                 walker.run_function(info.node)
                 values = walker.returned
+                self._loads.setdefault((function, depth), set()).update(walker.loads)
             self._gives[key] = values
         return self._gives[key]
+
+    def loaded_by(self, function: str, depth: int) -> set[str]:
+        """Return the classes of the objects that a function loads, as far as ``given_by`` has read it."""
+        return self._loads.get((function, depth), set())
 
     def constant(self, name: str, depth: int) -> Values:
         """Return what a variable of a module or class holds, when it is assigned once."""
@@ -180,6 +194,8 @@ class _Walker(CallReader):
         self.found: dict[libcst.CSTNode, Found] = {}
         """What is found at each attribute; a loop is read several times, and the last time knows most."""
         self.returned: Values = NOTHING
+        self._expires = False
+        """Whether it is a test that expires objects: what its fixtures give matters then."""
         self._breaks: list[list[State | None]] = []
         self._continues: list[list[State | None]] = []
 
@@ -198,6 +214,7 @@ class _Walker(CallReader):
 
     def run_function(self, node: libcst.FunctionDef) -> None:
         """Read the body of a function, whose parameters have the class that their annotation names."""
+        self._expires = self._is_test and bool(findall(node.body, EXPIRES))
         outer = self._symbols.raw_functions[self._scope].outer
         for _, param in parameters_of(node.params):
             target = None if param.annotation is None else self._models.named_in(param.annotation.annotation, outer)
@@ -511,7 +528,11 @@ class _Walker(CallReader):
     def _given(self, node: libcst.BaseExpression) -> Values:
         """Return the object that a function gets from elsewhere, of which its type says the class and nothing else."""
         cls, name, state = self._type(node), dotted(node), self.state
-        if cls is None or not self._models.is_mapped(cls):
+        is_typed = cls is not None and self._models.is_mapped(cls)
+        held = (
+            self._reader.held.held(node, self._scope) if self._expires and not is_typed and self._reader.held else None
+        )
+        if not is_typed and held is None:
             return NOTHING
         root = name.partition(".")[0]
         is_own = not name or state.has(root) or self._symbols.resolve(libcst.Name(root), self._scope) is not None
@@ -519,8 +540,9 @@ class _Walker(CallReader):
         holder = self._type(node.value) if isinstance(node, libcst.Attribute) and not is_own else None
         loads = Loads(is_open=not self._symbols.is_subclass(holder or "", CONTEXT))
         at, expired = (0, 0) if name else self._at(node), None if is_own else state.expired
-        found: Values = frozenset({Entity(cls, at, loads, name, expired=expired, stage="given", on_access=True)})
-        if name:
+        one = Entity(cls, at, loads, name, expired=expired, stage="given", on_access=True)
+        found = frozenset({one}) if held is None else _objects_of(held, one)
+        if name and found:
             state.values[name] = found
         return found
 
@@ -633,7 +655,8 @@ class _Walker(CallReader):
             return
         found: LazyRead | StaleRead | None
         if (cause := self._stale(node, name, left)) is not None:
-            found = StaleRead(node, cause)
+            classes = {one.cls for one in left} or self._classes_under(name)
+            found = StaleRead(node, cause, any(self._may_have_loaded(cause, cls, attribute) for cls in classes))
         else:
             found = self._lazy(node, left, method)
         if found is not None:
@@ -712,6 +735,14 @@ class _Walker(CallReader):
         if lazy is None and one.stage == "made" and self._models.target(one.cls, attribute) is not None:
             return WITH_QUERY
         return lazy
+
+
+def _objects_of(held: Held, one: Entity) -> Values:
+    """Return an object that a fixture gives, like ``one``, or a tuple of some: nothing for one without a class."""
+    if held.items:
+        parts = [(item, replace(one, place=f"{one.place}[{index}]")) for index, item in enumerate(held.items)]
+        return fixed(tuple(NOTHING if item is None else _objects_of(item, part) for item, part in parts))
+    return NOTHING if held.model is None else frozenset({replace(one, cls=held.model)})
 
 
 def _last(name: str | None) -> str:
