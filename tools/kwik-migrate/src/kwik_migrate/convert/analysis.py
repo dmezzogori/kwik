@@ -2137,32 +2137,59 @@ class _Outcome:
         for reference in sorted({**reader_by_name.named, **reader.named}.values(), key=_place_of):
             if not self._is_looked_at(reference):
                 self._place_method_value(reference)
-        self._place_made_elsewhere(reader)
+        self._place_made_elsewhere(reader, only_async)
 
-    def _place_made_elsewhere(self, reader: UntypedReader) -> None:
+    def _place_made_elsewhere(self, reader: UntypedReader, only_async: AbstractSet[str]) -> None:
         """
         Record the calls that make an async object of a class out of a table, when nothing in that class shows it.
 
         ``reader`` has followed the calls of async code. A class counts when one of its methods would have to await
         something, and has no entry: that of a direct call of the class tells what to do about all of them. What a
-        constructor lacks is said once, where the first of these calls is.
+        constructor lacks is said once, where the first of these calls is. When the class says what it gets, what lacks
+        an annotation is further on, and has the entry that a direct call leads to.
         """
         facts, inner, told = self.facts, self._reader(), set[str]()
+        beyond: dict[tuple[CallSite, str], UntypedUse] = {}
+        named: dict[libcst.CSTNode, ValueReference] = {}
         for site, objects in sorted(reader.made.items(), key=lambda made: _at(facts, made[0])):
             constructors = {cls: facts.symbols.find_method(cls, "__init__") or cls for cls in sorted(objects)}
-            left = [
-                cls
-                for cls, constructor in constructors.items()
-                if constructor not in told and self._lacks_entry(inner, cls, objects[cls])
-            ]
+            left = []
+            for cls in (cls for cls, constructor in constructors.items() if constructor not in told):
+                if self._says_what_it_gets(cls, constructors[cls]):
+                    inner.named.clear()
+                    uses = [*filter(self._has_no_entry, inner.read((), self._methods_with(cls, objects[cls])))]
+                    is_mixed = self._made_with_sync(cls) is not None
+                    more = [replace(use, is_mixed=use.is_mixed or is_mixed) for use in uses]
+                    beyond |= {(use.site, use.target): use for use in more}
+                    named |= inner.named
+                elif self._lacks_entry(inner, cls, objects[cls]):
+                    left.append(cls)
             told |= {constructors[cls] for cls in left}
             for cls in left:
-                sync = next((one for one in self.unseen.made.get(cls, ()) if self._gives_sync(one)), None)
+                sync = self._made_with_sync(cls)
                 reason = findings.MADE_OF.format("it" if len(left) == 1 else "them")
                 reason += "" if sync is None else findings.MADE_OF_SYNC.format(sync.caller)
                 fix = findings.ANNOTATE_MADE if sync is None else findings.SEPARATE
                 place = _at(facts, site)
                 self._record(Blocked(place, cls, site.caller, "CV022", reason, fix=fix), ("makes", place))
+        for use in beyond.values():
+            if use.listened is not None:
+                self._place_listener(use.code, use.target)
+        others = [use for use in beyond.values() if use.listened is None]
+        self._place_untyped_uses(others, only_async=only_async, by_name=())
+        for reference in named.values():
+            if (_place_of(reference), reference.function) not in self.blocked and not self._is_looked_at(reference):
+                self._place_method_value(reference)
+
+    def _made_with_sync(self, cls: str) -> Site[libcst.Call] | None:
+        """Return a call that makes an object of a class with a sync session."""
+        return next((one for one in self.unseen.made.get(cls, ()) if self._gives_sync(one)), None)
+
+    def _says_what_it_gets(self, cls: str, constructor: str) -> bool:
+        """Tell whether a class says that it gets a session or the like: an attribute, or what makes an object of it."""
+        symbols, info = self.facts.symbols, self.facts.symbols.functions.get(constructor)
+        types = {cls, *(one.type or "" for one in (() if info is None else info.parameters))}
+        return not types.isdisjoint({*OWNERS, *CONVERTED_OWNERS}) or any(map(symbols.origins.may_have_session, types))
 
     def _methods_with(self, cls: str, objects: Iterable[Value]) -> Iterator[tuple[RawFunction, Given]]:
         """Yield the methods of a class with each of these objects; the constructor has what it is given as well."""
@@ -2174,15 +2201,16 @@ class _Outcome:
                         more = one.given or () if name == "__init__" else ()
                         yield function, ((function.scope.self_name, one), *more)
 
+    def _has_no_entry(self, use: UntypedUse) -> bool:
+        """Tell whether nothing awaits a coroutine of an async object, and no entry says so."""
+        return (use.site, use.target) not in self.blocked and self._fate_at(use.code) != "used"
+
     def _lacks_entry(self, reader: UntypedReader, cls: str, objects: Iterable[Value]) -> bool:
         """Tell whether a method would have to await something with one of these objects, and no entry says so."""
         reader.named.clear()
         uses = reader.read((), self._methods_with(cls, objects))
-        left = [use for use in uses if (use.site, use.target) not in self.blocked]
         named = [one for one in reader.named.values() if (_place_of(one), one.function) not in self.blocked]
-        return any(self._fate_at(use.code) != "used" for use in left) or any(
-            self._kept(reference).handling in DROPS for reference in named
-        )
+        return any(map(self._has_no_entry, uses)) or any(self._kept(reference).handling in DROPS for reference in named)
 
     def _place_untyped_uses(
         self, uses: Iterable[UntypedUse], *, only_async: AbstractSet[str], by_name: Collection[UntypedUse]

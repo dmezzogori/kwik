@@ -1694,6 +1694,47 @@ def test_the_constructor_of_a_class_in_a_table(tmp_path: Path) -> None:
     assert "`app.m.Csv.__init__` stays sync" in entry.message
 
 
+ANNOTATED = {
+    "a constructor": "class Csv:\n    def __init__(self, db: Session):\n        self.db = db\n",
+    "that of a base": "class Kept:\n    def __init__(self, db: Session):\n        self.db = db\nclass Csv(Kept):\n",
+    "a field": "@dataclass\nclass Csv:\n    db: Session\n",
+    "a context": "class Csv:\n    def __init__(self, ctx: Context):\n        self.db = ctx.session\n",
+    "an object that it makes": (
+        "class Kept:\n    def __init__(self, db):\n        self.db = db\n"
+        "class Csv:\n    def __init__(self, db: Session):\n        self.kept = Kept(db)\n"
+    ),
+}
+WITH_ROWS = "from dataclasses import dataclass\ndef rows(db):\n    return db.scalars(1).all()\n"
+
+
+@pytest.mark.parametrize("where", ANNOTATED)
+def test_a_class_in_a_table_that_says_what_it_gets(tmp_path: Path, where: str) -> None:
+    """No type of it is missing: what gets the session from it has the entry, as when the class is called by name."""
+    given = "ctx" if where == "a context" else "session"
+    kept = "self.kept.db" if where == "an object that it makes" else "self.db"
+    source = f"{WITH_ROWS}{ANNOTATED[where]}    def export(self):\n        return rows({kept})\nALL = {{'csv': Csv}}\n"
+    a = source_analysis(tmp_path / "a", f"{source}{KIND_ROUTE}return ALL[kind]({given}).export()\n")
+    b = source_analysis(tmp_path / "b", f"{source}{KIND_ROUTE}return Csv({given}).export()\n")
+    assert blocked(a) == [("db.scalars(1)", "CV022")]
+    assert [(entry.message, entry.fix) for entry in a.entries] == [(entry.message, entry.fix) for entry in b.entries]
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("return rows(db)", "the object is a sync one from one of its sources, and an async one from another"),
+        ("event.listen(db, 'after_commit', print)", "it gets an async object, which has no events"),
+    ],
+)
+def test_a_class_in_a_table_that_says_what_it_gets_and_gets_both(tmp_path: Path, body: str, reason: str) -> None:
+    """The entry is that of a direct call then too: an annotation as an async one would be wrong for the sync side."""
+    source = f"{WITH_ROWS}def use(db):\n    {body}\n{ANNOTATED['a constructor']}"
+    source = f"{source}    def export(self):\n        use(self.db)\nALL = {{'csv': Csv}}\n"
+    source += f"def script(kind):\n    ALL[kind](Session(eng)).export()\n{KIND_ROUTE}ALL[kind](session).export()\n"
+    [found] = source_analysis(tmp_path, source).blocked
+    assert reason in found.reason
+
+
 def test_an_object_of_a_class_in_a_table_that_sync_code_makes_too(tmp_path: Path) -> None:
     """No type is right for both."""
     script = "def script(kind):\n    return ALL[kind](Session(eng)).export()\n"
