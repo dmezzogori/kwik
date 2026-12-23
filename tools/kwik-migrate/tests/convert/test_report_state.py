@@ -306,7 +306,8 @@ def test_removed_fixture_that_a_test_requests(tmp_path: Path) -> None:
     assert entry.message == "`_kwik_worker_clients` is removed in 2.0: Internal; removed with WorkerClient"
     assert entry.fix == report_state.OWN_CLIENT
     of_test = "where `session` is the fixture of that name"
-    for name in ("LifespanTask(app)", "bind_app_sessions(app, session)", "KwikClient(app)", of_test):
+    refresh = "`await session.refresh(x)`"
+    for name in ("LifespanTask(app)", "bind_app_sessions(app, session)", "KwikClient(app)", of_test, refresh):
         assert name in entry.fix
 
 
