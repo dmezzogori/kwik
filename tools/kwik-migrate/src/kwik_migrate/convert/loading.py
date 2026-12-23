@@ -48,20 +48,21 @@ from kwik_migrate.convert.loaded import (
     load,
     many,
     merged,
+    objects_in,
     united,
     without_entities,
 )
 from kwik_migrate.convert.models import MODEL, SELECT_OPTIONS, SQLALCHEMY
 from kwik_migrate.convert.scopes import Assigned, Received
 from kwik_migrate.convert.session_calls import ASYNC_SESSION, shown
-from kwik_migrate.convert.tables import parameter_of
+from kwik_migrate.convert.tables import parameter_given
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from kwik_migrate.convert.loaded import Key, Step, Value, Values
     from kwik_migrate.convert.objects import ObjectReader
-    from kwik_migrate.convert.scopes import Scope
+    from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.session_calls import SessionCall
 
 SELECT = "select"
@@ -170,6 +171,10 @@ class CallReader(ABC):
         """The names that a test gives to a method ``delete``: an expiration leaves what is no longer in the session."""
         self._created: frozenset[Key] = frozenset()
         """What a CRUD class has created for the function, or a factory of kwik for a test: they flush it."""
+        self.own: dict[Key, str] = {}
+        """The objects that the function has made, with an empty text, or got as new ones, with their parameter."""
+        self._notes_given = True
+        """Whether what it gives to others is of interest, which it is where the function is read for itself."""
         self._named: dict[str, libcst.BaseExpression] = {}
         """What the loop goes over whose items a variable has."""
         fixtures = self._symbols.manifest.fixtures.values()
@@ -217,8 +222,8 @@ class CallReader(ABC):
         if isinstance(func, libcst.Attribute):
             method = func.attr.value
             if (found := self._crud_call(node, func)) is not None:
-                self._arguments(node)
-                return found
+                given = self._arguments(node)
+                return self._given_back(node, given, has_own=False) or found
             is_attribute = isinstance(func.value, libcst.Attribute)
             holder = self._attribute(func.value, method) if is_attribute else self.value(func.value)
             if is_attribute and method in WITHOUT_LOADING:
@@ -282,14 +287,14 @@ class CallReader(ABC):
         if name in self._symbols.functions:
             found = without_entities(self._reader.given_by(name, self._depth))
             self._note_loaded(self._reader.loaded_by(name, self._depth))
-            return found or self._passed_on(given)
+            return found or self._given_back(node, given) or self._passed_on(given)
         if name.startswith(SQLALCHEMY):
             found = self._sqlalchemy(node, name, given)
             return self._passed_on(given) if found is None else found
         for one in self._other_attribute(func, NOTHING) if isinstance(func, libcst.Attribute) else self.value(func):
             if isinstance(one, Model) and (one.cls is None or self._models.is_mapped(one.cls)):
                 return frozenset({self._made(node, one.cls)})
-        return self._passed_on(given) or self._with_options(node, func)
+        return self._given_back(node, given) or self._passed_on(given) or self._with_options(node, func)
 
     def _with_options(self, node: libcst.Call, func: libcst.BaseExpression) -> Values:
         """Return a statement of which nothing is known but the option that the call gives it."""
@@ -325,6 +330,7 @@ class CallReader(ABC):
         loads = Loads(is_open=any(arg.star for arg in node.args))
         one = Entity(cls, self._at(node), loads, None, held=frozenset(given), stage="new", computed=computed)
         self.state.saved -= {one.key}  # another one than the last time that a loop came here
+        self.own.setdefault(one.key, "")
         return one
 
     def _relate(self, nodes: Iterable[libcst.CSTNode]) -> None:
@@ -386,17 +392,73 @@ class CallReader(ABC):
             if one.stage == "made" and not one.via and not one.on_access
         }
         tests = self._symbols.test_modules
-        for function in self._symbols.definitions_behind(node.func, self._scope) if made else ():
-            is_read = isinstance(node.func, libcst.Attribute) and self._symbols.reads_class(
-                node.func.value, self._scope
-            )
-            is_bound = function.scope.receiver is not None and not (is_read and function.scope.receiver == "instance")
+        for function in self._symbols.definitions_behind(node.func, self._scope) if made and self._notes_given else ():
             for arg, one in made.items() if function.scope.module in tests or not self._is_test else ():
-                if (parameter := parameter_of(function, node, arg, is_bound=is_bound)) is not None:  # type: ignore[arg-type]
+                if (parameter := parameter_given(function, node, arg, self._scope, self._symbols)) is not None:
                     # What is reported here is loaded by what the entry asks for.
                     held = one.held.union(name for keys, name in self.state.noted if one.key in keys)
                     key = (function.name, parameter, self._reader.maker or self._scope.name)
                     self._reader.given_new.setdefault(key, replace(one, held=held))
+
+    def _given_back(self, node: libcst.Call, given: dict[libcst.CSTNode, Values], *, has_own: bool = True) -> Values:
+        """
+        Return the objects that a function of the project gives, when one is new: made by it, or by this one before.
+
+        What it did to an object of this one is so here too. Of any other that it may give only the class is known, as
+        after every call. Without ``has_own``, what the function makes itself is known from elsewhere.
+        """
+        name, cls = self._function_behind(node.func)
+        info = self._symbols.functions.get(name)
+        if info is None or (self._sessions.runs_in_loop(name) and not self._runs_in_loop):
+            return NOTHING
+        new = self._new_among(node, given, self._symbols.raw_functions[info.scope])
+        if not (new or has_own):
+            return NOTHING
+        back, at = self._reader.given_back(name, self._depth, new, cls), self._at(node)
+
+        def here(one: Entity) -> Entity:
+            parameter = back.own.get(one.key)
+            if parameter is None or one.expired is not None:
+                return Entity(one.cls, at, UNSEEN, stage="given", on_access=True)
+            return replace(one, at=new[parameter].at if parameter else at)
+
+        found = change(back.values, here)
+        known = {one for one in objects_in(found) if one.stage != "given" and (has_own or one.at != at)}
+        given_back = {one.key for one in known}
+        for parameter, one in new.items():
+            match [*back.left.get(parameter, ())]:
+                case [Entity(expired=None) as other] if one.stage != "new" or one.key in given_back:
+                    self.state.become(one, here(other))
+        if not known:
+            return NOTHING
+        for key in given_back:
+            self.own.setdefault(key, "")
+        added = {here(one) for one in objects_in(back.values) if one.key in back.added and one.key in back.own}
+        if added:
+            self.state.values[name := f"{ITEMS}{at}"] = frozenset(added)
+            self.state.tracks[name] = Track(is_added=True)
+        return found
+
+    def _new_among(
+        self, node: libcst.Call, given: dict[libcst.CSTNode, Values], function: RawFunction
+    ) -> dict[str, Entity]:
+        """Return the objects made here that a call gives a function, by their parameter."""
+        found: dict[str, Entity] = {}
+        for arg, values in given.items():
+            match [*values]:
+                case [Entity(stage="new" | "made", via=(), expired=None, on_access=False) as one]:
+                    if (parameter := parameter_given(function, node, arg, self._scope, self._symbols)) is not None:
+                        found[parameter] = one
+        return found
+
+    def _function_behind(self, func: libcst.BaseExpression) -> tuple[str, str | None]:
+        """Return the name of the function that is called, with the class of the object whose method it is."""
+        symbols, name = self._symbols, self._symbols.resolve(func, self._scope) or ""
+        if name in symbols.functions or not isinstance(func, libcst.Attribute):
+            return name, None
+        parent = symbols.super_class(func.value, self._scope)
+        cls = self._type(func.value) if parent is None else self._receiver or parent
+        return "" if cls is None else symbols.find_method(cls, func.attr.value, after=parent) or "", cls
 
     @staticmethod
     def _passed_on(given: dict[libcst.CSTNode, Values]) -> Values:
@@ -517,8 +579,7 @@ class CallReader(ABC):
 
     def _flush(self, node: libcst.Call, *, is_async: bool) -> None:
         cause, state = self._cause(node, is_flush=True), self.state
-        values = [state.values.get(name, NOTHING) for name, track in state.tracks.items() if track.is_added]
-        added = set().union(*map(keys_in, values))
+        added = state.added()
         for name, track in state.tracks.items():
             is_new, is_added = state.is_new(name), track.is_added or not added.isdisjoint(state.keys(name))
             if is_new and not is_added:

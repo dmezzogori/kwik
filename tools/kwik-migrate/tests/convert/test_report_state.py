@@ -125,6 +125,12 @@ def test_generator_of_kwik_that_is_read_by_hand(tmp_path: Path, body: str) -> No
             "            made(session)"
         ),
         "with request.app.state.SessionLocal.begin() as session:\n        return session.scalar(1)",
+        "with session_scope(session=request.app.state.SessionLocal(), commit=True) as s:\n        return s.scalar(1)",
+        (
+            "async def inner():\n        async with async_session_scope(request.app.state.SessionLocal()) as session:\n"
+            "            made(session)"
+        ),
+        "return made(session_scope(session=request.app.state.SessionLocal()))  # CV036",
         "s = request.app.state.SessionLocal()  # CV036\n    return s.scalar(1)",
         "request.app.state.SessionLocal = made",
         "return request.app.state.settings",
@@ -134,7 +140,44 @@ def test_generator_of_kwik_that_is_read_by_hand(tmp_path: Path, body: str) -> No
 )
 def test_read_of_the_session_factory_of_the_application(tmp_path: Path, body: str) -> None:
     """Each read of ``app.state.SessionLocal`` is reported, called or not, and no write."""
-    check(tmp_path, f"from fastapi import Request\n{GET}def route(request: Request):\n    {body}\n")
+    imports = "from fastapi import Request\nfrom kwik.database import async_session_scope\n"
+    check(tmp_path, f"{imports}{GET}def route(request: Request):\n    {body}\n")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "store(request.app.state.SessionLocal)",
+        "store(name='y', make=request.app.state.SessionLocal)",
+        "await run_in_threadpool(store, request.app.state.SessionLocal)",
+        "Export(request.app.state.SessionLocal).run()",
+        "give(request.app.state.SessionLocal())",
+        "await stored(request.app.state.SessionLocal)",
+        # Nothing says what is done with it, or nothing awaits the function.
+        "plain(request.app.state.SessionLocal)  # CV036",
+        "made(request.app.state.SessionLocal, store)  # CV036",
+        "store(made, request.app.state.SessionLocal)  # CV036",
+        "store(request.app.state.SessionLocal or made)  # CV036",
+        "made([store(request.app.state.SessionLocal) for _ in 'ab'])",
+        "made(lambda: store(request.app.state.SessionLocal))  # CV036",
+    ],
+)
+def test_the_session_factory_that_a_function_gets(tmp_path: Path, body: str) -> None:
+    """The conversion follows what a function does with it when its annotation says what it is."""
+    source = (
+        "from fastapi import Request\nfrom fastapi.concurrency import run_in_threadpool\n"
+        "from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker\nfrom sqlalchemy.orm import sessionmaker\n"
+        "def store(make: sessionmaker[Session], name=''):\n    with session_scope(session=make()) as session:\n"
+        "        session.scalar(1)\n"
+        "async def stored(make: async_sessionmaker[AsyncSession]):\n    async with make() as session:\n"
+        "        await session.scalar(1)\n"
+        "class Export:\n    def __init__(self, make: sessionmaker[Session]):\n        self.make = make\n"
+        "    def run(self):\n        with self.make() as session:\n            session.scalar(1)\n"
+        "def give(session: Session):\n    session.scalar(1)\ndef plain(make):\n    made(make)\n"
+        f"{GET}async def route(request: Request):\n    {body}\n"
+        f"{GET}def each(session: Session):\n    store(made)\n    Export(made).run()\n    give(session)\n"
+    )
+    check(tmp_path, source)
 
 
 def test_session_factory_of_an_object_that_is_no_application(tmp_path: Path) -> None:
@@ -1704,6 +1747,91 @@ def test_relationship_of_an_object_made_here(tmp_path: Path, body: str) -> None:
     check_body(tmp_path, f"volume = Volume()\npart = Part()\n{body}" if "volume" in body else body, before=first)
 
 
+HELPERS = (
+    "from app.crud import BooksCRUD\n"
+    "class Repository[T]:\n    def __init__(self, session: Session):\n        self._session = session\n"
+    "    def add(self, entity: T) -> T:\n        self._session.add(entity)\n        self._session.flush()\n"
+    "        return entity\n    def put(self, entity: T) -> T:\n        self._session.add(entity)\n"
+    "        return entity\nclass Shop(Repository[Book]): ...\n"
+    "def save(session: Session, book: Book) -> Book:\n    session.add(book)\n    session.flush()\n    return book\n"
+    "def twice(session: Session, given):\n    given.title = 'x'\n    return save(session, given)\n"
+    "def fresh(session: Session, book):\n    save(session, book)\n    session.refresh(book)\n    return book\n"
+    "def whole(session: Session, book):\n    save(session, book)\n    session.refresh(book, ['labels'])\n"
+    "    return book\n"
+    "def reread(session: Session, book):\n    session.add(book)\n    session.flush()\n"
+    "    return session.scalar(select(Book).where(Book.id == book.id).options(selectinload(Book.shelf)))\n"
+    "def start(session: Session, title):\n    book = Book(title=title, shelf_id=1)\n    return save(session, book)\n"
+    "def load(session: Session, book):\n    session.refresh(book, ['labels'])\n"
+    "def found_or_made(session: Session, title):\n    if found := session.scalar(select(Book)):\n"
+    "        return found, False\n    return save(session, Book(title=title)), True\n"
+    "class Desk:\n    def __init__(self, session: Session):\n        self.shop = Shop(session)\n"
+    "    def take(self, title):\n        return self.shop.add(Book(title=title))\n"
+    "class Kept(BooksCRUD):\n    def keep(self, *, book, context: Context):\n"
+    "        context.session.add(book)\n        context.session.flush()\n        return book\nkept = Kept()\n"
+    "@router.get('/all')\ndef each(session: Session, given):\n    twice(session, given)\n"
+    "    fresh(session, given)\n    whole(session, given)\n    reread(session, given)\n    start(session, 'x')\n"
+    "    found_or_made(session, 'x')\n    Desk(session).take('x')\n    Shop(session).put(given)\n"
+    "    kept.keep(book=given, context=Context(session=session, user=given))\n    load(session, given)\n"
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "book = save(session, Book(shelf_id=1))\nreturn book.shelf, book.labels, book.title  # CV045 CV045",
+        "book = Shop(session).add(Book(shelf_id=1))\nreturn book.shelf  # CV045",
+        "shop = Shop(session)\nreturn shop.add(Book()).labels  # CV045",
+        "return twice(session, Book()).labels  # CV045",
+        "book = Book()\nbook.shelf_id = 1\nreturn save(ctx.session, book).shelf  # CV045",
+        "book = Book()\nsave(session, book)\nreturn book.labels  # CV045",
+        "found = [save(session, Book(title=title)) for title in given]\nreturn [b.labels for b in found]  # CV045",
+        "book = save(session, Book())\nreturn book.shelf  # CV038",
+        "book = Shop(session).put(Book())\nsession.flush()\nreturn book.labels  # CV045",
+        "book = kept.keep(book=Book(), context=ctx)\nreturn book.labels  # CV045",
+        "return Desk(session).take('x').labels  # CV045",
+        # Not each path gives such an object.
+        "book, is_new = found_or_made(session, 'x')\nreturn book.labels  # CV038",
+        # The function makes it itself.
+        "book = start(session, 'x')\nreturn book.shelf, book.labels  # CV045 CV045",
+        # A refresh loads what its mapping says.
+        "book = fresh(session, Book(shelf_id=1))\nreturn book.labels, book.shelf  # CV045",
+        # It has the relationship, or is loaded again.
+        "book = save(session, Book(shelf=given, labels=[]))\nreturn book.shelf, book.labels",
+        "book = save(session, Book())\nbook.shelf = given\nreturn book.shelf",
+        "book = save(session, Book())\nsession.refresh(book, ['labels'])\nreturn book.labels",
+        "return whole(session, Book()).labels",
+        "book = Book()\nwhole(session, book)\nreturn book.labels",
+        "book = Book()\nfresh(session, book)\nreturn book.labels",
+        "return reread(session, Book()).shelf",
+        f"book = save(session, Book())\n{BOOK}return book.labels",
+        "book = save(session, Book())\nload(session, book)\nreturn book.labels",
+        "book = Book()\nsession.add(book)\nsession.flush()\nload(session, book)\nreturn book.labels",
+        # It is not flushed, or leaves the session, or was there before.
+        "return Shop(session).put(Book()).labels",
+        "book = save(session, Book())\nsession.rollback()\nreturn book.labels, book.title",
+        "book = Book()\nbook.title = 'x'\nsave(session, book)\nsession.flush()\nreturn book.changed",
+        "return save(session, given).labels",
+        "return made(Book()).labels",
+    ],
+)
+def test_relationship_of_an_object_that_a_function_gives_back(tmp_path: Path, body: str) -> None:
+    """A function that adds a new object and flushes gives back one like that which the code would have made itself."""
+    check_body(tmp_path, body, before=HELPERS)
+
+
+def test_one_entry_for_what_the_function_reads_of_it_as_well(tmp_path: Path) -> None:
+    """It asks to load the relationship there, and then the caller has it."""
+    peek = "def peek(session: Session):\n    b = save(session, Book())\n    made(b.labels)  # CV045\n    return b\n"
+    check_body(tmp_path, "return peek(session).labels", before=HELPERS + peek)
+
+
+def test_message_on_an_object_that_a_function_gives_back(tmp_path: Path) -> None:
+    """It is the one that the same code without the function has."""
+    [entry] = check_body(tmp_path, "book = save(session, Book())\nreturn book.labels  # CV045", before=HELPERS)
+    assert f"the object from line {entry.line - 1} does not have it" in entry.message
+    assert entry.fix == 'load it before, by its name: `await session.refresh(book, ["labels"])`'
+
+
 GIVES_NEW = (
     "def add(session: Session, given):\n    book = Book(title='x')\n    session.add(book)\n    session.flush()\n"
 )
@@ -2637,6 +2765,7 @@ def test_all(session):
         "new, _ = pair(session)\nsession.expire(new)\nassert new.name  # CV037",
         "_, (new, _) = nested(session)\nsession.expire_all()\nassert new.name  # CV037",
         "new, _ = make_pair()\nsession.expire_all()\nassert new.title  # CV037",
+        "new, _ = either(session, 1)\nsession.expire_all()\nassert new.name  # CV037",
         "both = pair(session)\nnew = both[0]\nsession.expire_all()\nassert new.name and both[0].name  # CV037",
         "new = pair(session)[0]\nsession.expire_all()\nassert new.name  # CV037",
         # Got after the expiration, loaded again, what is no object, and what the session does not have or may not have.
@@ -2644,7 +2773,6 @@ def test_all(session):
         "new, _ = pair(session)\nsession.expire_all()\nsession.refresh(new)\nassert new.name",
         "_, text = pair(session)\nsession.expire_all()\nassert text.name",
         "new, _ = loose()\nsession.expire_all()\nassert new.name",
-        "new, _ = either(session, 1)\nsession.expire_all()\nassert new.name",
         "new, _ = around(session)\nsession.expire_all()\nassert new.name",
     ],
 )

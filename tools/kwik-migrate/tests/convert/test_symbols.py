@@ -1748,7 +1748,7 @@ def test_a_kwik_class_without_a_row_for_a_private_name_ends_the_search(tmp_path:
 
 
 def test_mapped_attributes_have_the_type_of_their_value(tmp_path: Path) -> None:
-    """``Mapped[X]``, also optional, types the attribute ``X``; a collection stays unknown."""
+    """``Mapped[X]``, also optional, types the attribute ``X``, and that is ``list`` for ``Mapped[list[X]]``."""
     s = project(
         tmp_path,
         {
@@ -1760,6 +1760,7 @@ def test_mapped_attributes_have_the_type_of_their_value(tmp_path: Path) -> None:
                 "    quoted: Mapped['Shelf']\n    count: Mapped[int]\n"
                 "    rows: Mapped[list[Row]]\n    quoted_rows: Mapped['list[Row]']\n"
                 "    maybe_rows: Mapped[list[Row] | None]\n    other_rows: Mapped[Optional[list[Row]]]\n"
+                "    items: Mapped[made[Row]]\n"
             )
         },
     )
@@ -1771,8 +1772,9 @@ def test_mapped_attributes_have_the_type_of_their_value(tmp_path: Path) -> None:
         "other": shelf,
         "quoted": shelf,
         "count": "builtins.int",
+        **dict.fromkeys(("rows", "quoted_rows", "maybe_rows", "other_rows"), "builtins.list"),
     }
-    assert info.unknown_attributes == {"rows", "quoted_rows", "maybe_rows", "other_rows"}
+    assert info.unknown_attributes == {"items"}
 
 
 def test_a_mapped_attribute_of_the_class_is_not_its_value(tmp_path: Path) -> None:

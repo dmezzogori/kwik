@@ -37,13 +37,14 @@ from kwik_migrate.convert.objects import (
     StaleObject,
     StaleRead,
 )
-from kwik_migrate.convert.resolve import method_of
+from kwik_migrate.convert.resolve import Resolved, method_of, resolve_call
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, OUTSIDE_TESTS
 from kwik_migrate.convert.scopes import Assigned, bound_names
 from kwik_migrate.convert.session_calls import ASYNC_SESSION, SessionCalls, is_inside, shown
 from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.tables import parameter_given
 from kwik_migrate.convert.tests_graph import FixtureGraph
-from kwik_migrate.convert.uses import CallSite, code_of
+from kwik_migrate.convert.uses import CallSite, call_in_thread, code_of
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Iterator, Mapping
@@ -238,11 +239,13 @@ class _Rules:
         """
         Yield ``CV036`` for each read of ``app.state.SessionLocal``, also where it is called.
 
-        One whose session ``async with`` enters, also through ``begin()``, is as 2.0 has it already, or is once the
-        project is converted. One whose call has a finding, or a method that is called on what it gives, as ``query``,
-        has the entry of that. One that has a listener, whose ``begin()`` nothing enters, or that a listener of a commit
-        reads, has that of the special rewrites, and one that gives the session of a function that stays sync has that
-        of the function. The application is an object known to be a FastAPI one, or a name or attribute ``app``.
+        One whose session ``async with`` enters, also through ``begin()`` or ``async_session_scope``, is as 2.0 has it
+        already, or is once the project is converted. So is one that a function of the project gets, itself or with a
+        session of it, when its annotation says so: the conversion follows what is done with it there. One whose call
+        has a finding, or a method that is called on what it gives, as ``query``, has the entry of that. One that has a
+        listener, whose ``begin()`` nothing enters, or that a listener of a commit reads, has that of the special
+        rewrites, and one that gives the session of a function that stays sync has that of the function. The application
+        is an object known to be a FastAPI one, or a name or attribute ``app``.
 
         Not seen: the state under a name of its own (``state = app.state``), ``getattr``, and an application of another
         name whose class nothing says.
@@ -269,8 +272,41 @@ class _Rules:
                 own, *around = (self._place(site.module, node) for node in (made, used.get(made, made), *site.within))
                 if (site.owner, own) in told or not reported.isdisjoint((own, *around)):
                     continue
+                if self._is_followed(site.node, entered) or self._is_followed(made, entered):
+                    continue
                 message = FACTORY.format(self._shown(site.module, site.node))
                 yield self._entry("CV036", site.module, self._line(site.module, site.node.attr), message, CHECK_FACTORY)
+
+    def _is_followed(self, node: libcst.BaseExpression, entered: set[libcst.BaseExpression]) -> bool:
+        """
+        Tell whether a call gets a session factory, or a session, and the conversion knows what is done with it.
+
+        That is ``async_session_scope``, which ``async with`` enters, and a function of the project with an annotation
+        that names the async class then. When the function is a coroutine, something has to await it.
+        """
+        site = self._given_to.get(node)
+        if site is None:
+            return False
+        if self._symbols.resolve(site.node.func, site.scope) in names.SESSION_SCOPES:
+            return site.node.func in entered
+        symbols, analysis = self._symbols, self._analysis
+        call = call_in_thread(site.node, site.scope, symbols) or site.node
+        target = resolve_call(call, module=site.module, function=site.owner, symbols=symbols, manifest=symbols.manifest)
+        info = symbols.functions.get(target.target) if isinstance(target, Resolved) else None
+        if info is None:
+            return False
+        place = self._place(site.module, site.node)
+        is_awaited = site.node in self._code.awaited or place in analysis.await_sites or place in analysis.offload_sites
+        if (info.is_async or info.name in analysis.to_async) and not is_awaited:
+            return False
+        parameter = parameter_given(symbols.raw_functions[info.scope], call, node, site.scope, symbols)
+        is_async = info.local_types.get(parameter or "") in names.ASYNC_CLASSES.values()
+        return is_async or parameter in analysis.retyped_functions.get(info.name, ())
+
+    @cached_property
+    def _given_to(self) -> dict[libcst.CSTNode, Site[libcst.Call]]:
+        """The calls that get an argument, by its value."""
+        return {arg.value: site for site in self._code.calls for arg in site.node.args}
 
     @cached_property
     def _told(self) -> set[libcst.CSTNode]:
@@ -436,13 +472,13 @@ class _Rules:
 
         ``CV045`` is for a relationship that the object was not loaded with, and ``CV038`` for one where that is not
         proven: the class of the object, or its options, are not in sight, or it is loaded on another path. An object is
-        one that a method of an async session or of a CRUD class gives, or that the function makes and flushes. Those
-        of kwik apply ``select_options``; the methods of the project are read for what they load, with the functions
-        that make their statements. To assign a collection reads the old one, and ``lazy="write_only"`` never loads.
-        A deferred column is read like a relationship.
-        A function that gets an object from the one that has just made and flushed it, also through others, has a
-        ``CV045`` that is a review: no query has loaded anything with that object, whatever its mapping says, but others
-        may give the function one that a query gave.
+        one that a method of an async session or of a CRUD class gives, or that the function makes and flushes, also
+        where another function of the project makes or flushes it and gives it back. The CRUD classes of kwik apply
+        ``select_options``; the methods of the project are read for what they load, with the functions that make their
+        statements. To assign a collection reads the old one, and ``lazy="write_only"`` never loads. A deferred column
+        is read like a relationship. A function that gets an object from the one that has just made and flushed it, also
+        through others, has a ``CV045`` that is a review: no query has loaded anything with that object, whatever its
+        mapping says, but others may give the function one that a query gave.
 
         The relationships of the models of kwik that are ``lazy="raise"`` in 2.0 count on any object whose class is
         certain, with a sync session too; ``User.permissions`` reads two of them. Kwik loads none with the user of a
@@ -459,34 +495,36 @@ class _Rules:
         may come from a variable, a function of the project or a caller, and the connection may have the option.
 
         A ``CV045`` can stand at a read that works: where the session has the related object already, after
-        ``awaitable_attrs``, and where another function, a comprehension or a lambda loaded the relationship. So can a
-        ``CV037`` after ``refresh(x, ["shelf"])`` of an expired object, which loads its columns as well. Where the
-        statement has ``lazyload(...)`` for a relationship, the option that the entry names has to replace it.
+        ``awaitable_attrs``, and where a comprehension or a lambda loaded the relationship, or another function that of
+        an object which is not made here. So can a ``CV037`` after ``refresh(x, ["shelf"])`` of an expired object, which
+        loads its columns as well. Where the statement has ``lazyload(...)`` for a relationship, the option that the
+        entry names has to replace it.
 
         Not seen: a relationship of the project on an object that comes from elsewhere, and ``user_count`` of such a
-        role; one on a new object that a function gives back or has in a list, or that a test gives to the application.
-        An object that another function expires, or all of them, as ``forget(session)`` or ``rename(book, context)`` may
-        do. An object that is expired, or refreshed as a whole, under another name, or that is in a collection then; a
-        value that a flush leaves out of an object in a collection. The objects of a list that a loop leaves out, unless
-        what the loop goes over, or the assignment of its variable, has a slice or the condition of a comprehension, or
-        an empty list. What is in a dictionary, as with ``by_id = {b.id: b for b in found}``, or put into a list without
-        a name, as in ``(one if flag else two).append(book)``. In a test, an object of a fixture whose class is not
-        known, and an expiration in a helper or a fixture. The way back over a one-to-one relationship whose key is not
-        called ``<name>_id``. An object from ``session.merge``, ``partitions()`` or ``mappings()``, that ``delete`` of a
-        CRUD class of kwik gives back, or that a relationship adds to the session; one that ``get`` finds there, where
-        its options do nothing. What a response model reads, and ``model_validate(x)`` of an object that is not expired
-        as a whole, an attribute of a subclass on an object loaded as its base, what ``load_only`` leaves out, what
-        ``lazyload`` switches off, association proxies, and any other property or method that reads an attribute, which
-        ``prepare lazy-loads`` lists; ``getattr`` and a collection that ``setattr`` assigns. What an insert leaves out
-        where the mapper has ``eager_defaults: False``. A model outside the project or inside a function, and a
-        relationship made by ``backref`` or ``declared_attr``. A flush by a query, a commit, another function or a
-        method of kwik, the ``rollback()`` of a savepoint or of another function, and any with a sync session, after
-        which what raises has to be loaded again. An option of execution that a session, an engine or a factory is made
-        with, or that comes from the settings. What ``first, *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and
-        ``+`` give, what is more than four relationships away, and a variable that may hold very many different values.
-        The defaults, decorators and base classes of functions and classes inside the function, or what these read. What
-        ``.query(...)`` gives has a code of its own. What a helper of the tests makes with a factory of kwik, and what a
-        function expires by names that are not written out.
+        role; one on a new object that a function flushes and does not give back, or has in a list, or that a test gives
+        to the application. An object that another function expires, or all of them, as ``forget(session)`` or
+        ``rename(book, context)`` may do. An object that is expired, or refreshed as a whole, under another name, or
+        that is in a collection then; a value that a flush leaves out of an object in a collection. The objects of a
+        list that a loop leaves out, unless what the loop goes over, or the assignment of its variable, has a slice or
+        the condition of a comprehension, or an empty list. What is in a dictionary, as with ``by_id = {b.id: b for b in
+        found}``, or put into a list without a name, as in ``(one if flag else two).append(book)``. In a test, an object
+        of a fixture whose class is not known, and an expiration in a helper or a fixture. The way back over a
+        one-to-one relationship whose key is not called ``<name>_id``. An object from ``session.merge``,
+        ``partitions()`` or ``mappings()``, that ``delete`` of a CRUD class of kwik gives back, or that a relationship
+        adds to the session; one that ``get`` finds there, where its options do nothing. What a response model reads,
+        and ``model_validate(x)`` of an object that is not expired as a whole, an attribute of a subclass on an object
+        loaded as its base, what ``load_only`` leaves out, what ``lazyload`` switches off, association proxies, and any
+        other property or method that reads an attribute, which ``prepare lazy-loads`` lists; ``getattr`` and a
+        collection that ``setattr`` assigns. What an insert leaves out where the mapper has ``eager_defaults: False``. A
+        model outside the project or inside a function, and a relationship made by ``backref`` or ``declared_attr``. A
+        flush by a query, a commit, another function or a method of kwik, the ``rollback()`` of a savepoint or of
+        another function, and any with a sync session, after which what raises has to be loaded again. An option of
+        execution that a session, an engine or a factory is made with, or that comes from the settings. What ``first,
+        *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and ``+`` give, what is more than four relationships
+        away, and a variable that may hold very many different values. The defaults, decorators and base classes of
+        functions and classes inside the function, or what these read. What ``.query(...)`` gives has a code of its own.
+        What a helper of the tests makes with a factory of kwik, and what a function expires by names that are not
+        written out.
         """
         held = HeldReads(self._analysis)
         reader = ObjectReader(self._sessions, held)

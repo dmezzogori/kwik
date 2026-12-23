@@ -102,6 +102,17 @@ def parameter_of(
     return None
 
 
+def parameter_given(
+    function: RawFunction, call: libcst.Call, node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex
+) -> str | None:
+    """Return the parameter of a function that a call in ``scope`` gives ``node``: of a class, that of ``__init__``."""
+    receiver, func = function.scope.receiver, call.func
+    is_named = isinstance(func, libcst.Attribute) and func.attr.value == function.node.name.value
+    # As in ``Shelf.add(shelf, book)``, where the object is an argument too.
+    is_read = is_named and receiver == "instance" and symbols.reads_class(func.value, scope)
+    return parameter_of(function, call, node, is_bound=receiver is not None and not is_read)
+
+
 class Tables:
     """Reads what the tables and objects of a project are used for."""
 

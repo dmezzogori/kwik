@@ -6,10 +6,11 @@ A function is read from its first statement to its last, with what each name may
 of a relationship that loads lazily, on an object that was loaded without it, and of an attribute whose value a flush or
 an expiration has removed. What an object lacks is one missing load, so it is found once on each path.
 
-Only names are followed, and the collections, rows and relationships that lead to an object from one, and the methods of
-CRUD classes, whose code is read to see what they load. Of an object that comes from anywhere else, as a parameter, an
-attribute or the result of another function, only the class is known, when its type says it: what counts then are the
-relationships of kwik that raise unless they are loaded.
+Only names are followed, and the collections, rows and relationships that lead to an object from one, the methods of
+CRUD classes, whose code is read to see what they load, and any function that makes an object, or gets one that is new,
+and gives it back. Of an object that comes from anywhere else, as a parameter, an attribute or the result of another
+function, only the class is known, when its type says it: what counts then are the relationships of kwik that raise
+unless they are loaded.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from kwik_migrate.convert.loaded import (
     NOTHING,
     UNSEEN,
     Entity,
+    GivenBack,
     Loads,
     Many,
     Option,
@@ -44,6 +46,7 @@ from kwik_migrate.convert.loaded import (
     keys_in,
     load,
     many,
+    objects_in,
     started,
     united,
 )
@@ -162,6 +165,7 @@ class ObjectReader:
         self.models = models_of(self.symbols)
         self._gives: dict[tuple[str, int, str | None], Values] = {}
         self._loads: dict[tuple[str, int], set[str]] = {}
+        self._gives_back: dict[tuple[object, ...], GivenBack] = {}
         self._constants: dict[tuple[str, int], Values] = {}
         self.given_new: dict[tuple[str, str, str], Entity] = {}
         """The objects that a function gets just after they are made: by its name, its parameter, and who made it."""
@@ -213,6 +217,20 @@ class ObjectReader:
             self._gives[key] = values
         return self._gives[key]
 
+    def given_back(self, function: str, depth: int, given: Mapping[str, Entity], receiver: str | None) -> GivenBack:
+        """Return the objects that a function returns when it gets new ones, by their parameter; see ``given_by``."""
+        # Where the caller made them does not matter here.
+        given = {parameter: replace(one, at=(0, 0)) for parameter, one in given.items()}
+        key = (function, depth, receiver, frozenset(given.items()))
+        if key not in self._gives_back:
+            info = self.symbols.functions[function]
+            walker = _Walker(self, info.scope, depth + 1, receiver)
+            if depth < MAX_DEPTH:
+                walker.run_function(info.node, given)
+            values = frozenset(value for value in walker.returned if objects_in(frozenset({value})))
+            self._gives_back[key] = GivenBack(values, walker.own, walker.left_added, walker.left)
+        return self._gives_back[key]
+
     def loaded_by(self, function: str, depth: int) -> set[str]:
         """Return the classes of the objects that a function loads, as far as ``given_by`` has read it."""
         return self._loads.get((function, depth), set())
@@ -241,6 +259,10 @@ class _Walker(CallReader):
         self.found: dict[libcst.CSTNode, Found] = {}
         """What is found at each attribute; a loop is read several times, and the last time knows most."""
         self.returned: Values = NOTHING
+        self.left_added: set[Key] = set()
+        """What is added to the session, and not flushed, where the function ends."""
+        self.left: dict[str, set[Entity | None]] = {}
+        """What the objects that it got as new ones are there, by their parameter: None for one without a name."""
         self._expires = False
         """Whether it is a test that expires objects: what its fixtures give matters then."""
         self.yielded: Values = NOTHING
@@ -263,17 +285,40 @@ class _Walker(CallReader):
     def run_function(self, node: libcst.FunctionDef, given: Mapping[str, Entity] | None = None) -> None:
         """Read the body of a function; a parameter is what is ``given``, or has the class that its annotation names."""
         self._expires = self._is_test and bool(findall(node.body, EXPIRES))
+        self._notes_given = not (given and self._depth)
         outer = self._symbols.raw_functions[self._scope].outer
         for _, param in parameters_of(node.params):
             target = None if param.annotation is None else self._models.named_in(param.annotation.annotation, outer)
             if (new := (given or {}).get(param.name.value)) is not None:
-                self._bind(param.name.value, frozenset({replace(new, at=self._at(param))}))
+                new = replace(new, at=self._at(param))
+                self.own[new.key] = param.name.value
+                self._bind(param.name.value, frozenset({new}))
             elif target is not None:
                 name, at = param.name.value, self._at(param)
                 place = "" if target.is_many else name
                 one: Values = frozenset({Entity(target.cls, at, UNSEEN, place, stage="given", on_access=True)})
                 self._bind(name, many(one) if target.is_many else one)
         self._run(node.body)
+        if self._state is not None:
+            self._end()
+
+    def _end(self, values: Values = NOTHING) -> None:
+        """Note what the function returns where it ends, and what became of the new objects that it got."""
+        state = self.state
+
+        def with_noted(one: Entity) -> Entity:
+            """Return an object that is made here with what the function lacks itself: its entry asks to load that."""
+            if self.own.get(one.key) != "":
+                return one
+            return replace(one, held=one.held.union(name for keys, name in state.noted if one.key in keys))
+
+        self.returned |= change(values, with_noted)
+        self.left_added |= state.added()
+        objects = set().union(*map(objects_in, state.values.values()))
+        for key, parameter in self.own.items():
+            if parameter:
+                found = {one for one in objects if one.key == key}
+                self.left.setdefault(parameter, set()).update(found or {None})
 
     def _run(self, body: libcst.BaseSuite | libcst.Else | libcst.Finally) -> None:
         for statement in self._statements(body):
@@ -330,8 +375,7 @@ class _Walker(CallReader):
                 self.value(value)
                 self._store(target, NOTHING, value)
             case libcst.Return(value=value):
-                if value is not None:
-                    self.returned |= self.value(value)
+                self._end(NOTHING if value is None else self.value(value))
                 self._state = None
             case libcst.Raise():
                 self._visit(node)

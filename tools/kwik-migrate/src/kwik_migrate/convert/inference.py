@@ -1805,7 +1805,7 @@ class Inference:
         )
 
     def _mapped(self, node: libcst.BaseExpression, scope: Scope) -> str | None:
-        """Return the class of ``X`` in ``Mapped[X]``; that of a collection, as in ``Mapped[list[X]]``, is unknown."""
+        """Return the class of ``X`` in ``Mapped[X]``, which is ``list`` in ``Mapped[list[X]]``."""
         match node:
             case libcst.SimpleString():
                 parsed = self.parse(node)
@@ -1816,8 +1816,10 @@ class Inference:
                 form = self._path(value, scope)
                 if form == NOTHING:
                     return NOTHING
+                if form not in WRAPPERS | UNIONS:
+                    return self._annotated(node, scope)
                 arguments = _elements(node)[: None if form in UNIONS else 1]
-                return join(self._mapped(part, scope) for part in arguments) if form in WRAPPERS | UNIONS else None
+                return join(self._mapped(part, scope) for part in arguments)
             case _:
                 return self._annotated(node, scope)
 

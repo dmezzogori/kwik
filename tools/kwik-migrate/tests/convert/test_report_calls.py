@@ -1826,6 +1826,18 @@ LATE = "in the source before it is converted, and convert that; a dry run shows 
 PROTOCOL = "from typing import Protocol\nclass Loads(Protocol):\n    def load(self, key): ...\n"
 
 
+@pytest.mark.parametrize("held", ["list[Book]", "'list[Book]'", "set[Book]", "list[Book] | None", "unknown[Book]"])
+def test_a_method_of_a_collection_of_a_model(tmp_path: Path, held: str) -> None:
+    """``Mapped[list[Book]]`` says that it is a list, whose methods nothing converts."""
+    source = (
+        "from sqlalchemy.orm import Mapped\nclass Book: ...\n"
+        f"class Repo:\n    def clear(self):\n        return {KWIK}\n"
+        f"class Shelf:\n    books: Mapped[{held}]\nasync def f(shelf: Shelf):\n    shelf.books.clear()\n"
+    )
+    entries = [entry for entry in entries_of(tmp_path, source) if entry.code == "CV010"]
+    assert subjects(entries) == (["shelf.books.clear"] if held == "unknown[Book]" else [])
+
+
 @pytest.mark.parametrize(
     ("source", "unknown", "fix"),
     [

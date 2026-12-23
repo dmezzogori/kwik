@@ -291,17 +291,16 @@ def entities(values: Values) -> list[Entity]:
     return sorted(found, key=rank)
 
 
+def objects_in(values: Values) -> set[Entity]:
+    """Return the objects in some values, also those in collections."""
+    found: set[Entity] = set()
+    change(values, lambda one: found.add(one) or one)
+    return found
+
+
 def keys_in(values: Values, stages: frozenset[str] | None = None) -> set[Key]:
     """Return what tells the objects in some values from others, also those in collections: all, or in some stages."""
-    found: set[Key] = set()
-
-    def note(one: Entity) -> Entity:
-        if stages is None or one.stage in stages:
-            found.add(one.key)
-        return one
-
-    change(values, note)
-    return found
+    return {one.key for one in objects_in(values) if stages is None or one.stage in stages}
 
 
 def without_entities(values: Values) -> Values:
@@ -473,6 +472,11 @@ class State:
         """Return the objects that a name may hold."""
         return entities(self.values.get(name, NOTHING))
 
+    def added(self) -> set[Key]:
+        """Return what tells the objects that are added to the session, and written with the next flush."""
+        names = [name for name, track in self.tracks.items() if track.is_added]
+        return set().union(*(keys_in(self.values.get(name, NOTHING)) for name in names))
+
     def begin(self) -> None:
         """Note that a transaction may begin: a call may use the session."""
         if self.is_idle or self.fresh:
@@ -492,6 +496,20 @@ class State:
         if name in self.values:
             self.values[name] = change(self.values[name], function)
 
+    def become(self, one: Entity, other: Entity) -> None:
+        """Note, under every name, what became of an object that the function has made and gave to another one."""
+        for name, values in self.values.items():
+            if one.key not in keys_in(values, MADE_HERE):
+                continue
+            self.values[name] = change_some(values, {one.key}, lambda _: other, MADE_HERE)
+            track = self.tracks.get(name)
+            if track is not None and other.stage == "new":
+                self.tracks[name] = replace(track, written=track.written | other.held)
+            elif track is not None and (one.stage == "new" or other.stage == "loaded"):
+                self.tracks[name] = Track()
+        if other.stage == "loaded":
+            self.forget({one.key})
+
     def keys(self, name: str) -> set[Key]:
         """Return what tells the objects under a name from others."""
         return {one.key for one in self.objects(name)} or {name}
@@ -510,6 +528,21 @@ class State:
         self.noted = frozenset(
             (of, name) for of, name in self.noted if of.isdisjoint(keys) or (names is not None and name not in names)
         )
+
+
+@dataclass(frozen=True)
+class GivenBack:
+    """
+    The ``values`` with objects that a function returns, when its caller gives it new ones.
+
+    ``own`` has those that it made, with an empty text, and those that it got, with their parameter; it has ``added``
+    some to the session. ``left`` has what may have become of each one that it got, None where that is not known.
+    """
+
+    values: Values
+    own: Mapping[Key, str]
+    added: Collection[Key]
+    left: Mapping[str, Collection[Entity | None]]
 
 
 def join(states: Iterable[State | None]) -> State | None:
