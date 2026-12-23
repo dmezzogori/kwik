@@ -1908,11 +1908,11 @@ def check_entries(first: Analysis, result: ConvertResult, second: Analysis, last
     async: it is the same use of the same coroutine, or a call of a function that has one. The body of a task that was
     split has another name. A hook leaves to the analysis what that reports, and may be the one that reports it in the
     second run. Of a function that nothing in sight runs, it only knows then that the session is an async one. A
-    function that stays sync, and that had an entry for something in it, may be reported as a whole. Of one that makes
-    a session which stays sync, for whatever reason, it is said what it gives that session to.
-    So may a test that
-    gives such a function a sync session: only the second run knows that it needs an async one, since the first has
-    converted what the function calls.
+    function that stays sync, and that had an entry for something in it, may be reported as a whole. So may a test that
+    gives a sync session to a function which an entry of the first run names, or to one that leads there: only the
+    second run knows that it needs an async one, since the first has converted it.
+    Of a function that makes a session which stays sync, for whatever reason, it is said what it gives that session
+    to.
     """
     now = names_after(first)
     known = {(entry.code, now(entry.message.split("`")[1])) for entry in result.entries}
@@ -1926,7 +1926,7 @@ def check_entries(first: Analysis, result: ConvertResult, second: Analysis, last
                 continue
             places = {(item.holder, item.target) for item in second.blocked if _covers(entry, item, second)}
             reached = nearest(dict.fromkeys((target for _, target in places), ""), second.facts.called)
-            if entry.code == "CV054" and not holders.isdisjoint(reached):
+            if entry.code == "CV054" and not (holders | {target for _, target in left}).isdisjoint(reached):
                 continue
             if not places and entry not in second.entries:
                 assert holder in holders or holder not in map(now, first.in_event_loop), entry
