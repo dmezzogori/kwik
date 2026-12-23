@@ -18,7 +18,7 @@ This page shows how to enable them and use them effectively. The names that this
 Prerequisites:
 
 - Docker running locally (for Testcontainers)
-- Kwik with the extra `testing` among the development dependencies of your application: `uv add --dev "kwik[testing]"`, or `pip install "kwik[testing]"`. It installs pytest, pytest-asyncio, Testcontainers and `httpx2`. Without it, an import of `kwik.testing` raises an `ImportError` that names the extra.
+- Kwik with the extra `testing` among the development dependencies of your application: `uv add --dev "kwik[testing]"`, or `pip install "kwik[testing]"`. It installs pytest, pytest-asyncio, Testcontainers and `httpx2`. If one of them is missing or too old, the test run stops with an error that names the extra.
 
 All async tests and fixtures of a run share one event loop, so that they can share the database engine. Two settings of pytest-asyncio make it so:
 

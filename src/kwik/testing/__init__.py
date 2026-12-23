@@ -33,10 +33,9 @@ try:
     from .scenario import Scenario, ScenarioResult
 except ModuleNotFoundError as error:
     # Python imports this package before any module in it, the plugin `kwik.testing.fixtures` too.
-    missing = (error.name or "").partition(".")[0]
-    if missing in {"", "kwik"}:
+    if (error.name or "kwik").partition(".")[0] == "kwik":
         raise
-    msg = f'kwik.testing needs {missing!r}, which kwik alone does not install: pip install "kwik[testing]"'
+    msg = f'kwik.testing cannot import {error.name!r}, which the extra of kwik installs: pip install "kwik[testing]"'
     raise ImportError(msg, name=error.name) from error
 
 __all__ = [

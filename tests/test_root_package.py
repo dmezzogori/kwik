@@ -19,8 +19,15 @@ TESTING_PACKAGES = {
     "pytest-asyncio": "pytest_asyncio",
     "testcontainers": "testcontainers",
 }
-# Python refuses to import a module that is None in `sys.modules`, with the error for one that is not installed.
-WITHOUT = "import sys; sys.modules.update(dict.fromkeys({modules!r}))\n"
+# Makes Python raise for these modules what it raises for one that is not installed.
+WITHOUT = """
+import sys
+class Missing:
+    def find_spec(self, name, path=None, target=None):
+        if name in {modules!r}:
+            raise ModuleNotFoundError(f"No module named {{name!r}}", name=name)
+sys.meta_path.insert(0, Missing())
+"""
 # `walk_packages` passes over a package that cannot be imported, which `kwik.testing` is here.
 IMPORT_ALL = """
 import importlib, pkgutil
@@ -76,10 +83,12 @@ def test_kwik_works_without_the_packages_for_tests() -> None:
 @pytest.mark.parametrize(
     "statement", ["import kwik.testing", "import kwik.testing.fixtures", "from kwik import testing"]
 )
-@pytest.mark.parametrize("module", TESTING_PACKAGES.values())
-def test_testing_without_one_of_its_packages_names_the_extra(module: str, statement: str) -> None:
-    """Whichever package is missing, the error says what to install."""
+@pytest.mark.parametrize("module", [*TESTING_PACKAGES.values(), "testcontainers.community"])
+def test_testing_without_one_of_its_modules_names_the_extra(module: str, statement: str) -> None:
+    """The error names the module that Python did not find, also one that an older package lacks, and the extra."""
     result = run_python(WITHOUT.format(modules=[module]) + statement)
 
     last_line = result.stderr.splitlines()[-1]
-    assert re.match(rf"^ImportError: .*'{module}'.*: pip install \"kwik\[testing\]\"$", last_line), result.stderr
+    assert re.match(rf"^ImportError: .*'{re.escape(module)}'.*: pip install \"kwik\[testing\]\"$", last_line), (
+        result.stderr
+    )

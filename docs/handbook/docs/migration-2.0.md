@@ -201,8 +201,8 @@ hand.
     kwik-migrate convert . --diff-out convert.diff > convert.txt
     ```
 
-2. **Raise the dependency** to kwik 2.0 and add `kwik[testing]` to the development dependencies, since
-   [the packages for tests](#settings-of-the-tests) no longer come with kwik alone. Remove the recorder with
+2. **Raise the dependency** to kwik 2.0 and add `kwik[testing]` to the development dependencies, since pytest and
+   Testcontainers [no longer come with kwik alone](#settings-of-the-tests). Remove the recorder with
    `uv remove --dev kwik-migrate`, run your import sorter and formatter, and set the two
    [asyncio settings](#settings-of-the-tests) of pytest.
 3. **Go through the list** in `convert.txt`, first what is an `edit`. Begin with the functions that others call.
@@ -1178,7 +1178,7 @@ are worth a test each, one that expects the refusal.
 | All requests wait for one | A blocking call in an `async def`. | [`run_blocking`](#blocking) |
 | 401 on a route with an API key | `current_user`, `current_token` or `UserContext` on it. | [`resolved_user` or `ApiKeyContext`](#endpoints) |
 | `ImportError: ... was removed in kwik 2.0` | The name is gone. | [Removed names](#removed-names) |
-| `ImportError: kwik.testing needs ..., which kwik alone does not install` | The extra `testing` is missing. | [`kwik[testing]`](#settings-of-the-tests) in the development dependencies. |
+| `ImportError: kwik.testing cannot import ...`, or `kwik.testing needs pytest-asyncio>=1.2, not ...` | A package for tests is missing or too old. | [`kwik[testing]`](#settings-of-the-tests) in the development dependencies. |
 | `kwik's testing plugin runs every async fixture and coroutine test on one event loop per session` | The settings of pytest are missing. | [Settings of the tests](#settings-of-the-tests) |
 | `the test's session has changes that are not flushed` | The test sends a request before it flushes. | `await session.flush()` |
 | `... overlaps with ..., which is still running` | Two requests of `client` at the same time. | Await one after the other, or use [`concurrent_client`](#tests-tools). |
