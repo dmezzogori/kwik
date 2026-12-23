@@ -78,7 +78,7 @@ router.include_router(login_router)
 class RotatingAuthSession(Base):
     """An auth session in the database, with a column for each field of `AuthSession`."""
 
-    __tablename__ = "kwik_test_next_rotating_auth_session"
+    __tablename__ = "kwik_test_rotating_auth_session"
 
     id: Mapped[str] = mapped_column(String(ID_LENGTH), primary_key=True)
     user_id: Mapped[int]

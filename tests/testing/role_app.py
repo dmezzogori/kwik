@@ -47,7 +47,7 @@ router = APIRouter()
 class SavedAuthSession(Base):
     """An auth session in the database."""
 
-    __tablename__ = "kwik_test_next_auth_session"
+    __tablename__ = "kwik_test_auth_session"
 
     id: Mapped[str] = mapped_column(String(ID_LENGTH), primary_key=True)
     user_id: Mapped[int]

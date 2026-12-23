@@ -81,7 +81,7 @@ own_router = APIRouter(prefix="/own")
 class AuditRecord(Base):
     """Something that happened in the application, which is kept also when the request fails."""
 
-    __tablename__ = "kwik_test_next_audit_record"
+    __tablename__ = "kwik_test_audit_record"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     event: Mapped[str] = mapped_column(String(MAX_LENGTH))

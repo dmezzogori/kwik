@@ -28,7 +28,7 @@ class _LocalBase(DeclarativeBase):
 class ModelWithAuditFields(Base):
     """Test model with audit trail fields."""
 
-    __tablename__ = "kwik_test_next_model_with_audit"
+    __tablename__ = "kwik_test_model_with_audit"
 
     id = Column(Integer, primary_key=True)
     name = Column(String(50))
@@ -39,7 +39,7 @@ class ModelWithAuditFields(Base):
 class ModelWithoutAuditFields(Base):
     """Test model without audit trail fields."""
 
-    __tablename__ = "kwik_test_next_model_without_audit"
+    __tablename__ = "kwik_test_model_without_audit"
 
     id = Column(Integer, primary_key=True)
     name = Column(String(50))
@@ -124,7 +124,7 @@ class TestAutoCRUDValidation:
         """Test that having only creator_user_id field requires UserCtx."""
 
         class ModelWithOnlyCreator(_LocalBase):
-            __tablename__ = "kwik_test_next_model_with_only_creator"
+            __tablename__ = "kwik_test_model_with_only_creator"
 
             id = Column(Integer, primary_key=True)
             name = Column(String(50))
@@ -144,7 +144,7 @@ class TestAutoCRUDValidation:
         """Test that having only last_modifier_user_id field requires UserCtx."""
 
         class ModelWithOnlyModifier(_LocalBase):
-            __tablename__ = "kwik_test_next_model_with_only_modifier"
+            __tablename__ = "kwik_test_model_with_only_modifier"
 
             id = Column(Integer, primary_key=True)
             name = Column(String(50))
@@ -175,7 +175,7 @@ class TestAutoCRUDValidation:
         sorted_stmt = sort_query(model=ModelWithoutAuditFields, stmt=stmt, sort=[("name", "desc"), ("id", "asc")])
 
         order_by = str(sorted_stmt).split("ORDER BY", 1)[1].strip()
-        assert order_by == "kwik_test_next_model_without_audit.name DESC, kwik_test_next_model_without_audit.id ASC"
+        assert order_by == "kwik_test_model_without_audit.name DESC, kwik_test_model_without_audit.id ASC"
 
     def test_sort_query_is_exported_from_kwik_crud(self) -> None:
         """Test sort_query is part of the public kwik.crud API."""

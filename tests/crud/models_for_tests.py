@@ -19,7 +19,7 @@ DEFAULT_NOTES = "no notes"
 class Parent(TimeStampsMixin, Base):
     """A parent row: a name, notes loaded only on request, and children."""
 
-    __tablename__ = "kwik_test_next_parent"
+    __tablename__ = "kwik_test_parent"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(100))
@@ -30,7 +30,7 @@ class Parent(TimeStampsMixin, Base):
 class Child(TimeStampsMixin, Base):
     """A child row of a parent."""
 
-    __tablename__ = "kwik_test_next_child"
+    __tablename__ = "kwik_test_child"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(100))
@@ -41,7 +41,7 @@ class Child(TimeStampsMixin, Base):
 class Shelf(TimeStampsMixin, Base):
     """A shelf whose books the mapping itself loads with a join, on every load of the shelf."""
 
-    __tablename__ = "kwik_test_next_shelf"
+    __tablename__ = "kwik_test_shelf"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(100))
@@ -51,7 +51,7 @@ class Shelf(TimeStampsMixin, Base):
 class Book(Base):
     """A book on a shelf."""
 
-    __tablename__ = "kwik_test_next_book"
+    __tablename__ = "kwik_test_book"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     title: Mapped[str] = mapped_column(String(100))

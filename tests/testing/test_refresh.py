@@ -63,7 +63,7 @@ class LocalBase(DeclarativeBase):
 class Cabinet(LocalBase):
     """A row whose primary key has two columns."""
 
-    __tablename__ = "kwik_test_next_refresh_cabinet"
+    __tablename__ = "kwik_test_refresh_cabinet"
 
     room: Mapped[int] = mapped_column(primary_key=True)
     number: Mapped[int] = mapped_column(primary_key=True)
@@ -74,7 +74,7 @@ class Cabinet(LocalBase):
 class Tag(LocalBase):
     """A row that is nothing but its primary key."""
 
-    __tablename__ = "kwik_test_next_refresh_tag"
+    __tablename__ = "kwik_test_refresh_tag"
 
     text: Mapped[str] = mapped_column(String(20), primary_key=True)
 
@@ -82,7 +82,7 @@ class Tag(LocalBase):
 class Document(LocalBase):
     """A row with values that can be changed in place: one the mapping tracks and one it does not."""
 
-    __tablename__ = "kwik_test_next_refresh_document"
+    __tablename__ = "kwik_test_refresh_document"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     title: Mapped[str] = mapped_column(String(20))
@@ -94,7 +94,7 @@ class Document(LocalBase):
 class Writer(LocalBase):
     """A row whose works the mapping loads with every select of writers, and that cascades to them."""
 
-    __tablename__ = "kwik_test_next_refresh_writer"
+    __tablename__ = "kwik_test_refresh_writer"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(20))
@@ -104,7 +104,7 @@ class Writer(LocalBase):
 class Work(LocalBase):
     """The base of a joined-table inheritance."""
 
-    __tablename__ = "kwik_test_next_refresh_work"
+    __tablename__ = "kwik_test_refresh_work"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     kind: Mapped[str] = mapped_column(String(20))
@@ -118,7 +118,7 @@ class Work(LocalBase):
 class Novel(Work):
     """A work with a table of its own, whose key column has another name."""
 
-    __tablename__ = "kwik_test_next_refresh_novel"
+    __tablename__ = "kwik_test_refresh_novel"
 
     novel_id: Mapped[int] = mapped_column(ForeignKey(Work.id), primary_key=True)
     pages: Mapped[int]
