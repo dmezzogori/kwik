@@ -325,6 +325,49 @@ def test_a_context_manager_that_a_fixture_gives(tmp_path: Path) -> None:
     assert (entry.code, entry.fix) == ("CV022", "write `async with`, in an `async def` function")
 
 
+LENDING = f"{IMPORTS}@contextmanager\ndef lent(session: Session):\n    yield session\n"
+LENT = (
+    "from contextlib import contextmanager\nimport pytest\nfrom app.db import lent\n"
+    "pytest_plugins = ('kwik.testing.fixtures',)\n@pytest.fixture\ndef opened(session):\n"
+    "    @contextmanager\n    def _open():\n        yield session\n    return _open()\n"
+    "@pytest.fixture\ndef opener(session):\n    @contextmanager\n    def _open() -> 'Session':\n        yield session\n"
+    "    return _open\n@pytest.fixture\ndef lending(session):\n    held = lent(session)\n    return held\n"
+    "@pytest.fixture\ndef through(lending):\n    yield lending\n"
+)
+
+
+LENDS = (
+    "    held = lent(session)\n    with held as s:\n        s.scalar(1)\n",
+    "    def make():\n        return lent(session)\n    with make() as s:\n        s.scalar(1)\n",
+)
+
+
+@pytest.mark.parametrize(
+    ("given", "body"),
+    [
+        *((name, f"    with {name} as s:\n        s.scalar(1)\n") for name in ("opened", "lending", "through")),
+        *(("session", body) for body in LENDS),
+        ("opener", "    with opener() as s:\n        s.scalar(1)  # CV010\n"),
+    ],
+)
+def test_a_plain_context_manager_that_a_test_enters(tmp_path: Path, given: str, body: str) -> None:
+    """It stays one: only what it gives is async, and ``async with`` would raise."""
+    test = f"from app.db import lent\ndef test_a({given}):\n{body}"
+    found = convert_files(tmp_path, {"src/app/db.py": LENDING, "tests/conftest.py": LENT, "tests/test_m.py": test})
+    assert [entry.code for entry in found.entries] == ["CV010"] * body.count("CV010")
+    expected = body if "CV010" in body else body.replace("s.scalar", "await s.scalar")
+    assert found.files["tests/test_m.py"].endswith(f":\n{expected}")
+
+
+@pytest.mark.parametrize("body", LENDS)
+def test_a_plain_context_manager_that_the_application_enters(tmp_path: Path, body: str) -> None:
+    """The same goes there for one in a variable, or that a helper gives."""
+    source = f"{IMPORTS}from app.db import lent\ndef f(session: Session):\n{body}"
+    found = convert_files(tmp_path, {"src/app/db.py": LENDING, "src/app/m.py": source})
+    assert found.entries == []
+    assert found.files["src/app/m.py"].endswith(f":\n{body.replace('s.scalar', 'await s.scalar')}")
+
+
 @pytest.mark.parametrize("way", WAYS)
 def test_a_context_manager_that_comes_another_way(tmp_path: Path, way: str) -> None:
     """The ``with`` stays, and has one entry that names the function; written as it says, it has none."""
