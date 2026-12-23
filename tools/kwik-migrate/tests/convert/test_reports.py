@@ -770,7 +770,6 @@ MEETINGS = [
         "CV011",
         f"{LOAD}def once(fn, session: Session):\n    return fn(session)\n",
         test="def test_a(session):\n    once(lambda s: load(), session)  # CV030\n",
-        is_lost=True,
     ),
     # A mock in a variable that wraps the function which it takes the place of: its class is what is wrong.
     Meeting(
@@ -1053,16 +1052,18 @@ def test_entries_of_a_second_run(tmp_path: Path) -> None:
 
 
 def test_a_lambda_in_a_second_run(tmp_path: Path) -> None:
-    """The call that does not await has the entry, as for a function that is given, and not the lambda besides."""
+    """It still names the coroutine that nothing awaits, and the parameter that gets the lambda has no entry besides."""
     source = f"{LOAD}def once(fn, session: Session):\n    return fn(session)\n"
-    test = "def test_a(session):\n    once(lambda s: load(), session)\n"
-    first = converted(tmp_path, [Meeting("", f"{source}{ROUTE}once(lambda s: load(), session)\n", test=test)])
+    call = "    once(lambda s: load(), session)"
+    first = converted(
+        tmp_path, [Meeting("", f"{source}{ROUTE}{call.strip()}\n", test=f"def test_a(session):\n{call}\n")]
+    )
     for path, text in first.sources.items():
         path.write_text(text, encoding="utf-8")
     found = places(convert(tmp_path, Config.load(tmp_path), Manifest.load()))
-    lines = (tmp_path / "src/app/p0.py").read_text(encoding="utf-8").splitlines()
-    assert found["p0"] == [(lines.index("    return fn(session)") + 1, "CV011")]
-    assert "test_p0" not in found
+    for name, path in (("p0", "src/app/p0.py"), ("test_p0", "tests/test_p0.py")):
+        lines = (tmp_path / path).read_text(encoding="utf-8").splitlines()
+        assert found[name] == [(lines.index(call) + 1, "CV010")]
 
 
 def test_all_of_a_fixture_in_one_entry(tmp_path: Path) -> None:

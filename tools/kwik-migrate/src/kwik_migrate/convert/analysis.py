@@ -1874,6 +1874,13 @@ class _Outcome:
         ``await`` is missing. In a function that an earlier run made ``async def``, and that only a task leads to which
         is left, the entry of the task says what to do about the call.
         """
+        # What an earlier run made a coroutine function has its entry in the lambda that calls it.
+        already = (use for use in self.facts.uses.uses if use.target in self.facts.asynchronous)
+        for use in already if self._called_parameters else ():
+            node = use.code.within[-1] if use.place == "lambda" else None
+            given = None if node is None else self.facts.references.given_lambda(node)
+            if given is not None and given[0].handling == "called" and given[2] is not None:
+                self.called_there.add((given[1].name, given[2]))
         for site, parameter, function in self._called_parameters:
             if site.caller in self.facts.of_left_tasks or (function, parameter) in self.called_there:
                 continue

@@ -150,9 +150,7 @@ class UnresolvedCalls:
                 continue
             if self._hidden.is_behind(called.func, called.site.scope) or self._is_made_by_value(called):
                 continue
-            if self._is_given_by_lambda(called, is_known=is_known) or (
-                is_known and self._is_part_of_entry(called.site)
-            ):
+            if self._is_awaited_from_lambda(called) or (is_known and self._is_part_of_entry(called.site)):
                 continue
             is_already = all(map(self._is_already, targets))
             if not self._may_be_right(called, is_already=is_already):
@@ -210,26 +208,14 @@ class UnresolvedCalls:
             return True
         return analysis.held_managers.is_end_of_reported(site) or analysis.listeners.replaced.has(site)
 
-    def _is_given_by_lambda(self, called: Called, *, is_known: bool) -> bool:
-        """
-        Tell whether a lambda gives what a call does to a function of the project that is right, or has an entry.
-
-        It is right when it awaits what the lambda gives. Otherwise the call there that does not is the one to correct,
-        when it is known that it gets a coroutine.
-        """
+    def _is_awaited_from_lambda(self, called: Called) -> bool:
+        """Tell whether a lambda gives what a call does to a function of the project that awaits it."""
         site = called.outer
         around = site.within[-1] if site.within else None
-        is_whole = isinstance(around, libcst.Lambda) and around.body is site.node
-        given = self._facts.references.given_lambda(around) if around is not None and is_whole else None
-        if given is None:
+        if not isinstance(around, libcst.Lambda) or around.body is not site.node:
             return False
-        what, receiver, _, call = given
-        module = receiver.scope.module
-        return what.handling == "awaited" or (
-            is_known
-            and call is not None
-            and CallSite(module, *astuple(self._symbols.span_of(module, call))) in self._analysis.reported
-        )
+        given = self._facts.references.given_lambda(around)
+        return given is not None and given[0].handling == "awaited"
 
     def _is_made_by_value(self, called: Called) -> bool:
         """Tell whether a factory of kwik that is a value makes the object: until that is another one, it is sync."""
