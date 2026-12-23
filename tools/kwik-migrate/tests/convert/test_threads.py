@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from .conftest import analyse_, write_files
-from .snippets import Project, blocked, convert_files
+from .snippets import Project, blocked, convert_files, text_at
 
 HEADER = (
     "import asyncio\nimport anyio\nfrom functools import partial\nfrom fastapi import APIRouter\n"
@@ -174,6 +174,58 @@ def test_a_thread_that_gets_an_object_without_an_async_type(
     [entry] = project.entries
     assert entry.code == "CV022"
     assert f"`app.m.go` uses {method} without awaiting: async code gives it the object" in entry.message
+
+
+LOG = "from sqlalchemy import event\nimport threading\ndef log(e):\n    event.listen(e, 'connect', made)\n"
+STARTS_LOG = [
+    ("threading.Thread(target=log, args=(engine,)).start()", True),
+    ("threading.Thread(target=partial(log, engine)).start()", True),
+    ("threading.Thread(target=lambda: log(engine)).start()", True),
+    ("threading.Timer(3, log, kwargs={'e': engine}).start()", True),
+    ("made.submit(log, engine)", True),
+    # what these give is not read as closely
+    ("threading.Thread(None, log, 'log', [engine]).start()", False),
+    ("await asyncio.gather(asyncio.to_thread(log, engine))", False),
+]
+
+
+@pytest.mark.parametrize(("start", "is_certain"), STARTS_LOG)
+def test_a_listener_in_what_a_thread_runs(tmp_path: Path, start: str, *, is_certain: bool) -> None:
+    """It is on the sync engine inside the async one, as when the function is called; or it is reported."""
+    write_files(tmp_path, {"src/app/m.py": f"{HEADER}{LOG}{F}{start}\n"})
+    analysis = analyse_(tmp_path)
+    assert [text_at(analysis, site) for site in analysis.listener_targets] == ["e"] * is_certain
+    assert blocked(analysis) == [("event.listen(e, 'connect', made)", "CV030")] * (not is_certain)
+
+
+WORKER = (
+    "import threading\nfrom kwik.models import Base\n"
+    "class Worker:\n    def __init__(self, e):\n        self.e = e\n    def run(self):\n        {}\n"
+)
+RUNS = ["threading.Thread(target={}).start()", "threading.Timer(3, {}).start()", "made.submit({})"]
+
+
+@pytest.mark.parametrize(
+    "start", [*RUNS, "loop.run_in_executor(None, {})", "threading.Thread(target=partial({})).start()"]
+)
+@pytest.mark.parametrize("worker", ["Worker(engine).run", "one.run"])
+@pytest.mark.parametrize(
+    ("body", "code", "said"),
+    [
+        ("self.e.dispose()", "CV030", "uses `AsyncEngine.dispose`"),
+        ("with self.e.connect() as c:\n            c.execute(1)", "CV030", "uses `AsyncEngine.connect`"),
+        ("Base.metadata.create_all(self.e)", "CV030", "uses `create_all`"),
+        ("Session(self.e).scalar(1)", "CV024", "makes a sync session with `Session(self.e)`"),
+    ],
+)
+def test_an_object_whose_method_a_thread_runs(  # noqa: PLR0913, PLR0917
+    tmp_path: Path, body: str, code: str, said: str, worker: str, start: str
+) -> None:
+    """The thread gives the method nothing but its object, which has the engine that becomes async."""
+    before = WORKER.format(body)
+    _, project = convert_function(tmp_path, f"one = Worker(engine)\n    {start.format(worker)}", before)
+    [entry, *_] = [entry for entry in project.entries if "`app.m.f`" not in entry.message]  # one for each place
+    assert (entry.code, f"`app.m.Worker.run` {said}" in entry.message) == (code, True)
 
 
 def test_a_thread_that_runs_a_coroutine_function(tmp_path: Path) -> None:

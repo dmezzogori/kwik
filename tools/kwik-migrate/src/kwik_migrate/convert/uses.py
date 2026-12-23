@@ -707,7 +707,7 @@ class _Finder:
         for node in given_to(call):
             for value in _inside(self._symbols.origins.value(node, site.scope)):
                 if is_mixed(value):
-                    source = node.value if isany_item(node) else node  # type: ignore[attr-defined]
+                    source = node.value if is_any_item(node) else node  # type: ignore[attr-defined]
                     given = replace(site, node=source, anchor=source)
                     self._add(given, "await", "session", target, values=[value], is_mixed=True)
                     break
@@ -969,7 +969,7 @@ ANY = libcst.Name("_")
 """The index of an item that is not known, in the calls that are made here."""
 
 
-def isany_item(node: libcst.BaseExpression) -> bool:
+def is_any_item(node: libcst.BaseExpression) -> bool:
     """Tell whether an expression is not in the source, and stands for any item of a container."""
     match node:
         case libcst.Subscript(slice=[libcst.SubscriptElement(slice=libcst.Index(value=value))]):
@@ -987,23 +987,36 @@ def call_made_of(reference: ValueReference, symbols: SymbolIndex, code: Code) ->
     Return the call that is made of a function which is passed on, with the arguments it is known to be given.
 
     They are those of ``partial``, which count wherever its result goes, and of what is known to call it at once, in a
-    thread or later. None when there are none.
+    thread or later. None when there are none, but for a method that is called so: it is given its object.
     """
     scope = symbols.scope_named(reference.holder, reference.module)
     node, call = reference.node, reference.call
     args: list[libcst.Arg] = []
+    given: list[libcst.Arg] | None = None
     while call is not None and argument(call, 0) is node and symbols.resolve(call.func, scope) == names.PARTIAL:
         args += [arg for arg in call.args if arg.value is not node]
         node, call = call, code.receivers.get(call)
     if call is not None:
-        args += _given_by(call, node, symbols.resolve(call.func, scope) or "")
+        given = _given_by(call, node, symbols.resolve(call.func, scope) or "")
     # The arguments that ``partial`` has come before those that it is called with, but for the named ones.
-    args.sort(key=lambda arg: arg.keyword is not None or arg.star == "**")
-    return libcst.Call(reference.node, args) if args else None
+    args = sorted((*args, *(given or ())), key=lambda arg: arg.keyword is not None or arg.star == "**")
+    has_object = (
+        given is not None
+        and isinstance(reference.node, libcst.Attribute)
+        and symbols.functions[reference.function].scope.receiver == "instance"
+        and not symbols.reads_class(reference.node.value, scope)
+    )
+    return libcst.Call(reference.node, args) if args or has_object else None
 
 
-def _given_by(call: libcst.Call, function: libcst.BaseExpression, name: str) -> list[libcst.Arg]:  # noqa: PLR0911
-    """Return the arguments with which ``call``, of what is called ``name``, calls the ``function`` it is given."""
+def _given_by(  # noqa: PLR0911
+    call: libcst.Call, function: libcst.BaseExpression, name: str
+) -> list[libcst.Arg] | None:
+    """
+    Return the arguments with which ``call``, of what is called ``name``, calls the ``function`` it is given.
+
+    None when it is not known to call it.
+    """
     method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
     positional = [arg for arg in call.args if arg.keyword is None]
     place = next((place for place, arg in enumerate(positional) if arg.value is function), None)
@@ -1016,7 +1029,7 @@ def _given_by(call: libcst.Call, function: libcst.BaseExpression, name: str) -> 
     if key == "key" and method == "sort" and isinstance(call.func, libcst.Attribute):
         return [libcst.Arg(any_item(call.func.value))]
     if place is None:
-        return []
+        return None
     if names.PASSED_ITEMS.get(name) == place or (method == "map" and place == 0 and not name.startswith("builtins.")):
         return [libcst.Arg(any_item(other)) for other in others]
     if name == names.PASSED_UNPACKED:
@@ -1024,7 +1037,7 @@ def _given_by(call: libcst.Call, function: libcst.BaseExpression, name: str) -> 
     if names.PASSED_ARGUMENTS.get(method) == place or (name in CALL_FUNCTIONS and place == 0):
         given = [arg for arg in call.args if arg not in positional[: place + 1]]
         return [arg for arg in given if name not in CALL_FUNCTIONS or arguments.keyword_of(arg) not in FOR_THE_LOOP]
-    return []
+    return None
 
 
 def _in_thread(call: libcst.Call, place: int) -> list[libcst.Arg]:
