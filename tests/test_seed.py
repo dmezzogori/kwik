@@ -14,13 +14,13 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 
 from kwik import Kwik, api_router
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
 from kwik.models import Permission, Role, RolePermission, User, UserRole
-from kwik.schemas import RoleDefinition, UserPasswordChange, UserRegistration
+from kwik.schemas import PermissionDefinition, RoleDefinition, RoleUpdate, UserPasswordChange, UserRegistration
 from kwik.seed import ADMIN_ROLE, seed_admin_user
 from kwik.testing import KwikClient, fixtures, seed
 from tests.support import running, until_one_waits
@@ -31,10 +31,16 @@ if TYPE_CHECKING:
     from kwik.settings import BaseKwikSettings
 
 BUILT_IN = {permission.value for permission in Permissions}
+RIGHT_TO_ADMINISTER = (Permissions.role_update.value, Permissions.permission_update.value)
 ONE = 1
 WORKERS = 4
 OTHER_EMAIL = "other@example.com"
 OWN_PASSWORD = "a password of their own"
+OWN_ROLE = "a role of their own"
+CREATED = "Created the first administrator"
+NOT_CREATED = "No administrator created"
+NOBODY = "nobody can administer access control"
+WAS_INACTIVE = "was inactive"
 SIGN_IN_PATH = "/api/v1/login/access-token"
 USERS_PATH = "/api/v1/users/"
 
@@ -167,6 +173,158 @@ async def test_a_role_admin_that_nobody_has_is_filled(
         assert admin.email == settings.FIRST_SUPERUSER
         assert [held.id for held in admin.roles] == [role.id]
         assert {permission.name for permission in admin.permissions} == BUILT_IN
+
+
+async def add_user(session: AsyncSession, *, email: str, roles: dict[str, tuple[str, ...]], is_active: bool) -> User:
+    """Create a user with `roles`, each with the built-in permissions that it names; `is_active` is for the roles."""
+    registration = UserRegistration(name="a", surname="b", email=email, password=OWN_PASSWORD)
+    user = await crud_users.create(obj_in=registration, context=Context(session=session, user=None))
+    context = Context(session=session, user=user)
+    for name, permissions in roles.items():
+        role = await crud_roles.create(obj_in=RoleDefinition(name=name, is_active=is_active), context=context)
+        for permission_name in permissions:
+            permission = await crud_permissions.create_if_not_exist(
+                obj_in=PermissionDefinition(name=permission_name), context=context, filters={"name": permission_name}
+            )
+            await crud_roles.assign_permission(role=role, permission=permission, context=context)
+        await crud_roles.assign_user(role=role, user=user, context=context)
+    return user
+
+
+@pytest.mark.parametrize("password", [None, OWN_PASSWORD], ids=["default-password", "own-password"])
+async def test_an_administrator_with_another_email_and_a_renamed_role_is_found(
+    sessions: async_sessionmaker[AsyncSession], settings: BaseKwikSettings, password: str | None
+) -> None:
+    """In production no second one is created, and the password of the settings is not asked for."""
+    async with sessions.begin() as session:
+        admin = await seed_admin_user(session, settings)
+        context = Context(session=session, user=admin)
+        await crud_roles.update(entity_id=admin.roles[0].id, obj_in=RoleUpdate(name=OWN_ROLE), context=context)
+        admin.email = OTHER_EMAIL
+
+    changes = {"APP_ENV": "production"} | ({"FIRST_SUPERUSER_PASSWORD": password} if password else {})
+    async with sessions.begin() as session:
+        again = await seed_admin_user(session, settings.model_copy(update=changes))
+
+        assert (again.id, again.email) == (admin.id, OTHER_EMAIL)
+    assert await counted(sessions) == SEEDED
+
+
+@pytest.mark.parametrize("is_active", [True, False], ids=["active", "inactive"])
+async def test_the_right_to_administer_may_come_from_several_roles(
+    sessions: async_sessionmaker[AsyncSession], settings: BaseKwikSettings, *, is_active: bool
+) -> None:
+    """Who holds both permissions is the administrator, whatever the roles are called and whether they are active."""
+    async with sessions.begin() as session:
+        await add_user(session, email="a@example.com", roles={"one": RIGHT_TO_ADMINISTER[:1]}, is_active=True)
+        roles = {"two": RIGHT_TO_ADMINISTER[:1], "three": RIGHT_TO_ADMINISTER[1:]}
+        holder = await add_user(session, email=OTHER_EMAIL, roles=roles, is_active=is_active)
+        before = await session.scalar(select(func.count()).select_from(User))
+
+        assert (await seed_admin_user(session, settings)).id == holder.id
+        assert await session.scalar(select(func.count()).select_from(User)) == before
+
+
+async def test_one_of_the_two_permissions_makes_no_administrator(
+    sessions: async_sessionmaker[AsyncSession], settings: BaseKwikSettings
+) -> None:
+    """Somebody who may edit roles, and not what they grant, does not keep the first administrator from being made."""
+    async with sessions.begin() as session:
+        await add_user(session, email=OTHER_EMAIL, roles={OWN_ROLE: RIGHT_TO_ADMINISTER[:1]}, is_active=True)
+
+        assert (await seed_admin_user(session, settings)).email == settings.FIRST_SUPERUSER
+
+
+async def test_the_log_says_who_is_the_administrator(
+    sessions: async_sessionmaker[AsyncSession], settings: BaseKwikSettings, loguru_messages: list[str]
+) -> None:
+    """Each run logs one line: that it created the administrator, or whom it found and by what."""
+
+    async def logged() -> str:
+        loguru_messages.clear()
+        async with sessions.begin() as session:
+            await seed_admin_user(session, settings)
+        [line] = loguru_messages
+        return line
+
+    line = await logged()
+    assert CREATED in line
+    assert WAS_INACTIVE not in line
+
+    line = await logged()
+    assert NOT_CREATED in line
+    assert "FIRST_SUPERUSER" in line
+
+    async with sessions.begin() as session:
+        admin = (await session.scalars(select(User))).one()
+        admin.email = OTHER_EMAIL
+    line = await logged()
+    assert NOT_CREATED in line
+    assert "holds role_update and permission_update" in line
+    assert NOBODY not in line
+
+    async with sessions.begin() as session:
+        await session.execute(delete(RolePermission))
+    line = await logged()
+    assert "has the role `admin`" in line
+    assert NOBODY in line
+
+
+@pytest.mark.parametrize(
+    ("roles", "is_active", "warns"),
+    [
+        ({}, True, True),
+        ({OWN_ROLE: RIGHT_TO_ADMINISTER[:1]}, True, True),
+        # A role that is not active grants nothing
+        ({OWN_ROLE: RIGHT_TO_ADMINISTER}, False, True),
+        ({OWN_ROLE: RIGHT_TO_ADMINISTER}, True, False),
+    ],
+    ids=["nobody", "one-permission", "inactive", "somebody"],
+)
+async def test_a_user_with_the_email_and_no_right_is_reported(  # noqa: PLR0913 - fixtures and parameters
+    sessions: async_sessionmaker[AsyncSession],
+    settings: BaseKwikSettings,
+    loguru_messages: list[str],
+    *,
+    roles: dict[str, tuple[str, ...]],
+    is_active: bool,
+    warns: bool,
+) -> None:
+    """The user stays as it is; the warning comes when no other user can administer access control either."""
+    async with sessions.begin() as session:
+        user = await add_user(session, email=settings.FIRST_SUPERUSER, roles={}, is_active=True)
+        await add_user(session, email=OTHER_EMAIL, roles=roles, is_active=is_active)
+    users, roles_before, _, held, granted = await counted(sessions)
+    loguru_messages.clear()
+
+    async with sessions.begin() as session:
+        found = await seed_admin_user(session, settings)
+
+        assert (found.id, found.roles) == (user.id, [])
+    [line] = loguru_messages
+    assert (NOBODY in line) is warns
+    assert await counted(sessions) == [users, roles_before, len(BUILT_IN), held, granted]
+
+
+async def test_an_inactive_role_admin_that_nobody_has_is_activated(
+    sessions: async_sessionmaker[AsyncSession], settings: BaseKwikSettings, loguru_messages: list[str]
+) -> None:
+    """The first administrator holds the permissions of the role, and the log says that it was changed."""
+    async with sessions.begin() as session:
+        user = await add_user(session, email=OTHER_EMAIL, roles={}, is_active=True)
+        role = await crud_roles.create(
+            obj_in=RoleDefinition(name=ADMIN_ROLE, is_active=False), context=Context(session=session, user=user)
+        )
+    loguru_messages.clear()
+
+    async with sessions.begin() as session:
+        admin = await seed_admin_user(session, settings)
+
+        assert [(held.id, held.is_active) for held in admin.roles] == [(role.id, True)]
+        assert {permission.name for permission in admin.permissions} == BUILT_IN
+    [line] = loguru_messages
+    assert CREATED in line
+    assert WAS_INACTIVE in line
 
 
 async def test_production_refuses_the_default_password(

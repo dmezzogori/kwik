@@ -229,8 +229,8 @@ That's it! You now have a complete REST API with:
 - Use `ListQuery` dependency to get unified list parameters: pagination, sorting, and filtering in one object.
 - Query params:
     - `skip`, `limit` for pagination
-    - `sorting` as comma-separated fields with optional `:asc`/`:desc` (e.g., `?sorting=name:asc,id:desc`)
-    - `filter_key` and `value` for simple equality filters (e.g., `?filter_key=is_active&value=true`)
+    - `sorting` as comma-separated fields with optional `:asc`/`:desc` (e.g., `?sorting=name:asc,email:desc`)
+    - `filter_key` and `value` for simple equality filters (e.g., `?filter_key=name&value=Ada`)
 - Stable default order: when not specified, results are ordered by primary key ascending to ensure deterministic pagination.
 - Sort/filter fields that `list_allowed_fields` of the CRUD class does not name return HTTP 400 with a clear error.
 

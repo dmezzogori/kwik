@@ -13,17 +13,19 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from sqlalchemy import func, literal, select
+from sqlalchemy import and_, func, literal, select, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import selectinload, undefer
 
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_roles, crud_users
-from kwik.models import Permission, Role, RolePermission, User, UserRole
-from kwik.schemas import RoleDefinition, UserRegistration
+from kwik.logging import logger
+from kwik.models import Permission, Role, RolePermission, User
+from kwik.schemas import RoleDefinition, RoleUpdate, UserRegistration
 from kwik.settings import BaseKwikSettings
 
 if TYPE_CHECKING:
+    from sqlalchemy import ColumnElement
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from kwik.crud import UserCtx
@@ -35,6 +37,8 @@ ADMIN_ROLE = "admin"
 # The key of the advisory lock that one seed at a time holds, in PostgreSQL per database.
 _SEED_LOCK = int.from_bytes(b"kwikseed")
 _DEFAULT_PASSWORD = BaseKwikSettings.model_fields["FIRST_SUPERUSER_PASSWORD"].default
+# Who holds both can give every permission to a role: the right to administer access control.
+_RIGHT_TO_ADMINISTER = (Permissions.role_update, Permissions.permission_update)
 
 
 async def load_user(session: AsyncSession, user_id: int) -> User:
@@ -70,20 +74,49 @@ async def add_admin_role(context: UserCtx) -> Role:
     return role
 
 
-async def _find_admin(session: AsyncSession, settings: BaseKwikSettings) -> User | None:
-    """Return the user with the email of the first administrator, or else the first one who has the role `admin`."""
+def _may_administer(role_condition: ColumnElement[bool]) -> ColumnElement[bool]:
+    """Return the condition that a user holds the right to administer, through roles that fulfil `role_condition`."""
+    return and_(
+        *(
+            User.roles.any(and_(Role.permissions.any(Permission.name == permission.value), role_condition))
+            for permission in _RIGHT_TO_ADMINISTER
+        )
+    )
+
+
+async def _find_admin(session: AsyncSession, settings: BaseKwikSettings) -> tuple[User, str] | None:
+    """
+    Return the user who counts as the administrator, and by what; None when there is nobody.
+
+    That is the user with the email of the first administrator, else the first one who holds the right to administer
+    access control, also through inactive roles, else the first one who has the role `admin`.
+    """
     user = await crud_users.get_by_email(email=settings.FIRST_SUPERUSER, context=Context(session=session, user=None))
     if user is not None:
-        return user
-    holders = (
-        select(User)
-        .join(UserRole, UserRole.user_id == User.id)
-        .join(Role, Role.id == UserRole.role_id)
-        .where(Role.name == ADMIN_ROLE)
-        .order_by(UserRole.id)
-        .limit(1)
+        return user, "has the email FIRST_SUPERUSER"
+    for condition, reason in (
+        (_may_administer(true()), f"holds {' and '.join(_RIGHT_TO_ADMINISTER)}"),
+        (User.roles.any(Role.name == ADMIN_ROLE), f"has the role `{ADMIN_ROLE}`"),
+    ):
+        user = await session.scalar(select(User).where(condition).order_by(User.id).limit(1))
+        if user is not None:
+            return user, reason
+    return None
+
+
+async def _log_found_admin(session: AsyncSession, admin: User, reason: str) -> None:
+    """Log that `admin` was found in place of a new administrator: as a warning when nobody can administer."""
+    can_administer = select(User.id).where(User.is_active, _may_administer(Role.is_active)).limit(1)
+    if await session.scalar(can_administer) is not None:
+        logger.info("No administrator created: user {} {}.", admin.id, reason)
+        return
+    logger.warning(
+        "No administrator created: user {} {}. But no active user holds {} through active roles, so nobody can "
+        "administer access control. Give a user a role with both permissions.",
+        admin.id,
+        reason,
+        " and ".join(_RIGHT_TO_ADMINISTER),
     )
-    return (await session.scalars(holders)).one_or_none()
 
 
 async def _register_first_administrator(session: AsyncSession, settings: BaseKwikSettings) -> User:
@@ -128,13 +161,23 @@ async def seed_admin_user(session: AsyncSession, settings: BaseKwikSettings) -> 
     Create the built-in permissions and the first administrator, where they are missing, and return the administrator.
 
     The administrator is a user with the email ``FIRST_SUPERUSER`` and the password ``FIRST_SUPERUSER_PASSWORD`` of the
-    settings. It gets the role `admin`, which holds every built-in permission. Nothing is committed: whoever gives the
-    session does that, as `Kwik` does for its ``seed_db``.
+    settings. It gets the role `admin`, which holds every built-in permission and is activated if it was not active.
+    Nothing is committed: whoever gives the session does that, as `Kwik` does for its ``seed_db``.
 
-    It can run at every start and in several processes at the same time, which wait for each other in the database. When
-    a user with that email exists, or one who has the role `admin`, no user is created and no role or password changed:
-    only built-in permissions that are missing, as after an update of kwik, are created, and no role gets them. So an
-    administrator who has another email, or fewer permissions, stays like that.
+    It can run at every start and in several processes at the same time, which wait for each other in the database. No
+    user is created when there is one
+
+    - with that email,
+    - who holds ``role_update`` and ``permission_update``, the right to administer access control, through roles of any
+      name, also inactive ones,
+    - or who has the role `admin`.
+
+    Then no role or password is changed either: only built-in permissions that are missing, as after an update of kwik,
+    are created, and no role gets them. So an administrator who has another email, or fewer permissions, stays like
+    that.
+
+    One line in the log says who was created, or who was found and by what. It is a warning when nobody can administer
+    access control.
 
     Returns:
         The administrator, or the user who was found in place of one, with the roles and their permissions loaded.
@@ -146,10 +189,25 @@ async def seed_admin_user(session: AsyncSession, settings: BaseKwikSettings) -> 
     # Until the end of the transaction. The one who waits here sees what the other has committed.
     await session.execute(select(func.pg_advisory_xact_lock(_SEED_LOCK)))
     found = await _find_admin(session, settings)
-    admin = await _register_first_administrator(session, settings) if found is None else found
+    if found is not None:
+        admin, reason = found
+        await _create_missing_permissions(Context(session=session, user=admin))
+        await _log_found_admin(session, admin, reason)
+        return await load_user(session, admin.id)
+
+    admin = await _register_first_administrator(session, settings)
     context = Context(session=session, user=admin)
     await _create_missing_permissions(context)
-    if found is None:
-        role = await add_admin_role(context)
-        await crud_roles.assign_user(role=role, user=admin, context=context)
+    role = await add_admin_role(context)
+    # Nobody has the role, so its activation gives no other user a permission.
+    was_active = role.is_active
+    if not was_active:
+        role = await crud_roles.update(entity_id=role.id, obj_in=RoleUpdate(is_active=True), context=context)
+    await crud_roles.assign_user(role=role, user=admin, context=context)
+    logger.info(
+        "Created the first administrator, user {}, with the role `{}`{}.",
+        admin.id,
+        ADMIN_ROLE,
+        "" if was_active else ", which was inactive and is active now",
+    )
     return await load_user(session, admin.id)
