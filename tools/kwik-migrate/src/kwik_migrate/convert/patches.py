@@ -154,7 +154,7 @@ GIVE_SYNC_THERE = (
     "give the fixture `sync_session` in its place, and use that in the test too: it has a connection of its own, which "
     "does not see what `session` does"
 )
-GIVE_SAME_KIND = f"make the session of `{{}}` an async one, {AT_THE_SOURCE}; or {GIVE_SYNC_THERE}"
+MAKE_SAME_KIND = f"make the session of `{{}}` an async one, {AT_THE_SOURCE}"
 CHECK_EACH = "make sure that each coroutine among them gets an `AsyncMock` or an `async def`"
 
 
@@ -301,9 +301,8 @@ class Patches:
                 replaced += what.coroutines.values()
             self._patched.setdefault(holder, {}).update(dict.fromkeys(replaced, made))
             if (name := self._sync_factory(one)) is not None:
-                self._find(
-                    one.site, Finding("CV055", one.site.node, GIVEN_TO_SYNC.format(name), GIVE_SAME_KIND.format(name))
-                )
+                fix = self._analysis.own_apps.fix_of(name)
+                self._find(one.site, Finding("CV055", one.site.node, GIVEN_TO_SYNC.format(name), fix))
             if isinstance(what, _Unfit | _Other) and _may_be_missing(one.call):
                 continue
             if what is _Other.OF_TASK:
@@ -318,11 +317,16 @@ class Patches:
 
     def _sync_factory(self, one: _Replaced) -> str | None:
         """Return the factory of sync sessions of the project in whose place a test puts what gives async ones."""
-        if one.target is None or one.value is None:
+        if one.target is None:
             return None
-        value = self._symbols.origins.value(one.target, one.scope)
-        is_one = value.kind == names.SESSIONMAKER and value.state == State.SYNC
-        is_async = is_one and self._analysis.own_apps.is_right(one.value, one.site.scope)
+        replaced, own = self._symbols.origins.value(one.target, one.scope), self._analysis.own_apps
+        if replaced.kind != names.SESSIONMAKER or replaced.state != State.SYNC:
+            return None
+        if one.value is not None:
+            is_async = own.is_right(one.value, one.site.scope)
+        else:  # the mock of ``patch`` gives it
+            given = None if one.call is None else argument(one.call, None, "return_value")
+            is_async = given is not None and own.is_async(given, one.site.scope)
         return self._symbols.resolve(one.target, one.scope) if is_async else None
 
     def _read_overrides(self, code: Code) -> None:

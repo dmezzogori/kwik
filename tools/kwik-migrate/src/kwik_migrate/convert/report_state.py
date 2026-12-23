@@ -865,8 +865,11 @@ class _Rules:
     @cached_property
     def _sources(self) -> dict[str, tuple[str, str]]:
         """The functions whose sync session has to be an async one: why, and what to do in another place."""
-        given = {name: site.caller for site, name in reversed(self._analysis.own_apps.given_to_sync.values())}
+        own = self._analysis.own_apps
+        given = {name: site.caller for site, name in reversed(own.given_to_sync.values())}
         found = {name: (REPLACED.format(test), f"in the test, {GIVE_SYNC_THERE}") for name, test in given.items()}
+        users = {name: own.in_contexts[name] for _, name in own.replaced.values() if name in own.in_contexts}
+        found |= {name: (AS_SOURCE.format(user), GIVE_ANOTHER.format(user)) for name, user in users.items()}
         needing = [(source, name) for name, (_, sources) in reversed(self._refused.items()) for source in sources]
         found |= {source: (AS_SOURCE.format(name), GIVE_ANOTHER.format(name)) for source, name in needing}
         for item in self._analysis.blocked:

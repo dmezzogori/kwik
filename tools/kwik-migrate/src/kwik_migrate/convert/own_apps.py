@@ -7,7 +7,8 @@ overrides the dependency for it or the test has one, when the test sets the sess
 an ``IdentityAwareTestClient`` awaits them (``OwnApps.may_stay``).
 
 A dependency of the project that makes a sync session, and stays sync, gives code that awaits nothing its session: an
-override with an async one is wrong (``OwnApps.given_to_sync``).
+override with an async one is wrong (``OwnApps.given_to_sync``). It is right where all that gets it is a coroutine
+function that does nothing else with it, or makes a ``Context`` of kwik, which refuses a sync one.
 
 An override is right when all it gives is an async session once the project is converted, or a mock with the class of
 one as its ``spec`` (``OwnApps.is_right``). On the application of kwik's client none may be left when the test ends
@@ -27,9 +28,19 @@ import libcst
 import libcst.matchers as m
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.given_to_sync import context_session
 from kwik_migrate.convert.inference import argument
-from kwik_migrate.convert.patches import MOCKS, OVERRIDES, is_session_dependency, overrides_in
+from kwik_migrate.convert.patches import (
+    GIVE_SYNC_THERE,
+    MAKE_SAME_KIND,
+    MOCKS,
+    OVERRIDES,
+    is_session_dependency,
+    overrides_in,
+)
+from kwik_migrate.convert.resolve import method_of
 from kwik_migrate.convert.scopes import parameters_of
+from kwik_migrate.convert.session_calls import ASYNC_SESSION
 from kwik_migrate.convert.sites import Code
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.tests_graph import graph_of
@@ -85,9 +96,9 @@ class OwnApps:
     def is_right(self, value: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether what an override puts in the place of a session is an async one in 2.0."""
         given = [*self._given(value, scope)]
-        return bool(given) and all(one is not None and self._is_async(one, at) for one, at in given)
+        return bool(given) and all(one is not None and self.is_async(one, at) for one, at in given)
 
-    def _is_async(self, value: libcst.BaseExpression, scope: Scope) -> bool:
+    def is_async(self, value: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether an object is an async session, or a mock of one."""
         if self._analysis.is_async_value(value, scope) or self._graph.is_async_fixture(value, scope):
             return True
@@ -101,7 +112,7 @@ class OwnApps:
         return self._symbols.is_subclass(self._symbols.resolve(spec, site.scope) or "", names.ASYNC_SESSION)
 
     @cached_property
-    def given_to_sync(self) -> dict[libcst.CSTNode, tuple[Site[Any], str]]:
+    def replaced(self) -> dict[libcst.CSTNode, tuple[Site[Any], str]]:
         """What gives an async session in the place of a dependency with a sync one: where it is, and its name."""
         symbols, converted = self._symbols, self._analysis.to_async
         found: dict[libcst.CSTNode, tuple[Site[Any], str]] = {}
@@ -115,6 +126,62 @@ class OwnApps:
             if is_sync and self.is_right(value, site.scope):
                 found[site.node] = site, name
         return found
+
+    @cached_property
+    def given_to_sync(self) -> dict[libcst.CSTNode, tuple[Site[Any], str]]:
+        """Those of ``replaced`` that something gets which awaits nothing."""
+        return {node: one for node, one in self.replaced.items() if not self._is_right_for(one[1])}
+
+    def _is_right_for(self, dependency: str) -> bool:
+        """Tell whether an async session is right for all that gets the one of a dependency, as far as that is seen."""
+        flow, functions = self._analysis.transactions.flow, self._symbols.raw_functions.values()
+        getting = {
+            raw.name
+            for raw in functions
+            for _, param in raw.parameters
+            if any(at.name == dependency for _, at in flow.injected(raw, param))
+        }
+        making = {site.caller for site in self._contexts}
+        are_right = all(
+            name in making or self._analysis.can_await(self._symbols.functions.get(name)) for name in getting
+        )
+        return bool(getting) and are_right and dependency not in self._used_as_sync
+
+    @cached_property
+    def _contexts(self) -> list[Site[libcst.Call]]:
+        """The calls that make a ``Context`` of kwik with a session."""
+        calls = self._analysis.facts.graph.code.calls
+        return [site for site in calls if context_session(site, self._symbols) is not None]
+
+    @cached_property
+    def in_contexts(self) -> dict[str, str]:
+        """What gives a ``Context`` a sync session, directly or not, by its name: each with what makes the context."""
+        flow, found = self._analysis.transactions.flow, dict[str, str]()
+        for site in self._contexts:
+            session = argument(site.node, 0, names.CONTEXT_SESSION)
+            for name in () if session is None else flow.all_sync_sources(session, site.scope):
+                found.setdefault(name, site.caller)
+        return found
+
+    @cached_property
+    def _used_as_sync(self) -> set[str]:
+        """What gives a session of which some code calls a method that has to be awaited, and does not await it."""
+        flow, origins, found = self._analysis.transactions.flow, self._symbols.origins, set[str]()
+        for site in self._analysis.facts.graph.code.calls:
+            if not isinstance(func := site.node.func, libcst.Attribute):
+                continue
+            method = method_of(ASYNC_SESSION, func.attr.value, self._symbols.manifest)
+            value = origins.value(func.value, site.scope)
+            is_awaited = value.state == State.ASYNC and self._analysis.can_await(site.owner)
+            is_used = value.kind == names.SESSION if method is None else method.awaitable or method.context_manager
+            if is_used and not is_awaited:
+                found.update(flow.all_sync_sources(func.value, site.scope))
+        return found
+
+    def fix_of(self, name: str) -> str:
+        """Return what to do about an async session in the place of that of a dependency or factory."""
+        fix = MAKE_SAME_KIND.format(name)
+        return fix if name in self.in_contexts else f"{fix}; or {GIVE_SYNC_THERE}"
 
     def gives_mock(self, value: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether it is a mock, with which a test sees what the application does with its session."""

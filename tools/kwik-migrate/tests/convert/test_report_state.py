@@ -879,6 +879,7 @@ LENT_OWN = (
     f"{OWN_FACTORY}@contextmanager\ndef lent():  # CV021\n    s = Own()\n    yield s\n    s.commit()\n"
     "def make():\n    return Own()\n"
 )
+GIVEN = "def given():  # CV021\n    s = Own()\n    yield s\n    s.commit()\n"
 OF_SCRIPT = KWIK.replace("None", "ctx")
 
 
@@ -888,6 +889,9 @@ OF_SCRIPT = KWIK.replace("None", "ctx")
         ("with lent() as s:\n        ctx = Context(s, None)  # CV027\n        {}\n", "it gets one from `app.m.lent`"),
         ("s = Own()\n    ctx = Context(session=s, user=None)  # CV027\n    {}\n", "it gets one from `app.m.Own`"),
         ("ctx = Context(make(), None)  # CV027\n    {}\n", "it gets one from `app.m.make`"),
+        ("ctx = Context(next(given()), None)  # CV027\n    {}\n", "it gets one from `app.m.given`"),
+        ("s = next(given())\n    ctx = Context(s, None)  # CV027\n    {}\n", "it gets one from `app.m.given`"),
+        ("for s in given():\n        ctx = Context(s, None)  # CV027\n        {}\n", "it gets one from `app.m.given`"),
         ("ctx = Context(Session(eng), None)  # CV027\n    {}\n", "`Session(eng)` is one"),
         ("with create_session(eng) as s:\n        ctx = Context(s, None)  # CV027\n        {}\n", "`s` is one"),
     ],
@@ -895,14 +899,14 @@ OF_SCRIPT = KWIK.replace("None", "ctx")
 def test_context_on_a_sync_session_of_a_script_that_is_converted(tmp_path: Path, body: str, source: str) -> None:
     """The function is a coroutine for what it does with the context, which refuses the session; its source is named."""
     script = f"def main():\n    {body.format(OF_SCRIPT)}"
-    entries = check(tmp_path, f"{LENT_OWN}{script}if __name__ == '__main__':\n    main()\n")
+    entries = check(tmp_path, f"{LENT_OWN}{GIVEN}{script}if __name__ == '__main__':\n    main()\n")
     [entry] = [one for one in entries if one.code == "CV027"]
     assert (entry.severity, "stays sync" in entry.message) == ("edit", False)
     assert entry.message.endswith(f"refuses a sync session in 2.0: {source}")
-    [lent] = [one for one in entries if one.code == "CV021"]
-    is_named = "lent" in source
-    assert (lent.severity == "edit", "`app.m.main` needs an async one of it" in lent.message) == (is_named, is_named)
-    assert ("create_async_session_factory" in (lent.fix or "")) == is_named
+    for one in (entry for entry in entries if entry.code == "CV021"):
+        is_named = one.message.partition(" ")[0] in source
+        assert (one.severity == "edit", "`app.m.main` needs an async one of it" in one.message) == (is_named, is_named)
+        assert ("create_async_session_factory" in (one.fix or "")) == is_named
 
 
 OF_EITHER = "def count(s):\n    s.scalar(1)  # CV022\n    s.close()\ndef count_in(s):\n    count(s)\n"
@@ -918,6 +922,8 @@ COUNTED = f"{GET}def route(session: Session):\n    count(session)\n"
         ("def main():\n    count_in(make())\n", "`app.m.make`"),
         (f"{GET}def other(s=Depends(given)):\n    count(s)\n", "`app.m.given`"),
         ("def main():\n    count(make())\n    with lent() as s:\n        count(s)\n", "`app.m.lent` and `app.m.make`"),
+        ("def main():\n    count(next(given()))\n", "`app.m.given`"),
+        ("def main():\n    made = given()\n    for s in made:\n        count(s)\n", "`app.m.given`"),
         ("def main():\n    with Own.begin() as s:\n        count(s)\n", "`app.m.Own`"),
         ("ALL = {'a': count}\ndef main(kind):\n    ALL[kind](make())\n", "`app.m.make`"),
         ("def main():\n    count(Session(eng))\n", None),
@@ -927,8 +933,7 @@ def test_an_object_of_either_kind_names_where_the_sync_one_is_from(
     tmp_path: Path, code: str, sources: str | None
 ) -> None:
     """There the correction begins: what gives it has an edit, and not that its session needs no change."""
-    given = "def given():  # CV021\n    s = Own()\n    yield s\n    s.commit()\n"
-    source = f"{LENT_OWN}{given}{OF_EITHER}{COUNTED}{code}"
+    source = f"{LENT_OWN}{GIVEN}{OF_EITHER}{COUNTED}{code}"
     entries = [*analysed(tmp_path, source).entries, *check(tmp_path, source.replace("  # CV022", ""))]
     [mixed] = [one for one in entries if one.code == "CV022"]
     says = "a sync one from one of its sources, and an async one from another"

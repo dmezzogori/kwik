@@ -86,7 +86,7 @@ class Flow:
         found, givers = dict.fromkeys([(node, scope)]), dict[str, None]()
         pending = [*found]
         for placed in pending:  # it grows
-            for source, at in (*self._sources(*placed), *self.entered_as(*placed)):
+            for source, at in (*self._sources(*placed), *self.entered_as(*placed), *self._iterated(*placed)):
                 raw = raws.get(at)
                 if raw is not None and source in (*raw.returned, *raw.yielded) and value(source, at).is_sync:
                     givers[at.name] = None
@@ -100,10 +100,29 @@ class Flow:
         named = dict.fromkeys(self.symbols.resolve(maker, at) or "" for maker, at in makers if value(maker, at).is_sync)
         return [*givers] or [name for name in named if self.symbols.variable_bindings(name)]
 
+    def all_sync_sources(self, node: libcst.BaseExpression, scope: Scope) -> list[str]:
+        """Return the same with what gives each of them its session, up to the factory or engine."""
+        found = self.sync_sources(node, scope)
+        for name in found:  # it grows
+            for raw in self.symbols.definitions_of(name):
+                given = _values((*raw.returned, *raw.yielded), raw.scope)
+                found += [one for placed in given for one in self.sync_sources(*placed) if one not in found]
+        return found
+
     def entered_as(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[Placed]:
         """Yield what a ``with`` enters that binds a variable: a session gives itself there."""
         _, bindings = self.symbols.possible_bindings(node.value, scope) if isinstance(node, libcst.Name) else ("", ())
         yield from ((one.context, one.scope) for one in bindings if isinstance(one, Entered))
+
+    def _iterated(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[Placed]:
+        """Yield what a generator of the project yields, for a call of ``next`` and the variable of a loop over it."""
+        _, bindings = self.symbols.possible_bindings(node.value, scope) if isinstance(node, libcst.Name) else ("", ())
+        read = [(one.source, one.scope) for one in bindings if isinstance(one, Derived) and one.path == (None,)]
+        if isinstance(node, libcst.Call) and self.symbols.resolve(node.func, scope) == "builtins.next" and node.args:
+            read.append((node.args[0].value, scope))
+        for made, at in self.behind(*read):
+            for info in self.symbols.functions_behind(made.func, at) if isinstance(made, libcst.Call) else ():
+                yield from _values(self.symbols.raw_functions[info.scope].yielded, info.scope)
 
     def managers(self, node: libcst.BaseExpression, scope: Scope) -> list[tuple[EnteredWith, str]]:
         """Return what makes the context managers of the project behind an expression, with what can enter each."""
@@ -182,7 +201,7 @@ class Flow:
                     yield from _values(self.symbols.raw_functions[info.scope].yielded, info.scope)
             case Received(function=function, position=position):
                 yield from self._passed(function, position)
-                yield from self._injected(function, function.parameters[position][1])
+                yield from self.injected(function, function.parameters[position][1])
 
     def _stored_in(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[Placed]:
         """Yield what is assigned to an attribute, or to the items of a container."""
@@ -240,7 +259,7 @@ class Flow:
             elif passing.call and (given := argument(passing.call, place, param.name.value)) is not None:
                 yield given, passing.scope
 
-    def _injected(self, function: RawFunction, param: libcst.Param) -> Iterator[Placed]:
+    def injected(self, function: RawFunction, param: libcst.Param) -> Iterator[Placed]:
         """Yield what pytest or FastAPI fills a parameter with: what a fixture or dependency returns or yields."""
         symbols = self.symbols
         is_requested = param.name.value in symbols.fixture_parameters(function)

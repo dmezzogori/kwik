@@ -103,7 +103,8 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
      plain task with its own `with session_scope(...)` is split completely. A bound task (`CV040`) and one whose session
      is made in a helper (`CV042`) are left to you;
    - annotations. Many `CV022` ask for one and for no setting: "nothing in the function shows that it is an async one".
-     With `db: Session` in the 1.x code the function is converted, and so is what calls it;
+     With `db: Session` in the 1.x code the function is converted, and so is what calls it, unless a table or a registry
+     has it: such a function goes into `async_roots`, as above;
    - what can be written in another way in 1.x too: a list comprehension in place of a generator expression (`CV034`;
      ruff's `C419` objects to it until step 3), a type annotation where the tool does not know an object (`CV010`), and
      the entries of the family `prepare`.
@@ -134,7 +135,8 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    themselves. The line numbers are those before the conversion: look for the function that the entry names.
 
    Before all of these comes a module of the application with an engine and a `get_db` of its own, which other entries
-   name as the source of a sync session. Once its session is an async one, step 5 converts much of what gets it.
+   name as the source of a sync session. Make its session an async one, and go to step 5 right after it: that converts
+   much of what gets the session, which you would correct by hand here.
 
    A test that fails may have only a `review`, as for a mock (`CV050`) or for an object that it reads after
    `session.expire_all()` (`CV037`). This shows them for the tests:

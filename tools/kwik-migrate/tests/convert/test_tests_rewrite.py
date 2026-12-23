@@ -2607,6 +2607,9 @@ app = FastAPI()
         ("monkeypatch.setattr('app.own.Own', lambda: session)", "Own"),
         ("with patch.object(own, 'Own', lambda: session): ...", "Own"),
         ("own.Own = lambda: session", "Own"),
+        ("with patch('app.own.Own', return_value=session): ...", "Own"),
+        ("with patch.object(own, 'Own', return_value=session): ...", "Own"),
+        ("mocker.patch('app.own.Own', return_value=session)", "Own"),
         # a sync session, what is no session, and what stands for one
         ("app.dependency_overrides[get_db] = lambda: sync_session", None),
         ("app.dependency_overrides[get_db] = lambda: Session(bind=1)", None),
@@ -2614,11 +2617,14 @@ app = FastAPI()
         ("app.dependency_overrides[get_limit] = lambda: 4", None),
         ("monkeypatch.setattr(own, 'Own', lambda: sync_session)", None),
         ("monkeypatch.setattr(own, 'engine', session)", None),
+        ("with patch('app.own.Own', return_value=sync_session): ...", None),
+        ("with patch('app.own.Own', return_value=MagicMock()): ...", None),
+        ("with patch('app.own.get_limit', return_value=session): ...", None),
     ],
 )
 def test_an_async_session_in_the_place_of_a_sync_one(tmp_path: Path, body: str, name: str | None) -> None:
     """Code that stays sync gets it, and awaits nothing: the entry says so where the test gives it."""
-    source = f"{OWN_TEST.lstrip()}def test_a(session, sync_session, monkeypatch):\n    {body}\n"
+    source = f"{OWN_TEST.lstrip()}def test_a(session, sync_session, monkeypatch, mocker):\n    {body}\n"
     found = converted_with(tmp_path, {"src/app/own.py": OWN_DATABASE}, source)
     line = body.splitlines()[-1].strip()
     given = [one for one in found.entries if one.code == "CV055"]
@@ -2628,6 +2634,68 @@ def test_an_async_session_in_the_place_of_a_sync_one(tmp_path: Path, body: str, 
     [own] = [one for one in found.entries if one.code == "CV021" and "`app.own.get_db`" in one.message]
     is_source = name == "get_db"
     assert (own.severity == "edit", "`tests.test_a.test_a` gives" in own.message) == (is_source, is_source)
+
+
+OF_CONTEXT = f"""from kwik.crud import Context, crud_users
+{OWN_DATABASE.partition("def get_limit")[0].lstrip()}
+router = APIRouter()
+def get_context(db=Depends(get_db)):
+    return Context(session=db, user=None)
+@router.get("/users")
+def users(context=Depends(get_context)):
+    return crud_users.get_by_email(email="a", context=context)
+"""
+OF_ROUTE = OF_CONTEXT.replace("context=Depends(get_context)", "db=Depends(get_db)").replace(
+    "context=context", "context=Context(session=db, user=None)"
+)
+OVERRIDE = "app.dependency_overrides[get_db] = lambda: session"
+TITLES = '@router.get("/titles")\ndef titles(db=Depends(get_db)):\n    return db.scalar("1")\n'
+
+
+@pytest.mark.parametrize(
+    ("own", "needing", "is_reported"),
+    [
+        (OF_CONTEXT, "get_context", False),
+        (OF_CONTEXT.replace("def get_context", "async def get_context"), "get_context", False),
+        (OF_ROUTE, "users", False),
+        (OF_CONTEXT.replace("    return Context", "    db.flush()\n    return Context"), "get_context", True),
+        (OF_CONTEXT + TITLES, "get_context", True),
+        (OF_ROUTE + TITLES, "users", True),
+        (OF_ROUTE.replace("    return crud", "    db.scalar('1')\n    return crud"), "users", True),
+        (
+            OF_CONTEXT + "def same(db=Depends(get_db)): return db\n" + TITLES.replace("get_db", "same"),
+            "get_context",
+            True,
+        ),
+    ],
+)
+def test_an_async_session_in_the_place_of_that_of_a_context(
+    tmp_path: Path,
+    own: str,
+    needing: str,
+    is_reported: bool,  # noqa: FBT001
+) -> None:
+    """It is right for a ``Context``, which refuses ``sync_session``: only what else gets it has an entry."""
+    source = f"{OWN_TEST.replace('get_limit, ', '')}def test_a(session):\n    {OVERRIDE}\n".lstrip()
+    found = converted_with(tmp_path, {"src/app/own.py": own}, source)
+    entries = [one for one in found.entries if one.code == "CV055"]
+    assert len(entries) == is_reported
+    assert all("create_async_session_factory" in (one.fix or "") for one in entries)
+    # What gives the session is the one to correct, whether the test has an entry or not.
+    [source_of] = [one for one in found.entries if one.code == "CV021" and "`app.own.get_db`" in one.message]
+    assert (source_of.severity, f"`app.own.{needing}` needs an async one of it" in source_of.message) == ("edit", True)
+    assert not [one for one in found.entries if "`sync_session`" in (one.fix or "")]
+
+
+@pytest.mark.parametrize("body", ["own.Own = lambda: session", "with patch('app.own.Own', return_value=session): ..."])
+def test_an_async_session_in_the_place_of_a_factory_for_a_context(tmp_path: Path, body: str) -> None:
+    """The entry is right, and does not offer ``sync_session``, which the context refuses."""
+    source = f"{OWN_TEST.replace('get_limit, ', '')}def test_a(session):\n    {body}\n".lstrip()
+    [entry] = [
+        one for one in converted_with(tmp_path, {"src/app/own.py": OF_CONTEXT}, source).entries if one.code == "CV055"
+    ]
+    assert "create_async_session_factory" in (entry.fix or "")
+    assert "`sync_session`" not in (entry.fix or "")
 
 
 @pytest.mark.parametrize(
