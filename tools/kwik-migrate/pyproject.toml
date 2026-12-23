@@ -8,6 +8,10 @@ license-files = ["LICENSE"]
 authors = [
     { name = "dmezzogori", email = "dmezzogori@users.noreply.github.com" },
 ]
+classifiers = [
+    # Users run the tool from the repository. PyPI refuses a package with this classifier.
+    "Private :: Do Not Upload",
+]
 requires-python = ">=3.12"
 dependencies = ["libcst>=1.5,<2"]
 

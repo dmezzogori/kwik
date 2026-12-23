@@ -96,7 +96,7 @@ CORRECT_IT = (
 TOO_NEW = "the tool runs on Python {}.{}, which cannot read it: {}, in the line `{}`"
 RUN_LATER = (
     "other files expect the converted version of this one: restore them, and convert the project again on the Python "
-    f"that it is written for, as with `uvx --python 3.{max(14, sys.version_info.minor + 1)} kwik-migrate`"
+    f"that it is written for, as with `UV_PYTHON=3.{max(14, sys.version_info.minor + 1)} kwik-migrate`"
 )
 
 

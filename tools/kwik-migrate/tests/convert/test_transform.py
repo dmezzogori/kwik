@@ -479,7 +479,7 @@ def test_a_file_for_a_later_python(tmp_path: Path) -> None:
     )
     assert entry.fix == (
         "other files expect the converted version of this one: restore them, and convert the project again on the "
-        "Python that it is written for, as with `uvx --python 3.14 kwik-migrate`"
+        "Python that it is written for, as with `UV_PYTHON=3.14 kwik-migrate`"
     )
 
 

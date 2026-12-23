@@ -36,7 +36,7 @@ src/kwik/
 └── settings.py    # Application settings and configuration
 ```
 
-`tools/kwik-migrate` is a package of its own, with its own tests. A change of kwik's public API also needs a change of its table, `tools/kwik-migrate/src/kwik_migrate/data/kwik_2_0.toml`, which `tests/test_api_table.py` checks.
+`tools/kwik-migrate` has its own `pyproject.toml` and its own tests. It is not published: users run it from the repository at kwik's tag. A change of kwik's public API also needs a change of its table, `tools/kwik-migrate/src/kwik_migrate/data/kwik_2_0.toml`, which `tests/test_api_table.py` checks.
 
 ## Common Commands
 
@@ -228,7 +228,7 @@ Kwik releases through GitHub Actions and PyPI trusted publishing: pushing a `vX.
    GitHub marks the pull request as merged. Do not use `gh pr merge`: GitHub cannot sign the rebased commits.
    The `main` ruleset requires changes to come through a pull request. A commit that is in no pull request is rejected on push, even a one-line fix after the merge, so open a pull request for it first.
 
-3. **Tag and push** a signed, annotated tag (earlier releases use this form):
+3. **Tag and push** a signed, annotated tag (earlier releases use this form). When the handbook names the new tag, as in the command for `kwik-migrate`, do it directly after pushing `main`: that publishes the handbook, and the command fails until the tag is there.
    ```bash
    git tag -s vX.Y.Z -m "kwik X.Y.Z"
    git push origin vX.Y.Z

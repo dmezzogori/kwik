@@ -23,8 +23,13 @@ Start from kwik 1.18. An application on an earlier version goes there first: the
 Work on a branch. The tool changes files in place, so commit before each command.
 
 `kwik-migrate` does most of the mechanical work. Its [README][tool] describes each step, option and limit in detail;
-this page tells you what to plan for. The commands below are those of a released version. The README also says how to
-run the tool from a checkout of kwik.
+this page tells you what to plan for. The tool is not on PyPI, so do not install a package of this name from there.
+`uvx` builds it from the repository of kwik, at the tag of 2.0. This alias for bash and zsh gives the command that the
+rest of this page uses:
+
+```bash
+alias kwik-migrate='uvx --from "git+https://github.com/dmezzogori/kwik@v2.0.0#subdirectory=tools/kwik-migrate" kwik-migrate'
+```
 
 ### Before the upgrade, on 1.18 {#prepare}
 
@@ -37,7 +42,7 @@ correction is work by hand.
 first access, and the methods of the models that read them:
 
 ```bash
-uvx kwik-migrate prepare lazy-loads src tests
+kwik-migrate prepare lazy-loads src tests
 ```
 
 Load each of them with its object, in the model or in the queries that need it:
@@ -59,7 +64,7 @@ The list comes from the source alone. The recorder adds the loads that happen wh
 relationships that the list does not have (`LZ011`):
 
 ```bash
-uv add --dev "kwik-migrate[recorder]"
+uv add --dev "kwik-migrate[recorder] @ git+https://github.com/dmezzogori/kwik@v2.0.0#subdirectory=tools/kwik-migrate"
 uv run pytest -p kwik_migrate.recorder --kwik-recorder-identity-map
 uv run kwik-migrate prepare lazy-loads src --recorded ".kwik-migrate/lazy-loads.json*"
 ```
@@ -78,7 +83,7 @@ a loader option or a `refresh` in 2.0.
 and lists the rest:
 
 ```bash
-uvx kwik-migrate prepare query src tests --diff-out query.diff > query.txt
+kwik-migrate prepare query src tests --diff-out query.diff > query.txt
 ```
 
 ```python
@@ -96,7 +101,7 @@ queries and not in the model.
 **A look ahead.** The conversion can be tried without changing a file, as often as you like:
 
 ```bash
-uvx kwik-migrate convert . --dry-run --diff-out dry.diff > dry.txt
+kwik-migrate convert . --dry-run --diff-out dry.diff > dry.txt
 ```
 
 Its report shows what is worth correcting on 1.18. The most useful correction is an annotation: with `db: Session` on a
@@ -109,11 +114,11 @@ hand.
    [`AsyncRunner`](#tasks) in it. Then **convert**, and commit the report and the diff with the code:
 
     ```bash
-    uvx kwik-migrate convert . --diff-out convert.diff > convert.txt
+    kwik-migrate convert . --diff-out convert.diff > convert.txt
     ```
 
-2. **Raise the dependency** to kwik 2.0, remove `kwik-migrate[recorder]` from the development dependencies, run your
-   import sorter and formatter, and set the two [asyncio settings](#settings-of-the-tests) of pytest.
+2. **Raise the dependency** to kwik 2.0, remove the recorder with `uv remove --dev kwik-migrate`, run your import sorter
+   and formatter, and set the two [asyncio settings](#settings-of-the-tests) of pytest.
 3. **Go through the list** in `convert.txt`, first what is an `edit`. Begin with the functions that others call.
 4. **Convert again**, into other files (`second.txt`, `second.diff`): the second report does not repeat everything that
    the first one asks you to look at. The second run finds the calls of the functions that you made `async def` by hand.

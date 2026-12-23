@@ -4,16 +4,19 @@ Helps applications move from kwik 1.x (synchronous SQLAlchemy) to kwik 2.0 (asyn
 
 The tool has no dependency on kwik and runs against a kwik 1.x project.
 
-From a checkout of the kwik repository:
+It is not on PyPI, so do not install a package of this name from there. `uvx` builds it from the kwik repository, at the
+tag of kwik 2.0. This alias for bash and zsh gives the command that the text below uses:
+
+```bash
+alias kwik-migrate='uvx --from "git+https://github.com/dmezzogori/kwik@v2.0.0#subdirectory=tools/kwik-migrate" kwik-migrate'
+kwik-migrate --help
+```
+
+With a checkout of the repository, as for work on the tool itself, the command is this one, with the path of the
+checkout before `tools`:
 
 ```bash
 uv run --project tools/kwik-migrate kwik-migrate --help
-```
-
-Released versions run without a checkout:
-
-```bash
-uvx kwik-migrate --help
 ```
 
 ## Commands
@@ -34,11 +37,7 @@ from it.
 The tool changes what it can prove right and lists the rest. Whatever you correct in the 1.x code, before the
 conversion, it converts together with everything that depends on it; after the conversion that is work by hand. So most
 of the time goes into steps 1 and 2, which leave the application on kwik 1.x with its tests passing. Work on a branch,
-in the directory of the application. With a checkout of the kwik repository beside it, `uvx kwik-migrate` is:
-
-```bash
-uv run --project ../kwik/tools/kwik-migrate kwik-migrate
-```
+in the directory of the application, with the alias from above.
 
 1. **Prepare.** The first command lists the relationships that load when they are read, which an async session cannot
    do: load them with the object, as with `lazy="selectin"`. It lists the deferred columns too, as a `review`: one that
@@ -59,8 +58,8 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    their place.
 
    ```bash
-   uvx kwik-migrate prepare lazy-loads src tests
-   uvx kwik-migrate prepare query src tests --diff-out query.diff > query.txt
+   kwik-migrate prepare lazy-loads src tests
+   kwik-migrate prepare query src tests --diff-out query.diff > query.txt
    ```
 
    `LZ001` names a relationship without a fix, since the loading that suits it depends on the code that reads it;
@@ -71,7 +70,7 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
 2. **Look at the conversion without making it,** and repeat this while the 1.x code can still take a correction.
 
    ```bash
-   uvx kwik-migrate convert . --dry-run --diff-out dry.diff > dry.txt
+   kwik-migrate convert . --dry-run --diff-out dry.diff > dry.txt
    ```
 
    In this order, because each can change what comes after it:
@@ -114,7 +113,7 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
 3. **Convert,** and commit the report and the diff with the code.
 
    ```bash
-   uvx kwik-migrate convert . --diff-out convert.diff > convert.txt
+   kwik-migrate convert . --diff-out convert.diff > convert.txt
    ```
 
    Raise the kwik dependency to 2.0, run the import sorter and the formatter of the project (the tool does not sort the
@@ -176,7 +175,7 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
 5. **Convert again,** into other files, since the first report is still needed.
 
    ```bash
-   uvx kwik-migrate convert . --diff-out second.diff > second.txt
+   kwik-migrate convert . --diff-out second.diff > second.txt
    ```
 
    This changes only what is still written for 1.x: code that was merged meanwhile, and what waited for a correction,
@@ -269,7 +268,7 @@ read them.
 Install the recorder extra in the application's development dependencies. It needs SQLAlchemy 2.1:
 
 ```bash
-uv add --dev "kwik-migrate[recorder]"
+uv add --dev "kwik-migrate[recorder] @ git+https://github.com/dmezzogori/kwik@v2.0.0#subdirectory=tools/kwik-migrate"
 ```
 
 Run the application's tests with the plugin loaded, then merge the records:
@@ -290,14 +289,6 @@ Options of the plugin:
 
 Records hold absolute call sites; the merge renders them relative to `--root`, so they line up with the static
 entries even when pytest's root directory is another one.
-
-If the application sets a dependency cooldown with `exclude-newer`, exempt the package so a fresh release can be
-installed, in the application's `pyproject.toml`:
-
-```toml
-[tool.uv]
-exclude-newer-package = { kwik-migrate = false }
-```
 
 ## `prepare query`
 
@@ -353,7 +344,7 @@ A file that cannot be parsed or rewritten has a `PARSE` entry and stays as it is
 expect its functions to be converted too. The last lines on standard error name these files, and `not_converted` counts
 them: correct them, restore the others, and convert the project again, or leave them out with `exclude`. In a file that
 is written for a later Python than the one that the tool runs on, there is nothing to correct: its entry says so. Run the
-tool on the Python of the project then, as with `uvx --python 3.14 kwik-migrate convert .`.
+tool on the Python of the project then, as with `UV_PYTHON=3.14 kwik-migrate convert .`.
 
 When a part of the report fails, which is an error of the tool, the conversion goes on without its entries. The report
 is not complete then, however short it is: a `REPORT` entry names the codes that it lacks, `failed_reports` is not 0,

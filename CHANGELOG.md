@@ -38,7 +38,7 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 - **Warnings at start**: dependency overrides in production, which slow down every request; a database whose time zone is not UTC.
 - **Types**: kwik ships `py.typed`, so mypy finds a missing `await` on a call of kwik.
 - **Testing**: `KwikClient` with `sibling` and `after_request`, `is_refresh`, and the fixtures `concurrent_client` (requests at the same time, with real commits, on a copy of the database), `sibling_session`, `task_runner` (tasks of `AsyncRunner` on the test's connection), `sync_session`, `sync_engine` and `kwik_schema`, and `bind_app_sessions`. A coroutine that is never awaited fails the test, and so do asyncio tasks that a test leaves running.
-- **`kwik-migrate`**, a tool that prepares a 1.18 application for the move and converts it. It is a package of its own, in [`tools/kwik-migrate`](tools/kwik-migrate/README.md).
+- **`kwik-migrate`**, a tool that prepares a 1.18 application for the move and converts it. It is in [`tools/kwik-migrate`](tools/kwik-migrate/README.md) of the repository and not on PyPI: `uvx` runs it from there, with the [command in the guide](https://davide.mezzogori.com/kwik/migration-2.0/#order).
 
 ### Changed
 
