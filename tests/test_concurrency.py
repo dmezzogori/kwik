@@ -23,6 +23,8 @@ OFFSET = 3
 CONTEXT_VALUE = "from the caller"
 ERROR_MESSAGE = "blocking call failed"
 WAIT_SECONDS = 5.0
+# How long a caller that is released at once may take on a busy machine: less than the thread, which waits longer.
+RELEASE_LIMIT = WAIT_SECONDS / 2
 LIMITER_SENTINEL = "limiter sentinel"
 
 caller_value: contextvars.ContextVar[str] = contextvars.ContextVar("caller_value", default="unset")
@@ -137,16 +139,19 @@ async def test_native_cancellation_releases_the_caller_at_once() -> None:
     loop = asyncio.get_running_loop()
     release = threading.Event()
     finished = threading.Event()
+    time_is_up: list[float] = []
 
     def waiting() -> None:
         # The time is up once the thread has started.
-        loop.call_soon_threadsafe(timeout.reschedule, loop.time())
+        time_is_up.append(loop.time())
+        loop.call_soon_threadsafe(timeout.reschedule, time_is_up[0])
         release.wait(WAIT_SECONDS)
         finished.set()
 
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(None) as timeout:
             await run_blocking(waiting)
+    assert loop.time() - time_is_up[0] < RELEASE_LIMIT
     assert not finished.is_set()
     release.set()
     assert await run_blocking(finished.wait, WAIT_SECONDS)
@@ -165,9 +170,11 @@ async def test_native_task_cancel_releases_the_caller_at_once() -> None:
 
     task = asyncio.ensure_future(run_blocking(waiting))
     assert await run_blocking(started.wait, WAIT_SECONDS)
+    cancelled_at = time.monotonic()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    assert time.monotonic() - cancelled_at < RELEASE_LIMIT
     assert not finished.is_set()
     release.set()
     assert await run_blocking(finished.wait, WAIT_SECONDS)
