@@ -9,7 +9,7 @@ everything else in a function.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial, reduce
 from typing import TYPE_CHECKING
 
@@ -136,6 +136,21 @@ ON_CONNECTIONS = READ_AT_ONCE["AsyncConnection"] | {names.OPTIONS, "connect", "b
 
 MAX_DEPTH = 3
 """How many functions and constants are followed from one to the other."""
+
+
+@dataclass(frozen=True)
+class NewObject:
+    """
+    An object of a class that ``maker`` has just made and flushed, and that ``function`` gets as a ``parameter``.
+
+    ``name`` is what the object is called in ``maker``, empty when it has no name there.
+    """
+
+    function: str
+    parameter: str
+    maker: str
+    name: str
+    cls: str | None
 
 
 class CallReader(ABC):
@@ -396,13 +411,21 @@ class CallReader(ABC):
             if one.stage == "made" and not one.via and not one.on_access
         }
         tests = self._symbols.test_modules
-        for function in self._symbols.definitions_behind(node.func, self._scope) if made and self._notes_given else ():
+        for function in self._run_by(node) if made and self._notes_given else ():
             for arg, one in made.items() if function.scope.module in tests or not self._is_test else ():
                 if (parameter := parameter_given(function, node, arg, self._scope, self._symbols)) is not None:
                     # What is reported here is loaded by what the entry asks for.
                     held = one.held.union(name for keys, name in self.state.noted if one.key in keys)
-                    key = (function.name, parameter, self._reader.maker or self._scope.name)
-                    self._reader.given_new.setdefault(key, replace(one, held=held))
+                    maker, name = self._reader.maker or (self._scope.name, dotted(arg))  # type: ignore[arg-type]
+                    given_on = NewObject(function.name, parameter, maker, name, one.cls)
+                    self._reader.note_new(given_on, replace(one, held=held))
+
+    def _run_by(self, node: libcst.Call) -> Iterator[RawFunction]:
+        """Yield the functions that a call may run, or the constructor."""
+        symbols = self._symbols
+        yield from symbols.definitions_behind(node.func, self._scope)
+        for cls in symbols.classes_named(node.func, self._scope):
+            yield from symbols.definitions_of(symbols.find_method(cls, "__init__") or "")
 
     def _given_back(self, node: libcst.Call, given: dict[libcst.CSTNode, Values], *, has_own: bool = True) -> Values:
         """

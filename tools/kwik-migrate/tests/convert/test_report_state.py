@@ -1659,6 +1659,9 @@ WHOLE = "Out.model_validate(book)"
         # Each time that somebody has to load it, and not again for what is loaded with that.
         f"{BOOK}session.expire(book)\nmade({WHOLE})  # CV037\nreturn {WHOLE}, book.title",
         f"{BOOK}session.expire(book)\nmade({WHOLE})  # CV037\nsession.expire(book)\nreturn book.title  # CV037",
+        # To load it as a whole leaves out the relationships that load lazily.
+        f"{BOOK}session.expire(book)\nmade({WHOLE})  # CV037\nmade(book.labels)\nreturn book.shelf  # CV037",
+        f"{BOOK}session.expire(book)\nmade({WHOLE})  # CV037\nsession.refresh(book, ['shelf'])\nreturn book.shelf",
         f"{BOOK}session.expire(book)\nmade(book.title)  # CV037\nreturn {WHOLE}  # CV037",
         f"{BOOK}session.expire(book)\nsession.refresh(book)\nreturn {WHOLE}",
         f"{BOOK}session.expire(book)\nbook = session.get(Book, 1)\nreturn {WHOLE}",
@@ -1851,6 +1854,21 @@ NEW = "new = {}\n    session.add(new)\n    session.flush()\n    fill(new, sessio
         ("again(book, 1)", "def again(book: Book, n):\n    made(book.labels)  # CV045\n    again(book, n + 1)"),
         ("Shop(session).fill(book)", f"{SHOP}    def fill(self, book: Book):\n        return book.labels  # CV045"),
         ("Shop.fill(Shop(session), book)", f"{SHOP}    def fill(self, book):\n        return book.labels  # CV045"),
+        ("Shop(book)", "class Shop:\n    def __init__(self, book):\n        self.size = len(book.labels)  # CV045"),
+        (
+            "Shop.Till(book)",
+            "class Shop:\n    class Till:\n        def __init__(self, book):\n            book.labels  # CV045",
+        ),
+        # Another object that the same function makes.
+        (NEW.format("Book(labels=[])") + "\n    " + NEW.format("Book()"), f"{FILL}book.labels  # CV045"),
+        (NEW.format("Book()") + "\n    " + NEW.format("Book(labels=[])"), f"{FILL}book.labels  # CV045"),
+        (NEW.format("Book(**given)") + "\n    " + NEW.format("Book()"), f"{FILL}book.labels  # CV045"),
+        (NEW.format("Shelf()") + "\n    " + NEW.format("Book()"), f"{FILL}book.labels  # CV045"),
+        (NEW.format("Book(labels=[])") + "\n    " + NEW.format("Book(labels=given)"), f"{FILL}book.labels"),
+        (
+            "start(book, session)\n    start(given, session)",
+            f"def start(one, s: Session):\n    fill(one, s)\n{FILL}book.labels  # CV045",
+        ),
         # In one place it lacks it, and in another one it has it.
         ("fill(session.get(Book, 1), session)\n    fill(book, session)", f"{FILL}book.labels  # CV045"),
         # Loaded in the meantime, by the one that gives it or the one that gets it, or given before.
@@ -1877,7 +1895,29 @@ def test_an_object_that_is_new_to_the_session_and_given_on(tmp_path: Path, gives
         is_told = "gives it an object that it has just made" in entry.message
         assert (entry.severity, "`app.m.add` gives" in entry.message) == ("review" if is_told else "edit", is_told)
         assert is_told != ("# CV045" in gives)
-        assert not is_told or "or give the new object a value there, as `Book(labels=...)`" in (entry.fix or "")
+        name = "new" if "new = " in gives else "book"
+        assert not is_told or entry.fix == (
+            f'in `app.m.add`, after the flush, load it by its name: `await session.refresh({name}, ["labels"])`, '
+            "or give the new object a value there, as `Book(labels=...)`"
+        )
+
+
+@pytest.mark.parametrize(
+    ("name", "read", "load"),
+    [
+        ("book", "book.labels", '(book, ["labels"])'),
+        ("one", "book.shelf.name", '(one, ["shelf"])'),
+        ("one", "[item.labels for item in [book]]", '(..., ["labels"])'),
+    ],
+)
+def test_who_loads_what_a_new_object_lacks(tmp_path: Path, name: str, read: str, load: str) -> None:
+    """The function that made it may be the only one with a session, and has names of its own."""
+    source = (
+        f"def add(s: Session):\n    {name} = Book(shelf_id=1)\n    s.add({name})\n    s.flush()\n    fill({name})\n"
+        f"def fill(book):\n    made({read})  # CV045\n{GET}def route(s: Session):\n    add(s)\n"
+    )
+    [entry] = check(tmp_path, f"{OBJECTS}{source}", models=MODELS, crud=CRUD)
+    assert f"in `app.m.add`, after the flush, load it by its name: `await s.refresh{load}`, or" in (entry.fix or "")
 
 
 def test_an_object_that_a_test_has_made_and_given_on(tmp_path: Path) -> None:
@@ -2400,7 +2440,9 @@ def test_what_is_said_of_a_deferred_column(tmp_path: Path) -> None:
         "`session.get(given, 1).body` may read a deferred column that is not loaded: some model has one of that name, "
         f"and the class of the object from line {line + 1} is not known"
     )
-    assert new.fix == 'load it before, by its name: `await session.refresh(page, ["body"])`'
+    assert new.fix == (
+        'in `app.m.route`, after the flush, load it by its name: `await session.refresh(page, ["body"])`'
+    )
 
 
 MEMBER = (

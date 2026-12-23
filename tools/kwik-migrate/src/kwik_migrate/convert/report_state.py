@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.calls import ValueReference
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.loaded import Entity
+    from kwik_migrate.convert.loading import NewObject
     from kwik_migrate.convert.manifest import SessionMethod, Symbol
     from kwik_migrate.convert.objects import Found
     from kwik_migrate.convert.scopes import Scope
@@ -138,6 +139,7 @@ LOAD_WITH = "load it with the object: {}"
 UNDER = "`.{}` on the option that loads `{}`, repeated if that one goes on,"
 IN_OPTIONS = "the options of the statement or of `get`"
 LOAD_BEFORE = "load it before, by its name: `{}`"
+LOAD_THERE = "in `{}`, after the flush, load it by its name: `await {}`"
 GIVE_VALUE = "or give the new object a value there, as `{}({}=...)`"
 SESSION = "session"
 WITH_FIXTURE = f", with the fixture `{SESSION}`"
@@ -480,9 +482,9 @@ class _Rules:
         where another function of the project makes or flushes it and gives it back. The CRUD classes of kwik apply
         ``select_options``; the methods of the project are read for what they load, with the functions that make their
         statements. To assign a collection reads the old one, and ``lazy="write_only"`` never loads. A deferred column
-        is read like a relationship. A function that gets an object from the one that has just made and flushed it, also
-        through others, has a ``CV045`` that is a review: no query has loaded anything with that object, whatever its
-        mapping says, but others may give the function one that a query gave.
+        is read like a relationship. A function or constructor that gets an object from the one that has just made and
+        flushed it, also through others, has a ``CV045`` that is a review: no query has loaded anything with that
+        object, whatever its mapping says, but others may give the function one that a query gave.
 
         The relationships of the models of kwik that are ``lazy="raise"`` in 2.0 count on any object whose class is
         certain, with a sync session too; ``User.permissions`` reads two of them. Kwik loads none with the user of a
@@ -543,10 +545,10 @@ class _Rules:
                 if read.node not in unloaded:
                     unloaded |= {read.node} if isinstance(read, LazyRead) else set()
                     yield from self._of_read(info, read, held, is_test=is_test, is_async=is_async)
-        for info, maker, read in reader.read_new():
+        for info, given, read in reader.read_new():
             if read.node not in unloaded and not is_inside(info.name, self._analysis.excluded):
                 unloaded.add(read.node)
-                yield self._new_entry(info, maker, read, is_async=self._sessions.runs_in_loop(info.name))
+                yield self._new_entry(info, given, read)
 
     def _of_read(
         self, info: FunctionInfo, read: Found, held: HeldReads, *, is_test: bool, is_async: bool
@@ -615,13 +617,24 @@ class _Rules:
         code = "CV045" if read.doubt is None else "CV038"
         return self._entry(code, module, self._line(module, read.node.attr), message, fix)
 
-    def _new_entry(self, info: FunctionInfo, maker: str, read: LazyRead, *, is_async: bool) -> Entry:
-        """Return the entry for what a function reads of an object that ``maker`` has just made, and gives it."""
+    def _new_entry(self, info: FunctionInfo, given: NewObject, read: LazyRead) -> Entry:
+        """
+        Return the entry for what a function reads of an object that another one has just made, and gives it.
+
+        What to do is for the one that made it: that has the session, and may have another name for the object.
+        """
         reads = READS.format(self._shown(info.module, read.node), read.relationship)
-        message = OF_NEW.format(reads, HOW_LOADED.get(read.lazy, LAZY), maker)
-        fix = self._load(info, read, is_async=is_async)
+        message = OF_NEW.format(reads, HOW_LOADED.get(read.lazy, LAZY), given.maker)
+        cls, attribute = read.relationship.split(".")
+        if read.is_far:
+            fix = self._load(info, read, is_async=self._sessions.runs_in_loop(info.name))
+        else:
+            name, *rest = dotted(read.node.value).split(".")
+            holder = ".".join((given.name, *rest)) if given.name and name == given.parameter else "..."
+            session = self._one_session(self._symbols.functions[given.maker], set())
+            fix = LOAD_THERE.format(given.maker, REFRESH.format(session, holder, attribute))
         if read.lazy != DEFERRED:  # the database may make its value
-            fix = f"{fix}, {GIVE_VALUE.format(*read.relationship.split('.'))}"
+            fix = f"{fix}, {GIVE_VALUE.format(cls, attribute)}"
         found = self._entry("CV045", info.module, self._line(info.module, read.node.attr), message, fix)
         return replace(found, severity="review")
 

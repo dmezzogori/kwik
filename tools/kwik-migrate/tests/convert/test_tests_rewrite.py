@@ -3000,6 +3000,26 @@ def test_many_tests_with_one_long_fixture(tmp_path: Path) -> None:
     assert [entry.code for entry in found.entries] == ["CV053"] * MANY
 
 
+LEVELS = 17
+"""How many functions give two of what the one below gives: more than ten seconds when each call is read on its own."""
+
+
+def test_many_functions_that_give_pairs(tmp_path: Path) -> None:
+    """What a function gives is read once, and not for each call of it that leads there."""
+    given = "".join(
+        f"def pair_{n}(session):\n    return pair_{n - 1}(session), pair_{n - 1}(session)\n" for n in range(1, LEVELS)
+    )
+    source = (
+        "from app.crud import crud_books\nfrom app.models import Book\nfrom sqlalchemy.orm import Session\n"
+        "def pair_0(session: Session):\n    one = Book(title='a')\n    session.add(one)\n    session.flush()\n"
+        f"    return one, 1\n{given}def test_a(session):\n    both = pair_{LEVELS - 1}(session)\n"
+        "    session.expire_all()\n    assert both\n"
+    )
+    start = time.process_time()
+    converted(tmp_path, test_a=source)
+    assert time.process_time() - start < SECONDS
+
+
 @pytest.mark.parametrize(
     ("setup", "needs", "read", "is_reported"),
     [

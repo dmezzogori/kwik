@@ -29,6 +29,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import Thing
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.inference import argument, is_none
+from kwik_migrate.convert.loaded import MAX_NESTING
 from kwik_migrate.convert.models import DYNAMIC, models_of
 from kwik_migrate.convert.patches import code_of
 from kwik_migrate.convert.scopes import Assigned, Derived, Received
@@ -88,6 +89,15 @@ class Held:
     model: str | None = None
     items: tuple[Held | None, ...] = ()
 
+    @cached_property
+    def depth(self) -> int | None:
+        """How many tuples are inside each other, None when nothing in them is known, or they are too many."""
+        if not self.items:
+            return None if self.model is None else 0
+        known = [one.depth for one in self.items if one is not None and one.depth is not None]
+        inside = max(known, default=MAX_NESTING)
+        return inside + 1 if inside < MAX_NESTING else None
+
 
 class HeldReads:
     """Finds these reads in the tests of a converted project."""
@@ -103,6 +113,8 @@ class HeldReads:
         """The names that are followed to their values: one that leads to itself says nothing."""
         self._last_requests: dict[Scope, Place | None] = {}
         """The answers of ``_last_before_yield``, which many tests ask of the same fixture."""
+        self._together: dict[tuple[Scope, ...], Held | None] = {}
+        """The answers of ``_given_together``, by the functions that a call runs."""
         self._made: dict[tuple[libcst.BaseExpression, Scope, tuple[int | None, ...]], Made | None] = {}
         """The answers of ``made_at``."""
 
@@ -310,13 +322,13 @@ class HeldReads:
         symbols, name = self._symbols, self._graph.calls.get(call, "")
         functions = symbols.definitions_of(name) or symbols.definitions_behind(call.func, scope)
         values = [(value, raw.scope) for raw in functions for value in raw.returned]
-        key = (code_of(call.func), scope)
-        if not values or key in self._reading or not all(isinstance(value, libcst.Tuple) for value, _ in values):
+        if not values or not all(isinstance(value, libcst.Tuple) for value, _ in values):
             return None
-        self._reading.add(key)
-        found = _same([self.held(*one) for one in values])
-        self._reading.discard(key)
-        return found
+        key = tuple(raw.scope for raw in functions)
+        if key not in self._together:
+            self._together[key] = None  # one that gives on what it gives itself says nothing
+            self._together[key] = _same([self.held(*one) for one in values])
+        return self._together[key]
 
     def made_at(self, value: libcst.BaseExpression, scope: Scope, path: tuple[int | None, ...] = ()) -> Made | None:
         """

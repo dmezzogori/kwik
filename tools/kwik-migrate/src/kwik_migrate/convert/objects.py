@@ -50,7 +50,7 @@ from kwik_migrate.convert.loaded import (
     started,
     united,
 )
-from kwik_migrate.convert.loading import KEY, MAX_DEPTH, WITHOUT_LOADING, CallReader, dotted
+from kwik_migrate.convert.loading import KEY, MAX_DEPTH, WITHOUT_LOADING, CallReader, NewObject, dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE, UNMAPPED, models_of
 from kwik_migrate.convert.names import CONTEXT
 from kwik_migrate.convert.scopes import Assigned, Derived, Received, bound_names, parameters_of
@@ -167,10 +167,10 @@ class ObjectReader:
         self._loads: dict[tuple[str, int], set[str]] = {}
         self._gives_back: dict[tuple[object, ...], GivenBack] = {}
         self._constants: dict[tuple[str, int], Values] = {}
-        self.given_new: dict[tuple[str, str, str], Entity] = {}
-        """The objects that a function gets just after they are made: by its name, its parameter, and who made it."""
-        self.maker = ""
-        """What made such an object that the function which is read gets."""
+        self.given_new: dict[NewObject, Entity] = {}
+        """The objects that functions get just after they are made."""
+        self.maker: tuple[str, str] | None = None
+        """What made such an object that the function which is read gets, and the name that it has there."""
 
     def read(self, info: FunctionInfo, given: Mapping[str, Entity] | None = None) -> list[Found]:
         """
@@ -182,22 +182,26 @@ class ObjectReader:
         walker.run_function(info.node, given or {})
         return [*walker.found.values(), *walker.left_expired()]
 
-    def read_new(self) -> Iterator[tuple[FunctionInfo, str, LazyRead]]:
+    def note_new(self, given: NewObject, one: Entity) -> None:
+        """Note what a function gets just after it is made; of several objects, what one lacks counts."""
+        known = self.given_new.setdefault(given, one)
+        self.given_new[given] = replace(known, held=known.held & one.held, loads=known.loads & one.loads)
+
+    def read_new(self) -> Iterator[tuple[FunctionInfo, NewObject, LazyRead]]:
         """
-        Yield what functions read of objects that are just made, each with the function that made the object.
+        Yield what functions read of objects that are just made, each with the object.
 
         It is asked once all functions are read; one that gives such an object on adds to them.
         """
-        done: set[tuple[str, str, str]] = set()
-        while left := [key for key in self.given_new if key not in done]:
-            for key in left:
-                function, parameter, self.maker = key
-                info = self.symbols.functions[function]
-                for read in self.read(info, {parameter: self.given_new[key]}):
+        done: dict[NewObject, Entity] = {}
+        while left := {given: one for given, one in self.given_new.items() if done.get(given) != one}:
+            done |= left
+            for given, one in left.items():
+                info, self.maker = self.symbols.functions[given.function], (given.maker, given.name)
+                for read in self.read(info, {given.parameter: one}):
                     if isinstance(read, LazyRead) and read.doubt is None:
-                        yield info, self.maker, read
-            done.update(left)
-        self.maker = ""
+                        yield info, given, read
+        self.maker = None
 
     def is_related(self, one: str, other: str) -> bool:
         """Tell whether an object may be of both classes."""
@@ -793,7 +797,9 @@ class _Walker(CallReader):
         attribute, state, name = node.attr.value, self.state, dotted(node.value)
         keys = frozenset(one.key for one in objects) or frozenset({name})
         left = [one for one in objects if (frozenset({one.key}), attribute) not in state.noted]
-        if (objects and not left) or not state.noted.isdisjoint({(keys, attribute), (keys, ALL)}):
+        if (objects and not left) or (keys, attribute) in state.noted:
+            return
+        if (keys, ALL) in state.noted and not self._is_left_out(name, left, attribute):
             return
         found: LazyRead | StaleRead | None
         if (cause := self._stale(node, name, left)) is not None:
@@ -804,6 +810,11 @@ class _Walker(CallReader):
         if found is not None:
             self.found[node] = found
             state.noted |= {(keys, attribute)}
+
+    def _is_left_out(self, name: str, objects: Sequence[Entity], attribute: str) -> bool:
+        """Tell whether an attribute is lazy or deferred, which a refresh of the whole object leaves out."""
+        classes = {one.cls for one in objects} or self._classes_under(name)
+        return any(cls is not None and self._models.lazy(cls, attribute) is not None for cls in classes)
 
     def _read_all(self, node: libcst.Call, given: dict[libcst.CSTNode, Values]) -> None:
         """Note, once for an object, that a call reads all of its attributes when an expiration has removed them."""
@@ -908,10 +919,12 @@ def _without_expiration(key: Key, one: Entity) -> Entity:
 
 def _objects_of(held: Held, one: Entity) -> Values:
     """Return an object that a fixture gives, like ``one``, or a tuple of some: nothing for one without a class."""
+    if held.depth is None:
+        return NOTHING
     if held.items:
         parts = [(item, replace(one, place=f"{one.place}[{index}]")) for index, item in enumerate(held.items)]
         return fixed(tuple(NOTHING if item is None else _objects_of(item, part) for item, part in parts))
-    return NOTHING if held.model is None else frozenset({replace(one, cls=held.model)})
+    return frozenset({replace(one, cls=held.model)})
 
 
 def _last(name: str | None) -> str:
