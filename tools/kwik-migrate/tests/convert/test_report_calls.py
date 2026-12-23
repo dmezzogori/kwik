@@ -2801,3 +2801,16 @@ def test_a_property_that_gives_a_coroutine_its_session(tmp_path: Path) -> None:
     [entry] = entries_of(tmp_path, source)
     assert (entry.code, line_of(entry)) == ("CV010", "return add(self.session)")
     assert source_analysis(tmp_path / "again", source).entries == ()
+
+
+def test_a_property_that_gives_a_coroutine_a_session_of_its_own(tmp_path: Path) -> None:
+    """The same goes for a sync session, also when the coroutine only gives it to another one."""
+    source = (
+        "from sqlalchemy.ext.asyncio import AsyncSession\n"
+        "async def add(s: AsyncSession):\n    return await s.scalar(1)\n"
+        "async def go(s: AsyncSession):\n    return await add(s)\n"
+        "class Shelf:\n    @property\n    def size(self):\n        return go(create_session(create_engine(1)))\n"
+    )
+    [entry] = entries_of(tmp_path, source)
+    assert (entry.code, line_of(entry)) == ("CV010", "return go(create_session(create_engine(1)))")
+    assert source_analysis(tmp_path / "again", source).entries == ()

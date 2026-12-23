@@ -278,13 +278,36 @@ class OutOfSight:
                 case [Derived(source=source, scope=at, path=(None,))]:
                     is_view = isinstance(source, libcst.Call) and isinstance(source.func, libcst.Attribute)
                     holder = source.func.value if is_view and source.func.attr.value == "values" else source
-                    return self._facts.references.tables.classes_in(holder, at)
+                    return self._classes_in(holder, at)
         holder = table_of(node)
-        found = None if holder is None else self._facts.references.tables.classes_in(holder, scope)
+        found = None if holder is None else self._classes_in(holder, scope)
         # ``table.get(key, Plain())`` may give an object of one more class.
         others = self._reader.read(node.args[1].value, scope) if isinstance(node, libcst.Call) and node.args[1:] else []
         is_known = found is not None and all(thing.kind == "instance" for thing in others)
         return found | {thing.name for thing in others} if found is not None and is_known else None
+
+    def _classes_in(
+        self, holder: libcst.BaseExpression, scope: Scope, seen: frozenset[object] = frozenset()
+    ) -> set[str] | None:
+        """Return the classes of all objects in a table, also in one that all callers of a function give it."""
+        bindings = self._symbols.possible_bindings(holder.value, scope)[1] if isinstance(holder, libcst.Name) else ()
+        match bindings:
+            case [Received(function=function, position=position)]:
+                kind, param = function.parameters[position]
+                passed = self._facts.graph.callers.get(function, ())
+                given = [
+                    (arg.value, passing.scope)
+                    for passing in passed
+                    if passing.call is not None
+                    for arg in _filling(function, kind, param.name.value, passing.call)
+                    if not arg.star
+                ]
+                is_known = len(given) == len(passed) and function.name not in self._facts.open
+                if not is_known or kind.startswith("var_") or (function, position) in seen:
+                    return None
+                found = [self._classes_in(*one, seen | {(function, position)}) for one in given]
+                return None if None in found else set[str]().union(*filter(None, found))
+        return self._facts.references.tables.classes_in(holder, scope)
 
     def _calls_with(self, reference: ValueReference) -> Iterator[Site[libcst.Call]]:
         """
@@ -322,11 +345,14 @@ class OutOfSight:
         that is known to be of its class.
         """
         references, info = self._facts.references, self._symbols.functions[function]
+        tables = references.tables
         found: list[Site[libcst.Call]] = []
         for reference in self._references.get(function, ()):
-            found += references.tables.calls_of(reference.node)
-            for receiver, parameter in references.receiving(reference):
+            found += tables.calls_of(reference.node)
+            for receiver, parameter in (*references.receiving(reference), *self._given_later.get(reference.node, ())):
                 found += [self._sites[call] for call in calls_of(receiver, parameter) if call in self._sites]
+                for place in self._facts.registries.find(receiver, parameter):
+                    found += [site for name in tables.put_in(place.node) for site in tables.calls_of(name)]
         found += self._calls_from_registry(function)
         yield from (site for site in found if site.node in among)
         for site in self._by_method.get(info.node.name.value, ()) if info.class_name is not None else ():
@@ -362,6 +388,19 @@ class OutOfSight:
     @cached_property
     def _sites(self) -> dict[libcst.CSTNode, Site[libcst.Call]]:
         return {site.node: site for site in self._code.calls if not site.is_quoted}
+
+    @cached_property
+    def _given_later(self) -> dict[libcst.CSTNode, list[tuple[RawFunction, str]]]:
+        """The parameters that get what a call gives with a function, as in ``pool.submit(call, load, session)``."""
+        found: dict[libcst.CSTNode, list[tuple[RawFunction, str]]] = {}
+        for given in self._facts.uses.handed:
+            for function in self._symbols.definitions_of(given.edge.callee, rebound=True):
+                is_bound = function.scope.owner is not None and isinstance(given.site.node.func, libcst.Attribute)
+                for arg in given.site.node.args:
+                    parameter = parameter_of(function, given.site.node, arg.value, is_bound=is_bound)
+                    if parameter is not None:
+                        found.setdefault(arg.value, []).append((function, parameter))
+        return found
 
     @cached_property
     def _references(self) -> dict[str, list[ValueReference]]:

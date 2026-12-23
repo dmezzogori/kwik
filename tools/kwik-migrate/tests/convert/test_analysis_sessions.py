@@ -329,6 +329,12 @@ BY_KIND = (
 )
 FLUSH = "def flush(s: Session):\n    s.flush()\n"
 IN_MAIN = IN_SCRIPT.replace("def script()", "if __name__ == '__main__'")
+JOBS_OF = (
+    "class Job:\n    async def run(self, s: Session):\n        s.scalar(1)\n"
+    "class Other:\n    async def run(self, s): ...\n"
+)
+CALLS = "def go(step, *args, **kw):\n    return asyncio.run(step(*args, **kw))\n"
+KEEPS = "JOBS = {}\ndef keep(fn, name='a'):\n    JOBS[name] = fn\n    return fn\n"
 UNTYPED = [
     (GO, "asyncio.run(go(s))", "go(s)", "sync"),
     (GO, "anyio.run(go, s)", "go", "sync"),
@@ -376,6 +382,26 @@ UNTYPED = [
         "go(s)",
         "Job.run",
     ),
+    *(
+        (
+            (
+                f"{JOBS_OF}async def go(s, jobs):\n    for job in jobs{of}:\n        await job.run(s)\n"
+                "async def each(jobs, s):\n    await go(s, jobs=jobs)\n"
+            ),
+            start.format(call),
+            call,
+            "Job.run",
+        )
+        for of, start, call in (
+            ("", "asyncio.run({})", "go(s, [Job(), Other()])"),
+            ("", "jobs = (Job(),)\n        asyncio.run({})", "each(jobs, s)"),
+            (".values()", "asyncio.run({})", "go(s, {'a': Job()})"),
+        )
+    ),
+    (CALLS, "go(sync, s, n='b')", "go(sync, s, n='b')", "sync"),
+    (f"{JOBS_OF}{CALLS}", "go(Job().run, s)", "go(Job().run, s)", "Job.run"),
+    (f"{KEEPS}keep(sync)\n", "asyncio.run(JOBS['a'](s))", "JOBS['a'](s)", "sync"),
+    ("def go(step, s):\n    asyncio.run(step(s))\n", "made.submit(go, sync, s)", "go", "sync"),
     # a plain function becomes a coroutine when an ``async def`` one calls it
     (f"{FLUSH}async def go(s):\n    flush(s)\n", "asyncio.run(go(s))", "go(s)", "flush"),
 ]
@@ -409,6 +435,11 @@ def test_a_sync_session_that_a_coroutine_gives_on(  # noqa: PLR0913, PLR0917
         # one entry, where the session is given to what awaits it, or where the script gives both
         (f"{HANDS_ON}{IN_SCRIPT.format('run(s)')}\n", ["sync(s)"]),
         (f"{GO}{IN_SCRIPT.format('asyncio.run(sync(s))')}\n        asyncio.run(go(s))\n", ["sync(s)", "go(s)"]),
+        # what `partial` makes gives a coroutine when it is called: one that is dropped does nothing with the session
+        (IN_SCRIPT.format("later = partial(sync, s)\n        asyncio.run(later())\n"), ["sync"]),
+        (IN_SCRIPT.format("asyncio.run(partial(sync, s)())\n"), ["sync"]),
+        (IN_SCRIPT.format("later = partial(sync, s)\n        later()\n"), []),
+        (IN_SCRIPT.format("later = partial(sync, s)\n        asyncio.run(later())\n        later()\n"), ["sync"]),
         # what is kept is not run with it, or with another one
         (f"JOBS = {{'a': sync}}\n{IN_SCRIPT.format('made(JOBS, s)')}\n", []),
         (f"JOBS = {{'a': sync}}\n{ROUTE}return JOBS['a'](session)\n{IN_SCRIPT.format('s.scalar(1)')}\n", []),

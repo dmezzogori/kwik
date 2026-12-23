@@ -547,7 +547,7 @@ class _Rules:
         covered |= in_handlers - self._analysis.out_of_sight.keys()
         # One that calls a coroutine function from a table has to change, as the entry of the table says.
         of_kept = {site.caller for site in self._code.calls if site.node in self._analysis.of_kept}
-        covered |= of_kept - self._analysis.out_of_sight.keys()
+        covered |= (of_kept | self._analysis.giving_to_kept) - self._analysis.out_of_sight.keys()
         passed_on = self._analysis.passed_on
         covered |= {name for names in passed_on.values() for name in names} - self._analysis.out_of_sight.keys()
         covered |= self._analysis.unresolved.dropping

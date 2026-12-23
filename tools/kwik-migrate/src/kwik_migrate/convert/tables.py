@@ -535,7 +535,7 @@ class Tables:
 
     def classes_in(self, holder: libcst.BaseExpression, scope: Scope) -> set[str] | None:
         """Return the classes of all objects that a table of the project has, None when that is not certain."""
-        if self.table_name(holder, scope) is None:
+        if not isinstance(holder, CONTAINERS) and self.table_name(holder, scope) is None:
             return None
         tables = self._read(holder, scope)
         if not self._changed.isdisjoint(thing.node for thing in tables):

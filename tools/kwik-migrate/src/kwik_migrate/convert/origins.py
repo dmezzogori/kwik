@@ -848,7 +848,10 @@ class Origins:
         stars = {"keyword_only": {"**"}, "positional_only": {"*"}}.get(kind, {"*", "**"})
         values = [(value, star) for value, star in unpacked if star in stars]
         is_first = bool(values) and values[0][1] == "*"
-        return [item_of(value, place if is_first and not index else None) for index, (value, _) in enumerate(values)]
+        found = [item_of(value, place if is_first and not index else None) for index, (value, _) in enumerate(values)]
+        # What ``*args`` gives a parameter, ``**options`` cannot give it again: a plain value there is for another one.
+        is_told = is_first and found[0] != PLAIN
+        return [one for one, (_, star) in zip(found, values, strict=True) if not is_told or star == "*" or one != PLAIN]
 
     def _given_as(self, value: Value, function: RawFunction, position: int, type_: str | None) -> Value:
         """Return a value that is passed for a parameter, which may be all that says what it is."""

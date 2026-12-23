@@ -376,6 +376,24 @@ MEETINGS = [
             "def script():\n    with create_session(create_engine(1)) as s:\n        JOBS[0](s)\n"
         ),
     ),
+    # That holds also for one that gives its session to what calls it: the function that it gives with it, or keeps.
+    *(
+        Meeting(
+            "CV021",
+            (
+                f"{READ}{ROUTE}read(session)\n{holder}"
+                f"def script():\n    with create_session(create_engine(1)) as s:\n        {call}\n"
+            ),
+            again="" if "CV011" in call else None,
+        )
+        for holder, call in (
+            ("class Box:\n    jobs = [read]  # CV022\n    def go(self, s):\n        self.jobs[0](s)\n", "Box().go(s)"),
+            ("JOBS = [read]  # CV022\ndef go(s):\n    JOBS[0](s)\ndef on(s):\n    go(s)\n", "on(s)"),
+            ("JOBS = {}\ndef keep(fn):\n    JOBS['a'] = fn\nkeep(read)  # CV022\n", "JOBS['a'](s)"),
+            ("def go(fn, s):\n    made(lambda: fn(s))\n", "go(read, s)  # CV011"),
+            ("class Job:\n    def __init__(self, fn):\n        self.fn = fn\n", "Job(read).fn(s)  # CV022"),
+        )
+    ),
     # -- beside a sync session that async code makes
     Meeting("CV030", f"{SHARED_BY}async def f():\n    with Session(shared) as s:  # CV024\n        s.scalar(1)\n"),
     Meeting(

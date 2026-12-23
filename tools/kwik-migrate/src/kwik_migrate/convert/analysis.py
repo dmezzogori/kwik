@@ -351,6 +351,11 @@ class Analysis:
     The calls from tables, objects and registries, and the reads of an attribute, that an entry about a function there
     is about: it says that they have to be awaited.
     """
+    giving_to_kept: frozenset[str]
+    """
+    The functions that call what becomes a coroutine from such a place, or give it away with their session, and those
+    that give them a session: they have to change with it.
+    """
     blocked: tuple[Blocked, ...]
     """What is not awaited although it is a coroutine, in the order of the source."""
     entries: tuple[Entry, ...]
@@ -570,6 +575,7 @@ def analyse(
         passed_on=outcome.passed_on(out_of_sight),
         given_away=outcome.given_away(out_of_sight),
         of_kept=frozenset(outcome.of_kept),
+        giving_to_kept=outcome.giving_to_kept(),
         blocked=(),
         entries=(),
         facts=facts,
@@ -1600,8 +1606,14 @@ class _Outcome:
         return is_given
 
     def _drops(self, code: Site[libcst.Call]) -> bool:
-        """Tell whether nothing runs a coroutine that a call gives: a statement of its own, or one in a property."""
+        """
+        Tell whether nothing runs a coroutine that a call gives: a statement of its own, or one in a property.
+
+        Of a call that ``partial`` makes later, the calls of what it gives tell.
+        """
         facts = self.facts
+        if later := facts.references.tables.calls_of(code.node.func):
+            return all(map(self._drops, later))
         cannot_await = code.caller in facts.sync_only and code.node not in facts.uses.run_by
         return code.node in facts.graph.code.statements or cannot_await
 
@@ -1703,6 +1715,8 @@ class _Outcome:
             typed = [(site, name) for site, name in typed if _at(facts, site) not in known]
             return makers, {name for _, name in typed if self._needs_async(name)}
 
+        coroutines = {edge.node for edge in facts.graph.edges if edge.callee in facts.asynchronous}
+        giving = [site for site in giving if site.node not in coroutines or not self._drops(site)]
         # They are read together first, and then each by itself, to tell which it is.
         for site in giving if any(read(passed for one in giving for passed in reader.passed_by(one))) else ():
             makers, needing = read(reader.passed_by(site))
@@ -2536,6 +2550,26 @@ class _Outcome:
     @cached_property
     def _reasons_out_of_sight(self) -> dict[str, str]:
         return self.unseen.reasons([*self._with_given_session, *self._passing], handlers=self._handlers)
+
+    def giving_to_kept(self) -> frozenset[str]:
+        """Return the functions that give a session to a coroutine function which is a value, directly or not."""
+        facts, uses = self.facts, self.facts.uses
+        settled = facts.graph.code.awaited | uses.run_by.keys()
+        calls = {site.node for site in facts.graph.code.calls} - settled
+        found = {site.caller for name in self.coroutines for site in self.unseen.calls_of_kept(name, calls)}
+        with_session = uses.sync_calls | uses.passes.keys() | uses.taken.keys()
+        given = [one for one in facts.graph.references if one.function in self.coroutines]
+        found |= {one.holder for one in given if one.receiver in with_session}
+        callers: dict[str, list[str]] = {}
+        for edge in facts.graph.edges:
+            # What a function is given and passes on may be the session, when nothing says what it is.
+            args = edge.node.args if isinstance(edge.node, libcst.Call) else ()
+            caller = facts.symbols.functions.get(edge.caller)
+            own = {one.name for one in caller.parameters if one.type is None} if caller is not None else set()
+            is_own = any(isinstance(arg.value, libcst.Name) and arg.value.value in own for arg in args)
+            if is_own or edge.node in with_session:
+                callers.setdefault(edge.callee, []).append(edge.caller)
+        return frozenset(nearest(dict.fromkeys(found, ""), callers))
 
     @cached_property
     def _passing(self) -> dict[str, tuple[str, ...]]:

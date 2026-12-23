@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import astuple, dataclass, replace
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import libcst
 
@@ -578,6 +578,10 @@ class SyncReader(UntypedReader):
         return replace(value, conditions=frozenset()) if value.is_sync else PLAIN
 
 
+OBJECT = libcst.Arg(libcst.Name("None"))
+"""An argument in the calls that are made here, for an object that is not known."""
+
+
 class LeftReader(UntypedReader):
     """
     Follows what stays sync instead, to the factories that make an async object of it, and to where one is needed.
@@ -605,6 +609,7 @@ class LeftReader(UntypedReader):
         gets is not read: it has findings of its own.
         """
         super().__init__(symbols, graph, uses, rewritten, frozenset())
+        self._kept = {site.node for site in kept}
         for site, functions in kept.items():
             self._callees[site.node] = [*self._callees.get(site.node, ()), *functions]
         today = [
@@ -638,6 +643,14 @@ class LeftReader(UntypedReader):
                 self.typed.add((site, name))
             if not is_typed or name not in self._stuck:
                 yield function, values
+
+    @override
+    def _run_by(self, call: libcst.Call, callees: Iterable[str]) -> Iterator[tuple[RawFunction, libcst.Call]]:
+        """Give a method that is a value, as in ``fn(session)`` for ``Job().run``, an object that is not known."""
+        for function, passing in super()._run_by(call, callees):
+            is_direct = isinstance(call.func, libcst.Attribute) and call.func.attr.value == function.node.name.value
+            is_value = call in self._kept and function.scope.receiver == "instance" and not is_direct
+            yield function, passing.with_changes(args=[OBJECT, *passing.args]) if is_value else passing
 
     def _has(self, value: Value, state: State, type_: str | None = None) -> bool:
         return any(part.state == state for _, part in self._symbols.origins.sessions_in(value, type_))
