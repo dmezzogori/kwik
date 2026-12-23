@@ -12,7 +12,7 @@ from libcst.metadata import PositionProvider
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
-from kwik_migrate.convert.inference import AWAITING, WITHOUT_MEMBERS, argument
+from kwik_migrate.convert.inference import AWAITING, WITHOUT_MEMBERS, argument, is_declaration, is_none
 from kwik_migrate.convert.roots import CONFIGURED, LAMBDA, OUTSIDE_TESTS, SEED, is_of_unittest
 from kwik_migrate.convert.scopes import LOCALS, Assigned
 from kwik_migrate.convert.scripts import is_in_main, start_in_main
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.analysis import Blocked
     from kwik_migrate.convert.fixpoint import Facts, Stay
     from kwik_migrate.convert.roots import Unfollowed
+    from kwik_migrate.convert.scopes import Binding
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
     from kwik_migrate.convert.uses import Part
@@ -359,6 +360,7 @@ LATER_REQUIRED = "revoke_user"
 ADD_METHOD = "add the coroutine method, which ends the sessions of a user: the migration guide has one for SQL"
 FIELDS = "list_allowed_fields"
 NO_FIELDS = "has no `list_allowed_fields`, and 2.0 lets clients filter and sort by no field then, not by most as 1.18"
+NONE_AS_FIELDS = "sets `list_allowed_fields` to None, and 2.0 lets clients filter and sort by no field then"
 NAME_FIELDS = "name the fields there, or set it to `ALL_FIELDS`, of `kwik.crud`, to allow those of 1.18"
 UNFIT = "give it another name, or make it a coroutine"
 SEED_IT = "make it an `async def` function without `yield`"
@@ -724,15 +726,43 @@ class Findings:
                 yield self._at_class("CV028", store, message, ADD_METHOD)
 
     def unlisted_fields(self) -> Iterator[Entry]:
-        """Yield an entry for each CRUD class that does not say which fields clients may filter and sort by."""
+        """
+        Yield an entry for each CRUD class that does not say which fields clients may filter and sort by.
+
+        One that only inherits this from another class of the project has none: the other class has it.
+        """
         symbols = self._facts.symbols
-        for name in sorted(symbols.classes.keys()):
-            behind = symbols.order_behind(name)
-            if names.AUTO_CRUD not in behind or symbols.attribute_bindings(name, FIELDS):
-                continue
-            crud = [base for base in behind if base != name and symbols.is_subclass(base, names.AUTO_CRUD)]
-            if crud == [names.AUTO_CRUD] and symbols.classes[name].module not in self._facts.test_modules:
-                yield self._at_class("CV029", name, f"`{name}` {NO_FIELDS}", NAME_FIELDS)
+        unlisted = [name for name in sorted(symbols.classes.keys()) if self._lists_no_field(name)]
+        for name in unlisted:
+            sets_none = bool(self._values_in(name, FIELDS))
+            is_first = sets_none or set(symbols.order_behind(name)[1:]).isdisjoint(unlisted)
+            if is_first and symbols.classes[name].module not in self._facts.test_modules:
+                message = f"`{name}` {NONE_AS_FIELDS if sets_none else NO_FIELDS}"
+                yield self._at_class("CV029", name, message, NAME_FIELDS)
+
+    def _lists_no_field(self, name: str) -> bool:
+        """
+        Tell whether the fields of a CRUD class are None, the value that `AutoCRUD` has.
+
+        The first class of its order with a value counts, as in Python. Those of kwik that derive from `AutoCRUD` name
+        fields.
+        """
+        symbols = self._facts.symbols
+        behind = symbols.order_behind(name)
+        if names.AUTO_CRUD not in behind or FIELDS in symbols.written_attributes(name):
+            return False
+        for base in behind[: behind.index(names.AUTO_CRUD)]:
+            if base not in symbols.classes:
+                if symbols.is_subclass(base, names.AUTO_CRUD):
+                    return False
+            elif values := self._values_in(base, FIELDS):
+                return all(isinstance(value, Assigned) and is_none(value.value) for value in values)
+        return True
+
+    def _values_in(self, cls: str, name: str) -> Sequence[Binding]:
+        """Return what gives an attribute a value in the body of a class of the project."""
+        bindings = self._facts.symbols.classes[cls].scope.bindings.get(name, [])
+        return [binding for binding in bindings if not is_declaration(binding)]
 
     def hidden(self) -> Iterator[Entry]:
         """Yield an entry for each star import that may hide names which the conversion looks for."""

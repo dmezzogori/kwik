@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 CRUD = """
 from typing import ClassVar
 from kwik.crud import AutoCRUD, crud_users
+from kwik.crud.roles import CRUDRole
 from vendor import FIELDS, Mixin
 """
 STORE = """
@@ -29,6 +30,8 @@ class Rest:
     def revoke(self, session_id, *, at): ...
 """
 REVOKE_USER = "    def revoke_user(self, user_id, *, at, except_session_id=None): ...\n"
+MIXIN = "class Fields:\n    list_allowed_fields = {'id'}\n"
+BASE = "class Base[A](AutoCRUD[A, A, A, A, A]):\n    list_allowed_fields = FIELDS\n"
 APPLICATION = "app = Kwik(settings=None, auth_session_store=Store())\n"
 
 
@@ -53,9 +56,18 @@ def found(tmp_path: Path, code: str, source: str) -> list[str]:
             "class Base[A](AutoCRUD[A, A, A, A, A]): ...\nclass Books(Base[int]): ...\nclass Shelves(Base[int]): ...",
             ["Base"],
         ),
-        ("class Base[A](AutoCRUD[A, A, A, A, A]):\n    list_allowed_fields = FIELDS\nclass Books(Base[int]): ...", []),
+        (f"{BASE}class Books(Base[int]): ...", []),
+        # The first class of the order that has the attribute counts, and that of `AutoCRUD` is None
+        (f"{MIXIN}class Books(Fields, AutoCRUD[int, int, int, int, int]): ...", []),
+        (f"{MIXIN}class Books(AutoCRUD[int, int, int, int, int], Fields): ...", ["Books"]),
+        ("class Books(AutoCRUD[int, int, int, int, int]):\n    list_allowed_fields: ClassVar[set[str]]", ["Books"]),
+        ("class Books(AutoCRUD[int, int, int, int, int]):\n    list_allowed_fields = None", ["Books"]),
+        ("class Books(AutoCRUD[int, int, int, int, int]):\n    list_allowed_fields: ClassVar[None] = None", ["Books"]),
+        (f"{BASE}class Books(Base[int]):\n    list_allowed_fields = None\nclass Novels(Books): ...", ["Books"]),
+        ("class Roles(CRUDRole): ...", []),
+        ("class Roles(CRUDRole):\n    list_allowed_fields = None", ["Roles"]),
         (
-            "class Fields:\n    list_allowed_fields = {}\nclass Books(AutoCRUD[int, int, int, int, int], Fields): ...",
+            "class B(AutoCRUD[int, int, int, int, int]):\n    def __init__(self): self.list_allowed_fields = FIELDS",
             [],
         ),
         # The class of kwik has a list
@@ -64,7 +76,7 @@ def found(tmp_path: Path, code: str, source: str) -> list[str]:
     ],
 )
 def test_a_crud_class_without_the_fields_for_lists(tmp_path: Path, classes: str, expected: list[str]) -> None:
-    """It is a question for each class that derives from `AutoCRUD` itself."""
+    """It is a question for the class where the fields begin to be missing, and not for those that derive from it."""
     assert found(tmp_path, "CV029", f"{CRUD}\n{classes}\n") == expected
 
 
