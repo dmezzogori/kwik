@@ -766,6 +766,17 @@ guarded = _guard("any", "x")
 def delegated(function):
     return audit(function)
 """
+TWICE = 0.15
+"""How many functions have another one of their name before them."""
+IN_FIRST = (
+    "asyncio.to_thread({f}, session)",
+    "t += sum(map(partial({f}, session), []))",
+    "sorted([1], key=session.execute)",
+    "found = partial(session.execute, 1)\n    found()",
+    "found = {{'a': {f}}}\n    t += found['a'](session)",
+    "from threading import Thread\n    Thread(target={f}, args=(session,)).start()",
+)
+"""What such a function ends with: nothing runs it, but the conversion reads it as any other."""
 DECORATORS = ("audit", "counted", "measure('x')", "register", "both", "guard(1)", "guarded", "delegated", "retry")
 CHANGED = ("hidden", "timed", "repeat", "committing", "checking")
 """Those whose wrapper has to await what it is around."""
@@ -832,6 +843,20 @@ class _Writer:
             lines.append("t += old.execute(1)")
         body = "\n    ".join([*lines, "return t"])
         return f"{'async ' if is_async else ''}def {name}({signature}):\n    {body}\n"
+
+    def doubled(self, source: str) -> str:
+        """Return a module with another function before some of one name: it takes the place of that when it runs."""
+
+        def add(found: re.Match[str]) -> str:
+            if not self.happens(TWICE):
+                return found[0]
+            decorators, name, signature = found.groups()
+            body = self.function(name, signature).removesuffix("    return t\n")
+            session = "session = Session(archive)" if not signature else "session.execute(1)"
+            last = self.rng.choice(IN_FIRST).format(f=self.rng.choice([*self.functions, "leaf"]))
+            return f"{decorators}{body}    {session}\n    {last}\n    return t\n{found[0]}"
+
+        return re.sub(r"(?m)^((?:@.*\n)*)def ((?:f|route|script|test_)\w+)\(([^)]*)\):$", add, source)
 
     def task(self) -> str:
         """Return a task of Celery with functions in it."""
@@ -940,6 +965,9 @@ def random_project(seed: int, *, with_values: bool = False) -> dict[str, str]:
     has_task = writer.left_out == "asyncio.run" and writer.happens(0.6)
     sources["jobs"] = "queue = Celery('x')\n" + writer.task() if has_task else ""
     sources["checks"] = writer.tests() if writer.happens(0.4) else ""
+    twice = _Writer(seed)
+    twice.rng = random.Random(f"names there twice in {seed}")
+    sources = {name: twice.doubled(source) for name, source in sources.items()}
     files = {"src/app/engines.py": _styled("engine = create_engine(1)\narchive = plain_engine('x')\n", rng)}
     for name, source in sources.items():
         imports = "".join(
