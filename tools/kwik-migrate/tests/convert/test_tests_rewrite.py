@@ -3207,6 +3207,41 @@ def test_a_client_beside_that_of_kwik(tmp_path: Path) -> None:
     assert found.files["tests/test_a.py"] == dedent(source).lstrip()
 
 
+def test_the_session_whose_queries_are_counted(tmp_path: Path) -> None:
+    """The first parameter has another name in 2.0; a function of the tests with that of 1.x keeps it."""
+    source = """
+        from kwik import testing
+        from kwik.testing import assert_max_queries as at_most
+        def count(session, max_queries): ...
+        def test_a(session, db):
+            with at_most(session=session, max_queries=3): session.flush()
+            with testing.assert_max_queries(max_queries=3, session=db) as seen: print(seen)
+            with at_most(session, 3): count(session=session, max_queries=3)
+    """
+    found = converted(tmp_path, test_a=source)
+    assert not found.entries
+    changed = (
+        dedent(source)
+        .lstrip()
+        .replace("def test_a", "async def test_a")
+        .replace("session.flush", "await session.flush")
+    )
+    changed = changed.replace("at_most(session=", "at_most(target=").replace("session=db", "target=db")
+    assert found.files["tests/test_a.py"] == changed
+
+
+def test_the_function_that_counts_in_kwik_itself(tmp_path: Path) -> None:
+    """Where kwik is converted, its own function has the name of its parameter until somebody changes it."""
+    own = "from contextlib import contextmanager\n@contextmanager\n"
+    own += "def assert_max_queries(session, max_queries): yield []\n"
+    test = (
+        "from kwik.testing.query_counting import assert_max_queries\n"
+        "def test_a(session):\n    with assert_max_queries(session=session, max_queries=3): pass\n"
+    )
+    files = {"src/kwik/testing/query_counting.py": own, "tests/test_a.py": test}
+    assert convert_files(tmp_path, files).files["tests/test_a.py"] == test
+
+
 @pytest.mark.parametrize(
     ("made", "is_named"),
     [

@@ -8,7 +8,8 @@ those that call any other coroutine. The rest is done here:
 - a task that is split is called through its body, since its runner refuses to start in the event loop of a test, and
   the test requests ``task_runner``, which puts the body on its connection; where no loop runs it stays as it is, and
   where one does and nothing can await, it is reported (``with_task_calls``);
-- a plain mock that takes the place of a coroutine becomes an ``AsyncMock`` (``patches``).
+- a plain mock that takes the place of a coroutine becomes an ``AsyncMock`` (``patches``);
+- ``assert_max_queries(session=...)`` becomes ``assert_max_queries(target=...)``.
 
 What else does not work with an async client or session is reported: see also ``client_uses``, and ``held_reads`` and
 ``doubles`` for what is reported once for all modules.
@@ -452,16 +453,24 @@ class CallsInTests(Hook):
         return updated.with_changes(value=f"{original.prefix}{original.quote}{name}{original.quote}")
 
     def leave_Call(self, original: libcst.Call, updated: libcst.BaseExpression) -> libcst.BaseExpression:
-        """Call the body of a task in its place, where the call can be awaited; tell ``patch`` what mock to make."""
+        """
+        Call the body of a task in its place, where the call can be awaited; tell ``patch`` what mock to make.
+
+        The session whose queries are counted is given by the name that its parameter has in 2.0.
+        """
         if original in self._patches and isinstance(updated, libcst.Call):
             name = self.context.imports.name_for(ASYNC_MOCK, self.context.scope)
             equal = libcst.AssignEqual(libcst.SimpleWhitespace(""), libcst.SimpleWhitespace(""))
             new = libcst.Arg(libcst.Name(name), keyword=libcst.Name("new_callable"), equal=equal)
             return updated.with_changes(args=_with_one_more(updated.args, new, len(updated.args)))
+        symbols, name = self.context.symbols, names.COUNTS_QUERIES
+        is_counting = name not in symbols.functions and symbols.resolve(original.func, self.context.scope) == name
+        if is_counting and isinstance(updated, libcst.Call):
+            return updated.with_changes(args=[_with_target(arg) for arg in updated.args])
         body = None if self._code is None else self._graph.task_calls.get(original)
         if body is None or not isinstance(updated, libcst.Await) or not isinstance(updated.expression, libcst.Call):
             return updated
-        func, scope, symbols = original.func, self.context.scope, self.context.symbols
+        func, scope = original.func, self.context.scope
         if symbols.resolve(func, scope) not in self.context.analysis.tasks:
             func = cast("libcst.Attribute", func).value  # of ``task.run``
         call = updated.expression.with_changes(func=self.context.imports.replace(func, body, scope))
@@ -497,6 +506,12 @@ def _with_parameter(params: libcst.Parameters, name: str) -> libcst.Parameters:
     is_annotated = any(param.annotation is not None for param in own)
     new = libcst.Param(libcst.Name(name), annotation=libcst.Annotation(libcst.Name("None")) if is_annotated else None)
     return params.with_changes(params=_with_one_more(own, new, place))
+
+
+def _with_target(arg: libcst.Arg) -> libcst.Arg:
+    """Return an argument of ``assert_max_queries``, whose parameter ``session`` is ``target`` in 2.0."""
+    is_session = arg.keyword is not None and arg.keyword.value == "session"
+    return arg.with_changes(keyword=libcst.Name("target")) if is_session else arg
 
 
 def _with_one_more[Item: (libcst.Param, libcst.Arg)](items: Sequence[Item], new: Item, place: int) -> list[Item]:

@@ -344,6 +344,7 @@ KWIK_CLIENT = "kwik.testing.KwikClient"
 CLIENTS = TEST_CLIENTS | {KWIK_CLIENT}
 """The clients that ``with`` or ``async with`` gives as they are."""
 IDENTITY_CLIENT = "kwik.testing.client.IdentityAwareTestClient"
+COUNTS_QUERIES = "kwik.testing.query_counting.assert_max_queries"
 MOCK_MODULES = ("unittest.mock", "mock")
 CLIENT_COROUTINES = frozenset(
     {"delete", "get", "head", "options", "patch", "post", "put", "query", "request", "send"},
