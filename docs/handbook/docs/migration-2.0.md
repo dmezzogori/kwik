@@ -514,7 +514,8 @@ its argument `auth_session_store=` can go.
 `get` has to read the row again when the session holds it already:
 `await self.db.get(AuthSessionRow, session_id, populate_existing=True)`. The store in the handbook of 1.18 does not.
 When two refreshes of one session come at the same time and something else in the slower request holds the row, such a
-store gives old values: the request fails, or kwik takes its token for a stolen one and revokes the session.
+store gives old values. The request then fails, or kwik takes its token for a stolen one and revokes the session, or the
+request gets a refresh token that is saved nowhere, and the next refresh with it revokes the session.
 
 A store that commits in a transaction of its own takes the engine from `self.db.bind`. `get_bind()` gives the sync
 engine, which an async session refuses:
