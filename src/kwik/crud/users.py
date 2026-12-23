@@ -84,7 +84,8 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
 
         The password check takes long, and no database connection is held meanwhile when the session is in no
         transaction at the call, as in the login route. A transaction that the caller has begun may hold work that is
-        not committed, so it stays open, and keeps its connection.
+        not committed, so it stays open, and keeps its connection. So does that of a session with
+        ``expire_on_commit=True``, since a commit would take the values of the user away.
         """
         has_begun = context.session.in_transaction()
         user = await self.get_by_email(email=email, context=context)

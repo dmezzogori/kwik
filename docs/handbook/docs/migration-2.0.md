@@ -368,12 +368,18 @@ These rules of authentication and access are new:
   lacks. See [Privilege escalation guard](authentication.md#escalation-guard).
 
 `ApiKey.last_used_at` is no longer exact: it may be a minute old, because a request writes it only when the stored time
-is older than that.
+is older than that. It does so after its commit, in a transaction of its own, where a `SET LOCAL` that your session sends
+at its beginning does not hold.
 
 Raise `kwik.exceptions.BadRequestError` where you raised a `ValueError` to answer 400 with a text for the client. It is
 a `ValueError` too, and the one that kwik raises for a wrong filter or sort field and a wrong path of an upload. Any
 other `ValueError` still gets a 400, but logs a warning, and kwik 3 will answer it with 500: look for
 `kwik 3 will answer with 500` in the log of your application.
+
+A request that waits in vain for a connection of the pool answers 503 and not 500. If your application registers
+exception handlers of its own, note that an error goes to the handler of its closest class: one for `SQLAlchemyError` no
+longer gets that timeout, and one for `ValueError` no longer gets a `BadRequestError`, which kwik raises in its place.
+Register yours for `sqlalchemy.exc.TimeoutError` and `BadRequestError` to answer them.
 
 ### Replacing methods of `crud_users` {#override-contract}
 

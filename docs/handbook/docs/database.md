@@ -52,7 +52,7 @@ in the environment.
 |---------|--------------|---------|---------|
 | `POSTGRES_POOL_SIZE` | `KWIK_POSTGRES_POOL_SIZE` | `10` | Connections the pool keeps open. |
 | `POSTGRES_MAX_OVERFLOW` | `KWIK_POSTGRES_MAX_OVERFLOW` | `20` | Extra connections opened under load and closed when returned. |
-| `POSTGRES_POOL_TIMEOUT` | `KWIK_POSTGRES_POOL_TIMEOUT` | `10.0` | Seconds a checkout waits for a free connection before raising `sqlalchemy.exc.TimeoutError`. A request then answers 503. |
+| `POSTGRES_POOL_TIMEOUT` | `KWIK_POSTGRES_POOL_TIMEOUT` | `10.0` | Seconds a checkout waits for a free connection before raising `sqlalchemy.exc.TimeoutError`. A request then answers 503, if its answer has not begun. |
 
 ### What the size limits {#pool-size}
 
