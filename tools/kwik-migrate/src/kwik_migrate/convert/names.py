@@ -463,10 +463,10 @@ START = "start"
 CALL_COROUTINE_METHODS = frozenset(
     {
         *("add_task", START, "start_soon", "add_event_handler", "add_exception_handler"),
-        *("push_async_callback", "push_async_exit"),
+        *("add_api_route", "add_route", "push_async_callback", "push_async_exit"),
     }
 )
-"""The methods of applications, background tasks, task groups and ``AsyncExitStack`` that do the same."""
+"""The methods of applications, routers, background tasks, task groups and ``AsyncExitStack`` that do the same."""
 COROUTINE_ARGUMENTS = frozenset({"arg", "awaitable", "coro", "coro_or_future", "fs", "fut", "future", "main"})
 CONSUMERS_OF_MANY = frozenset({"asyncio.wait", "asyncio.as_completed"})
 """Those of them that take a list of coroutines, or another container of them, as one argument."""

@@ -763,6 +763,7 @@ def test_a_method_that_is_a_callback(tmp_path: Path) -> None:
         "t = {'a': crud_users.get}\n    return await t['a'](entity_id=1, context=ctx)",
         "return await wait(session.commit)",
         "made.add_task(session.commit)",
+        "from kwik.api.endpoints.users import read_user_me\n    router.add_api_route('/me', read_user_me)",
         "made.setitem(made.overrides, crud_users.get, 1)",
         "made.overrides.pop(crud_users.get, None)",
         "return callable(session.commit)",
