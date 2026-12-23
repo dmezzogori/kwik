@@ -67,7 +67,7 @@ def call_in_started_thread(call: libcst.Call, resolve: Resolve) -> libcst.Call |
         match one:
             case libcst.DictElement(key=libcst.SimpleString(evaluated_value=str() as key), value=value):
                 args.append(libcst.Arg(value, keyword=libcst.Name(key)))
-    return libcst.Call(given, args)
+    return _call_of(given, args, resolve)
 
 
 def run_elsewhere(call: libcst.Call, resolve: Resolve) -> libcst.Call | None:

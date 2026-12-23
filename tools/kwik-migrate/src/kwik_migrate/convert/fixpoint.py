@@ -488,7 +488,9 @@ class Facts:
         found: dict[libcst.CSTNode, dict[str, libcst.Call]] = {}
         for reference in self.graph.references:
             run = {site.node: site.node for site in self.calls_from(reference)}
-            run |= self._run_in_threads(self.references.given_from(reference))
+            threads = self._run_in_threads(self.references.given_from(reference))
+            # An edge shows what a thread gets by its name.
+            run |= {node: call for node, call in threads.items() if call.func is not reference.node}
             run |= self._run_in_threads(self._getting(self.kept_where_given(reference)))
             for node, call in run.items():
                 before = [libcst.Ellipsis()] * self._filled_before(reference)

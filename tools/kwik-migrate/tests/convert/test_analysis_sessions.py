@@ -1401,6 +1401,10 @@ IN_THREADS = {
         f"{STORE}ALL = {{'a': store}}\n",
         "threading.Thread(target=ALL['a'], args=({},)).start()",
     ),
+    "a partial that a thread starts": (
+        f"{STORE}ALL = {{'a': store}}\n",
+        "threading.Thread(target=partial(ALL['a'], {})).start()",
+    ),
     "a variable": (f"{STORE}ALL = {{'a': store}}\n", "one = ALL['a']; asyncio.to_thread(one, {})"),
     "an object that has it": (
         f"{STORE}class Spec:\n    def __init__(self, fn):\n        self.fn = fn\nspec = Spec(store)\n",
