@@ -1490,6 +1490,7 @@ def fake(): return MagicMock()
         # A lambda gives its coroutine to what awaits it, or to what does not.
         ("asyncio.run(waits(lambda: crud_books.get(entity_id=1, context=None)))", None),
         ("asyncio.run(waits(lambda: awaited()))", None),
+        ("asyncio.run(waits(lambda: unknown.commit()))", None),
         ("asyncio.run(waits(lambda: client.get('/')))", None),
         ("calls(lambda: awaited())", "CV030"),
         ("asyncio.run(waits(lambda: [awaited()]))", "CV030"),

@@ -150,7 +150,9 @@ class UnresolvedCalls:
                 continue
             if self._hidden.is_behind(called.func, called.site.scope) or self._is_made_by_value(called):
                 continue
-            if is_known and self._is_part_of_entry(called.site):
+            if self._is_given_by_lambda(called, is_known=is_known) or (
+                is_known and self._is_part_of_entry(called.site)
+            ):
                 continue
             is_already = all(map(self._is_already, targets))
             if not self._may_be_right(called, is_already=is_already):
@@ -201,18 +203,33 @@ class UnresolvedCalls:
         Tell whether something else says what to do, or that nothing is.
 
         The special rewrites speak of a transaction that it ends and of a listener that it is in, and the tests of a
-        request of kwik's client, and of what they put in the place of something else. A function of the project that
-        gets a lambda and awaits it needs nothing.
+        request of kwik's client, and of what they put in the place of something else.
         """
         analysis, site = self._analysis, called.outer
-        around = site.within[-1] if site.within else None
-        if isinstance(around, libcst.Lambda) and around.body is site.node:
-            given = self._facts.references.given_lambda(around)
-            if given is not None and given[0].handling == "awaited":
-                return True
         if site.node in analysis.patches.settled or self._facts.fixtures.is_request(called.func, called.site.scope):
             return True
         return analysis.held_managers.is_end_of_reported(site) or analysis.listeners.replaced.has(site)
+
+    def _is_given_by_lambda(self, called: Called, *, is_known: bool) -> bool:
+        """
+        Tell whether a lambda gives what a call does to a function of the project that is right, or has an entry.
+
+        It is right when it awaits what the lambda gives. Otherwise the call there that does not is the one to correct,
+        when it is known that it gets a coroutine.
+        """
+        site = called.outer
+        around = site.within[-1] if site.within else None
+        is_whole = isinstance(around, libcst.Lambda) and around.body is site.node
+        given = self._facts.references.given_lambda(around) if around is not None and is_whole else None
+        if given is None:
+            return False
+        what, receiver, _, call = given
+        module = receiver.scope.module
+        return what.handling == "awaited" or (
+            is_known
+            and call is not None
+            and CallSite(module, *astuple(self._symbols.span_of(module, call))) in self._analysis.reported
+        )
 
     def _is_made_by_value(self, called: Called) -> bool:
         """Tell whether a factory of kwik that is a value makes the object: until that is another one, it is sync."""

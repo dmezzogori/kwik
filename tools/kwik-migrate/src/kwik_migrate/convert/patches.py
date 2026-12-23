@@ -37,6 +37,7 @@ from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.scopes import Assigned, Imported, Received, parameters_of
 from kwik_migrate.convert.sites import Code
+from kwik_migrate.convert.sync_objects import value_behind
 from kwik_migrate.convert.task_shapes import names_in, site_of
 from kwik_migrate.convert.tests_graph import graph_of
 
@@ -853,7 +854,8 @@ class Patches:
             return "default"
         if isinstance(value, LITERALS) or (isinstance(value, libcst.Name) and value.value in {"None", "True", "False"}):
             return "value"
-        name = self.class_of_mock(value, scope) if isinstance(value, libcst.Call) else None
+        made = value_behind(value, scope, self._symbols)
+        name = self.class_of_mock(made, scope) if isinstance(made, libcst.Call) else None
         things = [Thing("made", name)] if name in MOCKS else self._graph.things(value, scope)
         kinds = {self._kind(thing) for thing in things}
         return kinds.pop() if len(kinds) == 1 else "unknown"

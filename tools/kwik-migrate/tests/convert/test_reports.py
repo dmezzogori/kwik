@@ -758,6 +758,30 @@ MEETINGS = [
         test="def test_a():\n    TABLE['a'] = load  # CV022\n    call('a')\n",
         is_lost=True,
     ),
+    # A lambda that a parameter gets has the finding of the function that calls it, also one that a test gives.
+    Meeting(
+        "CV011",
+        (
+            f"{LOAD}def once(fn, session: Session):\n    return fn(session)  # CV022\n"
+            f"{ROUTE}once(lambda s: load(), session)\n"
+        ),
+    ),
+    Meeting(
+        "CV011",
+        f"{LOAD}def once(fn, session: Session):\n    return fn(session)\n",
+        test="def test_a(session):\n    once(lambda s: load(), session)  # CV030\n",
+        is_lost=True,
+    ),
+    # A mock in a variable that wraps the function which it takes the place of: its class is what is wrong.
+    Meeting(
+        "CV011",
+        LOAD,
+        test=(
+            "import MODULE as target\nfrom unittest.mock import Mock\ndef test_a(monkeypatch):\n"
+            "    spy = Mock(wraps=target.load)\n    monkeypatch.setattr(target, 'load', spy)  # CV051\n"
+        ),
+        is_lost=True,
+    ),
     # A star import below the others hides what a test uses.
     Meeting(
         "CV010",
@@ -1026,6 +1050,19 @@ def test_entries_of_a_second_run(tmp_path: Path) -> None:
     assert places(first).keys() - places(second).keys() == lost
     lines = [(entry.path, entry.line) for entry in second.entries]
     assert len(lines) == len(set(lines))
+
+
+def test_a_lambda_in_a_second_run(tmp_path: Path) -> None:
+    """The call that does not await has the entry, as for a function that is given, and not the lambda besides."""
+    source = f"{LOAD}def once(fn, session: Session):\n    return fn(session)\n"
+    test = "def test_a(session):\n    once(lambda s: load(), session)\n"
+    first = converted(tmp_path, [Meeting("", f"{source}{ROUTE}once(lambda s: load(), session)\n", test=test)])
+    for path, text in first.sources.items():
+        path.write_text(text, encoding="utf-8")
+    found = places(convert(tmp_path, Config.load(tmp_path), Manifest.load()))
+    lines = (tmp_path / "src/app/p0.py").read_text(encoding="utf-8").splitlines()
+    assert found["p0"] == [(lines.index("    return fn(session)") + 1, "CV011")]
+    assert "test_p0" not in found
 
 
 def test_all_of_a_fixture_in_one_entry(tmp_path: Path) -> None:

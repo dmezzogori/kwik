@@ -17,6 +17,7 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
+from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.tables import Tables, parameter_of
 from kwik_migrate.convert.wrappers import calls_function, calls_of, without_await
 
@@ -107,7 +108,7 @@ class References:
         call, scope = reference.receiver, self._scope(reference)
         if call is not None and not self._is_replacing(call, scope):  # it may be a mock with the function
             is_called = _keyword(call, reference.node) in names.CALLED_BY_MOCKS
-            call = self._graph.code.receivers.get(call) if is_called else None
+            call = self._given_mock(call, scope) if is_called else None
         if call is None or not self._is_replacing(call, scope):
             return None
         target, name = argument(call, 0, "target"), argument(call, 1, "name", "attribute")
@@ -116,6 +117,18 @@ class References:
         if target is None or not isinstance(name, libcst.SimpleString):
             return None
         return libcst.Attribute(target, libcst.Name(str(name.evaluated_value)))
+
+    def _given_mock(self, mock: libcst.Call, scope: Scope) -> libcst.Call | None:
+        """Return the call that gets a mock where it is made, or by the name of a variable of the same function."""
+        if (receiver := self._graph.code.receivers.get(mock)) is not None:
+            return receiver
+        named = {
+            name
+            for name, bindings in scope.bindings.items()
+            if any(isinstance(one, Assigned) and one.value is mock for one in bindings)
+        }
+        calls = (site.node for site in self._graph.code.calls if named and site.scope is scope)
+        return next((call for call in calls if self._is_replacing(call, scope) and named & _names_given(call)), None)
 
     def _is_replacing(self, call: libcst.Call, scope: Scope) -> bool:
         method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
@@ -173,9 +186,11 @@ class References:
             if parameter is not None:
                 yield receiver, parameter
 
-    def given_lambda(self, node: libcst.BaseExpression) -> tuple[Given, RawFunction, libcst.Call | None] | None:
+    def given_lambda(
+        self, node: libcst.BaseExpression
+    ) -> tuple[Given, RawFunction, str | None, libcst.Call | None] | None:
         """
-        Return the function of the project that is given a lambda, with the first call of it there that nothing awaits.
+        Return the function of the project that gets a lambda, the parameter, and its first call that nothing awaits.
 
         None stands for a lambda that is no argument of one.
         """
@@ -187,7 +202,7 @@ class References:
         is_bound = self._is_bound(receiver, site.node.func, site.scope)
         parameter = parameter_of(receiver, site.node, node, is_bound=is_bound)
         lost = () if parameter is None else without_await(receiver, parameter, self._symbols)
-        return given, receiver, next(iter(lost), None)
+        return given, receiver, parameter, next(iter(lost), None)
 
     @cached_property
     def _lambdas(self) -> dict[libcst.BaseExpression, Site[libcst.Call]]:
@@ -388,6 +403,11 @@ class References:
     def _place(self, module: str, node: libcst.CSTNode | None) -> tuple[str, int, int]:
         span = self._symbols.span_of(module, node)  # type: ignore[arg-type]
         return module, span.line, span.column
+
+
+def _names_given(call: libcst.Call) -> set[str]:
+    """Return the names that are arguments of a call."""
+    return {arg.value.value for arg in call.args if isinstance(arg.value, libcst.Name)}
 
 
 def _keyword(call: libcst.Call, node: libcst.BaseExpression) -> str | None:

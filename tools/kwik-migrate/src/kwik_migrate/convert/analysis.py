@@ -991,7 +991,9 @@ class _Outcome:
         is_left = use.holder in {*facts.in_task, *facts.excluded, *facts.split_tasks}
         if given is None or is_left:
             return False
-        what, receiver, call = given
+        what, receiver, parameter, call = given
+        if what.handling == "called" and parameter is not None:
+            self.called_there.add((receiver.name, parameter))
         if what.handling != "awaited" and use.code.module in facts.test_modules:
             return False  # each lambda of a test has an entry of its own
         if what.handling == "awaited":
