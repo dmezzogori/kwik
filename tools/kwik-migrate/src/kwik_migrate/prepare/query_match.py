@@ -16,6 +16,7 @@ from libcst.metadata import (
     ScopeProvider,
 )
 
+from kwik_migrate.prepare.model_names import ModelNames
 from kwik_migrate.report import Entry
 
 if TYPE_CHECKING:
@@ -41,10 +42,16 @@ METHODS = frozenset(
         "limit",
         "offset",
         "distinct",
+        "execution_options",
     }
 )
 JOINS = frozenset({"join", "outerjoin"})
-TERMINATORS = frozenset({"all", "first", "one", "one_or_none", "scalar", "count", "exists", "get", "update", "delete"})
+TERMINATORS = frozenset(
+    {
+        *("all", "first", "one", "one_or_none", "scalar", "count", "exists", "get", "update", "delete"),
+        *("subquery", "scalar_subquery"),
+    }
+)
 COLUMN_FUNCTIONS = frozenset(
     {"func", "label", "cast", "case", "literal", "literal_column", "coalesce", "column", "distinct"}
 )
@@ -140,10 +147,11 @@ def _has_query_annotation(annotation: libcst.BaseExpression) -> bool:
 
 
 class _Matcher(libcst.CSTVisitor):
-    def __init__(self, wrapper: MetadataWrapper, path: Path) -> None:
+    def __init__(self, wrapper: MetadataWrapper, path: Path, models: ModelNames) -> None:
         super().__init__()
         self.wrapper = wrapper
         self.path = path
+        self.models = models
         self.results: list[Chain | Entry] = []
         self.positions = wrapper.resolve(PositionProvider)
         self.scopes = wrapper.resolve(ScopeProvider)
@@ -164,7 +172,8 @@ class _Matcher(libcst.CSTVisitor):
             return None
         node = assignment.node
         if isinstance(node, libcst.ClassDef | libcst.Import | libcst.ImportFrom):
-            return "entity" if isinstance(node, libcst.ClassDef) or _is_class_name(assignment.name) else None
+            is_class = isinstance(node, libcst.ClassDef) or _is_class_name(assignment.name)
+            return "entity" if is_class or self.models.is_model(self._imported(assignment)) else None
         if not isinstance(node, libcst.Name):
             return None
         parent = self.parents.get(node)
@@ -174,6 +183,10 @@ class _Matcher(libcst.CSTVisitor):
         if isinstance(parent, libcst.AnnAssign) and parent.target is node and parent.value is not None:
             return self._classify(parent.value)
         return None
+
+    def _imported(self, assignment: BaseAssignment) -> str:
+        """Return the dotted name of what an import binds, or nothing."""
+        return self.models.imported(assignment, self.path) or ""
 
     def _classify_name(self, name: libcst.Name) -> Argument | None:
         scope = self.scopes.get(name)
@@ -208,8 +221,21 @@ class _Matcher(libcst.CSTVisitor):
             return "column"  # an attribute of a mapped class is a column, however it is capitalised
         if receiver == "column":
             return None if _is_upper(attr) else "column"
-        # a module-like receiver: only a CapWords attribute is taken as a mapped class, as a CapWords name is
-        return "entity" if _is_class_name(attr) and self._is_module_like(expr.value) else None
+        # a module-like receiver: a CapWords attribute is taken as a mapped class, as a CapWords name is, and any other
+        # one when the files of the run say so
+        is_class = self._is_module_like(expr.value) and (_is_class_name(attr) or self._is_model_of_module(expr))
+        return "entity" if is_class else None
+
+    def _is_model_of_module(self, expr: libcst.Attribute) -> bool:
+        """Tell whether a dotted name that starts from an import is a model in the files of the run."""
+        leading, steps = expr, list[str]()
+        while isinstance(leading, libcst.Attribute):
+            steps.insert(0, leading.attr.value)
+            leading = leading.value
+        scope = self.scopes.get(leading)
+        assignments = list(scope[leading.value]) if scope is not None and isinstance(leading, libcst.Name) else []
+        paths = {".".join([self._imported(one), *steps]) for one in assignments}
+        return bool(paths) and all(map(self.models.is_model, paths))
 
     def _is_module_like(self, receiver: libcst.BaseExpression) -> bool:
         """Tell whether ``receiver`` is a dotted name whose first name is only imported or not bound at all."""
@@ -387,13 +413,15 @@ class _Matcher(libcst.CSTVisitor):
         self.results.append(Chain(node, receiver, query.args, methods, terminator, kind, context, self._line(query)))
 
 
-def match_chains(wrapper: MetadataWrapper, *, path: Path) -> list[Chain | Entry]:
+def match_chains(wrapper: MetadataWrapper, *, path: Path, models: ModelNames | None = None) -> list[Chain | Entry]:
     """
     Return the translatable query chains and the entries for what cannot be translated.
+
+    ``models`` tells which imported names are models where they do not show it themselves.
 
     The nodes of the chains belong to ``wrapper.module``; callers must transform that module, not the one the
     wrapper was built from.
     """
-    matcher = _Matcher(wrapper, path)
+    matcher = _Matcher(wrapper, path, models or ModelNames())
     wrapper.module.visit(matcher)
     return matcher.results

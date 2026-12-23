@@ -33,6 +33,7 @@ from libcst.metadata import (
 
 from kwik_migrate.diffs import unified_diff
 from kwik_migrate.index import iter_python_files
+from kwik_migrate.prepare.model_names import ModelNames
 from kwik_migrate.prepare.query_match import Chain, match_chains
 from kwik_migrate.report import Entry, Report, display_path
 from kwik_migrate.writing import Rewrites
@@ -44,7 +45,11 @@ if TYPE_CHECKING:
     from libcst.metadata import BaseAssignment
 
 SQLALCHEMY = "sqlalchemy"
-NO_ARGUMENT_TERMINATORS = frozenset({"all", "first", "one", "one_or_none", "scalar", "count", "exists"})
+NO_ARGUMENT_TERMINATORS = frozenset(
+    {"all", "first", "one", "one_or_none", "scalar", "count", "exists", "scalar_subquery"}
+)
+WITHOUT_EXECUTION = frozenset({"exists", "scalar_subquery", "subquery"})
+"""The terminators that make an expression of the statement, as the methods of ``select()`` with these names do."""
 BULK_TERMINATORS = frozenset({"update", "delete"})
 BULK_METHODS = frozenset({"filter", "where", "filter_by"})
 BULK_OPTION = "synchronize_session"
@@ -111,6 +116,12 @@ def _check_arguments(chain: Chain) -> None:
     if terminator in NO_ARGUMENT_TERMINATORS and args:
         msg = f"query method {terminator!r} called with arguments"
         raise _Refusal(msg)
+    if terminator == "subquery" and not (not args or (len(args) == 1 and _is_name_of_subquery(args[0]))):
+        msg = "query method 'subquery' takes no more than a name in select()"
+        raise _Refusal(msg)
+    if terminator == "count" and any(name == "execution_options" for name, _ in chain.methods):
+        msg = "the options of 'execution_options' would be those of the subquery that select() counts, and be lost"
+        raise _Refusal(msg)
     if terminator == "get":
         if chain.methods:
             msg = f"query method 'get' after {chain.methods[0][0]!r} is not supported"
@@ -120,6 +131,10 @@ def _check_arguments(chain: Chain) -> None:
             raise _Refusal(msg)
     if terminator in BULK_TERMINATORS:
         _check_bulk(chain, terminator, args)
+
+
+def _is_name_of_subquery(arg: libcst.Arg) -> bool:
+    return not arg.star and (arg.keyword is None or arg.keyword.value == "name")
 
 
 def _check_bulk(chain: Chain, terminator: str, args: Sequence[libcst.Arg]) -> None:
@@ -346,7 +361,7 @@ def _translate_call(plan: _Plan, call: libcst.Call) -> libcst.BaseExpression:
         model = spine.query.args[0].with_changes(comma=libcst.Comma(whitespace_after=libcst.SimpleWhitespace(" ")))
         return call.with_changes(func=attribute.with_changes(value=spine.receiver), args=[model, *call.args])
     statement = _statement(spine, "select")
-    if terminator == "exists":
+    if terminator in WITHOUT_EXECUTION:
         return call.with_changes(func=attribute.with_changes(value=statement))
     if terminator == "count":
         counted = _call(
@@ -429,13 +444,14 @@ def rewrite_module(module: libcst.Module, *, path: Path) -> tuple[libcst.Module,
     Returns the new module and the entries: the matcher's, one ``QY001`` (info) per translated site and one entry
     per chain left unchanged. Chains nested in the arguments of another chain are translated inside it.
     """
-    return _rewrite(MetadataWrapper(module), path)
+    return _rewrite(MetadataWrapper(module), path, ModelNames())
 
 
-def _rewrite(wrapper: MetadataWrapper, path: Path) -> tuple[libcst.Module, list[Entry]]:
+def _rewrite(wrapper: MetadataWrapper, path: Path, models: ModelNames) -> tuple[libcst.Module, list[Entry]]:
     """Translate the chains of ``wrapper.module``; see ``rewrite_module``."""
     planner = _Planner(wrapper, path)
-    results = [r if isinstance(r, Entry) else planner.plan(r) for r in match_chains(wrapper, path=path)]
+    matched = match_chains(wrapper, path=path, models=models)
+    results = [one if isinstance(one, Entry) else planner.plan(one) for one in matched]
     plans = {id(r.chain.node): r for r in results if isinstance(r, _Plan)}
     if not plans:
         return wrapper.module, [r for r in results if isinstance(r, Entry)]
@@ -564,7 +580,9 @@ def run(
     diffs: dict[Path, str] = {}
     files = Rewrites({}, {})
     hooks: list[Entry] = []
-    for path in iter_python_files(paths, root=root):
+    paths = list(iter_python_files(paths, root=root))
+    models = ModelNames(paths, root=root)
+    for path in paths:
         parsed = _parse(path)
         if isinstance(parsed, Entry):
             report.add(parsed)
@@ -573,7 +591,7 @@ def run(
         if not RELEVANT.search(source):
             continue
         wrapper = MetadataWrapper(module, unsafe_skip_copy=True)
-        rewritten, entries = _rewrite(wrapper, path)
+        rewritten, entries = _rewrite(wrapper, path, models)
         report.extend(entries)
         hooks.extend(scan_hooks(wrapper, path=path))
         data = rewritten.code.encode(rewritten.encoding)

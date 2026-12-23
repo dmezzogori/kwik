@@ -38,6 +38,13 @@ SHAPES = [
     "[b for b in session.query(B).order_by(B.id)]",  # comprehension iteration
     "_r = session.query(B).filter(B.a_id == 1).update({B.a_id: 2})",  # result used: .rowcount appended
     "_r = session.query(B).filter(B.a_id == 1).delete()",  # filters existing rows
+    "session.query(B).execution_options(populate_existing=True).all()",
+    "session.query(B).execution_options(yield_per=2).all()",  # raises in both
+    "session.query(B.id).execution_options(yield_per=2).order_by(B.id).all()",
+    "session.query(A).filter(A.x == session.query(func.count(B.id)).filter(B.a_id == A.id).scalar_subquery()).all()",
+    "session.query(A).filter(A.id.in_(select(session.query(B.a_id).subquery()))).all()",
+    "session.query(A.id, A.x).order_by(A.id).subquery().c.keys()",
+    "session.query(A, B).join(B).subquery().c.keys()",
 ]
 
 
@@ -78,9 +85,9 @@ def engine() -> Engine:
 
 
 def translate_expression(legacy: str) -> str:
-    """Translate a one-line legacy snippet, check a ``QY001`` site was reported, and drop the added imports."""
+    """Translate a one-line legacy snippet, check that each site has a ``QY001``, and drop the added imports."""
     module, entries = rewrite_module(libcst.parse_module(legacy + "\n"), path=PATH)
-    assert [entry.code for entry in entries] == ["QY001"]
+    assert {entry.code for entry in entries} == {"QY001"}
     lines = [line for line in module.code.splitlines() if line and not line.startswith(IMPORT_PREFIX)]
     return "\n".join(lines)
 

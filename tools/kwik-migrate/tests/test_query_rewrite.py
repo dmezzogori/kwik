@@ -69,6 +69,20 @@ TABLE = [
     # .exists()
     ("session.query(A).filter(A.x == 1).exists()", "select(A).filter(A.x == 1).exists()"),
     ("session.query(A.id).exists()", "select(A.id).exists()"),
+    # .subquery() / .scalar_subquery()
+    ("sub = session.query(A).filter(A.x == 1).subquery()", "sub = select(A).filter(A.x == 1).subquery()"),
+    ("session.query(A, B).join(B).subquery('n').c.id", "select(A, B).join(B).subquery('n').c.id"),
+    ("session.query(A.id).subquery(name='n')", "select(A.id).subquery(name='n')"),
+    ("top = session.query(func.max(A.id)).scalar_subquery()", "top = select(func.max(A.id)).scalar_subquery()"),
+    # .execution_options()
+    (
+        "session.query(A).execution_options(autoflush=False).filter(A.x == 1).all()",
+        "session.execute(select(A).execution_options(autoflush=False).filter(A.x == 1)).scalars().unique().all()",
+    ),
+    (
+        "session.query(A.id).execution_options(**options).first()",
+        "session.execute(select(A.id).execution_options(**options).limit(1)).first()",
+    ),
     # .update() / .delete()
     (
         "session.query(A).filter_by(x=1).update({A.y: 2}, synchronize_session=False)",
@@ -238,6 +252,15 @@ def test_name_bound_to_something_else_is_refused(source: str) -> None:
         # terminators that take no arguments, given some
         ("session.query(A).all(1)", "QY011"),
         ("session.query(A).first(x=1)", "QY011"),
+        # .subquery() and .scalar_subquery() with what select() does not take
+        ("session.query(A).subquery(with_labels=True)", "QY011"),
+        ("session.query(A).subquery('n', True)", "QY011"),
+        ("session.query(A).subquery(*names)", "QY011"),
+        ("session.query(A.id).scalar_subquery(1)", "QY011"),
+        # options of the query that would become those of the subquery that is counted, or that get() has not
+        ("session.query(A).execution_options(x=1).count()", "QY011"),
+        ("session.query(A).execution_options(x=1).get(1)", "QY011"),
+        ("session.query(A).execution_options(x=1).update({A.y: 2})", "QY011"),
         # filter_by on several entities or on columns
         ("session.query(A, B).filter_by(x=1).all()", "QY016"),
         ("session.query(A.id).filter_by(x=1).all()", "QY016"),
@@ -285,12 +308,15 @@ def test_nested_chain_in_for_and_get() -> None:
     code, codes = _rewrite("session.query(A).get(session.query(B.id).scalar())")
     assert code.endswith("session.get(A, session.execute(select(B.id)).scalar_one_or_none())\n")
     assert codes == ["QY001"] * NESTED_SITES
+    code, codes = _rewrite("session.query(A).filter(A.id == session.query(B.id).limit(1).scalar_subquery()).one()")
+    assert "session.execute(select(A).filter(A.id == select(B.id).limit(1).scalar_subquery()))" in code
+    assert codes == ["QY001"] * NESTED_SITES
 
 
 def test_nested_refused_inner_keeps_outer_translation() -> None:
     """An inner chain left as it is does not stop the outer translation."""
-    code, codes = _rewrite("session.query(A).filter(A.id.in_(session.query(B.id).subquery())).all()")
-    assert "session.execute(select(A).filter(A.id.in_(session.query(B.id).subquery())))" in code
+    code, codes = _rewrite("session.query(A).filter(A.id.in_(session.query(B.id).cte())).all()")
+    assert "session.execute(select(A).filter(A.id.in_(session.query(B.id).cte())))" in code
     assert sorted(codes) == ["QY001", "QY011"]
 
 

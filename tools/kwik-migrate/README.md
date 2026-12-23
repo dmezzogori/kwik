@@ -438,11 +438,12 @@ Of the `prepare` commands:
 - The static list does not see relationships declared with `backref=` (the reverse side), relationships declared
   under `@declared_attr` on mixins, or assignments to several targets (`a = b = relationship(...)`). The recorder
   finds them only when the tests exercise them (`LZ011`).
-- CapWords names that are imported or not defined in the module are assumed to be mapped classes; CONSTANT_STYLE names
-  are undecidable (`QY012`). An attribute of a mapped class (`Book.Id`, `Book.Shelf_ID`) is a column whatever its
-  capitalisation; a CapWords attribute of a module (`models.Book`) is a mapped class, any other attribute of a
-  module (`models.BOOKS`) is undecidable. A name counts as a module only when it is imported or not bound at all:
-  a parameter (including `self` and `cls`), a loop target or a name assigned from anything but a class is not
-  (`obj.Id`, `self.Model`, `Book = get_model(); Book.Id` are `QY012`).
+- CapWords names that are imported or not defined in the module are assumed to be mapped classes. An imported name in
+  capitals (`ISBN`) is one when `prepare query` also gets the file that defines it, and it is a class with a base class
+  there; so give the command all of `src`. Otherwise it is undecidable (`QY012`), as `BOOKS = Table(...)` is. An
+  attribute of a mapped class (`Book.Id`, `Book.Shelf_ID`) is a column whatever its capitalisation. An attribute of a
+  module is decided as an imported name is (`models.Book`, `models.ISBN`). A name counts as a module only when it is
+  imported or not bound at all: a parameter (including `self` and `cls`), a loop target or a name assigned from
+  anything but a class is not (`obj.Id`, `self.Model`, `Book = get_model(); Book.Id` are `QY012`).
 - `--root` must be the import root of the application; otherwise the static names and the recorded classes do not
   match and every recorded relationship is reported as `LZ011`.

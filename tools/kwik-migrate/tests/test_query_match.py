@@ -135,7 +135,10 @@ def test_nodes_belong_to_the_wrapper_module() -> None:
     assert any(found)
 
 
-@pytest.mark.parametrize("method", ["get", "count", "exists", "one", "one_or_none", "scalar", "first", "all"])
+TERMINATORS = ["get", "count", "exists", "one", "one_or_none", "scalar", "first", "all", "subquery", "scalar_subquery"]
+
+
+@pytest.mark.parametrize("method", TERMINATORS)
 def test_terminators(method: str) -> None:
     """Terminators."""
     [chain] = _chains(f"session.query(A).{method}()")
@@ -170,10 +173,9 @@ def test_unterminated(source: str) -> None:
         "with_entities(A.id)",
         "from_self()",
         "yield_per(10)",
-        "subquery()",
-        "scalar_subquery()",
+        "cte()",
+        "correlate(A)",
         "with_for_update()",
-        "execution_options(x=1)",
         "select_from(A)",
         "union(B)",
     ],
@@ -198,7 +200,7 @@ def test_slicing_is_unsupported() -> None:
 
 def test_unsupported_method_on_nested_query_does_not_hide_outer_chain() -> None:
     """Unsupported method on nested query does not hide outer chain."""
-    source = "session.query(A).filter(A.id.in_(session.query(B.id).subquery())).all()"
+    source = "session.query(A).filter(A.id.in_(session.query(B.id).cte())).all()"
     assert len(_chains(source)) == 1
     assert _codes(source) == ["QY011"]
 
