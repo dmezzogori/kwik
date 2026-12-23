@@ -444,6 +444,19 @@ def test_a_coroutine_of_a_registry_that_a_thread_gets(tmp_path: Path) -> None:
     assert (entry.code, "a decorator keeps it" in entry.message) == ("CV022", True)
 
 
+def test_what_enters_a_manager_that_has_to_change(tmp_path: Path) -> None:
+    """In a second run the entry of the manager speaks for it: it has one again once the manager is an async one."""
+    source = (
+        "from contextlib import contextmanager\nengine = create_engine(1)\n@contextmanager\ndef work():\n"
+        "    with create_session(engine) as s:\n        yield s\n"
+        "async def alone():\n    with create_session(engine) as s:\n        s.scalar(1)\n"
+        "class Base:\n    def __init__(self, session: Session):\n        self.session = session\n"
+        "    def run(self):\n        again(lambda: self.session).scalar(1)\n        with work() as s:\n"
+        "            s.scalar(1)\ndef again(make):\n    return make()\n"
+    )
+    assert "CV022" in codes(source_analysis(tmp_path, source))
+
+
 @pytest.mark.parametrize(
     ("source", "places"),
     [

@@ -205,6 +205,9 @@ def check_nothing_is_forgotten(
     named = {name for entry in last.entries for name in re.findall(r"`([^`]+)`", entry.message)}
     # A class that a plain ``with`` enters has one entry for both of its methods.
     named |= {f"{name}{end}" for name in named for end in PLAIN_WITH}
+    # One that makes a sync session has one that speaks for the functions which enter it: they change once it has.
+    managers = {item.holder for item in second.blocked if item.reason == findings.MANAGES and item.cause is None}
+    named |= {caller for name in managers & named for caller in callers.get(name, ())}
     # The entry of a listener that something of kwik takes the place of speaks for all that the listener does.
     heard = second.listeners.replaced.functions if any(entry.code == "CV072" for entry in last.entries) else set()
     modules = first.facts.symbols.index.modules

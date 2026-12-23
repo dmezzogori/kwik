@@ -554,9 +554,7 @@ class _Rules:
         # What an event handler gives the wrong session is right with the one that the handler is given.
         in_handlers = {item.target for item in self._analysis.blocked if item.reason == findings.OF_HANDLER}
         covered |= in_handlers - self._analysis.out_of_sight.keys()
-        # One that calls a coroutine function from a table has to change, as the entry of the table says.
-        of_kept = {site.caller for site in self._code.calls if site.node in self._analysis.of_kept}
-        covered |= (of_kept | self._analysis.giving_to_kept) - self._analysis.out_of_sight.keys()
+        covered |= (self._calling_kept | self._analysis.giving_to_kept) - self._analysis.out_of_sight.keys()
         passed_on = self._analysis.passed_on
         covered |= {name for names in passed_on.values() for name in names} - self._analysis.out_of_sight.keys()
         covered |= self._analysis.unresolved.dropping | self._analysis.right_elsewhere
@@ -584,6 +582,11 @@ class _Rules:
         return found
 
     @cached_property
+    def _calling_kept(self) -> frozenset[str]:
+        """Those that call a coroutine function from a table have to change, as the entry of the table says."""
+        return frozenset(site.caller for site in self._code.calls if site.node in self._analysis.of_kept)
+
+    @cached_property
     def _asked_to_change(self) -> set[str]:
         """
         The functions that the entry of something else asks to change, whatever their session is.
@@ -592,7 +595,7 @@ class _Rules:
         """
         analysis, symbols = self._analysis, self._symbols
         managers = {item.holder for item in analysis.blocked if item.reason == findings.MANAGES and item.cause is None}
-        found = {site.caller for site in self._code.calls if site.node in analysis.of_kept}
+        found = {*self._calling_kept}
         for site in self._code.entered if managers else ():
             called = symbols.functions_behind(site.node.func, site.scope) if isinstance(site.node, libcst.Call) else ()
             found |= {site.caller for info in called if info.name in managers}
