@@ -6,7 +6,8 @@ nothing and only hands the session on: what is not awaited there fails in silenc
 the objects with a ``__call__``, that FastAPI calls; the constructor of a class can be no coroutine function.
 
 Such a function is converted when it is for FastAPI and nothing else. What calls it would have to await it, and what
-gets it in another way too: for them it stays as it is, and the report says what kwik will say.
+gets it in another way too: for them it stays as it is, and the report says what kwik will say. So does one that works
+on another database with a sync engine, as an older one often has: it has a thread for that, which a coroutine lacks.
 """
 
 from __future__ import annotations
@@ -51,6 +52,8 @@ WITH_SESSION = frozenset(
 """The types that are annotated with them."""
 CALL = "__call__"
 ROUTES = frozenset({ROUTE, WEBSOCKET})
+RUN_AT_ONCE = frozenset({"call", "unproven", "implicit"})
+"""The kinds of the edges to what a function runs, or may run, in its own thread."""
 
 
 @dataclass(frozen=True)
@@ -69,7 +72,12 @@ class SessionDependencies:
     others: dict[str, OtherUse | None]
     """Each of them, with the first place in sight that uses it in another way."""
     alone: frozenset[str]
-    """Those that nothing else uses, as far as their code tells it."""
+    """Those that nothing else uses, as far as their code tells it, and that only hand on what they get."""
+    with_sync: Mapping[str, Site[libcst.Call]]
+    """
+    Those that work on a session, connection or engine that stays sync, each with the first call that does so. It may
+    be in a function that they call.
+    """
 
 
 def find_session_dependencies(
@@ -88,17 +96,61 @@ def find_session_dependencies(
     registered = _Registered(symbols, graph, routes, in_tests)
     asked = [name for name in registered.functions if _is_plain(name, symbols, graph) and _gets_session(name, symbols)]
     others = {name: next(filter(None, map(registered.other_use, families.of(name))), None) for name in asked}
+    work = _SyncWork(symbols, graph)
+    with_sync = {name: site for name in others if (site := next(filter(None, map(work.of, families.of(name))), None))}
     alone = (
         name
         for name, other in others.items()
-        if other is None and all(registered.is_in_sight(one) for one in families.of(name))
+        if other is None and name not in with_sync and all(registered.is_in_sight(one) for one in families.of(name))
     )
-    return SessionDependencies(others, frozenset(alone))
+    return SessionDependencies(others, frozenset(alone), with_sync)
 
 
 def _is_plain(name: str, symbols: SymbolIndex, graph: CallGraph) -> bool:
     """Tell whether FastAPI gets a plain function: a decorator of the project may put a coroutine function there."""
     return not any(symbols.functions[one].is_async for one in (name, *graph.wrappers.get(name, ())))
+
+
+class _SyncWork:
+    """
+    Finds what a function does with a session, connection or engine that stays sync, or with an object that has one.
+
+    In the event loop, that would stop everything else until the database answers. To give the session to a new object
+    of the project is no such work.
+
+    Not seen: what the constructor or a property of such an object does with it, and what a function does that is given
+    to another one, which calls it.
+    """
+
+    def __init__(self, symbols: SymbolIndex, graph: CallGraph) -> None:
+        self._symbols, self._graph = symbols, graph
+        self._calls: dict[str, list[Site[libcst.Call]]] = {}
+        for site in graph.code.calls:
+            self._calls.setdefault(site.caller, []).append(site)
+        self._own: dict[str, Site[libcst.Call] | None] = {}
+        """The first such call in the code of each function that was read."""
+
+    def of(self, function: str) -> Site[libcst.Call] | None:
+        """Return the first call that does such work in a function, or else in what it calls."""
+        pending, reached = [function], {function}
+        for name in pending:  # it grows
+            if name not in self._own:
+                self._own[name] = next(filter(self._is_work, self._calls.get(name, ())), None)
+            if (found := self._own[name]) is not None:
+                return found
+            for edge in self._graph.edges_from(name):
+                is_new = edge.kind in RUN_AT_ONCE and edge.callee not in reached
+                if is_new and not self._symbols.functions[edge.callee].is_async:
+                    reached.add(edge.callee)
+                    pending.append(edge.callee)
+        return None
+
+    def _is_work(self, site: Site[libcst.Call]) -> bool:
+        func = site.node.func
+        used = [func, *([func.value] if isinstance(func, libcst.Attribute) else [])]
+        if self._symbols.resolve(func, site.scope) not in self._symbols.classes:
+            used += [arg.value for arg in site.node.args]
+        return any(self._symbols.origins.value(one, site.scope).is_sync for one in used)
 
 
 class _Registered:

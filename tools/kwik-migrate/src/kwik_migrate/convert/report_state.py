@@ -98,6 +98,16 @@ WARNED = (
     "nothing can be awaited there"
 )
 MAKE_ASYNC = "make it `async def`, also when it only hands on what it gets"
+WARNED_WITH_SYNC = (
+    "`{}` gets the session of the request and stays `def`, since it also works on a sync engine or session, as in {}, "
+    "which would block the event loop: kwik warns about it each time the application starts"
+)
+KEEP_OUT_OF_LOOP = (
+    "keep it `def`, and give it neither the session nor a context of kwik (`current_user` of `kwik.dependencies` gives "
+    "the user alone); or make it `async def`{}, and `await run_blocking(...)` of `kwik.concurrency` for the work on "
+    "that engine"
+)
+"""What to do about one that has another database beside that of the request."""
 AWAIT_CALLS = ", and await each call of it, as that in `{}`, line {}"
 AWAIT_GIVEN = ", once what gets it in `{}`, line {}, awaits it"
 ADD_ROOT = "add it to `async_roots` when async code runs it"
@@ -812,7 +822,7 @@ class _Rules:
             for site in self._code.calls
             if any(self._place(module, value) in wrong for module, value in self._values_of(site.node.func, site.scope))
         }
-        told: set[str] = set()
+        told, with_sync = set[str](), self._facts.session_dependencies.with_sync
         for info, uses in self._kept.items():
             has_own, is_async = all(use.is_own for use in uses), any(use.shared for use in uses)
             is_async = is_async or info.name in on_async_engine
@@ -832,6 +842,8 @@ class _Rules:
                 code, says = "CV027", REFUSED
                 fix = OTHER_OBJECT if fix.endswith(NOTHING_TO_DO) else f"{fix}; {OTHER_OBJECT}"
             asking = self._sources.get(info.name)
+            if asking is None and code == "CV021" and fix == NOTHING_TO_DO and info.name in with_sync:
+                continue  # it has the entry of a dependency
             if asking is not None and not is_sure and code == "CV021":
                 says_so, instead = asking
                 reason, fix = f"{reason}, and {says_so}", MAKE_SOURCE_ASYNC.format(instead)
@@ -892,7 +904,8 @@ class _Rules:
         Yield ``CV021`` for each dependency or route that stays sync and gets the session from kwik, which warns then.
 
         One that has an entry already, or is ``told`` of, has none: what that asks for makes it a coroutine function, or
-        says why it is none.
+        says why it is none. One that works on a sync engine as well is right as it is but for that warning, and as a
+        coroutine function it needs a thread for this work.
         """
         analysis, facts = self._analysis, self._facts
         told = {*told, *analysis.split_needed}
@@ -900,12 +913,18 @@ class _Rules:
         for name, other in facts.session_dependencies.others.items():
             if name in analysis.to_async or name in told:
                 continue
-            info, fix = self._symbols.functions[name], MAKE_ASYNC
+            info, message, fix, more = self._symbols.functions[name], WARNED.format(name), MAKE_ASYNC, ""
             if other is not None:
-                fix += (AWAIT_CALLS if other.is_call else AWAIT_GIVEN).format(other.holder, other.line)
+                more = (AWAIT_CALLS if other.is_call else AWAIT_GIVEN).format(other.holder, other.line)
             elif (reason := analysis.sync_only.get(name)) in FIXES:
-                fix += f"; {FIXES[reason]}"
-            yield self._entry("CV021", info.module, info.span.line, WARNED.format(name), fix)
+                more = f"; {FIXES[reason]}"
+            if (work := facts.session_dependencies.with_sync.get(name)) is None:
+                fix += more
+            else:
+                place = "" if work.caller == name else f" in `{work.caller}`"
+                message = WARNED_WITH_SYNC.format(name, f"`{self._shown(work.module, work.node.func)}`{place}")
+                fix = KEEP_OUT_OF_LOOP.format(more)
+            yield self._entry("CV021", info.module, info.span.line, message, fix)
 
     def _values_of(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[tuple[str, libcst.BaseExpression]]:
         """Yield what a variable or an attribute is assigned in sight, each with its module."""

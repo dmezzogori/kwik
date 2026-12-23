@@ -1637,7 +1637,7 @@ def test_a_function_that_gets_sessions_of_both_kinds(tmp_path: Path) -> None:
     """
     In a task that is left both are sync, so the entry of the function names the code that has one of each.
 
-    That is a route, which becomes a coroutine: the sync session blocks the event loop there.
+    That is a route, which stays in its thread: the sync session would block the event loop.
     """
     routes = (
         f"{API}def copy(first: Session, second: Session):\n    second.add(first.scalar(1))\n    second.flush()\n"
@@ -1648,7 +1648,7 @@ def test_a_function_that_gets_sessions_of_both_kinds(tmp_path: Path) -> None:
         f"@queue.task(bind=True)\ndef t(self):\n{PLAIN_BODY}        copy(Session(old), db)\n"
     )
     entries = _convert(tmp_path, source, web=routes).entries
-    assert [entry.code for entry in entries] == ["CV040", "CV020", "CV024"]
+    assert [entry.code for entry in entries] == ["CV040", "CV020", "CV021"]
     assert "from one call in `app.web.route`" in entries[1].message
 
 

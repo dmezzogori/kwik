@@ -354,3 +354,96 @@ def test_a_dependency_that_blocks(tmp_path: Path) -> None:
     )
     result = convert_(tmp_path, source)
     assert (is_async(result), {entry.code for entry in result.entries}) == (True, {"CV070"})
+
+
+OLD = (
+    "from contextlib import contextmanager\nfrom kwik.concurrency import run_blocking\n"
+    "from kwik.dependencies import current_user\nfrom sqlalchemy import create_engine\n"
+    "from sqlalchemy.orm import sessionmaker\nengine = create_engine('x')\nOldSession = sessionmaker(engine)\n"
+    "def get_old():\n    with OldSession() as session:\n        yield session\n"
+    "Old = Annotated[Plain, Depends(get_old)]\n"
+    "@contextmanager\ndef old_scope():\n    with OldSession() as session:\n        yield session\n"
+    "class Books:\n    def __init__(self, session: Plain):\n        self.session = session\n"
+    "    def count(self):\n        return self.session.scalar(1)\n"
+    "def get_books(old: Old):\n    return Books(old)\n"
+    "def count(session: Plain):\n    return session.scalar(1)\n"
+    "def count_all():\n    with engine.connect() as connection:\n        return connection.scalar(1)\n"
+    "def twice(function):\n    @functools.wraps(function)\n    def wrapper():\n        return function() + function()\n"
+    "    return wrapper\n@twice\ndef count_twice():\n    return count_all()\n"
+)
+"""A second database, with an engine that stays sync, and what works on it."""
+
+
+@pytest.mark.parametrize(
+    ("parameter", "body", "work"),
+    [
+        ("old: Annotated[Plain, Depends(get_old)]", "return old.scalar(1)", "`old.scalar`"),
+        ("old: Old", "return old.scalar(1)", "`old.scalar`"),
+        ("old: Plain = Depends(get_old)", "return old.scalar(1)", "`old.scalar`"),
+        ("n: int", "with old_scope() as old:\n        return old.scalar(1)", "`old.scalar`"),
+        ("n: int", "with old_scope() as old:\n        yield Books(old)", "`OldSession` in `app.deps.old_scope`"),
+        ("n: int", "with engine.connect() as old:\n        return old.scalar(1)", "`engine.connect`"),
+        ("n: int", "with OldSession() as old:\n        return old.scalar(1)", "`OldSession`"),
+        ("old: Old", "return count(old)", "`count`"),
+        ("n: int", "return count_all()", "`engine.connect` in `app.deps.count_all`"),
+        ("n: int", "return count_twice()", "`engine.connect` in `app.deps.count_all`"),
+        ("old: Old", "return Books(old).count()", "`Books(old).count`"),
+        ("books: Annotated[Books, Depends(get_books)]", "return books.count()", "`books.count`"),
+        ("old: Old", "return other(old)", "`other`"),
+    ],
+)
+def test_what_works_on_a_second_database(tmp_path: Path, parameter: str, body: str, work: str) -> None:
+    """It would block the event loop and stays in its thread; its entry says what works, for a route as well."""
+    function = f"(context: UserContext, {parameter}):\n    {body}\n"
+    code = {"dependency": f"def dependency{function}{USED}", "route": f"@router.get('/')\ndef route{function}"}
+    for name in ("dependency",) if "yield" in body else code:
+        result = convert_(tmp_path / name, f"{OLD}{code[name]}")
+        assert not is_async(result, name)
+        [entry] = [one for one in result.entries if one.message.startswith(f"`app.deps.{name}` ")]
+        assert said([entry]) == [("CV021", "review")]
+        assert f"as in {work}, which would block the event loop: {WARNS}" in entry.message
+        assert (entry.fix or "").startswith("keep it `def`, and give it neither the session nor a context of kwik")
+        assert "or make it `async def`, and `await run_blocking(...)`" in (entry.fix or "")
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        "(context: UserContext, old: Old):\n    return Report(old)\n",
+        "(context: UserContext, old: Old):\n    return old, context.user\n",
+        "(context: UserContext, n: Annotated[int, Depends(get_books)]):\n    return n\n",
+        "(context: UserContext, tasks: BackgroundTasks):\n    tasks.add_task(count_all)\n",
+        "(context: UserContext):\n    threading.Thread(target=count_all).start()\n",
+        "(context: UserContext):\n    return other(context.session)\n",
+    ],
+)
+def test_what_leaves_a_second_database_to_others(tmp_path: Path, function: str) -> None:
+    """It blocks nothing, and becomes a coroutine function as any other does."""
+    imports = "import threading\nfrom fastapi import BackgroundTasks\n"
+    result = convert_(tmp_path, f"{imports}{OLD}@router.get('/')\ndef route{function}")
+    assert is_async(result, "route")
+    assert not [entry for entry in result.entries if entry.message.startswith("`app.deps.route` ")]
+
+
+def test_a_second_database_in_what_code_calls_as_well(tmp_path: Path) -> None:
+    """As a coroutine function, it has to be awaited there too."""
+    called = "def dependency(session: Session, old: Old):\n    return old.scalar(1)\ndef outer(session, old):\n"
+    result = convert_(tmp_path, f"{OLD}{called}    return dependency(session, old)\n{USED}")
+    [entry] = [one for one in result.entries if one.message.startswith("`app.deps.dependency` ")]
+    assert "and await each call of it, as that in `app.deps.outer`, line" in (entry.fix or "")
+    assert "and `await run_blocking(...)`" in (entry.fix or "")
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        "async def route(context: UserContext, old: Old):\n    return await run_blocking(old.scalar, 1)\n",
+        "async def route(context: UserContext):\n    return await run_blocking(count_all)\n",
+        "def route(user: current_user, old: Old):\n    return count(old)\n",
+    ],
+)
+def test_a_second_database_that_is_right(tmp_path: Path, function: str) -> None:
+    """What the entry says works, and has no entry then."""
+    result = convert_(tmp_path, f"{OLD}@router.get('/')\n{function}")
+    assert result.files["src/app/deps.py"].endswith(function)
+    assert not [one for one in result.entries if one.message.startswith("`app.deps.route` ") and "kwik" in one.message]

@@ -319,7 +319,8 @@ match. It rewrites only what it can prove right; the rest is in the report. **It
 
 A dependency or a route that gets the session of the request, or a context, becomes `async def` also when it only hands
 it on, since kwik 2.0 names each plain one in a warning when the application starts. When other code of the project uses
-such a function too, or a decorator that the tool does not know changes it, it stays as it is, and has a `CV021`.
+such a function too, a decorator that the tool does not know changes it, or it works on a second database with a sync
+engine, it stays as it is, and has a `CV021`.
 
 A project of 200 files takes about a minute, more on a busy machine, and nothing is printed before the end.
 
