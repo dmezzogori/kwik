@@ -151,7 +151,9 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    - mocks and patches in the tests that the first report only asked to check (`CV050`), and other functions of a test
      that nothing awaits, which the test shows when it runs;
    - the calls of a function that you made `async def` and that uses neither a session nor kwik, when all of them only
-     hand on what they get, as `return fetch(code)` in a function that nothing in sight calls: such code may be right;
+     hand on or keep what they get: `return fetch(code)` in a function that nothing in sight calls or in a dependency,
+     `self.text = fetch(code)`, `texts[code] = fetch(code)`, `log.info("%s", fetch(code))`, or a variable that gets
+     another value too. Such code may be right, so look at these calls yourself;
    - where a function goes that the first conversion made a coroutine only because it called `asyncio.run`, and that
      uses neither a session nor kwik: nothing shows by then that it was a plain function, unless a call in sight drops
      what it gives or uses it as a plain value. A table that has it (`CV022`), and a property or an `__init__` that hands

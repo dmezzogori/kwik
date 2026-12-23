@@ -1070,6 +1070,7 @@ TAKEN_FOR_PLAIN = (
     ("def f():\n    load(1)\nasync def g():\n    await f()\n", ["load"]),
     ("def f():\n    return load(1)\nf()\n", ["load"]),
     ("async def f():\n    return load(1)\nasync def g():\n    await f()\n", ["load"]),
+    ("def f():\n    if (x := load(1)):\n        return 1\n", ["load"]),
 )
 """Calls that drop what they get, or use it as no coroutine can be used: they alone show that it was none before."""
 
@@ -1082,7 +1083,6 @@ TAKEN_FOR_PLAIN = (
         ("def f(x: Shelf):\n    return x.fetch(1)\n", ["x.fetch"]),
         ("def f(x):\n    return x.fetch(1)\n", ["x.fetch"]),
         ("def f():\n    x: int = load(1)\n", ["load"]),
-        ("def f():\n    if (x := load(1)):\n        return 1\n", ["load"]),
         ("def f():\n    print(load(1))\n", ["load"]),
         ("def f(xs):\n    return [load(x) for x in xs]\n", ["load"]),
         ("x = load(1)\n", ["load"]),
@@ -1185,6 +1185,11 @@ AS_VALUES = (
     *("first, second = fetch(1)", "return [*fetch(1)]", "x = fetch(1)\n    return x.upper()"),
     *("x = fetch(1)\n    if x is None:\n        made()", "x = fetch(1)\n    return f'{x}'", "return int(fetch(1))"),
     *("self.assertEqual(fetch(1), 'a')", "return sorted(fetch(1))"),
+    # The result has a variable first, or is what a model is made of.
+    *("x: str = fetch(1)\n    return x.upper()", "if (x := fetch(1)):\n        return x", "x = ''\n    x += fetch(1)"),
+    *("made(x := fetch(1))\n    return x.upper()", "x = fetch(1)\n    return int(x)"),
+    *("match fetch(1):\n        case 'a':\n            made()", "x = fetch(1)\n    match x:\n        case 'a': ..."),
+    "return Row(name=fetch(1))",
 )
 """What code does with the text that a function gives, and that it cannot do with a coroutine."""
 
@@ -1196,7 +1201,8 @@ def test_what_calls_a_function_that_somebody_made_a_coroutine(tmp_path: Path, aw
     others = (
         "def bare():\n    return fetch(1)\ndef given():\n    made(fetch(1))\nasync def right():\n    await fetch(1)\n"
     )
-    entries = entries_of(tmp_path, f"{CORRECTED[awaits]}def f():\n    {use}\n{others}")
+    row = "class Row(BaseModel):\n    name: str\n"
+    entries = entries_of(tmp_path, f"{row}{CORRECTED[awaits]}def f():\n    {use}\n{others}")
     assert [(entry.code, entry.message.split("`")[3]) for entry in entries] == [
         ("CV010", f"app.m.{name}") for name in ("f", "bare", "given")
     ]
@@ -1210,6 +1216,13 @@ def test_what_calls_a_function_that_somebody_made_a_coroutine(tmp_path: Path, aw
         *("asyncio.create_task(fetch(1))", "return asyncio.gather(fetch(1))", "x = fetch(1)\n    return x"),
         *("x = fetch(1)\n    x.close()", "return fetch(1) if made() else None", "return made() or fetch(1)"),
         *("return lambda: fetch(1)", "yield fetch(1)", "return partial(fetch, 1)"),
+        *(
+            "x: Hook = fetch(1)\n    return x",
+            "if made(x := fetch(1)):\n        return x",
+            "xs = []\n    xs += [fetch(1)]",
+        ),
+        *("x = fetch(1)\n    return {'a': x}", "x = fetch(1)\n    x = made(x)\n    return x.name"),
+        "return Hook(a=fetch(1))",
     ],
 )
 def test_a_coroutine_that_code_hands_on(tmp_path: Path, use: str) -> None:
@@ -1223,6 +1236,7 @@ FINDS = (
 )
 IN_ROUTE = "@router.get('/')\ndef route(code):\n    return {}\n"
 BETWEEN = "def price(code):\n    return fetch(code)\n"
+VARIABLE = "def price(code):\n    found{} = fetch(code)\n    return found\n"
 
 
 @pytest.mark.parametrize(
@@ -1232,7 +1246,11 @@ BETWEEN = "def price(code):\n    return fetch(code)\n"
         (CORRECTED["httpx"] + IN_ROUTE.format("fetch(code)"), "fetch"),
         (CORRECTED["httpx"] + IN_ROUTE.format("{'text': [fetch(code)]}"), "fetch"),
         (CORRECTED["httpx"] + IN_ROUTE.format("fetch(code)").replace("def", "async def"), "fetch"),
+        (CORRECTED["httpx"] + IN_ROUTE.format("found").replace("    r", "    found = fetch(code)\n    r"), "fetch"),
+        (CORRECTED["httpx"] + IN_ROUTE.format("[a]").replace("    r", "    a: str = fetch(code)\n    r"), "fetch"),
         # What is done with what another function gives back.
+        (f"{CORRECTED['httpx']}{VARIABLE.format('')}{IN_ROUTE.format('price(code)')}", "fetch"),
+        (f"{CORRECTED['httpx']}{VARIABLE.format(': str')}def f():\n    x = price(1)\n    return x * 2\n", "fetch"),
         (
             CORRECTED["httpx"]
             + BETWEEN.replace("def", "async def")
@@ -1260,7 +1278,11 @@ def test_where_a_coroutine_ends_that_is_given_back(tmp_path: Path, source: str, 
 
 @pytest.mark.parametrize(
     ("between", "use"),
-    [(BETWEEN, "await price(code)"), (BETWEEN.replace("def", "async def"), "await (await price(code))")],
+    [
+        *((BETWEEN, "await price(code)"), (BETWEEN.replace("def", "async def"), "await (await price(code))")),
+        *((VARIABLE.format(""), "await price(code)"), (VARIABLE.format(": Hook"), "{'a': await price(code)}")),
+        (VARIABLE.format("").replace("def", "async def"), "await (await price(code))"),
+    ],
 )
 def test_a_coroutine_that_is_given_back_to_what_awaits_it(tmp_path: Path, between: str, use: str) -> None:
     """The function between them is right as it is."""

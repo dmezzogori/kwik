@@ -67,7 +67,7 @@ OF_COROUTINES = frozenset({"close", "send", "throw", "__await__"})
 AS_VALUE = matchers.OneOf(
     *(matchers.Expr(), matchers.FormattedStringExpression(), matchers.Comparison(), matchers.ComparisonTarget()),
     *(matchers.BinaryOperation(), matchers.UnaryOperation(), matchers.Subscript()),
-    *(matchers.If(), matchers.While(), matchers.CompIf(), matchers.Assert()),
+    *(matchers.If(), matchers.While(), matchers.CompIf(), matchers.Assert(), matchers.AugAssign(), matchers.Match()),
 )
 """What an expression is in when code uses it as no coroutine can be used, or drops it."""
 TAKE_VALUES = frozenset(
@@ -141,13 +141,28 @@ class _Fates:
         return any(self._is_reader(parents[one], one, parents, scope) for one in nodes)
 
     def is_read_as_value(self, node: libcst.CSTNode, module: str, caller: str) -> bool:
-        """Tell whether ``caller`` drops what an expression gives, or uses it, or its variable, as a plain value."""
+        """Tell whether ``caller`` drops what an expression gives, or uses it as a plain value in its place."""
         parents, scope = self._parents_in(module), self._symbols.scope_named(caller, module)
-        nodes: list[libcst.CSTNode] = [node]
+        return self._is_value(parents[node], node, parents, scope)
+
+    def places_of(self, node: libcst.CSTNode, module: str, caller: str) -> list[libcst.CSTNode]:
+        """Return where ``caller`` has what an expression gives: in its place, or where it reads the variable of it."""
+        parents, scope = self._parents_in(module), self._symbols.scope_named(caller, module)
         match parents[node]:
-            case libcst.Assign(targets=[libcst.AssignTarget(target=libcst.Name() as target)]):
-                nodes = self._reads_of(target, parents, scope)
-        return any(self._is_value(parents[one], one, parents, scope) for one in nodes)
+            case libcst.NamedExpr(target=target) as named:
+                return [named, *self._reads_of(target, parents, scope)]
+            case (
+                libcst.Assign(targets=[libcst.AssignTarget(target=libcst.Name() as target)])
+                | libcst.AnnAssign(target=libcst.Name() as target)
+            ):
+                return self._reads_of(target, parents, scope)
+        return [node]
+
+    def is_given_back(self, node: libcst.CSTNode, place: libcst.CSTNode, module: str, caller: str) -> bool:
+        """Tell whether ``caller`` gives back at a ``place`` what ``node`` gives, and not a function that is in it."""
+        parents = self._parents_in(module)
+        is_own = self._function_around(place, parents) is self._function_around(node, parents)
+        return is_own and self.of(place, module, caller) == "returned"
 
     def _is_value(self, parent: libcst.CSTNode, node: libcst.CSTNode, parents: Parents, scope: Scope) -> bool:
         match parent:
@@ -157,7 +172,9 @@ class _Fates:
                 return name not in OF_COROUTINES
             case libcst.Arg() if isinstance(call := parents[parent], libcst.Call):
                 is_checked = isinstance(call.func, libcst.Attribute) and call.func.attr.value.startswith("assert")
-                if is_checked or self._symbols.resolve(call.func, scope) in TAKE_VALUES:
+                name = self._symbols.resolve(call.func, scope) or ""
+                made = (name, *self._symbols.order_behind(name))
+                if is_checked or name in TAKE_VALUES or not names.TAKE_RESULTS.isdisjoint(made):
                     return True
         return matchers.matches(parent, AS_VALUE) or self._is_reader(parent, node, parents, scope)
 
@@ -247,13 +264,15 @@ class _Fates:
 
     def _reach_of(self, target: libcst.BaseExpression, parents: Parents) -> libcst.CSTNode:
         """Return the function that has a variable, or the class of the object that has an attribute."""
-        around: libcst.CSTNode = target
         is_shared = (_name_of(target) or "").startswith(("self.", "cls."))
-        while not isinstance(around, libcst.Module | libcst.ClassDef) and (
-            is_shared or not isinstance(around, libcst.FunctionDef)
-        ):
-            around = parents[around]
-        return around
+        return self._function_around(target, parents, or_class=is_shared)
+
+    def _function_around(self, node: libcst.CSTNode, parents: Parents, *, or_class: bool = False) -> libcst.CSTNode:
+        """Return the function, class or module that has some code: with ``or_class``, not a function."""
+        kinds = (libcst.Module, libcst.ClassDef, *(() if or_class else (libcst.FunctionDef,)))
+        while not isinstance(node, kinds):
+            node = parents[node]
+        return node
 
 
 class Conversions:
@@ -307,13 +326,14 @@ class Conversions:
                 node = self._fates.await_of(call, module) if is_inner else call
                 if call not in facts.calls_at or node is None or self._fates.of(node, module, caller) == "used":
                     continue
-                if self._fates.is_read_as_value(node, module, caller):
+                places = self._fates.places_of(node, module, caller)
+                if any(self._fates.is_read_as_value(place, module, caller) for place in places):
                     return True
-                if self._fates.of(node, module, caller) != "returned":
-                    continue
-                if facts.is_last(caller):
+                back = [place for place in places if self._fates.is_given_back(node, place, module, caller)]
+                if back and facts.is_last(caller):
                     return True
-                pending += {caller} - {*pending} if self._fates.is_whole_result(node, module) else ()
+                is_whole = any(self._fates.is_whole_result(place, module) for place in back)
+                pending += {caller} - {*pending} if is_whole else ()
         return False
 
     def with_corrected(self, corrected: Iterable[str]) -> frozenset[str]:
