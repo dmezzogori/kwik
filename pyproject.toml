@@ -40,12 +40,17 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.1,<2.2",
     "pydantic-settings>=2.10.1",
     "loguru>=0.7.3",
-    "testcontainers>=4.15.0",
-    "pytest>=8.0.0",
-    "pytest-asyncio>=1.2",
-    "httpx2>=2.18",
     # Replaces uvicorn.workers, deprecated since uvicorn 0.30 and slated for removal.
     "uvicorn-worker>=0.4.0",
+]
+
+[project.optional-dependencies]
+# What `kwik.testing` imports and the rest of kwik does not.
+testing = [
+    "httpx2>=2.18",
+    "pytest>=8.0.0",
+    "pytest-asyncio>=1.2",
+    "testcontainers>=4.15.0",
 ]
 
 [project.urls]
@@ -56,6 +61,7 @@ Issues = "https://github.com/dmezzogori/kwik/issues"
 
 [dependency-groups]
 dev = [
+    "kwik[testing]",
     "pre-commit>=4.2.0",
     "pytest-cov>=6.2.1",
     "ruff>=0.17.0",

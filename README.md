@@ -47,6 +47,14 @@ $ uv add kwik
 
 It will install Kwik and all its dependencies.
 
+The test client, the fixtures and the other tools of `kwik.testing` need pytest, Testcontainers and more, which the extra `testing` installs. Add it to the development dependencies of your application:
+
+```console
+$ uv add --dev "kwik[testing]"
+```
+
+or, with pip, `pip install "kwik[testing]"`.
+
 ## Development
 
 ### Setup

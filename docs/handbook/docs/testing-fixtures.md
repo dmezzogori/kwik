@@ -6,7 +6,7 @@ title: Testing Fixtures
 
 Kwik provides reusable pytest fixtures for spinning up a real PostgreSQL database, creating sessions and contexts, and seeding common users/roles/permissions. This page documents each fixture in detail and shows how to override them when needed. How to use them in tests, and the rules that a test keeps, are on the page [Testing](testing.md).
 
-To enable fixtures in your test suite, add this to the `conftest.py` at the root of your tests:
+To enable fixtures in your test suite, install `kwik[testing]` and add this to the `conftest.py` at the root of your tests:
 
 ```python
 pytest_plugins = ["kwik.testing.fixtures"]

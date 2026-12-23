@@ -1006,21 +1006,26 @@ dependencies = [
     { name = "greenlet" },
     { name = "gunicorn" },
     { name = "httptools" },
-    { name = "httpx2" },
     { name = "loguru" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic", extra = ["email"] },
     { name = "pydantic-settings" },
     { name = "pyjwt" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "uvicorn-worker" },
+]
+
+[package.optional-dependencies]
+testing = [
+    { name = "httpx2" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
-    { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "testcontainers" },
-    { name = "uvicorn-worker" },
 ]
 
 [package.dev-dependencies]
 dev = [
+    { name = "kwik", extra = ["testing"] },
     { name = "mypy" },
     { name = "pre-commit" },
     { name = "pytest-cov" },
@@ -1037,21 +1042,23 @@ requires-dist = [
     { name = "greenlet", specifier = ">=3.0" },
     { name = "gunicorn", specifier = ">=26.2.1,<28" },
     { name = "httptools", specifier = ">=0.8.0,<0.10" },
-    { name = "httpx2", specifier = ">=2.18" },
+    { name = "httpx2", marker = "extra == 'testing'", specifier = ">=2.18" },
     { name = "loguru", specifier = ">=0.7.3" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
     { name = "pydantic", extras = ["email"], specifier = ">=2.0.0,<3.0.0" },
     { name = "pydantic-settings", specifier = ">=2.10.1" },
     { name = "pyjwt", specifier = ">=2.15.0" },
-    { name = "pytest", specifier = ">=8.0.0" },
-    { name = "pytest-asyncio", specifier = ">=1.2" },
+    { name = "pytest", marker = "extra == 'testing'", specifier = ">=8.0.0" },
+    { name = "pytest-asyncio", marker = "extra == 'testing'", specifier = ">=1.2" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1,<2.2" },
-    { name = "testcontainers", specifier = ">=4.15.0" },
+    { name = "testcontainers", marker = "extra == 'testing'", specifier = ">=4.15.0" },
     { name = "uvicorn-worker", specifier = ">=0.4.0" },
 ]
+provides-extras = ["testing"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "kwik", extras = ["testing"] },
     { name = "mypy", specifier = ">=1.13.0" },
     { name = "pre-commit", specifier = ">=4.2.0" },
     { name = "pytest-cov", specifier = ">=6.2.1" },

@@ -1,5 +1,5 @@
 """
-Testing utilities for kwik applications.
+Testing utilities for kwik applications, for which kwik is installed as `kwik[testing]`.
 
 - `Scenario`: builds users, roles and permissions for a test.
 - `KwikClient`: the client that the `client` fixture yields; the type to annotate it with.
@@ -25,11 +25,19 @@ Example usage:
 
 from __future__ import annotations
 
-from .client import IdentityAwareTestClient, KwikClient
-from .fixtures import permission_factory, role_factory, user_factory
-from .query_counting import assert_max_queries
-from .refresh import is_refresh
-from .scenario import Scenario, ScenarioResult
+try:
+    from .client import IdentityAwareTestClient, KwikClient
+    from .fixtures import permission_factory, role_factory, user_factory
+    from .query_counting import assert_max_queries
+    from .refresh import is_refresh
+    from .scenario import Scenario, ScenarioResult
+except ModuleNotFoundError as error:
+    # Python imports this package before any module in it, the plugin `kwik.testing.fixtures` too.
+    missing = (error.name or "").partition(".")[0]
+    if missing in {"", "kwik"}:
+        raise
+    msg = f'kwik.testing needs {missing!r}, which kwik alone does not install: pip install "kwik[testing]"'
+    raise ImportError(msg, name=error.name) from error
 
 __all__ = [
     "IdentityAwareTestClient",

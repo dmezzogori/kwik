@@ -109,17 +109,55 @@ jobs:
     - name: Build package
       run: uv build
       
-    - name: Create clean test environment
+    - name: Create clean test environments
+      # One as an application has it in production, and one with the packages for tests.
       run: |
         python -m venv test_env
-        source test_env/bin/activate
-        pip install dist/*.whl
-        
-    - name: Test package imports
+        test_env/bin/pip install dist/*.whl
+        python -m venv testing_env
+        testing_env/bin/pip install "$(ls dist/*.whl)[testing]"
+
+    - name: Test the package without the packages for tests
       run: |
         source test_env/bin/activate
         python -c "import kwik; print('✓ kwik import successful')"
-        python -c "import kwik.testing, kwik.testing.fixtures; print('✓ kwik.testing import successful')"
+        for name in pytest pytest-asyncio testcontainers; do
+          if pip show --quiet "$name"; then echo "kwik alone installs $name" >&2; exit 1; fi
+        done
+
+    - name: Start an application without the packages for tests
+      env:
+        KWIK_APP_ENV: production
+        KWIK_SECRET_KEY: only-for-this-job-and-longer-than-32-bytes
+      run: |
+        source test_env/bin/activate
+        # FastAPI's extra `standard` installs it too, but kwik uses it only for tests.
+        pip uninstall --yes httpx2
+        mkdir application
+        cd application
+        cat > main.py <<'EOF'
+        from fastapi import APIRouter
+
+        from kwik import Kwik
+        from kwik.settings import BaseKwikSettings
+
+        router = APIRouter()
+
+
+        @router.get("/ping")
+        async def ping() -> str:
+            return "pong"
+
+
+        kwik_app = Kwik(settings=BaseKwikSettings(), api_router=router)
+        EOF
+        kwik main:kwik_app &
+        trap "kill $!" EXIT
+        answer="$(curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-connrefused http://localhost:8080/api/v1/ping)"
+        test "$answer" = '"pong"'
+
+    - name: Test the imports with the packages for tests
+      run: testing_env/bin/python -c "import kwik.testing, kwik.testing.fixtures; print('✓ kwik.testing import successful')"
 
     - name: Check that mypy finds missed awaits against the installed package
       # Without kwik's py.typed mypy would take every kwik call for `Any` and find none of them.

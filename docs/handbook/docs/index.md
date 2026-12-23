@@ -264,7 +264,7 @@ Kwik is opinionated because **you shouldn't have to make the same architectural 
 
 **Database**: PostgreSQL with async SQLAlchemy 2.1 sessions over psycopg 3, connection pooling, model mixins - all integrated.
 
-**Testing**: Real database testing with testcontainers, requests as any user, a builder for users, roles and permissions - all provided.
+**Testing**: Real database testing with testcontainers, requests as any user, a builder for users, roles and permissions - all provided by the extra `kwik[testing]`.
 
 **Production**: Gunicorn with several workers, graceful shutdown, logging - all ready.
 

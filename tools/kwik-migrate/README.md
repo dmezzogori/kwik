@@ -116,10 +116,11 @@ in the directory of the application, with the alias from above.
    kwik-migrate convert . --diff-out convert.diff > convert.txt
    ```
 
-   Raise the kwik dependency to 2.0, run the import sorter and the formatter of the project (the tool does not sort the
-   imports that it adds), and set `asyncio_mode = "auto"` and `asyncio_default_fixture_loop_scope = "session"` in the
-   pytest configuration, which the tests need on 2.0. Take `-p no:warnings` out of it: kwik's plugin refuses to run with
-   that, since it could not see a forgotten `await`.
+   Raise the kwik dependency to 2.0 and put `kwik[testing]` into the development dependencies, since pytest and the other
+   packages for tests no longer come with kwik alone. Run the import sorter and the formatter of the project (the tool
+   does not sort the imports that it adds), and set `asyncio_mode = "auto"` and
+   `asyncio_default_fixture_loop_scope = "session"` in the pytest configuration, which the tests need on 2.0. Take
+   `-p no:warnings` out of it: kwik's plugin refuses to run with that, since it could not see a forgotten `await`.
 
 4. **Go through the `edit` entries of the first report.** This shows each of them with its fix:
 

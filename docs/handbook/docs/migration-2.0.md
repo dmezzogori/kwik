@@ -201,8 +201,10 @@ hand.
     kwik-migrate convert . --diff-out convert.diff > convert.txt
     ```
 
-2. **Raise the dependency** to kwik 2.0, remove the recorder with `uv remove --dev kwik-migrate`, run your import sorter
-   and formatter, and set the two [asyncio settings](#settings-of-the-tests) of pytest.
+2. **Raise the dependency** to kwik 2.0 and add `kwik[testing]` to the development dependencies, since
+   [the packages for tests](#settings-of-the-tests) no longer come with kwik alone. Remove the recorder with
+   `uv remove --dev kwik-migrate`, run your import sorter and formatter, and set the two
+   [asyncio settings](#settings-of-the-tests) of pytest.
 3. **Go through the list** in `convert.txt`, first what is an `edit`. Begin with the functions that others call.
 4. **Convert again**, into other files (`second.txt`, `second.diff`): the second report does not repeat everything that
    the first one asks you to look at. The second run finds the calls of the functions that you made `async def` by hand.
@@ -883,6 +885,13 @@ kwik turns it into an HTTP response, which an open socket cannot send, so the co
 
 ### Settings of the tests {#settings-of-the-tests}
 
+The packages that only tests need are in the extra `testing` of kwik now: pytest, pytest-asyncio, Testcontainers and
+`httpx2`. An application puts the extra into its development dependencies:
+
+```bash
+uv add --dev "kwik[testing]"
+```
+
 On 2.0 the tests and the fixtures of kwik are coroutines that share one event loop. The tests of an application need
 these settings in its `pyproject.toml` for that; without them, kwik's testing plugin refuses to run:
 
@@ -1169,6 +1178,7 @@ are worth a test each, one that expects the refusal.
 | All requests wait for one | A blocking call in an `async def`. | [`run_blocking`](#blocking) |
 | 401 on a route with an API key | `current_user`, `current_token` or `UserContext` on it. | [`resolved_user` or `ApiKeyContext`](#endpoints) |
 | `ImportError: ... was removed in kwik 2.0` | The name is gone. | [Removed names](#removed-names) |
+| `ImportError: kwik.testing needs ..., which kwik alone does not install` | The extra `testing` is missing. | [`kwik[testing]`](#settings-of-the-tests) in the development dependencies. |
 | `kwik's testing plugin runs every async fixture and coroutine test on one event loop per session` | The settings of pytest are missing. | [Settings of the tests](#settings-of-the-tests) |
 | `the test's session has changes that are not flushed` | The test sends a request before it flushes. | `await session.flush()` |
 | `... overlaps with ..., which is still running` | Two requests of `client` at the same time. | Await one after the other, or use [`concurrent_client`](#tests-tools). |

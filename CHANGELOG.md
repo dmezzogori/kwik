@@ -30,6 +30,7 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 - **Whoever impersonates has to hold `impersonification`**, on each request and at the refresh, whichever route began the impersonation. The refresh also checks again that the impersonated user holds no permission that the impersonator lacks. `refresh_session` requires `context=` for it. ([Impersonation](https://davide.mezzogori.com/kwik/authentication/#impersonation))
 - **A new name for a permission takes `role_update` as well as `permission_update`**, unless `PRIVILEGE_ESCALATION_GUARD` is off. `PUT /permissions/{id}` answers 403 without it, and 409 when another permission has the name.
 - **The privilege escalation guard covers more.** The permissions of inactive roles protect an account too. Renaming a role, switching it off, and taking permissions or users from one, are refused to a caller who lacks a permission that it grants, as is deleting a permission that a role has. `role_update` with `permission_update` is enough for all of these, and for an account that only an inactive role protects. Each refusal names its reason in the answer and logs a warning. `PUT /roles/{id}` answers 409 when another role has the name. ([Privilege escalation guard](https://davide.mezzogori.com/kwik/authentication/#escalation-guard))
+- **The packages for tests are in the extra `kwik[testing]`**: pytest, pytest-asyncio, Testcontainers and `httpx2`. An application puts it into its development dependencies; without it, an import of `kwik.testing` raises an `ImportError` that names the extra. ([Settings of the tests](https://davide.mezzogori.com/kwik/migration-2.0/#settings-of-the-tests))
 - **The testing plugin is async.** It needs `asyncio_mode = "auto"` and `asyncio_default_fixture_loop_scope = "session"`, and refuses to run with `-p no:warnings` or `-p no:unraisableexception`. `client` is an async client of `httpx2`, the factories and `Scenario.build` are awaited, and the application has a session of its own in tests: flush before a request. `engine` is an `AsyncEngine`, and `kwik_schema` creates the tables: an override of `engine` that ran migrations becomes one of `kwik_schema`. ([What changes in the tests](https://davide.mezzogori.com/kwik/migration-2.0/#tests))
 
 ### Added
@@ -56,11 +57,11 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 - When a client leaves a streaming response during a statement, the last commit can fail. kwik then rolls back and logs one warning.
 - A subclass of `ValueError` that kwik answers with "Invalid request" (400), such as a pydantic `ValidationError` in an endpoint, logs a warning with its class, the method and the path. Its message, which may quote data, is not logged.
 - The token for a password reset names its type, `reset`, and `POST /login/reset-password` accepts no other. Reset tokens of 1.18, which name none, work until they expire after 48 hours.
-- `import kwik` no longer imports `kwik.testing`, and with it pytest and Testcontainers. The attribute `kwik.testing` imports it on first use.
+- `import kwik` no longer imports `kwik.testing`, and with it pytest and Testcontainers. The attribute `kwik.testing` imports it on first use, and `from kwik import *` leaves it out.
 - The command `kwik` finds the application that it is given in the current directory too, as `uvicorn` does. It has the options `--help` and `--version`, and refuses arguments that it does not know.
 - `assert_max_queries` takes a session or an engine. Its first parameter is called `target`; it was `session`.
 - In tests, `admin_user` and `regular_user` are put back to what they were after each test. `user_factory(admin=True)` and `Scenario.with_admin_user` send far fewer statements.
-- Dependencies: `anyio`, `greenlet`, `pytest-asyncio>=1.2` and `httpx2>=2.18` are new, and SQLAlchemy is required with its `asyncio` extra.
+- Dependencies: `anyio` and `greenlet` are new, and SQLAlchemy is required with its `asyncio` extra. The extra `testing` has `pytest-asyncio>=1.2` and `httpx2>=2.18` besides pytest and Testcontainers.
 
 ### Fixed
 
@@ -87,7 +88,7 @@ An import of one of these names raises an `ImportError` that links to [Removed n
 
 1. Remove duplicate roles, permissions and assignments from the database, and add the constraints to it. The guide has the SQL and the operations for Alembic.
 2. On 1.18, load the relationships that your code reads and replace `session.query(...)`, with the help of `kwik-migrate prepare lazy-loads` and `kwik-migrate prepare query`. Your tests prove it before anything else changes.
-3. Run `kwik-migrate convert`, raise the dependency to 2.0, set the two asyncio settings of pytest, and go through the list that the tool writes.
+3. Run `kwik-migrate convert`, raise the dependency to 2.0, add `kwik[testing]` to the development dependencies, set the two asyncio settings of pytest, and go through the list that the tool writes.
 4. Run the tests and a type checker, then start the application: it names the endpoints and dependencies that still have to become `async def`, and does not start with them. The guide has a [table of errors](https://davide.mezzogori.com/kwik/migration-2.0/#errors) with cause and remedy.
 
 ## [1.18.0] - 2026-12-18
