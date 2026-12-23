@@ -2153,6 +2153,14 @@ def fake(): return MagicMock()
         ("Kwik(settings=None, seed_db=AsyncMock())", None),
         ("Kwik(settings=MagicMock(), seed_db=None)", None),
         ("def seed(session, settings): session.add(1)\n    Kwik(settings=None, seed_db=seed)", None),
+        # It refuses a store with a method that is none, too.
+        ("Kwik(settings=None, auth_session_store=MagicMock())", "CV050"),
+        ("Own(settings=None, auth_session_store=fake)", "CV050"),
+        ("Kwik(settings=None, auth_session_store=Mock(get=AsyncMock()))", "CV050"),
+        ("Kwik(settings=None, auth_session_store=Mock(spec=AuthSessionStore))", None),
+        ("Kwik(settings=None, auth_session_store=MagicMock(spec=InMemoryAuthSessionStore))", None),
+        ("Kwik(settings=None, auth_session_store=AsyncMock())", None),
+        ("Kwik(settings=None, auth_session_store=InMemoryAuthSessionStore())", None),
         # The functions for sessions of users await the store.
         ("open_session(user_id=1, settings=None, store=MagicMock())", "CV050"),
         ("revoke_session(session_id='a', store=fake)", "CV050"),
