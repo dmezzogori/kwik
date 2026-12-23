@@ -20,11 +20,12 @@ from typing import TYPE_CHECKING, TypeGuard
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.findings import MIXED, NEEDS_SYNC
+from kwik_migrate.convert.findings import MIXED, NEEDS_ASYNC, NEEDS_SYNC
 from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.inference import without_subscript
+from kwik_migrate.convert.scopes import Entered
 from kwik_migrate.convert.sync_objects import sync_need
-from kwik_migrate.convert.uses import CallSite
+from kwik_migrate.convert.uses import CallSite, given_to
 from kwik_migrate.convert.values import State
 
 if TYPE_CHECKING:
@@ -69,6 +70,8 @@ class SyncSessions:
             is_run = self._analysis.reach.runs(site) or (on_async and site.caller in self._led_to)
             if not is_run or self._is_reported(site, {self._at(at.module, node) for node, at in on_async}):
                 continue
+            if site.node in self._for_coroutines:
+                continue
             for node in [node for node, _ in on_async] or [site.node]:
                 users = found[node].users if node in found else ()
                 is_factory = node is not site.node
@@ -88,6 +91,19 @@ class SyncSessions:
         """
         starts = self._analysis.in_async_code | self._analysis.in_event_loop
         return frozenset(nearest({name: name for name in starts}, self._facts.called))
+
+    @cached_property
+    def _for_coroutines(self) -> set[libcst.BaseExpression]:
+        """The sessions that a call gives to a coroutine function which needs an async one: the analysis says so."""
+        at = {item.site for item in self._analysis.blocked if item.reason == NEEDS_ASYNC}
+        calls = [site for site in self._code.calls if at and self._at(site.module, site.node) in at]
+        given = [(node, site.scope) for site in calls for node in given_to(site.node)]
+        found = {node for node, _ in self._flow.behind(*given)}
+        for name, scope in given:
+            if isinstance(name, libcst.Name):
+                _, bindings = self._symbols.possible_bindings(name.value, scope)
+                found |= {binding.context for binding in bindings if isinstance(binding, Entered)}
+        return found
 
     def _is_async(self, node: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether an object is an async one, also when only what a caller passes shows it, as to a constructor."""

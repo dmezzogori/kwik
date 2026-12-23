@@ -2,12 +2,13 @@
 What becomes of a coroutine that a call gives and does not await, when a conversion has made the function ``async def``.
 
 A conversion that did not know an object leaves calls of which the coroutine is lost. The code may also keep it, or
-give it back to its callers, and await it in another place. It counts as lost unless every way out leads to one.
+give it back to its callers, and await it in another place. It counts as used when every way out leads to one, and as
+lost when one ends in sight without it.
 """
 
 from __future__ import annotations
 
-from dataclasses import replace
+from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -17,13 +18,15 @@ from libcst.metadata import ParentNodeProvider
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.callers import called_by_name, given_away
+from kwik_migrate.convert.inference import UNKNOWN, is_none
+from kwik_migrate.convert.resolve import is_transparent
 from kwik_migrate.convert.wrappers import run_by
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Collection, Iterable, Mapping
 
-    from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.called import Called
+    from kwik_migrate.convert.calls import ValueReference
     from kwik_migrate.convert.fixpoint import Facts
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.sites import Site
@@ -33,8 +36,14 @@ if TYPE_CHECKING:
     Place = tuple[libcst.CSTNode, str, str]
     """An expression, its module, and the function, class or module whose code it is in."""
 
-Fate = Literal["used", "lost", "returned"]
-"""``used``: something awaits or runs it. ``lost``: nothing in sight does. ``returned``: its function gives it back."""
+Fate = Literal["used", "lost", "returned", "unknown"]
+"""
+``used``: something awaits or runs it. ``lost``: nothing does. ``returned``: its function gives it back. ``unknown``: it
+goes to code that is not in sight, or into something that is not followed.
+"""
+
+WORST: tuple[Fate, ...] = ("lost", "unknown", "returned", "used")
+"""Of several, the one that counts comes first."""
 
 ADDING = names.CONTAINER_METHODS | {"add", "appendleft"}
 """The methods that put what they are given in an object."""
@@ -44,6 +53,17 @@ AWAIT_WHAT_IT_GIVES = {names.AFTER_COMMIT: 1, f"{names.ASYNC_RUNNER}.run": 0}
 
 JOINING = frozenset({"asyncio.gather", "asyncio.wait", "asyncio.wait_for"})
 """The functions that code awaits together with the coroutines that it gives them."""
+
+WRITTEN_OUT = matchers.OneOf(
+    *(matchers.SimpleString(), matchers.ConcatenatedString(), matchers.FormattedString()),
+    *(matchers.Integer(), matchers.Float(), matchers.Imaginary(), matchers.Name("True"), matchers.Name("False")),
+    *(matchers.List(), matchers.Tuple(), matchers.Set(), matchers.Dict()),
+    *(matchers.ListComp(), matchers.SetComp(), matchers.DictComp()),
+    *(matchers.Comparison(), matchers.UnaryOperation(operator=matchers.Not())),
+)
+"""The expressions that show by themselves that they give nothing to await."""
+RAISES = matchers.Raise() | matchers.SimpleStatementLine([matchers.ZeroOrMore(), matchers.Raise()])
+"""The last statement of a function that gives nothing back, when it has no ``return``."""
 
 _Holder = (
     libcst.BaseElement
@@ -92,6 +112,43 @@ class _Fates:
         parent = self._parents_in(module)[node]
         return parent if isinstance(parent, libcst.Call) else None
 
+    def is_read_as_sync(self, node: libcst.CSTNode, module: str, caller: str) -> bool:
+        """Tell whether ``caller`` reads an async generator as a sync one, in its place or from a variable."""
+        parents, scope = self._parents_in(module), self._symbols.scope_named(caller, module)
+        nodes: list[libcst.CSTNode] = [node]
+        match parents[node]:
+            case libcst.NamedExpr(target=target) as named:
+                nodes = [named, *self._reads_of(target, parents, scope)]
+            case libcst.Assign(targets=[libcst.AssignTarget(target=libcst.Name() | libcst.Attribute() as target)]):
+                nodes = self._reads_of(target, parents, scope)
+        return any(self._is_reader(parents[one], one, parents, scope) for one in nodes)
+
+    def _reads_of(self, target: libcst.BaseExpression, parents: Parents, scope: Scope) -> list[libcst.CSTNode]:
+        """Return the places with a variable or attribute that has one value: of several, others may be sync ones."""
+        name, around = _name_of(target) or "", self._reach_of(target, parents)
+        named = matchers.findall(around, matchers.Name() | matchers.Attribute())
+        found = [node for node in named if get_full_name_for_node(node) == name]
+        bound = [node for node in found if isinstance(parents[node], libcst.AssignTarget)]
+        return found if len(scope.bindings.get(name, bound)) == 1 else []
+
+    def _is_reader(self, parent: libcst.CSTNode, node: libcst.CSTNode, parents: Parents, scope: Scope) -> bool:
+        match parent:
+            case libcst.For(iter=source, asynchronous=None) | libcst.CompFor(iter=source, asynchronous=None):
+                return source is node
+            case (
+                libcst.From() | libcst.StarredElement() | libcst.ComparisonTarget(operator=libcst.In() | libcst.NotIn())
+            ):
+                return True
+            case libcst.Assign(targets=targets):
+                return any(isinstance(one.target, libcst.Tuple | libcst.List) for one in targets)
+            case libcst.Attribute(value=value, attr=attr):
+                return value is node and attr.value in names.SYNC_GENERATOR_METHODS
+            case libcst.Arg(star=star) if isinstance(call := parents[parent], libcst.Call):
+                name = self._symbols.resolve(call.func, scope) or ""
+                is_method = isinstance(call.func, libcst.Attribute) and call.func.attr.value in names.ITERATING_METHODS
+                return star == "*" or is_method or name in names.ITERATORS or name.startswith("itertools.")
+        return False
+
     def _parents_in(self, module: str) -> Parents:
         if module not in self._parents:
             parents = self._parents[module] = self._symbols.index.modules[module].wrapper.resolve(ParentNodeProvider)
@@ -134,17 +191,22 @@ class _Fates:
         """
         if (name := _name_of(target)) is None:
             return False
-        around: libcst.CSTNode = target
-        is_shared = name.startswith(("self.", "cls."))
-        while not isinstance(around, libcst.Module | libcst.ClassDef) and (
-            is_shared or not isinstance(around, libcst.FunctionDef)
-        ):
-            around = parents[around]
+        around = self._reach_of(target, parents)
         if around not in self._names:
             used = matchers.findall(around, matchers.MatchIfTrue(self._used.__contains__))
             self._names[around] = {(_name_of(node), False) for node in used}
             self._names[around] |= {(_name_of(node.func), True) for node in used if isinstance(node, libcst.Call)}
         return (name, is_called) in self._names[around]
+
+    def _reach_of(self, target: libcst.BaseExpression, parents: Parents) -> libcst.CSTNode:
+        """Return the function that has a variable, or the class of the object that has an attribute."""
+        around: libcst.CSTNode = target
+        is_shared = (_name_of(target) or "").startswith(("self.", "cls."))
+        while not isinstance(around, libcst.Module | libcst.ClassDef) and (
+            is_shared or not isinstance(around, libcst.FunctionDef)
+        ):
+            around = parents[around]
+        return around
 
 
 class Conversions:
@@ -152,8 +214,9 @@ class Conversions:
     Finds the functions that are ``async def`` because of a conversion, or may be.
 
     They name what only 2.0 has, or await a coroutine of kwik, a method of an async session, or another function like
-    them. Or they take the place of a method that kwik awaits only there. The others were coroutines before, and code
-    that works awaits what they give.
+    them, also one that they are given or take out of a table or an object. Or they take the place of a method that kwik
+    awaits only there, or in the tests of a function that kwik's own fixture gives. The others were coroutines before,
+    and code that works awaits what they give.
     """
 
     def __init__(self, facts: Facts) -> None:
@@ -162,9 +225,15 @@ class Conversions:
         joined = (node for node, runner in _run_by(facts).items() if runner in JOINING)
         self._fates = _Fates(facts.symbols, {*facts.graph.code.awaited, *joined}, with_loops=True)
         self._calls = _calls_by_callee(facts)
+        self._elsewhere: dict[str, list[Place]] = {}
+        """The calls of a function from where it is given or kept, for those that were asked for."""
         uses = [use for use in facts.uses.uses if use.kind in {"kwik", "session"}]
         self._shown = {use.holder for use in uses if self._awaits(use.code.node, use.code.module, use.holder)}
         self._shown |= {name for name in facts.asynchronous if _is_awaited_by_kwik(name, facts)}
+        # The project may be kwik itself, whose coroutines the API table names.
+        self._shown |= {name for name in facts.asynchronous if facts.manifest.is_coroutine(name)}
+        # What a test gives in the place of an async callable of kwik was a plain function in 1.x.
+        self._shown |= facts.asynchronous & facts.fixtures.corrected
         self._shown |= {name for name in facts.asynchronous - self.with_corrected(()) if _names_async(name, facts)}
 
     def with_corrected(self, corrected: Iterable[str]) -> frozenset[str]:
@@ -175,9 +244,28 @@ class Conversions:
             name = pending.pop()
             if name not in found:
                 found.add(name)
-                pending += [call[-1] for call in self._calls.get(name, ()) if self._awaits(*call)]
+                calls = (*self._calls.get(name, ()), *self._calls_elsewhere(name))
+                # What gives the coroutine back leaves it to its callers to await it.
+                pending += [call[-1] for call in calls if self._awaits(*call) or self._fates.of(*call) == "returned"]
                 pending += self._facts.families.of(name)
         return self._facts.asynchronous & found
+
+    def _calls_elsewhere(self, function: str) -> list[Place]:
+        """Return the calls of a function from where it is given or kept, also by a decorator."""
+        if function not in self._elsewhere:
+            facts = self._facts
+            named = self._references.get(function, ())
+            sites = [site for reference in named for site in facts.calls_from(reference)]
+            sites += facts.calls_from_registry(function)
+            self._elsewhere[function] = [(site.node, site.module, site.caller) for site in sites]
+        return self._elsewhere[function]
+
+    @cached_property
+    def _references(self) -> dict[str, list[ValueReference]]:
+        found: dict[str, list[ValueReference]] = {}
+        for reference in self._facts.graph.references:
+            found.setdefault(reference.function, []).append(reference)
+        return found
 
     def is_awaited(self, called: Called) -> bool:
         """Tell whether the function around a call awaits what it gives, or reads it with ``async for``."""
@@ -227,6 +315,41 @@ def _is_awaited_by_kwik(function: str, facts: Facts) -> bool:
     return any(facts.manifest.is_coroutine(f"{base}.{method}") for base in bases)
 
 
+def gives_plain_value(function: str, facts: Facts) -> bool:
+    """
+    Tell whether it is certain that what a call of a function gives is nothing to await.
+
+    Its annotation says so, or all that it returns is written out. One that always raises gives nothing at all.
+    """
+    symbols = facts.symbols
+    if not all(is_transparent(decorator, symbols) for decorator in symbols.functions[function].decorators):
+        return False
+    for raw in symbols.definitions_of(function):
+        returns = raw.node.returns
+        is_open_ended = bool(raw.returned) or not matchers.matches(raw.node.body.body[-1], RAISES)
+        if raw.node.asynchronous is not None or not is_open_ended:
+            return False
+        is_told = returns is not None and (
+            is_none(returns.annotation)
+            or _is_plain_class(symbols.annotated_type(returns.annotation, raw.outer), symbols)
+        )
+        if not is_told and not all(matchers.matches(value, WRITTEN_OUT) for value in facts.uses.held.returned(raw)):
+            return False
+    return True
+
+
+def _is_plain_class(cls: str | None, symbols: SymbolIndex) -> bool:
+    """Tell whether it is certain that no object of a class can be awaited."""
+    if cls in symbols.classes and cls is not None:
+        order = symbols.mro(cls)
+        return (
+            symbols.find_method(cls, "__await__") is None
+            and names.AWAITABLES.isdisjoint(order)
+            and UNKNOWN not in order
+        )
+    return cls is not None and cls.startswith("builtins.") and cls != "builtins.object"
+
+
 def _names_async(function: str, facts: Facts) -> bool:
     """Tell whether a function names what only 2.0 has: something new of kwik, or what SQLAlchemy has for async code."""
     info, symbols, known = facts.symbols.functions[function], facts.symbols, facts.manifest.symbols
@@ -242,38 +365,76 @@ def _names_async(function: str, facts: Facts) -> bool:
 class Coroutines:
     """Tells what becomes of the coroutines of a project that are not awaited where they are made."""
 
-    def __init__(self, analysis: Analysis) -> None:
-        """Answer for the calls of a project."""
-        facts = analysis.facts
+    def __init__(self, facts: Facts, converted: Collection[str]) -> None:
+        """Answer for the calls of a project, with the functions that are ``converted`` now."""
         self._families = facts.families
         used = {*facts.graph.code.awaited, *_run_by(facts), *_asked(facts)}
         self._fates = _Fates(facts.symbols, used)
         by_name = called_by_name(facts, facts.symbols.functions, without=used)
-        self._open = given_away(facts) | by_name | facts.asynchronous | analysis.to_async
+        self._open = given_away(facts) | by_name | facts.asynchronous | set(converted)
         """The functions that something else may call, or that give a coroutine of their own around what they return."""
         self._calls = _calls_by_callee(facts)
+        self._facts = facts
 
     def may_be_used(self, partial: Site[libcst.Call]) -> bool:
         """Tell whether the coroutine that a call of a ``partial`` gives may be awaited, wherever it is called."""
         call = self._fates.call_of(partial.node, partial.module)
-        return call is None or self.is_used(replace(partial, node=call))
+        return call is None or self.is_used(call, partial.module, partial.caller)
 
-    def is_used(self, site: Site[libcst.Call]) -> bool:
-        """Tell whether the coroutine of a call is awaited or run, also by all that call the function around it."""
-        pending: list[Place] = [(site.node, site.module, site.caller)]
-        seen: set[str] = set()
+    def is_read_as_sync(self, call: libcst.CSTNode, module: str, caller: str) -> bool:
+        """Tell whether the async generator that a call gives is read as a sync one, by ``caller`` or what calls it."""
+        pending, seen = [(call, module, caller)], set()
         while pending:
-            node, module, caller = pending.pop()
-            fate = self._fates.of(node, module, caller)
+            place = pending.pop()
+            if self._fates.is_read_as_sync(*place):
+                return True
+            if place[-1] not in seen and self._fates.of(*place) == "returned":
+                seen.add(place[-1])
+                pending += self._calls_of(place[-1])
+        return False
+
+    def _calls_of(self, function: str) -> list[Place]:
+        """Return the calls of a function, and of those that may run in its place."""
+        return [call for name in self._families.of(function) for call in self._calls.get(name, ())]
+
+    def is_used(self, call: libcst.CSTNode, module: str, caller: str) -> bool:
+        """Tell whether the coroutine of a call in ``caller`` is awaited or run, also by all that call that function."""
+        return self.of(call, module, caller) == "used"
+
+    def of(self, call: libcst.CSTNode, module: str, caller: str) -> Fate:
+        """
+        Return what becomes of the coroutine of a call in ``caller``: ``returned`` when others may call that.
+
+        So it is when only functions call it that give it back to each other, as a method and the one in its place do.
+        What calls one that takes the place of a coroutine function awaits what it gets.
+        """
+        pending: list[Place] = [(call, module, caller)]
+        seen: set[str] = set()
+        found: set[Fate] = set()
+        while pending:
+            place = pending.pop()
+            fate, caller = self._of(*place), place[-1]
             if fate == "returned" and caller not in seen:
                 seen.add(caller)
-                calls = [call for name in self._families.of(caller) for call in self._calls.get(name, ())]
-                if not calls or caller in self._open:
-                    return False
+                calls = self._calls_of(caller)
+                found |= {"returned"} if not calls or caller in self._open else set()
                 pending += calls
-            elif fate == "lost":
-                return False
-        return True
+            elif fate != "returned":
+                found.add(fate)
+        if not found:
+            is_known = any(not self._facts.asynchronous.isdisjoint(self._families.of(name)) for name in seen)
+            return "used" if is_known else "returned"
+        return next(fate for fate in WORST if fate in found)
+
+    def _of(self, node: libcst.CSTNode, module: str, caller: str) -> Fate:
+        """Return what ``caller`` does with a coroutine, also with one that it keeps, or gives to another function."""
+        fate, site = self._fates.of(node, module, caller), self._facts.calls_at.get(node)
+        if fate != "lost" or site is None or site.scope not in self._facts.symbols.raw_functions:
+            return fate
+        kinds = {one.kind for one in self._facts.uses.held.fates(site, with_own=True)}
+        if not kinds or "needed" in kinds:
+            return "lost"
+        return "unknown" if "lost" in kinds else "returned" if "back" in kinds else "used"
 
 
 def _name_of(node: libcst.CSTNode) -> str | None:

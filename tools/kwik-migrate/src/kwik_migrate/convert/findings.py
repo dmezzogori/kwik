@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import astuple, replace
 from typing import TYPE_CHECKING
 
@@ -12,7 +13,7 @@ from libcst.metadata import PositionProvider
 from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.inference import argument
-from kwik_migrate.convert.roots import LAMBDA, SEED
+from kwik_migrate.convert.roots import LAMBDA, OUTSIDE_TESTS, SEED
 from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.scripts import is_in_main, start_in_main
 from kwik_migrate.convert.symbols import ClassInfo
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
 MADE_HERE = frozenset({"CV011", "CV020", "CV022", "CV031", "CV054"})
 """The codes whose entries are made with the analysis, for what is not awaited."""
 
+IN_PLAIN_WITH = "a plain `with` for an async context manager gives it, and has an entry"
 EXCLUDED = "in a function that works on a sync connection"
 TASK = "in a task of Celery"
 PLACES = {
@@ -54,6 +56,7 @@ MODEL_GIVEN_SYNC = "it is given a sync session, and its attribute is annotated a
 CALLED_BACK = "it becomes a coroutine, and what calls it there does not await it"
 FAKED = "it becomes a coroutine, and the method in its place stays sync"
 SHARED = "it is on the side of code that stays sync, and async code uses the same engine or session factory"
+ON_KEPT_SIDE = "it is on the side of code that stays sync, and gets an async engine, connection or session"
 NEEDS_SYNC = "it needs a sync engine, connection or session, and gets an async one"
 MIXED = "the object is a sync one from one of its sources, and an async one from another"
 STARTED = (
@@ -67,6 +70,7 @@ PINNED = "in a function kept sync for `{}`"
 FAMILY = "in a method that stays sync with `{}`, {}"
 EXTERNAL = "in a method that a library calls without awaiting it, or in one that such a method overrides"
 ITERATED = "it becomes an async generator, which only `async for` or FastAPI can read"
+IS_ITERATED = "it is an async generator, which only `async for` or FastAPI can read"
 MANAGED = "it becomes an async generator, which `contextmanager` cannot use"
 IN_THREAD = "it runs in a thread, where nothing awaits it"
 UNPROVEN = "it is called in a way that does not prove that its coroutine comes back"
@@ -78,25 +82,31 @@ READ_BY_WRAPPER = "it becomes an async generator, which the wrapper reads as a s
 AROUND = "it {}, and gets the coroutine before it has run"
 IN_WRAPPER = "in the wrapper `{}`, which has to await what it is around as well"
 LIBRARY_AROUND = "`{}` takes the plain wrapper `{}` for a sync function, and is done before the coroutine has run"
-IN_TABLE = "it is named here and not called, and nothing in sight calls it"
-IN_TABLE_ALONE = "nothing in sight calls what is in it"
+IN_TABLE = "it is named here and not called, and nothing in sight calls it by its name"
+IN_TABLE_ALONE = "nothing in sight calls what is in it by the name of the table"
 KEPT_IN_TABLE = {
     "called": "`{}` calls what is in it without awaiting, in line {}",
     "threaded": "`{}` runs what is in it in a thread, in line {}, where nothing awaits it",
     "given": "`{}` gives what is in it to other code in line {}: what calls it from there must await it",
+    "passed": "`{}` calls what is in it in line {}, and what gets its coroutine from there must await it",
     "unknown": "`{0}` uses the `{2}` of an object that is not known, in line {1}: that may be it, and must be awaited",
 }
 KEPT_IN_OBJECT = {
     "called": "it is kept: `{}` calls it from there without awaiting, in line {}",
     "threaded": "it is kept: `{}` runs it in a thread, in line {}, where nothing awaits it",
     "given": "it is kept: `{}` gives it to other code in line {}, and what calls it from there must await it",
+    "passed": "it is kept: `{}` calls it from there in line {}, and what gets its coroutine there must await it",
     "unknown": "it is kept: " + KEPT_IN_TABLE["unknown"],
 }
 HANDLED = {
     "called": "`{}`, which gets it, calls it without awaiting it",
     "threaded": "`{}`, which gets it, runs it in a thread, where nothing awaits it",
+    "passed": "`{}`, which gets it, gives its coroutine back, and what gets that here must await it",
     "unknown": "`{}` gets it: what it does with it must await it",
 }
+READ_AS_SYNC = "is an async generator, which `{}` reads as a sync one in line {}"
+AWAITED_PLAIN = "is no coroutine function, and `{}` awaits what it gives in line {}"
+GIVEN_BACK = "it gives the coroutine back, and nothing in sight shows that what calls it awaits that"
 LOST = "it goes to `{}` in line {}: that may run it, or need its result"
 GIVEN_LAMBDA = "`{}`, which gets the lambda, calls it without awaiting it"
 PASSED_ON = "it is named here and not called: what calls it from there must await it"
@@ -105,10 +115,13 @@ UNDER_DECORATOR = "a decorator that is not known calls it, and nothing in sight 
 SESSION_FOR = "it makes a session that `{}` uses, in a function that stays sync"
 OF_ITS_OWN = "it makes a session of its own, in a function that stays sync"
 GIVEN_ASYNC = "it is given an engine or a session that becomes async"
+GIVEN_ASYNC_ONE = "it is given an async engine or session"
+NEEDS_ASYNC = "it is given a sync session, engine or connection, and needs an async one"
 UNTOLD = "it is a coroutine if the object is a session, which its sources do not settle"
 UNTOLD_ENGINE = "it is a coroutine if the object is an engine, which may be something else as well"
 UNTYPED = "async code gives it the object, and nothing in the function shows that it is an async one"
 PASSES_ASYNC = "it is given a session that becomes async, and stays sync"
+PASSES_ASYNC_ONE = "it is given an async session, engine or connection, and stays sync"
 SHARED_FACTORY = "what it makes is used from `{}`, which runs in the event loop, and from `{}`, which stays sync"
 
 GIVEN_BOTH = "`{}` in `{}`, line {}, gives it a sync engine or session, and `{}` needs an async one of it"
@@ -145,7 +158,7 @@ ANNOTATE_ENGINE = "give the engine a variable of its own, as in `ending: AsyncEn
 AWAIT_PROTOCOL = "await the call, and make the method a coroutine in every class that takes the place of the protocol"
 AWAIT_SEVERAL = "await the call, and make the method a coroutine in every class that may be there"
 AWAIT_HIDDEN = "await the call, once what is between it and the function gives the coroutine"
-ADD_ROOT = "add it to `async_roots` when what calls it awaits it"
+ADD_ROOT = 'add it to `async_roots` when what calls it awaits it, or all of its module: `async_roots = ["{}"]`'
 AWAIT_GIVEN = "await it in `{}`, or give it a function that stays sync"
 AWAIT_ATTRIBUTE = "await what is called from there, or put a function that stays sync in its place"
 AWAIT_TABLE = "await what is called from the table"
@@ -163,10 +176,13 @@ CALLS_WITH_ASYNC = "gives an async session to its parameter `{}`, and does not a
 MAKE_IT_ASYNC = "make what is given there `async def`, and await the call"
 REGISTERED = "a decorator keeps {1}, or gives {1} to other code, in `{0}`: what calls {1} from there must await {1}"
 TAKEN_ELSEWHERE = {
+    "called": "; `{}` calls what is kept there without awaiting, in line {}",
+    "threaded": "; `{}` runs what is kept there in a thread, in line {}, where nothing awaits it",
+    "passed": "; `{}` calls what is kept there in line {}, and gives its coroutine to other code",
     "given": "; `{}` gives it, or what it is kept in, to other code in line {}",
     "unknown": "; `{0}` uses the `{2}` of an object that may have it, in line {1}",
 }
-"""What is said after it when all calls in sight are right."""
+"""What is said after it of the first place that is not right, or not in sight."""
 AWAIT_REGISTERED = "await what is called from there, and add what the decorator is written on to `async_roots`"
 BY_NAME = "`{0}` may find {1} by a name that is made when it runs: what calls {1} from there must await {1}"
 AWAIT_BY_NAME = "await what is called from there, and add the methods to `async_roots`"
@@ -194,6 +210,7 @@ THROUGH_ASYNC = (
 AWAIT_IN_TEST = "await it in the test, or give what calls it a function that stays sync"
 FAKE_ASYNC = "make it a coroutine as well: a method that is awaited, without a base that calls it"
 AFTER_YIELD = "move the clean-up after a `yield` in the fixture, where it can be awaited"
+GIVE_ASYNC_ONE = "give it one that `kwik.database` or `sqlalchemy.ext.asyncio` makes"
 GIVE_SYNC = "call it through `run_sync`: `await connection.run_sync(...)`, or `await session.run_sync(...)`"
 MAKE_ASYNC = (
     "make it with `async_sessionmaker` or `kwik.database.create_async_session_factory`, or give it a sync engine"
@@ -210,7 +227,13 @@ SEED_IT = "make it an `async def` function without `yield`"
 GIVE_SEED = "give it an `async def` function: 2.0 refuses any other"
 IN_STORE = "await it in the methods of the store, or in the lifespan of the application, and only make the store here"
 SPLIT_FACTORY = "make a sync one of its own for the code that stays sync"
-BRIDGE = "run the coroutine through `kwik.bridge`, or keep a sync version of what it needs"
+BRIDGE = "give the coroutine to `kwik.bridge.wait`, which runs it there, or keep a sync version of what it needs"
+KEEP_VERSION = "keep a sync version of what it needs, or make it async, with an async session"
+THROUGH_BRIDGE = (
+    "call the library through `await kwik.bridge.call_sync(session, ...)`, and give the coroutine to "
+    "`kwik.bridge.wait` there, or use `AsyncRunner.run` of `kwik.runner` where the library starts the work by itself, "
+    "or keep a sync version of what it needs"
+)
 KEPT_IN_ATTRIBUTE = "`{}` makes a sync object for `{}`, and what code takes out of that is not followed"
 GIVEN_AWAY = "`{}` is a value here, and not called: only its calls change, so it goes on making sync objects"
 IN_ITS_PLACE = "{} `{}` in its place where async code uses what it makes, and await what is done with that"
@@ -221,6 +244,13 @@ RUN_AS_TASK = (
     "Celery does not await it: give it a function that returns `runner.run({}, ...)` in its place, with"
     ' `name="{}"` for the name that the task has now'
 )
+ADD_FIXTURE = "put its module in the path of the tests (`tests_path`), or add it to `async_roots`"
+READ_IT = "read it with `async for`, or `await anext(...)`, in an `async def` function"
+MAKE_ASYNC_TOO = "make it an `async def` function, and await its other calls"
+AWAIT_BACK = "leave it if what calls it awaits or enters what it gives, and make it a coroutine that awaits it if not"
+NOW = {"becomes": "is", "become": "are"}
+BECOMES = re.compile(r"\b(becomes|become)\b(?=[^`]*(?:`[^`]*`[^`]*)*$)")
+"""What a message says of the functions that this run converts, outside the names in it."""
 MANY = 3
 """How many targets a message names."""
 
@@ -303,7 +333,20 @@ class Findings:
         info = self._facts.symbols.functions[function]
         return self._entry(code, info.module, info.span.line, message, fix)
 
-    def entry_for(  # noqa: C901, PLR0911, PLR0912
+    def entry_for(
+        self,
+        key: tuple[str, object],
+        items: Sequence[Blocked],
+        split: Mapping[str, tuple[str, str]],
+        path: Sequence[str],
+    ) -> Entry:
+        """Return the entry of ``_entry_for``, which says of what was a coroutine before that it is one."""
+        made = self._entry_for(key, items, split, path)
+        if not items or not all(item.target in self._facts.asynchronous for item in items):
+            return made
+        return replace(made, message=BECOMES.sub(lambda verb: NOW[verb[0]], made.message))
+
+    def _entry_for(  # noqa: C901, PLR0911, PLR0912
         self,
         key: tuple[str, object],
         items: Sequence[Blocked],
@@ -328,7 +371,8 @@ class Findings:
             case "factory":
                 return self._entry("CV020", *place, f"`{first.target}` stays sync: {first.reason}", SPLIT_FACTORY)
             case "own":
-                return self._entry("CV020", *place, f"`{first.holder}` uses {targets}: {SHARED}", OWN_SYNC)
+                reason = ON_KEPT_SIDE if all(item.reason == ON_KEPT_SIDE for item in items) else SHARED
+                return self._entry("CV020", *place, f"`{first.holder}` uses {targets}: {reason}", OWN_SYNC)
             case "test":
                 message = f"`{first.holder}` uses {targets}: {first.reason}"
                 return self._entry("CV054", *place, message, first.fix or FIX_TEST)
@@ -343,11 +387,13 @@ class Findings:
                 message = f"`{first.holder}` calls `{first.target}`: {first.reason}"
                 return self._entry("CV022", *place, message, first.fix or "")
             case "script" | "stack":
-                verb = "is" if first.target in self._facts.asynchronous else "becomes"
-                message = f"`{first.target}` {verb} a coroutine, and {first.reason}"
+                message = f"`{first.target}` becomes a coroutine, and {first.reason}"
                 return self._entry("CV022", *place, message, first.fix or "")
             case "kept":
                 message = KEPT_IN_ATTRIBUTE.format(first.target, first.reason)
+                return self._entry("CV011", *place, message, first.fix or "")
+            case "place":
+                message = f"`{first.holder}` takes the place of `{first.target}`: {first.reason}"
                 return self._entry("CV011", *place, message, first.fix or "")
             case "table":
                 return self._table(subject[0], items)  # type: ignore[index]
@@ -365,13 +411,15 @@ class Findings:
                 return self._entry("CV011", *place, message, AWAIT_BY_NAME)
             case "lost":
                 message = f"`{first.holder}` calls the coroutine `{first.target}` without awaiting it: {first.reason}"
-                return self._entry("CV011", *place, message, AWAIT_LOST)
+                return self._entry("CV011", *place, message, first.fix or "")
             case "asked":
                 return self._entry("CV011", *place, f"in `{first.holder}` {first.reason}", first.fix or "")
+            case "read":
+                return self._entry("CV022", *place, f"`{first.target}` {first.reason}", first.fix or "")
             case "value":
                 becomes = "becomes a coroutine" if len({item.target for item in items}) == 1 else "become coroutines"
                 message = f"{targets} {becomes}, and in `{first.holder}` {first.reason}"
-                return self._entry(first.code or "", *place, message, first.fix or ADD_ROOT)
+                return self._entry(first.code or "", *place, message, first.fix or self._add_root(first.target))
         return self._caller(first, items)
 
     def _split(self, functions: Sequence[str], split: Mapping[str, tuple[str, str]]) -> Entry:
@@ -397,21 +445,27 @@ class Findings:
             message += f": {_names([item.target for item in items])}"
         if path:
             message += f", through {_names(path)}"
-        return self._at_function("CV031", method, message, BRIDGE)
+        return self._at_function("CV031", method, message, THROUGH_BRIDGE)
 
     def _registered(self, items: Sequence[Blocked]) -> Entry:
         """Return the entry of a decorator that keeps functions which become coroutines."""
         become, them = _become(items)
         elsewhere = items[0].reason.removeprefix(REGISTERED.format(items[0].holder, "it"))
         message = f"{become}, and {REGISTERED.format(items[0].holder, them)}{elsewhere}"
-        return self._entry("CV011", items[0].site.module, items[0].site.line, message, AWAIT_REGISTERED)
+        code = max(item.code or "" for item in items)  # it is an edit when a call in sight drops one of them
+        return self._entry(code, items[0].site.module, items[0].site.line, message, AWAIT_REGISTERED)
 
     def _table(self, table: CallSite, items: Sequence[Blocked]) -> Entry:
         """Return the entry of a table with functions that become coroutines, which it names one by one."""
         become, them = _become(items)
-        message = f"{become}, and in `{items[0].holder}` a table has {them}: "
-        fix = (items[0].fix or AWAIT_TABLE) + EVERY_FUNCTION
-        return self._entry(items[0].code or "", table.module, table.line, message + items[0].reason, fix)
+        message = f"{become}, and in `{items[0].holder}` a table has {them}: {items[0].reason}"
+        is_alone = items[0].reason == IN_TABLE_ALONE
+        fix = self._add_root(items[0].target) if is_alone else items[0].fix or AWAIT_TABLE
+        return self._entry(items[0].code or "", table.module, table.line, message, fix + EVERY_FUNCTION)
+
+    def _add_root(self, function: str) -> str:
+        """Return what to do about a function that is called where nothing shows it, by something that awaits it."""
+        return ADD_ROOT.format(self._facts.symbols.functions[function].module)
 
     def _caller(self, first: Blocked, items: Sequence[Blocked]) -> Entry:
         targets = _names([item.target for item in items])
@@ -504,6 +558,7 @@ class Findings:
         """Return the entry for a registration that did not lead to a function."""
         where = f" in `{item.function}`" if item.function is not None else ""
         fix = GIVE_SEED if (item.kind, item.problem) == (SEED, LAMBDA) else FOLLOW
+        fix = ADD_FIXTURE if item.problem == OUTSIDE_TESTS else fix
         return self._entry("CV011", item.module, item.span.line, f"{item.kind}{where}: {item.problem}", fix)
 
 

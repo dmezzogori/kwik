@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
     from kwik_migrate.convert.calls import CallGraph
+    from kwik_migrate.convert.fixpoint import Facts
     from kwik_migrate.convert.references import References
     from kwik_migrate.convert.runners import Runner
     from kwik_migrate.convert.scopes import Scope
@@ -105,6 +106,8 @@ class Surroundings:
     """Gives the places in a function that name an async engine or session factory of a module or class."""
     left: Mapping[str, Problem]
     """The tasks that are not split because of what an analysis with them split has shown."""
+    without_loop: Collection[str]
+    """The functions that start an event loop, and of which an analysis has shown that ``await`` takes its place."""
 
 
 def classify_tasks(tasks: dict[str, FunctionInfo], around: Surroundings) -> dict[str, Task]:
@@ -116,7 +119,7 @@ def classify_tasks(tasks: dict[str, FunctionInfo], around: Surroundings) -> dict
     loops, runners, called = set(), set(), set()
     for site in around.graph.code.calls if tasks else ():
         name = symbols.resolve(site.node.func, site.scope)
-        if starts_loop(site.node, name):
+        if starts_loop(site.node, name) and site.caller not in around.without_loop:
             loops.add(site.caller)
         elif name in names.RUNNER_CALLS:
             runners.add(site.caller)
@@ -135,6 +138,25 @@ def classify_tasks(tasks: dict[str, FunctionInfo], around: Surroundings) -> dict
         else:
             found[name] = Task(name, "reported", problem=problem)
     return found | {task.function: task for task in _beside_runner(plain, around, called)}
+
+
+def loops_to_take_out(facts: Facts, replaced: Collection[CallSite]) -> frozenset[str]:
+    """
+    Return the functions that keep a task from being split with an event loop, when ``await`` takes the place of that.
+
+    ``replaced`` has the calls that start one and get an ``await`` instead. Without them the next run would split the
+    task, so this one does.
+    """
+    reasons = {task.problem.reason for task in facts.tasks.values() if task.problem is not None}
+    places: dict[str, list[CallSite]] = {}
+    for site in facts.graph.code.calls if reasons else ():
+        if starts_loop(site.node, facts.symbols.resolve(site.node.func, site.scope)):
+            places.setdefault(site.caller, []).append(site_of(site.node, site.module, facts.symbols))
+    return frozenset(
+        name
+        for name, sites in places.items()
+        if THROUGH.format(name, STARTS_LOOP) in reasons and all(site in replaced for site in sites)
+    )
 
 
 def runs_in_place(

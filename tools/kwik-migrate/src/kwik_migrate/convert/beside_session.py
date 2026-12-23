@@ -5,10 +5,12 @@ What gets both may give one the other, as ``with_retry(put, db, name)`` does. No
 converts ``put`` because of it. When nothing else does either, it stays sync and gets the async session of the split
 task: nothing awaits what it does with it, and what it writes is lost without an error. Such a task is left after all.
 
-A function that is converted has a finding where it is passed on. An ``async def`` function may get both when it awaits
-what it calls. One that an earlier run made so does not, and one that asks whether it has got a coroutine takes what
-stays sync for done. Which functions are converted is only known at the end, so the analysis starts again when it finds
-such a task. Each time leaves at least one more, so it ends.
+A function that is converted, now or by an earlier run, has a finding where it is passed on. That is enough when it says
+what calls the function there without awaiting it. When it only says that something may call it, the task is left, in
+each run. An ``async def`` function may get both when it awaits what it calls. One that an earlier run made so does not,
+and one that asks whether it has got a coroutine takes what stays sync for done. Which functions are converted is only
+known at the end, so the analysis starts again when it finds such a task. Each time leaves at least one more, so it
+ends.
 """
 
 from __future__ import annotations
@@ -50,8 +52,8 @@ def tasks_to_leave(
     """
     Return the tasks that are split and would lose what such a function does, each with the reason to leave it.
 
-    ``converted`` has the functions that become coroutine functions, and ``reported`` the places with a finding, each
-    with the function that it is about.
+    ``converted`` has the functions that become coroutine functions, and ``reported`` the places with an edit to make,
+    each with the function that it is about.
     """
     found: dict[str, Problem] = {}
     for site in facts.graph.code.calls:
@@ -148,7 +150,8 @@ def _beside(
                 yield "a lambda", False
         for cls in symbols.classes_named(node, scope) if isinstance(node, libcst.Name | libcst.Attribute) else ():
             bases = [symbols.classes[one] for one in symbols.order_behind(cls) if one in symbols.classes]
-            methods = {f"{base.name}.{name}" for base in bases for name in base.scope.bindings} - converted
+            methods = {f"{base.name}.{name}" for base in bases for name in base.scope.bindings}
+            methods -= converted | facts.asynchronous
             if any(_may_use_session(name, facts) for name in sorted(methods & symbols.functions.keys())):
                 yield f"`{cls}`", False
 
@@ -168,9 +171,15 @@ def _may_use_session(function: str, facts: Facts) -> bool:
     for name in nearest({function: function}, facts.called):
         info = symbols.functions[name]
         own = {parameter.name for parameter in info.parameters}
-        if facts.uses_given_session(name) or any(
-            _is_of_session(call, own, facts) and symbols.type_of(call.func.value, info.scope) is None  # type: ignore[attr-defined]
-            for call in symbols.raw_functions[info.scope].calls
+        # What an earlier run has converted awaits it already.
+        is_awaited = any(use.is_done and use.is_of_session and not use.needs for use in facts.by_holder.get(name, ()))
+        if (
+            is_awaited
+            or facts.uses_given_session(name)
+            or any(
+                _is_of_session(call, own, facts) and symbols.type_of(call.func.value, info.scope) is None  # type: ignore[attr-defined]
+                for call in symbols.raw_functions[info.scope].calls
+            )
         ):
             return True
     return False

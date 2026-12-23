@@ -9,13 +9,13 @@ each such place is followed back to all it may have there. ``Flow`` does that fo
 from __future__ import annotations
 
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import GIVEN_BACK
-from kwik_migrate.convert.inference import argument
+from kwik_migrate.convert.inference import ASYNC_MANAGER, argument
 from kwik_migrate.convert.scopes import Assigned, Derived, Entered, Received
 
 if TYPE_CHECKING:
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 STARTS = frozenset({"start", "__aenter__"})
 """The methods of a transaction or connection that do what ``await`` does."""
 PLAIN_ENTER = "__enter__"
+EnteredWith = Literal["async", "sync"]
 END_OF_CONNECTIONS = "close"
 """A coroutine of the async transaction of a connection, and nothing that the one of a session has."""
 ENDS = frozenset({"commit", "rollback", END_OF_CONNECTIONS, PLAIN_ENTER})
@@ -78,6 +79,22 @@ class Flow:
             found |= new
             pending += new
         return found
+
+    def managers(self, node: libcst.BaseExpression, scope: Scope) -> list[tuple[EnteredWith, str]]:
+        """Return what makes the context managers of the project behind an expression, with what can enter each."""
+        return [found for placed in self.behind((node, scope)) if (found := self._manager(*placed)) is not None]
+
+    def _manager(self, node: libcst.BaseExpression, scope: Scope) -> tuple[EnteredWith, str] | None:
+        """Return the context manager that an expression names, or the method that enters its object."""
+        symbols = self.symbols
+        found, cls = symbols.functions_behind(node, scope), symbols.type_of(node, scope) or ""
+        if found and all(ASYNC_MANAGER in info.decorators for info in found):
+            return "async", found[0].name
+        if found and all(names.CONTEXT_MANAGER in info.decorators for info in found):
+            return "sync", found[0].name
+        if cls and (entry := symbols.async_entry(cls)) is not None:
+            return "async", entry
+        return ("sync", plain) if cls and (plain := symbols.find_method(cls, PLAIN_ENTER)) else None
 
     def _sources(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[Placed]:
         """Yield what an expression takes its value from; for a function, what it returns."""

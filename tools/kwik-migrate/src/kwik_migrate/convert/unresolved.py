@@ -7,16 +7,18 @@ What counts as one, and what is not seen, is in the docstring of ``report_calls`
 from __future__ import annotations
 
 from dataclasses import astuple, dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import libcst
 
 from kwik_migrate.convert import names, signatures
 from kwik_migrate.convert.called import find_called
-from kwik_migrate.convert.callers import given_away
-from kwik_migrate.convert.coroutines import Conversions, Coroutines
+from kwik_migrate.convert.callers import find_callers, given_away
+from kwik_migrate.convert.coroutines import Coroutines
 from kwik_migrate.convert.hidden_names import HiddenNames, root_of
 from kwik_migrate.convert.inference import PROPERTIES
+from kwik_migrate.convert.receivers import ReceiverReader
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.scopes import LOCALS, Defined, Entered, Imported
 from kwik_migrate.convert.symbols import FunctionInfo
@@ -28,8 +30,9 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.callables import Thing
     from kwik_migrate.convert.called import Called
+    from kwik_migrate.convert.calls import ValueReference
     from kwik_migrate.convert.inference import Parameter
-    from kwik_migrate.convert.receivers import ReceiverReader
+    from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.sites import Site
 
     Kind = tuple[tuple[Parameter, ...] | None, bool, bool]
@@ -63,14 +66,15 @@ class Found:
 class UnresolvedCalls:
     """Finds the calls of an analysis that nothing explains."""
 
-    def __init__(self, analysis: Analysis, reader: ReceiverReader) -> None:
-        """Answer for the project of an analysis; ``reader`` finds what the objects of its calls may be."""
+    def __init__(self, analysis: Analysis) -> None:
+        """Answer for the project of an analysis."""
         self._analysis = analysis
         self._facts = analysis.facts
         self._symbols = analysis.facts.symbols
         self._graph = analysis.facts.graph
         self._code = analysis.facts.graph.code
-        self._reader = reader
+        self.reader = ReceiverReader(self._symbols, self._code, find_callers(analysis))
+        """What finds what the objects of the calls may be."""
         self._offloads = {*analysis.offload_sites, *(item.site for item in analysis.blocked)}
         """The calls that the analysis rewrites because of what they run in a thread, or reports."""
         self._explained = {
@@ -100,7 +104,7 @@ class UnresolvedCalls:
         self._to_become_async |= {item.holder for item in analysis.blocked if item.code == "CV054"}
         """The places of the lambdas and generator expressions, and the tests, with an entry for all that is in them."""
         self._in_loop = analysis.to_async | self._facts.asynchronous | analysis.in_event_loop
-        self._fates = Coroutines(analysis)
+        self._fates = Coroutines(analysis.facts, analysis.to_async)
         self._given_away = given_away(self._facts)
         self._callees, self._named = self._find_known()
         self._wrapped: dict[libcst.CSTNode, list[str]] = {}
@@ -118,7 +122,7 @@ class UnresolvedCalls:
         One that awaits what may be such a coroutine is one too: somebody corrected it by hand, as an entry says. So is
         one that reads or enters what a generator among them gives.
         """
-        conversions = Conversions(self._facts)
+        conversions = self._facts.conversions
         left = [*find_called((s for s in self._code.calls if s.caller in self._facts.asynchronous), self._symbols)]
         corrected: set[str] = set()
         while True:
@@ -135,9 +139,21 @@ class UnresolvedCalls:
                 for call in around.calls:
                     self._wrapped.setdefault(call, []).append(name)
 
-    def find(self) -> Iterator[Found]:
-        """Yield each call that may give a coroutine, and that nothing explains."""
-        settled: set[libcst.CSTNode] = {*self._code.awaited, *self._facts.fixtures.calls}
+    @cached_property
+    def found(self) -> tuple[Found, ...]:
+        """Each call that may give a coroutine, and that nothing explains."""
+        return tuple(self._find())
+
+    @cached_property
+    def dropping(self) -> frozenset[str]:
+        """The functions and other code that certainly drop what a function gives that is a coroutine already."""
+        return frozenset(one.called.site.caller for one in self.found if one.is_known and one.is_already)
+
+    def _find(self) -> Iterator[Found]:
+        # The analysis awaits what a function of a fixture gives, or reports it, when that becomes a coroutine now.
+        of_fixtures = self._facts.fixtures.calls
+        settled: set[libcst.CSTNode] = {node for node, name in of_fixtures.items() if not self._is_already(name)}
+        settled |= self._code.awaited
         # ``@x.get("/")`` gives a decorator, and no coroutine.
         settled |= {site.node for site, _ in self._code.decorators}
         for called in find_called(self._code.calls, self._symbols):
@@ -153,15 +169,22 @@ class UnresolvedCalls:
             if self._is_awaited_from_lambda(called) or (is_known and self._is_part_of_entry(called.site)):
                 continue
             is_already = all(map(self._is_already, targets))
-            if not self._may_be_right(called, is_already=is_already):
+            # An async session gives coroutines in 2.0 code that nobody has to convert. In what a fixture gives, nothing
+            # here follows them.
+            is_of_session = all(name.startswith(f"{SESSION}.") for name in targets)
+            is_of_session = is_of_session and called.outer.node not in self._given_by_fixtures
+            if not self._may_be_right(called, is_already=is_already or is_of_session):
                 yield Found(called, tuple(targets), is_known=is_known, is_already=is_already)
 
     def _targets(self, called: Called) -> tuple[list[str], bool]:
         """Return the coroutines that a call may give, and whether it is known that it gives one of them."""
         known = (self._callees if called.runs is None else self._named).get(called.site.node, ())
+        if self._is_variable(called.func, called.site.scope):
+            known = [name for name in known if name not in self._reported_values]
         already = [name for name in known if self._is_already(name) and self._gives_coroutine(name)]
         if already:
-            return already, self._resolved(called) is not None
+            is_known = called.site.node in self._facts.fixtures.calls or called.site.node in self._passed_on
+            return already, is_known or self._resolved(called) is not None
         if called.outer.node in self._wrapped:
             return self._wrapped[called.outer.node], True
         if not called.is_written and (found := self._resolved(called)) is not None:
@@ -265,8 +288,11 @@ class UnresolvedCalls:
         """Tell whether other code awaits the coroutine of a call, or may, when it is given to ``partial``."""
         if called.runs == "later":
             return is_already and self._fates.may_be_used(called.outer)
+        outer = called.outer
         gives_it = is_already if called.runs is None else called.runs == "items"
-        return gives_it and self._fates.is_used(called.outer)
+        if called.runs == "items" and self._symbols.resolve(outer.node.func, outer.scope) == "builtins.sorted":
+            return False  # what it gives are the items
+        return gives_it and self._fates.is_used(outer.node, outer.module, outer.caller)
 
     # -- what is in sight --------------------------------------------------------------------------------------
 
@@ -314,10 +340,20 @@ class UnresolvedCalls:
                 if edge.kind in {"call", "unproven"}:
                     own.append(edge.callee)
         named: dict[libcst.CSTNode, list[str]] = {}
-        for reference in self._graph.references:
+        for reference in (*self._graph.references, *self._passed_on.values()):
             if not self._is_stub(reference.function):
                 named.setdefault(reference.node, []).append(reference.function)
         return callees, named
+
+    @cached_property
+    def _passed_on(self) -> dict[libcst.CSTNode, ValueReference]:
+        """The names of fixtures in tests, where the function that the fixture gives, the only one, is given away."""
+        found: dict[libcst.CSTNode, list[ValueReference]] = {}
+        for reference in self._facts.fixtures.passed_on:
+            found.setdefault(reference.node, []).append(reference)
+        return {
+            node: one[0] for node, one in found.items() if len(one) == 1 and one[0].function in self._symbols.functions
+        }
 
     def _is_stub(self, function: str) -> bool:
         cls = self._symbols.functions[function].class_name
@@ -374,24 +410,30 @@ class UnresolvedCalls:
         if isinstance(func, libcst.Name):
             if any(site.caller in others for others in self._graph.wrappers.values()):
                 return []  # what the wrapper of a decorator does with the function is known
-            _, bindings = self._symbols.possible_bindings(func.value, site.scope)
-            if bindings and not any(isinstance(binding, Defined | Imported) for binding in bindings):
+            if self._is_variable(func, site.scope):
                 fitting = [name for name in fitting if name not in self._reported_values]
         else:
-            holders = self._reader.read(func.value, site.scope)
-            if holders and not any(self._reader.may_be_of_project(thing, method) for thing in holders):
+            holders = self.reader.read(func.value, site.scope)
+            if holders and not any(self.reader.may_be_of_project(thing, method) for thing in holders):
                 return []
-        callees = self._reader.read(func, site.scope)
+        callees = self.reader.read(func, site.scope)
         named = {thing.name for thing in callees if thing.kind == "function"}
         if not callees or any(self._may_be_function(thing, method) for thing in callees):
             return fitting
         return [name for name in fitting if name in named]
 
+    def _is_variable(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether an expression is the name of a variable, and of no function or import."""
+        if not isinstance(node, libcst.Name):
+            return False
+        _, bindings = self._symbols.possible_bindings(node.value, scope)
+        return bool(bindings) and not any(isinstance(binding, Defined | Imported) for binding in bindings)
+
     def _may_be_function(self, thing: Thing, method: str) -> bool:
         """Tell whether what is called may be a function that is not in sight."""
         if thing.kind == "function":
             return self._is_stub(thing.name)
-        return thing.kind in {"unknown", "made", "outside"} and self._reader.may_be_of_project(thing, method)
+        return thing.kind in {"unknown", "made", "outside"} and self.reader.may_be_of_project(thing, method)
 
     def _is_of_store(self, name: str) -> bool:
         """Tell whether a method is one of a class that is a store of auth sessions, or has all its methods."""
@@ -405,14 +447,14 @@ class UnresolvedCalls:
         site, func, method = called.site, called.func, called.method
         if not isinstance(func, libcst.Attribute) or not _is_chain(func.value):
             return []
-        if not self._reader.is_call_of_session(called.call, method, site.scope) or not self._may_be_async(called):
+        if not self.reader.is_call_of_session(called.call, method, site.scope) or not self._may_be_async(called):
             return []
         if self._symbols.resolve(func.value, site.scope) in self._symbols.module_scopes:
             return []
         if self._symbols.origins.value(func.value, site.scope).is_sync:
             return []
-        holders = self._reader.read(func.value, site.scope)
-        is_open = not holders or any(self._reader.may_be_session(thing, method) for thing in holders)
+        holders = self.reader.read(func.value, site.scope)
+        is_open = not holders or any(self.reader.may_be_session(thing, method) for thing in holders)
         return [f"{SESSION}.{method}"] if is_open else []
 
     def _may_close(self, called: Called, name: str) -> bool:
@@ -447,7 +489,7 @@ class UnresolvedCalls:
             return info is not None and signatures.fits(site.node, signatures.of_function(info))
         if (owner, method) not in self._symbols.manifest.session_methods:
             return False
-        return signatures.of_session(method) is None or self._reader.is_call_of_session(site.node, method, site.scope)
+        return signatures.of_session(method) is None or self.reader.is_call_of_session(site.node, method, site.scope)
 
     def _may_be_async(self, called: Called) -> bool:
         """

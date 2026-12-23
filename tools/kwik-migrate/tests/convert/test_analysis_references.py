@@ -646,7 +646,7 @@ def test_a_function_that_is_kept_in_two_tables(tmp_path: Path, kept: str) -> Non
     a = source_analysis(tmp_path / "one", source + runs.format("fn()"))
     [entry] = a.entries
     line = next(n for n, text in enumerate((HEADER + source).splitlines(), 1) if "TWO.append(fn)" in text)
-    assert (entry.code, entry.line) == ("CV011", line)
+    assert (entry.code, entry.line) == ("CV022", line)
     assert codes(source_analysis(tmp_path / "two", source + runs.format("await fn()"))) == []
 
 
@@ -659,29 +659,41 @@ BUS = (
 
 @pytest.mark.parametrize("held", ["def __init__(self): self.items = {}", "items = {}"])
 @pytest.mark.parametrize(
-    "more",
+    ("more", "code"),
     [
-        "class Sub(Bus):\n    def emit(self, key): self.items[key]()\nBUS = Sub()\n",
-        "class Sub(Bus):\n    def emit(self):\n        for fn in self.items.values(): fn()\nBUS = Sub()\n",
-        "class Sub(Bus):\n    def emit(self, key):\n        fn = self.items.get(key)\n        fn()\nBUS = Sub()\n",
-        "class Mid(Bus): ...\nclass Sub(Mid):\n    def emit(self, key): made(self.items[key])\nBUS = Sub()\n",
-        "BUS = Bus()\ndef emit(bus, key): bus.items[key]()\n",
-        "BUS = Bus()\ndef emit(key): made().items[key]()\n",
-        "BUS = Bus()\nclass Hub:\n    def __init__(self, bus): self.bus = bus\n    def go(self): self.bus.items[1]()\n",
-        "BUS = Bus()\ndef emit(bus: Bus, key): bus.items[key]()\n",
-        "class Sub(Bus):\n    def emit(self, key): type(self).items[key]()\nBUS = Sub()\n",
-        "class Sub(Bus):\n    def emit(self, key): self.__class__.items[key]()\nBUS = Sub()\n",
-        "class Sub(Bus):\n    def emit(self, key): getattr(self, 'items')[key]()\nBUS = Sub()\n",
-        "BUS = Bus()\nmade(BUS)\n",
-        "BUS = Bus()\nmade(buses=[BUS])\n",
-        "class Sub(Bus):\n    def start(self): made(self)\nBUS = Sub()\n",
+        ("class Sub(Bus):\n    def emit(self, key): self.items[key]()\nBUS = Sub()\n", "CV022"),
+        ("class Sub(Bus):\n    def emit(self):\n        for fn in self.items.values(): fn()\nBUS = Sub()\n", "CV022"),
+        (
+            "class Sub(Bus):\n    def emit(self, key):\n        fn = self.items.get(key)\n        fn()\nBUS = Sub()\n",
+            "CV022",
+        ),
+        (
+            "class Mid(Bus): ...\nclass Sub(Mid):\n    def emit(self, key): made(self.items[key])\nBUS = Sub()\n",
+            "CV011",
+        ),
+        ("BUS = Bus()\ndef emit(bus, key): bus.items[key]()\n", "CV011"),
+        ("BUS = Bus()\ndef emit(key): made().items[key]()\n", "CV011"),
+        (
+            (
+                "BUS = Bus()\nclass Hub:\n    def __init__(self, bus): self.bus = bus\n"
+                "    def go(self): self.bus.items[1]()\n"
+            ),
+            "CV011",
+        ),
+        ("BUS = Bus()\ndef emit(bus: Bus, key): bus.items[key]()\n", "CV022"),
+        ("class Sub(Bus):\n    def emit(self, key): type(self).items[key]()\nBUS = Sub()\n", "CV022"),
+        ("class Sub(Bus):\n    def emit(self, key): self.__class__.items[key]()\nBUS = Sub()\n", "CV022"),
+        ("class Sub(Bus):\n    def emit(self, key): getattr(self, 'items')[key]()\nBUS = Sub()\n", "CV011"),
+        ("BUS = Bus()\nmade(BUS)\n", "CV011"),
+        ("BUS = Bus()\nmade(buses=[BUS])\n", "CV011"),
+        ("class Sub(Bus):\n    def start(self): made(self)\nBUS = Sub()\n", "CV011"),
     ],
 )
-def test_a_registry_that_other_code_may_call_from(tmp_path: Path, more: str, held: str) -> None:
-    """That one method awaits its functions is not enough, when another place may call them too."""
+def test_a_registry_that_other_code_may_call_from(tmp_path: Path, more: str, held: str, code: str) -> None:
+    """That one method awaits its functions is not enough: one in sight that does not is certain, others may exist."""
     bus = BUS.replace("def __init__(self): self.items = {}", held)
     a = source_analysis(tmp_path, f"{bus}{more}@BUS.on('a')\n{LOAD}")
-    assert (names(a), codes(a)) == ({"load"}, ["CV011"])
+    assert (names(a), codes(a)) == ({"load"}, [code])
 
 
 @pytest.mark.parametrize(
@@ -784,15 +796,15 @@ def test_a_function_whose_wrapper_has_the_finding(tmp_path: Path) -> None:
     ],
 )
 @pytest.mark.parametrize(
-    ("run", "is_right"),
+    ("run", "found"),
     [
-        ("await one(1)", True),
-        ("if inspect.iscoroutinefunction(one):\n            await one(1)\n        else:\n            one(1)", True),
-        ("one(1)", False),
-        ("await one(1)\n        made(one)", False),
+        ("await one(1)", []),
+        ("if inspect.iscoroutinefunction(one):\n            await one(1)\n        else:\n            one(1)", []),
+        ("one(1)", ["CV022"]),
+        ("await one(1)\n        made(one)", ["CV011"]),
     ],
 )
-def test_a_registry_whose_functions_are_awaited(tmp_path: Path, kept: str, run: str, *, is_right: bool) -> None:
+def test_a_registry_whose_functions_are_awaited(tmp_path: Path, kept: str, run: str, found: list[str]) -> None:
     """Then there is nothing to do, when all that is done with them is in sight."""
     decorator, name, _ = KEPT_BY[kept]
     tables = {"in a dictionary": "HANDLERS.values()", "in a method": "BUS.all.values()"}
@@ -801,7 +813,7 @@ def test_a_registry_whose_functions_are_awaited(tmp_path: Path, kept: str, run: 
     load = LOAD.replace("()", "(x)", 1)
     source = f"import inspect\n{decorator}{name}{load}async def go():\n    for one in {table}:\n        {run}\n"
     a = source_analysis(tmp_path, source)
-    assert (names(a), codes(a)) == ({"load"}, [] if is_right else ["CV011"])
+    assert (names(a), codes(a)) == ({"load"}, found)
 
 
 def test_a_function_that_a_decorator_keeps_and_the_framework_calls(tmp_path: Path) -> None:
@@ -1654,17 +1666,17 @@ CALLS_PING = "def f():\n    {}\n"
 
 
 @pytest.mark.parametrize(
-    ("source", "code"),
+    "source",
     [
-        (f"{IN_REGISTRY}@on\n{PING}{CALLS_PING.format("ALL['a']()")}", "CV011"),
-        (f"{IN_REGISTRY}{PING.replace('def ping', '@on\ndef ping')}{CALLS_PING.format("ALL['a']()")}", "CV011"),
-        (f"{PING}T = {{'a': ping}}\n{CALLS_PING.format("T['a']()")}", "CV022"),
-        (f"{PING}def call(fn):\n    fn()\n{CALLS_PING.format('call(ping)')}", "CV022"),
+        f"{IN_REGISTRY}@on\n{PING}{CALLS_PING.format("ALL['a']()")}",
+        f"{IN_REGISTRY}{PING.replace('def ping', '@on\ndef ping')}{CALLS_PING.format("ALL['a']()")}",
+        f"{PING}T = {{'a': ping}}\n{CALLS_PING.format("T['a']()")}",
+        f"{PING}def call(fn):\n    fn()\n{CALLS_PING.format('call(ping)')}",
     ],
 )
-def test_a_route_that_other_code_calls_too(tmp_path: Path, source: str, code: str) -> None:
+def test_a_route_that_other_code_calls_too(tmp_path: Path, source: str) -> None:
     """A call in sight that drops its coroutine has the entry of any function; what is not in sight has none."""
-    assert codes(source_analysis(tmp_path / "a", source)) == [code]
+    assert codes(source_analysis(tmp_path / "a", source)) == ["CV022"]
     awaited = source.replace("def f", "async def f").replace("    ALL['a']()", "    await ALL['a']()")
     awaited = awaited.replace("    T['a']()", "    await T['a']()").replace("    call(ping)", "    await call(ping)")
     awaited = awaited.replace("def call(fn):\n    fn()", "async def call(fn):\n    await fn()")

@@ -1767,13 +1767,21 @@ def test_a_setting_that_makes_no_task_run_in_place(tmp_path: Path, source: str) 
     assert convert_files(tmp_path, SUPPORT | {"src/app/tasks.py": HEADER + TASK, "tests/conftest.py": test}).codes == []
 
 
-@pytest.mark.parametrize("given", ["queue.task(t)", "queue.task(name='t')(t)", "shared_task(t)"])
+@pytest.mark.parametrize(
+    "given",
+    [
+        *("queue.task(t)", "queue.task(name='t')(t)", "shared_task(t)"),
+        "queue.task(t)\nfrom fastapi import APIRouter\nAPIRouter().get('/')(t)",
+    ],
+)
 def test_a_function_that_is_made_a_task_by_a_call(tmp_path: Path, given: str) -> None:
     """It becomes a coroutine, and the entry says what to give Celery in its place."""
     converted = _convert(tmp_path, f"def t(x):\n{PLAIN_BODY}{given}\n")
     [entry] = converted.entries
     assert (entry.code, "`runner.run(t, ...)`" in str(entry.fix)) == ("CV022", True)
     assert '`name="app.tasks.t"`' in str(entry.fix)
+    [again] = _converted(tmp_path).entries
+    assert (again.code, again.fix) == (entry.code, entry.fix)
 
 
 CALLS = {
@@ -2000,7 +2008,7 @@ def test_a_function_that_does_not_get_the_session(tmp_path: Path, use: str) -> N
     A call that passes no session, or is none of the project, or only reads the name of the function, is no obstacle.
 
     Neither is a coroutine function that gets both, a class whose methods other calls convert, or a task, which has a
-    session of its own.
+    session of its own. The plain function that the first one awaits has the entry for the session that it gets there.
     """
     source = (
         f"import asyncio\nfrom kwik.crud import Context\n{GIVES}"
@@ -2018,8 +2026,39 @@ def test_a_function_that_does_not_get_the_session(tmp_path: Path, use: str) -> N
         f"{TASK}        {use}\n@queue.task\ndef v(x):\n{PLAIN_BODY}        mark(db)\n"
     )
     converted = _convert(tmp_path, source)
-    assert set(converted.codes) <= {"CV021"}
+    assert {entry.code for entry in converted.entries} <= {"CV021"}
+    given = [entry for entry in converted.entries if "`app.tasks.all_of` gives an async session" in entry.message]
+    assert [entry.severity for entry in given] == ["edit"] * use.startswith("all_of")
     assert "return runner.run(_t_body, x)" in converted.files["src/app/tasks.py"]
+
+
+LOOP = "import asyncio\nfrom fastapi import APIRouter\nfrom kwik.crud import crud_users\nfrom app.kept import old\n"
+LOOP += (
+    "router = APIRouter()\nasync def load(n):\n    return n\ndef tell(n):\n    {}\ndef pick(n):\n    return tell(n)\n"
+)
+LOOPS = {
+    "a function that a coroutine calls": ("asyncio.run(load(n))", "tell(1)", True),
+    "one that is converted for something else as well": (f"{GET}\n    asyncio.run(load(n))", "pick(1)", True),
+    "one that starts it in another way too": (
+        "asyncio.run(load(n))\n    asyncio.new_event_loop().run_until_complete(load(n))",
+        "tell(1)",
+        False,
+    ),
+    "one that only the task calls": ("asyncio.run(load(n))", "load(1)", False),
+}
+"""What a function that starts an event loop has, what a coroutine calls, and whether ``await`` takes its place."""
+
+
+@pytest.mark.parametrize("name", LOOPS)
+def test_a_task_beside_an_event_loop_that_the_conversion_takes_out(tmp_path: Path, name: str) -> None:
+    """The task is split in the first run then, as it would be in the next one, and else it is left in both."""
+    body, called, is_split = LOOPS[name]
+    source = f"{LOOP.format(body)}@router.get('/')\nasync def route():\n    await load(2)\n    {called}\n"
+    files = {"loops": source, "kept": "def old(): ...\n"}
+    converted = _convert(tmp_path, f"from app.loops import tell\n{TASK}        tell(x)\n", **files)
+    task = converted.files["src/app/tasks.py"]
+    assert ("        await tell(x)\n" in task, "return runner.run(_t_body, x)" in task) == (is_split, is_split)
+    assert ("CV042" in converted.codes) == (not is_split)
 
 
 def test_a_coroutine_that_a_task_keeps(tmp_path: Path) -> None:
@@ -2190,6 +2229,20 @@ def test_what_only_a_task_that_is_left_passes_on(tmp_path: Path, helpers: str, l
     # Another caller may give it an async session: then it has an entry too.
     others = f"from app.repo import *\n{HEADER}def other(session):\n    {line.replace('db', 'session')}\n"
     assert "CV021" in convert_files(tmp_path / "other", files | {"src/app/other.py": others}).codes
+
+
+@pytest.mark.parametrize("line", ["add(Session(old), 1)", "log(shared.dispose())", "T[x](1)", "retry(size, 1)"])
+def test_a_left_task_beside_what_is_async_already(tmp_path: Path, line: str) -> None:
+    """What it does with coroutines and engines of 2.0 waits for the task as well."""
+    source = (
+        "from sqlalchemy import create_engine as plain\nfrom sqlalchemy.ext.asyncio import AsyncSession\n"
+        "from sqlalchemy.orm import Session\nfrom kwik.database import create_async_engine\nold = plain('x')\n"
+        "shared = create_async_engine('y')\nasync def add(session: AsyncSession, n):\n    await session.flush()\n"
+        f"async def load(n):\n    return await {GET}\ndef size(n):\n    return 1\n"
+        "async def retry(function, n):\n    return await function(n)\n"
+        f"@queue.task(bind=True)\ndef t(self, x):\n    T = {{'a': load}}\n    {GET}\n    {line}\n"
+    )
+    assert _convert(tmp_path, source).codes == ["CV040"]
 
 
 def test_an_object_with_a_session_of_its_own(tmp_path: Path) -> None:

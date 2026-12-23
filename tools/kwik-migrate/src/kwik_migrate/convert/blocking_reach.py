@@ -29,7 +29,7 @@ from kwik_migrate.convert.inference import PROPERTIES, argument, without_subscri
 from kwik_migrate.convert.resolve import is_transparent, run_sync_callback
 from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, KEEP_SYNC, TEST
 from kwik_migrate.convert.scopes import LOCALS, Assigned, Received
-from kwik_migrate.convert.scripts import entry_points, find_commands, is_in_main
+from kwik_migrate.convert.scripts import entry_points, find_commands, gets_command, is_in_main
 from kwik_migrate.convert.several import SeveralClasses
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.uses import CallSite
@@ -278,11 +278,23 @@ class Reach:
         scope = self._symbols.scope_named(ref.holder, ref.module)
         return ref.receiver is not None and self.how_given(ref.receiver, scope) == how
 
+    def _with_called(self, functions: Iterable[str]) -> set[str]:
+        """Return some functions with all that they call."""
+        return _closure(functions, {name: [step.callee for step in steps] for name, steps in self.steps.items()})
+
     @cached_property
     def in_threads(self) -> frozenset[str]:
         """Those of them that the event loop does not run as well, with all that they call."""
-        called = {name: [step.callee for step in steps] for name, steps in self.steps.items()}
-        return frozenset(_closure(self.given_to_threads, called) - self.running.keys())
+        return frozenset(self._with_called(self.given_to_threads) - self.running.keys())
+
+    @cached_property
+    def by_threads(self) -> frozenset[str]:
+        """
+        What runs in another thread, whoever else calls it: those of them that stay sync, with all that they call.
+
+        The conversion awaits a coroutine in the place of its thread, or an entry says to do so.
+        """
+        return frozenset(self._with_called(self.given_to_threads - self.coroutines))
 
     def runs(self, site: Site[libcst.BaseExpression]) -> bool:
         """Tell whether async code runs a place in its own thread, as far as that is known."""
@@ -621,7 +633,7 @@ class Reach:
         scripts = {*find_commands(facts), *entry_points(facts), *(callee for _, callee in started)} - self.tests
         given = set()
         for ref in self._graph.references:
-            if (ref.holder, ref.function) in started:
+            if (ref.holder, ref.function) in started or gets_command(ref, self._symbols) is not None:
                 continue
             if self._is_given(ref, LISTEN):  # it runs with the session, in the same event loop
                 called.setdefault(ref.holder, set()).add(ref.function)

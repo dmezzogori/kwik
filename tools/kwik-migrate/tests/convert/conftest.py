@@ -286,9 +286,11 @@ def check_invariants(a: Analysis) -> None:
             continue
         place = _place(symbols, site)
         is_kwik = found.kind == "kwik" and symbols.manifest.is_coroutine(found.target)
-        # What was ``async def`` before gives a coroutine too: code that is converted now did not await it.
+        # What was ``async def`` before gives a coroutine too: code that is converted now did not await it. But an async
+        # generator may be given to anything that reads one.
         is_new = site.caller in a.to_async
-        coroutines = a.to_async | (a.facts.asynchronous if is_new else frozenset())
+        before = {name for name in a.facts.asynchronous if not symbols.functions[name].is_generator}
+        coroutines = a.to_async | (before if is_new else frozenset())
         if is_kwik or (found.kind == "project" and found.target in coroutines):
             tables = (graph.code.awaited & {site.node}, {place} & a.await_sites.keys(), {place} & a.run_sites.keys())
             assert sum(map(len, tables)) + len(by_place.get(place, [])) == 1, place

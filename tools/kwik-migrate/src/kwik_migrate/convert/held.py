@@ -250,13 +250,18 @@ class Held:
 
     # -- from a call, on to what is done with it -----------------------------------------------------------------
 
-    def fates(self, site: Site[libcst.Call]) -> frozenset[Fate]:
-        """Return what is done with the coroutine that a call in the body of a function gives, as far as is known."""
+    def fates(self, site: Site[libcst.Call], *, with_own: bool = False) -> frozenset[Fate]:
+        """
+        Return what is done with the coroutine that a call in the body of a function gives, as far as is known.
+
+        That the function gives it back itself is left out, unless it is asked for ``with_own``.
+        """
         function = self._symbols.raw_functions[site.scope]
         found = self._around(site.node, _Place(self._body(function), site.scope), 0)
         # What the function itself gives back, its callers await.
         own = {fate for fate in found if fate.kind == "back" and fate.scope is site.scope and not fate.depth}
-        return frozenset(replace(fate, kind="lost") if fate.kind == "back" else fate for fate in found - own)
+        others = frozenset(replace(fate, kind="lost") if fate.kind == "back" else fate for fate in found - own)
+        return others | own if with_own else others
 
     def _body(self, function: RawFunction) -> _Body:
         if function not in self._bodies:

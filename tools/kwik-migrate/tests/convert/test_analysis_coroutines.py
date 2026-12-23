@@ -591,7 +591,9 @@ def test_a_function_under_another_name_that_gave_something_to_await(tmp_path: Pa
         assert_runs_as_before(a, "go")
         table = f"TABLE = [start]\n{ROUTE}return start(session)\n"
         body = "task = TABLE[0](session)\n    return await task"
-        a = source_analysis(tmp_path, f"{source}{table}{IN_ROUTE.format(body)}")
+        # A second run cannot tell: what is in the table is awaited now, and that gives the task.
+        a = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": f"{HEADER}{source}{table}{IN_ROUTE.format(body)}"}))
+        check_invariants(a)
         assert codes(a) == ["CV022"] * is_reported
 
 

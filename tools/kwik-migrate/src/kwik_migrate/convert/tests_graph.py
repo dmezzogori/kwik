@@ -179,9 +179,20 @@ class FixtureGraph(FixtureCalls):
         return tuple(dict.fromkeys(None if one is None else self._node(one) for one in found))
 
     def is_async_fixture(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
-        """Tell whether an expression is the session or engine that an async fixture of kwik gives, for certain."""
+        """
+        Tell whether an expression is the session or engine that an async fixture gives, for certain.
+
+        That is one of kwik, or one of the tests that gives an async object as it stands.
+        """
         found = self.behind(expression, scope)
-        return bool(found) and all(one is not None and one.kwik is not None and one.is_async for one in found)
+        return bool(found) and all(one is not None and one.is_async and self._gives_async_one(one) for one in found)
+
+    def _gives_async_one(self, fixture: Fixture) -> bool:
+        if fixture.kwik is not None:
+            return True
+        symbols = self._reader.symbols
+        value = symbols.origins.result(symbols.raw_functions[symbols.functions[fixture.function or ""].scope])
+        return value.state == State.ASYNC and not value.conditions
 
     def is_request(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether an expression in a test is a method of kwik's client that sends a request, for some callers."""
@@ -677,6 +688,7 @@ class _Builder:
             replacing=frozenset(raw.name for raw, use in functions if use != "await_call"),
             overriding=frozenset(one.function.name for one in self._replacing if one.function is not None),
             coroutines=frozenset(one for one in self._coroutines if not self._symbols.functions[one].is_async),
+            corrected=frozenset(one for one in self._coroutines if self._symbols.functions[one].is_async),
             tables=frozenset(self._tables()),
             fixtures=self._nodes(),
             replacing_kwik=tuple({(one.name, one.function or one.place): one for one in self._replacing}.values()),

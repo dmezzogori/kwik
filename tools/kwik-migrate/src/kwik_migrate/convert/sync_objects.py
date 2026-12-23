@@ -34,11 +34,17 @@ class SyncNeed:
 
 
 def sync_need(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> SyncNeed | None:
-    """Return what a call needs a sync object for, None when it is not known to need one."""
+    """
+    Return what a call needs a sync object for, None when it is not known to need one.
+
+    One that is given the class of async sessions, as ``sessionmaker(e, class_=AsyncSession)``, needs an async one.
+    """
+    if _makes_async_sessions(call, scope, symbols):
+        return None
     func = call.func
     name = symbols.resolve(func, scope) or ""
     method = func.attr.value if isinstance(func, libcst.Attribute) else ""
-    given = tuple(one for arg in call.args for one in _objects(arg.value, scope, symbols))
+    given = tuple(one for arg in call.args for value in _given_in(arg) for one in _objects(value, scope, symbols))
     if (made := _made(call, scope, symbols)) is not None:
         return SyncNeed("maker", made.rpartition(".")[2], given)
     if name in names.SYNC_OBJECT_FUNCTIONS:
@@ -107,6 +113,12 @@ def _made(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> str | None:
     return name if any(symbols.is_subclass(name, maker) for maker in names.SYNC_MAKERS) else None
 
 
+def _makes_async_sessions(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> bool:
+    cls = argument(call, None, "class_")
+    name = None if cls is None else symbols.resolve(cls, scope)
+    return name is not None and symbols.is_subclass(name, names.ASYNC_SESSION)
+
+
 def _makes_sync_sessions(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> bool:
     """Tell whether an object is a session factory of SQLAlchemy that stays one."""
     value = symbols.origins.value(node, scope)
@@ -131,6 +143,13 @@ def _is_table(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -
         case libcst.Call(func=func):
             return symbols.resolve(func, scope) in names.TABLES
     return False
+
+
+def _given_in(arg: libcst.Arg) -> list[libcst.BaseExpression]:
+    """Return the values that an argument gives: those of a dictionary that is written out after ``**``."""
+    if arg.star == "**" and isinstance(arg.value, libcst.Dict):
+        return [element.value for element in arg.value.elements]
+    return [arg.value]
 
 
 def _objects(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> Iterator[libcst.BaseExpression]:

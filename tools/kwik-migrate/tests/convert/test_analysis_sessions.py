@@ -661,11 +661,10 @@ def test_an_untyped_function_that_gets_a_session_factory_and_is_converted(tmp_pa
 
 
 def test_a_session_that_is_made_where_nothing_awaits(tmp_path: Path) -> None:
-    """The finding at the call covers what another function does with the session."""
+    """The session is an async one there too: what another function does with it has the finding, and not the call."""
     source = f"{MAKERS}def late(s):\n    s.close()\nclass K:\n    def __init__(self):\n        self.s = Local()\n"
     a = source_analysis(tmp_path, f"{source}        late(self.s)\n{ROUTE}Local().flush()\n    K()\n")
-    assert ("Local()", "CV030") in blocked(a)
-    assert "s.close()" not in dict(blocked(a))
+    assert blocked(a) == [("s.close()", "CV022")]
 
 
 @pytest.mark.parametrize("use", ["{}, 1", "partial({}, 1)", "{}, args=(1,)"])
@@ -839,16 +838,16 @@ def test_a_connection_with_options_that_is_not_started(tmp_path: Path) -> None:
     ("source", "left"),
     [
         ("async def f(e: Engine = Depends(new)):\n    Session(e)\n", ["Session(e)"]),
-        ("async def f(e: AsyncEngine = Depends(new)):\n    Session(e)\n", []),
+        ("async def f(e: AsyncEngine = Depends(new)):\n    Session(e)\n", ["Session(e)"]),
         ("async def f(e=Depends(new)):\n    sqlalchemy.MetaData().create_all(e)\n", ["MetaData().create_all(e)"]),
         (
             "async def f():\n    Session(engine)\n    sessionmaker(engine)\n",
             ["Session(engine)", "sessionmaker(engine)"],
         ),
-        ("async def f():\n    e = create_async_engine('x')\n    Session(e)\n", []),
+        ("async def f():\n    e = create_async_engine('x')\n    Session(e)\n", ["Session(e)"]),
         (
             "async def f():\n    async with create_async_engine('x').begin() as c:\n        Session(c)\n",
-            [],
+            ["Session(c)"],
         ),
         ("mk = sessionmaker()\nmk.configure(bind=engine)\n", ["mk.configure(bind=engine)"]),
         ("mk = create_session_factory()\nmk.configure(bind=engine)\n", []),
@@ -858,7 +857,7 @@ def test_a_connection_with_options_that_is_not_started(tmp_path: Path) -> None:
     ],
 )
 def test_a_sync_object_made_in_code_that_is_async_already(tmp_path: Path, source: str, left: list[str]) -> None:
-    """The engine that becomes async is at fault, whatever is around the call, unless it is an async one today."""
+    """The engine is at fault that becomes async or that an earlier run made so, whatever is around the call."""
     a = source_analysis(tmp_path, f"{ENGINES}def new():\n    return engine\n{USED}{source}")
     assert [(text.removeprefix("sqlalchemy."), code) for text, code in blocked(a)] == [(text, "CV030") for text in left]
     assert all("it needs a sync engine" in item.reason for item in a.blocked)
@@ -1027,6 +1026,7 @@ STARTED_ELSEWHERE = [
     # what the code of an async session keeps may be started in another place; what it drops cannot be
     ("t = session.begin()\n    await t.start()", 0),
     ("t = session.begin()\n    await made(t)", 0),
+    ("own: AsyncSession = x\n    t = own.begin()\n    await made(t)", 0),
     ("session.begin_nested()", 1),
     # what this one gives cannot be awaited
     ("t = engine.begin()\n    async with t as c:\n        await c.scalar(1)", 0),
@@ -1038,7 +1038,7 @@ STARTED_ELSEWHERE = [
 def test_a_transaction_that_is_started_elsewhere(tmp_path: Path, body: str, count: int) -> None:
     """Code of 2.0 gets no second ``await`` for what it awaits or enters in another way than at once."""
     header = "from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession\n"
-    a = source_analysis(tmp_path, f"{header}async def f(session: AsyncSession, engine: AsyncEngine):\n    {body}\n")
+    a = source_analysis(tmp_path, f"{header}async def f(session: AsyncSession, engine: AsyncEngine, x):\n    {body}\n")
     assert (len(a.await_sites), a.enter_sites, a.entries) == (count, {}, ())
 
 

@@ -431,6 +431,10 @@ COROUTINE_CONSUMER_METHODS = frozenset({"create_task", "ensure_future", RUN_UNTI
 """The methods of event loops and task groups that do the same."""
 TAKE_COROUTINES = frozenset({"kwik.bridge.wait", "kwik.runner.AsyncRunner.run"})
 """The functions of kwik that run a coroutine; to any other one, it is a value like others."""
+TAKE_COROUTINE_FUNCTIONS = ("anyio.", "fastapi.", "kwik.", "starlette.", "trio.")
+"""The libraries that await what a function gives which they are given, where that is a coroutine function."""
+STARTING_METHODS = frozenset({"start_soon", "start_task_soon"})
+"""The methods of the task groups and portals of these that do, by their names alone."""
 COROUTINE_MEMBERS = frozenset(
     {"close", "send", "throw", "__await__", *(f"cr_{part}" for part in ("await", "code", "frame", "running"))}
 )
@@ -459,6 +463,8 @@ SYNC_CONSUMERS = frozenset(
     }
 )
 """The functions that call, without awaiting, a function they are given."""
+GIVE_IT_ON = frozenset({"builtins.map", "itertools.starmap", "collections.defaultdict"})
+"""Those of them that give on what the function gives them, and not what they were given themselves."""
 SYNC_CONSUMER_PACKAGES = ("sqlalchemy.", "pydantic.")
 """The libraries that do so in every place that takes a function."""
 FINALIZER = "addfinalizer"
@@ -600,6 +606,13 @@ COROUTINE_DECORATORS = frozenset(
 """The decorators of libraries whose source asks whether the function is a coroutine function, and gives one then."""
 ONLY_WARN = frozenset({"typing_extensions.deprecated", "warnings.deprecated"})
 """Those of them that do nothing around the call: they are right around a plain function that gives a coroutine too."""
+AWAITABLES = frozenset(
+    {
+        *(f"{module}.{name}" for module in ("typing", "collections.abc") for name in ("Awaitable", "Coroutine")),
+        *("asyncio.Future", "asyncio.Task"),
+    }
+)
+"""The types that say that a function gives something to await."""
 ASKS_FOR_COROUTINE = frozenset(
     {"inspect.iscoroutinefunction", "asyncio.iscoroutinefunction", "asgiref.sync.iscoroutinefunction"}
 )
@@ -702,6 +715,15 @@ GENERATOR_CONSUMERS = frozenset(
     f"builtins.{name}" for name in ("any", "all", "sum", "sorted", "list", "set", "tuple", "min", "max", "dict")
 )
 """The functions that read an iterable to its end, and cannot read an async one; ``str.join`` is another."""
+ITERATORS = GENERATOR_CONSUMERS | {
+    *(f"builtins.{name}" for name in ("enumerate", "filter", "frozenset", "iter", "len", "map", "next", "zip")),
+    *("collections.Counter", "collections.deque", "contextlib.closing", "functools.reduce"),
+}
+"""Those, and the others that take one for a sync iterator or a container, besides all of ``itertools``."""
+ITERATING_METHODS = frozenset({"extend", "extendleft", "join", "update", "writelines", "writerows"})
+"""The methods of containers, texts and files that do so."""
+SYNC_GENERATOR_METHODS = frozenset({"__iter__", "__next__", "close", "send", "throw"})
+"""The methods of a generator that an async one lacks."""
 
 SEED_OPTION = "kwik.Kwik(seed_db=...)"
 """The argument that is awaited at the start of an application: a ``TypeError`` for what is no coroutine function."""

@@ -767,11 +767,7 @@ def test_session_of_the_application_beside_one_that_is_given(tmp_path: Path) -> 
 
 
 def second_run(tmp_path: Path, **files: str) -> dict[str, Entry]:
-    """
-    Convert a project whose route uses ``app.m.engine``, and return the entries of a second run by their module.
-
-    All are ``CV021``, but for those of a script, which may have the ``CV022`` of the first run.
-    """
+    """Convert a project whose route uses ``app.m.engine``, and return the entries of a second run by their module."""
     app = f"engine = create_engine()\n{GET}def route():\n    create_session(engine).scalar(1)\n"
     sources = {f"src/app/{name}.py": HEADER + text for name, text in {"m": app, **files}.items()}
     write_files(tmp_path, sources | {"pyproject.toml": TOOL})
@@ -779,26 +775,23 @@ def second_run(tmp_path: Path, **files: str) -> dict[str, Entry]:
     for path, source in convert(tmp_path, config, manifest).sources.items():
         path.write_text(source)
     entries = convert(tmp_path, config, manifest).entries
-    found = {entry.path.stem: entry for entry in entries}
-    assert len(found) == len(entries) == len(files)
-    assert {entry.code for name, entry in found.items() if name != "script"} == {"CV021"}
-    return found
+    assert len(entries) == len(files)
+    return {entry.path.stem: entry for entry in entries}
 
 
 @pytest.mark.parametrize(
-    ("body", "of_script"),
+    "body",
     [
-        # A factory of kwik makes an async session where its function is converted, which is what this entry says.
-        ("with create_session(engine) as session:\n    session.scalar(1)", "CV022"),
-        ("create_session(bind=engine).scalar(1)", "CV022"),
-        ("with Session(engine) as session:\n    session.scalar(1)", "CV021"),
-        ("given.scalar(1)\nSession(engine).scalar(1)", "CV021"),
-        ("sqlalchemy.orm.sessionmaker(engine)().scalar(1)", "CV021"),
-        ("class Own(Session): ...\nwith Own(engine) as session:\n    session.scalar(1)", "CV021"),
+        "with create_session(engine) as session:\n    session.scalar(1)",
+        "with Session(engine) as session:\n    session.scalar(1)",
+        "create_session(bind=engine).scalar(1)",
+        "given.scalar(1)\nSession(engine).scalar(1)",
+        "sqlalchemy.orm.sessionmaker(engine)().scalar(1)",
+        "class Own(Session): ...\nwith Own(engine) as session:\n    session.scalar(1)",
     ],
 )
-def test_session_on_an_engine_that_became_async(tmp_path: Path, body: str, of_script: str) -> None:
-    """In a second run its function has one entry, which does not say that all is well."""
+def test_session_on_an_engine_that_became_async(tmp_path: Path, body: str) -> None:
+    """In a second run its function has the one entry of the engine, which does not say that all is well."""
     main = f"from app.m import engine\ndef main(given: Session):\n{indent(body, '    ')}\n"
     hook = f"from app.m import engine\nclass H(Hook):\n    def emit(self, given: Session):\n{indent(body, ' ' * 8)}\n"
     found = second_run(
@@ -808,9 +801,34 @@ def test_session_on_an_engine_that_became_async(tmp_path: Path, body: str, of_sc
         pinned=f"{main}def start():\n    main(Session(eng))\n",
         hook=hook,
     )
-    assert found["script"].code == of_script
-    fixes = [entry.fix for entry in found.values() if entry.code == "CV021"]
-    assert all("give it a sync engine or session of its own" in fix for fix in fixes)
+    assert {name: entry.code for name, entry in found.items() if name in {"kept", "hook"}} == dict.fromkeys(
+        ("kept", "hook"), "CV020"
+    )
+    assert {found[name].code for name in ("script", "pinned")} <= {"CV022", "CV030"}
+    assert {found[name].fix for name in ("kept", "hook")} == {"give it a sync engine or session of its own"}
+
+
+@pytest.mark.parametrize(
+    ("made", "body"),
+    [
+        ("maker = sessionmaker(engine)\n", "with maker() as session:\n    session.scalar(1)"),
+        ("class K:\n    make = sessionmaker(engine)\n", "K().make().scalar(1)"),
+        ("", "make = app.state.SessionLocal\nwith make() as session:\n    session.scalar(1)"),
+    ],
+)
+def test_session_of_a_factory_on_an_engine_that_became_async(tmp_path: Path, made: str, body: str) -> None:
+    """The factory has the entry, if it is not that of the application, and its sessions are no sync ones either."""
+    kept = f"from sqlalchemy.orm import sessionmaker\nfrom app.m import engine\n{made}"
+    kept += f"def main(app):\n{indent(body, '    ')}\n"
+    app = f"engine = create_engine()\n{GET}def route():\n    create_session(engine).scalar(1)\n"
+    write_files(tmp_path, {"pyproject.toml": TOOL, "src/app/m.py": HEADER + app, "src/app/kept.py": HEADER + kept})
+    config, manifest = Config.load(tmp_path), Manifest.load()
+    for _ in range(2):
+        result = convert(tmp_path, config, manifest)
+        [entry] = [entry for entry in result.entries if entry.code == "CV021"]
+        assert entry.fix == "give it a sync engine or session of its own: it cannot use one of the async code"
+        for path, source in result.sources.items():
+            path.write_text(source)
 
 
 @pytest.mark.parametrize("use", ["made('on %s', engine)", "str(engine)", "asyncio.run(made(engine))"])

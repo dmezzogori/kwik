@@ -146,10 +146,15 @@ class _Replaced:
 
 
 class _Coroutine(NamedTuple):
-    """A function that is a coroutine function only in 2.0; ``is_hidden`` when it is a plain one that ``patch`` sees."""
+    """
+    A function that is a coroutine function only in 2.0; ``is_hidden`` when it is a plain one that ``patch`` sees.
+
+    One that ``is_new`` becomes so now, and any other one has become so by a conversion before this one.
+    """
 
     name: str
     is_hidden: bool = False
+    is_new: bool = True
 
 
 class _Holder(NamedTuple):
@@ -181,7 +186,7 @@ class _Other(Enum):
     SETTLED = "settled"
     """Something that the conversion does not change, or that is not of the project."""
     ALREADY = "already"
-    """A coroutine function of the project, which was one before this conversion."""
+    """A coroutine function of the project, which was one before any conversion."""
     OF_TASK = "of a task"
     """A name that only the engines and sessions of the tasks in its module needed, which the runner makes in 2.0."""
 
@@ -537,11 +542,13 @@ class Patches:
         found = {thing.name for thing in things}
         return found.pop() if len(found) == 1 and all(thing.kind == "instance" for thing in things) else None
 
-    def _named(self, name: str, one: _Replaced) -> _What | None:  # noqa: PLR0911
+    def _named(self, name: str, one: _Replaced) -> _What | None:  # noqa: C901, PLR0911
         """Return what a function, class or module is, None for a name that is none of these."""
         symbols = self._symbols
         if name in symbols.functions and not symbols.variable_bindings(name):
             if name not in self._analysis.to_async:
+                if name in self._analysis.facts.already and self.is_coroutine(name):
+                    return _Coroutine(name, is_new=False)
                 return _Other.ALREADY if self.is_coroutine(name) else SETTLED
             info = symbols.functions[name]
             if info.is_generator:
@@ -677,6 +684,8 @@ class Patches:
         if is_coroutine and (self._is_right(one) or self._has_entry_inside(one)):
             return
         match what:
+            case _Coroutine(is_new=False):
+                self._name_again(one)
             case _Coroutine(is_hidden=is_hidden):
                 self._decide_coroutine(one, is_hidden=is_hidden)
             case _Holder(coroutines=coroutines, is_class=is_class):
@@ -719,6 +728,20 @@ class Patches:
             case "unknown":
                 self._report("CV050", one, NOT_SHOWN.format(one.text), CHECK_VALUE)
 
+    def _name_again(self, one: _Replaced) -> None:
+        """
+        Report what gives no coroutine in the place of a function that an earlier conversion made one.
+
+        That conversion made each plain mock an ``AsyncMock``, but for those that it reported. What only had to be
+        checked is not asked again, nor is a mock that runs or calls something else, which may give a coroutine.
+        """
+        kind, value = self.kind_of(one.value, one.site.scope), one.value
+        if kind in {"lambda", "function"}:
+            self._decide_coroutine(one, is_hidden=False)
+        is_plain = isinstance(value, libcst.Call) and not any(argument(value, None, n) for n in names.CALLED_BY_MOCKS)
+        if kind == "mock" and is_plain and not self._keeps_mocks(self._holder(one.site)):
+            self._report("CV051", one, NO_COROUTINE.format(one.text, "a plain mock"), GIVE_MOCK)
+
     def _is_right(self, one: _Replaced) -> bool:
         """
         Tell whether what takes the place of a coroutine function gives a coroutine, without being one of the project.
@@ -758,6 +781,7 @@ class Patches:
             site.node
             for site in self._calls_in(value, scope)
             if self._is_coroutine_at(site.node.func, site)
+            or self.is_coroutine(self._graph.calls.get(site.node, ""))
             or site_of(site.node, site.module, self._symbols) in self._in_lambdas
         ]
 
@@ -788,14 +812,17 @@ class Patches:
         was no coroutine before. A test that is left without one keeps it.
         """
         holder = self._holder(one.site)
-        has_finding = self._analysis.is_in_left_test(holder)
-        if holder in self._analysis.facts.in_left_test and not has_finding:
+        if self._keeps_mocks(holder):
             return False
-        if name is None or has_finding:
+        if name is None or self._analysis.is_in_left_test(holder):
             self._report("CV051", one, NO_COROUTINE.format(one.text, "a plain mock"), GIVE_MOCK)
             return False
         self.plain_mocks[name] = one.site.scope
         return True
+
+    def _keeps_mocks(self, holder: str) -> bool:
+        """Tell whether a test is left as it is, and nothing in it has to change."""
+        return holder in self._analysis.facts.in_left_test and not self._analysis.is_in_left_test(holder)
 
     def _decide_options(self, one: _Replaced, *, is_hidden: bool) -> None:
         """Look at what the mock that ``patch`` makes in the place of a coroutine function is told to be."""

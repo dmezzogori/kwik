@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from kwik_migrate.convert import findings
 from kwik_migrate.report import Entry
 
 from .snippets import Project, convert_files
@@ -10,7 +11,8 @@ from .snippets import Project, convert_files
 IMPORTS = (
     "import asyncio\nimport threading\nfrom concurrent.futures import ThreadPoolExecutor\n"
     "from fastapi import APIRouter\nfrom kwik.concurrency import run_blocking\n"
-    "from kwik.crud import Context, crud_users\nfrom kwik.database import create_engine, create_session\n"
+    "from kwik.crud import Context, crud_users\nfrom kwik.database import "
+    "create_engine, create_session, create_session_factory, session_scope\n"
     "from sqlalchemy import event\nfrom sqlalchemy.orm import Session\nfrom vendor import made\n"
     "router = APIRouter()\nengine = create_engine('x')\npool = ThreadPoolExecutor()\n"
 )
@@ -87,6 +89,13 @@ def test_a_thread_that_needs_a_coroutine(tmp_path: Path, source: str, line: str,
     assert (again.message, again.fix) == (entry.message, entry.fix)
 
 
+def test_an_object_that_a_thread_makes_with_a_coroutine(tmp_path: Path) -> None:
+    """Its ``__init__`` cannot await, and no engine helps."""
+    source = f"class Job:\n    def __init__(self):\n        {GET}\ndef load():\n    Job()\n{ROUTE}pool.submit(load)\n"
+    [entry] = convert_(tmp_path, source).entries
+    assert (entry.code, entry.fix) == ("CV030", "await it before, and give the object what it needs")
+
+
 def test_a_session_that_a_thread_is_given(tmp_path: Path) -> None:
     """It is one of the request, and the function calls another one that is converted."""
     source = (
@@ -127,6 +136,61 @@ def test_an_engine_of_its_own_in_a_thread(tmp_path: Path) -> None:
     """The other thing to do ends in no entry as well."""
     load = "def load():\n    with create_session(own) as s:\n        s.commit()\nown = create_engine('y')\n"
     assert convert_(tmp_path, f"{load}{SHARED}{ROUTE}pool.submit(load)\n").entries == []
+
+
+LOCAL = "Local = create_session_factory({})\n"
+FROM_LOCAL = SHARED.replace("create_session(engine)", "Local()")
+"""A route with a session of the factory of the module, which becomes an async one with its engine."""
+
+
+@pytest.mark.parametrize("start", START[:2])
+@pytest.mark.parametrize(
+    ("load", "line", "fix"),
+    [
+        (
+            "def load():\n    with Local() as s:\n        s.commit()\n",
+            "with Local() as s:",
+            PLACE.format("load") + OR_LEAVE,
+        ),
+        ("def load():\n    s = Local()\n    s.commit()\n", "s.commit()", PLACE.format("load") + OR_LEAVE),
+        (
+            "def load():\n    with session_scope(session=Local()) as s:\n        s.commit()\n",
+            "with session_scope(session=Local()) as s:",
+            PLACE.format("load") + OR_LEAVE,
+        ),
+        # What only makes the session is right with an async one too.
+        (
+            (
+                "class Job:\n    def __init__(self):\n        self.s = Local()\n"
+                "def load():\n    job = Job()\n    job.s.commit()\n"
+            ),
+            "job.s.commit()",
+            PLACE.format("load") + OR_LEAVE,
+        ),
+        # No ``__init__`` is a coroutine.
+        (
+            (
+                "class Job:\n    def __init__(self):\n        with Local() as s:\n            s.commit()\n"
+                "def load():\n    Job()\n"
+            ),
+            "with Local() as s:",
+            "give it a sync engine of its own, and leave it there",
+        ),
+    ],
+)
+def test_a_thread_with_the_session_factory_of_the_application(
+    tmp_path: Path, load: str, line: str, fix: str, start: str
+) -> None:
+    """What it makes is an async session, although the call of the factory is given nothing."""
+    source = f"{LOCAL.format('engine')}{load}{FROM_LOCAL}{ROUTE}{start}\n"
+    result = convert_(tmp_path / "first", source)
+    [entry] = result.entries
+    assert (entry.code, entry.fix, text_of(entry, source)) == ("CV030", fix, line)
+    assert [again.code for again in next_run(tmp_path / "again", result)] == ["CV030"]
+    # With an engine of its own, the factory makes sync sessions as before.
+    own = f"Own = create_session_factory(create_engine('y'))\n{load.replace('Local', 'Own')}"
+    source = f"{LOCAL.format('engine')}{own}{FROM_LOCAL}{ROUTE}{start}\n"
+    assert convert_(tmp_path / "own", source).entries == []
 
 
 def test_a_thread_whose_function_a_route_calls_too(tmp_path: Path) -> None:
@@ -178,7 +242,7 @@ EVERY = (
             "async def discount(name, kind):\n    return pool.submit(TABLE[name], kind)\n",
             "await the call in the place of the thread in line 20",
         ),
-        ("", "await what is called from the table"),
+        ("", findings.ADD_ROOT.format("app.m")),
     ],
 )
 def test_a_table_of_functions(tmp_path: Path, caller: str, fix: str) -> None:

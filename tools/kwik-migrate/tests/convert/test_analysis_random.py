@@ -28,19 +28,15 @@ from unittest.mock import patch
 
 import libcst
 import pytest
-from kwik_migrate.convert import findings, pipeline
-from kwik_migrate.convert.analysis import Analysis, Blocked, CallSite, analyse
-from kwik_migrate.convert.celery import split_tasks
-from kwik_migrate.convert.config import Config
-from kwik_migrate.convert.fixpoint import nearest
-from kwik_migrate.convert.manifest import Manifest
-from kwik_migrate.convert.pipeline import HOOKS, ConvertResult, convert
+from kwik_migrate.convert import findings
+from kwik_migrate.convert.analysis import Analysis, Blocked, CallSite
+from kwik_migrate.convert.pipeline import HOOKS, ConvertResult
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.transform import Hook, ModuleContext, ModuleTransformer
 from kwik_migrate.report import Entry
 
 from .conftest import analyse_, analyse_backwards, check_invariants, project, write_files
-from .snippets import edits
+from .snippets import check_nothing_is_forgotten, convert_analysed, edits, names_after
 
 HEADER = """
 import asyncio
@@ -922,11 +918,18 @@ class ToRun(Hook):
         self.loose = {*analysis.out_of_sight} | ({*analysis.given_away, *split} if self.has_values else set())
 
     def is_left(self, info: FunctionInfo) -> bool:
-        """Tell whether a function may keep its annotations: it is reported, or both sides reach it."""
+        """
+        Tell whether a function may keep its annotations: it is reported, or both sides reach it.
+
+        So may a plain wrapper beside one that ``corrected`` chooses: the tool does not see who gets which, as it does
+        where ``iscoroutinefunction`` chooses, and takes it for one that the run before has reported.
+        """
         is_kept = not info.is_async and info.name not in self.a.to_async
         # What only keeps an object, or gives it on, works with a session of either kind, whatever its annotation says.
         is_passing = self.has_values and info.name not in self.a.in_event_loop
-        return (is_kept and (is_passing or info.name in self.reported)) or info.name in self.a.pinned
+        decorator = self.a.facts.symbols.functions.get(info.name.rpartition(".<locals>.")[0])
+        is_chosen = decorator is not None and "corrected(" in libcst.Module([]).code_for_node(decorator.node)
+        return (is_kept and (is_passing or info.name in self.reported)) or is_chosen or info.name in self.a.pinned
 
     def at(self, node: libcst.CSTNode) -> CallSite:
         """Return the place of a node."""
@@ -1803,23 +1806,10 @@ def _bound_by(node: ast.AST) -> list[str]:
 
 
 def converted(path: Path) -> tuple[ConvertResult, Analysis]:
-    """Convert the project at ``path``, and return its analysis as well."""
-    found = []
-    with patch.object(pipeline, "analyse", lambda *args: found.append(analyse(*args)) or found[0]):
-        result = convert(path, Config.load(path), Manifest.load())
+    """Convert the project at ``path``, all of whose files can be converted, and return its analysis as well."""
+    result, analysis = convert_analysed(path)
     assert {"PARSE", "REPORT"}.isdisjoint(entry.code for entry in result.entries)
-    return result, found[0]
-
-
-def names_after(first: Analysis) -> Callable[[str], str]:
-    """Return what gives the name that a function has after a conversion: the body of a split task has a new one."""
-    bodies = split_tasks(first)
-
-    def now(name: str) -> str:
-        task, *inner = name.split(".<locals>.", 1)
-        return ".<locals>.".join([bodies.get(task, task), *inner])
-
-    return now
+    return result, analysis
 
 
 def check_entries(first: Analysis, result: ConvertResult, second: Analysis, last: ConvertResult) -> None:
@@ -1847,40 +1837,6 @@ def check_entries(first: Analysis, result: ConvertResult, second: Analysis, last
                 continue
             assert places, entry
             assert all(place in left or place[1] in holders for place in places), entry
-
-
-def check_nothing_is_forgotten(first: Analysis, second: Analysis, last: ConvertResult) -> None:
-    """
-    Assert that a second run still names each coroutine that nobody awaits, when nothing was corrected in between.
-
-    It has an entry of any code, at the function that calls it or at one that leads there. That is so where a coroutine
-    of the project or of kwik is called, but for ``handed``: it gave a coroutine before, and what gets that runs it.
-    Not found again yet is
-
-    - a function that is given to another one of the project, which calls it or runs it in a thread: ``retry(load, 1)``;
-    - one in a table, whether something calls what is in it, as ``HANDLERS[kind](1)`` does, or nothing;
-    - one that is only named, as in ``scheduler.add_job(load)``, or that an object keeps, as in ``Bus(load).fire()``;
-    - an engine that became async in ``Session(engine)`` or ``create_all(engine)``;
-    - an engine or a session that is given to a factory, or that both sides share;
-    - an async generator that something reads as a sync one, a fake in the tests, or an entry point in
-      ``pyproject.toml``;
-    - methods that are found by a name which is made when the code runs, as with ``getattr(self, f"on_{kind}")``.
-    """
-    now, callers = names_after(first), dict[str, list[str]]()
-    for caller, callees in second.facts.calls_that(lambda _: True).items():
-        for callee in callees:
-            callers.setdefault(callee, []).append(caller)
-    named = {name for entry in last.entries for name in re.findall(r"`([^`]+)`", entry.message)}
-    symbols = first.facts.symbols
-    calls = {
-        CallSite(site.module, *dataclasses.astuple(symbols.span_of(site.module, site.node)))
-        for site in first.facts.graph.code.calls
-    }
-    for item in first.blocked:
-        is_coroutine = item.target in first.to_async or first.facts.manifest.is_coroutine(item.target)
-        is_counted = item.target != "app.others.handed" and item.reason != findings.BY_NAME
-        if item.code is not None and is_coroutine and item.site in calls and is_counted:
-            assert not named.isdisjoint(nearest({now(item.holder): ""}, callers)), item
 
 
 def _covers(entry: Entry, item: Blocked, analysis: Analysis) -> bool:
@@ -1923,7 +1879,7 @@ def check_project(tmp_path: Path, files: dict[str, str]) -> None:
     assert last.sources == {}
     assert edits(again) == {}
     check_entries(analysis, result, again, last)
-    check_nothing_is_forgotten(analysis, again, last)
+    check_nothing_is_forgotten(analysis, again, last, without={"app.others.handed"})
 
 
 @pytest.mark.parametrize("seed", range(SEEDS_AGAIN))

@@ -6,7 +6,8 @@ The block under ``if __name__ == "__main__":``, what ``pyproject.toml`` names, a
 of kwik starts it. No application of 1.x has one, so the texts say how to make it, unless the ``runner`` setting has it.
 
 A command is a function under a decorator of an application or a group of one of these libraries, or one that such a
-decorator is given. Not seen: an application or group that a function gives, or that an object keeps.
+decorator, ``typer.run``, an application or a command object is given. Not seen: an application or group that a function
+gives, or that an object keeps.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from kwik_migrate.convert.uses import CallSite, code_of
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
+    from kwik_migrate.convert.calls import ValueReference
     from kwik_migrate.convert.fixpoint import Facts
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
@@ -33,6 +35,8 @@ COMMANDS = {"click.command": "click", "click.group": "click"}
 APPLICATIONS = {"typer.Typer": "typer", "typer.main.Typer": "typer", "click.Group": "click"}
 """The classes whose objects have such decorators."""
 REGISTERS = frozenset({"callback", "command", "group", "result_callback"})
+CALLERS = {"typer.run": "typer", "click.Command": "click"} | APPLICATIONS
+"""What calls the functions that it is given as commands, or as callbacks around these."""
 
 MAX_ARGUMENTS = 60
 """How long the arguments of a call may be to be repeated in a text."""
@@ -44,6 +48,8 @@ NAME_PLAIN = "name a plain function there that returns `{}`"
 KEEP_PLAIN = (
     "move the code to an `async def _{0}({1})`, and leave `{3}.run(_{0}{4})` in the plain `def {0}` that {2} calls"
 )
+RUN_IT = "run the coroutine function with {}, as in `{}.run(load, 1)`{}, or keep a sync version of what it needs"
+NEW_RUNNER = ("`AsyncRunner.run` of `kwik.runner`", "runner", "")
 CALLS_COMMAND = "{}, which calls it as a command, does not await it"
 
 
@@ -85,11 +91,19 @@ def find_commands(facts: Facts) -> dict[str, str]:
         if (library := _library_of(site.node, site.scope, symbols)) is not None:
             found[info.name] = library
     for reference in graph.references:
-        if reference.receiver is not None and isinstance(reference.receiver.func, libcst.Call):
-            scope = symbols.scope_named(reference.holder, reference.module)
-            if (library := _library_of(reference.receiver.func, scope, symbols)) is not None:
-                found[reference.function] = library
+        if (library := gets_command(reference, symbols)) is not None:
+            found[reference.function] = library
     return found
+
+
+def gets_command(reference: ValueReference, symbols: SymbolIndex) -> str | None:
+    """Return the library that is given a function as a command where the code names it."""
+    if (call := reference.receiver) is None:
+        return None
+    scope = symbols.scope_named(reference.holder, reference.module)
+    if isinstance(call.func, libcst.Call):
+        return _library_of(call.func, scope, symbols)
+    return CALLERS.get(symbols.resolve(call.func, scope) or "")
 
 
 def entry_points(facts: Facts) -> Iterator[str]:
@@ -172,8 +186,17 @@ def start_of_entry_point(facts: Facts, info: FunctionInfo) -> str:
 
 def start_of_command(facts: Facts, info: FunctionInfo, library: str) -> str:
     """Return how to start a command."""
-    name, parameters = info.node.name.value, ", ".join(one.name for one in info.parameters)
+    name, stars = info.node.name.value, {"var_positional": "*", "var_keyword": "**"}
+    parameters = ", ".join(f"{stars.get(one.kind, '')}{one.name}" for one in info.parameters)
     return _with_runner(facts, KEEP_PLAIN.format(name, parameters, library, _runner(facts), _passed(info)))
+
+
+def start_in_code(facts: Facts) -> str:
+    """Return how code that stays sync and starts by itself runs a coroutine, as a callback of a library does."""
+    module, _, name = (facts.config.runner or "").partition(":")
+    return (
+        RUN_IT.format(f"`{name}.run`", name, f", with `{name}` of `{module}`") if name else RUN_IT.format(*NEW_RUNNER)
+    )
 
 
 def _passed(info: FunctionInfo) -> str:

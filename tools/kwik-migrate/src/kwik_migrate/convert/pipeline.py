@@ -65,7 +65,7 @@ REPORTS: tuple[Callable[[Analysis, Config], list[Entry]], ...] = (
 
 CODES_OF: dict[Callable[..., list[Entry]], str] = {
     rewrite_core.report: "CV023",
-    report_calls.report: "CV010, CV030, CV034 and CV035",
+    report_calls.report: "CV010, CV011, CV022, CV030, CV034 and CV035",
     report_blocking.report: "CV070 and CV071",
     tests_graph.report: "CV027, CV054, CV081, CV082 and CV083 for the fixtures of the tests",
     report_threads.report: "CV073 and CV074",
@@ -125,11 +125,21 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
     ``conftest.py`` beside them is one of the tests: pytest wants the plugins there.
 
     The analysis decides for the whole project at once, and then each module is rewritten in one pass. When ``root``
-    was converted before, nothing changes. A file that cannot be rewritten stays as it is and has a ``PARSE`` entry
-    that says why; the others are converted. A report that fails costs its own entries: a ``REPORT`` entry for the
-    project says which ones are missing.
+    was converted before, nothing changes. A file that cannot be read or rewritten stays as it is and has a ``PARSE``
+    entry that says why; the others are converted. A report that fails costs its own entries: a ``REPORT`` entry for
+    the project says which ones are missing.
     """
     index = ProjectIndex.build(indexed_paths(root, config), root=root, exclude=config.exclude)
+    while True:
+        try:
+            return _convert(index, config, manifest, root)
+        except RecursionError:
+            if not index.leave_out_deepest():
+                raise
+
+
+def _convert(index: ProjectIndex, config: Config, manifest: Manifest, root: Path) -> ConvertResult:
+    """Convert the modules of an index of the project at ``root``."""
     symbols = SymbolIndex.build(index, manifest, tests_path=config.tests_path)
     fixtures = tests_graph.FixtureGraph.build(symbols, config, manifest)
     roots = tests_rewrite.without_settled_overrides(find_roots(symbols, config, manifest), fixtures, symbols)
@@ -173,7 +183,9 @@ def _entries_of(
     try:
         return report(analysis, config)
     except Exception as exc:  # what fails here changes no source, and the other entries are right
-        if hides_interrupt(exc):
+        index = analysis.facts.symbols.index
+        # ``convert`` leaves a file out whose tree is too deep, and begins again.
+        if hides_interrupt(exc) or (isinstance(exc, RecursionError) and index.deepest() is not None):
             raise
         name = report.__module__.rpartition(".")[2]
         message = INCOMPLETE.format(CODES_OF.get(report, f"entries of `{name}`"), name, _reason(exc))

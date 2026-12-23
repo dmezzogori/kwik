@@ -20,6 +20,12 @@ if TYPE_CHECKING:
 DEFAULT_EXCLUDES = frozenset({".venv", "venv", "node_modules", "build", "dist", "site-packages", "__pycache__"})
 SRC_DIR = "src"
 MIN_SRC_PARTS = 3  # src/<pkg>/<module>.py
+MAX_NESTING = 250
+"""How deep the tree of any file may be: LibCST visits about 300 levels."""
+TOO_DEEP = (
+    "cannot read file: its tree is too deep, as that of an `elif`, a sum, a text in parts or a chain of calls with "
+    "hundreds of links is"
+)
 
 
 @dataclass(frozen=True)
@@ -96,12 +102,34 @@ class ProjectIndex:
             index._add(file, root)
         return index
 
+    def leave_out_deepest(self) -> bool:
+        """
+        Take out the module with the deepest tree, with an entry, and tell whether it may have been too deep.
+
+        What visits such a tree raises a ``RecursionError``: ask after one, and again after the next. It takes a while
+        to look at each tree.
+        """
+        name = self.deepest()
+        if name is None:
+            return False
+        self.parse_errors.append(Entry("PARSE", self.modules.pop(name).path, 1, TOO_DEEP))
+        return True
+
+    def deepest(self) -> str | None:
+        """Return the name of the module with the deepest tree, None when that is not too deep."""
+        depths = {module.name: _depth(module.wrapper.module) for module in self.iter_modules()}
+        name = max(depths, key=depths.__getitem__, default="")
+        return name if depths.get(name, 0) > MAX_NESTING else None
+
     def _add(self, path: Path, root: Path) -> None:
         try:
             data = path.read_bytes()
             wrapper = MetadataWrapper(libcst.parse_module(data))
         except (UnicodeDecodeError, OSError, LookupError, SyntaxError) as exc:
             self.parse_errors.append(Entry("PARSE", path, 1, f"cannot read file: {exc}"))
+            return
+        except RecursionError:
+            self.parse_errors.append(Entry("PARSE", path, 1, TOO_DEEP))
             return
         except libcst.ParserSyntaxError as exc:
             self.parse_errors.append(Entry("PARSE", path, exc.raw_line, f"cannot parse file: {exc.message}"))
@@ -114,6 +142,15 @@ class ProjectIndex:
             )
         else:
             self.modules[name] = ModuleInfo(name, path, wrapper, data)
+
+
+def _depth(tree: libcst.CSTNode) -> int:
+    """Return how many nodes are inside each other at most in a tree."""
+    level, depth = [tree], 0
+    while level:
+        level = [child for node in level for child in node.children]
+        depth += 1
+    return depth
 
 
 def iter_python_files(paths: Sequence[Path], *, root: Path, exclude: Sequence[str] = ()) -> Iterator[Path]:

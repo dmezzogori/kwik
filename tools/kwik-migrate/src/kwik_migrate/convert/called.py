@@ -101,6 +101,13 @@ def find_called(sites: Iterable[Site[libcst.Call]], symbols: SymbolIndex) -> Ite
             yield from _given_to_runner(site, symbols)
 
 
+def runs_given(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> bool:
+    """Tell whether a call is one of ``RUNNERS`` that makes the calls which ``find_called`` yields for it, or a loop."""
+    method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
+    found = RUNNERS.get(symbols.resolve(call.func, scope) or "") or RUNNERS.get(method)
+    return found is not None and found[-1] != "later"
+
+
 def _given_to_runner(site: Site[libcst.Call], symbols: SymbolIndex) -> Iterator[Called]:
     """Yield the functions that a call is given and calls, when it is one of ``RUNNERS``."""
     call, func = site.node, site.node.func

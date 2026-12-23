@@ -85,13 +85,19 @@ def is_runner(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -
     return isinstance(node, libcst.Call) and symbols.resolve(node.func, scope) in names.TASK_RUNNERS
 
 
+def run_in(function: RawFunction, symbols: SymbolIndex) -> list[libcst.BaseExpression]:
+    """Return what a function awaits, or gives to what runs a coroutine or many of them."""
+    code = _Calls("")
+    function.node.body.visit(code)
+    given = [arg.value for call in code.others for arg in run_by(call, function.scope, symbols)]
+    return [*code.awaited, *given]
+
+
 def without_await(wrapper: RawFunction, function: str, symbols: SymbolIndex) -> tuple[libcst.Call, ...]:
     """Return the calls of ``function`` that a coroutine neither awaits nor gives to what runs it."""
     code = _Calls(function)
     wrapper.node.body.visit(code)
-    run = [*code.awaited]
-    for call in code.others:
-        run += [arg.value for arg in run_by(call, wrapper.scope, symbols)]
+    run = run_in(wrapper, symbols)
     variables = {node.value for node in run if isinstance(node, libcst.Name)}
     settled = {*run, *(value for name, value in code.assigned if name in variables)}
     return tuple(call for call in code.calls if call not in settled)

@@ -6,6 +6,7 @@ from typing import ClassVar
 import libcst
 import pytest
 from kwik_migrate.convert import pipeline
+from kwik_migrate.convert.analysis import Analysis
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.pipeline import convert
@@ -267,6 +268,53 @@ def test_what_a_conversion_gives(tmp_path: Path) -> None:
     assert "async def test_load():\n    assert await load(1)\n" in done.files["tests/test_m.py"]
 
 
+LONG = {
+    "elif": "def size(n):\n    if n:\n        return 0\n" + "    elif made():\n        return 1\n" * 400,
+    "text": "TEXT = (\n" + "    'a'\n" * 1500 + ")\n",
+    "calls": f"def read(q):\n    return q{'.where(1)' * 400}\n",
+}
+"""Code of which LibCST makes a tree that is as deep as it is long."""
+
+
+@pytest.mark.parametrize("shape", LONG)
+def test_a_file_whose_tree_is_too_deep(tmp_path: Path, shape: str) -> None:
+    """It has an entry, and the others are converted, also those that are nearly as deep."""
+    load = "from kwik.crud import crud_users\ndef load():\n    return crud_users.get(entity_id=1, context=None)\n"
+    files = {"src/app/long.py": LONG[shape], "src/app/m.py": load, "src/app/n.py": f"{load}ALL = {'1 + ' * 270}1\n"}
+    write_files(tmp_path, files)
+    done = convert(tmp_path, Config.load(tmp_path), Manifest.load())
+    assert sorted(path.name for path in done.sources) == ["m.py", "n.py"]
+    [entry] = done.entries
+    assert (entry.code, entry.path.name, entry.severity, entry.fix) == ("PARSE", "long.py", "edit", CORRECT_IT)
+    assert "too deep" in entry.message
+
+
+def test_a_recursion_that_no_file_explains(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It is an error of the tool, and none of the files is left out for it."""
+    write_files(tmp_path, {"src/app/m.py": "x = 1\n"})
+    monkeypatch.setattr(pipeline, "analyse", lambda *_: (_ for _ in ()).throw(RecursionError))
+    with pytest.raises(RecursionError):
+        convert(tmp_path, Config.load(tmp_path), Manifest.load())
+
+
+@pytest.mark.usefixtures("reports_may_fail")
+@pytest.mark.parametrize("is_for_file", [True, False])
+def test_a_report_that_a_deep_tree_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, is_for_file: bool) -> None:
+    """The file is left out, as when the analysis cannot read it; what still fails then is an error of the report."""
+
+    def report(analysis: Analysis, _: Config) -> list[Entry]:
+        if is_for_file and "app.n" not in analysis.facts.symbols.index.modules:
+            return []
+        raise RecursionError
+
+    load = "from kwik.crud import crud_users\ndef load():\n    return crud_users.get(entity_id=1, context=None)\n"
+    write_files(tmp_path, {"src/app/m.py": load, "src/app/n.py": f"{load}ALL = {'1 + ' * 270}1\n"})
+    monkeypatch.setattr(pipeline, "REPORTS", (report,))
+    done = convert(tmp_path, Config.load(tmp_path), Manifest.load())
+    assert [path.name for path in done.sources] == ["m.py"]
+    assert [entry.code for entry in done.entries] == [*["REPORT"] * (not is_for_file), "PARSE"]
+
+
 def test_the_reports_get_what_is_converted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A module of reports is one function, and its entries go with the others."""
     page = "from fastapi import Depends\ndef page():\n    return 1\ndef g(x=Depends(page)): ...\n"
@@ -292,7 +340,8 @@ def test_a_report_that_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     )
     whole = convert_files(tmp_path / "whole", {"src/app/m.py": source})
     assert whole.codes == ["CV070", "CV023"]
-    for name, codes in (("report_blocking", "CV070 and CV071"), ("report_calls", "CV010, CV030, CV034 and CV035")):
+    of_calls = "CV010, CV011, CV022, CV030, CV034 and CV035"
+    for name, codes in (("report_blocking", "CV070 and CV071"), ("report_calls", of_calls)):
         failing = getattr(pipeline, name)
         report.__module__ = failing.__name__
         monkeypatch.setitem(pipeline.CODES_OF, report, pipeline.CODES_OF[failing.report])

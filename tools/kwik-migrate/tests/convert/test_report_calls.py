@@ -492,6 +492,7 @@ DECO = "def deco(fetch):\n    def inner(*a):\n        return fetch(*a)\n    retu
             ),
             [],
         ),
+        # What a task does has none there.
         (
             (
                 "from celery import shared_task\ndef go(fetch):\n    fetch(1)\n"
@@ -697,7 +698,7 @@ def test_methods_of_sessions_that_are_given_and_not_called(tmp_path: Path, body:
         # What calls it may await it.
         ("partial(load, 1)", []),
         # One that is called in its place shows what becomes of the coroutine.
-        ("partial(load, 1)()", ["load"]),
+        ("partial(load, 1)()", []),  # the analysis has an entry for it
         ("await partial(load, 1)()", []),
         ("await asyncio.gather(partial(load, 1)(), partial(load)(1))", []),
     ],
@@ -899,6 +900,12 @@ def test_function_that_is_passed(tmp_path: Path) -> None:
     assert entries_of(tmp_path / "a", source) == []
     [entry] = source_analysis(tmp_path / "b", source).entries
     assert (entry.code, "`app.m.fetch` becomes a coroutine" in entry.message) == ("CV022", True)
+    source = (
+        f"from celery import shared_task\ndef fetch(key):\n    return {KWIK}\ndef go(fetch):\n    fetch(1)\n"
+        "@shared_task\ndef f():\n    go(fetch)\n"
+    )
+    [entry] = entries_of(tmp_path / "c", SHELF + source)
+    assert "may be `app.m.fetch`, a coroutine" in entry.message
 
 
 @pytest.mark.parametrize(
@@ -1003,7 +1010,8 @@ AWAITS = f"await {KWIK}"
         # A class below the one that is known has it, and an unknown decorator may give it back.
         (f"class A: ...\nclass B(A):\n    async def go(self):\n        {AWAITS}\ndef f(x: A):\n    x.go()\n", ["x.go"]),
         (f"@wrap\nasync def go():\n    {AWAITS}\ndef f():\n    go()\n", ["go"]),
-        ("def f(x):\n    go = load if x else print\n    go(1)\n", ["go"]),
+        # The analysis has the entry, where the variable gets the function.
+        ("def f(x):\n    go = load if x else print\n    go(1)\n", []),
         # The coroutine is awaited, or run, somewhere else.
         ("async def f():\n    await load(1)\n", []),
         ("def f():\n    asyncio.run(load(1))\n", []),
@@ -1466,7 +1474,7 @@ PROTOCOL = "from typing import Protocol\nclass Loads(Protocol):\n    def load(se
         (
             "class C(Hook):\n    def run(self, x):\n        x.load(1)\n",
             "`x`",
-            "run the coroutine through `kwik.bridge`, or keep a sync version of what it needs",
+            findings.THROUGH_BRIDGE,
         ),
         (
             "from celery import shared_task\n@shared_task\ndef f(x):\n    x.load(1)\n",
@@ -1718,6 +1726,9 @@ def test_what_to_do_about_a_function_that_is_async_already(tmp_path: Path) -> No
     assert entry.fix == how
 
 
+AWAITABLES = "import typing\nfrom collections.abc import Awaitable\n"
+
+
 @pytest.mark.parametrize(
     ("source", "severity"),
     [
@@ -1730,6 +1741,18 @@ def test_what_to_do_about_a_function_that_is_async_already(tmp_path: Path) -> No
         (f"{BEFORE}{REPO}def f(x):\n    x.load(1)\n", "review"),
         (f"{REPO.replace('def', 'async def').replace('return', 'return await')}def f(x):\n    x.load(1)\n", "review"),
         ("async def f():\n    partial(crud_users.get, entity_id=1, context=None)()\n", "review"),
+        # Code that is not in sight may await it: what calls the lambda or the function, or gets it from an ``await``.
+        (f"{BEFORE}def f():\n    return made(lambda: load(1))\n", "review"),
+        (f"{BEFORE}def f(xs):\n    return made(lambda: [load(x) for x in xs])\n", "review"),
+        (f"{AWAITABLES}{BEFORE}def f() -> Awaitable[int]:\n    return load(1)\n", "review"),
+        (f"{AWAITABLES}{BEFORE}def f() -> 'typing.Coroutine[None, None, int]':\n    return load(1)\n", "review"),
+        (f"{BEFORE}async def f():\n    await made(load(1))\n", "review"),
+        (f"{BEFORE}async def f():\n    await made(3, job=load(1))\n", "review"),
+        # And here nothing gets it.
+        (f"{AWAITABLES}{BEFORE}def f() -> Awaitable[int]:\n    load(1)\n    return made()\n", "edit"),
+        (f"{BEFORE}def f() -> int:\n    return load(1)\n", "edit"),
+        (f"{BEFORE}async def f():\n    made(load(1))\n", "edit"),
+        (f"{BEFORE}async def f():\n    await made(str(load(1)))\n", "edit"),
     ],
 )
 def test_what_is_lost_for_certain(tmp_path: Path, source: str, severity: str) -> None:
@@ -2297,7 +2320,6 @@ def test_function_that_cannot_await(tmp_path: Path, source: str, holder: str, wh
                 "go(lambda: load())",
                 "Depends(lambda: load())",
                 "[lambda: load()]",
-                "after_commit(go, lambda: load())",
             )
         ),
         (

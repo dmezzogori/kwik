@@ -21,7 +21,9 @@ to be another one that has the method, or when everything that gets the coroutin
   entry says, and its coroutine is lost: no conversion adds the ``await`` any more. Such a function names or awaits what
   only 2.0 has, or it awaits a call that may be one of these coroutines, also through a variable or ``partial``, or
   reads or enters what such a generator gives. ``coroutines`` tells what is lost. When the function is known, the
-  entry is an ``edit``: all others are a ``review``.
+  entry is an ``edit``, unless code out of sight may await the coroutine: what calls the lambda around it, or the
+  function that is annotated to give an ``Awaitable`` or a ``Coroutine``, or gets it in a call that is awaited. All
+  others are a ``review``.
 
 A function that is given to a thread, an executor, ``partial``, ``map`` or ``sorted`` is called too, and so is
 ``getattr(x, "load")(1)``. The analysis follows neither, except for the functions of the project that are known, and for
@@ -60,6 +62,12 @@ stays sync has no ``CV010`` beside the entry for another coroutine there, which 
 **CV011** is here for a lambda that is registered as a handler or background task, as in ``FastAPI(on_startup=[lambda:
 go()])``, when nothing in it has an entry, unless it calls at most ``print`` and the like.
 
+**CV022** is here for a plain ``with`` that stays plain and raises. What it enters comes from a function of the project
+under ``@asynccontextmanager``, or is an object with ``__aenter__`` alone, but in a way that does not prove it: a helper
+gives it, also one that is annotated as an ``AbstractAsyncContextManager``; a parameter, an attribute, a table or
+``partial`` has the function; or it is one of two values. ``Flow.behind`` finds these. It is a ``review`` when the same
+``with`` may get what it can enter as well: a ``@contextmanager`` of the project, or an object with ``__enter__``.
+
 **CV035** is for ``object_session(x)``, and for ``.session`` of ``inspect(x)``, which give the sync session inside an
 async one. Such code stands in properties of models, which any code may read, so it is reported wherever it is not
 certain that the code stays sync. A state that a variable holds has one entry, however often its session is read.
@@ -73,12 +81,12 @@ certain that the code stays sync. A state that a variable holds has one entry, h
   in ``called``, which has not all that call one (``filter``, ``max``, ``Timer``): nearly all attributes that are read
   are data;
 - a function that is ``async def`` already and is given to ``partial``, when that is not called in its place: what
-  calls it may await the result;
+  calls it may await the result, and the analysis reports it where nothing in sight does;
 - a coroutine that a variable holds and that is awaited in only one branch, or before the variable gets another one;
 - a function that was a coroutine before any conversion: code that works awaits it wherever that is needed;
 - a function that is ``async def`` because of a conversion and does not show it: a dependency that became one without
-  any ``await``, and one that was corrected by hand and only awaits a task, what a ``def`` gives back, or the
-  transaction of an object that is not known;
+  any ``await``, and one that was corrected by hand and only awaits a task, what ``map`` calls, or the transaction of an
+  object that is not known;
 - a caller that drops what a function gives back, when another one awaits it and this one is ``getattr(a, "f")(x)``,
   reads a property of an object that is not known, or calls an object whose ``__call__`` is converted;
 - an attribute that a class below the one that is known gives another object, or code outside the class, as with
@@ -102,33 +110,32 @@ certain that the code stays sync. A state that a variable holds has one entry, h
 - a method that is called on its class with the object as an argument, and one whose decorator changes its parameters;
 - ``object_session`` that is given to another function, as in ``map(object_session, books)``, and the state of an
   object in ``obj._sa_instance_state``;
-- what a ``with`` enters, as in ``with x.begun()`` around the transaction that a method of the project returns. So is
-  what an ``@asynccontextmanager`` gives, when a helper returns it or an attribute has it, and an object with
-  ``__aenter__`` alone whose class has a base outside the project: a plain ``with`` raises there.
+- what a ``with`` enters, as in ``with x.begun()`` around the transaction that a method of the project returns; an
+  object with ``__aenter__`` alone whose class has a base outside the project, or is given away and called elsewhere;
+  and what ``asynccontextmanager(f)`` gives where it is no decorator, or ``ExitStack.enter_context`` enters.
 """
 
 from __future__ import annotations
 
 from dataclasses import astuple, replace
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import libcst
 
 from kwik_migrate.convert import contexts, findings, names
 from kwik_migrate.convert.advice import Advice, shown
-from kwik_migrate.convert.callers import find_callers
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.findings import MANY
+from kwik_migrate.convert.inference import TYPING
 from kwik_migrate.convert.receivers import (
     INSPECT,
     OBJECT_SESSION,
     SESSIONS_OF_STATE,
-    ReceiverReader,
 )
 from kwik_migrate.convert.resolve import run_sync_callback
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, LAMBDA
 from kwik_migrate.convert.symbols import FunctionInfo
-from kwik_migrate.convert.unresolved import UnresolvedCalls
 from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
@@ -136,6 +143,7 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.analysis import Analysis, Blocked
     from kwik_migrate.convert.callables import Thing
+    from kwik_migrate.convert.called import Called
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.unresolved import Found
@@ -157,11 +165,21 @@ USE_ASYNC = (
 )
 LOAD_BEFORE = "load what it needs before, or make it a coroutine that takes the session as a parameter"
 
+PLAIN_WITH = "`{}` has a plain `with` for what `{}` gives, which only `async with` can enter"
+EITHER_WITH = (
+    "`{}` has a plain `with` that may get what `{}` gives, which only `async with` can enter, or what `{}` gives"
+)
+IF_FIRST = "if it gets the first, {}"
+AWAITABLES = frozenset(
+    f"{module}.{name}" for module in (*TYPING, "collections.abc") for name in ("Awaitable", "Coroutine")
+)
+"""The annotations of a function that gives a coroutine to whoever calls it."""
+
 
 def report(analysis: Analysis, config: Config) -> list[Entry]:
     """Return the entries for calls that are not resolved and places that cannot await, in the order of the source."""
     found = _Report(analysis, config)
-    entries = [*found.unresolved(), *found.contexts(), *found.sessions_of_objects()]
+    entries = [*found.unresolved(), *found.contexts(), *found.sessions_of_objects(), *found.managers()]
     return sorted([*entries, *found.lambdas()])
 
 
@@ -189,8 +207,7 @@ class _Report:
         self._symbols = analysis.facts.symbols
         self._graph = analysis.facts.graph
         self._code = analysis.facts.graph.code
-        self._reader = ReceiverReader(self._symbols, self._code, find_callers(analysis))
-        self._unresolved = UnresolvedCalls(analysis, self._reader)
+        self._unresolved, self._reader = analysis.unresolved, analysis.unresolved.reader
         self._advice = Advice(analysis, self._reader)
         self._places: list[CallSite] = []
         """The places of the entries that are made."""
@@ -206,7 +223,7 @@ class _Report:
 
     def unresolved(self) -> Iterator[Entry]:
         """Yield an entry for each call that may give a coroutine, and that nothing explains."""
-        for found in self._unresolved.find():
+        for found in self._unresolved.found:
             yield self._of_call(found)
 
     def _of_call(self, found: Found) -> Entry:
@@ -227,7 +244,26 @@ class _Report:
         else:
             text += f": it is not known what `{self._shown(site.module, self._advice.unknown_in(called))}` is"
         made = self._entry("CV010", self._unresolved.place_of(site), text, self._advice.of_call(found))
-        return replace(made, severity="edit") if found.is_known and found.is_already else made
+        is_lost = found.is_known and found.is_already and not self._may_be_awaited(called)
+        return replace(made, severity="edit") if is_lost else made
+
+    def _may_be_awaited(self, called: Called) -> bool:
+        """Tell whether code out of sight may await a coroutine: that of a lambda, or what the source says it gets."""
+        site = called.outer
+        if called.runs == "items" and self._symbols.resolve(site.node.func, site.scope) not in names.GIVE_IT_ON:
+            return False  # ``sorted(items, key=load)`` keeps what ``load`` gives
+        if any(isinstance(node, libcst.Lambda) for node in site.within) or site.node in self._given_to_awaited:
+            return True
+        owner, symbols = site.owner, self._symbols
+        if not isinstance(owner, FunctionInfo) or owner.node.returns is None or site.node in self._code.statements:
+            return False
+        annotated = symbols.classes_in(owner.node.returns.annotation, symbols.raw_functions[owner.scope].outer)
+        return not AWAITABLES.isdisjoint(annotated)
+
+    @cached_property
+    def _given_to_awaited(self) -> set[libcst.BaseExpression]:
+        """The arguments of the calls that the source awaits."""
+        return {arg.value for call in self._code.awaited if isinstance(call, libcst.Call) for arg in call.args}
 
     # -- places that cannot await ------------------------------------------------------------------------------
 
@@ -260,8 +296,10 @@ class _Report:
         users = {other.holder for other in self._analysis.blocked if other.cause == item.site}
         if factory is None or not users:
             return False
-        given = factory.code.node.args if isinstance(factory.code.node, libcst.Call) else ()
-        is_own = not any(self._analysis.is_async_value(arg.value, factory.code.scope) for arg in given)
+        call = factory.code.node
+        # ``create_session(engine)``, or ``Local()`` of a factory that has the engine.
+        given = [call.func, *(arg.value for arg in call.args)] if isinstance(call, libcst.Call) else []
+        is_own = not any(self._analysis.is_async_value(node, factory.code.scope) for node in given)
         return users <= reach.apart or (is_own and {item.holder, *users} <= reach.in_threads)
 
     def _told(self) -> set[CallSite]:
@@ -309,6 +347,23 @@ class _Report:
         message = f"`{items[0].holder}` uses {_all_of(items)} in a generator expression that `{reader}` reads"
         fix = f"give `{reader}` a list comprehension, which can await in an `async def` function"
         return self._entry("CV034", place, f"{message}, which cannot read an async one", fix)
+
+    def managers(self) -> Iterator[Entry]:
+        """Yield an entry for each plain ``with`` that gets an async context manager in a way that proves nothing."""
+        analysis, flow = self._analysis, self._analysis.transactions.flow
+        for site in self._code.entered:
+            place = self._unresolved.place_of(site)
+            is_told = place in analysis.enter_sites or place in analysis.reported or site.node in self._code.awaited
+            if is_told or analysis.is_in_left_task(site.caller):
+                continue
+            behind = flow.managers(site.node, site.scope)
+            only_async, plain = ([name for kind, name in behind if kind == one] for one in ("async", "sync"))
+            fix = self._advice.of_manager(site)
+            if only_async and plain:
+                message = EITHER_WITH.format(site.caller, only_async[0], plain[0])
+                yield replace(self._entry("CV022", place, message, IF_FIRST.format(fix)), severity="review")
+            elif only_async:
+                yield self._entry("CV022", place, PLAIN_WITH.format(site.caller, only_async[0]), fix)
 
     def lambdas(self) -> Iterator[Entry]:
         """

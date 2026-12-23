@@ -311,12 +311,12 @@ class OutOfSight:
             call = self._code.receivers.get(call)
         for function, parameter in references.receiving(reference):
             yield from (self._sites[call] for call in calls_of(function, parameter) if call in self._sites)
+        for place in self._facts.kept_where_given(reference):
+            yield from (site for name in tables.put_in(place.node) for site in tables.calls_of(name))
 
     def _calls_from_registry(self, function: str) -> Iterator[Site[libcst.Call]]:
         """Yield the calls from where a decorator keeps a function, or those of the function that registers it."""
-        tables = self._facts.references.tables
-        for place in self._facts.registries.places_of(function):
-            yield from (site for name in tables.put_in(place.node) for site in tables.calls_of(name))
+        yield from self._facts.calls_from_registry(function)
         for site in self._facts.uses.decorators.of(self._symbols.functions[function]).unknown:
             node = site.node.func if isinstance(site.node, libcst.Call) else site.node
             if isinstance(node, libcst.Attribute) and node.attr.value == names.REGISTER:

@@ -237,8 +237,10 @@ def test_a_table_that_another_class_has_too(tmp_path: Path, filled: str, reader:
         source = START + registry(case, "nothing", is_awaited=True) + code
         path = tmp_path / str(is_awaited)
         found = analyse_(path, project(path, {"src/app/m.py": source}))
-        is_known = is_awaited and filled != "under another name"
-        assert [entry.code for entry in found.entries] == ["CV011"] * (not is_known)
+        is_known = filled != "under another name"
+        assert [entry.code for entry in found.entries] == ["CV022" if is_known else "CV011"] * (
+            not is_awaited or not is_known
+        )
 
 
 BUS = registry(("in the constructor", "by an item", "a decorator", "it awaits"), "nothing", is_awaited=True)
@@ -256,11 +258,14 @@ BUS = registry(("in the constructor", "by an item", "a decorator", "it awaits"),
             "def now():\n    made(BUS.items)\n",
             "; `app.m.now` gives it, or what it is kept in, to other code in line {}",
         ),
-        ("def now():\n    BUS.items['a']()\n", ""),
+        (
+            "def now():\n    BUS.items['a']()\n",
+            "; `app.m.now` calls what is kept there without awaiting, in line {}",
+        ),
     ],
 )
 def test_the_place_that_keeps_the_entry_of_a_decorator(tmp_path: Path, reader: str, text: str) -> None:
-    """When all calls in sight are right, the entry says what else may take the function out of the table."""
+    """The entry names the call that is not right, or says what else may take the function out of the table."""
     source = f"{START}{BUS}{reader}"
     [entry] = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": source})).entries
     assert entry.message.endswith("what calls it from there must await it" + text.format(source.count("\n")))

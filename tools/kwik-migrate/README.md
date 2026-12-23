@@ -61,8 +61,7 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    - files that cannot be read (`PARSE`), and names in the settings that the tool does not find;
    - what [the settings](#settings) decide: which code stays synchronous and which the event loop runs (`CV020`,
      `CV022`). The fix for a dispatch table has two halves. Its functions that use a session go into `async_roots` now,
-     so that they are converted. The rest, such as the `await` where the table is used, is for step 4: note that place,
-     because the next report may not name it any more;
+     so that they are converted. The rest, such as the `await` where the table is used, is for step 4;
    - the Celery tasks. They need a runner (`CV043`), in a module of its own that the setting `runner` names, such as
      `src/app/jobs/runner.py`. It takes the class or function that gives the tasks their settings:
 
@@ -105,17 +104,18 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    block the event loop (`CV070`, `CV071`), then the tests. The line numbers are those before the conversion: look for
    the function that the entry names.
 
-   When you make a function `async def`, await it wherever it is called: do not count on the tool for that any more.
+   When you make a function `async def`, await it wherever you see it called: step 5 names the calls that you missed.
    For a context manager that you made async, step 5 writes `async with` where the `with` has
 
    - a call of a function with `@asynccontextmanager`,
    - an object of a class with `__aenter__` and without `__enter__`, or
    - a variable that only ever gets one of these,
 
-   and lists the code that cannot await. Write `async with` yourself where the `with` has one of the following, since no
-   report lists them: an attribute with the result of such a function (`self.scope = scope()`), what a helper without a
-   return annotation gives, one of two values (`a() if x else b()`), or an object of a class with a base from another
-   package.
+   and lists the code that cannot await. A `with` that gets such an object another way, as from a helper, an attribute,
+   a parameter or one of two values (`a() if x else b()`), has a `CV022` in the report of step 5 where that step does
+   not change it. No report lists some others, such as a `with` on an object of a class with a base from another package,
+   or on what the state of the application gives (`request.app.state.scope()`). So search the project for the name of
+   each context manager that you made async, and write `async with` wherever a plain `with` still enters it.
 
 5. **Convert again,** into other files, since the first report is still needed.
 
@@ -123,11 +123,24 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    uvx kwik-migrate convert . --diff-out second.diff > second.txt
    ```
 
-   This changes only what is still written for 1.x, such as code that was merged meanwhile. The second report tells what
-   is left in the code of now: above all a `CV010` that says "a coroutine already, and nothing in sight awaits it", for
-   the calls that step 4 forgot. It is shorter than the first one even when nothing was done, because the 1.x code that
-   the tool compares with is gone; mocks and patches in the tests are what it misses most. An entry of the first report
-   is done when you have done it, not when the second report lacks it.
+   This changes only what is still written for 1.x: code that was merged meanwhile, and what waited for a correction,
+   as a function with a `with` for a context manager that is async now. The second report names what is left to edit in
+   the code of now, often with another code than in the first one: a call that nothing awaits is a `CV010` with "a
+   coroutine already, and nothing in sight awaits it". It leads from each function that you corrected to those that call
+   it. Where the tool cannot tell whether somebody did what the first report asked for, as in a lambda, or for a function
+   that code out of sight gets, the entry is a `review` now (`CV010`, `CV011`). So go through this report as in step 4,
+   with its `review` entries, commit, and convert again, until each entry that is left is right as it is.
+
+   It does not say again
+
+   - what the first report only asked to look at, such as a function that is given to code out of sight (`CV011`), and
+     what may be right by now, such as a transaction that goes to such code before it is ended (`CV032`);
+   - mocks and patches in the tests, and other functions of a test that nothing awaits, which the test shows when it
+     runs;
+   - that a coroutine is lost on a way that the tool cannot follow, such as a registry in an attribute
+     (`self.handlers.setdefault(name, []).append(handler)`), when the function is in `async_roots`, which says that what
+     calls it awaits it, or when somebody has corrected what calls it from there. Look for the callers of such code
+     yourself.
 
 6. **Run the tests.** With the testing plugin of kwik 2.0 a coroutine that nobody awaits fails the test. Then look at
    the `review` entries of the first report, and start the application, its tasks and its scripts once.
@@ -346,7 +359,8 @@ Of `convert`; each entry says what it found and, where it can, what to do about 
 
 Two codes of `convert` have no family, and are always an `edit`: `PARSE`, for a file that was not converted, and
 `REPORT`, for a part of the report that failed. A `CV010` is an `edit` when the function is known to be a coroutine
-already.
+already, unless code that the tool does not see may await it: in a lambda, in a function that is annotated to return an
+`Awaitable` or a `Coroutine`, and as an argument of a call that is awaited.
 
 Of the `prepare` commands:
 

@@ -188,6 +188,82 @@ class Origins:
                         return True
         return any(self._gives_sync(inner) for _, inner in value.given)
 
+    def is_async_today(
+        self, expression: libcst.BaseExpression, scope: Scope, depth: int = MAX_DEPTH, *, or_named: bool = False
+    ) -> bool:
+        """
+        Tell whether an object is one of an async class already, whatever this run converts and whoever calls the code.
+
+        A parameter that names the class is not: what its callers give it is asked where they do. A variable or an
+        attribute is one when all that it is assigned in sight are, up to ``depth`` of them away, also when its
+        annotation still names the sync class. What a function without an annotation gives has no type, but where it
+        comes from. With ``or_named``, whatever is annotated with an async class counts too, parameters included.
+        """
+        value, type_ = self.value(expression, scope), self._symbols.type_of(expression, scope)
+        if value.state != State.ASYNC:
+            return False
+        is_made = type_ is None and value.kind in KINDS and not self._is_received(expression, scope)
+        if not value.conditions and (self.is_async_class(type_) or is_made):
+            return True
+        bindings: Sequence[Binding] = ()
+        match expression:
+            case libcst.Name(value=name) if depth:
+                _, bindings = self._symbols.possible_bindings(name, scope)
+            case libcst.Attribute(value=holder, attr=attr) if depth and (cls := self._symbols.type_of(holder, scope)):
+                bindings = [binding for binding, _ in self._symbols.attribute_bindings(cls, attr.value)]
+
+        def is_one(binding: Binding) -> bool:
+            match binding:
+                case Received(function=function, position=position) if or_named:
+                    return self._is_named_async(self._symbols.function_of[function.scope].parameters[position].type)
+                case Assigned(annotation=annotation, scope=at) if or_named and annotation is not None:
+                    return self._is_named_async(self._symbols.annotated_type(annotation, at))
+                case Assigned(value=value, scope=at) if value is not None:
+                    return self.is_async_today(value, at, depth - 1, or_named=or_named)
+            return False
+
+        return bool(bindings) and all(map(is_one, bindings))
+
+    def _is_received(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether a caller may give an object, itself or in a container that it is taken out of."""
+        while True:
+            match node:
+                case (
+                    libcst.Subscript(value=inner)
+                    | libcst.Call(func=libcst.Attribute(value=inner, attr=libcst.Name(value="get")))
+                ):
+                    node = inner
+                case libcst.Name(value=name):
+                    _, bindings = self._symbols.possible_bindings(name, scope)
+                    return any(isinstance(binding, Received) for binding in bindings)
+                case _:
+                    return False
+
+    def _is_named_async(self, type_: str | None) -> bool:
+        """Tell whether an annotation is an async class in the source, and not one of kwik that is a sync one in 1.x."""
+        return self.is_async_class(type_) and type_ not in names.CLASS_ALIASES
+
+    def may_be_async_today(self, expression: libcst.BaseExpression, scope: Scope, depth: int = MAX_DEPTH) -> bool:
+        """Tell the same of one of the sources of an object, up to ``depth`` variables away."""
+        match expression:
+            case libcst.IfExp(body=left, orelse=right) | libcst.BooleanOperation(left=left, right=right):
+                return any(self.may_be_async_today(one, scope, depth) for one in (left, right))
+            case libcst.Name(value=name) if depth:
+                _, bindings = self._symbols.possible_bindings(name, scope)
+                values = [(one.value, one.scope) for one in bindings if isinstance(one, Assigned)]
+                values += [(one.context, one.scope) for one in bindings if isinstance(one, Entered)]
+                if any(one is not None and self.may_be_async_today(one, at, depth - 1) for one, at in values):
+                    return True
+        return self.is_async_today(expression, scope)
+
+    def is_async_attribute(self, cls: str, name: str) -> bool:
+        """Tell the same of an attribute of an object of a class."""
+        return self.is_async_class(self._symbols.attribute_type(cls, name))
+
+    def is_async_class(self, type_: str | None) -> bool:
+        """Tell whether a class is one of the async sessions, engines, connections or session factories."""
+        return type_ is not None and self._is_async(type_)
+
     def conditions(self, expression: libcst.BaseExpression, scope: Scope) -> tuple[Condition, ...]:
         """Return the calls of factories of kwik that ``expression`` comes from, wherever they are."""
         return self.conditions_of(self.value(expression, scope))

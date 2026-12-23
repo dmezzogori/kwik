@@ -44,12 +44,12 @@ SHARED_BY = (
 SPEC = "class Spec:\n    def __init__(self, fetch):\n        self.fetch = fetch\n"
 FETCH = f"def fetch(ctx):\n    return {KWIK}\n"
 REGISTRY = (
-    "HANDLERS = {}\ndef on(key):\n    def keep(fn):\n        HANDLERS[key] = fn  # CV011\n        return fn\n"
+    "HANDLERS = {}\ndef on(key):\n    def keep(fn):\n        HANDLERS[key] = fn  # CV022\n        return fn\n"
     "    return keep\n"
 )
 OF_SPECS = REGISTRY.replace("= fn  #", "= Spec(fn)  #")
 KEPT = f"@on('a')\n{FETCH}"
-"""Decorators that keep a function in a table, alone or in an object, and one that they keep."""
+"""Decorators that keep a function in a table, alone or in an object, for code that drops it; and one they keep."""
 HOLDS = "def main():\n    Holder()\n"
 """Code of the sync side that makes such an object."""
 TOTAL = "def total(session: Session):  # CV021\n    return session.scalar(1)\n"
@@ -79,16 +79,16 @@ class Meeting:
 
     A comment ``# CV021`` at the end of a line says that the line has an entry with that code, and no other one: that
     of the rule that wins, and not the ``left`` one. ``kept`` is code of a module that stays sync, and has the names of
-    the other one. ``test`` is code of a module of tests, which has the names of both. The entries of one that
-    ``is_lost`` are not there in a second run, when nobody corrected anything: a function is only given away, an engine
-    became async in code that stays sync, a coroutine that was one before goes out of sight, or a fake has the place of
-    what became one.
+    the other one. ``test`` is code of a module of tests, which has the names of both. A second run, when nobody
+    corrected anything, has the same codes, or those in ``again``: it has none where a function only had to be looked
+    at, an engine is only named, or a coroutine that was one before goes out of sight, and ``CV010`` where nothing can
+    await what is a coroutine already. Those are of the module of tests, when there is one.
     """
 
     left: str
     source: str
     kept: str = ""
-    is_lost: bool = False
+    again: str | None = None
     test: str = ""
 
 
@@ -166,14 +166,14 @@ MEETINGS = [
     # -- calls that are not resolved, and places that cannot await
     Meeting("CV011", f"{REPO}def f(x):\n    return Depends(lambda: x.load(1))  # CV010\n"),
     Meeting("CV010", f"{REPO}def f(x):\n    return Depends(x.load)  # CV011\n"),
-    Meeting("CV011", f"{LOAD}def f():\n    return Depends(\n        lambda: load()  # CV030\n    )\n"),
-    Meeting("CV010", f"{READ}def f(s: Session, x):\n    x.add(partial(read, s))  # CV011\n{USED}", is_lost=True),
+    Meeting("CV011", f"{LOAD}def f():\n    return Depends(\n        lambda: load()  # CV030\n    )\n", again="CV010"),
+    Meeting("CV010", f"{READ}def f(s: Session, x):\n    x.add(partial(read, s))  # CV011\n{USED}", again=""),
     # Nothing else calls the function, which stays sync.
     Meeting("CV010", f"{READ.replace(':\n', ':  # CV021\n', 1)}{ROUTE}made().add(partial(read, session))\n"),
     Meeting("CV010", f"{READ}def f(s: Session, x):\n    p = partial(read)\n    p(s)  # CV022\n{USED}"),
     Meeting("CV010", f"{MANY}ALL = [many]  # CV022\ndef f():\n    many = ALL[0]\n    many()\n"),
     Meeting("CV010", f"{READ}def f(s, x):\n    x[0].commit()  # CV022\n{USED}"),
-    Meeting("CV010", f"{LOAD}def f():\n    return made(lambda: load())  # CV030\n"),
+    Meeting("CV010", f"{LOAD}def f():\n    return made(lambda: load())  # CV030\n", again="CV010"),
     Meeting(
         "CV010",
         "from sqlalchemy.orm import object_session\nasync def f(x):\n    object_session(x).commit()  # CV035\n",
@@ -182,7 +182,7 @@ MEETINGS = [
     Meeting(
         "CV010",
         f"async def notify():\n    await asyncio.sleep(0)\ndef f():\n    {KWIK}\n    x = made(notify())  # CV011\n",
-        is_lost=True,
+        again="",
     ),
     # What a factory of kwik makes that is a value: only the async one in its place makes something to await.
     Meeting(
@@ -219,8 +219,8 @@ MEETINGS = [
     Meeting("CV010", "old = Session(eng)\nasync def f():\n    for s in (old, old):\n        s.commit()\n"),
     Meeting("CV010", "old = Session(eng)\nasync def f():\n    d = {'a': old}\n    d['a'].commit()\n"),
     # Two entries for an engine and what is made of it.
-    Meeting("CV030", f"{SHARED}create_session(engine)  # CV030\n", kept=HOLDS, is_lost=True),
-    Meeting("CV030", f"{SHARED}engine  # CV030\n", kept=HOLDS, is_lost=True),
+    Meeting("CV030", f"{SHARED}create_session(engine)  # CV030\n", kept=HOLDS),
+    Meeting("CV030", f"{SHARED}engine  # CV030\n", kept=HOLDS, again=""),
     # -- beside the state of sessions
     Meeting("CV010", "async def f(app):\n    s = app.state.SessionLocal()  # CV036\n    s.commit()\n    s.close()\n"),
     Meeting("CV010", "async def f(app):\n    s = app.state.SessionLocal()  # CV036\n    made(partial(s.commit))\n"),
@@ -232,6 +232,7 @@ MEETINGS = [
             f"{LOAD}class C:\n    def __init__(self, session: Session):\n        session.scalar(1)\n"
             "        load()  # CV030\n"
         ),
+        again="CV010",
     ),
     # -- beside a transaction that is held: its entry says that what ends it is awaited, wherever that is
     Meeting("CV010", f"{WITH_X}x.t = session.begin()  # CV032\n    x.t.commit()\n    x.t.rollback()\n"),
@@ -281,6 +282,14 @@ MEETINGS = [
         f"{SHARED_BY}def both():\n    with Session(shared) as s:  # CV020\n        s.scalar(1)\n{ROUTE}both()\n",
         kept="def main():\n    both()\n",
     ),
+    # What gets it from the object that makes it raises too, and has nothing to correct.
+    Meeting(
+        "CV021",
+        (
+            f"{SHARED_BY}class Tool:\n    def __init__(self):\n        self.s = Session(shared)  # CV024\n"
+            "@router.get('/')\ndef first():\n    return Tool().s.scalar(1)\n"
+        ),
+    ),
     # It blocks the event loop, whoever else runs the function; and all that use a factory have the entry of that.
     Meeting(
         "CV021",
@@ -299,6 +308,24 @@ MEETINGS = [
         (
             "import requests\ndef load():\n    with Session(eng) as own:  # CV024\n"
             "        requests.get(own.scalar(1))  # CV070\nasync def f():\n    load()\n"
+        ),
+    ),
+    # A coroutine function that needs an async one raises with it, wherever it is made.
+    Meeting(
+        "CV024",
+        (
+            "from sqlalchemy.ext.asyncio import AsyncSession\n"
+            "async def flush_it(s: AsyncSession):\n    await s.flush()\n"
+            "async def f():\n    await flush_it(Session(eng))  # CV022\n"
+            "    with Session(eng) as own:\n        await flush_it(own)  # CV022\n"
+        ),
+    ),
+    # -- beside a ``with`` in code that cannot await: what is done with its object goes where the ``with`` goes
+    Meeting(
+        "CV011",
+        (
+            f"{SHARED}1\n        with engine.connect() as c:  # CV030\n            self.n = c.scalar(1)\n"
+            "            c.execute(1)\n"
         ),
     ),
     # -- beside a listener that a function of kwik takes the place of, which awaits a coroutine and has a thread
@@ -443,10 +470,12 @@ MEETINGS = [
     # -- beside a function that is a value: its entry is about what calls it from where it is kept
     Meeting("CV010", f"{REGISTRY}{KEPT}{ROUTE}fetch = HANDLERS['a']\n    fetch(ctx)\n"),
     Meeting("CV010", f"{SPEC}{OF_SPECS}{KEPT}{ROUTE}HANDLERS['a'].fetch(ctx)\n"),
-    Meeting("CV010", f"{SPEC}{OF_SPECS}{KEPT}def f(x):\n    x.fetch(1)\n"),
+    Meeting("CV010", f"{SPEC}{OF_SPECS.replace('CV022', 'CV011')}{KEPT}def f(x):\n    x.fetch(1)\n", again="CV010"),
     Meeting("CV010", f"{SPEC}{FETCH}ALL = [Spec(fetch)]  # CV022\n{ROUTE}ALL[0].fetch(ctx)\n"),
     Meeting(
-        "CV010", f"{SPEC}{FETCH}ALL = [Spec(fetch)]  # CV011\ndef f(x):\n    x.fetch(1)\n".replace("fetch", "pull")
+        "CV010",
+        f"{SPEC}{FETCH}ALL = [Spec(fetch)]  # CV011\ndef f(x):\n    x.fetch(1)\n".replace("fetch", "pull"),
+        again="CV010",
     ),
     Meeting("CV010", f"{SPEC}{FETCH}def f():\n    one = Spec(fetch)  # CV022\n    one.fetch(1)\n"),
     # The entry names one place; another one has its own.
@@ -456,6 +485,7 @@ MEETINGS = [
             f"{SPEC}{FETCH}ALL = [Spec(fetch)]  # CV011\ndef f(x):\n    x.fetch(1)\n"
             "def g(x):\n    x.fetch(1)  # CV010\n"
         ).replace("fetch", "push"),
+        again="CV010 CV010",
     ),
     # What blocks in the function, and that its coroutine is dropped, are two things to do.
     Meeting(
@@ -515,7 +545,7 @@ MEETINGS = [
     Meeting(
         "CV010",
         (
-            f"{REPO}{REGISTRY.replace('  # CV011', '')}@on('a')\ndef save(x):\n    x.load(1)  # CV010\n"
+            f"{REPO}{REGISTRY.replace('  # CV022', '')}@on('a')\ndef save(x):\n    x.load(1)  # CV010\n"
             f"{ROUTE}event.listen(session, 'after_commit', tell)  # CV072\n    {KWIK}\ndef tell(s):\n    save(s)\n"
         ),
     ),
@@ -623,6 +653,7 @@ MEETINGS = [
             "    x.app.state.SessionLocal()  # CV036\n    made(load)  # CV011\n"
             "    if inspect.iscoroutinefunction(load):  # CV033\n        made()\n"
         ),
+        again="CV054 CV036",
     ),
     # One with a sync session of its own is right as it is, but for what it does besides.
     Meeting(
@@ -663,7 +694,7 @@ MEETINGS = [
         "CV010",
         f"{BOUND}x.save(db)\n        {KWIK}\n",
         test=f"{FACTORY}def test_a(make):\n    task(make)  # CV011\n",
-        is_lost=True,
+        again="",
     ),
     # -- what is said of a test or fixture as a whole has one place
     Meeting(
@@ -700,6 +731,7 @@ MEETINGS = [
             f"{FIXTURE}engine(settings):  # CV081\n    own = create_engine(settings)\n"
             "    sqlalchemy.inspect(own)  # CV030\n    return own\n"
         ),
+        again="CV030",  # it gives an async engine by then
     ),
     # -- a function that a fixture or a test gives away
     Meeting("CV010", "", test=f"{FACTORY.replace('return _make', 'return partial(_make)')}def test_a(make): make()\n"),
@@ -719,6 +751,7 @@ MEETINGS = [
             f"import MODULE as target\nfrom unittest.mock import Mock\n{FACTORY}def test_a(make, monkeypatch):\n"
             "    monkeypatch.setattr(target, 'books', Mock(one=make))\n    made(lambda: target.books.one())  # CV030\n"
         ),
+        again="CV010",
     ),
     # A call that may lead to several functions, of which one becomes a coroutine function.
     Meeting(
@@ -728,6 +761,7 @@ MEETINGS = [
             f"{FACTORY.replace('    return _make', '    return _make if made() else object()')}"
             "def test_a(make):\n    make()  # CV022\n"
         ),
+        again="CV010",
     ),
     # The listener of a commit is replaced, and what replaces it awaits a coroutine.
     Meeting(
@@ -764,7 +798,6 @@ MEETINGS = [
         "CV011",
         f"{LOAD}TABLE = {{}}\ndef call(name):\n    return TABLE[name]()\n",
         test="def test_a():\n    TABLE['a'] = load  # CV022\n    call('a')\n",
-        is_lost=True,
     ),
     # A lambda that a parameter gets has the finding of the function that calls it, also one that a test gives.
     Meeting(
@@ -773,11 +806,13 @@ MEETINGS = [
             f"{LOAD}def once(fn, session: Session):\n    return fn(session)  # CV022\n"
             f"{ROUTE}once(lambda s: load(), session)\n"
         ),
+        again="CV010",
     ),
     Meeting(
         "CV011",
         f"{LOAD}def once(fn, session: Session):\n    return fn(session)\n",
         test="def test_a(session):\n    once(lambda s: load(), session)  # CV030\n",
+        again="CV010",
     ),
     # A mock in a variable that wraps the function which it takes the place of: its class is what is wrong.
     Meeting(
@@ -787,7 +822,7 @@ MEETINGS = [
             "import MODULE as target\nfrom unittest.mock import Mock\ndef test_a(monkeypatch):\n"
             "    spy = Mock(wraps=target.load)\n    monkeypatch.setattr(target, 'load', spy)  # CV051\n"
         ),
-        is_lost=True,
+        again="",
     ),
     # A star import below the others hides what a test uses.
     Meeting(
@@ -810,7 +845,7 @@ MEETINGS = [
                 f"def fake():\n    {KWIK}\n    return Fake()\n"
                 f"def test_a(app):\n    app.dependency_overrides[desk] = lambda: {given}\n"
             ),
-            is_lost=left == "CV011",
+            again="" if left == "CV011" else "CV010",
         )
         for left, given in (("CV011", "Fake()  # CV050"), ("CV050", "fake()  # CV030"))
     ),
@@ -824,13 +859,14 @@ MEETINGS = [
             "def test_a(monkeypatch, session):  # CV054\n    total(session)\n"
             "    monkeypatch.setattr(target, 'load', Mock(wraps=load))  # CV051\n"
         ),
+        again="CV054",
     ),
     # What code of the application does with a function of a fixture is not followed there, in a task or elsewhere.
     Meeting(
         "CV010",
         "def go(make):\n    make()\n",
         test=f"{FACTORY}def test_a(make):\n    go(make)  # CV011\n",
-        is_lost=True,
+        again="",
     ),
     # -- the clients, mocks and patches of tests
     # A lambda in the place of a coroutine function: right when it gives a coroutine, or it has to be another one.
@@ -873,6 +909,7 @@ MEETINGS = [
             f"{CLIENT}made(\n        lambda: (\n            load(),  # CV030\n"
             "            x.load(1),  # CV010\n        )\n    )\n"
         ),
+        again="CV010 CV010",
     ),
     # Two coroutines in one lambda, or in a test that stays sync, of which one was a coroutine before a second run.
     Meeting("CV010", LOAD, test=f"{CLIENT}made(lambda: client.get(load()))  # CV030\n"),
@@ -1057,14 +1094,26 @@ def test_object_of_both_sides_with_a_shared_engine(tmp_path: Path) -> None:
 
 
 def test_entries_of_a_second_run(tmp_path: Path) -> None:
-    """A project that nobody has corrected has entries in the same modules when it is converted again."""
+    """A project that nobody has corrected has the same entries when it is converted again, but for those named."""
     first = converted(tmp_path, MEETINGS)
     for path, source in first.sources.items():
         path.write_text(source, encoding="utf-8")
     second = convert(tmp_path, Config.load(tmp_path), Manifest.load())
     assert second.sources == {}
-    lost = {f"{'test_' * bool(one.test)}p{number}" for number, one in enumerate(MEETINGS) if one.is_lost}
-    assert places(first).keys() - places(second).keys() == lost
+    codes = {name: [code for _, code in lines] for name, lines in expected(MEETINGS).items()}
+    # Of what nothing calls in sight, the caller may know by now; what calls the others has them, wherever they stand.
+    for name, before, after in (("alone", "CV022", "CV011"), ("alone", "CV030", "CV010"), ("alone", "CV034", "CV010")):
+        codes[name][codes[name].index(before)] = after
+    codes["test_alone"][codes["test_alone"].index("CV054")] = "CV010"
+    codes["test_alone"].remove("CV050")
+    codes |= {
+        f"{'test_' * bool(one.test)}p{number}": one.again.split()
+        for number, one in enumerate(MEETINGS)
+        if one.again is not None
+    }
+    assert {name: [code for _, code in lines] for name, lines in places(second).items()} == {
+        name: found for name, found in codes.items() if found
+    }
     lines = [(entry.path, entry.line) for entry in second.entries]
     assert len(lines) == len(set(lines))
 
@@ -1106,7 +1155,7 @@ def test_all_of_a_fixture_in_one_entry(tmp_path: Path) -> None:
     ("test", "codes", "fix"),
     [
         # To await the call is not enough: the coroutine needs an async session.
-        ("def test_a(sync_session):\n    used(sync_session)\n", ["CV054", "CV010"], findings.FIX_TEST),
+        ("def test_a(sync_session):\n    used(sync_session)\n", ["CV054", "CV054"], findings.FIX_TEST),
         (
             (
                 f"{FACTORY.replace('    return _make', '    return _make if made() else object()')}"
@@ -1118,7 +1167,7 @@ def test_all_of_a_fixture_in_one_entry(tmp_path: Path) -> None:
     ],
 )
 def test_the_same_advice_in_a_second_run(tmp_path: Path, test: str, codes: list[str], fix: str) -> None:
-    """A function is a coroutine function by then, and the call has another code; what to do about it is the same."""
+    """A function is a coroutine function by then, and the call may have another code; what to do is the same."""
     used = f"def used(session: Session):\n    session.scalar(1)\n{ROUTE}used(session)\n"
     first = converted(tmp_path, [Meeting("", used, test=test)])
     for path, source in first.sources.items():

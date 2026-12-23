@@ -67,13 +67,15 @@ FIXES = {
     contexts.BRIDGED: f"give it to `{names.BRIDGE_WAIT}`, which runs it and returns its result",
 }
 """What to do about a coroutine, by the reason that it cannot be awaited, or the method that cannot await it."""
+WRITE_ASYNC = "write `async with`"
+"""What to do about a plain ``with`` that only ``async with`` can take the place of."""
 MANAGER = "make it an `@asynccontextmanager`, which `async with` enters"
 """What to do about a generator that ``contextmanager`` makes a context manager."""
 AWAIT_ELSEWHERE = "await it in an `async def` function, and give this code the result"
 MAKE_ELSEWHERE = "make it in the code that uses it, and give it to this code"
 """What to do about a factory of sessions."""
 IN_PLACE_OF_THREAD = "make `{}` an `async def` with an async session, and await it in the place of the thread"
-OR_LEAVE_IN_THREAD = "; or give it a sync engine of its own, and leave it there"
+LEAVE_IN_THREAD = "give it a sync engine of its own, and leave it there"
 """What to do about a function that runs in a thread: with a coroutine of the project or of kwik, it cannot stay."""
 STAYS_SYNC = "keep a sync version of it for this code, which stays sync for `{}`"
 CONVERT = "make `{}` an `async def` function, and await the call there"
@@ -157,12 +159,23 @@ class Advice:
         if function in self._analysis.reach.in_threads:
             must_go = is_coroutine or self._cannot_stay(function)
             text = IN_PLACE_OF_THREAD.format(function.rpartition(".")[2])
-            return text if must_go else text + OR_LEAVE_IN_THREAD
+            if self._facts.sync_only.get(function, contexts.CALLBACK) == contexts.CALLBACK:
+                return text if must_go else f"{text}; or {LEAVE_IN_THREAD}"
+            if not must_go:
+                return LEAVE_IN_THREAD  # ``__init__`` or a property is no coroutine, whatever runs it
         info = self._symbols.functions.get(function)
         if info is not None and names.CONTEXT_MANAGER in info.decorators:
             return MANAGER
         name = function.rpartition(".")[2]
         return FIXES.get(name) or FIXES.get(self._facts.sync_only.get(function, ""), AWAIT_ELSEWHERE)
+
+    def of_manager(self, site: Site[libcst.CSTNode]) -> str:
+        """Return how code enters what only ``async with`` can enter."""
+        if self._can_await(site):
+            return WRITE_ASYNC
+        if site.caller in self._facts.sync_only or site.caller in self._analysis.reach.in_threads:
+            return self._of_context(site.caller, is_coroutine=True)
+        return f"{WRITE_ASYNC}{IN_COROUTINE}, and await what calls that"
 
     def _is_apart(self, item: Blocked) -> bool:
         """Tell whether what a function makes is for itself, or for the thread that it runs in."""
@@ -275,7 +288,7 @@ class Advice:
             return self._of_context(stay.function, is_coroutine=True)
         if facts.is_test_code(function):
             return findings.FIX_TEST
-        return findings.BRIDGE if stay.kind == "external" else STAYS_SYNC.format(stay.detail)
+        return findings.THROUGH_BRIDGE if stay.kind == "external" else STAYS_SYNC.format(stay.detail)
 
     # -- what is not known -------------------------------------------------------------------------------------
 

@@ -27,6 +27,7 @@ from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE
 from kwik_migrate.convert.objects import WITH_QUERY, LazyRead, ObjectReader, StaleRead
 from kwik_migrate.convert.resolve import method_of
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, OUTSIDE_TESTS
+from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.session_calls import ASYNC_SESSION, SessionCalls, is_inside, shown
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.uses import CallSite
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.loaded import Entity
     from kwik_migrate.convert.manifest import SessionMethod, Symbol
+    from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.session_calls import SessionCall
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.report import Entry
@@ -50,7 +52,7 @@ OWN_FINDINGS = frozenset({"CV020", "CV022", "CV030", "CV031", "CV034", "CV054"})
 
 FACTORY = "`{}` is an `async_sessionmaker` in 2.0: what it makes is an `AsyncSession`"
 CHECK_FACTORY = "check what the session it makes is used for: `async with` enters it, and its methods are awaited"
-LEFT_QUERY = "`{}(...)` in `{}`: the session becomes an `AsyncSession`, which has no `query`"
+LEFT_QUERY = "`{}(...)` in `{}`: the session {} an `AsyncSession`, which has no `query`"
 TRANSLATE = "write it with `select(...)`, as `kwik-migrate prepare query` does, and convert again"
 OWN_SESSION = "give it a sync engine or session of its own: it cannot use one of the async code"
 REFUSED = "makes a `Context`, which refuses a sync session in 2.0"
@@ -449,7 +451,9 @@ class _Rules:
         one, as a parameter without annotation or the variable of a comprehension.
         """
         for site in self._reported_queries:
-            message = LEFT_QUERY.format(self._shown(site.module, site.node), site.caller)
+            is_async = self._symbols.origins.is_async_class(self._symbols.type_of(site.node.value, site.scope))
+            verb = "is" if is_async else "becomes"
+            message = LEFT_QUERY.format(self._shown(site.module, site.node), site.caller, verb)
             yield self._entry("CV039", site.module, self._line(site.module, site.node.attr), message, TRANSLATE)
 
     @cached_property
@@ -463,6 +467,9 @@ class _Rules:
             return False
         if call.state != "unchanged":
             return call.state == "async"
+        holder_of_query = libcst.ensure_type(call.site.node.func, libcst.Attribute).value
+        if self._symbols.origins.is_async_today(holder_of_query, call.site.scope):
+            return True
         if call.needs and self._sessions.is_rewritten(call.needs):
             return True
         return holder in self._analysis.in_event_loop and call.needs.isdisjoint(facts.failing)
@@ -492,12 +499,14 @@ class _Rules:
         ``call_sync(session, Library(session).run)``. A function that is ``async def`` already is not one that stays
         sync.
         """
-        # In a second run the engine may be an async one already.
+        # The entry of a session factory on an async engine is where that is made.
+        rewritten = self._analysis.factory_sites.keys() | self._analysis.maker_calls.keys()
+        makers = [use for use in self._facts.uses.uses if use.kind == "maker"]
+        wrong = {use.site for use in makers if use.is_today or (use.needs and use.needs <= rewritten)}
         on_async_engine = {
             site.caller
             for site in self._code.calls
-            if (self._is_session(made := self._symbols.type_of(site.node, site.scope)) or made == names.SESSIONMAKER)
-            and any(self._symbols.type_of(arg.value, site.scope) == names.ASYNC_ENGINE for arg in site.node.args)
+            if any(self._place(module, value) in wrong for module, value in self._values_of(site.node.func, site.scope))
         }
         for info, uses in self._kept.items():
             has_own, is_async = all(use.is_own for use in uses), any(use.shared for use in uses)
@@ -515,6 +524,17 @@ class _Rules:
             found = self._entry(code, info.module, info.span.line, message, fix)
             yield replace(found, severity="edit") if is_sure else found
 
+    def _values_of(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[tuple[str, libcst.BaseExpression]]:
+        """Yield what a variable or an attribute is assigned in sight, each with its module."""
+        symbols, bindings = self._symbols, [*self._symbols.variable_bindings(self._symbols.resolve(node, scope))]
+        if isinstance(node, libcst.Name):
+            bindings += symbols.possible_bindings(node.value, scope)[1]
+        elif isinstance(node, libcst.Attribute) and (cls := symbols.type_of(node.value, scope)) is not None:
+            bindings += [binding for binding, _ in symbols.attribute_bindings(cls, node.attr.value)]
+        for binding in bindings:
+            if isinstance(binding, Assigned) and binding.value is not None:
+                yield binding.scope.module, binding.value
+
     @cached_property
     def _kept(self) -> dict[FunctionInfo, list[_Use]]:
         """The functions that stay sync, use a session and have no finding, with what they do with it."""
@@ -527,6 +547,7 @@ class _Rules:
         covered |= in_handlers - self._analysis.out_of_sight.keys()
         passed_on = self._analysis.passed_on
         covered |= {name for names in passed_on.values() for name in names} - self._analysis.out_of_sight.keys()
+        covered |= self._analysis.unresolved.dropping
         # Of a method, the analysis may have an entry for what kwik or a library does with it.
         at = {(item.path, item.line) for item in self._analysis.entries if item.code in OWN_FINDINGS}
         found: dict[FunctionInfo, list[_Use]] = {}
@@ -538,7 +559,8 @@ class _Rules:
                 continue
             if (self._symbols.index.modules[info.module].path, info.span.line) in at:
                 continue
-            if use.is_refused or not self._is_right(info, is_own=use.is_own):
+            is_wrong = use.is_refused or not self._is_right(info, is_own=use.is_own)
+            if is_wrong and not self._is_of_reported(use):
                 found.setdefault(info, []).append(use)
         # Of one that only passes the session on, it is the first call that does.
         passing = {name: passed_on[name] for name in passed_on.keys() & self._analysis.out_of_sight.keys() - covered}
@@ -562,21 +584,33 @@ class _Rules:
         others = run - left
         return frozenset(filter(facts.is_test_code, self._reached_from(left) - self._reached_from(others)))
 
+    def _is_of_reported(self, use: _Use) -> bool:
+        """Tell whether a session is a sync one that has to be another one: the entry of what makes it says so."""
+        made, node = self._analysis.sync_sessions, use.site.node
+        if isinstance(node, libcst.Call) and isinstance(node.func, libcst.Attribute):
+            node = node.func.value
+        behind = self._analysis.transactions.flow.behind((node, use.site.scope)) if made else ()
+        return any(source in made for source, _ in behind)
+
     def _session_uses(self) -> list[_Use]:
         """Return where a session is used, in the order of the source."""
         shared = {
             place
             for place, factory in self._facts.uses.factories.items()
             if isinstance(call := factory.code.node, libcst.Call)
-            and self._symbols.is_app_session_factory(call.func, factory.code.scope)
+            and any(
+                self._symbols.is_app_session_factory(func, factory.code.scope)
+                for func in (call.func, *(value for _, value in self._values_of(call.func, factory.code.scope)))
+            )
         }
 
         def use(site: Site[libcst.BaseExpression], text: str, needs: frozenset[CallSite], *, is_sync: bool) -> _Use:
             return _Use(site, text, is_sync or (bool(needs) and needs.isdisjoint(shared)), needs & shared)
 
         found: list[_Use] = []
+        told = {item.site for item in self._analysis.blocked if item.code == "CV011"}
         for call in self._calls:
-            if call.site.node in self._facts.uses.run_by:
+            if call.site.node in self._facts.uses.run_by or self._place(call.site.module, call.site.node) in told:
                 continue
             method = method_of(ASYNC_SESSION, call.method, self._symbols.manifest)
             is_used = method is None or method.awaitable or method.context_manager

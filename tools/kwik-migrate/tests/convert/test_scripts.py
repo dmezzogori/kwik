@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from kwik_migrate.convert import findings
 from kwik_migrate.report import Entry
 
 from .snippets import Project, convert_files
@@ -101,6 +102,13 @@ COMMANDS = [
     ("typer", f"from app.base import cli\n@cli.command()\ndef count(kind, twice):\n    {GET}\n"),
     ("typer", f"class A:\n    cli = typer.Typer()\n@A.cli.command()\ndef count(kind, twice):\n    {GET}\n"),
     ("typer", f"cli = typer.Typer()\ndef count(kind, twice):\n    {GET}\ncli.command()(count)\n"),
+    # One that is given to the library, which runs it at once or when it is called.
+    ("typer", f"def count(kind, twice):\n    {GET}\n{BLOCK}typer.run(count)\n"),
+    ("typer", f"from typer import run\ndef count(kind, twice):\n    {GET}\ndef start():\n    run(function=count)\n"),
+    ("click", f"def count(kind, twice):\n    {GET}\n{BLOCK}click.Command('n', callback=count)()\n"),
+    ("click", f"def count(kind, twice):\n    {GET}\ncli = click.Command('n', None, count)\n"),
+    ("click", f"def count(kind, twice):\n    {GET}\ncli = click.Group('n', callback=count)\n"),
+    ("typer", f"def count(kind, twice):\n    {GET}\ncli = typer.Typer(callback=count)\n"),
 ]
 
 
@@ -124,10 +132,24 @@ def test_a_command(tmp_path: Path, library: str, source: str) -> None:
     assert again.message == entry.message.replace("becomes", "is")
 
 
+def test_a_command_that_takes_any_options(tmp_path: Path) -> None:
+    """The coroutine function takes them as the command does."""
+    source = f"@click.command()\ndef count(kind, *words, **options):\n    {GET}\n"
+    [entry] = convert_(tmp_path, source).entries
+    assert entry.fix == (
+        f"{MAKE}move the code to an `async def _count(kind, *words, **options)`, and leave "
+        "`runner.run(_count, kind, *words, **options)` in the plain `def count` that click calls"
+    )
+
+
 @pytest.mark.parametrize(
     "source",
     [
         # What was corrected as the entries say.
+        (
+            f"{RUNNER}def count(**options):\n    runner.run(_count, **options)\n"
+            f"async def _count(**options):\n    await {GET}\n{BLOCK}typer.run(count)\n"
+        ),
         (
             f"{RUNNER}cli = typer.Typer()\n@cli.command()\ndef count(kind: str):\n    runner.run(_count, kind)\n"
             f"async def _count(kind: str):\n    await {GET}\n"
@@ -135,9 +157,9 @@ def test_a_command(tmp_path: Path, library: str, source: str) -> None:
         f"{RUNNER}async def main():\n    await {GET}\n{BLOCK}runner.script(main)\n",
         f"{RUNNER}async def load(name):\n    await {GET}\n{BLOCK}runner.run(load, sys.argv[1])\n",
         f"{RUNNER}async def main():\n    await {GET}\ndef script():\n    return runner.run(main)\n",
-        # A command that needs no event loop, and other decorators of the same name.
+        # A command that needs no event loop.
         "cli = typer.Typer()\n@cli.command()\ndef count(kind: str):\n    print(kind)\n",
-        f"@other.command()\nasync def count(kind: str):\n    await {GET}\n",
+        f"def count(kind: str):\n    print(kind)\n{BLOCK}typer.run(count)\n",
     ],
 )
 def test_scripts_that_are_right(tmp_path: Path, source: str) -> None:
@@ -145,6 +167,26 @@ def test_scripts_that_are_right(tmp_path: Path, source: str) -> None:
     settings = '[project.scripts]\nrun = "app.m:script"\n'
     result = convert_(tmp_path, source, settings, config="class Settings: ...\n")
     assert (result.entries, result.result.sources) == ([], {})
+
+
+@pytest.mark.parametrize("is_set", [True, False])
+def test_other_code_that_starts_by_itself(tmp_path: Path, *, is_set: bool) -> None:
+    """Its entry names the runner of the setting as well, when there is one."""
+    settings = '[tool.kwik-migrate]\nkeep_sync = ["app.m:work"]\n'
+    source = f"def load():\n    return {GET}\ndef work():\n    load()\n"
+    result = convert_(tmp_path, source, settings + ('runner = "app.jobs:own"\n' if is_set else ""))
+    [entry] = result.entries
+    own = "`own.run(load, 1)`, with `own` of `app.jobs`" if is_set else "`runner.run(load, 1)`"
+    way = "`own.run`" if is_set else "`AsyncRunner.run` of `kwik.runner`"
+    fix = f"run the coroutine function with {way}, as in {own}, or keep a sync version of what it needs"
+    assert (entry.code, entry.fix) == ("CV022", fix)
+
+
+def test_another_decorator_of_that_name(tmp_path: Path) -> None:
+    """It may await the function: that is asked for as with any other decorator that is not known."""
+    result = convert_(tmp_path, f"@other.command()\nasync def count(kind: str):\n    await {GET}\n")
+    [entry] = result.entries
+    assert (entry.code, findings.UNDER_DECORATOR in entry.message, result.result.sources) == ("CV011", True, {})
 
 
 # -- what runs in an event loop of its own ---------------------------------------------------------------------
@@ -158,10 +200,13 @@ STARTS = [
     f"{RUNNER}{BLOCK}runner.script(work)\n",
     f"{RUNNER}{BLOCK}runner.run(work)\n",
     f"{RUNNER}cli = typer.Typer()\n@cli.command()\ndef start():\n    runner.run(work)\n",
+    f"{RUNNER}def begin():\n    runner.run(work)\n{BLOCK}typer.run(begin)\n",
     # Before the first conversion.
     f"async def main():\n    await work()\n{BLOCK}main()\n",
     "async def start():\n    await work()\n",
     "@click.command()\nasync def begin():\n    await work()\n",
+    f"async def begin():\n    await work()\n{BLOCK}typer.run(begin)\n",
+    f"async def begin():\n    await work()\ndef main():\n    typer.run(begin)\n{BLOCK}main()\n",
 ]
 
 

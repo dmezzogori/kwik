@@ -53,6 +53,9 @@ GIVEN_TO = {
 }
 """What a function is that one of these is given, or is written on."""
 
+DEFAULT = "default"
+"""The argument that those who call the functions they are given keep, or give back, without calling it."""
+
 AWAITABLE_METHODS = frozenset({"__call__", "__aenter__", "__aexit__", "__anext__"})
 """The special methods that may be coroutines."""
 
@@ -135,7 +138,11 @@ def consumer_of(reference: ValueReference, symbols: SymbolIndex) -> str | None:
         return GIVEN_TO[name]
     if name == names.BRIDGE_CALL:
         return BRIDGED if argument(call, 1) in {reference.node, reference.call} - {None} else None
-    if name in names.EVENT_QUERIES:
+    is_default = any(
+        arg.value in {reference.node, reference.call} and arg.keyword is not None and arg.keyword.value == DEFAULT
+        for arg in call.args
+    )
+    if name in names.EVENT_QUERIES or is_default:
         return None
     method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
     if method == names.FINALIZER:

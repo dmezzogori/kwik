@@ -14,8 +14,8 @@ some of its callers give an async object, or give another one of its classes.
 
 - ``CV024``: async code makes a sync session by hand, and blocks the event loop with it, or raises on an async engine
   (``sync_sessions``). Each ``with``, or call without one, has an entry; a factory on an async engine has the one for
-  all sessions that it gives. Where both sides run the code, it is the ``CV020`` that the analysis has before the engine
-  is an async one. A call that may get this session or an async one has an entry of the analysis. Tests may block;
+  all sessions that it gives. Where both sides run the code, the analysis has a ``CV020``, also when the engine is an
+  async one already. A call that may get this session or an async one has an entry of the analysis. Tests may block;
 - ``CV025``: a call of a method that the async class lacks. ``query`` has a finding of its own;
 - ``CV032``: an async context manager that is neither entered where it is made nor, as far as ``flow`` shows, started
   later: a transaction is not begun then, and its methods raise. One that is started, or may be, has an entry too when
@@ -40,7 +40,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import CallableReader
-from kwik_migrate.convert.findings import OWN_SYNC, SHARED, _names
+from kwik_migrate.convert.findings import _names
 from kwik_migrate.convert.flow import END_OF_CONNECTIONS, PLAIN_ENTER, STARTS
 from kwik_migrate.convert.inference import argument, without_subscript
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, OWNERS, method_of
@@ -404,11 +404,7 @@ class SpecialRewrites(Hook):
             return
         self._reported.add(block)
         caller, shown = self._caller, self._shown(call)
-        labels = {self._facts.pinned.get(user) for user in made.users}
-        if made.has_async_engine and not labels.isdisjoint(self._facts.sync_roots):
-            # Before a conversion, the analysis says so of the engine.
-            self.context.report("CV020", block, f"`{caller}` uses `{shown}`: {SHARED}", OWN_SYNC)
-        elif made.is_factory:
+        if made.is_factory:
             message = (
                 f"`{caller}` makes a factory of sync sessions with `{shown}` on an async engine, and what it gives "
             )

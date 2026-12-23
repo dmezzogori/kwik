@@ -625,3 +625,38 @@ def test_the_sync_variant_of_a_function_that_is_async_already(tmp_path: Path) ->
     )
     a = source_analysis(tmp_path, source)
     assert [entry.message.split("`")[1] for entry in a.entries] == ["app.m.copied"]
+
+
+def test_the_sync_variant_around_a_function_that_stays_sync(tmp_path: Path) -> None:
+    """It runs for a function that awaits nothing, and is given the async session of its callers then."""
+    source = (
+        "import inspect\nfrom sqlalchemy.ext.asyncio import AsyncSession\ndef guard(function):\n"
+        "    if inspect.iscoroutinefunction(function):\n        async def async_wrapper(session: AsyncSession, n):\n"
+        "            return await function(session, n)\n        return async_wrapper\n"
+        "    def sync_wrapper(session: Session, n):\n        return function(session, n)\n    return sync_wrapper\n"
+        "@guard\ndef plain(session: Session, n):\n    session.add(n)\n"
+        "@guard\ndef load(session: Session, n):\n    return session.scalar(n)\n"
+    )
+    a = source_analysis(tmp_path / "a", f"{source}{ROUTE}load(session, 1)\n    plain(session, 2)\n")
+    wrapper = "app.m.guard.<locals>.sync_wrapper"
+    assert names(a) == {"load", "route"}
+    assert a.retyped_functions[wrapper] == ("session",)
+    # Nothing runs it when each function that it could be around becomes a coroutine.
+    a = source_analysis(tmp_path / "b", f"{source}{ROUTE}load(session, 1)\n")
+    assert wrapper not in a.retyped_functions
+
+
+def test_a_closure_that_a_method_calls_which_a_wrapper_converts(tmp_path: Path) -> None:
+    """The method is converted with one that has a session only in its wrapper, and its call leads there from async."""
+    source = (
+        "def saving(function):\n    def wrapper(self):\n        result = function(self)\n"
+        "        self.session.flush()\n        return result\n    return wrapper\n"
+        "def held(session: Session):\n    def read():\n        return session.scalar(1)\n    return read\n"
+        "class Base:\n    def __init__(self, session: Session):\n        self.session = session\n"
+        "    def go(self):\n        return held(self.session)()\n"
+        "class Left(Base):\n    @saving\n    def go(self):\n        return 1\n"
+        f"{ROUTE}Left(session).go()\n"
+    )
+    a = source_analysis(tmp_path, source, kept="from app.m import held\ndef main():\n    made(held(Session(eng)))\n")
+    assert names(a) >= {"Base.go", "Left.go", "route"}
+    assert a.split_needed == {"app.m.held": ("app.m.Base.go", "app.kept.main")}

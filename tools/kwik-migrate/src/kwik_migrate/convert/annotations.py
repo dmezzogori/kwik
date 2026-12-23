@@ -334,7 +334,11 @@ class Annotations:
             (one.site, one.cls, one.holder)
             for one in self._objects
             if any(symbols.is_subclass(one.cls, model) for model in names.MODELS)
-            and any(name in changed.get(cls, ()) for cls in symbols.order_behind(one.cls) for name in one.sync)
+            and any(
+                name in changed.get(cls, ()) or (one.is_of_test and symbols.origins.is_async_attribute(cls, name))
+                for cls in symbols.order_behind(one.cls)
+                for name in one.sync
+            )
         ]
 
     def divided(self) -> list[tuple[str, str, str, str]]:

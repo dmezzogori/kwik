@@ -530,8 +530,12 @@ SENDS = (
 
 
 def _said(entries: Iterable[Entry]) -> list[tuple[str, str]]:
-    """Return the code and the text of the entries, without the numbers of lines, which the first conversion moves."""
-    return [(entry.code, re.sub(r"\d+", "", entry.message)) for entry in entries]
+    """
+    Return the code and the text of the entries, without what differs once a first conversion was made.
+
+    That moves the lines, and what becomes a coroutine is one by then.
+    """
+    return [(entry.code, re.sub(r"\d+", "", entry.message).replace("becomes a", "is a")) for entry in entries]
 
 
 @pytest.mark.parametrize("root", ["add(session)\n    send(1)", "get(session)"])
@@ -725,6 +729,41 @@ def test_a_coroutine_function_that_an_earlier_run_made(tmp_path: Path, name: str
     assert "async def " in first.files[TASKS]
     second = convert_files(tmp_path / "twice", files | first.files | {JOBS: SUPPORT[JOBS]})
     assert _said(entry for entry in second.entries if entry.code != "CV021") == _said([once])
+
+
+BOX = (
+    "class Box:\n    def __init__(self, function, session):\n        self.function, self.session = function, session\n"
+    "    def go(self):\n        self.function(self.session, 1)\n"
+)
+
+
+NAMING = {
+    "nothing else": ("add(session)", ""),
+    "a call and a name": ("add(session)", "    log(add)\n"),
+    "a call and a dependency": ("add(session)", "@router.get('/2')\ndef other(n=Depends(add)):\n    ...\n"),
+    "a dependency": ("...", "@router.get('/2')\ndef other(n=Depends(add)):\n    ...\n"),
+}
+"""What else the application does with the function: in a route, and after it."""
+
+
+@pytest.mark.parametrize("name", NAMING)
+def test_a_function_that_a_task_gives_away_with_its_session(tmp_path: Path, name: str) -> None:
+    """
+    Nothing shows what the object does with both, so the task is left, in each run, whoever else names the function.
+
+    Its other entries only ask to look at it, and are not there again once it is a coroutine function.
+    """
+    called, after = NAMING[name]
+    imports = "import add\nfrom fastapi import Depends\nfrom vendor import log\n"
+    files = SUPPORT | {
+        "src/app/books.py": BOOKS,
+        "src/app/api.py": ROUTE.replace("import add\n", imports).replace("add(session)", called) + after,
+        TASKS: f"{HEADER}from app.books import add\n{BOX}{OWN}        Box(add, db).go()\n",
+    }
+    first = convert_files(tmp_path / "first", files)
+    assert "async def add(" in first.files["src/app/books.py"]
+    assert [entry.code for entry in first.entries if entry.path.name == "tasks.py"] == ["CV042"]
+    assert convert_files(tmp_path / "again", files | first.files).codes == ["CV042"]
 
 
 ASKING = {

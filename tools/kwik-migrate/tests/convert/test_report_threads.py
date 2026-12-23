@@ -19,6 +19,7 @@ LOCK = "LOCK = threading.Lock()\n"
 LOCAL = "CURRENT = threading.local()  # CV074\n"
 ROUTE = "@router.get('/')\ndef route(session: Session, name: str):\n    "
 LATER = "async def later(session: AsyncSession, xs):\n    "
+PAIR = "LOCK.acquire()\n    LOCK.release()\n"
 MARKED = re.compile(r"# (CV\d{3})$", re.MULTILINE)
 
 
@@ -47,12 +48,16 @@ def check(tmp_path: Path, source: str, **files: str) -> list[Entry]:
 
 @pytest.mark.parametrize("kind", ["Lock", "RLock", "Semaphore", "BoundedSemaphore", "Condition"])
 def test_a_lock_around_an_await(tmp_path: Path, kind: str) -> None:
-    """The next request that takes it stops the event loop, which then never gets back to what holds it."""
+    """The next request that takes it stops the event loop for good, or goes on as if there were none."""
     [entry] = check(
         tmp_path, f"GUARD = threading.{kind}()\n{ROUTE}with GUARD:  # CV073\n        return session.scalar(1)\n"
     )
     assert f"holds `GUARD`, a `threading.{kind}`, around the `await` in line 17" in entry.message
     assert entry.severity == "edit"
+    # A thread takes these twice, and all requests have the same one.
+    is_shared = kind in {"RLock", "Condition"}
+    assert ("the next one takes it as well, and it keeps none of them apart" in entry.message) == is_shared
+    assert ("stops the event loop" in entry.message) != is_shared
 
 
 @pytest.mark.parametrize(
@@ -136,7 +141,11 @@ def test_locks_around_what_awaits(tmp_path: Path, source: str) -> None:
         f"import multiprocessing\nLOCK = multiprocessing.Lock()\n{LATER}with LOCK:\n        await session.commit()\n",
         # Python does not run what is quoted.
         f"{LOCK}{ROUTE}x: 'LOCK.acquire()' = name\n    session.commit()\n    LOCK.release()\n",
-        # A generator that stays sync holds it while nothing awaits.
+        # A generator that stays sync holds it while nothing awaits, or not around its ``yield``.
+        (
+            f"{LOCK}@contextmanager\ndef held():\n    with LOCK:\n        print(1)\n    yield\n"
+            f"{ROUTE}with held():\n        session.commit()\n"
+        ),
         f"{LOCK}@contextmanager\ndef held():\n    with LOCK:\n        yield\n{ROUTE}with held():\n        print(1)\n",
     ],
 )
@@ -177,6 +186,19 @@ def test_a_lock_of_another_module(tmp_path: Path) -> None:
         f"{LOCK}{ROUTE}if LOCK.acquire(False):\n        session.commit()\n        LOCK.release()\n",
         f"{LOCK}{ROUTE}session.commit()\n    LOCK.acquire()\n    LOCK.release()\n    session.commit()\n",
         f"LOCK = asyncio.Lock()\n{LATER}await LOCK.acquire()\n    await session.commit()\n    LOCK.release()\n",
+        # Two pairs, of which one may have a way out before something awaits.
+        (f"{LOCK}{ROUTE}{PAIR}    LOCK.acquire()  # CV073\n    session.commit()\n    LOCK.release()\n    {PAIR}"),
+        f"{LOCK}{ROUTE}{PAIR}    session.commit()\n    {PAIR}",
+        f"{LOCK}{ROUTE}{PAIR}    session.commit()\n    if LOCK.acquire(blocking=False):\n        LOCK.release()\n",
+        (
+            f"{LOCK}{ROUTE}LOCK.acquire()  # CV073\n    if name:\n        LOCK.release()\n        return\n"
+            f"    session.commit()\n    LOCK.release()\n    {PAIR}"
+        ),
+        # One that its thread takes twice.
+        (
+            f"LOCK = threading.RLock()\n{ROUTE}LOCK.acquire()  # CV073\n    session.commit()\n    LOCK.acquire()\n"
+            "    LOCK.release()\n    LOCK.release()\n"
+        ),
     ],
 )
 def test_locks_that_are_acquired(tmp_path: Path, source: str) -> None:
@@ -191,8 +213,105 @@ def test_a_context_manager_that_holds_a_lock(tmp_path: Path) -> None:
         f"{ROUTE}with held():\n        session.commit()\n"
     )
     [entry] = check(tmp_path, source)
-    assert "around its `yield`, and `app.m.route` awaits in the block, in line 21" in entry.message
+    assert "around the block of `app.m.route`, which awaits in line 21" in entry.message
     assert "make `app.m.held` an `@asynccontextmanager`" in (entry.fix or "")
+
+
+HOLDS = (
+    "@contextmanager\ndef held():\n    if not LOCK.acquire(timeout=5):{}\n        raise TimeoutError\n"
+    "    try:\n        {}\n    finally:\n        LOCK.release()\n    {}\n"
+)
+
+
+def test_a_context_manager_that_acquires_a_lock(tmp_path: Path) -> None:
+    """It is written like this for the limit, and holds the lock around the block all the same."""
+    source = f"{LOCK}{HOLDS.format('  # CV073', 'yield', 'print(1)')}{ROUTE}with held():\n        session.commit()\n"
+    [entry] = check(tmp_path, source)
+    assert (
+        "holds `LOCK`, a `threading.Lock`, around the block of `app.m.route`, which awaits in line 26" in entry.message
+    )
+    assert "`await asyncio.wait_for(LOCK.acquire(), 5)`" in (entry.fix or "")
+    assert (entry.fix or "").endswith("make `app.m.held` an `@asynccontextmanager`")
+
+
+@pytest.mark.parametrize(
+    ("inside", "after", "block"), [("print(1)", "yield", "session.commit()"), ("yield", "print(1)", "print(1)")]
+)
+def test_a_context_manager_that_acquires_a_lock_and_is_right(
+    tmp_path: Path, inside: str, after: str, block: str
+) -> None:
+    """It gives the lock back before it yields, or nothing awaits in the block."""
+    source = f"{LOCK}{HOLDS.format('', inside, after)}{ROUTE}with held():\n        {block}\n    session.commit()\n"
+    check(tmp_path, source)
+
+
+GUARD = (
+    "class Guard:\n    def __init__(self):\n        self.lock = threading.Lock()\n    def __enter__(self):\n"
+    "        self.lock.acquire(){}\n    def __exit__(self, *_):\n        self.lock.release()\n"
+)
+RELEASED = GUARD.format("\n        self.lock.release()").rpartition("self.lock")[0] + "pass\n"
+
+
+def test_an_object_that_holds_a_lock(tmp_path: Path) -> None:
+    """It takes the lock when ``with`` enters it, and the block is that of other code."""
+    source = GUARD.format("  # CV073")
+    route = f"{ROUTE}with GUARD:\n        session.commit()\n"
+    [entry] = check(tmp_path / "first", f"{source}GUARD = Guard()\n{route}")
+    assert "`app.m.Guard.__enter__` holds `self.lock`, a `threading.Lock`, around the block of `app.m.route`, " in (
+        entry.message
+    )
+    assert "write `__aenter__` and `__aexit__` in the place of `app.m.Guard.__enter__` and `__exit__`" in (
+        entry.fix or ""
+    )
+    check(tmp_path / "again", f"{source}class Own(Guard): ...\n{route.replace('GUARD', 'Own()')}")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Nothing awaits in the block, or the lock is released before it.
+        f"{GUARD.format('')}{ROUTE}with Guard():\n        print(name)\n    session.commit()\n",
+        f"{RELEASED}{ROUTE}with Guard():\n        session.commit()\n",
+    ],
+)
+def test_objects_that_hold_no_lock_while_something_awaits(tmp_path: Path, source: str) -> None:
+    """The next request finds the lock free."""
+    check(tmp_path, source)
+
+
+@pytest.mark.parametrize("holder", ["request.app.state", "router.state"])
+def test_a_lock_in_the_state_of_the_application(tmp_path: Path, holder: str) -> None:
+    """Nothing shows what the object is, and the name of what is in its state does."""
+    route = f"{ROUTE.replace('name: str', 'request')}with {holder}.lock:  # CV073\n        session.commit()\n"
+    [entry] = check(tmp_path / "first", route, main="app = made()\napp.state.lock = threading.Lock()\n")
+    assert "in line 14 of `app.main`" in (entry.fix or "")
+    route = route.replace("  # CV073", "")
+    check(tmp_path / "name", route, main="app = made()\napp.state.block = threading.Lock()\n")
+    check(
+        tmp_path / "object", route.replace("state", "other"), main="app = made()\napp.other.lock = threading.Lock()\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "main"),
+    [
+        ("lock = request.app.state.lock\n    with lock:  # CV073\n        ", "app.state.lock = threading.Lock()"),
+        ("with request.app.state.locks['a']:  # CV073\n        ", "app.state.locks = defaultdict(threading.Lock)"),
+        ("with request.app.state.locks['a']:  # CV073\n        ", "app.state.locks['a'] = threading.Lock()"),
+        (
+            "with request.app.state.locks.setdefault('a', threading.Lock()):  # CV073\n        ",
+            "app.state.locks = {}",
+        ),
+        # The locks of ``asyncio`` in the state of a request.
+        ("async with request.state.lock:\n        ", "app.state.lock = threading.Lock()"),
+        ("await request.state.lock.acquire()\n    ", "app.state.lock = threading.Lock()"),
+    ],
+)
+def test_ways_to_a_lock_in_the_state(tmp_path: Path, body: str, main: str) -> None:
+    """A variable has it, or it is one of several; and what is awaited is none of ``threading``."""
+    release = "await session.commit()\n    request.state.lock.release()\n"
+    route = f"async def route(session: AsyncSession, request):\n    {body}{release}"
+    check(tmp_path, route, main=f"app = made()\n{main}\n")
 
 
 def test_a_context_manager_with_a_lock_that_a_script_uses_too(tmp_path: Path) -> None:
@@ -207,6 +326,15 @@ def test_a_context_manager_with_a_lock_that_a_script_uses_too(tmp_path: Path) ->
 
 BUMP = "def bump():\n    with LOCK:\n        print(1)\n"
 HELD = f"{ROUTE}with LOCK:  # CV073\n        session.commit()\n"
+BESIDE = (
+    "make an `asyncio.{}` beside it, once; hold that around the whole block, with `async with`, wherever a coroutine "
+    "takes this one, and this one inside it only around code that awaits nothing: {} it outside the event loop, where "
+    "an `asyncio.{}` does not work"
+)
+TOGETHER = (
+    "; what this one guards can change between two such blocks, so do in one what belongs together, as to read a list "
+    "and to clear it"
+)
 
 
 @pytest.mark.parametrize(
@@ -219,11 +347,24 @@ HELD = f"{ROUTE}with LOCK:  # CV073\n        session.commit()\n"
         # An ``asyncio.Lock`` is only for coroutines.
         (LOCK, f"{BUMP}{LATER}bump()\n", "make `app.m.bump` `async def`, and await what calls it"),
         (LOCK, f"@router.get('/n')\n{BUMP}", "make `app.m.bump` `async def`, and await what calls it"),
-        (LOCK, f"{BUMP}threading.Thread(target=bump).start()\n", "hold the lock around the rest alone: `app.m.bump`"),
+        (LOCK, f"{BUMP}threading.Thread(target=bump).start()\n", BESIDE.format("Lock", "`app.m.bump` takes", "Lock")),
+        (LOCK, f"{BUMP}{LATER}await asyncio.to_thread(bump)\n", BESIDE.format("Lock", "`app.m.bump` takes", "Lock")),
         (
             LOCK,
-            f"{BUMP}{LATER}await asyncio.to_thread(bump)\n",
-            "take what is awaited out of the block, and hold the lock around the rest alone: `app.m.bump` takes it",
+            f"{BUMP}{BUMP.replace('bump', 'again')}threading.Thread(target=bump).start()\npool.submit(again)\n",
+            BESIDE.format("Lock", "`app.m.bump` and `app.m.again` take", "Lock"),
+        ),
+        (
+            "LOCK = threading.Semaphore(2)\n",
+            f"{BUMP}threading.Thread(target=bump).start()\n",
+            BESIDE.format("Semaphore", "`app.m.bump` takes", "Semaphore"),
+        ),
+        (
+            "LOCK = threading.RLock()\n",
+            f"{BUMP}threading.Thread(target=bump).start()\n",
+            BESIDE.format("Lock", "`app.m.bump` takes", "Lock")
+            + "; code that holds it cannot take it again"
+            + TOGETHER,
         ),
     ],
 )
@@ -233,6 +374,73 @@ def test_what_to_do_about_a_lock(tmp_path: Path, before: str, after: str, fix: s
     entries = [entry for entry in entries_of(tmp_path, source) if entry.code == "CV073"]
     assert [("CV073", entry.line) for entry in entries] == marked(source)
     assert fix in (entries[0].fix or "")
+
+
+def test_a_lock_that_a_route_of_its_own_takes(tmp_path: Path) -> None:
+    """A route that awaits nothing stays in a thread, and so does the method that it calls."""
+    source = (
+        "class Numbers:\n    def __init__(self):\n        self._lock = threading.Lock()\n"
+        "    def next(self, session: Session):\n        with self._lock:  # CV073\n            session.commit()\n"
+        "    def peek(self):\n        with self._lock:\n            return 1\n"
+        f"NUMBERS = Numbers()\n{ROUTE}NUMBERS.next(session)\n"
+        "@router.get('/n')\ndef peek():\n    return NUMBERS.peek()\n"
+    )
+    settings = {"pyproject.toml": "", "src/app/m.py": IMPORTS + source}
+    [entry] = convert_files(tmp_path, settings).entries
+    assert ("CV073", entry.line) == marked(source)[0]
+    assert entry.fix == BESIDE.format("Lock", "`app.m.Numbers.peek` takes", "Lock") + TOGETHER
+
+
+TAKES = {
+    "a function": "def add():\n    with LOCK:\n        print(1)\n",
+    "a context manager": (
+        "@contextmanager\ndef held():\n    with LOCK:\n        yield\ndef add():\n    with held():\n        print(1)\n"
+    ),
+    "an object": (
+        "class Guard:\n    def __enter__(self):\n        LOCK.acquire()\n    def __exit__(self, *_):\n"
+        "        LOCK.release()\ndef add():\n    with Guard():\n        print(1)\n"
+    ),
+}
+
+
+@pytest.mark.parametrize(("way", "name"), [*zip(TAKES, ["add", "held", "Guard.__enter__"], strict=True)])
+@pytest.mark.parametrize("start", ["threading.Thread(target=work).start()", "pool.submit(work)"])
+def test_a_lock_of_what_a_thread_and_a_coroutine_call(tmp_path: Path, way: str, name: str, start: str) -> None:
+    """The thread calls what takes the lock and cannot await it, whatever else calls it."""
+    source = f"{LOCK}{HELD}{TAKES[way]}def work():\n    add()\n{start}\n{LATER}add()\n"
+    [entry] = [one for one in entries_of(tmp_path, source) if one.code == "CV073"]
+    assert entry.fix == BESIDE.format("Lock", f"`app.m.{name}` takes", "Lock") + TOGETHER
+
+
+def test_a_lock_of_a_thread_that_the_conversion_replaces(tmp_path: Path) -> None:
+    """A coroutine takes the place of the thread, and what it calls runs in the event loop."""
+    load = "def load(session: Session):\n    session.commit()\n    bump()\n"
+    source = f"{LOCK}{HELD}{BUMP}{load}{LATER}await asyncio.to_thread(load, session)\n"
+    [entry] = [one for one in entries_of(tmp_path, source) if one.code == "CV073"]
+    assert "make `app.m.bump` `async def`" in (entry.fix or "")
+
+
+WAIT_FOR = (
+    ", or here with `await asyncio.wait_for(LOCK.acquire(), {})`, which raises `TimeoutError` where this gives `False`"
+)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "how"),
+    [
+        ("", ", or with `await LOCK.acquire()`"),
+        ("timeout=-1", ", or with `await LOCK.acquire()`"),
+        ("timeout=None", ", or with `await LOCK.acquire()`"),
+        ("timeout=5", WAIT_FOR.format("5")),
+        ("True, 0.5", WAIT_FOR.format("0.5")),
+        ("timeout=len(name)", WAIT_FOR.format("len(name)")),
+    ],
+)
+def test_how_to_acquire_a_lock(tmp_path: Path, arguments: str, how: str) -> None:
+    """The one of ``asyncio`` takes no time to wait for it."""
+    source = f"{LOCK}{ROUTE}if LOCK.acquire({arguments}):  # CV073\n        session.commit()\n        LOCK.release()\n"
+    [entry] = check(tmp_path, source)
+    assert (entry.fix or "").endswith(f"take it with `async with` wherever it is used{how}")
 
 
 # -- values per thread -----------------------------------------------------------------------------------------
@@ -320,3 +528,4 @@ def test_a_value_per_thread_of_another_module(tmp_path: Path) -> None:
     assert (entry.code, entry.severity, entry.path.name, entry.line) == ("CV074", "edit", "state.py", 13)
     assert "`app.m.later` and `app.m.read` use it in the event loop" in entry.message
     assert 'current_user_id = ContextVar("current_user_id", default=None)' in (entry.fix or "")
+    assert (entry.fix or "").endswith("; for what requests may share, such as a client, a plain variable is enough")

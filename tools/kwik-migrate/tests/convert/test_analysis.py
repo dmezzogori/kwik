@@ -317,7 +317,8 @@ ADD = "async def add(session: Session, x=0):\n    session.add(x)\n"
         ("asyncio.wait(many())", ["many()"], []),
         ("jobs = many()\n    asyncio.wait(jobs)", ["many()"], []),
         ("asyncio.create_task(all_of(many()))", ["many()"], []),
-        ("rows(session)", [], [("rows(session)", "CV022")]),
+        # An async generator that was one before is right wherever it is not read as a sync one.
+        ("made(rows(session))", [], []),
     ],
 )
 def test_a_call_of_what_is_async_already(

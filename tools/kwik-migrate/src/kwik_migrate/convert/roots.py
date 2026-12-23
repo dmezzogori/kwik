@@ -193,12 +193,13 @@ def find_roots(symbols: SymbolIndex, config: Config, manifest: Manifest) -> Root
     """Return the roots of the project ``symbols`` describes."""
     graph = CallGraph.build(symbols)
     bases = _Bases(symbols, manifest)
-    found = _Registrations(symbols, graph, bases)
+    found = _Registrations(symbols, graph, bases, config)
     for info in symbols.function_of.values():
         if config.matches_async_root(info.name):
             found.add(info.name, CONFIGURED)
         if info.pytest_role is not None and not _is_run_by_unittest(info, bases):
-            _add_test(info, found, is_inside=info.module in symbols.test_modules)
+            is_inside = info.module in symbols.test_modules or config.matches_async_root(info.name)
+            _add_test(info, found, is_inside=is_inside)
         if info.is_async:
             found.add(info.name, ALREADY_ASYNC)
     found.unfollowed.update(_tests_with_an_unknown_base(symbols, found, bases))
@@ -415,11 +416,13 @@ def has_foreign_base(cls: str, symbols: SymbolIndex) -> bool:
 class _Registrations:
     """The functions that the code of a project registers somewhere."""
 
-    def __init__(self, symbols: SymbolIndex, graph: CallGraph, bases: _Bases) -> None:
+    def __init__(self, symbols: SymbolIndex, graph: CallGraph, bases: _Bases, config: Config) -> None:
         self.reasons: dict[str, set[str]] = {}
         self.unfollowed: set[Unfollowed] = set()
         self._symbols = symbols
         self._bases = bases
+        self._config = config
+        self._decorated = {site.node: info.name for site, info in graph.code.decorators}
         self._annotations = graph.code.annotations
         self._code = graph.code
         self._reader = CallableReader(symbols, graph.code, graph.callers)
@@ -450,9 +453,20 @@ class _Registrations:
         given = [arg.value for arg in site.node.args] if isinstance(site.node, libcst.Call) else []
         if problem != LAMBDA and any(self._hidden.is_behind(node, site.scope) for node in (site.node, *given)):
             return
+        if problem == UNKNOWN_RECEIVER and self._is_told(site):
+            return
         function = None if site.owner is None or site.owner.name in self._symbols.classes else site.owner.name
         span = self._symbols.span_of(site.module, site.anchor)
         self.unfollowed.add(Unfollowed(kind, problem, site.module, function, span))
+
+    def _is_told(self, site: Site[libcst.CSTNode]) -> bool:
+        """Tell whether the ``async_roots`` setting names each function that a decorator or a call registers."""
+        if site.node in self._decorated:
+            return self._config.matches_async_root(self._decorated[site.node])
+        args = site.node.args if isinstance(site.node, libcst.Call) else ()
+        things = [thing for arg in args for thing in self._reader.read(arg.value, site.scope)]
+        given = [thing.name for thing in things if thing.kind == "function"]
+        return bool(given) and all(map(self._config.matches_async_root, given))
 
     # -- what is registered ------------------------------------------------------------------------------------
 

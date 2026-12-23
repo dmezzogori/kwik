@@ -268,6 +268,182 @@ def test_a_variable_with_something_else(tmp_path: Path, source: str) -> None:
     assert body(convert_(tmp_path, "session", source)) == source
 
 
+WAYS = {
+    "a helper": "def make():\n    return scope()\ndef f():\n    with make() as s:\n        s.commit()\n",
+    "a helper with an annotation": (
+        "from contextlib import AbstractAsyncContextManager\n"
+        "def make() -> AbstractAsyncContextManager[AsyncSession]:\n    return scope()\n"
+        "def f():\n    with make() as s:\n        s.commit()\n"
+    ),
+    "an attribute": (
+        "class A:\n    def __init__(self):\n        self.scope = scope()\n"
+        "    def f(self):\n        with self.scope as s:\n            s.commit()\n"
+    ),
+    "an attribute with the function": (
+        "class A:\n    def __init__(self, make):\n        self.make = make\n"
+        "    def f(self):\n        with self.make() as s:\n            s.commit()\nA(scope)\n"
+    ),
+    "a parameter": "def f(make):\n    with make() as s:\n        s.commit()\nf(scope)\n",
+    "a table": "SCOPES = {'a': scope}\ndef f(x):\n    with SCOPES[x]() as s:\n        s.commit()\n",
+    "a partial": (
+        "from functools import partial\nOWN = partial(scope)\ndef f():\n    with OWN() as s:\n        s.commit()\n"
+    ),
+    "a conditional": (
+        "from contextlib import nullcontext\n"
+        "def f(x):\n    with nullcontext(x) if x else scope() as s:\n        s.commit()\n"
+    ),
+    "a variable with one of two": (
+        "def f(x):\n    held = scope() if x else made()\n    with held as s:\n        s.commit()\n"
+    ),
+    "a dependency": (
+        "from fastapi import APIRouter, Depends\nrouter = APIRouter()\ndef make():\n    return scope\n"
+        "@router.get('/')\ndef f(held=Depends(make)):\n    with held() as s:\n        s.commit()\n"
+    ),
+    "an object": (
+        "class Unit:\n    async def __aenter__(self): ...\n    async def __aexit__(self, *_): ...\n"
+        "def make():\n    return Unit()\ndef f():\n    with make() as s:\n        print(s)\n"
+    ),
+    "a function of a class": (
+        "class A:\n    @asynccontextmanager\n    async def open(self):\n        yield 1\n"
+        "    def make(self):\n        return self.open()\n"
+        "    def f(self):\n        with self.make() as s:\n            s.commit()\n"
+    ),
+}
+"""Ways from an ``@asynccontextmanager`` to a ``with`` that do not prove what is entered."""
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_a_context_manager_that_comes_another_way(tmp_path: Path, way: str) -> None:
+    """The ``with`` stays, and has one entry that names the function; written as it says, it has none."""
+    source, holder = WAYS[way], "app.m.A.f" if "class A:" in WAYS[way] else "app.m.f"
+    result = convert_(tmp_path / "first", "session", source)
+    [entry] = [entry for entry in result.entries if entry.code == "CV022"]
+    manager = {"an object": "app.m.Unit.__aenter__", "a function of a class": "app.m.A.open"}.get(way, "app.db.scope")
+    assert (entry.code, entry.severity, entry.fix) == (
+        "CV022",
+        "edit",
+        "write `async with`, in an `async def` function, and await what calls that",
+    )
+    assert f"`{holder}` has a plain `with` for what `{manager}` gives, which only `async with` can" in entry.message
+    [entered] = [line for line in body(result).splitlines() if line.strip().startswith("with ")]
+    assert result.files["src/app/m.py"].splitlines()[entry.line - 1] == entered
+    corrected = source.replace("    with ", "    async with ").replace("def f(", "async def f(")
+    again = convert_(tmp_path / "again", "session", corrected)
+    assert not any("plain `with`" in one.message for one in again.entries)
+
+
+PLACES = {
+    "a context manager": (
+        "@contextmanager\ndef f():\n    with make() as s:\n        yield s\n",
+        "make it an `@asynccontextmanager`, which `async with` enters",
+    ),
+    "an init": (
+        "class A:\n    def __init__(self):\n        with make() as s:\n            self.x = s\n",
+        "await it before, and give the object what it needs",
+    ),
+    "a thread": (
+        "import threading\ndef f():\n    with make() as s:\n        print(s)\nthreading.Thread(target=f).start()\n",
+        "make `f` an `async def` with an async session, and await it in the place of the thread",
+    ),
+    "what a thread calls": (
+        (
+            "import threading\ndef f():\n    with make() as s:\n        print(s)\n"
+            "def work():\n    f()\nthreading.Thread(target=work).start()\n"
+        ),
+        "make `f` an `async def` with an async session, and await it in the place of the thread",
+    ),
+}
+
+
+@pytest.mark.parametrize("place", PLACES)
+def test_a_context_manager_that_comes_another_way_where_nothing_can_await(tmp_path: Path, place: str) -> None:
+    """The function around the ``with`` is no coroutine with ``async def`` alone."""
+    source, fix = PLACES[place]
+    result = convert_(tmp_path, "bare", f"def make():\n    return scope()\n{source}")
+    assert [(entry.code, entry.fix) for entry in result.entries] == [("CV022", fix)]
+
+
+def test_a_context_manager_around_another_one(tmp_path: Path) -> None:
+    """The advice, carried out as it is written, leaves nothing to say, and the rest to the conversion."""
+    source = PLACES["a context manager"][0].replace("@contextmanager\ndef", "@asynccontextmanager\nasync def")
+    source = f"def make():\n    return scope()\n{source.replace('    with', '    async with')}"
+    result = convert_(tmp_path, "bare", f"{source}def g():\n    with f() as s:\n        print(s)\n")
+    assert result.codes == []
+    assert "async def g():\n    async with f() as s:\n" in body(result)
+
+
+OWN = "@contextmanager\ndef own():\n    yield 1\n"
+UNIT_OF_BOTH = "class Unit:\n    def __enter__(self): ...\n    def __exit__(self, *_): ...\n"
+BOTH = {
+    "a helper": (
+        f"{OWN}def make(x):\n    return own() if x else scope()\ndef f(x):\n    with make(x) as s:\n        print(s)\n"
+    ),
+    "an attribute": (
+        f"{OWN}class A:\n    def __init__(self, make):\n        self.make = make\n    def f(self):\n"
+        "        with self.make() as s:\n            print(s)\nA(own)\nA(scope)\n"
+    ),
+    "a variable": (
+        f"{OWN}def f():\n    held = own()\n    with held as s:\n        print(s)\n    held = scope()\n    print(held)\n"
+    ),
+    "a table": f"{OWN}TABLE = [own, scope]\ndef f(x):\n    with TABLE[x]() as s:\n        print(s)\n",
+    "an object": (
+        f"{UNIT_OF_BOTH}def make(x):\n    return Unit() if x else scope()\n"
+        "def f(x):\n    with make(x) as s:\n        print(s)\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("way", BOTH)
+def test_a_with_that_gets_either_kind(tmp_path: Path, way: str) -> None:
+    """It may be right as it is, so there is something to look at and not to change."""
+    [entry] = convert_(tmp_path, "bare", BOTH[way]).entries
+    sync = "app.m.Unit.__enter__" if way == "an object" else "app.m.own"
+    assert (entry.code, entry.severity) == ("CV022", "review")
+    assert "may get what `app.db.scope` gives, which only `async with` can enter" in entry.message
+    assert entry.message.endswith(f", or what `{sync}` gives")
+    assert (entry.fix or "").startswith("if it gets the first, write `async with`")
+
+
+def test_a_context_manager_that_comes_another_way_to_a_coroutine(tmp_path: Path) -> None:
+    """There is only the ``with`` to write in another way."""
+    source = WAYS["a table"].replace("def f(", "async def f(")
+    [entry] = [one for one in convert_(tmp_path, "bare", source).entries if one.code == "CV022"]
+    assert entry.fix == "write `async with`"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # What ``with`` can enter, and what is not known.
+        (
+            "@contextmanager\ndef own():\n    yield 1\ndef make():\n    return own()\n"
+            "def f():\n    with make():\n        print(1)\n"
+        ),
+        "def make():\n    return made(scope)\ndef f():\n    with make():\n        print(1)\n",
+        (
+            "if made():\n    @contextmanager\n    def own():\n        yield 1\n"
+            "else:\n    @asynccontextmanager\n    async def own():\n        yield 1\n"
+            "def make():\n    return own()\ndef f():\n    with make():\n        print(1)\n"
+        ),
+        "def f():\n    with made(scope()):\n        print(1)\n",
+        "def make():\n    return scope()\nasync def f():\n    async with make():\n        print(1)\n",
+    ],
+)
+def test_ways_from_something_else(tmp_path: Path, source: str) -> None:
+    """There is nothing to say of the ``with``."""
+    assert "CV022" not in convert_(tmp_path, "session", source).codes
+
+
+def test_a_with_in_a_task_that_is_left(tmp_path: Path) -> None:
+    """The task has its entry, which comes first."""
+    source = (
+        "import celery\ndef make():\n    return scope()\n@celery.shared_task(bind=True)\ndef task(self):\n"
+        "    with make() as s:\n        s.commit()\n"
+        f"    {GET}\n"
+    )
+    assert "CV022" not in convert_(tmp_path, "session", source).codes
+
+
 @pytest.mark.parametrize(
     ("source", "code"),
     [

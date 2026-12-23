@@ -19,7 +19,7 @@ from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.tables import Tables, parameter_of
-from kwik_migrate.convert.wrappers import calls_function, calls_of, without_await
+from kwik_migrate.convert.wrappers import calls_function, calls_of, doings, run_in, without_await
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -51,7 +51,7 @@ class Given:
     handling: Handling
 
 
-KeptHandling = Literal["awaited", "called", "threaded", "given", "unknown", "alone"]
+KeptHandling = Literal["awaited", "called", "threaded", "given", "passed", "unknown", "alone"]
 
 
 @dataclass(frozen=True)
@@ -61,7 +61,8 @@ class Kept:
 
     ``awaited``: each call of it from there is awaited, or its function asks whether it has a coroutine function.
     ``called``: that at ``node`` is not, or what gets it there calls it. ``threaded``: a thread gets it at ``node``.
-    ``given``: the calls are awaited, and it also goes to code that is not in sight at ``node``. ``unknown``: ``node``
+    ``given``: the calls are awaited, and it also goes to code that is not in sight at ``node``. ``passed``: what the
+    call at ``node`` gives goes to such code, which ``coroutines`` tells, and not this module. ``unknown``: ``node``
     uses the ``attribute`` of an object of which nothing says what it is, and that may be the function. ``alone``: no
     call of it is in sight.
 
@@ -170,10 +171,33 @@ class References:
 
         Of a method and those that take its place, it is the one that leaves the most to do.
         """
+        node, call = self._passing(reference)
+        return None if call is None else self._given(call, node, self._scope(reference))
+
+    def _passing(self, reference: ValueReference) -> tuple[libcst.BaseExpression, libcst.Call | None]:
+        """Return the call that gets a function, with the argument that is the function or its ``partial``."""
         scope, node, call = self._scope(reference), reference.node, reference.call
         while call is not None and self._symbols.resolve(call.func, scope) == names.PARTIAL:
             node, call = call, self._graph.code.receivers.get(call)
-        return None if call is None else self._given(call, node, scope)
+        return node, call
+
+    def given_back_by(self, reference: ValueReference) -> libcst.Call | None:
+        """
+        Return the call that gives back what a call of a function gives, as ``retry(load, 1)`` may.
+
+        None when a function of the project that gets it is a coroutine itself, or does something around the call.
+        """
+        node, call = self._passing(reference)
+        return call if call is not None and self._gives_back(call, node, self._scope(reference)) else None
+
+    def _gives_back(self, call: libcst.Call, node: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell the same of a call of a function of the project and the argument that is the function."""
+        for receiver in self._receivers(call.func, scope):
+            name = parameter_of(receiver, call, node, is_bound=self._is_bound(receiver, call.func, scope))
+            is_around = name is None or (calls_of(receiver, name) and doings(receiver, name))
+            if receiver.node.asynchronous is not None or is_around:
+                return False
+        return True
 
     def receiving(self, reference: ValueReference) -> Iterator[tuple[RawFunction, str]]:
         """Yield the functions of the project that are given one, each with the parameter that it is certain to be."""
@@ -271,23 +295,52 @@ class References:
         ):
             return "unknown"
         found: set[Handling] = {"read"}
+        run = run_in(function, self._symbols)
+        for name, uses in self._names_in(function, parameter):
+            if uses.is_open or uses.is_in_closure:
+                return "unknown"
+            lost = [call for call in without_await(function, name, self._symbols) if call not in uses.in_lambda]
+            found |= {"called"} if lost else {"awaited"} if calls_of(function, name) else set()
+            for call, node in uses.given:
+                if not self._asks(call, function.scope):
+                    handling = self._handling_of(call, node, function.scope)
+                    if handling == "called" and call in run:  # as ``gather(*map(function, items))`` does
+                        is_own = self._given(call, node, function.scope) is not None
+                        gives_on = self._symbols.resolve(call.func, function.scope) in names.GIVE_IT_ON
+                        is_right = self._gives_back(call, node, function.scope) if is_own else gives_on
+                        handling = "awaited" if is_right else "called"
+                    found.add(handling)
+                elif len(lost) < len(calls_of(function, name)):
+                    return "awaited"  # there is another way for one that is none
+        return next(handling for handling in FIRST if handling in found)
+
+    def _names_in(self, function: RawFunction, parameter: str) -> Iterator[tuple[str, _Uses]]:
+        """Yield the names that a parameter has in its function, each with what is done with it there."""
         named, seen = [parameter], {parameter}
         while named:
             name = named.pop()
             uses = _Uses(name, function.scope)
             function.node.body.visit(uses)
-            if uses.is_open or uses.is_in_closure:
-                return "unknown"
+            yield name, uses
             named += uses.others - seen
             seen |= uses.others
-            lost = [call for call in without_await(function, name, self._symbols) if call not in uses.in_lambda]
-            found |= {"called"} if lost else {"awaited"} if calls_of(function, name) else set()
-            for call, node in uses.given:
-                if not self._asks(call, function.scope):
-                    found.add(self._handling_of(call, node, function.scope))
-                elif len(lost) < len(calls_of(function, name)):
-                    return "awaited"  # there is another way for one that is none
-        return next(handling for handling in FIRST if handling in found)
+
+    def calls_from(self, reference: ValueReference) -> Iterator[libcst.Call]:
+        """Yield the calls in sight of a function from where it is given or kept, also those further on."""
+        node, given = self._passing(reference)
+        pending = [] if given is None else [(given, node, self._scope(reference))]
+        seen: set[tuple[RawFunction, str | None]] = set()
+        while pending:
+            call, node, scope = pending.pop()
+            for receiver in self._receivers(call.func, scope):
+                name = parameter_of(receiver, call, node, is_bound=self._is_bound(receiver, call.func, scope))
+                if name is None or (receiver, name) in seen:
+                    continue
+                seen.add((receiver, name))
+                for own, uses in self._names_in(receiver, name):
+                    yield from calls_of(receiver, own)
+                    pending += [(call, node, receiver.scope) for call, node in uses.given]
+        yield from (site.node for site in self._calls_of([reference.node]))
 
     def _asks(self, call: libcst.Call | None, scope: Scope) -> bool:
         """Tell whether a call asks if its argument is a coroutine function, also about what it is a wrapper of."""
