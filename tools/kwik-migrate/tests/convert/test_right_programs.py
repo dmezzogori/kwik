@@ -243,10 +243,12 @@ def test_a_method_with_the_async_factory_of_the_module(tmp_path: Path, annotatio
 
 ADD = "def add(open_: Callable[[], Session], code):\n    with open_() as s:\n        s.scalar(code)\n"
 BY_VARIABLE = "s = self.make()\n        return s"
+BY_METHOD = "return self.new()\n    def new(self) -> Session:\n        return self.make()\n"
 OPENERS = {
     "to a repository": (DATABASE, "Repo(db.session).add(1)"),
     "to a function": (f"{DATABASE}{ADD}", "add(db.session, 1)"),
     "a variable": (DATABASE.replace("return self.make()", BY_VARIABLE), "Repo(db.session).add(1)"),
+    "of another method": (DATABASE.replace("return self.make()\n", BY_METHOD), "Repo(db.session).add(1)"),
     "one of two": (DATABASE.replace("return self.make()", "return made(1) or self.make()"), "Repo(db.session).add(1)"),
 }
 
@@ -278,7 +280,8 @@ GIVES_BACK = {
     ),
     "a base class": (BY_BASE, "Base.open"),
     "another object": (OF_DATABASE, "Database.session"),
-    "a variable": (OPENS.replace("return self.make()", "s = self.make()\n        return s"), "Reports.open"),
+    "a variable": (OPENS.replace("return self.make()", BY_VARIABLE), "Reports.open"),
+    "of another method": (OPENS.replace("return self.make()\n", BY_METHOD), "Reports.new"),
 }
 
 
