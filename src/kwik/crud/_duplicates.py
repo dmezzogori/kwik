@@ -38,15 +38,18 @@ async def refuse_duplicate(session: AsyncSession, model: type[Base]) -> AsyncGen
     Run the block, which writes rows of `model`, in a savepoint, and flush the session at its end.
 
     When a unique constraint or unique index of `model` refuses a write, only the savepoint is rolled back: the
-    transaction can go on, and the objects that the block had changed are read again. Any other error of the database
-    is raised as it is, also when the primary key refuses the row, or a constraint that the model does not declare.
+    transaction can go on, and the objects that the block had changed are read again; those that were expired before
+    the block stay expired. Any other error of the database is raised as it is, also when the primary key refuses the
+    row, or a constraint that the model does not declare.
 
     Raises:
-        DuplicatedEntityError: If a row with the same unique values exists.
+        DuplicatedEntityError: If a row with the same unique values exists. A note, which the traceback shows, names the
+            model and the constraint, and no value of the row.
 
     """
     # `begin_nested` flushes too: what was pending before the block is not part of it.
     await session.flush()
+    expired_before = {inspect(held) for held in session.identity_map.values() if inspect(held).expired}
     try:
         async with session.begin_nested():
             yield
@@ -55,6 +58,10 @@ async def refuse_duplicate(session: AsyncSession, model: type[Base]) -> AsyncGen
         violated = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
         if violated not in _unique_names(model):
             raise
-        for changed in [held for held in session.identity_map.values() if inspect(held).expired]:
-            await session.refresh(changed)
-        raise DuplicatedEntityError from error
+        expired = [held for held in session.identity_map.values() if inspect(held).expired]
+        for held in expired:
+            if inspect(held) not in expired_before:
+                await session.refresh(held)
+        refusal = DuplicatedEntityError()
+        refusal.add_note(f"{model.__name__}: {violated} refuses a second row with the same values")
+        raise refusal from error

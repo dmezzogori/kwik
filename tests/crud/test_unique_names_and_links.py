@@ -15,7 +15,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, inspect, select
 from sqlalchemy.exc import IntegrityError
 
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
@@ -223,6 +223,7 @@ async def test_the_route_answers_conflict(  # noqa: PLR0913, PLR0917 - fixtures 
     response = await writers.meet(create, request)
 
     assert response.status_code == HTTPStatus.CONFLICT
+    assert response.json() == {"detail": "Entity already exists"}
     assert await writers.count(model) == ONE_ROW
 
 
@@ -309,6 +310,43 @@ async def test_a_user_is_removed_at_the_same_time(
 
     assert response.status_code == HTTPStatus.OK
     assert response.json()["user_count"] == NO_USER
+
+
+@pytest.mark.parametrize(
+    ("create", "model", "constraint"),
+    [(create_role, Role, "ix_roles_name"), (create_permission, Permission, "ix_permissions_name")],
+    ids=["role", "permission"],
+)
+async def test_the_error_names_the_model_and_the_constraint(
+    admin_context: UserCtx, create: Write[Role | Permission], model: type[Base], constraint: str
+) -> None:
+    """The note is for the developer, who sees it with the traceback; it does not repeat a value of the row."""
+    await create(admin_context)
+
+    with pytest.raises(DuplicatedEntityError) as refused:
+        await create(admin_context)
+
+    [note] = refused.value.__notes__
+    assert model.__name__ in note
+    assert constraint in note
+    assert TAKEN not in note
+
+
+async def test_an_object_that_was_expired_before_is_left_alone(admin_context: UserCtx) -> None:
+    """Its row may be gone, which would hide the refusal; what the block changed is read again."""
+    session = admin_context.session
+    await create_role(admin_context)
+    other = await crud_roles.create(obj_in=RoleDefinition(name=OTHER, is_active=True), context=admin_context)
+    gone = await create_permission(admin_context)
+    without_sync = {"synchronize_session": False}
+    await session.execute(delete(Permission).where(Permission.id == gone.id), execution_options=without_sync)
+    session.expire(gone)
+
+    with pytest.raises(DuplicatedEntityError):
+        await crud_roles.update(entity_id=other.id, obj_in=RoleUpdate(name=TAKEN), context=admin_context)
+
+    assert inspect(gone).expired
+    assert other.name == OTHER
 
 
 async def test_other_violations_are_not_duplicates(admin_context: UserCtx) -> None:
