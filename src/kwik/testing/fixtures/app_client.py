@@ -246,7 +246,8 @@ async def bound_client(
     """
     Yield a client of `app` for one test, with the application's sessions on the connection of `session`.
 
-    The `client` fixture is this, for `kwik_app`; a test that needs a second application makes a fixture with it.
+    The `client` fixture is this, for `kwik_app`. It is for kwik's own fixtures: a test that needs a second application
+    starts that with `LifespanTask` and gives a `KwikClient` of it inside `bind_app_sessions`.
     Without `raise_server_exceptions` an exception of the application becomes the 500 response. When the block exits,
     the application is put back to what it was, and the test fails if it left dependency overrides, threads or asyncio
     tasks behind.

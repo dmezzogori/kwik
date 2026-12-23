@@ -176,7 +176,29 @@ Further members:
 
 For a WebSocket use `starlette.testclient.TestClient(client.app)`, in a `with` block of `websocket_connect`; the application has the same sessions there.
 
-A test that needs a second application makes a fixture with `kwik.testing.fixtures.app_client.bound_client`, which is what `client` is for `kwik_app`.
+A test that needs a second application makes a fixture that starts it and binds its sessions to the test:
+
+```python
+import pytest
+
+from kwik.testing import KwikClient
+from kwik.testing.fixtures import bind_app_sessions
+from kwik.testing.lifespan import LifespanTask
+
+
+@pytest.fixture
+async def partner_client(session):
+    app = partner_app.app  # `partner_app` is your second `Kwik` application
+    lifespan = LifespanTask(app)
+    await lifespan.start()
+    try:
+        async with bind_app_sessions(app, session), KwikClient(app) as client:
+            yield client
+    finally:
+        await lifespan.stop()
+```
+
+`session` is the fixture of that name. This client does not read again what `session` holds, so the test calls `await session.refresh(project)` after a request, before it reads `project`. Nor does it check what the test leaves behind.
 
 ### concurrent_client (function) {#concurrent_client}
 

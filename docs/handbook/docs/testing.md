@@ -11,7 +11,7 @@ Kwik ships testing utilities to speed up end‑to‑end and CRUD testing against
 - IdentityAwareTestClient: a wrapper around it that authenticates as specific users
 - Pytest fixtures: ready‑made DB/session/contexts and factory helpers
 
-This page shows how to enable them and use them effectively.
+This page shows how to enable them and use them effectively. The names that this handbook documents are kept stable; other modules and names of `kwik.testing` can change in any release.
 
 ## Quickstart
 
@@ -251,7 +251,7 @@ async def test_rename_task(session, admin_user, task_runner):
 
 ## Missing awaits {#missing-awaits}
 
-A coroutine that nobody awaited fails the test, with the message `coroutine '...' was never awaited`. Python notices it only when the object is destroyed, so the failure can appear at a later test than the one that caused it: look for the name of the coroutine. A test that needs such a coroutine opts out with `@pytest.mark.filterwarnings`.
+A coroutine that nobody awaited fails the test, with the message `coroutine '...' was never awaited`. Python notices it only when the object is destroyed, so the failure can appear at a later test than the one that caused it: look for the name of the coroutine. A test that needs such a coroutine opts out with `@pytest.mark.filterwarnings`. No filter in the configuration of pytest switches the check off, but `-W ignore` on the command line does, for the whole run and without a message.
 
 ## What a test leaves behind {#leaks}
 

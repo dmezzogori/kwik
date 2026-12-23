@@ -63,8 +63,9 @@ Six rules hold for a test that sends requests with `client`:
 
 1. What the test adds or changes is flushed before a request, or the test fails and names the objects.
 2. After a request the columns of the objects that `session` holds are current. Their relationships and deferred columns
-   are unloaded, except for those that the mapping loads by itself: reading one raises, as `MissingGreenlet` for
-   example, until `await session.refresh(shelf, ["books"])` or a query with a loader option loads it again.
+   are unloaded, except for those that the model itself loads with the object, as with `lazy="selectin"`. Reading an
+   unloaded one raises, as `MissingGreenlet` for example, until `await session.refresh(shelf, ["books"])` or a query
+   with a loader option loads it again.
 3. One request runs at a time, besides those that the running request makes itself, and only its code uses `session` or
    a sibling of it meanwhile. Any other use fails the test at once.
 4. `await session.rollback()` also discards what a request before it committed, if `session` was in a transaction when
