@@ -8,7 +8,9 @@ an ``IdentityAwareTestClient`` awaits them (``OwnApps.may_stay``).
 
 A dependency of the project that makes a sync session, and stays sync, gives code that awaits nothing its session: an
 override with an async one is wrong (``OwnApps.given_to_sync``). It is right where all that gets it is a coroutine
-function that does nothing else with it, or makes a ``Context`` of kwik, which refuses a sync one.
+function or makes a ``Context`` of kwik, which refuses a sync one, and no code uses the session as a sync one. What a
+thread, a background task or a library is given the session for is not followed, so it may do that. A script that calls
+the dependency itself has the session of that, and not the one of the test.
 
 An override is right when all it gives is an async session once the project is converted, or a mock with the class of
 one as its ``spec`` (``OwnApps.is_right``). On the application of kwik's client none may be left when the test ends
@@ -39,10 +41,11 @@ from kwik_migrate.convert.patches import (
     overrides_in,
 )
 from kwik_migrate.convert.resolve import method_of
-from kwik_migrate.convert.scopes import parameters_of
+from kwik_migrate.convert.scopes import Received, parameters_of
 from kwik_migrate.convert.session_calls import ASYNC_SESSION
 from kwik_migrate.convert.sites import Code
 from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.tables import makes_text
 from kwik_migrate.convert.tests_graph import graph_of
 from kwik_migrate.convert.values import State
 
@@ -50,7 +53,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from kwik_migrate.convert.analysis import Analysis
-    from kwik_migrate.convert.scopes import Scope
+    from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
 
 APPS = (names.FASTAPI, names.STARLETTE, names.KWIK)
@@ -70,6 +73,11 @@ CLEARS = m.Call(func=m.Attribute(value=OF_APP, attr=m.Name("clear")))
 TAKES_OUT = m.Call(func=m.Attribute(value=OF_APP, attr=m.Name("pop")), args=[m.Arg(KEY), m.ZeroOrMore()]) | m.Del(
     m.Subscript(value=OF_APP, slice=[m.SubscriptElement(m.Index(KEY))])
 )
+
+ONLY_ASK = names.ONLY_NEED_VALUES | {names.CAST}
+"""The functions that say what a session is, or give it back: what they give has its own uses."""
+ADDS_TASK = m.Attribute(attr=m.Name("add_task")) | m.Name("BackgroundTask")
+"""What runs a function after the response, and awaits a coroutine function: a method of the session is one."""
 
 
 class _Overridden(NamedTuple):
@@ -134,48 +142,94 @@ class OwnApps:
 
     def _is_right_for(self, dependency: str) -> bool:
         """Tell whether an async session is right for all that gets the one of a dependency, as far as that is seen."""
-        flow, functions = self._analysis.transactions.flow, self._symbols.raw_functions.values()
-        getting = {
-            raw.name
-            for raw in functions
-            for _, param in raw.parameters
-            if any(at.name == dependency for _, at in flow.injected(raw, param))
-        }
-        making = {site.caller for site in self._contexts}
+        getting = {raw.name for (raw, _), given in self._injected.items() if dependency in given}
+        making = {site.caller for site in self._contexts.values()}
         are_right = all(
             name in making or self._analysis.can_await(self._symbols.functions.get(name)) for name in getting
         )
         return bool(getting) and are_right and dependency not in self._used_as_sync
 
     @cached_property
-    def _contexts(self) -> list[Site[libcst.Call]]:
+    def _injected(self) -> dict[tuple[RawFunction, int], set[str]]:
+        """The dependencies and fixtures whose values a parameter is filled with, by its function and its place."""
+        flow, functions = self._analysis.transactions.flow, self._symbols.raw_functions.values()
+        params = [(raw, place, param) for raw in functions for place, (_, param) in enumerate(raw.parameters)]
+        return {(raw, place): {at.name for _, at in flow.injected(raw, param)} for raw, place, param in params}
+
+    @cached_property
+    def _contexts(self) -> dict[libcst.CSTNode, Site[libcst.Call]]:
         """The calls that make a ``Context`` of kwik with a session."""
         calls = self._analysis.facts.graph.code.calls
-        return [site for site in calls if context_session(site, self._symbols) is not None]
+        return {site.node: site for site in calls if context_session(site, self._symbols) is not None}
 
     @cached_property
     def in_contexts(self) -> dict[str, str]:
         """What gives a ``Context`` a sync session, directly or not, by its name: each with what makes the context."""
         flow, found = self._analysis.transactions.flow, dict[str, str]()
-        for site in self._contexts:
-            session = argument(site.node, 0, names.CONTEXT_SESSION)
-            for name in () if session is None else flow.all_sync_sources(session, site.scope):
+        for site in self._contexts.values():
+            for name in flow.all_sync_sources(*_what_context_gets(site)):
                 found.setdefault(name, site.caller)
         return found
 
     @cached_property
     def _used_as_sync(self) -> set[str]:
-        """What gives a session of which some code calls a method that has to be awaited, and does not await it."""
-        flow, origins, found = self._analysis.transactions.flow, self._symbols.origins, set[str]()
+        """
+        The dependencies whose session some code uses as a sync one, or may do so.
+
+        It calls a method of it that has to be awaited, and does not await it, or gives it to code that is not followed.
+        """
+        found = set[str]()
         for site in self._analysis.facts.graph.code.calls:
-            if not isinstance(func := site.node.func, libcst.Attribute):
-                continue
-            method = method_of(ASYNC_SESSION, func.attr.value, self._symbols.manifest)
-            value = origins.value(func.value, site.scope)
-            is_awaited = value.state == State.ASYNC and self._analysis.can_await(site.owner)
-            is_used = value.kind == names.SESSION if method is None else method.awaitable or method.context_manager
-            if is_used and not is_awaited:
-                found.update(flow.all_sync_sources(func.value, site.scope))
+            for used in (*self._called_on(site), *self._handed_on(site)):
+                found |= self._injected_in(used, site.scope)
+        return found
+
+    def _called_on(self, site: Site[libcst.Call]) -> Iterator[libcst.BaseExpression]:
+        """Yield the session of which a call is a method that has to be awaited, when nothing awaits it."""
+        if not isinstance(func := site.node.func, libcst.Attribute):
+            return
+        method = method_of(ASYNC_SESSION, func.attr.value, self._symbols.manifest)
+        value = self._symbols.origins.value(func.value, site.scope)
+        is_awaited = value.state == State.ASYNC and self._analysis.can_await(site.owner)
+        is_used = value.kind == names.SESSION if method is None else method.awaitable or method.context_manager
+        if is_used and not is_awaited:
+            yield func.value
+
+    def _handed_on(self, site: Site[libcst.Call]) -> Iterator[libcst.BaseExpression]:
+        """Yield what a call gives to code that is not followed, unless that only asks what it is."""
+        symbols, call, scope = self._symbols, site.node, site.scope
+        name, classes = symbols.resolve(call.func, scope) or "", symbols.classes_named(call.func, scope)
+        is_followed = bool(symbols.functions_behind(call.func, scope)) or call in self._contexts
+        is_followed = is_followed or any(symbols.find_method(cls, "__init__") for cls in classes)
+        is_of_kwik = name.startswith("kwik.") and name not in names.SESSION_SCOPES  # which uses the session there
+        if is_followed or is_of_kwik or name in ONLY_ASK or makes_text(call):
+            return
+        for value in (arg.value for arg in call.args):
+            if symbols.functions_behind(value, scope):
+                continue  # ``Depends(get_db)`` gets a function, and not what that gives
+            yield value
+            if isinstance(value, libcst.Attribute) and not m.matches(call.func, ADDS_TASK):
+                method = method_of(ASYNC_SESSION, value.attr.value, symbols.manifest)
+                if method is not None and method.awaitable:  # as in ``run_in_threadpool(session.scalar, query)``
+                    yield value.value
+
+    def _injected_in(self, node: libcst.BaseExpression, scope: Scope) -> set[str]:
+        """Return the dependencies whose value FastAPI gives an expression, directly or in a ``Context``."""
+        flow, symbols, found = self._analysis.transactions.flow, self._symbols, set[str]()
+        starts = [(node, scope), *flow.entered_as(node, scope)]
+        for start in starts:  # it grows
+            for one, at in flow.behind(start):
+                if isinstance(one, libcst.Name):
+                    _, bindings = symbols.possible_bindings(one.value, at)
+                    places = [(it.function, it.position) for it in bindings if isinstance(it, Received)]
+                    found = found.union(*(self._injected.get(place, ()) for place in places))
+                elif isinstance(one, libcst.Attribute) and one.attr.value == names.CONTEXT_SESSION:
+                    holders = flow.behind((one.value, at))
+                    made = [_what_context_gets(self._contexts[it]) for it, _ in holders if it in self._contexts]
+                    starts += [given for given in made if given not in starts]
+                    classes = filter(None, (symbols.type_of(*holder) for holder in holders))
+                    if not made and all(symbols.is_subclass(cls, names.CONTEXT) for cls in classes):
+                        found |= self.in_contexts.keys()  # which one is not known
         return found
 
     def fix_of(self, name: str) -> str:
@@ -327,3 +381,8 @@ class OwnApps:
             if lifespan is not None and any(one.name in setting for one in self._graph.things(lifespan, site.scope)):
                 found.add(call)
         return found
+
+
+def _what_context_gets(site: Site[libcst.Call]) -> tuple[libcst.BaseExpression, Scope]:
+    """Return the session that a call gives a ``Context``, which it has."""
+    return cast("libcst.BaseExpression", argument(site.node, 0, names.CONTEXT_SESSION)), site.scope

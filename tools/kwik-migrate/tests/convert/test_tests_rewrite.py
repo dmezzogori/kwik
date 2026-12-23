@@ -2658,6 +2658,20 @@ TITLES = '@router.get("/titles")\ndef titles(db=Depends(get_db)):\n    return db
         (OF_CONTEXT, "get_context", False),
         (OF_CONTEXT.replace("def get_context", "async def get_context"), "get_context", False),
         (OF_ROUTE, "users", False),
+        (
+            OF_CONTEXT.replace("return Context", "return Own2").replace(
+                "def get_c", "class Own2(Context): ...\ndef get_c"
+            ),
+            "get_context",
+            False,
+        ),
+        (
+            OF_CONTEXT.replace("def get_context(db=Depends(get_db))", "def get_context(db=Depends(same))").replace(
+                "def get_context", "def same(db=Depends(get_db)): return db\ndef get_context"
+            ),
+            "get_context",
+            False,
+        ),
         (OF_CONTEXT.replace("    return Context", "    db.flush()\n    return Context"), "get_context", True),
         (OF_CONTEXT + TITLES, "get_context", True),
         (OF_ROUTE + TITLES, "users", True),
@@ -2685,6 +2699,147 @@ def test_an_async_session_in_the_place_of_that_of_a_context(
     [source_of] = [one for one in found.entries if one.code == "CV021" and "`app.own.get_db`" in one.message]
     assert (source_of.severity, f"`app.own.{needing}` needs an async one of it" in source_of.message) == ("edit", True)
     assert not [one for one in found.entries if "`sync_session`" in (one.fix or "")]
+
+
+HANDED_ON = f"""import asyncio, logging, library
+from contextvars import ContextVar
+from functools import partial
+from threading import Thread
+from typing import cast
+from fastapi import BackgroundTasks
+from fastapi.concurrency import run_in_threadpool
+from kwik.crud import AutoCRUD, Context, crud_users
+from kwik.database import session_scope
+{OWN_DATABASE.partition("def get_other")[0].lstrip()}
+router, logger, current = APIRouter(), logging.getLogger(__name__), ContextVar("current")
+def find(db, email): return db.scalar(email)
+def log(db): db.execute("1")
+def call(function, *args): return function(*args)
+def load(): return current.get().scalar("1")
+async def find_there(db): return await run_in_threadpool(find, db, "a")
+class Repo:
+    def __init__(self, db): self.db = db
+    async def find(self): return await asyncio.to_thread(find, self.db, "a")
+class Found(library.Found): ...
+JOBS = {{"find": find}}
+"""
+GET_CONTEXT = "def get_context(db=Depends(get_db)): return Context(session=db, user=None)\n"
+BY_CONTEXT = "return crud_users.get_by_email(email='a', context=Context(session=db, user=None))"
+
+
+def entries_of_override(tmp_path: Path, own: str) -> tuple[list[str], str, str]:
+    """Return the codes of an override of ``get_db``, with the severity and the fix of the entry of that function."""
+    source = f"{OWN_TEST.replace('get_limit, get_other', 'get_db')}def test_a(session):\n    {OVERRIDE}\n".lstrip()
+    found = converted_with(tmp_path, {"src/app/own.py": own}, source)
+    [of_source] = [one for one in found.entries if one.code == "CV021" and "`app.own.get_db`" in one.message]
+    return [one.code for one in found.entries if one.code == "CV055"], of_source.severity, of_source.fix or ""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return await run_in_threadpool(find, db, 'a')",
+        "return await run_in_threadpool(find, email='a', db=db)",
+        "return await run_in_threadpool(db.scalar, 'a')",
+        "return await run_in_threadpool(partial(find, db), 'a')",
+        "return await run_in_threadpool(find, *(db, 'a'))",
+        "return await run_in_threadpool(find, **{'db': db, 'email': 'a'})",
+        "return await asyncio.to_thread(find, db, 'a')",
+        "return await asyncio.get_running_loop().run_in_executor(None, find, db, 'a')",
+        "Thread(target=log, args=(db,)).start()",
+        "tasks.add_task(log, db)",
+        "tasks.add_task(log, db=db)",
+        "current.set(db)\n    return load()",
+        "return JOBS['find'](db, 'a')",
+        "return library.find(db, 'a')",
+        "return library.Found(db).find('a')",
+        "return Found(db).find('a')",
+        "return call(find, db, 'a')",
+        "return await find_there(db)",
+        "return await Repo(db).find()",
+        "with db as one:\n        return one.scalar('1')",
+        "with session_scope(session=db, commit=False) as one:\n        return one.scalar('1')",
+        f"await run_in_threadpool(find, db, 'a')\n    {BY_CONTEXT}",
+        "context = Context(session=db, user=None)\n    return context.session.scalar('1')",
+    ],
+)
+def test_an_async_session_for_code_that_is_not_followed(tmp_path: Path, body: str) -> None:
+    """What an ``async def`` route gives its session to may use it as a sync one: the override has its entry."""
+    route = f"@router.get('/')\nasync def read(tasks: BackgroundTasks, db=Depends(get_db)):\n    {body}\n"
+    codes, severity, fix = entries_of_override(tmp_path, HANDED_ON + route)
+    assert (codes, severity) == (["CV055"], "edit")
+    assert "needs no change" not in fix
+
+
+@pytest.mark.parametrize(
+    "asked",
+    [
+        "assert isinstance(db, object) and hasattr(db, 'scalar')",
+        "db = cast(Session, db)",
+        "logger.debug('with %s', db)",
+        "logger.info('with it', extra={'db': db})",
+        "logging.warning(f'with {db}')",
+        "print(type(db), id(db), repr(db), len(db.new), db.is_active)",
+        "db.add(1)",
+        "tasks.add_task(db.close)",
+    ],
+)
+def test_an_async_session_that_is_only_asked_about(tmp_path: Path, asked: str) -> None:
+    """A question says nothing against an async session, nor does a task that is a method of it, which is awaited."""
+    route = f"@router.get('/')\nasync def read(tasks: BackgroundTasks, db=Depends(get_db)):\n    {asked}\n"
+    assert entries_of_override(tmp_path / "with", f"{HANDED_ON}{route}    {BY_CONTEXT}\n")[:2] == ([], "edit")
+    codes, severity, fix = entries_of_override(tmp_path / "alone", HANDED_ON + route)
+    assert (codes, severity, "needs no change" in fix) == ([], "review", True)
+
+
+CRUD = """class Books(AutoCRUD):
+    def title(self, *, context: Context): return context.session.scalar("1")
+books = Books()
+"""
+
+
+@pytest.mark.parametrize(
+    ("more", "used", "is_reported"),
+    [
+        ("", "context.session.scalar('1')", True),
+        ("", "[one := context.session, one.scalar('1')]", True),
+        ("def title(context): return context.session.scalar('1')\n", "title(context)", True),
+        (CRUD, "books.title(context=context)", True),
+        ("", "await run_in_threadpool(find, context.session, 'a')", True),
+        ("def title(context): return context.session.scalar('1')\n", "await run_in_threadpool(title, context)", True),
+        ("", "crud_users.get_by_email(email='a', context=context)", False),
+        ("", "logger.debug('with %s', context.session)", False),
+        ("", "context.session.add(1)", False),
+    ],
+)
+def test_an_async_session_that_a_context_has(
+    tmp_path: Path,
+    more: str,
+    used: str,
+    is_reported: bool,  # noqa: FBT001
+) -> None:
+    """The session of a ``Context`` is that of the dependency, and may be used as a sync one like that."""
+    route = f"@router.get('/')\nasync def read(context=Depends(get_context)):\n    return {used}\n"
+    codes, severity, _ = entries_of_override(tmp_path, HANDED_ON + GET_CONTEXT + more + route)
+    assert (codes, severity) == (["CV055"] * is_reported, "edit")
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "db = next(get_db())\n    db.scalar('1')",
+        "for db in get_db():\n        db.scalar('1')",
+        "made = get_db()\n    find(next(made), 'a')",
+        "partial(find, next(get_db()))('a')",
+        "Context(session=next(get_db()), user=None).session.scalar('1')",
+        "Context(session=Own(), user=None).session.scalar('1')",
+    ],
+)
+def test_an_override_does_not_reach_a_script(tmp_path: Path, script: str) -> None:
+    """A script that calls the dependency itself has the sync session of that, whatever a test overrides."""
+    own = f"{OF_CONTEXT}from functools import partial\ndef find(db, email): return db.scalar(email)\n"
+    main = f"def main():\n    {script}\nif __name__ == '__main__':\n    main()\n"
+    assert entries_of_override(tmp_path, own + main)[:2] == ([], "edit")
 
 
 @pytest.mark.parametrize("body", ["own.Own = lambda: session", "with patch('app.own.Own', return_value=session): ..."])
