@@ -1,4 +1,4 @@
-"""Tests for the dependencies that get the session of the request and await nothing."""
+"""Tests for the dependencies and routes that get the session of the request and await nothing."""
 
 from pathlib import Path
 
@@ -187,11 +187,10 @@ def test_a_method_that_is_a_dependency(tmp_path: Path) -> None:
         (f"def dependency(got: Annotated[Report, Depends(other)]):\n    return made(got)\n{USED}", "dependency"),
         ("def dependency(session: Session):\n    return Report(session)\n", "dependency"),
         ("def dependency(session: Plain):\n    return Report(session)\n", "dependency"),
-        (ROUTE.format("session: Session"), "route"),
     ],
 )
 def test_what_kwik_does_not_ask_of_a_dependency(tmp_path: Path, source: str, name: str) -> None:
-    """What does not get the session itself, and what is no dependency, stays as it is without a word."""
+    """What does not get the session itself, and what FastAPI does not call, stays as it is without a word."""
     result = convert_(tmp_path, source)
     assert (is_async(result, name), result.entries) == (False, [])
 
@@ -216,6 +215,59 @@ def test_a_dependency_that_code_uses_as_well(tmp_path: Path, other: str) -> None
     assert WARNS in entry.message
     assert (entry.fix or "").startswith("make it `async def`, also when it only hands on what it gets")
     assert ("`app.deps.outer`" in (entry.fix or "")) == ("outer" in other)
+
+
+ROUTES = {
+    "by a decorator": "@router.get('/')\ndef route({}):\n    return made()\n",
+    "for several methods": "@router.api_route('/', methods=['GET'])\ndef route({}):\n    return made()\n",
+    "by a call": "def route({}):\n    return made()\nrouter.add_api_route('/', route)\n",
+    "by a keyword": "def route({}):\n    return made()\nrouter.add_api_route('/', endpoint=route)\n",
+    "by a decorator that is called": "def route({}):\n    return made()\nrouter.get('/')(route)\n",
+    "as an object": "def route({}):\n    return made()\nROUTES = [APIRoute('/', route)]\n",
+    "in an application factory": (
+        "def create_app():\n    app = FastAPI()\n    @app.get('/')\n    def route({}):\n        return made()\n"
+        "    return app\napp = create_app()\nmade(app)\n"
+    ),
+}
+"""The ways to register a route."""
+IMPORTS = "from fastapi import FastAPI\nfrom fastapi.routing import APIRoute\n"
+
+
+@pytest.mark.parametrize("where", ROUTES)
+def test_a_route_that_gets_the_session(tmp_path: Path, where: str) -> None:
+    """The warning of kwik names it too, and FastAPI awaits it wherever it is; one without a session is left."""
+    for number, parameter in enumerate(("session: Session", "n: int, context: UserContext")):
+        result = convert_(tmp_path / str(number), IMPORTS + ROUTES[where].format(parameter))
+        assert (is_async(result, "route"), result.entries) == (True, [])
+    result = convert_(tmp_path / "plain", IMPORTS + ROUTES[where].format("n: int"))
+    assert (is_async(result, "route"), result.entries) == (False, [])
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "def outer(session: Session):\n    return route(session)\n",
+        "TABLE = {'a': route}\n",
+        "def outer():\n    made(route)\n",
+    ],
+)
+def test_a_route_that_code_uses_as_well(tmp_path: Path, other: str) -> None:
+    """It stays as it is for that code, as a dependency does."""
+    result = convert_(tmp_path, f"{ROUTE.format('session: Session')}{other}")
+    assert (is_async(result, "route"), said(result.entries)) == (False, [("CV021", "review")])
+    assert "`app.deps.route` gets the session of the request and stays `def`" in result.entries[0].message
+
+
+def test_a_route_with_something_around_it(tmp_path: Path) -> None:
+    """An unknown decorator may call it without an ``await``."""
+    result = convert_(tmp_path, "@router.get('/')\n@deco\ndef route(session: Session):\n    return 1\n")
+    assert (is_async(result, "route"), said(result.entries)) == (False, [("CV021", "review")])
+
+
+def test_a_route_that_blocks(tmp_path: Path) -> None:
+    """It no longer has a thread of its own, and the call in it has its entry."""
+    result = convert_(tmp_path, "@router.get('/')\ndef route(context: UserContext):\n    time.sleep(1)\n")
+    assert (is_async(result, "route"), said(result.entries)) == (True, [("CV070", "edit")])
 
 
 def test_a_dependency_that_a_test_calls(tmp_path: Path) -> None:

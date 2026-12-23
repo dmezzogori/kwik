@@ -69,6 +69,8 @@ CHANGES = {
         ),
         ("def rename_later(", "async def rename_later("),
         ("if active_users.", "if await active_users."),
+        # It only hands its context on.
+        ("def receive(", "async def receive("),
         ("def get_login(", "async def get_login("),
         ("= SqlStore(session).get(", "= await SqlStore(session).get("),
     ],
@@ -273,6 +275,6 @@ def test_what_the_command_prints(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert [line[: line.index("]") + 1] for line in lines[::2]] == FIRST
     assert all(line.startswith("    fix: ") for line in lines[1::2])
     assert printed.err.splitlines()[0] == (
-        "functions_converted=17 awaits_inserted_src=15 cv010=0 conversion_edit_src=13 conversion_edit_tests=0"
+        "functions_converted=18 awaits_inserted_src=15 cv010=0 conversion_edit_src=13 conversion_edit_tests=0"
         " prepare_edit=1 blocking_edit=1 test_edit=2 review=1 info=0 uncalled=0 not_converted=0 failed_reports=0"
     )

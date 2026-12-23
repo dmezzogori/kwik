@@ -1,11 +1,11 @@
 """
-The dependencies that get the session of the request from kwik, or a context with it.
+The dependencies and routes that get the session of the request from kwik, or a context with it.
 
 kwik 2.0 names each of them that is a plain function in a warning when the application starts, also one that awaits
 nothing and only hands the session on: what is not awaited there fails in silence. It asks this of the functions, and of
 the objects with a ``__call__``, that FastAPI calls; the constructor of a class can be no coroutine function.
 
-Such a function is converted when it is a dependency and nothing else. What calls it would have to await it, and what
+Such a function is converted when it is for FastAPI and nothing else. What calls it would have to await it, and what
 gets it in another way too: for them it stays as it is, and the report says what kwik will say.
 """
 
@@ -22,7 +22,7 @@ from kwik_migrate.convert.callables import CallableReader
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.mentions import count_mentions
 from kwik_migrate.convert.resolve import is_transparent
-from kwik_migrate.convert.roots import OVERRIDES
+from kwik_migrate.convert.roots import ADDERS, BUILDERS, DECORATORS, OVERRIDES, ROUTE, WEBSOCKET
 from kwik_migrate.convert.scopes import LOCALS, Assigned, TypeAliased
 
 if TYPE_CHECKING:
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.calls import CallGraph, ValueReference
     from kwik_migrate.convert.families import Families
+    from kwik_migrate.convert.roots import Roots
     from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import SymbolIndex
@@ -49,11 +50,12 @@ WITH_SESSION = frozenset(
 )
 """The types that are annotated with them."""
 CALL = "__call__"
+ROUTES = frozenset({ROUTE, WEBSOCKET})
 
 
 @dataclass(frozen=True)
 class OtherUse:
-    """A place that calls a dependency itself, or hands it on to something else than FastAPI."""
+    """A place that calls a dependency or a route itself, or hands it on to something else than FastAPI."""
 
     holder: str
     line: int
@@ -71,14 +73,19 @@ class SessionDependencies:
 
 
 def find_session_dependencies(
-    symbols: SymbolIndex, graph: CallGraph, families: Families, in_tests: Iterable[ValueReference] = ()
+    symbols: SymbolIndex,
+    graph: CallGraph,
+    families: Families,
+    roots: Roots,
+    in_tests: Iterable[ValueReference] = (),
 ) -> SessionDependencies:
     """
-    Return the dependencies that get the session from kwik, and are no coroutine functions.
+    Return the dependencies and routes that get the session from kwik, and are no coroutine functions.
 
     ``in_tests`` are the places where tests name one without its name, as with ``MARKED.dependency``.
     """
-    registered = _Registered(symbols, graph, in_tests)
+    routes = {name for name, reasons in roots.async_reasons.items() if not ROUTES.isdisjoint(reasons)}
+    registered = _Registered(symbols, graph, routes, in_tests)
     asked = [name for name in registered.functions if _is_plain(name, symbols, graph) and _gets_session(name, symbols)]
     others = {name: next(filter(None, map(registered.other_use, families.of(name))), None) for name in asked}
     alone = (
@@ -95,16 +102,20 @@ def _is_plain(name: str, symbols: SymbolIndex, graph: CallGraph) -> bool:
 
 
 class _Registered:
-    """Tells what is given to ``Depends`` and to nothing else."""
+    """Tells what is given to ``Depends``, or is a route, and nothing else."""
 
-    def __init__(self, symbols: SymbolIndex, graph: CallGraph, in_tests: Iterable[ValueReference]) -> None:
+    def __init__(
+        self, symbols: SymbolIndex, graph: CallGraph, routes: set[str], in_tests: Iterable[ValueReference]
+    ) -> None:
         self._symbols, self._graph = symbols, graph
         self._references = (*graph.references, *in_tests)
         self._places: dict[libcst.CSTNode, str] = {}
-        """The arguments of ``Depends``, each with the name that it resolves to."""
+        """The arguments of ``Depends`` and what registers a route, each with the name that it resolves to."""
         self._in_partial: set[str] = set()
         reader, found = CallableReader(symbols, graph.code, graph.callers), set[str]()
         for site in graph.code.calls:
+            if (route := _registered_route(site, symbols)) is not None:
+                self._places[route] = symbols.resolve(route, site.scope) or ""
             given = argument(site.node, 0, "dependency")
             if given is None or symbols.resolve(site.node.func, site.scope) not in names.DEPENDENCY_MARKERS:
                 continue
@@ -116,7 +127,7 @@ class _Registered:
                 if (is_object or thing.kind == "function") and name in symbols.functions:
                     found.add(name or "")
                     self._in_partial |= {name or ""} if is_partial else set()
-        self.functions = sorted(found)
+        self.functions = sorted(found | routes)
         """The functions of the project that FastAPI calls for them; for an object, its ``__call__``."""
 
     def other_use(self, function: str) -> OtherUse | None:
@@ -160,7 +171,7 @@ class _Registered:
         )
 
     def _other_use_of(self, made: Site[libcst.Call]) -> OtherUse | None:
-        """Return where the result of a call goes, unless that is ``Depends``, at once or by a variable of a module."""
+        """Return where the result of a call goes, unless that is for FastAPI, at once or by a variable of a module."""
         if self._is_for_fastapi(made.node, made.module):
             return None
         around = self._parents(made.module)[made.node]
@@ -176,7 +187,7 @@ class _Registered:
         return OtherUse(made.caller, self._symbols.span_of(made.module, made.node).line, is_call=False)
 
     def _is_for_fastapi(self, node: libcst.BaseExpression, module: str) -> bool:
-        """Tell whether a place gives something to ``Depends``, or names what an application overrides."""
+        """Tell whether a place gives something to FastAPI, or names what an application overrides."""
         if node in self._places:
             return True
         parents, around = self._parents(module), node
@@ -191,6 +202,19 @@ class _Registered:
 
     def _parents(self, module: str) -> Mapping[libcst.CSTNode, libcst.CSTNode]:
         return self._symbols.index.modules[module].wrapper.resolve(ParentNodeProvider)
+
+
+def _registered_route(site: Site[libcst.Call], symbols: SymbolIndex) -> libcst.BaseExpression | None:
+    """Return the route that a call registers, as ``router.add_api_route("/", route)`` or ``router.get("/")(route)``."""
+    kind, position, keywords = "", 0, ["func"]
+    match site.node.func:
+        case libcst.Call(func=libcst.Attribute(attr=libcst.Name(value=method))):
+            kind = DECORATORS.get(method, "")
+        case libcst.Attribute(attr=libcst.Name(value=method)) if method in ADDERS:
+            kind, position, *keywords = ADDERS[method]
+        case func if (name := symbols.resolve(func, site.scope)) in BUILDERS:
+            kind, position, *keywords = BUILDERS[name or ""]
+    return argument(site.node, position, *keywords) if kind in ROUTES else None
 
 
 def _gets_session(name: str, symbols: SymbolIndex) -> bool:

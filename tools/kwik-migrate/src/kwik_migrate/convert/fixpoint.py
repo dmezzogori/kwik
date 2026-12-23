@@ -218,8 +218,8 @@ class Facts:
         )
         self.test_modules = symbols.test_modules
         self.families = Families.build(graph)
-        self.session_dependencies = find_session_dependencies(symbols, graph, self.families, fixtures.passed_on)
-        """Those that kwik gives the session: it wants coroutine functions there, whatever they do with it."""
+        self.session_dependencies = find_session_dependencies(symbols, graph, self.families, roots, fixtures.passed_on)
+        """Those and the routes that kwik gives the session: it wants coroutine functions there, whatever they do."""
         self.stores = find_stores(symbols, config, graph)
         self.forced, self.missing, self.unfit = find_forced(
             symbols, manifest, self.families, given_to_kwik(symbols, manifest, self.stores, roots), self.test_modules

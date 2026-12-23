@@ -808,7 +808,7 @@ class _Rules:
 
     def _plain_dependencies(self, told: Collection[str]) -> Iterator[Entry]:
         """
-        Yield ``CV021`` for each dependency that stays sync and gets the session from kwik, which warns about it then.
+        Yield ``CV021`` for each dependency or route that stays sync and gets the session from kwik, which warns then.
 
         One that has an entry already, or is ``told`` of, has none: what that asks for makes it a coroutine function, or
         says why it is none.
