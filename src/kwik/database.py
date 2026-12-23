@@ -480,7 +480,8 @@ def after_commit[**P](
     The release of a savepoint of the session (``begin_nested()``) runs nothing: its callbacks wait for the
     outermost commit. The rollback of a savepoint drops the callbacks that were registered since it began, also
     those of savepoints inside it that were released, and no others. A rollback of the outermost transaction,
-    ``close()``, ``reset()`` and ``invalidate()`` drop all.
+    ``close()``, ``reset()`` and ``invalidate()`` drop all. A ``rollback()`` before the session has begun a
+    transaction does nothing, as in SQLAlchemy: what was registered until then waits for the next commit.
 
     Callbacks run in registration order. Coroutine functions are awaited on the event loop; other
     callables run in a worker thread, and an awaitable they return is awaited on the loop. A failing
