@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from kwik_migrate.convert.analysis import Analysis
-from kwik_migrate.convert.findings import ANNOTATE
+from kwik_migrate.convert.findings import ANNOTATE, ANNOTATE_FACTORY
 
 from .conftest import analyse_, check_invariants, project
 from .snippets import (
@@ -161,22 +161,22 @@ STORE = (
 
 
 @pytest.mark.parametrize(
-    ("body", "line"),
+    ("body", "line", "fix"),
     [
-        ("with self.made() as s:\n            s.add(1)", "self.made()"),
-        ("with self.made() as s, s.begin():\n            s.add(1)", "self.made()"),
-        ("s = self.made()\n        s.add(1)\n        s.commit()", "s.commit()"),
+        ("with self.made() as s:\n            s.add(1)", "self.made()", ANNOTATE_FACTORY),
+        ("with self.made() as s, s.begin():\n            s.add(1)", "self.made()", ANNOTATE_FACTORY),
+        ("s = self.made()\n        s.add(1)\n        s.commit()", "s.commit()", ANNOTATE),
     ],
 )
 @pytest.mark.parametrize("use", ["Store(local).add()", "store.add()"])
-def test_an_attribute_that_makes_sessions(tmp_path: Path, body: str, line: str, use: str) -> None:
+def test_an_attribute_that_makes_sessions(tmp_path: Path, body: str, line: str, fix: str, use: str) -> None:
     """Only the call that makes the object shows it, which has its entry; with a type, the conversion does the rest."""
     source = (
         f"{IMPORTS}{STORE.format(body)}store = Store(local)\n{ROUTE}{use}\n    return create_session(engine).scalar(1)"
     )
     a = source_analysis(tmp_path / "first", source)
     assert blocked(a)[0] == (line, "CV022")
-    assert a.blocked[0].fix == ANNOTATE
+    assert a.blocked[0].fix == fix
     a = source_analysis(tmp_path / "typed", source.replace("(self, made)", "(self, made: sessionmaker)"))
     assert (blocked(a), names(a)) == ([], {"route", "Store.add"})
 

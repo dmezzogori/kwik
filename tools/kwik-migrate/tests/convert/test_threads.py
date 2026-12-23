@@ -502,6 +502,36 @@ def test_an_event_loop_of_a_function_that_comes_by_name_or_with_a_star(tmp_path:
     assert "`app.m.go` becomes a coroutine" in left.message
 
 
+@pytest.mark.parametrize("missing", ["return asyncio.run(notify(1))", "running = None"])
+def test_an_event_loop_for_where_none_runs(tmp_path: Path, missing: str) -> None:
+    """A function that tries to get the one that runs, and starts its own when there is none, is right everywhere."""
+    before = (
+        "async def notify(n):\n    return n\ndef go():\n    try:\n        running = asyncio.get_running_loop()\n"
+        f"    except RuntimeError:\n        {missing}\n    if running is None:\n        return asyncio.run(notify(1))\n"
+        "    return running.create_task(notify(1))\nKEPT = {'a': go}\n"
+    )
+    source = {"pyproject.toml": "", "src/app/m.py": f"{HEADER}{before}{SYNC}return KEPT[qs]()\n"}
+    assert convert_files(tmp_path, source).entries == []
+
+
+@pytest.mark.parametrize(
+    ("start", "is_right"),
+    [
+        ("threading.Thread(target=lambda: asyncio.run(fn(*args))).start()", True),
+        ("threading.Timer(1, lambda: asyncio.run(fn(*args))).start()", True),
+        ("made.submit(lambda: made(lambda: asyncio.run(fn(*args))))", True),
+        ("made(lambda: asyncio.run(fn(*args)))", False),
+    ],
+)
+def test_an_event_loop_in_a_lambda(tmp_path: Path, start: str, *, is_right: bool) -> None:
+    """In a thread of its own, it is right whatever it runs."""
+    before = f"import threading\nasync def notify(n):\n    return n\ndef go(fn, *args):\n    {start}\n"
+    source = {"pyproject.toml": "", "src/app/m.py": f"{HEADER}{before}{SYNC}return go(notify, 1)\n"}
+    project = convert_files(tmp_path, source)
+    assert before in project.files["src/app/m.py"]
+    assert [entry.code for entry in project.entries if entry.severity == "edit"] == ([] if is_right else ["CV030"])
+
+
 @pytest.mark.parametrize(
     "body",
     [

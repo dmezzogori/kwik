@@ -425,6 +425,8 @@ APP_SESSION_FACTORY = ("state", "SessionLocal")
 
 ASYNCIO_RUN = "asyncio.run"
 """Starts an event loop for a coroutine, which fails where one runs already."""
+RUNNING_LOOP = "asyncio.get_running_loop"
+"""Gives the event loop that runs, and raises a ``RuntimeError`` where none does."""
 LOOP_STARTERS = frozenset({ASYNCIO_RUN, "asyncio.Runner", "anyio.run", "asgiref.sync.async_to_sync"})
 """What starts an event loop, for a coroutine or for several."""
 RUN_UNTIL_COMPLETE = "run_until_complete"

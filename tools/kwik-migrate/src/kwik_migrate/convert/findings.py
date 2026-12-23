@@ -186,6 +186,9 @@ VOWELS = frozenset("aeiou")
 
 AWAIT_IT = "await it in the event loop, or add the function that calls it to `async_roots`"
 ANNOTATE = "annotate the object with its async class, as in `db: AsyncSession`, and convert again"
+ANNOTATE_FACTORY = (
+    "annotate the factory with its async class, as in `factory: async_sessionmaker[AsyncSession]`, and convert again"
+)
 ANNOTATE_MADE = (
     "annotate the parameter of `__init__` that gets it, as in `db: AsyncSession` or `context: Context`, and convert "
     "again"

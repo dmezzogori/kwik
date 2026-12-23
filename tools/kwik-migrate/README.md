@@ -182,9 +182,10 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
      another value too. Such code may be right, so look at these calls yourself;
    - where a function goes that the first conversion made a coroutine only because it called `asyncio.run`, and that
      uses neither a session nor kwik: nothing shows by then that it was a plain function, unless a call in sight drops
-     what it gives or uses it as a plain value. A table that has it (`CV022`), and a property or an `__init__` that hands
-     on or keeps what it gives (`CV030`), have their entry in the first report alone, unless the function is in
-     `async_roots` by its own name;
+     what it gives, as `main()` under `if __name__ == "__main__":` does, or uses it as a plain value. A call there that
+     hands it on, as `sys.exit(main())` or `print(main())` (`CV022`), a table that has it (`CV022`), and a property or an
+     `__init__` that hands on or keeps what it gives (`CV030`), have their entry in the first report alone, unless the
+     function is in `async_roots` by its own name;
    - that a coroutine is lost on a way that the tool cannot follow, such as a scheduler of another package
      (`scheduler.add_job(load)`), when the function is in `async_roots`, which says that what calls it awaits it. A
      registry of the application is followed, whether a decorator fills it or a call such as `bus.on("name", load)`: its

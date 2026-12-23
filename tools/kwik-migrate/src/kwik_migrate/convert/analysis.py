@@ -100,6 +100,7 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, cast
 
 import libcst
+from libcst import matchers
 
 from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.aliases import retyped_elsewhere
@@ -1340,7 +1341,7 @@ class _Outcome:
         facts, inside = self.facts, self.final.inside
         settled = inside | facts.asynchronous | facts.kept.keys() | facts.in_task.keys() | facts.excluded
         loops = [use for use in facts.uses.uses if use.kind == "loop" and use.holder not in settled]
-        loops = [use for use in loops if use.target != KEPT_RUNNER]
+        loops = [use for use in loops if use.target != KEPT_RUNNER and not self._asks_for_loop(use.code.scope)]
         calls = {
             site.node
             for site in (facts.graph.code.calls if loops else ())
@@ -1362,6 +1363,13 @@ class _Outcome:
                 if LOCALS in use.holder or not self._shows_coroutine(cast("Site[libcst.Call]", use.code)):
                     fix = findings.AWAIT_BY_HAND.format(use.holder)
                 self._record(Blocked(use.site, use.target, use.holder, "CV022", reason, fix=fix), ("loop", use.site))
+
+    def _asks_for_loop(self, scope: Scope) -> bool:
+        """Tell whether a function tries to get the event loop that runs, and so has a way for when none does."""
+        symbols, raw = self.facts.symbols, self.facts.symbols.raw_functions.get(scope)
+        tried = () if raw is None else matchers.findall(raw.node.body, matchers.Try())
+        calls = (call for one in tried for call in matchers.findall(one.body, matchers.Call()))
+        return any(symbols.resolve(call.func, scope) == names.RUNNING_LOOP for call in calls)
 
     def _shows_coroutine(self, code: Site[libcst.Call]) -> bool:
         """Tell whether an ``await`` can take the place of a call that runs a coroutine in an event loop of its own."""
@@ -2266,7 +2274,9 @@ class _Outcome:
                 continue
             # In a function that cannot await, a type would not help.
             code, _, _ = self._finding(use.code.owner, use.code.caller, None, module=use.code.module)
-            fix = findings.ANNOTATE if code == "CV022" else None
+            # What ``with`` enters and is a session is the call of a factory, and has no variable before that.
+            is_made = isinstance(node, libcst.Call) and use.target == names.SESSION.rpartition(".")[2]
+            fix = (findings.ANNOTATE_FACTORY if is_made else findings.ANNOTATE) if code == "CV022" else None
             # On the sync side, another call gives it a sync one.
             callers = {use.code.caller, *(site.caller for site in sites)}
             is_shared = not callers.isdisjoint(facts.pinned.keys() - only_async) or any(map(self._gives_sync, sites))

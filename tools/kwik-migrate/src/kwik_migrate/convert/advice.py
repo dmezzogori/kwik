@@ -162,7 +162,7 @@ class Advice:
         if is_lambda and item.within in self._lambda_at:
             return self._of_lambda(self._lambda_at[item.within])
         # An annotation is no help in a function that cannot await what it would show.
-        if item.fix is not None and (own is None or item.fix != findings.ANNOTATE):
+        if item.fix is not None and (own is None or item.fix not in {findings.ANNOTATE, findings.ANNOTATE_FACTORY}):
             return item.fix
         # A session that ``with`` opens and closes has its place there, also when ``async with`` does it.
         is_entered = FIXES.get(item.holder.rpartition(".")[2]) == ENTER_ASYNC

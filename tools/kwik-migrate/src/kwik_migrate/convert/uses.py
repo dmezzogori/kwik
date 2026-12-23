@@ -12,7 +12,7 @@ as such a call.
 from __future__ import annotations
 
 from dataclasses import astuple, dataclass, field, replace
-from functools import cached_property
+from functools import cached_property, partial
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -467,10 +467,23 @@ class _Finder:
             return resolve_on_session(call, scope=site.scope, symbols=symbols)
         return None
 
+    @cached_property
+    def _run_elsewhere(self) -> set[libcst.BaseExpression]:
+        """The lambdas that a thread or an executor runs: they may start an event loop, since none runs there."""
+        found = set()
+        for site in self._code.calls:
+            if any(isinstance(arg.value, libcst.Lambda) for arg in site.node.args):
+                resolve = partial(self._symbols.resolve, scope=site.scope)
+                made = arguments.run_elsewhere(site.node, resolve)
+                made = made or arguments.call_in_started_thread(site.node, resolve)
+                found |= set() if made is None else {made.func}
+        return found
+
     def _read_call(self, site: Site[libcst.Call]) -> None:
         call, scope = site.node, site.scope
         self._read_factory(site)
-        if (starter := started_loop(call, scope, self._symbols)) is not None:
+        starter = started_loop(call, scope, self._symbols)
+        if starter is not None and self._run_elsewhere.isdisjoint(site.within):
             self._add(site, "await", "loop", starter)
         self._read_sync_object(site)
         self._read_offload(site)
