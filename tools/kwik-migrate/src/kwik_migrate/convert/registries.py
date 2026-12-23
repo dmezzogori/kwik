@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.tables import parameter_of
+from kwik_migrate.convert.tables import makes_text, parameter_of
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -88,12 +88,6 @@ class Registries:
         if parameter is None or self._runs(definitions[0], parameter):
             return [Place(scope, arg.value)]
         return self._find(definitions[0], parameter)
-
-
-def _has_text(call: libcst.Call) -> bool:
-    """Tell whether a call gets a text before the other arguments, as that of a logger does."""
-    texts = libcst.SimpleString | libcst.FormattedString | libcst.ConcatenatedString
-    return any(isinstance(arg.value, texts) for arg in call.args[:2])
 
 
 def _reads(node: libcst.CSTNode, wanted: Collection[str]) -> bool:
@@ -224,6 +218,5 @@ class _Keeps(libcst.CSTVisitor):
         name = self._symbols.resolve(call.func, self._scope)
         if name in READS or (name == "builtins.setattr" and call.args and self._is_of_it(call.args[0].value)):
             return
-        if isinstance(call.func, libcst.Attribute) and call.func.attr.value in names.LOG_METHODS and _has_text(call):
-            return
-        self._give(call)
+        if not makes_text(call):
+            self._give(call)

@@ -1130,10 +1130,10 @@ class _Outcome:
             if around.wrapper is not None
         ]
         seeds = [i for i in infos if SEED in facts.roots.async_reasons.get(i.name, ()) and self._runs_async(i)]
+        session = ASYNC.of_kind(names.SESSION)
         given += [
-            (facts.symbols.raw_functions[info.scope], ((session, ASYNC.of_kind(names.SESSION)),))
+            (facts.symbols.raw_functions[info.scope], tuple((one, session) for one in self._sessions_of_seed(info)))
             for info in seeds
-            if (session := self._session_of_seed(info)) is not None
         ]
         return [*self._modules_with_async(), *(info.scope for info in infos)], given
 
@@ -1150,17 +1150,22 @@ class _Outcome:
         found = {name for name in found if name not in facts.shares and not facts.config.matches_keep_sync(name)}
         return [scopes[name] for name in sorted(found)]
 
-    def _session_of_seed(self, info: FunctionInfo) -> str | None:
-        """Return the parameter of a function that kwik gives a session: the first that no ``partial`` has filled."""
+    def _sessions_of_seed(self, info: FunctionInfo) -> list[str]:
+        """
+        Return the parameters of a function that kwik may give a session.
+
+        That is the first one that is not filled where the function is named: a ``partial`` there fills others. Which
+        of these places kwik has is not asked.
+        """
         symbols, own = self.facts.symbols, [one.name for one in info.parameters if one.kind.startswith("positional")]
-        filled = int(info.scope.self_name is not None)
+        filled = set()
         for reference in self.facts.graph.references:
-            if reference.function == info.name and (call := reference.call) is not None:
-                scope = symbols.scope_named(reference.holder, reference.module)
-                if symbols.resolve(call.func, scope) == names.PARTIAL:
-                    filled += sum(arg.keyword is None for arg in call.args) - 1
-                    break
-        return next(iter(own[filled:]), None)
+            if reference.function == info.name:
+                call, scope = reference.call, symbols.scope_named(reference.holder, reference.module)
+                is_partial = call is not None and symbols.resolve(call.func, scope) == names.PARTIAL
+                filled.add(sum(arg.keyword is None for arg in call.args) - 1 if call is not None and is_partial else 0)
+        first = int(info.scope.self_name is not None)
+        return [name for place in sorted(filled or {0}) for name in own[first + place :][:1]]
 
     def place_untyped(self) -> None:
         """Record what functions await on an async object that only the calls of async code show them to have."""
@@ -1491,10 +1496,13 @@ class _Outcome:
             is_run = partial(self._is_run, function=name)
             places = registries.places_of(name)
             found |= {name} if places else set()
-            lost = (one for one in places if not facts.references.are_awaited(one.node, is_run))
-            if (place := next(lost, None)) is not None:
+            kept = ((one, facts.references.kept_by(one.node, is_run)) for one in places)
+            if (lost := next((one for one in kept if one[1].handling != "awaited"), None)) is not None:
+                place, elsewhere = lost
                 site = CallSite(place.scope.module, *astuple(facts.symbols.span_of(place.scope.module, place.node)))
                 reason = findings.REGISTERED.format(place.scope.name, "it")
+                if elsewhere.handling in findings.TAKEN_ELSEWHERE:
+                    reason += self._why_kept(elsewhere, findings.TAKEN_ELSEWHERE)[1]
                 self._record(Blocked(site, name, place.scope.name, "CV011", reason), ("registry", site))
         return found
 

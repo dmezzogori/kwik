@@ -918,6 +918,20 @@ def test_a_seed_whose_session_has_no_type(tmp_path: Path, seed: str, given: str)
     assert "annotate the object with its async class" in (a.entries[0].fix or "")
 
 
+@pytest.mark.parametrize(
+    ("other", "given"),
+    [
+        ("def check(session: Session):\n    return partial(seed, session, None)\n", "seed"),
+        ("app = 1\nrun = partial(seed, 1, 2)\n", "partial(seed)"),
+    ],
+)
+def test_a_seed_that_other_code_fills(tmp_path: Path, other: str, given: str) -> None:
+    """What a ``partial`` somewhere else gives it says nothing of the call of kwik."""
+    seed = "def seed(db, settings=None):\n    db.flush()\n"
+    a = source_analysis(tmp_path, f"{KWIK_APP}{seed}{other}app = Kwik(api_router=router, seed_db={given})\n")
+    assert ("db.flush()", "CV022") in blocked(a)
+
+
 def test_a_seed_that_does_nothing_with_its_session(tmp_path: Path) -> None:
     """What it awaits on another object, or only adds, needs no finding."""
     seed = "def seed(db, settings):\n    db.add(1)\n    settings.flush()\n    made().flush()\n"

@@ -143,6 +143,7 @@ AWAITED = "TABLE = {'a': load}\nasync def run(name):\n    await TABLE[name](1)\n
     "use",
     [
         "made(TABLE['a'], 1)",
+        "made().error(TABLE['a'])",
         "made(TABLE)",
         "made(*TABLE)",
         "return TABLE[name]",
@@ -175,6 +176,8 @@ def test_a_table_whose_functions_go_somewhere_else_too(tmp_path: Path, use: str)
         "if TABLE and not TABLE.get(name):\n        made()",
         "return TABLE[name].__name__",
         "print(TABLE[name], f'{TABLE}')",
+        "print(f\"one of {', '.join(TABLE)}\")",
+        "made().warning('%s of %s', TABLE[name], TABLE)",
         "for name in TABLE:\n        made(name)",
         "for name, fn in TABLE.items():\n        made(name, fn.__doc__)",
         "copy = {name: TABLE[name] for name in TABLE}\n    return len(copy)",
@@ -649,6 +652,7 @@ BUS = (
 )
 
 
+@pytest.mark.parametrize("held", ["def __init__(self): self.items = {}", "items = {}"])
 @pytest.mark.parametrize(
     "more",
     [
@@ -668,9 +672,10 @@ BUS = (
         "class Sub(Bus):\n    def start(self): made(self)\nBUS = Sub()\n",
     ],
 )
-def test_a_registry_that_other_code_may_call_from(tmp_path: Path, more: str) -> None:
+def test_a_registry_that_other_code_may_call_from(tmp_path: Path, more: str, held: str) -> None:
     """That one method awaits its functions is not enough, when another place may call them too."""
-    a = source_analysis(tmp_path, f"{BUS}{more}@BUS.on('a')\n{LOAD}")
+    bus = BUS.replace("def __init__(self): self.items = {}", held)
+    a = source_analysis(tmp_path, f"{bus}{more}@BUS.on('a')\n{LOAD}")
     assert (names(a), codes(a)) == ({"load"}, ["CV011"])
 
 
@@ -681,6 +686,7 @@ def test_a_registry_that_other_code_may_call_from(tmp_path: Path, more: str) -> 
         "class Sub(Bus):\n    async def emit(self, key): await self.items[key]()\nBUS = Sub()\n",
         "BUS = Bus()\ndef other(x): return x.name, x.items()\n",
         "BUS = Bus()\nprint(BUS), isinstance(BUS, Bus)\n",
+        "BUS = Bus()\nmade().info('%s', BUS)\nBUSES = []\nBUSES.append(BUS)\n",
         "BUS = Bus()\nclass Page:\n    items: list\n    def count(self): return len(self.items)\n",
         "BUS = Bus()\nimport vendor\ndef f(): return vendor.items, vendor.pages.items, {}.items\n",
         "BUS = Bus()\nclass Go:\n    def __init__(self, b): self.b = b\n    async def go(self): await self.b.call(1)\n",

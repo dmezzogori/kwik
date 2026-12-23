@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
     from collections.abc import Set as AbstractSet
 
-    from kwik_migrate.convert.calls import CallGraph, ValueReference
+    from kwik_migrate.convert.calls import CallGraph
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import SymbolIndex
@@ -132,17 +132,25 @@ class Tables:
         """What something is put in that is no such table: a parameter may be one."""
         self.put_later: dict[libcst.Name, list[object]] = {}
         """The names in what is put there, each with what stands for its tables."""
+        self._under: dict[libcst.BaseExpression, frozenset[str]] = {}
+        """For the functions that an object has, the attributes that may have them."""
+        self._objects: dict[libcst.Name, list[libcst.Call]] = {}
+        """The calls around the names in what is put in a table later, as ``Spec(load)``."""
         self._read_filled()
         self._callers = graph.callers
         self._packages = {name.partition(".")[0] for name in symbols.module_scopes}
-        self._under = {
-            reference.node: found for reference in graph.references if (found := self._attributes_with(reference))
-        }
-        """For the functions that an object has, the attributes that may have them."""
+        for reference in graph.references:
+            scope = symbols.scope_named(reference.holder, reference.module)
+            if found := self._attributes_with(reference.node, reference.call, scope):
+                self._under[reference.node] = found
         self._read_as = frozenset().union(*self._under.values())
         self._unknown: dict[libcst.Attribute, Scope] = {}
         """The reads of such an attribute where no type says what the object is, each with its scope."""
         self._reads_of: dict[str, list[libcst.Attribute]] | None = None
+        self._related_to: dict[str, list[str]] = {}
+        self._loose: dict[str, Gone | None] = {}
+        self._known: dict[str, list[tuple[Gone, set[str | None]]]] = {}
+        self._had: dict[Gone | Things, set[libcst.BaseExpression]] = {}
         self._made: dict[str, list[Site[libcst.Call]]] = {}
         for site in graph.code.calls:
             if not site.is_quoted and (cls := self._class_of(site.node, site.scope)) is not None:
@@ -187,6 +195,11 @@ class Tables:
             if not is_own and any(isinstance(binding, Received) for binding in bindings):
                 # What a function is given and keeps for others is followed from there.
                 self._named.setdefault(one, scope.module)
+        for call in _calls_in(value):
+            for one in (name for arg in call.args for name in names_in(arg.value) if _gives(arg.value, name)):
+                self._objects[one] = [*_calls_in(value)]
+                if found := self._attributes_with(one, call, scope):
+                    self._under[one] = found
         return True
 
     def table_name(self, node: libcst.BaseExpression, scope: Scope) -> object:
@@ -194,14 +207,32 @@ class Tables:
         symbols, name, bindings = self._symbols, None, []
         resolved = symbols.resolve(node, scope)
         if bindings := [*symbols.variable_bindings(resolved)]:
-            name = resolved
+            name = self._key(resolved)
         elif isinstance(node, libcst.Name):
             binder, bindings = symbols.possible_bindings(node.value, scope)
             name = (binder, node.value)
         elif isinstance(node, libcst.Attribute) and (cls := symbols.type_of(node.value, scope)) in symbols.classes:
             bindings = [binding for binding, _ in symbols.attribute_bindings(cls or "", node.attr.value)]
-            name = (cls, node.attr.value)
+            owners = [binding.scope.name for binding in bindings if self._is_shared(binding)]  # type: ignore[union-attr]
+            name = (next(iter(owners), cls), node.attr.value)
         return name if any(map(self._binds_table, bindings)) else None
+
+    def _key(self, variable: str | None) -> object:
+        """Return what stands for a variable: for one of a class, the class and the name, as for any attribute."""
+        owner, _, name = (variable or "").rpartition(".")
+        return (owner, name) if owner in self._symbols.classes else variable
+
+    def _put_in_attribute(self, classes: Iterable[str], name: str) -> list[Assigned]:
+        """Return what is put in the table that some classes, or their objects, have as an attribute."""
+        related = dict.fromkeys(one for cls in classes for one in self._related(cls))
+        return [binding for one in related for binding in self._put.get((one, name), ())]
+
+    def _is_shared(self, binding: Binding) -> bool:
+        """Tell whether the body of a class makes a table, which is that of all classes that derive from it."""
+        match binding:
+            case Assigned(value=value, scope=scope) if scope.kind == "class":
+                return isinstance(value, CONTAINERS) or (isinstance(value, libcst.Call) and self._copies(value, scope))
+        return False
 
     def _binds_table(self, binding: Binding) -> bool:
         match binding:
@@ -270,80 +301,117 @@ class Tables:
         return min(found, key=self._place, default=None)
 
     def _related(self, cls: str) -> list[str]:
-        """Return the classes that share their attributes with one: its bases, and those that derive from it."""
-        return list(dict.fromkeys((*self._symbols.family(cls), *self._symbols.order_behind(cls))))
+        """Return the classes that may share their attributes with one: the bases of all that an object of it may be."""
+        if cls not in self._related_to:
+            symbols = self._symbols
+            found = dict.fromkeys(base for one in symbols.family(cls) for base in symbols.order_behind(one))
+            self._related_to[cls] = [*dict.fromkeys((cls, *found))]
+        return self._related_to[cls]
 
     def read_elsewhere(self, name: libcst.BaseExpression) -> tuple[Gone, str] | None:
         """
-        Return a place that may take a function out of the table of an object where that is not followed.
+        Return a place that may take a function out of its table where that is not followed.
 
-        ``name`` puts it there. The place reads the attribute, which comes with it, of an object of which nothing says
-        what it is, or gives the object to code that is not in sight: then there is no attribute.
+        ``name`` puts it there. The place reads the attribute that has the table, which comes with it, of an object that
+        may be the one with it, or gives such an object to code that is not in sight: then there is no attribute.
+
+        Not seen: a read by ``__dict__``, ``attrgetter``, ``popitem`` or a pattern, one of an object with a protocol as
+        its type, and an object that is set on one of a library, but for the state of an application. It is asked of
+        what is put in a table later, and not of what a table is written with.
         """
-        for key in self.put_later.get(name, ()) if isinstance(name, libcst.Name) else ():
-            if not isinstance(key, tuple) or not isinstance(key[0], str):
-                continue
-            if (gone := self._loose_reads.get(key[1])) is not None:
-                return gone, key[1]
-            for cls in self._related(key[0]):
-                if (gone := self._given_objects.get(cls)) is not None:
-                    return gone, ""
-        return None
+        if name not in self.put_later:
+            return None
+        inside = self._under.get(name, frozenset())  # these have the function, and not its table
+        if named := sorted(inside & self._read_by_name.keys()):
+            return self._read_by_name[named[0]], named[0]
+        holders = sorted(one for one in self._holders.get(name, ()) if one[1] not in inside)
+        related = {base for cls, _ in holders if cls in self._symbols.classes for base in self._related(cls)}
+        for attribute in dict.fromkeys(attribute for _, attribute in holders):
+            if (gone := self._loose_read(attribute) or self._lost_read(attribute, related, name)) is not None:
+                return gone, attribute
+        given = [gone for cls in related if (gone := self._given_objects.get(cls)) is not None]
+        for call in self._objects.get(name, ()):  # type: ignore[call-overload]
+            given += [gone for gone in self._gone.get(call, {}).values() if gone.call is not None]
+        return (min(given, key=self._place), "") if given else None
 
     @cached_property
-    def _loose_reads(self) -> dict[str, Gone]:
-        """The first read of each attribute with a table, by its name, where the object is not known."""
-        wanted = {key[1] for key in self._put if isinstance(key, tuple) and isinstance(key[0], str)}
-        found: dict[str, Gone] = {}
+    def _by_attribute(self) -> dict[str, list[Gone]]:
+        """The reads of each attribute, by its name, in the order of the source."""
+        found: dict[str, list[Gone]] = {}
         for read in self._code.reads:
-            name, holder = read.node.attr.value, read.node.value
-            if name in wanted and name not in found and self._is_loose(holder, read.scope):
-                found[name] = Gone(read.scope, read.node, None)
+            found.setdefault(read.node.attr.value, []).append(Gone(read.scope, read.node, None))
+        return {name: sorted(reads, key=self._place) for name, reads in found.items()}
+
+    def _loose_read(self, attribute: str) -> Gone | None:
+        """Return the first read of an attribute where it is not known what the object is, also by ``getattr``."""
+        if attribute not in self._loose:
+            reads = self._by_attribute.get(attribute, ())
+            found = (one for one in reads if self._is_loose(one.node.value, one.scope))  # type: ignore[attr-defined]
+            self._loose[attribute] = next(found, None) or self._read_by_name.get(attribute)
+        return self._loose[attribute]
+
+    @cached_property
+    def _read_by_name(self) -> dict[str, Gone]:
+        """The first call of ``getattr`` with each name."""
+        found: dict[str, list[Gone]] = {}
         for site in self._code.calls:
             match site.node.args:
                 case [_, libcst.Arg(value=libcst.SimpleString() as text), *_] if (
-                    text.evaluated_value in wanted
-                    and self._symbols.resolve(site.node.func, site.scope) == "builtins.getattr"
+                    self._symbols.resolve(site.node.func, site.scope) == "builtins.getattr"
                 ):
-                    found.setdefault(str(text.evaluated_value), Gone(site.scope, site.node, None))
-        return found
+                    found.setdefault(str(text.evaluated_value), []).append(Gone(site.scope, site.node, None))
+        return {name: min(calls, key=self._place) for name, calls in found.items()}
+
+    def _lost_read(self, attribute: str, related: AbstractSet[str], name: libcst.BaseExpression) -> Gone | None:
+        """Return the first read of an attribute of ``related`` classes that is not seen to have what ``name`` puts."""
+        if attribute not in self._known:
+            self._known[attribute] = [
+                (read, {*self._symbols.classes_read(holder, read.scope)[0], self._symbols.type_of(holder, read.scope)})
+                for read in self._by_attribute.get(attribute, ())
+                for holder in [read.node.value]  # type: ignore[attr-defined]
+            ]
+        for read, classes in self._known[attribute]:
+            if related.isdisjoint(classes):
+                continue
+            if read not in self._had:
+                things = self._read(read.node, read.scope)
+                if things not in self._had:  # most reads of one table give the same
+                    self._had[things] = {thing.node for thing in self.all_in(things, with_objects=True)}
+                self._had[read] = self._had[things]
+            if name not in self._had[read]:
+                return read
+        return None
 
     def _is_loose(self, holder: libcst.BaseExpression, scope: Scope) -> bool:
-        """Tell whether the attributes of an object are not followed: it is not known, or a class by its object."""
-        match holder:
-            case libcst.Attribute(attr=libcst.Name(value="__class__")):
-                return True
-            case libcst.Call(func=func) if self._symbols.resolve(func, scope) == "builtins.type":
-                return True
+        """Tell whether nothing says what an object is whose attribute is read: it is no module or class either."""
         symbols, name = self._symbols, self._symbols.resolve(holder, scope) or ""
-        is_named = name in symbols.classes or name in symbols.module_scopes or name in symbols.functions
-        is_outside = bool(name) and name.partition(".")[0] not in self._packages
-        is_known = is_named or is_outside or symbols.type_of(holder, scope) is not None
+        is_named = name in symbols.module_scopes or name in symbols.functions or symbols.reads_class(holder, scope)
+        # What is kept in the state of an application is named after its class.
+        is_outside = bool(name) and name.partition(".")[0] not in self._packages and ".state." not in name
+        is_known = is_named or is_outside or not self._has_no_type(holder, scope)
         return not is_known and not self._is_foreign(holder, scope, set())
+
+    def _has_no_type(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether the type of an object says nothing, as ``Any``, or is not known."""
+        type_ = self._symbols.type_of(node, scope)
+        return type_ is None or type_ in UNTYPED
 
     @cached_property
     def _given_objects(self) -> dict[str, Gone]:
-        """The first call that gives an object of each class with a table to code that is not in sight."""
-        related = {cls for key in self._put if isinstance(key, tuple) for cls in self._classes_with(key[0])}
-        found: dict[str, Gone] = {}
-        for site in self._code.calls if related else ():
+        """The first call that gives each class of the project, or an object of it, to code that is not in sight."""
+        found: dict[str, list[Gone]] = {}
+        for site in self._code.calls:
             call, scope = site.node, site.scope
-            callee = self._symbols.resolve(without_subscript(call.func), scope) or ""
-            if (
-                site.is_quoted
-                or callee in names.ONLY_LOOKED_AT
-                or self.is_open(call, scope)
-                or self.is_known(call, scope)
-            ):
+            is_own = self.is_open(call, scope) or self.is_known(call, scope)
+            if site.is_quoted or is_own or call in self._filling or self.is_looked_at(call, scope):
                 continue
             for arg in call.args:
                 items = [arg.value, *(one.value for one in getattr(arg.value, "elements", ()))]
-                for cls in {self._symbols.type_of(item, scope) or "" for item in items} & related:
-                    found.setdefault(cls, Gone(scope, arg.value, call))
-        return found
-
-    def _classes_with(self, cls: object) -> list[str]:
-        return self._related(cls) if isinstance(cls, str) else []
+                classes = {self._symbols.type_of(item, scope) or "" for item in items}
+                classes |= {cls for item in items for cls in self._symbols.classes_read(item, scope)[0]}
+                for cls in classes & self._symbols.classes.keys():
+                    found.setdefault(cls, []).append(Gone(scope, arg.value, call))
+        return {cls: min(gone, key=self._place) for cls, gone in found.items()}
 
     def awaited_at(self, name: libcst.BaseExpression) -> Gone | None:
         """Return a place that gives it to a function which awaits it, once ``given_away`` has been asked for it."""
@@ -391,10 +459,8 @@ class Tables:
         found = {self._symbols.type_of(*call) for call in calls if self._class_of(*call) is None}
         return {cls for cls in found if cls is not None and cls in self._symbols.classes}
 
-    def _attributes_with(self, reference: ValueReference) -> frozenset[str]:
-        """Return the attributes that have a function which is given to the constructor of an object."""
-        scope = self._symbols.scope_named(reference.holder, reference.module)
-        node, call = reference.node, reference.call
+    def _attributes_with(self, node: libcst.BaseExpression, call: libcst.Call | None, scope: Scope) -> frozenset[str]:
+        """Return the attributes that have a function which a call gives to the constructor of an object."""
         while call is not None and self._passed_through(call, scope) is node:
             node, call = call, self._code.receivers.get(call)
         if call is None or self.is_open(call, scope):
@@ -412,32 +478,35 @@ class Tables:
         """
         unknown = self._unknown.get(name)  # type: ignore[call-overload]
         own = self._named[name] if unknown is None else unknown.module
-        words = {*self._under.get(name, ()), *self._variables.get(name, ())}
+        words = {*self._under.get(name, ()), *(word for _, word in self._holders.get(name, ()))}
         return {own, *self._getting.get(name, ())} | {
             module for module, others in self._code.words.items() if not words.isdisjoint(others)
         }
 
     @cached_property
-    def _variables(self) -> dict[libcst.BaseExpression, set[str]]:
-        """The names of variables and attributes that have what is put somewhere, but for those of functions alone."""
+    def _holders(self) -> dict[libcst.BaseExpression, set[tuple[str, str]]]:
+        """The variables of modules and attributes that have what is put somewhere, each after its module or class."""
         scopes = [*self._symbols.module_scopes.values(), *(cls.scope for cls in self._symbols.classes.values())]
-        bindings = [(name, binding) for scope in scopes for name, own in scope.bindings.items() for binding in own]
+        bindings = [
+            ((scope.name, name), binding) for scope in scopes for name, own in scope.bindings.items() for binding in own
+        ]
         for cls in self._symbols.classes:
             for name in self._symbols.written_attributes(cls):
-                bindings += [(name, binding) for binding, _ in self._symbols.attribute_bindings(cls, name)]
+                bindings += [((cls, name), binding) for binding, _ in self._symbols.attribute_bindings(cls, name)]
         for key, put in self._put.items():
-            name = key[1] if isinstance(key, tuple) else str(key).rpartition(".")[2]
-            bindings += [(name, binding) for binding in put]
-        given = [(name, self._bound(binding)) for name, binding in bindings]
-        for sites in self._made.values():
+            owner, name = key if isinstance(key, tuple) else str(key).rpartition(".")[::2]
+            if getattr(owner, "kind", "") != "function":
+                bindings += [((getattr(owner, "name", owner), name), binding) for binding in put]
+        given = [(holder, self._bound(binding)) for holder, binding in bindings]
+        for cls, sites in self._made.items():
             for site in sites:
                 for arg in site.node.args:
                     names_ = self._attributes_of(site.node, arg, site.scope)
-                    given += [(name, self._read(arg.value, site.scope)) for name in names_]
-        found: dict[libcst.BaseExpression, set[str]] = {}
-        for name, things in given:
+                    given += [((cls, name), self._read(arg.value, site.scope)) for name in names_]
+        found: dict[libcst.BaseExpression, set[tuple[str, str]]] = {}
+        for holder, things in given:
             for thing in self.all_in(things, with_objects=True):
-                found.setdefault(thing.node, set()).add(name)
+                found.setdefault(thing.node, set()).add(holder)
         return found
 
     @cached_property
@@ -465,11 +534,12 @@ class Tables:
     @cached_property
     def _changed(self) -> set[libcst.BaseExpression]:
         """The tables that a call gets, or that are filled under another name: they may have more than is seen."""
-        looking = names.ONLY_LOOKED_AT | names.SAME_ITEMS.keys() | names.JOINED_ITEMS | names.MAKES_TABLE | FIRST_ITEM
+        looking = names.SAME_ITEMS.keys() | names.JOINED_ITEMS | names.MAKES_TABLE | FIRST_ITEM | {PARAMETRIZE}
         given = [*self._filled_elsewhere]
         for site in self._code.calls:
             call, scope = site.node, site.scope
-            if site.is_quoted or self._symbols.resolve(call.func, scope) in looking or call in self._filling:
+            is_same = self._symbols.resolve(call.func, scope) in looking or call in self._filling
+            if site.is_quoted or is_same or self.is_looked_at(call, scope):
                 continue
             for arg in call.args:
                 # A function of the project has it as its parameter, and what that one does with it is read there.
@@ -529,19 +599,21 @@ class Tables:
             bindings = looped
         elif binder is None or binder.kind != "function":
             bindings = [*looped, *self._symbols.variable_bindings(self._symbols.resolve(node, scope))]
-        put = self._put.get(self._symbols.resolve(node, scope), ()) or self._put.get((binder, node.value), ())
+        variable = self._key(self._symbols.resolve(node, scope))
+        put = self._put.get(variable, ()) or self._put.get((binder, node.value), ())
         return self._own(node, scope) | _all(map(self._bound, (*bindings, *put)))
 
     def _of_attribute(self, node: libcst.Attribute, scope: Scope) -> Things:
         name, holders = node.attr.value, self._read(node.value, scope)
         resolved = self._symbols.resolve(node, scope)
         bindings = [*self._symbols.variable_bindings(resolved), *self._put.get(resolved, ())]
+        bindings += self._put_in_attribute(self._symbols.classes_read(node.value, scope)[0], name)
         found = self._own(node, scope) | _all(self._attribute(holder, name) for holder in holders)
         if name == "__call__":
             found |= holders
         if (cls := self._symbols.type_of(node.value, scope)) in self._symbols.classes and cls is not None:
             bindings += [binding for binding, _ in self._symbols.attribute_bindings(cls, name)]
-            bindings += [binding for one in self._related(cls) for binding in self._put.get((one, name), ())]
+            bindings += self._put_in_attribute([cls], name)
             found |= self._solver.solve((cls, name), lambda: self._of_objects(cls, name))
         elif classes := self._classes_of_unknown(node, holders, scope):
             for one in sorted(classes):
@@ -555,7 +627,7 @@ class Tables:
         """Tell whether nothing says what an object is: it is no module or class either."""
         name = self._symbols.resolve(node, scope)
         is_object = name is None or bool(self._symbols.variable_bindings(name))
-        return is_object and self._symbols.type_of(node, scope) is None and not self._is_foreign(node, scope, set())
+        return is_object and self._has_no_type(node, scope) and not self._is_foreign(node, scope, set())
 
     def _is_foreign(self, node: libcst.BaseExpression, scope: Scope, seen: set[object]) -> bool:
         """
@@ -657,16 +729,18 @@ class Tables:
         return NOTHING
 
     def _from_callers(self, function: RawFunction, position: int) -> Things:
-        """Return the tables that the calls in sight give a parameter."""
+        """Return the tables that the calls in sight give a parameter, and the one that it has without them."""
 
         def compute() -> Things:
-            name = function.parameters[position][1].name.value
+            _, param = function.parameters[position]
+            name = param.name.value
             given = [
                 self._read(arg.value, passing.scope)
                 for passing in self._callers.get(function, ())
                 for arg in (() if passing.call is None else passing.call.args)
                 if passing.call is not None and self._parameter(function, passing.call, arg.value) == name
             ]
+            given += [] if param.default is None else [self._read(param.default, function.enclosing)]
             return frozenset(thing for thing in _all(given) if isinstance(thing.node, CONTAINERS))
 
         return self._solver.solve(("given", function, position), compute)
@@ -882,6 +956,11 @@ class Tables:
         """Tell whether a call is one of a function of the project."""
         return not self.is_known(call, scope) and bool(self._symbols.definitions_behind(call.func, scope))
 
+    def is_looked_at(self, call: libcst.Call, scope: Scope) -> bool:
+        """Tell whether a call only looks at what it is given, or makes a text of it."""
+        name = self._symbols.resolve(without_subscript(call.func), scope)
+        return name in names.ONLY_LOOKED_AT or (makes_text(call) and not self.is_open(call, scope))
+
     def is_followed(self, call: libcst.Call, arg: libcst.Arg, scope: Scope) -> bool:
         """
         Tell whether it is known what a call does with an argument, or that it only looks at it.
@@ -893,7 +972,7 @@ class Tables:
         is_given_back = arg.value is self._passed_through(call, scope) or (callee in FIRST_ITEM and arg is call.args[0])
         is_written_out = isinstance(arg.value, CONTAINERS) or arg.keyword is not None
         if (
-            callee in names.ONLY_LOOKED_AT
+            self.is_looked_at(call, scope)
             or call in self._filling
             or is_given_back
             or (is_written_out and self._copies(call, scope))
@@ -941,6 +1020,16 @@ def _parts(node: libcst.CSTNode) -> Iterator[libcst.CSTNode]:
                 yield part
 
 
+def makes_text(call: libcst.Call) -> bool:
+    """Tell whether a call is that of a logger, with a text before the other arguments, or ``", ".join(...)``."""
+    texts = libcst.SimpleString | libcst.FormattedString | libcst.ConcatenatedString
+    match call.func:
+        case libcst.Attribute(value=holder, attr=libcst.Name(value=method)):
+            is_logger = method in names.LOG_METHODS and any(isinstance(arg.value, texts) for arg in call.args[:2])
+            return is_logger or (method == "join" and isinstance(holder, texts))
+    return False
+
+
 def names_in(node: libcst.CSTNode) -> Iterator[libcst.Name]:
     """Yield the names in some code, without those of attributes and keywords."""
     if isinstance(node, libcst.Name):
@@ -948,6 +1037,14 @@ def names_in(node: libcst.CSTNode) -> Iterator[libcst.Name]:
     for part in _parts(node):
         if part is not getattr(node, "attr", None) and part is not getattr(node, "keyword", None):
             yield from names_in(part)
+
+
+def _calls_in(node: libcst.CSTNode) -> Iterator[libcst.Call]:
+    """Yield the calls in some code, those around others first."""
+    if isinstance(node, libcst.Call):
+        yield node
+    for part in _parts(node):
+        yield from _calls_in(part)
 
 
 def _item(value: libcst.BaseExpression) -> libcst.Dict:

@@ -149,6 +149,11 @@ GIVEN_BY_DECORATOR = "a decorator gives it to other code in line {}{}, which may
 CALLS_WITH_ASYNC = "gives an async session to its parameter `{}`, and does not await it"
 MAKE_IT_ASYNC = "make what is given there `async def`, and await the call"
 REGISTERED = "a decorator keeps {1}, or gives {1} to other code, in `{0}`: what calls {1} from there must await {1}"
+TAKEN_ELSEWHERE = {
+    "given": "; `{}` gives it, or what it is kept in, to other code in line {}",
+    "unknown": "; `{0}` uses the `{2}` of an object that may have it, in line {1}",
+}
+"""What is said after it when all calls in sight are right."""
 AWAIT_REGISTERED = "await what is called from there, and add what the decorator is written on to `async_roots`"
 AWAIT_CLOSURE = "await what a call of the function that `{}` gives returns"
 SPLIT = "split it by hand: an async version for the first and a sync one for the second"
@@ -351,7 +356,8 @@ class Findings:
     def _registered(self, items: Sequence[Blocked]) -> Entry:
         """Return the entry of a decorator that keeps functions which become coroutines."""
         become, them = _become(items)
-        message = f"{become}, and {REGISTERED.format(items[0].holder, them)}"
+        elsewhere = items[0].reason.removeprefix(REGISTERED.format(items[0].holder, "it"))
+        message = f"{become}, and {REGISTERED.format(items[0].holder, them)}{elsewhere}"
         return self._entry("CV011", items[0].site.module, items[0].site.line, message, AWAIT_REGISTERED)
 
     def _table(self, table: CallSite, items: Sequence[Blocked]) -> Entry:

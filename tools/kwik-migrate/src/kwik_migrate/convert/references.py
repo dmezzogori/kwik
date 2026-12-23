@@ -306,17 +306,27 @@ class References:
         while call is not None:  # what a function of the project does with it here is read by ``given_to``
             own.add(call)
             call = self._graph.code.receivers.get(call)
-        found = self._kept([reference.node], is_run, own)
-        for attribute in self.tables.attributes_with(reference.node) if found.handling in {"awaited", "alone"} else ():
+        return self._kept_in_all([reference.node], is_run, own)
+
+    def kept_by(self, node: libcst.BaseExpression, is_run: Callable[[Site[libcst.Call]], bool]) -> Kept:
+        """Return the same for the functions that some code puts in a table: ``alone`` when it is not known where."""
+        nodes = self.tables.put_in(node)
+        return self._kept_in_all(nodes, is_run) if nodes else Kept("alone")
+
+    def _kept_in_all(
+        self,
+        nodes: Sequence[libcst.BaseExpression],
+        is_run: Callable[[Site[libcst.Call]], bool],
+        own: AbstractSet[libcst.Call] = frozenset(),
+    ) -> Kept:
+        """Return the same, also for the attributes of objects that are not known: these may have the functions."""
+        found = self._kept(nodes, is_run, own)
+        attributes = dict.fromkeys(name for node in nodes for name in self.tables.attributes_with(node))
+        for attribute in attributes if found.handling in {"awaited", "alone"} else ():
             other = self._kept(self.tables.unknown_reads(attribute), is_run)
             if other.node is not None and not other.handling == found.handling == "awaited":
                 return replace(other, handling="unknown", attribute=attribute)
         return found
-
-    def are_awaited(self, node: libcst.BaseExpression, is_run: Callable[[Site[libcst.Call]], bool]) -> bool:
-        """Tell whether all that is done with the functions that some code puts in a table is right for coroutines."""
-        nodes = self.tables.put_in(node)
-        return bool(nodes) and self._kept(nodes, is_run).handling == "awaited"
 
     def _kept(
         self,
@@ -338,16 +348,17 @@ class References:
             default=None,
         )
         given = next((place for node in nodes if (place := self.tables.awaited_at(node)) is not None), None)
-        if gone is None and first is None and given is not None:
-            return Kept("awaited", given.scope.name, given.scope.module, given.node)
-        if gone is None and first is not None:
+        if gone is None and (first is not None or given is not None):
             # An object may be read, or given away, where the table that it has is not followed.
             other = next((place for node in nodes if (place := self.tables.read_elsewhere(node)) is not None), None)
-            if other is None:
+            if other is not None:
+                place, attribute = other
+                handling = "unknown" if attribute else "given"
+                return Kept(handling, place.scope.name, place.scope.module, place.node, attribute)
+            if first is not None:
                 return Kept("awaited", first.caller, first.module, first.node)
-            place, attribute = other
-            handling = "unknown" if attribute else "given"
-            return Kept(handling, place.scope.name, place.scope.module, place.node, attribute)
+        if gone is None and given is not None:
+            return Kept("awaited", given.scope.name, given.scope.module, given.node)
         if gone is None:
             return Kept("alone")
         handling: KeptHandling = "alone" if first is None and given is None else "given"

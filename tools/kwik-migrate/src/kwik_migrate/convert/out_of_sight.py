@@ -21,7 +21,7 @@ import libcst
 
 from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.callables import UNTYPED, CallableReader
-from kwik_migrate.convert.inference import is_none, without_subscript
+from kwik_migrate.convert.inference import without_subscript
 from kwik_migrate.convert.registries import Registries
 from kwik_migrate.convert.roots import ALREADY_ASYNC
 from kwik_migrate.convert.scopes import Assigned, Derived, Received
@@ -224,9 +224,11 @@ class OutOfSight:
                     holder = source.func.value if is_view and source.func.attr.value == "values" else source
                     return self._facts.references.tables.classes_in(holder, at)
         holder = table_of(node)
-        default = node.args[1].value if isinstance(node, libcst.Call) and len(node.args) > 1 else None
-        is_whole = holder is not None and (default is None or is_none(default))
-        return self._facts.references.tables.classes_in(holder, scope) if holder is not None and is_whole else None
+        found = None if holder is None else self._facts.references.tables.classes_in(holder, scope)
+        # ``table.get(key, Plain())`` may give an object of one more class.
+        others = self._reader.read(node.args[1].value, scope) if isinstance(node, libcst.Call) and node.args[1:] else []
+        is_known = found is not None and all(thing.kind == "instance" for thing in others)
+        return found | {thing.name for thing in others} if found is not None and is_known else None
 
     def _calls_with(self, reference: ValueReference) -> Iterator[Site[libcst.Call]]:
         """Yield the calls that get a function where it is named, and those of what has it from there."""
