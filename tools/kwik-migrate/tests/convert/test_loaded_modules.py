@@ -115,6 +115,7 @@ def test_annotations_of_what_loads_it(tmp_path: Path, before: str, line: str, pa
     assert (entry.code, entry.message.partition(": ")[2]) == ("CV030", REASON)
 
 
+ROOTS = '[tool.kwik-migrate]\nasync_roots = ["app.m", "app.plugins.a"]\n'
 OF_PROJECT = {
     "src/app/m.py": "from sqlalchemy import Connection\nfrom sqlalchemy.orm import Session\n"
     "def fill(session: Session, name=None):\n    return session.scalar(1)\n"
@@ -157,6 +158,15 @@ def test_a_function_of_the_project_that_is_converted(tmp_path: Path, before: str
         ("", "import_module(f'data.{1}').fill(session)"),
         ("", "import_module(str(1)).fill(session)"),
         ("", "load().fill(session)"),
+        # What is called has no name there.
+        ("def find():\n    return import_module('app.m').fill\n", "find()(session)"),
+        (
+            "def find(name: str) -> Callable[..., Any]:\n    return import_module(f'app.{name}').fill\n",
+            "find('m')(session)",
+        ),
+        ("MODULE = import_module('app.m')\n", "(MODULE.fill if session else make_step)(session)"),
+        ("MODULE = import_module('app.m')\n", "(MODULE.fill or make_step)(session)"),
+        ("MODULE = import_module('app.m')\n", "getattr(MODULE, str(1))(session)"),
     ],
 )
 def test_where_nothing_shows_that_it_is_converted(tmp_path: Path, before: str, call: str) -> None:
@@ -174,6 +184,22 @@ def test_the_code_of_a_request(tmp_path: Path) -> None:
     )
     [entry] = convert_files(tmp_path, {"src/app/m.py": source}).entries
     assert (entry.code, entry.line) == ("CV030", 4)
+
+
+def test_a_function_that_finds_the_plugin(tmp_path: Path) -> None:
+    """The call of what it gives has the entry, whatever the function of the plugin becomes."""
+    source = (
+        "from importlib import import_module\nfrom sqlalchemy.orm import Session\ndef find(name):\n"
+        "    return import_module(f'app.plugins.{name}').handle\n"
+        "def route(session: Session, name: str):\n    return find(name)(session)\n"
+    )
+    plugin = OF_PROJECT["src/app/m.py"].replace("fill", "handle")
+    done = convert_files(tmp_path, {"src/app/m.py": source, "src/app/plugins/a.py": plugin, "pyproject.toml": ROOTS})
+    assert "async def handle" in done.files["src/app/plugins/a.py"]
+    [entry] = done.entries
+    assert (entry.code, entry.severity, entry.line) == ("CV030", "edit", 6)
+    assert entry.message == f"`app.m.route` uses `find(name)`: {REASON}"
+    assert entry.fix == FIX.format("await session.run_sync(find(name))")
 
 
 @pytest.mark.parametrize(

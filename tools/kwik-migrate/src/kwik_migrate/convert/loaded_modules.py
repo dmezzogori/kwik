@@ -75,13 +75,17 @@ class ModuleReader(LimitedReader):
         return [] if any(map(_is_class, own)) or (ANY_NAME in own and is_of_class) else found
 
     def functions(self, loaded: Iterable[Loaded], func: libcst.BaseExpression) -> frozenset[str]:
-        """Return the functions of the project among these, when the call of ``func`` and the source have their name."""
+        """
+        Return the functions of the project among these, when the call of ``func`` and the source have their name.
+
+        Without it, as in ``handler_for(name)(session)``, nothing else has an entry for the call.
+        """
         patterns = [one.name for one in loaded if ANY_NAME not in {one.name[:1], one.name[-1:]}]
         called = _called(func)
         return frozenset(
             name
             for name, info in (self._symbols.functions.items() if patterns else ())
-            if info.class_name is None and LOCALS not in name and called in {"", info.node.name.value}
+            if info.class_name is None and LOCALS not in name and called == info.node.name.value
             if any(fnmatchcase(name, pattern) for pattern in patterns)
         )
 
@@ -146,10 +150,12 @@ class ModuleReader(LimitedReader):
 
 
 def _called(func: libcst.BaseExpression) -> str:
-    """Return the name that a call has, empty for what is no name."""
+    """Return the name that a call has, also with ``getattr``, and empty for anything else, as what a call gives."""
     match func:
         case libcst.Name(value=name) | libcst.Attribute(attr=libcst.Name(value=name)):
             return name
+        case libcst.Call(func=libcst.Name(value="getattr"), args=[_, libcst.Arg(value=key), *_]):
+            return _text(key)
     return ""
 
 
