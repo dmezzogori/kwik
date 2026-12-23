@@ -175,6 +175,57 @@ def test_a_registry_that_code_in_sight_calls_from(tmp_path: Path, decorator: str
         assert any("`app.m.put`" in entry.message for entry in found)
 
 
+LATER = "ALL = {}\n"
+EMITS = [
+    ("def emit(key, *args):\n    ALL[key](*args)\n", "emit(1, {}, 1)"),
+    ("def emit(key, **data):\n    ALL[key](**data)\n", "emit(1, session={}, x=1)"),
+    ("def emit(key, *args, **data):\n    ALL[key](*args, **data)\n", "emit(1, {}, x=1)"),
+    ("def emit(key, session):\n    ALL[key](session, 1)\n", "emit(1, {})"),
+    ("def emit(key, session=None):\n    ALL[key](session, 1)\n", "emit(1, session={})"),
+    ("from typing import Any\ndef emit(key, session: Any):\n    ALL[key](session, 1)\n", "emit(1, {})"),
+    ("def emit(key, *args):\n    run(key, *args)\ndef run(key, *args):\n    ALL[key](*args)\n", "emit(1, {}, 1)"),
+    ("def emit(key, *args):\n    for one in [ALL[key]]: one(*args)\n", "emit(1, {}, 1)"),
+    (
+        "class Hub:\n    def emit(self, key, *args):\n        ALL[key](*args)\nHUB = Hub()\n",
+        "HUB.emit(1, {}, 1)",
+    ),
+    # One that passes its parameter on to itself, and two that call each other.
+    ("def emit(key, *args):\n    emit(key, *args)\n    ALL[key](*args)\n", "emit(1, {}, 1)"),
+    (
+        "def emit(k, db):\n    db = db\n    other(k, db)\ndef other(k, db):\n    emit(k, db)\n    ALL[k](db, 1)\n",
+        "emit(1, {})",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("emit", "is_given"),
+    [
+        ("ALL[key](ctx.session, 1)", True),
+        ("ALL[key](ctx.user, 1)", False),
+        ("emit(key, ctx.next)\n    ALL[key](ctx.session, 1)", True),
+    ],
+)
+def test_an_event_bus_that_gets_a_context_without_a_type(tmp_path: Path, emit: str, *, is_given: bool) -> None:
+    """The session of the context goes on to the handlers, and what else it has does not."""
+    source = f"{BY_KEY}{PUT}def emit(key, ctx):\n    {emit}\n{GO.format('emit(1, ctx)')}"
+    [entry] = kept(source_analysis(tmp_path, source))
+    assert entry.severity == ("edit" if is_given else "review")
+
+
+@pytest.mark.parametrize("kept_by", [f"{BY_KEY}{PUT}", f"{LATER}{PUT}ALL[1] = put\n"])
+@pytest.mark.parametrize(("emit", "call"), EMITS)
+def test_an_event_bus_whose_session_has_no_type(tmp_path: Path, kept_by: str, emit: str, call: str) -> None:
+    """What the callers of the bus give it goes on to the handlers: a session of a route, or only that of a script."""
+    source = f"{kept_by}{emit}"
+    [entry] = kept(source_analysis(tmp_path / "async", f"{source}{GO.format(call.format('session'))}"))
+    assert (entry.severity, "gives an async session to what may be this function" in entry.message) == ("edit", True)
+    script = WITH_SYNC.format(call.format("s"))
+    for other in ("", GO.format(call.format("1"))):
+        entries = kept(source_analysis(tmp_path / f"sync{len(other)}", f"{source}{script}{other}"))
+        assert [entry.severity for entry in entries] == ["review"] * len(entries), entries
+
+
 @pytest.mark.parametrize(
     ("source", "call"),
     [
@@ -211,9 +262,11 @@ ARCHIVE = SERVICE.replace("Notes", "Archive")
 def test_two_classes_of_which_one_has_an_async_session(tmp_path: Path, name: str) -> None:
     """The other one has a sync session, whatever the order of their names."""
     classes = HAS_SESSION.format(name) + HAS_SESSION.format("Beta")
-    source = f"{classes}{TWO}{GO.format(f'one({name}(session))')}{WITH_SYNC.format('two(Beta(s))')}"
-    found = {entry.message.split("`")[1]: entry.severity for entry in kept(source_analysis(tmp_path, source))}
-    assert found == {f"app.m.{name}.put": "edit", "app.m.Beta.put": "review", "app.m.main": "review"}
+    for other in ("two", "one"):  # also when one function gets both
+        source = f"{classes}{TWO}{GO.format(f'one({name}(session))')}{WITH_SYNC.format(f'{other}(Beta(s))')}"
+        entries = kept(source_analysis(tmp_path / other, source))
+        found = {entry.message.split("`")[1]: entry.severity for entry in entries}
+        assert found == {f"app.m.{name}.put": "edit", "app.m.Beta.put": "review", "app.m.main": "review"}
 
 
 @pytest.mark.parametrize(
@@ -252,9 +305,53 @@ def test_the_classes_that_a_method_is_called_on(tmp_path: Path, source: str, exp
     assert found == {f"app.m.{name}.put" for name in names_}
 
 
+PROTOCOL = "from typing import Protocol\nclass Putter(Protocol):\n    def put(self, session: Session, x): ...\n"
+CREATE = "def create(session: Session, svc{}):\n    session.scalar(1)\n    svc.put(session, 1)\n"
+CALLED = "def check(session: Session):\n    create(session, Archive())\n"
+
+
+@pytest.mark.parametrize("type_", ["=Depends(made)", ": Putter = Depends(made)"])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("@router.post('/')\n", ""),
+        ("@made.command()\n", f"{ROUTE}create(session, Archive())\n"),
+        ("", f"{ROUTE}create(session, Archive())\nTABLE = [create]\n"),
+        ("", f"{ROUTE}create(session, Archive())\nmade(create)\n"),
+    ],
+)
+def test_a_function_that_other_code_calls_as_well(tmp_path: Path, before: str, after: str, type_: str) -> None:
+    """What its callers in sight give it is not all that its parameter may be."""
+    source = f"{PROTOCOL}{SERVICE}{ARCHIVE}{before}{CREATE.format(type_)}{CALLED}{after}"
+    found = {entry.message.split("`")[1]: entry.severity for entry in kept(source_analysis(tmp_path, source))}
+    assert found == {"app.m.Notes.put": "edit", "app.m.Archive.put": "edit"}
+
+
+def test_a_function_whose_callers_are_all_in_sight(tmp_path: Path) -> None:
+    """Then they are: also when it is ``async def`` already, or its parameter has a class of the project."""
+    for source, others in (
+        (f"{CREATE.format('')}{ROUTE}create(session, Archive())\n", {"app.m.Notes.put": "review"}),
+        (f"async {CREATE.format('')}{ROUTE}create(session, Archive())\n", {"app.m.Notes.put": "review"}),
+    ):
+        a = source_analysis(tmp_path / str(len(source)), f"{SERVICE}{ARCHIVE}{source}")
+        found = {entry.message.split("`")[1]: entry.severity for entry in kept(a)}
+        assert found == {"app.m.Archive.put": "edit"} | others
+
+
 @pytest.mark.parametrize(
     ("table", "use", "expected"),
     [
+        ("{'a': Notes()}", "T.get(1, Archive()).put(session, 1)", {"Notes", "Archive"}),
+        ("{'a': Notes()}", "T.get(1, made()).put(session, 1)", {"Notes", "Archive"}),
+        ("{'a': Notes()}", "T.get(1, None).put(session, 1)", {"Notes"}),
+        ("{'a': Notes()}\nmade(T)", "T[made()].put(session, 1)", {"Notes", "Archive"}),
+        ("{'a': Notes()}\nmade(x=[T])", "T[made()].put(session, 1)", {"Notes", "Archive"}),
+        ("{'a': Notes()}\nT.update(made())", "T[made()].put(session, 1)", {"Notes", "Archive"}),
+        ("{'a': Notes()}\nT |= made()", "T[made()].put(session, 1)", {"Notes", "Archive"}),
+        ("{'a': Notes()}\ndef fill(t): t['b'] = made()\nfill(T)", "T[made()].put(session, 1)", {"Notes", "Archive"}),
+        ("{'a': Notes()}\ndef fill(t): made(t)\nfill(T)", "T[made()].put(session, 1)", {"Notes", "Archive"}),
+        ("{'a': Notes()}\ndef show(t): return [*t]\nshow(T)", "T[made()].put(session, 1)", {"Notes"}),
+        ("{'a': Notes()}\nprint(T, len(T), sorted(T))", "T[made()].put(session, 1)", {"Notes"}),
         ("{'a': Notes()}", "T[made()].put(session, 1)", {"Notes"}),
         ("{'a': Notes()}", "T.get(1).put(session, 1)", {"Notes"}),
         ("{'a': Notes()}", "svc = T[made()]\n    svc.put(session, 1)", {"Notes"}),
@@ -269,8 +366,7 @@ def test_the_classes_that_a_method_is_called_on(tmp_path: Path, source: str, exp
 )
 def test_the_classes_of_the_objects_in_a_table(tmp_path: Path, table: str, use: str, expected: set[str]) -> None:
     """A class with a method of that name counts when the table has an object of it, or one that is not known."""
-    source = "from typing import Protocol\nclass Putter(Protocol):\n    def put(self, session: Session, x): ...\n"
-    source += f"{SERVICE}class Late(Notes): ...\n{ARCHIVE}NOTES = Notes()\nT = {table}\n{GO.format(use)}"
+    source = f"{PROTOCOL}{SERVICE}class Late(Notes): ...\n{ARCHIVE}NOTES = Notes()\nT = {table}\n{GO.format(use)}"
     for name in ("T", "T: dict[str, Putter]"):
         entries = kept(source_analysis(tmp_path / str(len(name)), source.replace("\nT = ", f"\n{name} = ")))
         found = {entry.message.split("`")[1] for entry in entries if entry.severity == "edit"}

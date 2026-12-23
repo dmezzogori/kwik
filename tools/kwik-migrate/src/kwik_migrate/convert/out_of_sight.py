@@ -14,18 +14,19 @@ second one, and one that something else calls with a session that it makes itsel
 from __future__ import annotations
 
 import sys
-from functools import cached_property
+from functools import cached_property, reduce
 from typing import TYPE_CHECKING
 
 import libcst
 
 from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.callables import UNTYPED, CallableReader
-from kwik_migrate.convert.inference import without_subscript
+from kwik_migrate.convert.inference import is_none, without_subscript
 from kwik_migrate.convert.registries import Registries
+from kwik_migrate.convert.roots import ALREADY_ASYNC
 from kwik_migrate.convert.scopes import Assigned, Derived, Received
-from kwik_migrate.convert.tables import table_of
-from kwik_migrate.convert.uses import given_to, handed_to
+from kwik_migrate.convert.tables import parameter_of, table_of
+from kwik_migrate.convert.uses import handed_to
 from kwik_migrate.convert.values import State
 from kwik_migrate.convert.wrappers import calls_of
 
@@ -35,13 +36,23 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.calls import ValueReference
     from kwik_migrate.convert.fixpoint import Facts
-    from kwik_migrate.convert.scopes import Scope
+    from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
     from kwik_migrate.convert.uses import CallSite
 
 NAMES_OF_CLASSES = ("cls", "class", "klass", "model", "type")
 """How the names of parameters end that are given a class: a call of one makes an object."""
+
+
+def _filling(function: RawFunction, kind: str, name: str, call: libcst.Call) -> Iterator[libcst.Arg]:
+    """Yield the arguments of a call that a parameter may get: also those that are unpacked."""
+    is_bound = function.scope.owner is not None and isinstance(call.func, libcst.Attribute)
+    for arg in call.args:
+        parameter = parameter_of(function, call, arg.value, is_bound=is_bound)
+        others = "var_positional" if arg.keyword is None else "var_keyword"
+        if arg.star or parameter == name or (parameter is None and kind == others):
+            yield arg
 
 
 def _is_of_python(name: str) -> bool:
@@ -69,18 +80,33 @@ class OutOfSight:
         self._rewritten = rewritten
         self._runs_async = runs_async
         self._given: dict[libcst.Call, bool] = {}
-        self._reader = CallableReader(facts.symbols, facts.graph.code, facts.graph.callers)
+        self._reader = CallableReader(
+            facts.symbols, facts.graph.code, facts.graph.callers, is_open=lambda name: name in self._open
+        )
         self._run: dict[libcst.Call, frozenset[str] | None] = {}
         """The methods that a call of one by its name may run, None when that may be any."""
         self._registries = Registries(facts.symbols, facts.uses.decorators, facts.references.runs)
 
     def gives_async(self, site: Site[libcst.Call]) -> bool:
-        """Tell whether a call passes an async session, or an object that has one, or is made on one."""
-        if site.node not in self._given:
-            self._given[site.node] = any(self._is_async(node, site) for node in given_to(site.node))
-        return self._given[site.node]
+        """
+        Tell whether a call passes an async session, or an object that has one, or is made on one.
+
+        An argument that is a parameter without a type is what the callers of its function give it, as in
+        ``handler(*args)``. For the object of a method, it matters of which class each of them is.
+        """
+        call = site.node
+        if call not in self._given:
+            is_made = isinstance(call.func, libcst.Attribute) and self._is_async(call.func.value, site)
+            self._given[call] = is_made or any(self._is_given(arg.value, site, set()) for arg in call.args)
+        return self._given[call]
+
+    def _is_given(self, node: libcst.BaseExpression, site: Site[libcst.Call], seen: set[object]) -> bool:
+        """Tell the same for one argument; ``seen`` has the parameters that are being asked for already."""
+        given = self._given_by_callers(node, site.scope, seen)
+        return self._is_async(node, site) or any(self._is_given(*one, seen) for one in given)
 
     def _is_async(self, node: libcst.BaseExpression, site: Site[libcst.Call]) -> bool:
+        """Tell whether an expression is an async session or has one, by what is known of it in its function."""
         origins, type_ = self._symbols.origins, self._symbols.type_of(node, site.scope)
         for _, value in origins.sessions_in(origins.value(node, site.scope), type_):
             factories = self._facts.uses.sites_of(value)
@@ -90,6 +116,41 @@ class OutOfSight:
             if factories <= self._rewritten if factories else is_given and self._runs_async(site.owner):
                 return True
         return False
+
+    def _given_by_callers(
+        self, node: libcst.BaseExpression, scope: Scope, seen: set[object]
+    ) -> Iterator[tuple[libcst.BaseExpression, Site[libcst.Call]]]:
+        """Yield what callers give the parameter that ``node`` is, or is an attribute of, when it has no type."""
+        attributes: list[libcst.Name] = []
+        while isinstance(node, libcst.Attribute):
+            attributes.insert(0, node.attr)
+            node = node.value
+        if not isinstance(node, libcst.Name) or self._code.is_bound(node):
+            return
+        for binding in self._symbols.possible_bindings(node.value, scope)[1]:
+            if not isinstance(binding, Received) or (binding.function, binding.position) in seen:
+                continue
+            function = binding.function
+            seen.add((function, binding.position))
+            kind, param = function.parameters[binding.position]
+            if param.annotation is not None and not kind.startswith("var_"):
+                type_ = self._symbols.annotated_type(param.annotation.annotation, function.outer)
+                if type_ is not None and type_ not in UNTYPED:
+                    continue
+            for passing in self._facts.graph.callers.get(function, ()):
+                if (site := self._sites.get(passing.call)) is not None:  # type: ignore[arg-type]
+                    for arg in _filling(function, kind, param.name.value, site.node):
+                        yield reduce(libcst.Attribute, attributes, arg.value), site
+
+    @cached_property
+    def _open(self) -> set[str]:
+        """The functions that other code calls as well, or may call: roots, those that are values or are decorated."""
+        roots, uses = self._facts.roots, self._facts.uses
+        found = {name for name, reasons in roots.async_reasons.items() if set(reasons) != {ALREADY_ASYNC}}
+        found |= roots.sync_roots.keys() | self._references.keys()
+        unknown = {info.name for info in self._symbols.function_of.values() if uses.decorators.of(info).unknown}
+        decorated = {info.name for _, info in self._code.decorators}
+        return found | unknown | {name for name in decorated if self._registries.places_of(name)}
 
     # -- the functions that may be called with one ---------------------------------------------------------------
 
@@ -163,7 +224,9 @@ class OutOfSight:
                     holder = source.func.value if is_view and source.func.attr.value == "values" else source
                     return self._facts.references.tables.classes_in(holder, at)
         holder = table_of(node)
-        return None if holder is None else self._facts.references.tables.classes_in(holder, scope)
+        default = node.args[1].value if isinstance(node, libcst.Call) and len(node.args) > 1 else None
+        is_whole = holder is not None and (default is None or is_none(default))
+        return self._facts.references.tables.classes_in(holder, scope) if holder is not None and is_whole else None
 
     def _calls_with(self, reference: ValueReference) -> Iterator[Site[libcst.Call]]:
         """Yield the calls that get a function where it is named, and those of what has it from there."""
@@ -178,8 +241,8 @@ class OutOfSight:
 
     def _calls_from_registry(self, function: str) -> Iterator[Site[libcst.Call]]:
         """Yield the calls from where a decorator keeps a function, or those of the function that registers it."""
-        if (place := self._registries.place_of(function)) is not None:
-            tables = self._facts.references.tables
+        tables = self._facts.references.tables
+        for place in self._registries.places_of(function):
             yield from (site for name in tables.put_in(place.node) for site in tables.calls_of(name))
         for site in self._facts.uses.decorators.of(self._symbols.functions[function]).unknown:
             node = site.node.func if isinstance(site.node, libcst.Call) else site.node
@@ -189,7 +252,7 @@ class OutOfSight:
 
     def _given_by_decorator(self, function: str) -> tuple[str, libcst.CSTNode] | None:
         """Return where a decorator gives a function to other code, None when none does."""
-        if (place := self._registries.place_of(function)) is not None:
+        for place in self._registries.places_of(function):
             return place.scope.module, place.node
         unknown = self._facts.uses.decorators.of(self._symbols.functions[function]).unknown
         return (unknown[0].module, unknown[0].node) if unknown else None

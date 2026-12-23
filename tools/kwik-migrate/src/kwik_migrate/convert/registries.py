@@ -49,21 +49,22 @@ class Registries:
         self._symbols = symbols
         self._decorators = decorators
         self._runs = runs
-        self._found: dict[tuple[RawFunction, str], Place | None] = {}
+        self._found: dict[tuple[RawFunction, str], list[Place]] = {}
 
-    def place_of(self, function: str) -> Place | None:
-        """Return the first place where a decorator of ``function`` keeps it or gives it away."""
-        for raw in self._symbols.definitions_of(function, rebound=True):
-            for decorator, parameter in self._decorators.applied(self._symbols.function_of[raw.scope]):
-                if (place := self._find(decorator, parameter)) is not None:
-                    return place
-        return None
+    def places_of(self, function: str) -> list[Place]:
+        """Return the places where the decorators of ``function`` keep it or give it away."""
+        applied = [
+            one
+            for raw in self._symbols.definitions_of(function, rebound=True)
+            for one in self._decorators.applied(self._symbols.function_of[raw.scope])
+        ]
+        return list(dict.fromkeys(place for one in applied for place in self._find(*one)))
 
-    def _find(self, function: RawFunction, parameter: str) -> Place | None:
+    def _find(self, function: RawFunction, parameter: str) -> list[Place]:
         """Return where the code of ``function`` keeps what it is given as a parameter."""
         key = (function, parameter)
         if key not in self._found:
-            self._found[key] = None  # for a function that gives it to itself
+            self._found[key] = []  # for a function that gives it to itself
             reader = _Keeps(self._symbols, function, self._names_with(function, parameter), self._given)
             function.node.body.visit(reader)
             self._found[key] = reader.found
@@ -77,15 +78,15 @@ class Registries:
             found |= more
         return found
 
-    def _given(self, call: libcst.Call, arg: libcst.Arg, scope: Scope) -> Place | None:
-        """Return the place where a call keeps its argument, in the code of what it calls when that is seen."""
+    def _given(self, call: libcst.Call, arg: libcst.Arg, scope: Scope) -> list[Place]:
+        """Return the places where a call keeps its argument, in the code of what it calls when that is seen."""
         definitions = self._symbols.definitions_behind(call.func, scope)
         if len(definitions) != 1:
-            return Place(scope, arg.value)
+            return [Place(scope, arg.value)]
         is_bound = definitions[0].scope.owner is not None and isinstance(call.func, libcst.Attribute)
         parameter = parameter_of(definitions[0], call, arg.value, is_bound=is_bound)
         if parameter is None or self._runs(definitions[0], parameter):
-            return Place(scope, arg.value)
+            return [Place(scope, arg.value)]
         return self._find(definitions[0], parameter)
 
 
@@ -152,7 +153,7 @@ class _Carries(libcst.CSTVisitor):
 
 class _Keeps(libcst.CSTVisitor):
     """
-    Looks for the first statement of a function that keeps another one, or gives it to a call.
+    Looks for the statements of a function that keep another one, or give it to a call.
 
     What a library gives back for it may be around it, so a call of one counts only when nothing uses its result.
     """
@@ -162,10 +163,10 @@ class _Keeps(libcst.CSTVisitor):
         symbols: SymbolIndex,
         function: RawFunction,
         wanted: set[str],
-        given: Callable[[libcst.Call, libcst.Arg, Scope], Place | None],
+        given: Callable[[libcst.Call, libcst.Arg, Scope], list[Place]],
     ) -> None:
         super().__init__()
-        self.found: Place | None = None
+        self.found: list[Place] = []
         self._symbols = symbols
         self._scope = function.scope
         self._names = wanted
@@ -188,7 +189,7 @@ class _Keeps(libcst.CSTVisitor):
         if isinstance(target, libcst.Name) and target.value not in self._scope.redirects:
             self._names.add(target.value)
         else:
-            self.found = self.found or Place(self._scope, value)
+            self.found.append(Place(self._scope, value))
 
     def visit_FunctionDef(self, node: libcst.FunctionDef) -> bool:  # noqa: ARG002
         return False
@@ -205,20 +206,24 @@ class _Keeps(libcst.CSTVisitor):
 
     def visit_Call(self, node: libcst.Call) -> None:
         """Read what a function of the project does with it, whatever is done with what that one gives."""
-        is_own = len(self._symbols.definitions_behind(node.func, self._scope)) == 1
-        for arg in node.args if is_own else ():
-            if self.found is None and self._carries(arg.value):
-                self.found = self._given(node, arg, self._scope)
+        if self._is_own(node):
+            self._give(node)
+
+    def _is_own(self, call: libcst.Call) -> bool:
+        return len(self._symbols.definitions_behind(call.func, self._scope)) == 1
+
+    def _give(self, call: libcst.Call) -> None:
+        for arg in call.args:
+            if self._carries(arg.value):
+                self.found += self._given(call, arg, self._scope)
 
     def visit_Expr(self, node: libcst.Expr) -> None:
         call = node.value
-        if self.found is not None or not isinstance(call, libcst.Call):
+        if not isinstance(call, libcst.Call) or self._is_own(call):
             return
         name = self._symbols.resolve(call.func, self._scope)
         if name in READS or (name == "builtins.setattr" and call.args and self._is_of_it(call.args[0].value)):
             return
         if isinstance(call.func, libcst.Attribute) and call.func.attr.value in names.LOG_METHODS and _has_text(call):
             return
-        for arg in call.args:
-            if self.found is None and self._carries(arg.value):
-                self.found = self._given(call, arg, self._scope)
+        self._give(call)

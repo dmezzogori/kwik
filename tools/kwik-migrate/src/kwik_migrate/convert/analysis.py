@@ -481,6 +481,8 @@ class _Outcome:
         self.covered: set[CallSite] = set()
         """The calls that are awaited or run, or have a finding, before it is asked what is kept in tables."""
         self.passed_factories: frozenset[CallSite] = frozenset()
+        self.in_wrappers: set[tuple[str, str]] = set()
+        """The functions that a wrapper calls without awaiting them, each with the wrapper."""
         self.causes: dict[CallSite, tuple[Blocked, Key]] = {}
         """The factories that stay sync, with their findings."""
         self.managers = self._find_managers()
@@ -1131,7 +1133,7 @@ class _Outcome:
         given += [
             (facts.symbols.raw_functions[info.scope], ((session, ASYNC.of_kind(names.SESSION)),))
             for info in seeds
-            if (session := _session_of_seed(info)) is not None
+            if (session := self._session_of_seed(info)) is not None
         ]
         return [*self._modules_with_async(), *(info.scope for info in infos)], given
 
@@ -1147,6 +1149,18 @@ class _Outcome:
         }
         found = {name for name in found if name not in facts.shares and not facts.config.matches_keep_sync(name)}
         return [scopes[name] for name in sorted(found)]
+
+    def _session_of_seed(self, info: FunctionInfo) -> str | None:
+        """Return the parameter of a function that kwik gives a session: the first that no ``partial`` has filled."""
+        symbols, own = self.facts.symbols, [one.name for one in info.parameters if one.kind.startswith("positional")]
+        filled = int(info.scope.self_name is not None)
+        for reference in self.facts.graph.references:
+            if reference.function == info.name and (call := reference.call) is not None:
+                scope = symbols.scope_named(reference.holder, reference.module)
+                if symbols.resolve(call.func, scope) == names.PARTIAL:
+                    filled += sum(arg.keyword is None for arg in call.args) - 1
+                    break
+        return next(iter(own[filled:]), None)
 
     def place_untyped(self) -> None:
         """Record what functions await on an async object that only the calls of async code show them to have."""
@@ -1403,6 +1417,7 @@ class _Outcome:
         """Those with a finding, which has to be the only one that says that nothing calls the function."""
         kept: set[str] = set()
         self.covered = {*self.awaited, *self.run, *(site for site, _ in self.blocked)}
+        self.in_wrappers = {(item.target, item.holder) for item, key in self.blocked.values() if key[0] == "wrapper"}
         for reference in facts.graph.references:
             function = reference.function
             # No registration, and maybe of a function that an earlier run converted: that one has left the task whole.
@@ -1426,11 +1441,9 @@ class _Outcome:
             elif not self._place_received(reference) and function not in seen:
                 seen.add(function)
                 self._place_value(reference, is_called=facts.families.of(function)[0] in called)
-        kept |= self._place_registered() if with_values else set()
-        # What a wrapper does with one is found there.
-        kept |= {blocked.target for blocked, key in self.blocked.values() if key[0] == "wrapper"}
+        registered = self._place_registered() if with_values else set()
         for name in sorted(self.converted - seen - kept) if with_values else ():
-            self._place_decorated(name, called)
+            self._place_decorated(name, called, is_registered=name in registered)
 
     def _is_looked_at(self, reference: ValueReference) -> bool:
         """Tell whether a function is named only to say something of it, as ``iscoroutinefunction(load)`` does."""
@@ -1469,15 +1482,17 @@ class _Outcome:
         """
         Return the functions that decorators keep or give away, and record them with one finding for each place.
 
-        There is none for a table when each call from there is awaited, or its function asks what it calls.
+        That is the first one that is not right: a table is when each call from there is awaited, or its function asks
+        what it calls.
         """
         facts, found = self.facts, set()
         registries = Registries(facts.symbols, facts.uses.decorators, facts.references.runs)
         for name in filter(self._is_unrooted, sorted(self.converted)):
-            if (place := registries.place_of(name)) is None:
-                continue
-            found.add(name)
-            if not facts.references.are_awaited(place.node, partial(self._is_run, function=name)):
+            is_run = partial(self._is_run, function=name)
+            places = registries.places_of(name)
+            found |= {name} if places else set()
+            lost = (one for one in places if not facts.references.are_awaited(one.node, is_run))
+            if (place := next(lost, None)) is not None:
                 site = CallSite(place.scope.module, *astuple(facts.symbols.span_of(place.scope.module, place.node)))
                 reason = findings.REGISTERED.format(place.scope.name, "it")
                 self._record(Blocked(site, name, place.scope.name, "CV011", reason), ("registry", site))
@@ -1641,17 +1656,31 @@ class _Outcome:
                     Blocked(site, target, name, "CV054", findings.FAKED, fix=findings.FAKE_ASYNC), ("test", name)
                 )
 
-    def _place_decorated(self, name: str, called: set[str]) -> None:
-        """Record a function that only a decorator may call, unless that has a wrapper for coroutines."""
+    def _place_decorated(self, name: str, called: set[str], *, is_registered: bool) -> None:
+        """
+        Record a function that only a decorator may call.
+
+        A decorator of the project that has a wrapper for coroutines is right, and one that keeps the function, or whose
+        wrapper calls it, has its own finding. None of that says anything of the decorator of a library above it.
+        """
         facts, info = self.facts, self.facts.symbols.functions[name]
         is_open = facts.families.of(name)[0] in called or facts.uses.decorators.give_coroutine(info)
         # A fixture outside the tests is a registration that was not followed.
         if not self._is_unrooted(name) or is_open or info.pytest_role is not None:
             return
-        is_right = any(other in facts.asynchronous for other in self._put_by_unknown(info))
-        if facts.uses.decorators.of(info).unknown and not is_right:
+        if any(
+            self._is_lost(name, site, is_registered=is_registered) for site in facts.uses.decorators.of(info).unknown
+        ):
             site = CallSite(info.module, *astuple(info.span))
             self._record(Blocked(site, name, name, "CV022", findings.UNDER_DECORATOR), ("value", name))
+
+    def _is_lost(self, name: str, decorator: Site[libcst.BaseExpression], *, is_registered: bool) -> bool:
+        """Tell whether nothing else says what a decorator that is not known does with a function."""
+        made = self.facts.graph.made_by.get(decorator.node, ())
+        if made or not self.facts.uses.decorators.is_outside(decorator):
+            has_finding = any((name, one) in self.in_wrappers for one in made)
+            return not is_registered and not has_finding and self.facts.asynchronous.isdisjoint(made)
+        return True
 
     def place_entry_points(self) -> None:
         """Record the converted functions that a script or entry point of the project starts."""
@@ -1932,17 +1961,6 @@ def _name_of(decorator: Site[libcst.BaseExpression], symbols: SymbolIndex) -> st
 
 def _takes_session(info: FunctionInfo) -> bool:
     return any(parameter.annotation in RETYPED for parameter in info.parameters)
-
-
-def _session_of_seed(info: FunctionInfo) -> str | None:
-    """
-    Return the parameter of a function that kwik calls with a session and the settings, the last two that it needs.
-
-    Those before them are given by ``partial``. The settings may have a default, though kwik always gives them.
-    """
-    needed = [one.name for one in info.parameters if one.kind.startswith("positional") and not one.has_default]
-    needed = needed[info.scope.self_name is not None :]
-    return next(iter(needed[-2:]), None)
 
 
 def _is_of_self(node: libcst.BaseExpression, method: FunctionInfo) -> bool:

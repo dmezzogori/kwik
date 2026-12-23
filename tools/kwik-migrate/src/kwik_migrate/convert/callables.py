@@ -17,7 +17,7 @@ from kwik_migrate.convert.inference import PROPERTIES, TYPING, is_none, without_
 from kwik_migrate.convert.scopes import Assigned, Defined, Imported, Received
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.sites import Code
@@ -85,9 +85,19 @@ class CallableReader:
     """Finds what expressions stand for; without ``callers``, a parameter is unknown."""
 
     def __init__(
-        self, symbols: SymbolIndex, code: Code, callers: Mapping[RawFunction, Sequence[Passing]] | None = None
+        self,
+        symbols: SymbolIndex,
+        code: Code,
+        callers: Mapping[RawFunction, Sequence[Passing]] | None = None,
+        *,
+        is_open: Callable[[str], bool] = lambda _: False,
     ) -> None:
-        """Answer for the expressions in the code of a project, given the known callers of its functions."""
+        """
+        Answer for the expressions in the code of a project, given the known callers of its functions.
+
+        ``is_open`` tells of a function that others may call as well: what its parameters are is not known then.
+        """
+        self._is_open = is_open
         self._symbols = symbols
         self._code = code
         self._callers = callers
@@ -205,7 +215,8 @@ class CallableReader:
             for passing in (self._callers or {}).get(function, ())
             for thing in self._argument(function, position, passing, (), seen)
         ]
-        return passed if (self._callers or {}).get(function) else [UNKNOWN]
+        is_known = bool((self._callers or {}).get(function)) and not self._is_open(function.name)
+        return passed if is_known else [*passed, UNKNOWN]
 
     def _argument(
         self,

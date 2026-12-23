@@ -314,6 +314,8 @@ FILLED = (
     ("defaultdict(list)", "TABLE['a'].append(load)", "[one() for one in TABLE['a']]"),
     ("[]", "TABLE.append(('a', load))", "[one() for _, one in TABLE]"),
     ("dict(b=None)", "TABLE.update(a=load, c=1)", "TABLE['a']()"),
+    ("{}", "OTHER = {'a': load}\nTABLE.update(OTHER)", "TABLE['a']()"),
+    ("[]", "OTHER = [load]\nTABLE.extend(OTHER)", "[one() for one in TABLE]"),
 )
 
 
@@ -612,6 +614,99 @@ def test_a_decorator_that_does_not_keep_a_function(tmp_path: Path, decorator: st
     assert (names(a), codes(a)) == ({"load", "route"}, [])
 
 
+TWO_TABLES = "ONE = {}\nTWO = []\n"
+TWICE = {
+    "by two decorators": (
+        TWO_TABLES
+        + "def one(fn):\n    ONE['a'] = fn\n    return fn\ndef two(fn):\n    TWO.append(fn)\n    return fn\n",
+        "@one\n@two\n",
+    ),
+    "by one decorator": (TWO_TABLES + "def on(fn):\n    ONE['a'] = fn\n    TWO.append(fn)\n    return fn\n", "@on\n"),
+    "through another function": (
+        TWO_TABLES + "def add(fn):\n    TWO.append(fn)\ndef on(fn):\n    ONE['a'] = fn\n    add(fn)\n    return fn\n",
+        "@on\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("kept", TWICE)
+def test_a_function_that_is_kept_in_two_tables(tmp_path: Path, kept: str) -> None:
+    """Each of them has to be right: the entry is at the one that is not."""
+    decorator, name = TWICE[kept]
+    source = f"{decorator}{name}{LOAD}async def good():\n    await ONE['a']()\n"
+    runs = "async def other():\n    for fn in TWO:\n        {}\n"
+    a = source_analysis(tmp_path / "one", source + runs.format("fn()"))
+    [entry] = a.entries
+    line = next(n for n, text in enumerate((HEADER + source).splitlines(), 1) if "TWO.append(fn)" in text)
+    assert (entry.code, entry.line) == ("CV011", line)
+    assert codes(source_analysis(tmp_path / "two", source + runs.format("await fn()"))) == []
+
+
+BUS = (
+    "class Bus:\n    def __init__(self): self.items = {}\n    def on(self, key):\n        def decorate(fn):\n"
+    "            self.items[key] = fn\n            return fn\n        return decorate\n"
+    "    async def call(self, key): await self.items[key]()\n"
+)
+
+
+@pytest.mark.parametrize(
+    "more",
+    [
+        "class Sub(Bus):\n    def emit(self, key): self.items[key]()\nBUS = Sub()\n",
+        "class Sub(Bus):\n    def emit(self):\n        for fn in self.items.values(): fn()\nBUS = Sub()\n",
+        "class Sub(Bus):\n    def emit(self, key):\n        fn = self.items.get(key)\n        fn()\nBUS = Sub()\n",
+        "class Mid(Bus): ...\nclass Sub(Mid):\n    def emit(self, key): made(self.items[key])\nBUS = Sub()\n",
+        "BUS = Bus()\ndef emit(bus, key): bus.items[key]()\n",
+        "BUS = Bus()\ndef emit(key): made().items[key]()\n",
+        "BUS = Bus()\nclass Hub:\n    def __init__(self, bus): self.bus = bus\n    def go(self): self.bus.items[1]()\n",
+        "BUS = Bus()\ndef emit(bus: Bus, key): bus.items[key]()\n",
+        "class Sub(Bus):\n    def emit(self, key): type(self).items[key]()\nBUS = Sub()\n",
+        "class Sub(Bus):\n    def emit(self, key): self.__class__.items[key]()\nBUS = Sub()\n",
+        "class Sub(Bus):\n    def emit(self, key): getattr(self, 'items')[key]()\nBUS = Sub()\n",
+        "BUS = Bus()\nmade(BUS)\n",
+        "BUS = Bus()\nmade(buses=[BUS])\n",
+        "class Sub(Bus):\n    def start(self): made(self)\nBUS = Sub()\n",
+    ],
+)
+def test_a_registry_that_other_code_may_call_from(tmp_path: Path, more: str) -> None:
+    """That one method awaits its functions is not enough, when another place may call them too."""
+    a = source_analysis(tmp_path, f"{BUS}{more}@BUS.on('a')\n{LOAD}")
+    assert (names(a), codes(a)) == ({"load"}, ["CV011"])
+
+
+@pytest.mark.parametrize(
+    "more",
+    [
+        "BUS = Bus()\n",
+        "class Sub(Bus):\n    async def emit(self, key): await self.items[key]()\nBUS = Sub()\n",
+        "BUS = Bus()\ndef other(x): return x.name, x.items()\n",
+        "BUS = Bus()\nprint(BUS), isinstance(BUS, Bus)\n",
+        "BUS = Bus()\nclass Page:\n    items: list\n    def count(self): return len(self.items)\n",
+        "BUS = Bus()\nimport vendor\ndef f(): return vendor.items, vendor.pages.items, {}.items\n",
+        "BUS = Bus()\nclass Go:\n    def __init__(self, b): self.b = b\n    async def go(self): await self.b.call(1)\n",
+        "BUS = Bus()\ndef get_bus(): return BUS\ndef add(bus: Bus): bus.items.clear()\nadd(BUS)\n",
+    ],
+)
+def test_a_registry_that_nothing_else_calls_from(tmp_path: Path, more: str) -> None:
+    """What only looks at it, or has an attribute of that name in another class, does not count."""
+    assert codes(source_analysis(tmp_path, f"{BUS}{more}@BUS.on('a')\n{LOAD}")) == []
+
+
+@pytest.mark.parametrize(
+    ("more", "text"),
+    [
+        ("def emit(bus, key): bus.items[key]()\n", "`app.m.emit` uses the `items` of an object that is not known"),
+        ("made(BUS)\n", "`app.m` gives it to other code"),
+    ],
+)
+def test_an_attribute_that_is_filled_and_read_elsewhere(tmp_path: Path, more: str, text: str) -> None:
+    """The entry is where the function is put in, and names the other place."""
+    source = f"{LOAD}{BUS}BUS = Bus()\nBUS.items['a'] = load\n"
+    assert codes(source_analysis(tmp_path / "one", source)) == []
+    [entry] = source_analysis(tmp_path / "two", source + more).entries
+    assert (entry.code, text in entry.message) == ("CV011", True), entry.message
+
+
 @pytest.mark.parametrize(
     ("decorator", "is_known"),
     [
@@ -638,6 +733,28 @@ def test_a_function_that_only_its_decorators_have(tmp_path: Path, decorator: str
     assert all("a decorator that is not known calls it" in entry.message for entry in a.entries)
 
 
+PAIR = (
+    "import inspect\ndef pair(fn=None, *, key=1):\n    if fn is None:\n        return partial(pair, key=key)\n"
+    "    if inspect.iscoroutinefunction(fn):\n        async def wrapper(*args):\n            return await fn(*args)\n"
+    "        return wrapper\n    def inner(*args):\n        return fn(*args)\n    return inner\n@{}\n@pair(key='a')\n"
+)
+READING = "def reads(fn):\n    def inner(*args):\n        return str(fn(*args))\n    return inner\n@{}\n@reads\n"
+CACHED = (
+    "def once(fn):\n    @functools.lru_cache\n    def inner():\n        return fn()\n    return inner\n@{}\n@once\n"
+)
+RIGHT_TABLE = "ALL = []\ndef on(fn):\n    ALL.append(fn)\n    return fn\nasync def go():\n    for one in ALL:\n"
+RIGHT_TABLE += "        await one()\n@{}\n@on\n"
+
+
+@pytest.mark.parametrize(("below", "others"), [(PAIR, 0), (READING, 1), (CACHED, 1), (RIGHT_TABLE, 0)])
+@pytest.mark.parametrize("library", ["made.command()", "wrap"])
+def test_a_library_above_a_decorator_of_the_project(tmp_path: Path, below: str, others: int, library: str) -> None:
+    """What is said of the one below, or is right there, says nothing of what the library does."""
+    a = source_analysis(tmp_path, f"{below.format(library)}{LOAD}")
+    assert codes(a) == ["CV022"] * (1 + others)
+    assert sum("a decorator that is not known calls it" in entry.message for entry in a.entries) == 1
+
+
 def test_a_function_whose_wrapper_has_the_finding(tmp_path: Path) -> None:
     """Nothing more is said of the function itself."""
     decorator = (
@@ -648,7 +765,13 @@ def test_a_function_whose_wrapper_has_the_finding(tmp_path: Path) -> None:
     assert len(a.entries) == 1
 
 
-@pytest.mark.parametrize("kept", ["in a dictionary", "in a method", "in another function", "the wrapper"])
+@pytest.mark.parametrize(
+    "kept",
+    [
+        *("in a dictionary", "in a method", "in another function", "the wrapper"),
+        *("with an argument that may be left out", "in a decorator of its own"),
+    ],
+)
 @pytest.mark.parametrize(
     ("run", "is_right"),
     [
@@ -662,7 +785,8 @@ def test_a_registry_whose_functions_are_awaited(tmp_path: Path, kept: str, run: 
     """Then there is nothing to do, when all that is done with them is in sight."""
     decorator, name, _ = KEPT_BY[kept]
     tables = {"in a dictionary": "HANDLERS.values()", "in a method": "BUS.all.values()"}
-    table = tables.get(kept, "ALL.values()" if kept == "the wrapper" else "[one for _, one in ALL]")
+    tables |= {"in another function": "[one for _, one in ALL]", "in a decorator of its own": "ALL"}
+    table = tables.get(kept, "ALL.values()")
     load = LOAD.replace("()", "(x)", 1)
     source = f"import inspect\n{decorator}{name}{load}async def go():\n    for one in {table}:\n        {run}\n"
     a = source_analysis(tmp_path, source)

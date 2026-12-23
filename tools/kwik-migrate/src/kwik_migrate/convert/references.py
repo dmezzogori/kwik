@@ -340,8 +340,16 @@ class References:
         given = next((place for node in nodes if (place := self.tables.awaited_at(node)) is not None), None)
         if gone is None and first is None and given is not None:
             return Kept("awaited", given.scope.name, given.scope.module, given.node)
+        if gone is None and first is not None:
+            # An object may be read, or given away, where the table that it has is not followed.
+            other = next((place for node in nodes if (place := self.tables.read_elsewhere(node)) is not None), None)
+            if other is None:
+                return Kept("awaited", first.caller, first.module, first.node)
+            place, attribute = other
+            handling = "unknown" if attribute else "given"
+            return Kept(handling, place.scope.name, place.scope.module, place.node, attribute)
         if gone is None:
-            return Kept("alone") if first is None else Kept("awaited", first.caller, first.module, first.node)
+            return Kept("alone")
         handling: KeptHandling = "alone" if first is None and given is None else "given"
         if (
             gone.call is not None

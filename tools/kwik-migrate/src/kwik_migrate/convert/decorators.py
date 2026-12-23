@@ -264,6 +264,10 @@ class Decorators:
                 if raw is not None and parameter is not None:
                     yield raw, parameter
 
+    def is_outside(self, site: Site[libcst.BaseExpression]) -> bool:
+        """Tell whether a decorator is no function of the project, as far as it is followed."""
+        return all(raw is None for raw in self._reader.functions(site.node, site.scope, set()))
+
     def give_coroutine(self, info: FunctionInfo) -> bool:
         """Tell whether a call of a function gives its coroutine through all its decorators."""
         return self.of(info).gives_coroutine
