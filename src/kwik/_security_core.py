@@ -134,7 +134,9 @@ def decode_token(
     return payload
 
 
-_dummy_password_hash: str | None = None
+# The hash of no account, at the cost that `get_password_hash` gives. It is not made at the first use, which would take
+# the time of two checks.
+_HASH_OF_NO_ACCOUNT: Final[str] = "$2b$12$cSafhuNfmS8Vg9ZaEdVsE.oCVVLKSApTHB9J/8/1tGoUy4PwwRiUm"
 
 
 def burn_password_check(plain_password: str) -> None:
@@ -144,10 +146,7 @@ def burn_password_check(plain_password: str) -> None:
     Login calls it when no account matches the email, so the response time does not reveal
     whether an email is registered.
     """
-    global _dummy_password_hash  # noqa: PLW0603
-    if _dummy_password_hash is None:
-        _dummy_password_hash = bcrypt.hashpw(b"kwik-dummy-password", bcrypt.gensalt()).decode("utf-8")
-    verify_password(plain_password, _dummy_password_hash)
+    verify_password(plain_password, _HASH_OF_NO_ACCOUNT)
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:

@@ -8,6 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import anyio
 import anyio.to_thread
@@ -59,6 +60,18 @@ async def test_hash_password_rejects_over_long_passwords() -> None:
 async def test_burn_password_check_async_returns_nothing() -> None:
     """The burn coroutine spends the time of a check and returns ``None``."""
     assert await security.burn_password_check_async(PASSWORD) is None
+
+
+def test_an_unknown_address_costs_what_a_check_costs() -> None:
+    """The hash that stands for the missing one has the cost of new passwords, and is there at the first use."""
+    new_hash = security.get_password_hash(PASSWORD)
+
+    assert security_core._HASH_OF_NO_ACCOUNT.split("$")[:3] == new_hash.split("$")[:3]
+    with patch.object(security_core.bcrypt, "checkpw", return_value=False) as check:
+        with patch.object(security_core.bcrypt, "hashpw") as make_hash:
+            security.burn_password_check(PASSWORD)
+        check.assert_called_once_with(PASSWORD.encode(), security_core._HASH_OF_NO_ACCOUNT.encode())
+        make_hash.assert_not_called()
 
 
 SLOW_CHECK_RESULT = True
