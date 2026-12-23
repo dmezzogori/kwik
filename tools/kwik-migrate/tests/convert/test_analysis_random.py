@@ -45,10 +45,11 @@ from .snippets import edits
 HEADER = """
 import asyncio
 import inspect
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
-from typing import Annotated
+from typing import Annotated, cast
 from celery import Celery
 from fastapi import APIRouter, Depends
 from kwik.crud import crud_users
@@ -172,6 +173,29 @@ STATEMENTS = (
     "b2 = Box()\n    b2.value = handed({s})\n    t += schedule(b2.value)",
     "t += schedule(*(1, atick(1))[1:])",
     "t += echo({f}({s}))",
+    # What only gives a session or a factory on, and what is only called where an engine or a factory is given.
+    "with nullcontext({s}) as s31:\n        t += s31.execute(1)",
+    "s32 = cast(Session, {s})\n    t += s32.execute(1) + {f}(s32)",
+    "m1 = lambda: create_session(engine)\n    with m1() as s33:\n        t += s33.execute(1)",
+    "m2 = partial(create_session, engine)\n    t += m2().execute(1)",
+    "cap = {{'s': {s}, 'n': 1}}\n    t += cap['s'].execute(cap['n'])",
+    "t += made_by(new_session)",
+    "s34 = made_of(archive)\n    t += s34.execute(1)",
+    "s35 = made_of(engine)\n    t += s35.execute(1)",
+    "with again(new_session) as s36:\n        t += s36.execute(1)",
+    "t += again(lambda: {s}).execute(1)",
+    "s37 = retried(raw_session)\n    t += s37.execute(1)",
+    "s38 = create_session(engine_for(2))\n    t += s38.execute(1) + {f}(s38)",
+    "t += Engines().session(2).execute(1)",
+    "s39 = create_session(THINGS['engine'])\n    t += s39.execute(THINGS['n'])",
+    # What needs a sync object, or asks for the class of one.
+    "listened({s})",
+    "listened(engine)",
+    "event.listen({s}, 'x', on_change)",
+    "Audit({s})",
+    "def fire(one):\n        return {s}.execute(1)\n    event.listen(Session, 'x', fire)",
+    "t += 1 if isinstance({s}, Session) else 2",
+    "t += asked({s}, engine)",
 )
 # These come last in a function, so that the others are what they were without them.
 CAUGHT = "\n    except LookupError:\n        t += "
@@ -215,7 +239,7 @@ CALLS = (
 )
 """Those of a function that is written after a conversion, which may call what is ``async def`` by then."""
 DEFINITIONS = (("\ndef ", "("), ("\nasync def ", "("), ("\nclass ", ""), ("\n", " = ["), ("\n", " = _"))
-DEFINITIONS += (("\n", " = Annotated["),)
+DEFINITIONS += (("\n", " = Annotated["), ("\n", " = {"))
 IN_ASYNC = (
     "t += await asyncio.to_thread({f}, {s})",
     "t += await asyncio.to_thread(partial({f}, {s}))",
@@ -339,6 +363,51 @@ def begun(session: Session):
 def handed(session: Session):
     session.execute(1)
     return atick(1)
+
+def made_by(make: Callable[[], Session]):
+    with make() as s:
+        return s.execute(1)
+
+def made_of(e: Engine) -> Session:
+    return create_session(e)
+
+def again(make):
+    return make()
+
+def retried(make):
+    found = make()
+    return found
+
+ENGINES = {{}}
+
+def engine_for(kind):
+    if (kind, 1) not in ENGINES:
+        ENGINES[kind, 1] = create_engine(kind)
+    return ENGINES[kind, 1]
+
+THINGS = {{}}
+THINGS["engine"] = create_engine(3)
+THINGS["n"] = 1
+
+class Engines:
+    def __init__(self):
+        self.made = {{}}
+    def session(self, kind):
+        self.made[kind] = create_engine(kind)
+        return create_session(self.made[kind])
+
+def listened(target):
+    event.listen(target, "x", on_change)
+
+class Audit:
+    def __init__(self, db):
+        self.db = db
+        event.listen(db, "x", self.fire)
+    def fire(self, one):
+        return self.db.execute(1)
+
+def asked(one, other):
+    return 1 if isinstance(one, Session) and type(other) is Engine else 2
 
 TABLE = [{f}]
 """
@@ -491,6 +560,8 @@ NAMES += ("audit", "measure", "register", "both", "hidden", "raw_session", "get_
 NAMES += ("clocked", "Db", "Old", "add")
 NAMES += ("copied", "Dual", "Record", "several", "pair", "held", "given", "saving", "counted", "named")
 NAMES += ("Box", "atick", "echo", "schedule", "begun", "handed")
+NAMES += ("made_by", "made_of", "again", "retried", "engine_for", "Engines", "THINGS")
+NAMES += ("listened", "Audit", "asked", "on_change")
 
 
 def _indented(text: str) -> str:
@@ -522,6 +593,8 @@ class _Writer:
         choices = [s for s in STATEMENTS if self.left_out not in s and ("archive" not in s or self.happens(0.15))]
         if name.startswith("test"):
             choices = [s for s in choices if "TABLE" not in s]
+        if name == "size":  # no property adds a listener, and a read of one says nothing of the session of its object
+            choices = [s for s in choices if "listen" not in s and "Audit" not in s]
         if is_async:
             choices = [*(s for s in choices if "asyncio.run" not in s), *IN_ASYNC, *IN_ASYNC]
         for _ in range(self.rng.randint(1, 3)):
@@ -564,9 +637,9 @@ def _styled(source: str, rng: random.Random) -> str:
 
 
 def _calling(source: str, call: str) -> str:
-    """Return code that calls the factories of kwik as ``call`` says."""
+    """Return code that calls the factories of kwik as ``call`` says, also through ``partial``."""
     for name in NAMED:
-        source = re.sub(rf"(?<![\w.]){name}\(", f"{call.format(name)}(", source)
+        source = re.sub(rf"(?<![\w.]){name}(?=\(|, engine\))", call.format(name), source)
     return source
 
 
@@ -750,7 +823,21 @@ class ToRun(Hook):
     def leave_Call(self, original: libcst.Call, updated: libcst.BaseExpression) -> libcst.BaseExpression:  # noqa: N802
         """Leave out what is reported, also a transaction that nothing starts."""
         is_left = self.at(original) in self.neutral or original in self.a.held_managers.reported
-        return libcst.parse_expression("Neutral()") if is_left else updated
+        return libcst.parse_expression("Neutral()") if is_left or self._is_open(original) else updated
+
+    def leave_Comparison(  # noqa: N802
+        self, original: libcst.Comparison, updated: libcst.Comparison
+    ) -> libcst.BaseExpression:
+        """Leave out what asks for the class of an object that is not known."""
+        return libcst.parse_expression("Neutral()") if self._is_open(original) else updated
+
+    def _is_open(self, node: libcst.BaseExpression) -> bool:
+        """Tell whether code asks for a class, or adds a listener, and nothing tells which session the object is."""
+        code = libcst.Module([]).code_for_node(node)
+        if code.startswith("event.listen("):
+            return self.context.scope.name not in self.a.in_event_loop | self.a.pinned.keys() | {"app.others"}
+        is_question = code.startswith(("isinstance(", "type("))
+        return is_question and any(self.at(node).has(site) for site in self.a.class_questions)
 
     def leave_WithItem(self, original: libcst.WithItem, updated: libcst.WithItem) -> libcst.WithItem:  # noqa: N802
         """Leave out an object that is entered in a way that is reported."""
@@ -856,7 +943,7 @@ def _log(what: str) -> int:
 class Neutral(int):
     """Zero, a session, an engine or an object: whatever is expected, awaited or not."""
 
-    session = property(lambda self: self)
+    session = sync_session = sync_engine = property(lambda self: self)
     size = 0
     name = __name__ = "neutral"
 
@@ -949,6 +1036,7 @@ class AsyncSession:
     """A session that ``async with`` enters and whose methods are awaited."""
 
     is_async = True
+    sync_session = "the sync session inside it"
     __init__ = SyncSession.__init__
     begin = SyncSession.begin
 
@@ -980,6 +1068,10 @@ class AsyncSession:
     async def __aexit__(self, *error: object) -> None:
         """Note it."""
         SyncSession.__exit__(self, *error)
+
+
+class EitherSession(SyncSession, AsyncSession):
+    """A session that works as a sync one, where nothing tells which one a function has."""
 
 
 class StartedConnection:
@@ -1049,8 +1141,9 @@ class Event:
         return False
 
     @staticmethod
-    def listen(_: object, __: str, handler: Callable[[object], object]) -> None:
-        """Call the handler."""
+    def listen(target: object, _: str, handler: Callable[[object], object]) -> None:
+        """Call the handler of a target that has events: an async session or engine has none."""
+        assert not getattr(target, "is_async", False)
         assert isinstance(handler(SyncSession(SyncEngine())), int)
 
 
@@ -1072,6 +1165,12 @@ class Engine:
     def __init__(self, *, is_async: bool) -> None:
         """Tell which kind it is."""
         self.is_async = is_async
+
+    @property
+    def sync_engine(self) -> str:
+        """Return what has the events of an async engine."""
+        assert self.is_async
+        return "the sync engine inside it"
 
     def execution_options(self, **_: object) -> Self:
         """Return the engine itself."""
@@ -1436,8 +1535,11 @@ def run(analysis: Analysis, module: str | None = None) -> None:
         is_checked = name in analysis.in_event_loop and not info.module.startswith("tests")
         # Otherwise its session may be one that no annotation is chosen for.
         is_checked = is_checked and "TABLE[0](" not in "".join(after.values())
-        # What nothing is known to call in the event loop keeps the sync session it had.
-        kinds = (AsyncSession, AsyncEngine) if name in analysis.in_event_loop else (SyncSession, SyncEngine)
+        # What nothing is known to call in the event loop keeps the sync session it had, but its dependency may give an
+        # async one, or what calls it, which is reported because it makes one.
+        kinds = (SyncSession if name in analysis.pinned else EitherSession, SyncEngine)
+        if name in analysis.in_event_loop:
+            kinds = AsyncSession, AsyncEngine
         with loaded(after, is_checked=is_checked, are_records_checked=not has_both) as spaces:
             found = _outcome(info, spaces, *kinds, asyncio.run)
         if before:
