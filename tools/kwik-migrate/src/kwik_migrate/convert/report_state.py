@@ -17,6 +17,7 @@ from libcst.helpers import get_absolute_module_from_package_for_import, get_full
 from libcst.metadata import ExpressionContext, ExpressionContextProvider
 
 from kwik_migrate.convert import findings, names
+from kwik_migrate.convert.advice import FIXES
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.contexts import EVENT_HANDLER, RUN_SYNC, STORE_FACTORY, WITH_SYNC_SESSION
 from kwik_migrate.convert.fixpoint import nearest
@@ -45,7 +46,7 @@ from kwik_migrate.convert.tests_graph import FixtureGraph
 from kwik_migrate.convert.uses import CallSite, code_of
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Collection, Iterable, Iterator, Mapping
 
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.calls import ValueReference
@@ -76,6 +77,13 @@ OTHER_OBJECT = (
     "in the place of the context"
 )
 NOTHING_TO_DO = "its session needs no change while it stays sync"
+WARNED = (
+    "`{}` gets the session of the request and stays `def`: kwik warns about it each time the application starts, since "
+    "nothing can be awaited there"
+)
+MAKE_ASYNC = "make it `async def`, also when it only hands on what it gets"
+AWAIT_CALLS = ", and await each call of it, as that in `{}`, line {}"
+AWAIT_GIVEN = ", once what gets it in `{}`, line {}, awaits it"
 ADD_ROOT = "add it to `async_roots` when async code runs it"
 ONLY_TASKS = "only tasks of Celery that stay sync lead to it"
 AWAIT_THERE = (
@@ -727,6 +735,7 @@ class _Rules:
             for site in self._code.calls
             if any(self._place(module, value) in wrong for module, value in self._values_of(site.node.func, site.scope))
         }
+        told: set[str] = set()
         for info, uses in self._kept.items():
             has_own, is_async = all(use.is_own for use in uses), any(use.shared for use in uses)
             is_async = is_async or info.name in on_async_engine
@@ -747,7 +756,29 @@ class _Rules:
                 fix = OTHER_OBJECT if fix.endswith(NOTHING_TO_DO) else f"{fix}; {OTHER_OBJECT}"
             message = f"`{info.name}` stays sync and {says}: {reason}"
             found = self._entry(code, info.module, info.span.line, message, fix)
+            told.add(info.name)
             yield replace(found, severity="edit") if is_sure else found
+        yield from self._plain_dependencies(told)
+
+    def _plain_dependencies(self, told: Collection[str]) -> Iterator[Entry]:
+        """
+        Yield ``CV021`` for each dependency that stays sync and gets the session from kwik, which warns about it then.
+
+        One that has an entry already, or is ``told`` of, has none: what that asks for makes it a coroutine function, or
+        says why it is none.
+        """
+        analysis, facts = self._analysis, self._facts
+        told = {*told, *analysis.split_needed}
+        told |= {item.holder for item in analysis.blocked if item.code in OWN_FINDINGS}
+        for name, other in facts.session_dependencies.others.items():
+            if name in analysis.to_async or name in told:
+                continue
+            info, fix = self._symbols.functions[name], MAKE_ASYNC
+            if other is not None:
+                fix += (AWAIT_CALLS if other.is_call else AWAIT_GIVEN).format(other.holder, other.line)
+            elif (reason := analysis.sync_only.get(name)) in FIXES:
+                fix += f"; {FIXES[reason]}"
+            yield self._entry("CV021", info.module, info.span.line, WARNED.format(name), fix)
 
     def _values_of(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[tuple[str, libcst.BaseExpression]]:
         """Yield what a variable or an attribute is assigned in sight, each with its module."""

@@ -42,6 +42,7 @@ from kwik_migrate.convert.roots import (
 )
 from kwik_migrate.convert.runners import find_runner
 from kwik_migrate.convert.scopes import LOCALS, parameters_of
+from kwik_migrate.convert.session_dependencies import find_session_dependencies
 from kwik_migrate.convert.shared_engines import SharedEngines, names_in
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.sync_objects import value_behind
@@ -217,6 +218,8 @@ class Facts:
         )
         self.test_modules = symbols.test_modules
         self.families = Families.build(graph)
+        self.session_dependencies = find_session_dependencies(symbols, graph, self.families)
+        """Those that kwik gives the session: it wants coroutine functions there, whatever they do with it."""
         self.stores = find_stores(symbols, config, graph)
         self.forced, self.missing, self.unfit = find_forced(
             symbols, manifest, self.families, given_to_kwik(symbols, manifest, self.stores, roots), self.test_modules
@@ -1405,7 +1408,7 @@ def _convert(
         return (name, *(wrapper for wrapper in wrappers if wrapper not in facts.idle.get(name, ())))
 
     pending: list[tuple[str, set[str]]] = [(name, running) for name in facts.loop_starts]
-    pending += [(name, converted) for name in (*facts.forced, *facts.with_tables)]
+    pending += [(name, converted) for name in (*facts.forced, *facts.with_tables, *facts.session_dependencies.alone)]
     pending += [(name, converted) for holder in facts.await_kwik for name in facts.awaiting(holder)]
     # Code that is not followed calls these in the event loop, where they cannot start another one.
     pending += [(name, inside) for name in facts.roots.async_roots if facts.config.names_async_root(name)]

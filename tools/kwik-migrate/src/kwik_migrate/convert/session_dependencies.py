@@ -1,0 +1,232 @@
+"""
+The dependencies that get the session of the request from kwik, or a context with it.
+
+kwik 2.0 names each of them that is a plain function in a warning when the application starts, also one that awaits
+nothing and only hands the session on: what is not awaited there fails in silence. It asks this of the functions, and of
+the objects with a ``__call__``, that FastAPI calls; the constructor of a class can be no coroutine function.
+
+Such a function is converted when it is a dependency and nothing else. What calls it would have to await it, and what
+gets it in another way too: for them it stays as it is, and the report says what kwik will say.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import libcst
+from libcst.metadata import ParentNodeProvider
+
+from kwik_migrate.convert import names
+from kwik_migrate.convert.callables import CallableReader
+from kwik_migrate.convert.inference import argument
+from kwik_migrate.convert.mentions import count_mentions
+from kwik_migrate.convert.resolve import is_transparent
+from kwik_migrate.convert.roots import OVERRIDES
+from kwik_migrate.convert.scopes import LOCALS, Assigned, TypeAliased
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
+
+    from kwik_migrate.convert.calls import CallGraph
+    from kwik_migrate.convert.families import Families
+    from kwik_migrate.convert.scopes import RawFunction, Scope
+    from kwik_migrate.convert.sites import Site
+    from kwik_migrate.convert.symbols import SymbolIndex
+
+GIVE_SESSION = frozenset(
+    {
+        *(names.GET_SESSION, "kwik.dependencies.api_key._verify_api_key"),
+        *(f"kwik.dependencies.context._get_{kind}_context" for kind in ("user", "no_user")),
+    }
+)
+"""The dependencies of kwik that kwik looks for: they give the session, or a context with it."""
+WITH_SESSION = frozenset(
+    {
+        *("kwik.dependencies.session.Session", "kwik.dependencies.api_key.ApiKeyContext"),
+        *(f"kwik.dependencies.context.{name}" for name in ("NoUserContext", "UserContext")),
+    }
+)
+"""The types that are annotated with them."""
+CALL = "__call__"
+
+
+@dataclass(frozen=True)
+class OtherUse:
+    """A place that calls a dependency itself, or hands it on to something else than FastAPI."""
+
+    holder: str
+    line: int
+    is_call: bool
+
+
+@dataclass(frozen=True)
+class SessionDependencies:
+    """The plain functions that kwik warns about when nothing changes them."""
+
+    others: dict[str, OtherUse | None]
+    """Each of them, with the first place in sight that uses it in another way."""
+    alone: frozenset[str]
+    """Those that nothing else uses, as far as their code tells it."""
+
+
+def find_session_dependencies(symbols: SymbolIndex, graph: CallGraph, families: Families) -> SessionDependencies:
+    """Return the dependencies that get the session from kwik, and are no coroutine functions."""
+    registered = _Registered(symbols, graph)
+    asked = [name for name in registered.functions if _is_plain(name, symbols, graph) and _gets_session(name, symbols)]
+    others = {name: next(filter(None, map(registered.other_use, families.of(name))), None) for name in asked}
+    alone = (
+        name
+        for name, other in others.items()
+        if other is None and all(registered.is_in_sight(one) for one in families.of(name))
+    )
+    return SessionDependencies(others, frozenset(alone))
+
+
+def _is_plain(name: str, symbols: SymbolIndex, graph: CallGraph) -> bool:
+    """Tell whether FastAPI gets a plain function: a decorator of the project may put a coroutine function there."""
+    return not any(symbols.functions[one].is_async for one in (name, *graph.wrappers.get(name, ())))
+
+
+class _Registered:
+    """Tells what is given to ``Depends`` and to nothing else."""
+
+    def __init__(self, symbols: SymbolIndex, graph: CallGraph) -> None:
+        self._symbols, self._graph = symbols, graph
+        self._places: dict[libcst.CSTNode, str] = {}
+        """The arguments of ``Depends``, each with the name that it resolves to."""
+        self._in_partial: set[str] = set()
+        reader, found = CallableReader(symbols, graph.code, graph.callers), set[str]()
+        for site in graph.code.calls:
+            given = argument(site.node, 0, "dependency")
+            if given is None or symbols.resolve(site.node.func, site.scope) not in names.DEPENDENCY_MARKERS:
+                continue
+            self._places[given] = symbols.resolve(given, site.scope) or ""
+            is_partial = isinstance(given, libcst.Call) and symbols.resolve(given.func, site.scope) == names.PARTIAL
+            for thing in reader.read(given, site.scope):
+                is_object = thing.kind == "instance" and thing.name in symbols.classes
+                name = symbols.find_method(thing.name, "__call__") if is_object else thing.name
+                if (is_object or thing.kind == "function") and name in symbols.functions:
+                    found.add(name or "")
+                    self._in_partial |= {name or ""} if is_partial else set()
+        self.functions = sorted(found)
+        """The functions of the project that FastAPI calls for them; for an object, its ``__call__``."""
+
+    def other_use(self, function: str) -> OtherUse | None:
+        """Return the first call of a function in sight, or else the first place that hands it on."""
+        for edge in self._graph.edges:
+            if edge.callee == function:
+                return OtherUse(edge.caller, edge.span.line, is_call=True)
+        for one in self._graph.references:
+            is_given_back = function.startswith(f"{one.holder}.{LOCALS}.")
+            if one.function == function and not is_given_back and not self._is_for_fastapi(one.node, one.module):
+                return OtherUse(one.holder, one.span.line, is_call=False)
+        return next((use for site in self._makers(function) if (use := self._other_use_of(site)) is not None), None)
+
+    def is_in_sight(self, function: str) -> bool:
+        """
+        Tell whether the calls of a function are known: no decorator has it, nor may an unknown object have it.
+
+        One that ``Depends`` gets in a ``partial`` is left out as well: other reports ask what calls the ``partial``.
+        """
+        info = self._symbols.functions[function]
+        is_changed = not all(is_transparent(decorator, self._symbols) for decorator in info.decorators)
+        if is_changed or function in self._in_partial:
+            return False
+        method = info.node.name.value
+        if info.class_name is None or method == CALL:
+            return True
+        known = {edge.node for edge in self._graph.edges}
+        return not any(
+            isinstance(site.node.func, libcst.Attribute) and site.node.func.attr.value == method
+            for site in self._graph.code.calls
+            if site.node not in known
+        )
+
+    def _makers(self, function: str) -> Iterator[Site[libcst.Call]]:
+        """Yield the calls that give a function: of the one around it, or of the class whose ``__call__`` it is."""
+        info, outer = self._symbols.functions[function], function.rpartition(f".{LOCALS}.")[0]
+        classes = {info.class_name, *self._symbols.subclasses(info.class_name)} if info.class_name else set()
+        if outer or info.node.name.value == CALL:
+            for site in self._graph.code.calls:
+                name = self._symbols.resolve(site.node.func, site.scope)
+                if name is not None and name in ({outer} if outer and not classes else classes):
+                    yield site
+
+    def _other_use_of(self, made: Site[libcst.Call]) -> OtherUse | None:
+        """Return where the result of a call goes, unless that is ``Depends``, at once or by a variable of a module."""
+        if self._is_for_fastapi(made.node, made.module):
+            return None
+        around = self._parents(made.module)[made.node]
+        match around:
+            case (
+                libcst.Assign(targets=[libcst.AssignTarget(target=libcst.Name(value=name))])
+                | libcst.AnnAssign(target=libcst.Name(value=name))
+            ) if made.scope is self._symbols.module_scopes[made.module]:
+                variable = f"{made.module}.{name}"
+                # One of the places that name it is where it gets the object.
+                if count_mentions(self._symbols, {variable})[variable] == [*self._places.values()].count(variable) + 1:
+                    return None
+        return OtherUse(made.caller, self._symbols.span_of(made.module, made.node).line, is_call=False)
+
+    def _is_for_fastapi(self, node: libcst.BaseExpression, module: str) -> bool:
+        """Tell whether a place gives something to ``Depends``, or names what an application overrides."""
+        if node in self._places:
+            return True
+        parents, around = self._parents(module), node
+        while not isinstance(around, libcst.BaseSmallStatement | libcst.BaseCompoundStatement | libcst.WithItem):
+            before, around = around, parents[around]
+            if isinstance(around, libcst.Index) or (isinstance(around, libcst.DictElement) and around.key is before):
+                return True  # the key of a dictionary, whatever is done with that
+            if isinstance(around, libcst.Module):
+                return False
+        is_block = isinstance(around, libcst.BaseCompoundStatement)
+        return not is_block and OVERRIDES in self._symbols.index.modules[module].wrapper.module.code_for_node(around)
+
+    def _parents(self, module: str) -> Mapping[libcst.CSTNode, libcst.CSTNode]:
+        return self._symbols.index.modules[module].wrapper.resolve(ParentNodeProvider)
+
+
+def _gets_session(name: str, symbols: SymbolIndex) -> bool:
+    """Tell whether kwik fills a parameter of a function with the session, or with a context that has it."""
+    return any(
+        _is_session(param, raw, symbols)
+        for raw in symbols.definitions_of(name, rebound=True)
+        for _, param in raw.parameters
+    )
+
+
+def _is_session(param: libcst.Param, function: RawFunction, symbols: SymbolIndex) -> bool:
+    marked = [] if param.default is None else [(param.default, function.enclosing)]
+    if param.annotation is not None:
+        node = param.annotation.annotation
+        if any(name in WITH_SESSION for name in _names_of(node, function.outer, symbols)):
+            return True
+        marked += symbols.annotation_metadata(node, function.outer)
+    for marker, scope in marked:
+        if isinstance(marker, libcst.Call) and symbols.resolve(marker.func, scope) in names.DEPENDENCY_MARKERS:
+            given = argument(marker, 0, "dependency")
+            if given is not None and symbols.resolve(given, scope) in GIVE_SESSION:
+                return True
+    return False
+
+
+def _names_of(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> Iterator[str]:
+    """Yield the names that an annotation goes by, one alias after the other, also as the type in ``Annotated``."""
+    seen, pending = set[str](), [(node, scope)]
+    while pending:
+        current, at = pending.pop()
+        match current:
+            case libcst.SimpleString() if (parsed := symbols.parse(current)) is not None:
+                pending.append((parsed, at))
+            case libcst.Subscript(value=form, slice=[libcst.SubscriptElement(slice=libcst.Index(value=type_)), *_]):
+                if (symbols.resolve(form, at) or "").endswith(".Annotated"):
+                    pending.append((type_, at))
+            case libcst.Name() | libcst.Attribute():
+                name = symbols.resolve(current, at) or ""
+                if name not in seen:
+                    seen.add(name)
+                    yield name
+                    bindings = symbols.variable_bindings(name)
+                    aliases = [one for one in bindings if isinstance(one, Assigned | TypeAliased)]
+                    pending += [(one.value, one.scope) for one in aliases if one.value is not None]
