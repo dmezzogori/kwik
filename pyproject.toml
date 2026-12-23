@@ -3,8 +3,25 @@ name = "kwik"
 version = "1.18.0"
 description = "Fast, batteries-included, business-oriented, opinionated REST APIs framework"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "dmezzogori", email = "dmezzogori@users.noreply.github.com" },
+]
+keywords = ["fastapi", "sqlalchemy", "asyncio", "postgresql", "rest", "crud", "web framework"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Framework :: AsyncIO",
+    "Framework :: FastAPI",
+    "Framework :: Pydantic :: 2",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+    "Typing :: Typed",
 ]
 requires-python = ">=3.12"
 dependencies = [
@@ -32,6 +49,12 @@ dependencies = [
     "uvicorn-worker>=0.4.0",
 ]
 
+[project.urls]
+Documentation = "https://davide.mezzogori.com/kwik/"
+Repository = "https://github.com/dmezzogori/kwik"
+Changelog = "https://github.com/dmezzogori/kwik/blob/main/CHANGELOG.md"
+Issues = "https://github.com/dmezzogori/kwik/issues"
+
 [dependency-groups]
 dev = [
     "pre-commit>=4.2.0",
@@ -50,7 +73,7 @@ exclude-newer = "7 days"
 required-version = ">=0.9.17"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.sdist]
