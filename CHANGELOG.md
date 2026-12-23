@@ -13,7 +13,7 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 
 ### Breaking changes
 
-- **Endpoints and dependencies that get the session or a context must be `async def`** and await what they call. One that stays `def` may fail without an error; kwik names those that get it from kwik directly in a warning at start. ([Endpoints and dependencies](https://davide.mezzogori.com/kwik/migration-2.0/#endpoints))
+- **Endpoints and dependencies that get the session or a context must be `async def`** and await what they call. The application does not start with one that gets them from kwik and stays `def`, also when it only passes them on: a `TypeError` names each of them. ([Endpoints and dependencies](https://davide.mezzogori.com/kwik/migration-2.0/#endpoints))
 - **`kwik.dependencies.Session`, `Context.session` and `app.state.SessionLocal` are async**: `await` on each statement, `select(...)` in place of `session.query(...)`, `async with` in place of `with`. `Context` refuses a sync session. ([Sessions](https://davide.mezzogori.com/kwik/migration-2.0/#sessions))
 - **The methods of `AutoCRUD`, `crud_users`, `crud_roles` and `crud_permissions` are coroutines**, and so are kwik's endpoint functions, `authenticate_from_token`, `verify_password_reset_token` and `forbid_privilege_escalation`. ([CRUD](https://davide.mezzogori.com/kwik/migration-2.0/#crud))
 - **`context=` is required** by `crud_users.has_permissions`, `has_roles`, `get_permissions` and `get_roles`, by `crud_roles.get_users_with` and `get_permissions_assigned_to`, by `crud_permissions.get_roles_assigned_to` and by `forbid_privilege_escalation`. Replacements of these methods have to take it. ([Replacing methods of `crud_users`](https://davide.mezzogori.com/kwik/migration-2.0/#override-contract))
@@ -35,7 +35,7 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 - **`kwik.bridge`** (`call_sync`, `session`, `wait`) lets the functions that a library calls synchronously use the async session.
 - **`kwik.concurrency.run_blocking`** runs a blocking call in a worker thread. `kwik.security` has the coroutines `hash_password`, `check_password` and `burn_password_check_async`, which use it.
 - **`awaitable_attrs` on all models**: `Base` derives from SQLAlchemy's `AsyncAttrs`.
-- **Warnings at start**: endpoints and dependencies that get the session or a context from kwik directly and are not `async def`; dependency overrides in production, which slow down every request; a database whose time zone is not UTC.
+- **Warnings at start**: dependency overrides in production, which slow down every request; a database whose time zone is not UTC.
 - **Types**: kwik ships `py.typed`, so mypy finds a missing `await` on a call of kwik.
 - **Testing**: `KwikClient` with `sibling` and `after_request`, `is_refresh`, and the fixtures `concurrent_client` (requests at the same time, with real commits, on a copy of the database), `sibling_session`, `task_runner` (tasks of `AsyncRunner` on the test's connection), `sync_session`, `sync_engine` and `kwik_schema`, and `bind_app_sessions`. A coroutine that is never awaited fails the test, and so do asyncio tasks that a test leaves running.
 - **`kwik-migrate`**, a tool that prepares a 1.18 application for the move and converts it. It is a package of its own, in [`tools/kwik-migrate`](tools/kwik-migrate/README.md).
@@ -72,7 +72,7 @@ An import of one of these names raises an `ImportError` that links to [Removed n
 
 1. On 1.18, load the relationships that your code reads and replace `session.query(...)`, with the help of `kwik-migrate prepare lazy-loads` and `kwik-migrate prepare query`. Your tests prove it before anything else changes.
 2. Run `kwik-migrate convert`, raise the dependency to 2.0, set the two asyncio settings of pytest, and go through the list that the tool writes.
-3. Run the tests and a type checker, then start the application and read the warnings in its log. The guide has a [table of errors](https://davide.mezzogori.com/kwik/migration-2.0/#errors) with cause and remedy.
+3. Run the tests and a type checker, then start the application: it names the endpoints and dependencies that still have to become `async def`, and does not start with them. The guide has a [table of errors](https://davide.mezzogori.com/kwik/migration-2.0/#errors) with cause and remedy.
 
 ## [1.18.0] - 2026-12-18
 

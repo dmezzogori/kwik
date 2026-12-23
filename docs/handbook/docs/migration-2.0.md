@@ -120,8 +120,8 @@ hand.
    Repeat this until each entry that is left is right as it is.
 5. **Run the tests.** Look up what fails under [When something fails](#errors), and in the `review` entries of the
    first report.
-6. **Start the application** and read its log, which names most of the [`def` functions that get an async
-   session](#endpoints). Run each task and each script once.
+6. **Start the application.** It does not start while a [`def` endpoint or dependency](#endpoints) still gets the
+   session or a context from kwik, and the error names each of them. Run each task and each script once.
 
 A report without an `edit` is where the tests begin. It does not say that the application works. Few edits together
 with few conversions mean that the tool found little of the application: see the settings `async_roots` and `stores`.
@@ -228,8 +228,16 @@ async def delete_shelf(shelf_id: int, context: UserContext) -> None:
     await crud_shelves.delete(entity_id=shelf_id, context=context)
 ```
 
-Change all of them, since one that you forget may not fail. The first version above answers 200 on 2.0 and deletes
-nothing: the call only makes a coroutine, which nobody runs. A guard is worse, because it lets everyone in:
+Change all of them, also those that only pass the session on. The application does not start while a `def` endpoint or
+dependency gets the session or a context from kwik: a `TypeError` names each of them. Tests with `client` start the
+application, so they fail with this error too. A call in such a function that blocks goes through
+[`run_blocking`](#blocking).
+
+The error does not name a function that gets the session through a dependency of your own, nor a `def` function that
+you give to `BackgroundTasks` or that replaces a dependency in `dependency_overrides`. Look for these yourself. Nor can
+kwik see an `await` that is missing in an `async def`, and such a line may not fail. Without its `await`, the second
+version above answers 200 and deletes nothing: the call only makes a coroutine, which nobody runs. A guard is worse,
+because it lets everyone in:
 
 ```python
 async def require_librarian(user: current_user, context: UserContext) -> None:
@@ -238,11 +246,7 @@ async def require_librarian(user: current_user, context: UserContext) -> None:
 ```
 
 `has_roles(...)` without `await` is a coroutine, and that is always true, so the guard never raises.
-
-When the application starts, kwik logs a warning that names the `def` endpoints and dependencies that get the session or
-a context from kwik directly. It does not name one that gets them through a dependency of your own, nor a `def` function
-that you give to `BackgroundTasks`. Nor can it see an `await` that is missing in an `async def`:
-[How a missed `await` is found](#missed-await) says what does.
+[How a missed `await` is found](#missed-await) says what finds such a line.
 
 A `def` endpoint that uses neither a session nor a coroutine can stay as it is. FastAPI runs it in a worker thread, as
 before.
@@ -959,6 +963,7 @@ are worth a test each, one that expects the refusal.
 | 400 with "Invalid request", nothing in the log | `model_validate` in your endpoint reads a relationship that is not loaded. Its error is a `ValueError`, which kwik answers with a 400. | Name it in `select_options`, or in the options of the query. |
 | `NotImplementedError: asynchronous events are not implemented at this time` | `event.listen` on an async session. | [`after_commit`](#after-commit), and not `sync_session`. |
 | `ArgumentError: AsyncEngine expected, got ...` | An async session is made with `get_bind()`. | [`self.db.bind`](#auth-stores) |
+| `TypeError: the application cannot start: these functions get an async database session or a kwik context and are not async def` | An endpoint or a dependency is still `def`. In tests, each one with `client` fails. | [Make it `async def`](#endpoints), also when it only passes the session on. |
 | `TypeError: seed_db must be a coroutine function (async def)` | `seed_db` is a `def`. | `async def seed_db(session, settings)`, with `await` on what it calls. |
 | `TypeError: auth_session_store must be a store whose methods are coroutine functions (async def)` | A method of the store is a `def`, or the class is passed and not an object. | [Auth session stores](#auth-stores) |
 | `TypeError: ... missing 1 required keyword-only argument: 'context'` | A method that takes `context=` now. | [CRUD](#crud) has the list. |

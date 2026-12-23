@@ -93,7 +93,7 @@ These find a missing `await`:
 
 - mypy, with `enable_error_code = ["truthy-bool"]` and `check_untyped_defs = true`: it reports a dropped coroutine as `unused-coroutine` and one in a condition as `truthy-bool`. Kwik ships its types. mypy cannot tell for a value without a type, nor when the coroutine is assigned first and compared with `None` later. It also reports, as `return-value`, that the list endpoints return a dict: put `# type: ignore[return-value]` on those lines. Do not switch the code off, because it also finds a coroutine that is returned without `await`.
 - The [testing plugin](testing.md#missing-awaits), which fails a test that leaves a coroutine without an `await`.
-- The application at startup: it logs a warning with the names of the endpoints and dependencies that get a session or a context from Kwik directly and are not `async def`. It does not name one that gets them through a dependency of your own.
+- The application at startup: it does not start with an endpoint or a dependency that gets a session or a context from Kwik directly and is not `async def`, not even one that only passes the session on. The `TypeError` names each of them, but not one that gets the session through a dependency of your own.
 - Python, with the warning `coroutine '...' was never awaited` on stderr, in production too, once per line of code.
 
 **Do not block the loop.** While `time.sleep()`, a synchronous HTTP client, a large file or a long computation runs inside an `async def`, no request of the process moves on. Use an async library, or give the call to a worker thread with `run_blocking`:

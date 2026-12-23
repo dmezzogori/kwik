@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import anyio
 import pytest
-from fastapi import APIRouter, Depends, WebSocket
+from fastapi import APIRouter, Depends, FastAPI, WebSocket
 from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import SecretStr
 from sqlalchemy import create_engine as sqlalchemy_create_engine
@@ -72,7 +72,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
     from pathlib import Path
 
-    from fastapi import FastAPI, Request
+    from fastapi import Request
     from sqlalchemy.engine import URL, Engine
 
     from kwik.auth import AuthSessionStore
@@ -1284,37 +1284,65 @@ def router_of_sync_functions() -> APIRouter:
     return router
 
 
-SYNC_FUNCTIONS_WARNING = "are not async def"
+SYNC_FUNCTIONS_ERROR = "are not async def"
 # In the order of the routes.
 SYNC_FUNCTIONS = (guard, scoped, with_session, SyncCallable, with_no_user, with_user, with_api_key)
 
 
-class TestSyncFunctionsWarning:
-    """The start-up names the functions that get an async session and cannot await it."""
+class TestSyncFunctionsRefused:
+    """An application does not start with functions that get an async session and cannot await it."""
 
-    async def test_each_function_is_named_once_in_one_warning(
-        self, settings: BaseKwikSettings, loguru_messages: list[str]
-    ) -> None:
-        """One warning names each endpoint and dependency, of WebSockets and of whole routers too, and no other."""
-        async with running(Kwik(settings=settings, api_router=router_of_sync_functions()).app):
-            warnings = [message for message in loguru_messages if SYNC_FUNCTIONS_WARNING in message]
-
-        assert len(warnings) == 1
-        assert "WARNING" in warnings[0]
+    async def test_each_function_is_named_once_in_the_error(self, settings: BaseKwikSettings) -> None:
+        """The error names each endpoint and dependency, of WebSockets and of whole routers too, and no other."""
         names = ", ".join(f"{__name__}.{function.__qualname__}" for function in SYNC_FUNCTIONS)
-        assert f": {names}. " in warnings[0]
 
-    async def test_the_functions_of_kwik_are_not_named(
-        self, settings: BaseKwikSettings, loguru_messages: list[str]
+        with pytest.raises(TypeError, match=f"{SYNC_FUNCTIONS_ERROR}: {re.escape(names)}\\. "):
+            async with running(Kwik(settings=settings, api_router=router_of_sync_functions()).app):
+                pass
+
+    async def test_it_is_refused_before_anything_uses_the_database(
+        self, settings: BaseKwikSettings, app_engines: EngineLog
     ) -> None:
-        """The built-in routes with all their dependencies, and an async application, give no warning."""
+        """No engine is created and the seed does not run; the state is that of an application that did not start."""
+        seed = AsyncMock()
+        app = Kwik(settings=settings, api_router=router_of_sync_functions(), seed_db=seed).app
+
+        with pytest.raises(TypeError, match=SYNC_FUNCTIONS_ERROR):
+            async with running(app):
+                pass
+
+        seed.assert_not_called()
+        assert app_engines.created == []
+        assert not hasattr(app.state, "settings")
+
+    async def test_the_functions_of_mounted_routers_are_refused(self, settings: BaseKwikSettings) -> None:
+        """A router mounted in an included one, and an application mounted beside the routes, are looked at too."""
+        mounted = APIRouter()
+        mounted.get("/mounted")(partial(with_session))
+        router = APIRouter()
+        router.mount("/deep", mounted)
+        beside = FastAPI()
+        beside.get("/beside")(with_no_user)
+        app = Kwik(settings=settings, api_router=router).app
+        app.mount("/beside", beside)
+        app.mount("/again", app)
+
+        with pytest.raises(TypeError, match=SYNC_FUNCTIONS_ERROR) as refused:
+            async with running(app):
+                pass
+
+        assert with_session.__qualname__ in str(refused.value)
+        assert with_no_user.__qualname__ in str(refused.value)
+
+    async def test_the_functions_of_kwik_are_not_refused(self, settings: BaseKwikSettings) -> None:
+        """An application with the built-in routes, all their dependencies and async functions of its own starts."""
         router = build_api_router()
         router.include_router(api_router)
+        router.get("/without-session")(without_session)
+        app = Kwik(settings=settings, api_router=router).app
 
-        async with running(Kwik(settings=settings, api_router=router).app):
-            pass
-
-        assert SYNC_FUNCTIONS_WARNING not in "\n".join(loguru_messages)
+        async with running(app):
+            assert app.state.settings is settings
 
 
 class TestProductionOverridesWarning:
