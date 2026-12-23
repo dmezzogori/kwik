@@ -411,6 +411,99 @@ def asked(one, other):
 
 TABLE = [{f}]
 """
+KEPT_VALUES = """
+HANDLERS = {}
+
+def on(key):
+    def keep(function):
+        HANDLERS[key] = function
+        return function
+    return keep
+
+@on("read")
+def on_read(session: Session):
+    return session.execute(1)
+
+@on("get")
+def on_get(n):
+    return crud_users.get(entity_id=n, context=None)
+
+EXPORTS = []
+
+def export(function):
+    EXPORTS.append(function)
+    return function
+
+@export
+def exported(session: Session):
+    return session.execute(1) + crud_users.get(entity_id=2, context=None)
+
+class Spec:
+    def __init__(self, work):
+        self.work = work
+    def run(self, session: Session):
+        return self.work(session)
+
+def plain(session: Session):
+    return session.execute(1)
+
+def once(function, *args):
+    return function(*args)
+
+def with_job(session: Session, job):
+    return session.execute(1) + job(session)
+
+def loose_run(thing, session: Session):
+    return thing.work(session)
+
+class ByName:
+    def __init__(self, session: Session):
+        self.session = session
+    def on_one(self):
+        return self.session.execute(1)
+    def on_two(self):
+        return crud_users.get(entity_id=1, context=None)
+    def go(self, kind):
+        return getattr(self, f"on_{kind}")()
+
+class Kept:
+    def __init__(self, session: Session):
+        self.session = session
+        self.steps = {}
+        self.steps["a"] = self.one
+    def one(self):
+        return self.session.execute(1)
+    def go(self):
+        return self.steps["a"]()
+"""
+"""What keeps functions, or gets them: decorators, tables, objects, and functions that call what they are given."""
+OF_VALUES = (
+    "t += HANDLERS['read']({s})",
+    "t += HANDLERS['get'](1)",
+    "h1 = HANDLERS['get']\n    t += h1(1)",
+    "t += EXPORTS[0]({s})",
+    "t += sum(one({s}) for one in EXPORTS)",
+    "t += once({f}, {s})",
+    "t += once(plain, {s})",
+    "t += once(lambda: {f}({s}))",
+    "t += with_job({s}, {f})",
+    "t += with_job({s}, plain)",
+    "t += with_job({s}, lambda s: 1)",
+    "t += Spec({f}).run({s})",
+    "t += Spec(plain).work({s})",
+    "p1 = Spec({f})\n    t += loose_run(p1, {s})",
+    "t += [Spec({f})][0].work({s})",
+    "r1 = {c}({s}).run\n    t += r1()",
+    "t += getattr({c}({s}), 'run')()",
+    "x1 = {s}.execute\n    t += x1(1)",
+    "t += ByName({s}).go('one')",
+    "t += ByName({s}).go('two')",
+    "t += Kept({s}).go()",
+    "t += on_read({s}) + exported({s})",
+    "t += {{'a': {f}}}['a']({s})",
+    "t += {{'a': plain}}.get('b', {f})({s})",
+)
+"""Statements with functions as values; the others follow each call by its name."""
 WRAP = """
 @contextmanager
 def clocked():
@@ -676,8 +769,12 @@ def _extended(source: str, rng: random.Random) -> str:
     return "\n".join([*lines, ""])
 
 
-def random_project(seed: int) -> dict[str, str]:
-    """Return the modules of a project with routes, code that stays sync, scripts, helpers and a small hierarchy."""
+def random_project(seed: int, *, with_values: bool = False) -> dict[str, str]:
+    """
+    Return the modules of a project with routes, code that stays sync, scripts, helpers and a small hierarchy.
+
+    ``with_values`` adds statements with functions as values to it, in half of its functions.
+    """
     writer = _Writer(seed)
     rng = writer.rng
     sources = dict.fromkeys(("one", "two", "three"), "")
@@ -690,6 +787,7 @@ def random_project(seed: int) -> dict[str, str]:
     sources["one"] += "def leaf(session: Session):\n    return session.execute(1)\n"
     sources["two"] += writer.hierarchy()
     sources["others"] = OTHERS.format(f=rng.choice(writer.functions))
+    sources["others"] += KEPT_VALUES if with_values else ""
     sources["wrap"] = WRAP
     sources["api"] = "router = APIRouter()\n" + "".join(
         f"@router.get('/{n}')\n{writer.function(f'route{n}', rng.choice(ROUTES))}" for n in range(rng.randint(1, 3))
@@ -721,7 +819,60 @@ def random_project(seed: int) -> dict[str, str]:
     rng = random.Random(f"ends of {seed}")
     files = {name: _extended(source, rng) for name, source in files.items()}
     files["pyproject.toml"] = '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n'
+    if with_values:
+        rng = random.Random(f"values of {seed}")
+        # Left out of what is given away: a function under a decorator, whose wrapper may use the session, one that
+        # gives it on without a type, and one that has such a statement itself, and gives another function away.
+        text = "".join(sources.values())
+        loose = r"(?ms)^def (\w+)\((?:(?!^def |^async def |^class ).)*?\b(?:loose|chain|Loose|Audit|listened)\b"
+        left_out = {*re.findall(r"(?m)^(?:@.*\n)+def (\w+)", text), *re.findall(loose, text)}
+        giving = {name for name in writer.functions if rng.random() < SHARE}
+        functions = [name for name in writer.functions if name not in left_out | giving] + ["leaf"]
+        for name in ("one", "two", "three", "api", "script"):
+            path = f"src/app/{name}.py"
+            files[path] = _with_values(files[path], name, sources, (functions, giving), rng)
     return files
+
+
+def _with_values(
+    source: str, module: str, sources: dict[str, str], functions: tuple[list[str], set[str]], rng: random.Random
+) -> str:
+    """
+    Return a module with one more statement in half of its functions, and the imports that these need.
+
+    ``functions`` has those that may be given away, and those that get a statement if they are in ``one`` and the like.
+    """
+    (given, giving), lines, added = functions, [], ""
+    for line in source.splitlines():
+        if line.endswith("    return t"):
+            indent = line.removesuffix("return t")
+            start = max(n for n, one in enumerate(lines) if re.match(rf"{indent[4:]}(async )?def ", one))
+            name = lines[start].partition("def ")[2].partition("(")[0]
+            if not (name in giving if re.fullmatch(r"f\d", name) else rng.random() < SHARE):
+                lines.append(line)
+                continue
+            has_own = any("session = " in one for one in lines[start:])
+            session = "self.session" if "(self)" in lines[start] and not has_own else "session"
+            names = {"f": rng.choice(given), "c": rng.choice(CLASSES), "s": session}
+            code = rng.choice(OF_VALUES).format(**names)
+            added += f"{code}\n"
+            lines += [f"{indent}{one.removeprefix('    ')}" for one in code.splitlines()]
+        lines.append(line)
+    text = "\n".join([*lines, ""])
+    wanted = {
+        name
+        for name in re.findall(r"\w+", added)
+        if not re.search(rf"(?m)^(from .* import .*|def |class ){name}\b", text)
+    }
+    imports = "".join(
+        f"from app.{other} import {target}\n"
+        for other, code in sources.items()
+        for target in sorted(wanted)
+        if other != module and re.search(rf"(?m)^(async def |def |class |){target}\b( =|\(|:)", code)
+    )
+    return text.replace(
+        "from app.engines import engine, archive\n", f"from app.engines import engine, archive\n{imports}", 1
+    )
 
 
 # -- the conversion --------------------------------------------------------------------------------------------
@@ -763,11 +914,19 @@ class ToRun(Hook):
         facts = analysis.facts
         keeping = {use.holder for use in facts.uses.uses if use.target in facts.asynchronous and not use.is_done}
         self.reported |= keeping & {*analysis.sync_only, "app.others.handed"}
+        self.has_values = "app.others.on_get" in facts.symbols.functions
+        # What may be given either session has an entry that says so, or is a matter of the function that is split.
+        split = {one.function for one in facts.graph.references if one.holder in analysis.split_needed}
+        split = split - analysis.to_async - facts.asynchronous
+        split |= {"app.others.Kept.one", "app.others.ByName.on_one"} if analysis.split_needed else set()
+        self.loose = {*analysis.out_of_sight} | ({*analysis.given_away, *split} if self.has_values else set())
 
     def is_left(self, info: FunctionInfo) -> bool:
         """Tell whether a function may keep its annotations: it is reported, or both sides reach it."""
-        is_kept = not info.is_async and info.name not in self.a.to_async and info.name in self.reported
-        return is_kept or info.name in self.a.pinned
+        is_kept = not info.is_async and info.name not in self.a.to_async
+        # What only keeps an object, or gives it on, works with a session of either kind, whatever its annotation says.
+        is_passing = self.has_values and info.name not in self.a.in_event_loop
+        return (is_kept and (is_passing or info.name in self.reported)) or info.name in self.a.pinned
 
     def at(self, node: libcst.CSTNode) -> CallSite:
         """Return the place of a node."""
@@ -783,6 +942,9 @@ class ToRun(Hook):
     ) -> libcst.FunctionDef | libcst.FlattenSentinel[libcst.BaseStatement]:
         """Check what a function is given, and correct a wrapper."""
         info = self.context.symbols.owners[original]
+        if info.name in self.loose:
+            neutral = libcst.IndentedBlock([libcst.parse_statement("return Neutral()")])
+            return updated.with_changes(body=neutral, asynchronous=None)
         given = [
             self.check_of(param.name.value, param.annotation.annotation, info)
             for param in updated.params.params
@@ -864,6 +1026,12 @@ class ToRun(Hook):
             return updated
         is_left = name not in self.a.to_async or self.at(original.value) in self.neutral
         return updated.with_changes(value=libcst.parse_expression("Neutral()")) if is_left else updated
+
+    def leave_DictElement(  # noqa: N802
+        self, original: libcst.DictElement, updated: libcst.DictElement
+    ) -> libcst.DictElement:
+        """Leave out a function in a dictionary that is reported."""
+        return self._or_neutral(original.value, updated, "value")
 
 
 class ToRunBefore(ToRun):
@@ -1695,7 +1863,8 @@ def check_nothing_is_forgotten(first: Analysis, second: Analysis, last: ConvertR
     - an engine that became async in ``Session(engine)`` or ``create_all(engine)``;
     - an engine or a session that is given to a factory, or that both sides share;
     - an async generator that something reads as a sync one, a fake in the tests, or an entry point in
-      ``pyproject.toml``.
+      ``pyproject.toml``;
+    - methods that are found by a name which is made when the code runs, as with ``getattr(self, f"on_{kind}")``.
     """
     now, callers = names_after(first), dict[str, list[str]]()
     for caller, callees in second.facts.calls_that(lambda _: True).items():
@@ -1709,7 +1878,8 @@ def check_nothing_is_forgotten(first: Analysis, second: Analysis, last: ConvertR
     }
     for item in first.blocked:
         is_coroutine = item.target in first.to_async or first.facts.manifest.is_coroutine(item.target)
-        if item.code is not None and is_coroutine and item.site in calls and item.target != "app.others.handed":
+        is_counted = item.target != "app.others.handed" and item.reason != findings.BY_NAME
+        if item.code is not None and is_coroutine and item.site in calls and is_counted:
             assert not named.isdisjoint(nearest({now(item.holder): ""}, callers)), item
 
 
@@ -1723,8 +1893,18 @@ def _covers(entry: Entry, item: Blocked, analysis: Analysis) -> bool:
 @pytest.mark.parametrize("seed", range(SEEDS))
 def test_a_random_project(tmp_path: Path, seed: int) -> None:
     """Whatever is not reported works once converted, and there is nothing left to convert."""
+    check_project(tmp_path, random_project(seed))
+
+
+@pytest.mark.parametrize("seed", range(SEEDS_AGAIN))
+def test_a_random_project_with_functions_as_values(tmp_path: Path, seed: int) -> None:
+    """The same goes for what keeps functions in tables and objects, and for what is given one."""
+    check_project(tmp_path, random_project(seed, with_values=True))
+
+
+def check_project(tmp_path: Path, files: dict[str, str]) -> None:
+    """Convert a project, run it before and after, and convert it again."""
     first, second = tmp_path / "first", tmp_path / "second"
-    files = random_project(seed)
     write_files(first, files)
     result, analysis = converted(first)
     check_invariants(analysis)
