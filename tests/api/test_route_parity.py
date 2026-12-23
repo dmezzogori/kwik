@@ -48,10 +48,11 @@ if TYPE_CHECKING:
 ROUTES_1_18 = json.loads((Path(__file__).parent / "data" / "routes_1_18.json").read_text("utf-8"))
 ROUTE_COUNT = 44
 # The dependencies that a route has besides those of 1.18. The permissions and roles of a user were attributes of the
-# user; now they are read through the CRUD context.
+# user; now they are read through the CRUD context. The settings say whether the privilege escalation guard is on.
 ADDED_DEPENDENCIES = {
-    "/users/me/permissions": ["_get_user_context"],
-    "/users/me/roles": ["_get_user_context"],
+    ("GET", "/users/me/permissions"): ["_get_user_context"],
+    ("GET", "/users/me/roles"): ["_get_user_context"],
+    ("PUT", "/permissions/{permission_id}"): ["_get_settings"],
 }
 CHECK_PERMISSIONS = "has_permission.<locals>.check_permissions"
 # FastAPI's own classes: they are not async, so FastAPI makes the instance in a worker thread.
@@ -99,7 +100,13 @@ def route_table(routes: Iterable[BaseRoute]) -> list[dict[str, object]]:
 def expected_table() -> list[dict[str, object]]:
     """Return the table of 1.18 with `ADDED_DEPENDENCIES`."""
     return [
-        {**entry, "dependencies": [*entry["dependencies"], *ADDED_DEPENDENCIES.get(entry["path"], [])]}
+        {
+            **entry,
+            "dependencies": [
+                *entry["dependencies"],
+                *ADDED_DEPENDENCIES.get((entry["methods"][0], entry["path"]), []),
+            ],
+        }
         for entry in ROUTES_1_18
     ]
 

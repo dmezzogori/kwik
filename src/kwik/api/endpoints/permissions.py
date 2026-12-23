@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from kwik.core.enum import Permissions
 from kwik.crud import crud_permissions
-from kwik.dependencies import ListQuery, UserContext, has_permission
+from kwik.dependencies import ListQuery, Settings, UserContext, forbid_privilege_escalation, has_permission
 from kwik.exceptions import DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import Paginated, PermissionDefinition, PermissionProfile, PermissionUpdate, RoleProfile
@@ -57,8 +57,35 @@ async def read_permission_by_id(permission_id: int, context: UserContext) -> Per
     response_model=PermissionProfile,
     dependencies=(has_permission(Permissions.permission_update),),
 )
-async def update_permission(permission_id: int, permission_in: PermissionUpdate, context: UserContext) -> Permission:
-    """Update a permission."""
+async def update_permission(
+    permission_id: int, permission_in: PermissionUpdate, context: UserContext, settings: Settings
+) -> Permission:
+    """
+    Update a permission.
+
+    Permissions are checked by name, so a new name changes what the roles with the permission grant. That takes the
+    right to administer access control, `role_update` together with `permission_update`.
+
+    Raises:
+        EntityNotFoundError: If the provided permission does not exist
+        AccessDeniedError: If the name changes and the caller lacks `role_update`
+        DuplicatedEntityError: If another permission has the name
+
+    Permissions required:
+        * `permission_update`
+        * `role_update`, to change the name
+
+    """
+    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
+    if permission_in.name != permission.name:
+        await forbid_privilege_escalation(
+            actor=context.user,
+            permissions=(Permissions.role_update, Permissions.permission_update),
+            settings=settings,
+            context=context,
+        )
+        if await crud_permissions.get_by_name(name=permission_in.name, context=context) is not None:
+            raise DuplicatedEntityError
     return await crud_permissions.update(entity_id=permission_id, obj_in=permission_in, context=context)
 
 

@@ -335,7 +335,7 @@ Some permissions act on other accounts: `impersonification`, `password_reset`, `
 - `POST /login/impersonate`, `PUT /users/{id}` and `PUT /users/{id}/reset-password` answer `403` when the target user holds a permission the caller lacks.
 - `POST /roles/{id}/users`, and `PUT /roles/{id}` when it activates an inactive role, answer `403` when the role grants a permission the caller lacks.
 
-Acting on oneself is always allowed. Assigning permissions to roles is not covered, because a newly created permission is held by nobody: `role_update` with `permission_update` is the right to administer access control, so grant that pair to administrators only. Your own endpoints can apply the rule with `await kwik.dependencies.forbid_privilege_escalation(actor=..., target=..., permissions=..., settings=..., context=...)`. `PRIVILEGE_ESCALATION_GUARD=False` switches it off.
+Acting on oneself is always allowed. Assigning permissions to roles is not covered, because a newly created permission is held by nobody: `role_update` with `permission_update` is the right to administer access control, so grant that pair to administrators only. The pair is also needed to change the name of a permission with `PUT /permissions/{id}`, because permissions are checked by name; `permission_update` alone gets `403`. Your own endpoints can apply the rule with `await kwik.dependencies.forbid_privilege_escalation(actor=..., target=..., permissions=..., settings=..., context=...)`. `PRIVILEGE_ESCALATION_GUARD=False` switches it off.
 
 ## API keys {#api-keys}
 

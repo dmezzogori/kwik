@@ -26,6 +26,7 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 - **`seed_db` must be `async def`**, or `Kwik(...)` raises `TypeError`.
 - **On a route with API key authentication, the key alone decides who made the request.** `current_user`, `current_token` and `UserContext` answer 401 there, also when a bearer token is sent along. Use `resolved_user` or `ApiKeyContext`.
 - **Overrides of kwik's private authentication dependencies may no longer reach what they did**: one of `get_token` does not reach `current_user` and `UserContext`. The table of names says what to override.
+- **A new name for a permission takes `role_update` as well as `permission_update`**, unless `PRIVILEGE_ESCALATION_GUARD` is off. `PUT /permissions/{id}` answers 403 without it, and 409 when another permission has the name.
 - **The testing plugin is async.** It needs `asyncio_mode = "auto"` and `asyncio_default_fixture_loop_scope = "session"`, and refuses to run with `-p no:warnings` or `-p no:unraisableexception`. `client` is an async client of `httpx2`, the factories and `Scenario.build` are awaited, and the application has a session of its own in tests: flush before a request. `engine` is an `AsyncEngine`, and `kwik_schema` creates the tables: an override of `engine` that ran migrations becomes one of `kwik_schema`. ([What changes in the tests](https://davide.mezzogori.com/kwik/migration-2.0/#tests))
 
 ### Added
