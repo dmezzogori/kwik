@@ -24,7 +24,7 @@ from kwik_migrate.convert.resolve import is_transparent
 from kwik_migrate.convert.wrappers import run_by
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Iterator, Mapping
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 
     from kwik_migrate.convert.called import Called
     from kwik_migrate.convert.calls import ValueReference
@@ -154,17 +154,23 @@ class _Fates:
         parents, scope = self._parents_in(module), self._symbols.scope_named(caller, module)
         return self._is_value(parents[node], node, parents, scope)
 
-    def places_of(self, node: libcst.CSTNode, module: str, caller: str) -> list[libcst.CSTNode]:
-        """Return where ``caller`` has what an expression gives: in its place, or where it reads the variable of it."""
+    def places_of(
+        self, node: libcst.CSTNode, module: str, caller: str, *, of_several: bool = False
+    ) -> list[libcst.CSTNode]:
+        """
+        Return where ``caller`` has what an expression gives: in its place, or where it reads the variable of it.
+
+        One that gets another value too has no such places, unless they are asked for with ``of_several``.
+        """
         parents, scope = self._parents_in(module), self._symbols.scope_named(caller, module)
         match parents[node]:
             case libcst.NamedExpr(target=target) as named:
-                return [named, *self._reads_of(target, parents, scope)]
+                return [named, *self._reads_of(target, parents, scope, of_several=of_several)]
             case (
                 libcst.Assign(targets=[libcst.AssignTarget(target=libcst.Name() as target)])
                 | libcst.AnnAssign(target=libcst.Name() as target)
             ):
-                return self._reads_of(target, parents, scope)
+                return self._reads_of(target, parents, scope, of_several=of_several)
         return [node]
 
     def is_only_named(self, places: list[libcst.CSTNode], module: str) -> bool:
@@ -224,13 +230,15 @@ class _Fates:
         """Tell whether a function returns what an expression in it gives, and nothing around it."""
         return isinstance(self._parents_in(module)[node], libcst.Return)
 
-    def _reads_of(self, target: libcst.BaseExpression, parents: Parents, scope: Scope) -> list[libcst.CSTNode]:
-        """Return the places with a variable or attribute that has one value: of several, others may be sync ones."""
+    def _reads_of(
+        self, target: libcst.BaseExpression, parents: Parents, scope: Scope, *, of_several: bool = False
+    ) -> list[libcst.CSTNode]:
+        """Return the places with a variable or attribute that has one value; ``of_several``, some may have another."""
         name, around = _name_of(target) or "", self._reach_of(target, parents)
         named = matchers.findall(around, matchers.Name() | matchers.Attribute())
         found = [node for node in named if get_full_name_for_node(node) == name]
         bound = [node for node in found if isinstance(parents[node], libcst.AssignTarget)]
-        return found if len(scope.bindings.get(name, bound)) == 1 else []
+        return found if of_several or len(scope.bindings.get(name, bound)) == 1 else []
 
     def _is_reader(self, parent: libcst.CSTNode, node: libcst.CSTNode, parents: Parents, scope: Scope) -> bool:
         match parent:
@@ -460,7 +468,7 @@ def _asked(facts: Facts) -> set[libcst.BaseExpression]:
     for site in facts.graph.code.calls:
         values, name = [arg.value for arg in site.node.args], symbols.resolve(site.node.func, site.scope)
         if name in names.ASKS_FOR_AWAITABLE:
-            found |= {value for value in values if isinstance(value, libcst.Name)}
+            found |= {value for value in values if isinstance(value, libcst.Name | libcst.NamedExpr)}
         elif name == "builtins.isinstance" or matchers.matches(site.node.func, ASSERTS_TYPE):
             types = (symbols.resolve(value, site.scope) for value in values[1:2])
             found |= {*values[:1]} if any(one in names.AWAITABLES for one in types) else set()
@@ -560,7 +568,8 @@ class Coroutines:
     def __init__(self, facts: Facts, converted: Collection[str]) -> None:
         """Answer for the calls of a project, with the functions that are ``converted`` now."""
         self._families = facts.families
-        used = {*facts.graph.code.awaited, *_run_by(facts), *_asked(facts)}
+        self._asked = _asked(facts)
+        used = {*facts.graph.code.awaited, *_run_by(facts), *self._asked}
         self._fates = _Fates(facts.symbols, used)
         by_name = called_by_name(facts, facts.symbols.functions, without=used)
         self._open = given_away(facts) | by_name | facts.asynchronous | set(converted)
@@ -575,10 +584,33 @@ class Coroutines:
 
     def is_read_as_sync(self, call: libcst.CSTNode, module: str, caller: str) -> bool:
         """Tell whether the async generator that a call gives is read as a sync one, by ``caller`` or what calls it."""
-        pending, seen = [(call, module, caller)], set()
+        return self._is_anywhere(self._fates.is_read_as_sync, (call, module, caller))
+
+    def is_asked_about(self, call: libcst.CSTNode, module: str, caller: str) -> bool:
+        """
+        Tell whether code asks if it can await what a call gives: it expects a plain function there as well.
+
+        That is ``caller``, what calls it, or a function that one of these gives it to.
+        """
+        return self._is_anywhere(self._asks, (call, module, caller))
+
+    def _asks(self, node: libcst.CSTNode, module: str, caller: str) -> bool:
+        return not self._asked_about.isdisjoint(self._fates.places_of(node, module, caller, of_several=True))
+
+    @cached_property
+    def _asked_about(self) -> set[libcst.BaseExpression]:
+        """What code asks about, also in the function of the project that it gives this to."""
+        sites = self._facts.graph.code.calls
+        asking = {site.caller for site in sites if not self._asked.isdisjoint(arg.value for arg in site.node.args)}
+        given = [node for name in asking for node, _, _ in self._calls.get(name, ()) if isinstance(node, libcst.Call)]
+        return self._asked | {arg.value for call in given for arg in call.args}
+
+    def _is_anywhere(self, test: Callable[[libcst.CSTNode, str, str], bool], call: Place) -> bool:
+        """Tell whether a ``test`` holds for what a call gives, where it is or where a function gives it back."""
+        pending, seen = [call], set()
         while pending:
             place = pending.pop()
-            if self._fates.is_read_as_sync(*place):
+            if test(*place):
                 return True
             if place[-1] not in seen and self._fates.of(*place) == "returned":
                 seen.add(place[-1])

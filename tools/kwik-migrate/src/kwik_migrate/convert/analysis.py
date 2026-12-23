@@ -2111,8 +2111,9 @@ class _Outcome:
             node: own
             for node, own in self.unseen.methods_by_name.items()
             for site in [facts.calls_at[node]]
-            # Code that awaits the call means a coroutine, and not the plain method of that name.
+            # Code that awaits the call means a coroutine, and not the plain method of that name, unless it asks first.
             if not self.fates.is_used(node, site.module, site.caller)
+            or self.fates.is_asked_about(node, site.module, site.caller)
         }
         reader_by_name = self._reader({**named, **facts.called_elsewhere})
         more = reader_by_name.read(starts, given) if named else ()

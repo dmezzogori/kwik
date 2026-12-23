@@ -1498,8 +1498,9 @@ def test_what_is_done_with_a_coroutine_from_a_table(tmp_path: Path, use: str, ex
 
 THING = "class Thing:\n    async def store(self, db: AsyncSession):\n        await db.scalar(2)\n"
 BY_NAME = (
-    f"from sqlalchemy.ext.asyncio import AsyncSession\n{CSV}{THING}def find(items):\n    return items[0]\n"
-    "def run(x, db):\n    return x.store(db)\n"
+    f"import inspect\nfrom sqlalchemy.ext.asyncio import AsyncSession\n{CSV}{THING}"
+    "def find(items):\n    return items[0]\ndef run(x, db):\n    return x.store(db)\n"
+    "async def settle(x):\n    return await x if inspect.isawaitable(x) else x\n"
 )
 GETS_ONE = {
     "a dependency": "x = kept\n    {}",
@@ -1520,6 +1521,13 @@ GETS_ONE = {
         ("await run(x, session)", []),
         ("await x.store(session); x.store(session)", ["CV022"]),
         ("x.store(session)", ["CV022"]),
+        # Code that asks first knows plain methods as well.
+        ("job = x.store(session); await job if inspect.isawaitable(job) else None", ["CV022"]),
+        ("job = x.store(session); job = await job if inspect.isawaitable(job) else job", ["CV022"]),
+        ("await job if inspect.isawaitable(job := x.store(session)) else None", ["CV022"]),
+        ("job = run(x, session); await job if inspect.isawaitable(job) else None", ["CV022"]),
+        ("await settle(x.store(session))", ["CV022"]),
+        ("job = x.store(session); one = made(); await job; await one if inspect.isawaitable(one) else None", []),
     ],
 )
 @pytest.mark.parametrize("where", GETS_ONE)
