@@ -323,6 +323,57 @@ def test_a_task_in_a_test_that_was_corrected(tmp_path: Path) -> None:
     assert entries_at(after, "test_a", corrected) == {"make(1)": "CV042"}
 
 
+def test_a_task_that_the_calls_in_tests_would_leave(tmp_path: Path) -> None:
+    """
+    A test is only given the body of a task that is split in the end.
+
+    When ``helper`` awaits the body, ``test_a`` gives an async session to sync code and is left. Nothing converts
+    ``put`` then, which the task passes on with its session, so the task would be left too, and have no body.
+    """
+    store = (
+        "from kwik.database import create_engine, create_session\nfrom sqlalchemy.orm import Session\n"
+        "def put(session: Session): session.flush()\ndef retry(f, db): return f(db)\n"
+        "def new_session(): return create_session(create_engine(1))\n"
+    )
+    task = """
+        @queue.task
+        def store(number):
+            engine = create_engine(make_settings())
+            s = create_session(engine)
+            with session_scope(session=s, commit=True) as session:
+                retry(put, session)
+    """
+    test = """
+        from app.kept import total
+        from app.store import new_session, put
+        from app.tasks import store
+        def helper():
+            own = new_session()
+            store(1)
+            total(own)
+        def helper_twice(session): helper()
+        def made(engine): return new_session()
+        def test_a(session):
+            put(session)
+            helper_twice(made)
+        def test_b(session):
+            session.flush()
+            store(2)
+    """
+    files = {name: dedent(text).lstrip() for name, text in (APP | TASKS).items()}
+    files["pyproject.toml"] = f'{files["pyproject.toml"]}keep_sync = ["app.kept"]\n'
+    files["src/app/tasks.py"] = f"from app.store import put, retry\n{files['src/app/tasks.py']}{dedent(task)}"
+    files |= {
+        "src/app/kept.py": "def total(session): return session.scalar(1)\n",
+        "src/app/store.py": store,
+        "tests/test_a.py": dedent(test).lstrip(),
+    }
+    found = of_tests(convert_files(tmp_path, files))
+    assert "async def _store_body(" in found.files["src/app/tasks.py"]
+    assert "_store_body" not in found.files["tests/test_a.py"]
+    assert entries_at(found, "test_a", test) == {"store(1)": "CV042", "store(2)": "CV042"}
+
+
 @pytest.mark.parametrize(
     ("task", "is_body"),
     [

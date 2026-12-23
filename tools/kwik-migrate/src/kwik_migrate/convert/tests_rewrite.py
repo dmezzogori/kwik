@@ -46,7 +46,7 @@ from kwik_migrate.convert.type_names import type_names
 from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
-    from collections.abc import Container, Iterable, Iterator, Sequence
+    from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
 
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.roots import Roots, Unfollowed
@@ -125,26 +125,47 @@ def with_task_calls(analysis: Analysis) -> Analysis:
         for site, task in called.items()
         if site not in left or site.caller in running or tests & _tests_behind({site.caller}, analysis)
     }
-    with_runner: dict[str, set[str]] = {}
+    while True:
+        bodies_called = {site: bodies[task] for site, task in calls.items()}
+        with_runner = _needing_runner(sites, bodies_called, bodies.values(), analysis)
+        if not with_runner and not calls:
+            return analysis
+        given = replace(
+            graph,
+            calls={**graph.calls, **{site.node: body for site, body in bodies_called.items()}},
+            # The task is what the source calls there, and has the code that the body gets.
+            unproven={**graph.unproven, **{site.node: (task,) for site, task in calls.items()}},
+            task_calls={site.node: body for site, body in bodies_called.items()},
+            with_runner=with_runner,
+        )
+        found = analyse(facts.symbols, facts.roots, facts.config, facts.manifest, given)
+        split = split_tasks(found)
+        if split.keys() >= set(calls.values()):
+            return found
+        # A test that is left because of these calls may be all that converted what such a task passes on.
+        calls = {site: task for site, task in calls.items() if task in split}
+
+
+def _needing_runner(
+    sites: Iterable[Site[libcst.Call]],
+    called: Mapping[Site[libcst.Call], str],
+    bodies: Container[str],
+    analysis: Analysis,
+) -> dict[str, tuple[str, ...]]:
+    """
+    Return the tests and fixtures that lead to the bodies of tasks, each with these: those ``called`` now, by the call.
+
+    A body that the source awaits already comes from an earlier run. That one has made the tests request the fixture,
+    and only what lives longer than a test cannot.
+    """
+    symbols, kept, found = analysis.facts.symbols, analysis.facts.kept, dict[str, set[str]]()
     for site in sites:
-        body = bodies[calls[site]] if site in calls else facts.symbols.resolve(site.node.func, site.scope) or ""
+        body = called.get(site) or symbols.resolve(site.node.func, site.scope) or ""
         # ``unittest`` does not fill the parameters of its tests.
-        behind = _tests_behind({site.caller}, analysis) - facts.kept.keys() if body in bodies.values() else ()
-        for one in behind:
-            # A body that is awaited already comes from an earlier run: that one has made the tests request the fixture.
-            if site in calls or _outlives_a_test(one, facts.symbols):
-                with_runner.setdefault(one, set()).add(body)
-    if not with_runner and not calls:
-        return analysis
-    graph = replace(
-        graph,
-        calls={**graph.calls, **{site.node: bodies[task] for site, task in calls.items()}},
-        # The task is what the source calls there, and has the code that the body gets.
-        unproven={**graph.unproven, **{site.node: (task,) for site, task in calls.items()}},
-        task_calls={site.node: bodies[task] for site, task in calls.items()},
-        with_runner={name: tuple(sorted(found)) for name, found in with_runner.items()},
-    )
-    return analyse(facts.symbols, facts.roots, facts.config, facts.manifest, graph)
+        for one in _tests_behind({site.caller}, analysis) - kept.keys() if body in bodies else ():
+            if site in called or _outlives_a_test(one, symbols):
+                found.setdefault(one, set()).add(body)
+    return {name: tuple(sorted(leading)) for name, leading in found.items()}
 
 
 def _in_loop(analysis: Analysis) -> frozenset[str]:

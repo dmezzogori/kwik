@@ -427,7 +427,7 @@ def analyse(
     Decide what the conversion of a project changes; ``fixtures`` has what only the graph of the fixtures shows.
 
     That is ``facts.fixtures`` in the result, without what the tests do that are left as they are. With more calls in
-    it, another analysis converts everything that this one does.
+    it, another analysis converts everything that this one does, but for what only a test led to that is left then.
     """
     facts = Facts(symbols, roots, config, manifest, fixtures)
     while True:
