@@ -406,7 +406,8 @@ async def test_replaced_crud_users_class_is_honoured_by_the_escalation_guard(
     with pytest.raises(AccessDeniedError):
         await forbid_privilege_escalation(actor=regular_user, settings=settings, context=context, target=admin_user)
 
-    assert replaced_crud_users.listed == [admin_user.id]
+    # The target's permissions decide, and the caller's are read for the line in the log.
+    assert replaced_crud_users.listed == [admin_user.id, regular_user.id]
     assert replaced_crud_users.asked == [()]
 
 
@@ -424,6 +425,50 @@ async def test_escalation_guard_refuses_a_less_privileged_actor(
         )
     await forbid_privilege_escalation(actor=regular_user, settings=settings, context=context, target=regular_user)
     await forbid_privilege_escalation(actor=admin_user, settings=settings, context=context, target=regular_user)
+
+
+async def test_escalation_guard_logs_each_refusal(
+    session: KwikAsyncSession,
+    settings: BaseKwikSettings,
+    admin_user: User,
+    regular_user: User,
+    loguru_messages: list[str],
+) -> None:
+    """A refusal writes one line with the ids of both accounts and what is missing, and no email; a pass writes none."""
+    context = Context(session=session, user=regular_user)
+    await forbid_privilege_escalation(actor=admin_user, settings=settings, context=context, target=regular_user)
+    assert loguru_messages == []
+
+    with pytest.raises(AccessDeniedError):
+        await forbid_privilege_escalation(actor=regular_user, settings=settings, context=context, target=admin_user)
+    with pytest.raises(AccessDeniedError):
+        await forbid_privilege_escalation(
+            actor=regular_user, settings=settings, context=context, permissions=[REQUIRED]
+        )
+
+    on_account, on_permissions = loguru_messages
+    assert f"refused user {regular_user.id} an action on user {admin_user.id}: missing permissions" in on_account
+    assert all(f"'{permission}'" in on_account for permission in Permissions)
+    assert admin_user.email not in on_account
+    assert f"an action on permissions: missing permissions ['{REQUIRED}']" in on_permissions
+
+
+async def test_replaced_crud_users_class_decides_about_active_roles(
+    session: KwikAsyncSession,
+    settings: BaseKwikSettings,
+    admin_user: User,
+    regular_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the replaced `get_permissions` leaves out of an active role does not protect the account."""
+
+    async def none(*, user: User, context: object) -> list[Permission]:  # noqa: ARG001
+        return []
+
+    monkeypatch.setattr(crud_users, "get_permissions", none)
+    context = Context(session=session, user=regular_user)
+
+    await forbid_privilege_escalation(actor=regular_user, settings=settings, context=context, target=admin_user)
 
 
 async def test_escalation_guard_can_be_switched_off(

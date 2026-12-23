@@ -11,17 +11,23 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
+from sqlalchemy import update
 
 from kwik.core.enum import Permissions
-from kwik.crud import crud_permissions, crud_roles
+from kwik.crud import Context, crud_permissions, crud_roles, crud_users
+from kwik.models import Role
+from kwik.schemas import PermissionDefinition, RoleDefinition, UserRegistration
+from tests.support import admin_headers_for
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from kwik.crud import UserCtx
-    from kwik.models import Permission, Role, User
+    from kwik.crud import MaybeUserCtx, UserCtx
+    from kwik.database import KwikAsyncSession
+    from kwik.models import Permission, User
     from kwik.settings import BaseKwikSettings
     from kwik.testing import IdentityAwareTestClient
+    from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import PermissionFactory, RoleFactory, UserFactory
 
     type HolderFactory = Callable[..., Awaitable[User]]
@@ -32,7 +38,10 @@ FREE_PERMISSION = "kwik-test-free-permission"
 STRONG_PERMISSION = "kwik-test-strong-permission"
 STRONG_ROLE = "kwik-test-strong-role"
 OTHER_ROLE = "kwik-test-other-role"
+SPELLED_NAME = "Kwik-Test-Spelled"
 NEW_PASSWORD = "a-brand-new-password"
+BEYOND_USER = "The user holds permissions that you lack"
+INACTIVE_ROLE = "An inactive role of the user grants permissions that you lack"
 DUPLICATED = {"detail": "Entity already exists"}
 
 
@@ -281,6 +290,74 @@ class TestTakingRightsAway:
 
         assert response.status_code == HTTPStatus.OK
 
+    async def test_switching_a_role_off_takes_its_rights_away(
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        holder_of: HolderFactory,
+        strong_role: Role,
+        role_factory: RoleFactory,
+        admin_user: User,
+    ) -> None:
+        """`role_update` switches a role off whose permissions the caller holds; the others take the right to more."""
+        holder = await holder_of(Permissions.role_update)
+        plain = await role_factory(name=OTHER_ROLE)
+        off = {"is_active": False}
+
+        beyond = await identity_aware_client.put_as(holder, f"{API}/roles/{strong_role.id}", json=off)
+        within = await identity_aware_client.put_as(holder, f"{API}/roles/{plain.id}", json=off)
+        by_administrator = await identity_aware_client.put_as(admin_user, f"{API}/roles/{strong_role.id}", json=off)
+        already_off = await identity_aware_client.put_as(holder, f"{API}/roles/{strong_role.id}", json=off)
+
+        assert beyond.status_code == HTTPStatus.FORBIDDEN
+        assert [answer.status_code for answer in (within, by_administrator, already_off)] == [HTTPStatus.OK] * 3
+
+
+class TestStoredSpelling:
+    """A name comes out in lower case, and sending it back is no new name."""
+
+    async def test_name_of_a_role_as_shown_is_no_change(
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        holder_of: HolderFactory,
+        strong_role: Role,
+        session: KwikAsyncSession,
+    ) -> None:
+        """The caller may not rename the role, and what they send back leaves the stored name as it is."""
+        holder = await holder_of(Permissions.role_update, Permissions.role_read)
+        strong_role.name = SPELLED_NAME
+        await session.flush()
+        url = f"{API}/roles/{strong_role.id}"
+        shown = (await identity_aware_client.get_as(holder, url)).json()
+
+        response = await identity_aware_client.put_as(holder, url, json={"name": shown["name"], "is_active": True})
+
+        assert shown["name"] == SPELLED_NAME.lower()
+        assert response.status_code == HTTPStatus.OK
+        await session.refresh(strong_role)
+        assert strong_role.name == SPELLED_NAME
+
+    async def test_name_of_a_permission_as_shown_is_no_change(
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        holder_of: HolderFactory,
+        permission_factory: PermissionFactory,
+        session: KwikAsyncSession,
+    ) -> None:
+        """`permission_update` is enough to send back what was shown, and the stored name stays."""
+        holder = await holder_of(Permissions.permission_update)
+        permission = await permission_factory(name=FREE_PERMISSION)
+        permission.name = SPELLED_NAME
+        await session.flush()
+
+        response = await identity_aware_client.put_as(
+            holder, f"{API}/permissions/{permission.id}", json={"name": SPELLED_NAME.lower()}
+        )
+
+        assert response.status_code == HTTPStatus.OK
+        assert response.json() == {"id": permission.id, "name": SPELLED_NAME.lower()}
+        await session.refresh(permission)
+        assert permission.name == SPELLED_NAME
+
 
 class TestProtectedAccounts:
     """What an account would hold again counts for its protection."""
@@ -309,3 +386,103 @@ class TestProtectedAccounts:
         ]
 
         assert [response.status_code for response in responses] == [HTTPStatus.FORBIDDEN] * len(responses)
+        assert [response.json()["detail"] for response in responses] == [INACTIVE_ROLE] * len(responses)
+
+    async def test_access_administrator_passes_for_inactive_roles_only(
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        admin_user: User,
+        strong_role: Role,
+        strong_user: User,
+    ) -> None:
+        """Whoever could give themselves the permission is not held up by a role that nobody uses any more."""
+        url = f"{API}/users/{strong_user.id}"
+        while_active = await identity_aware_client.put_as(admin_user, url, json={"is_active": False})
+        await identity_aware_client.put_as(admin_user, f"{API}/roles/{strong_role.id}", json={"is_active": False})
+
+        responses = [
+            await identity_aware_client.post_as(
+                admin_user, f"{API}/login/impersonate", params={"user_id": strong_user.id}
+            ),
+            await identity_aware_client.put_as(
+                admin_user, f"{url}/reset-password", json={"new_password": NEW_PASSWORD}
+            ),
+            await identity_aware_client.put_as(admin_user, url, json={"is_active": False}),
+        ]
+
+        assert while_active.status_code == HTTPStatus.FORBIDDEN
+        assert while_active.json()["detail"] == BEYOND_USER
+        assert [response.status_code for response in responses] == [HTTPStatus.OK] * len(responses)
+
+
+@pytest.fixture
+async def rival_ids(concurrent_client: KwikClient, admin_user: User) -> dict[str, int]:
+    """Commit a user in a role with a permission that `actor`, who may reset passwords, lacks; return the ids."""
+    async with concurrent_client.app.state.SessionLocal() as session, session.begin():
+        context = Context(session=session, user=admin_user)
+        ids: dict[str, int] = {}
+        for name, permission in (("actor", Permissions.password_reset), ("target", STRONG_PERMISSION)):
+            row = await crud_permissions.get_by_name(name=permission, context=context) or await crud_permissions.create(
+                obj_in=PermissionDefinition(name=permission), context=context
+            )
+            role = await crud_roles.create(obj_in=RoleDefinition(name=f"{name}-role", is_active=True), context=context)
+            user = await crud_users.create(
+                obj_in=UserRegistration(name=name, surname=name, email=f"{name}@example.com", password=NEW_PASSWORD),
+                context=context,
+            )
+            await crud_roles.assign_permission(role=role, permission=row, context=context)
+            await crud_roles.assign_user(role=role, user=user, context=context)
+            ids |= {name: user.id, f"{name} role": role.id}
+        return ids
+
+
+@pytest.mark.parametrize(
+    ("at_first", "before", "after"),
+    [
+        pytest.param(True, False, None, id="off before the read"),
+        pytest.param(True, None, False, id="off after the read"),
+        pytest.param(False, True, None, id="on before the read"),
+        pytest.param(False, None, True, id="on after the read"),
+        pytest.param(True, False, True, id="off during the read"),
+        pytest.param(False, True, False, id="on during the read"),
+    ],
+)
+async def test_role_switched_while_the_guard_reads_protects_the_account(  # noqa: PLR0913, PLR0917
+    concurrent_client: KwikClient,
+    rival_ids: dict[str, int],
+    monkeypatch: pytest.MonkeyPatch,
+    at_first: bool,  # noqa: FBT001
+    before: bool | None,  # noqa: FBT001
+    after: bool | None,  # noqa: FBT001
+) -> None:
+    """
+    Another transaction switches the role of the target right before or after the guard reads what the target holds.
+
+    The wrapper around that read commits the change itself, so the order does not depend on the time.
+    """
+
+    async def switch(value: bool | None) -> None:  # noqa: FBT001
+        if value is not None:
+            async with concurrent_client.app.state.SessionLocal() as other, other.begin():
+                await other.execute(update(Role).where(Role.id == rival_ids["target role"]).values(is_active=value))
+
+    read = crud_users.get_permissions
+
+    async def read_between(*, user: User, context: MaybeUserCtx) -> list[Permission]:
+        of_target = user.id == rival_ids["target"]
+        await switch(before if of_target else None)
+        permissions = await read(user=user, context=context)
+        await switch(after if of_target else None)
+        return permissions
+
+    async with concurrent_client.app.state.SessionLocal() as session:
+        actor = await crud_users.get_if_exist(entity_id=rival_ids["actor"], context=Context(session=session, user=None))
+    headers = await admin_headers_for(concurrent_client, actor)
+    await switch(at_first)
+    monkeypatch.setattr(crud_users, "get_permissions", read_between)
+
+    response = await concurrent_client.put(
+        f"{API}/users/{rival_ids['target']}/reset-password", headers=headers, json={"new_password": NEW_PASSWORD}
+    )
+
+    assert response.status_code == HTTPStatus.FORBIDDEN

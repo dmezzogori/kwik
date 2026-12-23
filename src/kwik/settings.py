@@ -130,8 +130,9 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     REFRESH_REUSE_GRACE_SECONDS: NonNegativeInt = 30
     # A JSON list or a comma-separated string; NoDecode hands the raw value to the validator.
     BACKEND_CORS_ORIGINS: Annotated[list[AnyHttpUrl], NoDecode] = []
-    # Refuse to act on an account, or hand out a role or permission, beyond the caller's own
-    # permissions (impersonation, admin password reset, user update, role assignments).
+    # Refuse to act on an account, or to change who holds what, beyond the caller's own permissions:
+    # impersonation, admin password reset, user update; assigning, activating, deactivating, renaming
+    # and emptying a role; renaming and deleting a permission.
     PRIVILEGE_ESCALATION_GUARD: bool = True
     # Largest `limit` a list endpoint accepts.
     PAGINATION_MAX_LIMIT: PositiveInt = 1000

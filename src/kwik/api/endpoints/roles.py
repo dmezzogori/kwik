@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from kwik._access import administers_access
+from kwik._access import administers_access, refuse_beyond
 from kwik.core.enum import Permissions
 from kwik.crud import crud_permissions, crud_roles, crud_users
-from kwik.dependencies import ListQuery, Settings, UserContext, forbid_privilege_escalation, has_permission
+from kwik.dependencies import ListQuery, Settings, UserContext, has_permission
 from kwik.exceptions import DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import (
@@ -20,6 +20,8 @@ from kwik.schemas import (
     RoleUserAssignment,
     UserProfile,
 )
+
+from ._names import shown_name, without_name
 
 if TYPE_CHECKING:
     from kwik.models import Permission, Role, User
@@ -36,17 +38,19 @@ async def _forbid_granting(role: Role, context: UserContext, settings: Settings)
 
     """
     granted = await crud_roles.get_permissions_assigned_to(role=role, context=context)
-    await forbid_privilege_escalation(
+    await refuse_beyond(
         actor=context.user,
         permissions=(permission.name for permission in granted),
         settings=settings,
         context=context,
+        subject=f"role {role.id}",
+        detail="The role grants permissions that you lack",
     )
 
 
 async def _forbid_changing(role: Role, context: UserContext, settings: Settings) -> None:
     """
-    Refuse to rename `role`, or to take away what it gives, when it grants permissions the caller lacks.
+    Refuse to rename `role`, to switch it off or to take away what it gives, when it grants what the caller lacks.
 
     They protect the accounts in the role from callers who hold less, and applications may check the role by its name.
     Whoever administers access control could give themselves the permissions, and is not refused.
@@ -103,18 +107,23 @@ async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, s
     """
     Update a role.
 
+    A name that differs from the stored one only in case is the name as this API shows it: it stays as it is.
+
     Raises:
-        AccessDeniedError: If the update activates or renames a role that grants permissions the caller lacks.
+        AccessDeniedError: If the update activates, deactivates or renames a role that grants permissions the
+            caller lacks. For the last two `role_update` with `permission_update` is enough.
         DuplicatedEntityError: If another role has the new name.
 
     """
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    if role_in.name == shown_name(role.name):
+        role_in = without_name(role_in)
     if role_in.is_active and not role.is_active:
         await _forbid_granting(role, context, settings)
-    if role_in.name is not None and role_in.name != role.name:
+    if role_in.name is not None or (role_in.is_active is False and role.is_active):
         await _forbid_changing(role, context, settings)
-        if await crud_roles.get_by_name(name=role_in.name, context=context) is not None:
-            raise DuplicatedEntityError
+    if role_in.name is not None and await crud_roles.get_by_name(name=role_in.name, context=context) is not None:
+        raise DuplicatedEntityError
     return await crud_roles.update(entity_id=role_id, obj_in=role_in, context=context)
 
 
