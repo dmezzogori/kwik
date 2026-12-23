@@ -117,6 +117,8 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    class in a table, as in `EXPORTERS[kind](session)`, the report says so.
 
    When you make a function `async def`, await it wherever you see it called: step 5 names the calls that you missed.
+   When you await what a table or a registry gives, every function in it has to be `async def`. A plain one raises
+   `TypeError` when it is awaited there, and only has an entry when its code shows that it gives nothing to await.
    For a context manager that you made async, step 5 writes `async with` where the `with` has
 
    - a call of a function with `@asynccontextmanager`,

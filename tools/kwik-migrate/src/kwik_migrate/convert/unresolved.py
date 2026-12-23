@@ -250,13 +250,15 @@ class UnresolvedCalls:
         return analysis.held_managers.is_end_of_reported(site) or analysis.listeners.replaced.has(site)
 
     def _is_awaited_from_lambda(self, called: Called) -> bool:
-        """Tell whether a lambda gives what a call does to a function of the project that awaits it."""
+        """Tell whether what a lambda gives is awaited: by a function that gets it, or where a table has it."""
         site = called.outer
         around = site.within[-1] if site.within else None
         if not isinstance(around, libcst.Lambda) or around.body is not site.node:
             return False
-        given = self._facts.references.given_lambda(around)
-        return given is not None and given[0].handling == "awaited"
+        given, calls = self._facts.references.given_lambda(around), self._facts.references.tables.calls_of(around)
+        if given is not None:
+            return given[0].handling == "awaited"
+        return bool(calls) and all(self._fates.is_used(one.node, one.module, one.caller) for one in calls)
 
     def _is_made_by_value(self, called: Called) -> bool:
         """Tell whether a factory of kwik that is a value makes the object: until that is another one, it is sync."""

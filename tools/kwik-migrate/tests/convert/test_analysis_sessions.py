@@ -1626,6 +1626,17 @@ def test_an_object_of_a_class_in_a_table_that_sync_code_makes_too(tmp_path: Path
     assert entry.fix == "make both async, or keep the code of the sync one apart"
 
 
+def test_a_class_that_several_calls_find_in_a_table(tmp_path: Path) -> None:
+    """A constructor is annotated once, so only the first call has the entry; the next one has that of another class."""
+    more = "class More:\n    def __init__(self, db):\n        db.execute(3)\nMORE = {'csv': Csv, 'more': More}\n"
+    use = f"{ONE}\n    MORE[kind](session)\n    ALL[kind](session)\n"
+    a = source_analysis(tmp_path, f"{EXPORTERS}{more}{KIND_ROUTE}{use}")
+    assert [(entry.code, re.findall("`app.m.(.*?)`", entry.message)) for entry in a.entries] == [
+        ("CV022", ["route", "Csv", "Names"]),
+        ("CV022", ["route", "More"]),
+    ]
+
+
 def test_an_object_of_a_class_that_is_made_in_both_ways(tmp_path: Path) -> None:
     """What the call by its name leads to has the entry, and the table none more."""
     source = f"{EXPORTERS.partition('class Names')[0]}ALL = {{'csv': Csv}}\n"

@@ -1190,6 +1190,8 @@ AS_VALUES = (
     *("made(x := fetch(1))\n    return x.upper()", "x = fetch(1)\n    return int(x)"),
     *("match fetch(1):\n        case 'a':\n            made()", "x = fetch(1)\n    match x:\n        case 'a': ..."),
     "return Row(name=fetch(1))",
+    # A class has these too, and nothing else is done with it.
+    *("return fetch(1).__name__", "x = fetch(1)\n    return x.__name__, x.__qualname__"),
 )
 """What code does with the text that a function gives, and that it cannot do with a coroutine."""
 
@@ -1223,11 +1225,44 @@ def test_what_calls_a_function_that_somebody_made_a_coroutine(tmp_path: Path, aw
         ),
         *("x = fetch(1)\n    return {'a': x}", "x = fetch(1)\n    x = made(x)\n    return x.name"),
         "return Hook(a=fetch(1))",
+        *(
+            "x = fetch(1)\n    made(x.__qualname__, x.cr_code)\n    return x",
+            "x = fetch(1)\n    made(x.__name__)\n    return x",
+        ),
+        *("self.assertIsInstance(fetch(1), Coroutine)", "with made(TypeError):\n        fetch()"),
     ],
 )
 def test_a_coroutine_that_code_hands_on(tmp_path: Path, use: str) -> None:
     """So does code that was written for 2.0: nothing shows that the function was no coroutine."""
-    assert entries_of(tmp_path, f"{CORRECTED['httpx']}def f():\n    {use}\n") == []
+    start = "from collections.abc import Coroutine\n"
+    assert entries_of(tmp_path, f"{start}{CORRECTED['httpx']}def f():\n    {use}\n") == []
+
+
+@pytest.mark.parametrize(
+    ("use", "expected"),
+    [
+        ("self.assertIsInstance(load(1), Coroutine)", 0),
+        ("assert isinstance(load(1), Coroutine)", 0),
+        ("x = load(1)\n    return self.later(x) if isinstance(x, Coroutine) else x", 0),
+        ("with made(TypeError):\n        load()", 0),
+        # This asks for something else, and that call is right.
+        ("assert isinstance(load(1), dict)", 1),
+        ("with made(TypeError):\n        load(1)", 1),
+        ("with made(TypeError):\n        fetch('5')", 1),
+        ("with made(TypeError):\n        Shelf.go(Shelf(), 1)", 1),
+        # The parameters alone do not tell: something may have changed them.
+        ("with made(ValueError):\n        load()", 1),
+        ("load()", 1),
+        ("return fetch('5')['a']", 1),
+        ("return Shelf.go(Shelf(), 1)['a']", 1),
+    ],
+)
+def test_what_a_test_asks_of_a_coroutine_function(tmp_path: Path, use: str, expected: int) -> None:
+    """That it gives a coroutine, or refuses its arguments, says nothing of a missing ``await``."""
+    more = f"async def fetch(key: int):\n    return {AWAITS}\n"
+    more += f"class Shelf:\n    async def go(self, key):\n        {AWAITS}\n"
+    source = f"from collections.abc import Coroutine\n{BEFORE}{more}def f(self):\n    {use}\n"
+    assert [entry.code for entry in entries_of(tmp_path, source)] == ["CV010"] * expected
 
 
 FINDS = (
@@ -1277,6 +1312,27 @@ def test_where_a_coroutine_ends_that_is_given_back(tmp_path: Path, source: str, 
 
 
 @pytest.mark.parametrize(
+    ("use", "expected"),
+    [
+        ("threading.Thread(target={}, args=(load(1),)).start()", 0),
+        ("threading.Thread(None, {}, args=[load(1)]).start()", 0),
+        ("pytest.raises(ValueError, {}, load(1))", 0),
+        ("await asyncio.to_thread({}, load(1))", 0),
+        ("x = load(1)\n    await asyncio.to_thread({}, x)", 0),
+        # Another argument is run, or another function gets it.
+        ("await asyncio.to_thread({}, y, load(1))", 1),
+        ("threading.Thread(target=print, args=(load(1), {})).start()", 1),
+    ],
+)
+@pytest.mark.parametrize("runner", ["asyncio.run", "loop.run_until_complete"])
+def test_a_coroutine_beside_the_function_that_runs_it(tmp_path: Path, runner: str, use: str, expected: int) -> None:
+    """What gets both calls the one with the other, in a thread or where it is."""
+    start = f"import threading\n{BEFORE}async def f(y):\n    loop = asyncio.new_event_loop()\n"
+    entries = entries_of(tmp_path, f"{start}    {use.format(runner)}\n")
+    assert [entry.code for entry in entries] == ["CV010"] * expected
+
+
+@pytest.mark.parametrize(
     ("between", "use"),
     [
         *((BETWEEN, "await price(code)"), (BETWEEN.replace("def", "async def"), "await (await price(code))")),
@@ -1290,11 +1346,109 @@ def test_a_coroutine_that_is_given_back_to_what_awaits_it(tmp_path: Path, betwee
     assert entries_of(tmp_path, source) == []
 
 
-@pytest.mark.parametrize("above", ["@wrap\n", "@router.on_event('startup')\n@wrap\n"])
-def test_a_function_whose_decorator_may_run_it(tmp_path: Path, above: str) -> None:
+WRAPPER = "def deco(fn):\n    @functools.wraps(fn)\n    {} wrapper(*args):\n        {}\n    return wrapper\n"
+STARTS = WRAPPER.format("def", "return asyncio.create_task(fn(*args))")
+RUNS = WRAPPER.format("def", "found = fn(*args)\n        return asyncio.run(found)")
+GIVES_BACK = WRAPPER.format("def", "made(args)\n        return fn(*args)")
+AWAITS_IT = WRAPPER.format("async def", "return await fn(*args)")
+ADDS_ONE = tuple(
+    WRAPPER.format(kind, f"return {result}fn(made(), *args)") for kind, result in (("async def", "await "), ("def", ""))
+)
+ASKS = WRAPPER.format("async def", "x = fn(*args)\n        return await x if inspect.isawaitable(x) else x")
+
+
+@pytest.mark.parametrize(
+    ("before", "above"),
+    [("", "@wrap\n"), ("", "@router.on_event('startup')\n@wrap\n"), (STARTS, "@deco\n"), (RUNS, "@deco\n")],
+)
+def test_a_function_whose_decorator_may_run_it(tmp_path: Path, before: str, above: str) -> None:
     """What a call gives is what the decorator gives, which may have run the coroutine."""
-    source = f"{above}{CORRECTED['sleep']}def f():\n    fetch(1)\n    return fetch(1).upper()\n"
+    source = f"{before}{above}{CORRECTED['sleep']}def f():\n    fetch(1)\n    return fetch(1).upper()\n"
     assert entries_of(tmp_path, source) == []
+
+
+@pytest.mark.parametrize(
+    ("before", "own"), [(GIVES_BACK, "code"), (AWAITS_IT, "code"), *((before, "client, code") for before in ADDS_ONE)]
+)
+def test_a_function_whose_decorator_gives_its_coroutine(tmp_path: Path, before: str, own: str) -> None:
+    """A call gives a coroutine there as well, which nothing awaits, also when the decorator adds an argument."""
+    function = CORRECTED["sleep"].replace("(code)", f"({own})")
+    source = f"{before}@deco\n{function}def f():\n    return fetch(1).upper()\n"
+    assert [entry.code for entry in entries_of(tmp_path, source)] == ["CV010"]
+
+
+@pytest.mark.parametrize("function", ["httpx", "kwik"])
+@pytest.mark.parametrize(
+    ("before", "use", "expected"),
+    [
+        (AWAITS_IT, "return price(1) * 2", ["CV010"]),
+        (AWAITS_IT, "price(1)", ["CV010"]),
+        (AWAITS_IT, "asyncio.run(price(1))", []),
+        (RUNS, "return price(1) * 2", []),
+    ],
+)
+def test_the_calls_of_a_function_whose_decorator_awaits_what_it_gives(
+    tmp_path: Path, function: str, before: str, use: str, expected: list[str]
+) -> None:
+    """An async wrapper gives a coroutine again, which its callers have to await; a plain one gives the result."""
+    fetch = CORRECTED.get(function, f"async def fetch(code):\n    return {AWAITS}\n")
+    awaited = "" if before == RUNS else "async def right():\n    await price(1)\n"
+    source = f"{before}{fetch}@deco\n{BETWEEN}def f():\n    {use}\n{awaited}"
+    assert [entry.code for entry in entries_of(tmp_path, source)] == expected
+
+
+@pytest.mark.parametrize(
+    ("before", "expected"),
+    [(AWAITS_IT, []), (f"import inspect\n{ASKS}", []), (GIVES_BACK, ["CV010"]), ("deco = made\n", ["CV010"])],
+)
+@pytest.mark.parametrize("more", ["", "def g():\n    return fetch(1).upper()\n"])
+@pytest.mark.parametrize("found", ["return fetch(code)", "x = fetch(code)\n    return x"])
+def test_a_route_whose_decorator_awaits_what_it_gives(
+    tmp_path: Path, before: str, expected: list[str], more: str, found: str
+) -> None:
+    """The coroutine that it gives back is awaited there, before the framework gets the result."""
+    route = IN_ROUTE.replace("def route", "@deco\ndef route").replace("return {}", found)
+    entries = entries_of(tmp_path, f"{before}{CORRECTED['httpx']}{route}{more}")
+    assert [entry.code for entry in entries if "`app.m.g`" not in entry.message] == expected
+    assert len(entries) == len(expected) + bool(more)
+
+
+@pytest.mark.parametrize("function", ["httpx", "kwik"])
+@pytest.mark.parametrize(
+    ("before", "found"),
+    [
+        (WRAPPER.format("async def", "return await fn(*args) if args else fn()"), "return fetch(code)"),
+        (f"import inspect\n{ASKS}", "return {'text': fetch(code)}"),
+        (f"import inspect\n{ASKS}", "x = fetch(code)\n    return [x]"),
+    ],
+)
+def test_a_route_whose_decorator_awaits_not_all_that_it_gives(
+    tmp_path: Path, function: str, before: str, found: str
+) -> None:
+    """The framework gets a coroutine from one of its ways out, or in what the decorator gives back as it is."""
+    fetch = CORRECTED.get(function, f"async def fetch(code):\n    return {AWAITS}\n")
+    route = IN_ROUTE.replace("def route", "@deco\ndef route").replace("return {}", found)
+    assert [entry.code for entry in entries_of(tmp_path, f"{before}{fetch}{route}")] == ["CV010"]
+
+
+@pytest.mark.parametrize(
+    ("table", "use", "expected"),
+    [
+        ("ALL = {'a': lambda x: load(x)}\n", "await ALL['a'](1)", 0),
+        ("ALL = {'a': lambda x: load(x), 'b': lambda x: outer(x)}\n", "await ALL[y](1)", 0),
+        ("ALL = {}\nALL['a'] = lambda x: load(x)\n", "await ALL['a'](1)", 0),
+        ("go = lambda x: load(x)\n", "await go(1)", 0),
+        ("ALL = {'a': lambda x: load(x)}\n", "return [await one(1) for one in ALL.values()]", 0),
+        ("ALL = {'a': lambda x: load(x)}\n", "ALL['a'](1)", 1),
+        ("ALL = {'a': lambda x: load(x)}\n", "await ALL['a'](1)\n    ALL['a'](2)", 1),
+        ("ALL = {'a': lambda x: load(x)}\n", "return y", 1),
+        ("ALL = {'a': lambda x: print(load(x))}\n", "await ALL['a'](1)", 1),
+    ],
+)
+def test_a_lambda_in_a_table(tmp_path: Path, table: str, use: str, expected: int) -> None:
+    """What it gives is awaited when each call of the lambda from there is."""
+    entries = entries_of(tmp_path, f"{BEFORE}{table}async def f(y):\n    {use}\n")
+    assert [entry.code for entry in entries] == ["CV010"] * expected
 
 
 @pytest.mark.parametrize(

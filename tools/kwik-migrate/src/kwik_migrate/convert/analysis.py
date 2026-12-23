@@ -2121,15 +2121,19 @@ class _Outcome:
         Record the calls that make an async object of a class out of a table, when nothing in that class shows it.
 
         ``reader`` has followed the calls of async code. A class counts when one of its methods would have to await
-        something, and has no entry: that of a direct call of the class tells what to do about all of them.
+        something, and has no entry: that of a direct call of the class tells what to do about all of them. What a
+        constructor lacks is said once, where the first of these calls is.
         """
-        facts, inner = self.facts, self._reader()
+        facts, inner, told = self.facts, self._reader(), set[str]()
         for site, objects in sorted(reader.made.items(), key=lambda made: _at(facts, made[0])):
+            constructors = {cls: facts.symbols.find_method(cls, "__init__") or cls for cls in sorted(objects)}
             left = [
                 cls
-                for cls, made in sorted(objects.items())
-                if any(map(self._has_no_entry, inner.read((), self._methods_with(cls, made))))
+                for cls, constructor in constructors.items()
+                if constructor not in told
+                and any(map(self._has_no_entry, inner.read((), self._methods_with(cls, objects[cls]))))
             ]
+            told |= {constructors[cls] for cls in left}
             for cls in left:
                 sync = next((one for one in self.unseen.made.get(cls, ()) if self._gives_sync(one)), None)
                 reason = findings.MADE_OF.format("it" if len(left) == 1 else "them")

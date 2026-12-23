@@ -260,7 +260,7 @@ class Tables:
             if site.is_quoted:
                 continue
             for thing in self._read(site.node.func, site.scope):
-                if isinstance(thing.node, libcst.Name | libcst.Attribute):
+                if isinstance(thing.node, libcst.Name | libcst.Attribute | libcst.Lambda):
                     self._calls.setdefault(thing.node, []).append(site)
             if self._symbols.resolve(site.node.func, site.scope) in names.ASKS_FOR_COROUTINE:
                 asked, askers = self._asked(site)
@@ -671,7 +671,7 @@ class Tables:
                 return holders if index is None else _all(self._item(holder, place) for holder in holders)
             case libcst.Call():
                 return self._of_call(node, scope)
-        return frozenset({Thing(node, scope)}) if isinstance(node, CONTAINERS) else NOTHING
+        return frozenset({Thing(node, scope)}) if isinstance(node, (*CONTAINERS, libcst.Lambda)) else NOTHING
 
     @cached_property
     def _of_classes(self) -> dict[libcst.BaseExpression, str]:
@@ -1166,7 +1166,7 @@ class Tables:
 READ = (
     *CONTAINERS,
     *(libcst.Name, libcst.Attribute, libcst.Subscript, libcst.Call),
-    *(libcst.IfExp, libcst.BooleanOperation, libcst.NamedExpr),
+    *(libcst.IfExp, libcst.BooleanOperation, libcst.NamedExpr, libcst.Lambda),
 )
 """The expressions that are followed."""
 
