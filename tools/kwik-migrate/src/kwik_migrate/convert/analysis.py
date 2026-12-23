@@ -1390,7 +1390,8 @@ class _Outcome:
         calls = (call for one in tried for call in matchers.findall(one.body, matchers.Call()))
         if raw is None or all(symbols.resolve(call.func, code.scope) != names.RUNNING_LOOP for call in calls):
             return False
-        ways, ends = [*tried, *matchers.findall(raw.node.body, matchers.If())], matchers.Return() | matchers.Raise()
+        ways = [*tried, *matchers.findall(raw.node.body, matchers.If() | matchers.IfExp())]
+        ends = matchers.Return() | matchers.Raise()
         return any(matchers.findall(one, ends) or code.node in matchers.findall(one, matchers.Call()) for one in ways)
 
     def _shows_coroutine(self, code: Site[libcst.Call]) -> bool:

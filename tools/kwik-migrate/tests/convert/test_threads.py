@@ -4,6 +4,7 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
+from kwik_migrate.convert import findings
 
 from .conftest import analyse_, write_files
 from .snippets import Project, blocked, convert_files, text_at
@@ -362,7 +363,7 @@ THROUGH_HELPER = KEEPER.replace(
 @pytest.mark.parametrize(
     ("keeper", "method", "fix"),
     [
-        (KEEPER, "build", "add `app.m.Reports.build` to `async_roots`"),
+        (KEEPER, "build", findings.AWAIT_AS_VALUE.format("app.m.Reports.build")),
         (THROUGH_HELPER, "write", "await it in the event loop, or add the function that calls it to `async_roots`"),
     ],
 )
@@ -389,6 +390,7 @@ JOBS = (
 )
 MAKES = "def run(fn, make: sessionmaker):\n    with make() as s:\n        fn(s)\n"
 TAKES = "def give(do, s):\n    do(s)\ndef run(fn, make):\n    give(fn, make())\n"
+BETWEEN = "def give(do, s):\n    do(s)\ndef run(fn):\n    own = {}\n    give(fn, create_session(own))\n"
 GETS_FROM = [
     # the session is in what the thread gets
     (KEPT, "Kept(session).run, load", True),
@@ -402,6 +404,9 @@ GETS_FROM = [
     (MAKES, "run, load, Plain", False),
     (TAKES, "run, load, Local", True),
     (TAKES, "run, load, Plain", False),
+    # a function in between makes the engine
+    (BETWEEN.format("create_engine(1)"), "run, load", False),
+    (BETWEEN.format("engine"), "run, load", True),
 ]
 
 
@@ -631,20 +636,24 @@ def test_an_event_loop_for_where_none_runs(tmp_path: Path, missing: str) -> None
     assert convert_files(tmp_path, source).entries == []
 
 
+STARTED = "asyncio.run(notify(1))\n"
+
+
 @pytest.mark.parametrize(
     ("then", "codes"),
     [
-        ("    else:\n        return running.create_task(notify(1))\n", []),
-        ("    if running is not None:\n        raise ValueError(running)\n", []),
-        ("    print(running)\n", ["CV022"]),
+        (f"    else:\n        return running.create_task(notify(1))\n    return {STARTED}", []),
+        (f"    if running is not None:\n        raise ValueError(running)\n    return {STARTED}", []),
+        (f"    return running.create_task(notify(1)) if running else {STARTED}", []),
+        (f"    print(running)\n    return {STARTED}", ["CV022"]),
+        (f"    print(1 if running else 2)\n    return {STARTED}", ["CV022"]),
     ],
 )
 def test_an_event_loop_that_starts_whether_one_runs_or_not(tmp_path: Path, then: str, codes: list[str]) -> None:
     """A function that only catches the error starts its own where one runs, unless it has ended by then."""
     before = (
         "async def notify(n):\n    return n\ndef go():\n    try:\n        running = asyncio.get_running_loop()\n"
-        f"    except RuntimeError:\n        running = None\n{then}    return asyncio.run(notify(1))\n"
-        "KEPT = {'a': go}\n"
+        f"    except RuntimeError:\n        running = None\n{then}KEPT = {{'a': go}}\n"
     )
     source = {"pyproject.toml": "", "src/app/m.py": f"{HEADER}{before}{SYNC}return KEPT[qs]()\n"}
     assert convert_files(tmp_path, source).codes == codes

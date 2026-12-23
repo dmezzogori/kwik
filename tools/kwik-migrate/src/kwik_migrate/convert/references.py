@@ -375,6 +375,10 @@ class References:
             known[receiver.scope] = self._symbols.origins.passed(receiver, giver, at, known.get(at, ()))
             yield from ((receiver, found, known[receiver.scope]) for found in calls_of(receiver, name))
 
+    def given_in(self, call: libcst.Call, node: libcst.BaseExpression, scope: Scope) -> set[Scope]:
+        """Return the scopes of the functions that get ``node``, an argument of a call, also from each other."""
+        return {receiver.scope for receiver, *_ in self._named_in([(call, node, scope)])}
+
     def _named_from(self, reference: ValueReference) -> Iterator[tuple[RawFunction, str, _Uses]]:
         """Yield the functions that get one, also from each other, with each name that it has there and its uses."""
         node, given = self.passing(reference)

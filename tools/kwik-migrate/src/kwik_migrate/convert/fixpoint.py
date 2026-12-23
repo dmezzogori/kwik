@@ -1003,7 +1003,7 @@ class Facts:
             own = self._object_factories.used_by(reference.function, origins.value(reference.node.value, scope))
             takes = takes or bool(own)
             found += [part for part in own if not self._object_factories.stays_sync(part)]
-        makers = {at.scope for at, *_ in calls}
+        makers = self.references.given_in(made, node, scope)
         return bool(calls) and (takes or bool(found)) and all(_is_sync_in(makers, part) for part in found)
 
     @cached_property

@@ -339,8 +339,9 @@ AWAIT_AS_ROOT = (
     "add `{}` to `async_roots`, which awaits the coroutine in the place of the call, and await what calls it from there"
 )
 AWAIT_AS_VALUE = (
-    "add `{}` to `async_roots`, which makes it a coroutine function, and await it where it is called; or give its "
-    "object a sync engine or session factory of its own"
+    "add `{}` to `async_roots`, which makes it a coroutine function, and await it in the function that gets it and "
+    "wherever that is called, also where no entry names the place; or give its object a sync engine or session factory "
+    "of its own"
 )
 """What to do about a method that code gets as a function, when its object has what becomes async."""
 AWAIT_WITHOUT_RUNNER = f"{AWAIT_MAIN}, and leave the runner out"
