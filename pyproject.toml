@@ -37,7 +37,8 @@ dependencies = [
     "psycopg[binary]>=3.2,<4",
     "pydantic[email]>=2.0.0,<3.0.0",
     "pyjwt>=2.15.0",
-    "sqlalchemy[asyncio]>=2.1,<2.2",
+    # 2.1.7 made `SessionTransaction.connections` public, which the testing plugin reads.
+    "sqlalchemy[asyncio]>=2.1.7,<2.2",
     "pydantic-settings>=2.10.1",
     "loguru>=0.7.3",
     # Replaces uvicorn.workers, deprecated since uvicorn 0.30 and slated for removal.

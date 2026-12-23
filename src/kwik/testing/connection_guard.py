@@ -275,8 +275,7 @@ def has_savepoint(session: AsyncSession) -> bool:
     """
     transaction = session.sync_session.get_transaction()
     return transaction is not None and (
-        bool(transaction._connections)  # noqa: SLF001 - `connections` is new in 2.1.7
-        or transaction._state is SessionTransactionState.PROVISIONING_CONNECTION  # noqa: SLF001
+        bool(transaction.connections) or transaction._state is SessionTransactionState.PROVISIONING_CONNECTION  # noqa: SLF001
     )
 
 

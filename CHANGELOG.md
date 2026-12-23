@@ -70,7 +70,7 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 - The command `kwik` finds the application that it is given in the current directory too, as `uvicorn` does. It has the options `--help` and `--version`, and refuses arguments that it does not know.
 - `assert_max_queries` takes a session or an engine. Its first parameter is called `target`; it was `session`.
 - In tests, `admin_user` and `regular_user` are put back to what they were after each test. `user_factory(admin=True)` and `Scenario.with_admin_user` send far fewer statements.
-- Dependencies: `anyio` and `greenlet` are new, and SQLAlchemy is required with its `asyncio` extra. The extra `testing` has `pytest-asyncio>=1.2` and `httpx2>=2.18` besides pytest and Testcontainers.
+- Dependencies: `anyio` and `greenlet` are new, and SQLAlchemy is required with its `asyncio` extra, from 2.1.7 on. The extra `testing` has `pytest-asyncio>=1.2` and `httpx2>=2.18` besides pytest and Testcontainers.
 
 ### Fixed
 

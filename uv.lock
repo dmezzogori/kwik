@@ -1050,7 +1050,7 @@ requires-dist = [
     { name = "pyjwt", specifier = ">=2.15.0" },
     { name = "pytest", marker = "extra == 'testing'", specifier = ">=8.0.0" },
     { name = "pytest-asyncio", marker = "extra == 'testing'", specifier = ">=1.2" },
-    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1,<2.2" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.7,<2.2" },
     { name = "testcontainers", marker = "extra == 'testing'", specifier = ">=4.15.0" },
     { name = "uvicorn-worker", specifier = ">=0.4.0" },
 ]
