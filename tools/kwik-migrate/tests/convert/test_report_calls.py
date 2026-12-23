@@ -1540,6 +1540,7 @@ def test_a_decorator_that_awaits_above_one_with_a_thread(
     assert (entry.code, entry.severity, line_of(entry)) == ("CV010", "edit", "return fetch(code)")
 
 
+LAMBDAS_IN_THREADS = [one.replace("fn, *args)", "lambda: fn(*args))") for one in IN_THREADS]
 THREAD_IF_SYNC = (
     "import inspect\ndef deco(fn):\n    async def awaits(*args):\n        return await fn(*args)\n"
     "    async def threads(*args):\n        return await asyncio.to_thread(fn, *args)\n"
@@ -1553,8 +1554,11 @@ THREAD_IF_SYNC = (
         (IN_THREADS[0], "@deco\n", findings.AWAIT_OR_THREAD),
         (f"{IN_THREADS[0]}{AWAITS_IT.replace('deco', 'outer')}", "@outer\n@deco\n", findings.AWAIT_OR_THREAD),
         (GIVES_THREAD[0], "@deco\n", findings.AWAIT_IN_WRAPPER),
+        *((one, "@deco\n", findings.AWAIT_OR_THREAD) for one in LAMBDAS_IN_THREADS),
+        (LAMBDAS_IN_THREADS[0].replace("async def", "def").replace("await ", ""), "@deco\n", findings.AWAIT_IN_WRAPPER),
         (GIVES_BACK, "@deco\n", None),
         (THREAD_IF_SYNC, "@deco\n", None),
+        (THREAD_IF_SYNC.replace("fn, *args)", "lambda: fn(*args))"), "@deco\n", None),
     ],
 )
 def test_what_to_do_with_a_function_that_a_decorator_runs_in_a_thread(

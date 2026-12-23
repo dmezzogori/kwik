@@ -44,11 +44,18 @@ def calls_of(wrapper: RawFunction, function: str) -> tuple[libcst.Call, ...]:
 
 
 def calls_function(func: libcst.BaseExpression, function: str) -> bool:
-    """Tell whether a call of ``func`` calls ``function``: also ``function.__call__(...)`` and ``partial(...)(...)``."""
+    """
+    Tell whether a call of ``func`` calls ``function``.
+
+    ``function.__call__(...)`` and ``partial(...)(...)`` do as well, and so does a ``lambda`` that calls it.
+    """
     match func:
         case libcst.Name(value=value):
             return value == function
-        case libcst.Attribute(value=inner, attr=libcst.Name(value="__call__")):
+        case (
+            libcst.Attribute(value=inner, attr=libcst.Name(value="__call__"))
+            | libcst.Lambda(body=libcst.Call(func=inner))
+        ):
             return calls_function(inner, function)
         case libcst.Call(
             func=libcst.Name(value="partial") | libcst.Attribute(attr=libcst.Name(value="partial")),

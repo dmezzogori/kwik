@@ -397,7 +397,8 @@ class Decorators:
                 return False  # what it gives is not of the function
             stack.wrappers.append(Around(raw, every))
             below = stack.plain if any(is_async.values()) and not kind else None
-            if IN_A_THREAD in does and not asks:  # one that asks may have the thread for sync functions only
+            in_thread = IN_A_THREAD in does or (does and in_threads(raw, one.name, self._symbols))  # in a ``lambda``
+            if in_thread and not asks:  # one that asks may have the thread for sync functions only
                 stack.in_thread_by = stack.in_thread_by or raw
             if does:
                 stack.around.append(Around(raw, calls, doings=does, below=below))
