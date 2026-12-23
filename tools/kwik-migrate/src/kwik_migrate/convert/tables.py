@@ -26,7 +26,14 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import UNTYPED
-from kwik_migrate.convert.inference import FIRST_ITEM, PARAMETRIZE, argument, parametrized_names, without_subscript
+from kwik_migrate.convert.inference import (
+    FIRST_ITEM,
+    PARAMETRIZE,
+    WITHOUT_MEMBERS,
+    argument,
+    parametrized_names,
+    without_subscript,
+)
 from kwik_migrate.convert.scopes import ADDING, Assigned, Derived, Entered, Received
 from kwik_migrate.convert.several import SeveralClasses
 from kwik_migrate.convert.sites import TABLES
@@ -315,14 +322,26 @@ class Tables:
         Tell whether code compares the function that ``name`` puts in a table, or looks for one among the items.
 
         It does not count when the code calls what it compares with them, as in ``if rule in RULES: rule(book)``, and
-        does not await the call.
+        does not await the call. Nor does it when an attribute of a class has the table and a base of the class is not
+        in sight, which may call what is in it.
         """
-        return name in self._compared
+        return name in self._compared and not any(
+            self._is_open_class(owner) for owner, _ in self._holders.get(name, ())
+        )
+
+    def _is_open_class(self, name: str) -> bool:
+        """Tell whether a class of the project, or one that derives from it, has a base that is not in sight."""
+        known = self._symbols.classes.keys() | WITHOUT_MEMBERS
+        return name in known and any(not known.issuperset(self._symbols.mro(one)) for one in self._symbols.family(name))
 
     @cached_property
     def _compared(self) -> set[libcst.BaseExpression]:
-        """The names of these functions; ``key in handlers`` looks for a key of a dictionary, and for none of them."""
-        found: list[Things] = []
+        """
+        The names of these functions; ``key in handlers`` looks for a key of a dictionary, and for none of them.
+
+        What a test compares says nothing of a table of the application: other code has that for a reason.
+        """
+        found, in_tests = list[Things](), list[Things]()
         called = {
             (site.scope, site.node.func.value)
             for site in self._code.calls
@@ -332,12 +351,14 @@ class Tables:
             sides = [site.node.left, *(target.comparator for target in site.node.comparisons)]
             if any(isinstance(side, libcst.Name) and (site.scope, side.value) in called for side in sides):
                 continue
+            compared = in_tests if site.module in self._symbols.test_modules else found
             for target in site.node.comparisons:
                 things = self._read(target.comparator, site.scope)
                 is_among = isinstance(target.operator, libcst.In | libcst.NotIn)
-                found += [self._each(thing, None) for thing in things] if is_among else [things]
-            found.append(self._read(site.node.left, site.scope))
-        return {thing.node for thing in _all(found)}
+                compared += [self._each(thing, None) for thing in things] if is_among else [things]
+            compared.append(self._read(site.node.left, site.scope))
+        own = {thing for thing in _all(in_tests) if thing.scope.module in self._symbols.test_modules}
+        return {thing.node for thing in _all(found) | own}
 
     @cached_property
     def made_elsewhere(self) -> dict[Site[libcst.Call], list[str]]:

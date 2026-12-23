@@ -516,6 +516,40 @@ def test_a_table_of_which_something_else_is_compared(tmp_path: Path, made: str, 
     assert codes(a) == ["CV022"]
 
 
+KEPT = "class Kept{bases}:\n    rules = (load, more)\n    def has(self, rule):\n        return rule in self.rules\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "is_reported"),
+    [
+        (KEPT.format(bases=""), False),
+        (f"class Base: ...\n{KEPT.format(bases='(Base, Protocol)')}", False),
+        (KEPT.format(bases="(Worker)"), True),
+        (f"class Base(Worker): ...\n{KEPT.format(bases='(Base)')}", True),
+        (KEPT.format(bases="(made())"), True),
+        (f"{KEPT.format(bases='')}class Own(Kept, Worker): ...\n", True),
+        (f"RULES = [load, more]\n{KEPT.format(bases='(Worker)').replace('(load, more)', 'RULES')}", True),
+        (
+            (
+                "class Kept(Worker):\n    def __init__(self):\n        self.rules = [load, more]\n"
+                "    def has(self, rule):\n        return rule in self.rules\n"
+            ),
+            True,
+        ),
+        # The base does not see what a method has for itself.
+        (
+            "class Kept(Worker):\n    def has(self, rule):\n        rules = [load]\n        return rule in rules\n",
+            False,
+        ),
+    ],
+)
+def test_a_table_of_a_class_that_is_only_compared_with(tmp_path: Path, source: str, *, is_reported: bool) -> None:
+    """A base that is not in sight may call what is in it."""
+    first = "from typing import Protocol\nfrom jobs import Worker\n"
+    a = source_analysis(tmp_path, f"{first}{LOAD}{MORE}{source}")
+    assert codes(a) == ["CV022"] * is_reported
+
+
 # -- kept by a decorator ---------------------------------------------------------------------------------------
 
 

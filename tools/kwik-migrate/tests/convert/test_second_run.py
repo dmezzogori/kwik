@@ -129,6 +129,22 @@ TABLES = [
     Left(
         f"{LOAD}HANDLERS = {{'a': load}}  # CV022e CV011r\n", f"{A_LOAD}HANDLERS = {{'a': load}}\n", roots="app.m.load"
     ),
+    # Nor does it where a test only looks for one, or where the class is one of a library, which may read its table.
+    *(
+        Left(
+            f"{TWO}{table}  # CV022e CV011r\n",
+            test=f"from app.m import *\nALL = (load, size)\ndef test_it():\n    assert {test} and size in ALL\n",
+        )
+        for table, test in (
+            ("HANDLERS = [load, size]", "load in HANDLERS"),
+            ("HANDLERS = {'a': load, 'b': size}", "HANDLERS['a'] is load"),
+            ("class Settings(made.Worker):\n    functions = [load, size]", "load in Settings.functions"),
+        )
+    ),
+    Left(
+        f"{TWO}class Settings(made.Worker):\n    functions = [load, size]  # CV022e CV011r\n"
+        "    def has(self, one):\n        return one in self.functions\n"
+    ),
 ]
 OBJECTS = [
     Left(
