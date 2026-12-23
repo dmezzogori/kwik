@@ -376,6 +376,15 @@ class Reach:
         found = (self.blocking.named(function, site.scope) for function in given if function is not None)
         return next(filter(None, found), None)
 
+    def is_apart(self, spot: Site[libcst.Call] | CallEdge, *, is_open: bool) -> bool:
+        """
+        Tell whether a place is in a lambda that another thread runs, or that runs at the exit of the process.
+
+        One that nothing in sight is known to run counts as well, unless that ``is_open``.
+        """
+        kinds = [self._given.get(one, (None, None))[0] for one in spot.within if isinstance(one, libcst.Lambda)]
+        return any(kind in {THREAD, EXIT} or (kind is None and not is_open) for kind in kinds)
+
     def _reads_all(self, call: libcst.Call, scope: Scope) -> bool:
         """Tell whether a call reads a generator before it returns."""
         is_join = isinstance(call.func, libcst.Attribute) and call.func.attr.value == "join"

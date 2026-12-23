@@ -38,13 +38,14 @@ from kwik_migrate.convert.patches import (
     overrides_in,
     reported_calls,
 )
+from kwik_migrate.convert.runner_starts import for_tests, starts_in
 from kwik_migrate.convert.scopes import GET_FIXTURE, LOCALS, Assigned
 from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
 from kwik_migrate.convert.task_shapes import site_of
 from kwik_migrate.convert.tests_graph import FixtureGraph
 from kwik_migrate.convert.transform import Hook
 from kwik_migrate.convert.type_names import type_names
-from kwik_migrate.convert.uses import CallSite
+from kwik_migrate.convert.uses import CallSite, code_of
 
 if TYPE_CHECKING:
     from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
@@ -80,7 +81,9 @@ MOCK_IT = (
 RESPONSE = "`{}` annotates a response of kwik's client, which is an `{}` in 2.0"
 RENAME = "name `{}`"
 RUNS_TASK = "`{}` starts an event loop with its runner, and is run here where one runs already"
+STARTS_LOOP = "`{}` starts an event loop here, where one runs already"
 AWAIT_BODY = "`await {}(...)` in its place, in a test with the fixture `task_runner`"
+AWAIT_RUN = "await what the runner runs in its place, in a test with the fixture `task_runner`"
 WITHOUT_RUNNER = "`{}` leads to {}, which needs the fixture `task_runner` outside a worker"
 FOR_EACH_TEST = "make it a fixture for each test, without a wider `scope`, and request `task_runner` in it"
 
@@ -224,6 +227,16 @@ def _task_called(site: Site[libcst.Call], analysis: Analysis, method: str) -> st
     return next((name for one in candidates if (name := symbols.resolve(one, site.scope)) in analysis.tasks), None)
 
 
+def _started(site: Site[libcst.Call], analysis: Analysis, starting: Container[str]) -> str | None:
+    """Return the task, or other function that starts a runner, among those of ``starting`` that a call runs."""
+    task = _task_called(site, analysis, RUN)
+    name = task or analysis.facts.symbols.resolve(site.node.func, site.scope)
+    if name not in starting:
+        return None
+    is_open = task is not None or site.node in analysis.patches.in_loop
+    return None if analysis.reach.is_apart(site, is_open=is_open) else name
+
+
 def _tests_behind(functions: Iterable[str], analysis: Analysis) -> set[str]:
     """Return the tests, the fixtures and the methods for ``unittest`` that lead to some functions, or define them."""
     infos, kept = analysis.facts.symbols.functions, analysis.facts.kept
@@ -298,15 +311,17 @@ class CallsInTests(Hook):
     def _run_in_loop(self, code: Code) -> Iterator[Finding]:
         """Yield the calls that fail where an event loop runs: they set up an async fixture, or start a runner."""
         analysis = self.context.analysis
-        bodies = bodies_of_tasks(analysis)
+        bodies = for_tests(analysis) | bodies_of_tasks(analysis)
         running, reported = _in_loop(analysis), reported_calls(analysis)
-        for site in code.calls:
+        in_loop = [site for site in code.calls if site.caller in running or site.node in analysis.patches.in_loop]
+        for site, run in starts_in(in_loop, analysis):
+            yield from self._of_task(site, STARTS_LOOP.format(code_of(site.node.func)), run)
+        for site in in_loop:
             func = site.node.func
-            is_in_loop = site.caller in running or site.node in analysis.patches.in_loop
-            if not is_in_loop or analysis.listeners.replaced.has(site):
+            if analysis.listeners.replaced.has(site):
                 continue
-            if (task := _task_called(site, analysis, RUN)) in bodies and site.node not in self._graph.task_calls:
-                yield from self._of_task(site, task, bodies[task])
+            if (task := _started(site, analysis, bodies)) is not None and site.node not in self._graph.task_calls:
+                yield from self._of_task(site, RUNS_TASK.format(task), bodies[task])
             elif not isinstance(func, libcst.Attribute):
                 continue
             elif func.attr.value == GET_FIXTURE:
@@ -314,15 +329,16 @@ class CallsInTests(Hook):
                 if self.context.at(site.node) not in reported and (missing := self._missing(site)):
                     yield Finding("CV052", site.node, IN_LOOP.format(listed(missing)), REQUEST_IT)
             elif func.attr.value == APPLY and (task := _task_called(site, analysis, APPLY)) in bodies:
-                yield from self._of_task(site, task, bodies[task])
+                yield from self._of_task(site, RUNS_TASK.format(task), bodies[task])
 
-    def _of_task(self, site: Site[libcst.Call], task: str, body: str) -> Iterator[Finding]:
-        """Yield what to do about a task that is run where an event loop runs, and whose call stays."""
+    def _of_task(self, site: Site[libcst.Call], message: str, body: str) -> Iterator[Finding]:
+        """Yield what to do about a runner that starts where an event loop runs, by a call that stays."""
         if self.context.analysis.is_in_left_test(site.caller):
             return
-        fix, reason = AWAIT_BODY.format(body.rpartition(".")[2]), _why_not_there(site, self.context.analysis)
+        fix = AWAIT_BODY.format(body.rpartition(".")[2]) if body else AWAIT_RUN
+        reason = _why_not_there(site, self.context.analysis)
         fix = fix if reason is None else f"{fix}: {FIXES.get(reason, AWAIT_ELSEWHERE)}"
-        yield Finding("CV042", site.node, RUNS_TASK.format(task), fix)
+        yield Finding("CV042", site.node, message, fix)
 
     def _missing(self, site: Site[libcst.Call]) -> list[str]:
         """Return the fixtures for which ``getfixturevalue`` has to await something, in some test that leads there."""

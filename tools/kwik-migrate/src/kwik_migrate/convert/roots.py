@@ -70,6 +70,8 @@ REASONS = (
     ALREADY_ASYNC,
 )
 """The reasons of async roots; a function that has several is reported with the first."""
+SERVED = frozenset(REASONS[: REASONS.index(CONFIGURED)])
+"""Those of what an application registers: it runs in the event loop, or in a thread that works for it."""
 
 KEEP_SYNC = "keep_sync setting"
 EXTERNAL_OVERRIDE = "override of external base"

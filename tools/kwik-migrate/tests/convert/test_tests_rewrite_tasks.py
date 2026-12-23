@@ -379,31 +379,62 @@ def test_a_task_that_the_calls_in_tests_would_leave(tmp_path: Path) -> None:
     assert entries_at(found, "test_a", test) == {"store(1)": "CV042", "store(2)": "CV042"}
 
 
+JOBS = (
+    "from celery import Celery\nfrom app.runner import runner\nqueue = Celery('app')\n"
+    "async def load(*_, **__): ...\ndef plain(*_): ...\n"
+)
+
+
+def in_jobs(tmp_path: Path, source: str, test: str) -> dict[str, str]:
+    """Return the code of each entry of a test that has the module ``app.jobs`` at hand, by its line."""
+    files = {name: dedent(text).lstrip() for name, text in (APP | TASKS).items()}
+    found = of_tests(convert_files(tmp_path, files | {"src/app/jobs.py": JOBS + source, "tests/test_a.py": test}))
+    for entry in found.entries:
+        assert "`await load(...)` in its place" in (entry.fix or "")
+    return entries_at(found, "test_a", test)
+
+
 @pytest.mark.parametrize(
-    ("task", "is_body"),
+    "body",
     [
-        ("def go(number, *others, by, **more): return runner.run(load, number, *others, by=by, **more)", True),
-        ('def go():\n    """Go."""\n    from app.runner import runner\n    return runner.run(load)', True),
-        ("def go(number): return runner.run(load, number + 1)", False),
-        ("def go(number): return runner.run(load)", False),
-        ("def go(number):\n    number = 2\n    return runner.run(load, number)", False),
-        ("def go(): return runner.run(load())", False),
-        ("def go(): return runner.script(load)", False),
-        ("def go(): return runner.run(plain)", False),
-        ("def go(): return [runner.run(load)]", False),
-        ('def go(): """Go."""', False),
+        "def go(number, *others, by, **more): return runner.run(load, number, *others, by=by, **more)",
+        'def go():\n    """Go."""\n    from app.runner import runner\n    return runner.run(load)',
+        # One that somebody has split, and that does something else as well.
+        "def go(number): return runner.run(load, number + 1)",
+        "def go(number): return runner.run(load)",
+        "def go(number):\n    number = 2\n    return runner.run(load, number)",
+        "def go(): return [runner.run(load)]",
+        "def go(): return runner.script(load)",
+        "def go():\n    try:\n        return runner.run(load)\n    except KeyError:\n        return None",
     ],
 )
-def test_the_body_of_a_task_that_was_split_before(tmp_path: Path, task: str, is_body: bool) -> None:  # noqa: FBT001
-    """A task that does more than to run a coroutine function with its own arguments is another one."""
-    source = (
-        "from celery import Celery\nfrom app.runner import runner\nqueue = Celery('app')\n"
-        f"async def load(*_, **__): ...\ndef plain(*_): ...\n@queue.task\n{task}\n"
+@pytest.mark.parametrize("decorator", ["", "@queue.task\n", "@queue.task(bind=True)\n"])
+def test_a_function_that_starts_a_runner(tmp_path: Path, body: str, decorator: str) -> None:
+    """The runner refuses to start in the event loop of a test, whatever else the function does, and a task or not."""
+    body = body.replace("go(", "go(self, " if "bind" in decorator else "go(").replace("(self, )", "(self)")
+    test = "from app.jobs import go\nasync def test_a(task_runner):\n    go()\ndef test_b(task_runner):\n    go()\n"
+    assert in_jobs(tmp_path, f"{decorator}{body}\n", test) == {"go()": "CV042"}
+
+
+def test_a_function_that_starts_no_runner(tmp_path: Path) -> None:
+    """It has something else that is called ``run``, or nothing at all."""
+    source = '@queue.task\ndef go(): """Go."""\ndef other(x): return x.run(load)\n'
+    test = "from app.jobs import go, other\nasync def test_a(task_runner):\n    go(), other(1)\n"
+    assert in_jobs(tmp_path, source, test) == {}
+
+
+def test_a_test_that_starts_a_runner(tmp_path: Path) -> None:
+    """It does so itself, by a helper, or by what the application has for others; a thread has no loop."""
+    source = "def go(x): return runner.run(load, x)\ndef through(x): return go(x)\n"
+    test = (
+        "import asyncio\nfrom app.jobs import go, load, runner, through\n"
+        "def helper():\n    return runner.run(load, 2)\n"
+        "async def test_a(task_runner):\n    runner.run(load, 1)\n    helper()\n    through(1)\n"
+        "    await asyncio.to_thread(go, 1)\n    await asyncio.to_thread(lambda: go(1))\n    await load(1)\n"
+        "def test_b(task_runner):\n    runner.run(load, 3), through(3)\n"
     )
-    test = "from app.jobs import go\nasync def test_a(task_runner):\n    go()\n"
-    files = {name: dedent(text).lstrip() for name, text in (APP | TASKS).items()}
-    found = of_tests(convert_files(tmp_path, files | {"src/app/jobs.py": source, "tests/test_a.py": test}))
-    assert entries_at(found, "test_a", test) == ({"go()": "CV042"} if is_body else {})
+    expected = {"runner.run(load, 1)": "CV042", "return runner.run(load, 2)": "CV042", "through(1)": "CV042"}
+    assert in_jobs(tmp_path, source, test) == expected
 
 
 def test_a_helper_that_runs_a_task_with_and_without_a_loop(tmp_path: Path) -> None:

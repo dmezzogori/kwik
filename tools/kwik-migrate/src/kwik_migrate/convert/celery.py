@@ -19,6 +19,8 @@ from libcst.metadata import PositionProvider
 from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.circles import closes_circle
 from kwik_migrate.convert.codes import entry
+from kwik_migrate.convert.roots import SERVED
+from kwik_migrate.convert.runner_starts import given_to_anyio, served, starts_in, with_runner
 from kwik_migrate.convert.scopes import Scope
 from kwik_migrate.convert.tasks import ANOTHER_DATABASE, runs_in_place
 from kwik_migrate.convert.transform import Hook
@@ -59,6 +61,12 @@ RUNS_BODY = m.SimpleStatementLine([m.Return(m.Call(args=[m.Arg(m.Name() | m.Attr
 
 CALLED = "`{}` is a task whose runner starts an event loop, and it is called where one runs already, in {}"
 SEND = "send it with `.delay(...)`, or await what it does with the session of the caller"
+RUN_BY = "`{}` starts an event loop with its runner, and it is called where one runs already, in {}"
+RUN_THERE = "`{}` starts an event loop with its runner, and it runs where one runs already"
+TAKE_SESSION = (
+    "await there what {} does, in an `async def` function that takes the session of the caller: the `transaction` of a "
+    "runner works only in what the runner runs"
+)
 WAITED_FOR = "`{}`, the `runner` of `[tool.kwik-migrate]`, does not show {}, and {} not split until it does"
 UNREADABLE = "where its settings come from"
 DIFFERENT = "that it has the settings that the tasks give to `create_engine`"
@@ -332,8 +340,9 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
 
     The second is for a runner that cannot be read, or that has other settings than all of them. A task that starts an
     event loop has one for the async code that calls it, and all of these have one for the setting that makes them run
-    where they are sent; also in a project that has been converted. A test that calls a task is left to the rules for
-    tests.
+    where they are sent; also in a project that has been converted. So has any other function that starts one with a
+    runner: for the async code that calls it, or itself where nothing does and it is served. A test that calls one of
+    them is left to the rules for tests.
     """
     tasks, runner = analysis.tasks, analysis.facts.runner
     modules = analysis.facts.symbols.index.modules
@@ -350,17 +359,31 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
         found.append(entry("CV043", modules[runner.site.module].path, runner.site.line, message, fix))
     starting = {name for name, task in tasks.items() if task.starts_loop}
     if starting:
-        found += [*_called_from_loops(analysis, starting), *_made_eager(modules)]
-    return sorted(found)
+        found += _made_eager(modules)
+    there = _started_in_loops(analysis)
+    others = {name: run for name, run in with_runner(analysis).items() if name not in tasks | there}
+    return sorted([*found, *there.values(), *_called_from_loops(analysis, starting, others)])
 
 
-def _called_from_loops(analysis: Analysis, starting: Collection[str]) -> Iterator[Entry]:
-    """Yield an entry for each task of ``starting`` that async code calls, at the first place, with all the others."""
-    facts = analysis.facts
-    running = analysis.in_event_loop | analysis.in_async_code
+def _called_from_loops(analysis: Analysis, tasks: Collection[str], others: Mapping[str, str]) -> Iterator[Entry]:
+    """
+    Yield an entry for each task that async code calls, at the first place, with all the others.
+
+    The ``others`` are functions that start a runner as well, each with what it runs.
+    """
+    facts, starting = analysis.facts, {*tasks, *others}
+    if not starting:
+        return
+    symbols, reach = facts.symbols, analysis.reach
+    in_loop, in_served = analysis.in_event_loop | analysis.in_async_code, served(analysis) if others else ()
     calls: dict[str, list[CallEdge]] = {}
-    for edge in runs_in_place(facts.symbols, facts.graph, facts.references, starting):
-        if edge.callee in starting and edge.caller in running and edge.module not in facts.test_modules:
+    for edge in given_to_anyio(analysis):
+        if edge.callee in starting:
+            calls.setdefault(edge.callee, []).append(edge)
+    for edge in runs_in_place(symbols, facts.graph, facts.references, starting):
+        running = in_served if edge.callee in others else in_loop
+        is_there = edge.caller in running and edge.module not in facts.test_modules
+        if edge.callee in starting and is_there and not reach.is_apart(edge, is_open=edge.callee in tasks):
             calls.setdefault(edge.callee, []).append(edge)
     for name, found in calls.items():
         edges = sorted(found, key=lambda edge: (edge.module, astuple(edge.span)))
@@ -368,8 +391,27 @@ def _called_from_loops(analysis: Analysis, starting: Collection[str]) -> Iterato
         for edge in edges:
             lines.setdefault(edge.caller, {})[str(edge.span.line)] = None
         callers = findings.listed([f"`{caller}` ({_lines(at)})" for caller, at in lines.items()])
-        path, line = facts.symbols.index.modules[edges[0].module].path, edges[0].span.line
-        yield entry("CV042", path, line, CALLED.format(name, callers), SEND)
+        path, line = symbols.index.modules[edges[0].module].path, edges[0].span.line
+        text, fix = (RUN_BY, _with_session(others[name])) if name in others else (CALLED, SEND)
+        yield entry("CV042", path, line, text.format(name, callers), fix)
+
+
+def _started_in_loops(analysis: Analysis) -> dict[str, Entry]:
+    """Return an entry for each function that starts a runner itself where a loop runs, at the first call."""
+    found: dict[str, Entry] = {}
+    facts = analysis.facts
+    there = {name for name, reasons in facts.roots.async_reasons.items() if not SERVED.isdisjoint(reasons)}
+    there |= facts.asynchronous | analysis.to_async
+    for site, run in starts_in(facts.graph.code.calls, analysis):
+        name, module = site.caller, facts.symbols.index.modules[site.module]
+        if name in there and name not in found and module.name not in facts.test_modules:
+            line = facts.symbols.span_of(site.module, site.node).line
+            found[name] = entry("CV042", module.path, line, RUN_THERE.format(name), _with_session(run))
+    return found
+
+
+def _with_session(run: str) -> str:
+    return TAKE_SESSION.format(f"`{run.rpartition('.')[2]}`" if run else "the function that it runs")
 
 
 def _lines(numbers: Collection[str]) -> str:

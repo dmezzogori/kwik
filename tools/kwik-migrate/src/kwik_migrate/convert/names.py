@@ -415,6 +415,8 @@ THREAD_OFFLOADS = frozenset(
     }
 )
 """The functions that run their first argument in a thread."""
+ANYIO_THREADS = THREAD_OFFLOADS - {"asyncio.to_thread"}
+"""Those that do it in a thread of AnyIO, where a runner of kwik refuses to start an event loop."""
 
 PARTIAL = "functools.partial"
 

@@ -1717,6 +1717,107 @@ def test_async_code_that_calls_a_task(tmp_path: Path) -> None:
     assert _converted(tmp_path).entries == [entry]
 
 
+BY_HAND = """
+from app.jobs import runner
+async def load(x):
+    return await crud_users.get(entity_id=x, context=None)
+@queue.task(bind=True)
+def bound(self, x):
+    try:
+        return runner.run(load, x)
+    except KeyError as error:
+        raise self.retry(exc=error)
+def plain(x):
+    log(x)
+    return runner.run(load, int(x))
+def main():
+    log(plain(1))
+    runner.script(load)
+"""
+"""What the entries of tasks lead to, and a function that is no task; a script may call both."""
+SERVES = (
+    "import asyncio, functools, threading\nfrom fastapi import APIRouter, BackgroundTasks, Depends, FastAPI\n"
+    "from app.jobs import runner\nfrom app.tasks import bound, load, plain\napp = FastAPI()\nrouter = APIRouter()\n"
+)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "@router.get('/')\nasync def route():\n    return bound(1)  # CV042\n",
+        "@router.get('/')\nasync def route():\n    return plain(1)  # CV042\n",
+        "@router.get('/')\nasync def route():\n    return bound(1), plain(1)  # CV042 CV042\n",
+        # One that stays sync runs in a thread that works for the loop, where the runner refuses to start as well.
+        "@router.get('/')\ndef route():\n    return plain(1)  # CV042\n",
+        "def helper():\n    return plain(1)  # CV042\n@router.get('/')\ndef route():\n    return helper()\n",
+        "@router.get('/')\ndef route():\n    return max([1], key=lambda x: plain(x))  # CV042\n",
+        (
+            "from starlette.concurrency import run_in_threadpool\n@router.get('/')\nasync def route():\n"
+            "    await run_in_threadpool(bound, 1)  # CV042\n    await run_in_threadpool(plain, 1)  # CV042\n"
+        ),
+        # The function that has the runner is the one that is served.
+        "@router.get('/')\ndef route():\n    return runner.run(load, 1)  # CV042\n",
+        "@router.get('/')\nasync def route():\n    x = runner.run(load, 1)  # CV042\n    return runner.run(load, x)\n",
+        (
+            "@router.get('/1')\ndef route():\n    return runner.run(load, 1)  # CV042\n"
+            "@router.get('/2')\ndef other():\n    return route()\n"
+        ),
+        (
+            "def get():\n    return runner.run(load, 1)  # CV042\n"
+            "@router.get('/')\ndef route(given=Depends(get)):\n    return given\n"
+        ),
+        (
+            "def later():\n    runner.run(load, 1)  # CV042\n"
+            "@router.get('/')\ndef route(tasks: BackgroundTasks):\n    tasks.add_task(later)\n"
+        ),
+        "@app.on_event('startup')\ndef start():\n    runner.run(load, 1)  # CV042\n",
+        # Where no loop runs: a thread, a script, a task, and what only code out of sight calls.
+        (
+            "@router.get('/')\nasync def route():\n    threading.Thread(target=plain, args=(1,)).start()\n"
+            "    await asyncio.get_running_loop().run_in_executor(None, plain, 1)\n"
+            "    await asyncio.to_thread(lambda: (bound(1), plain(1)))\n"
+            "    return await asyncio.to_thread(functools.partial(plain, 1))\n"
+        ),
+        "@router.get('/')\ndef route():\n    return later(lambda: plain(1))\n",
+        "def helper():\n    return plain(1)\nif __name__ == '__main__':\n    helper()\n    runner.run(load, 1)\n",
+        "@router.get('/')\ndef route():\n    bound.delay(1)\n    return threading.Thread(target=lambda: plain(1))\n",
+        "@router.get('/')\nasync def route():\n    return await load(1)\n",
+        "def unused():\n    log = plain(1)\n    return runner.run(load, log)\n",
+    ],
+)
+def test_a_runner_that_starts_where_a_loop_runs(tmp_path: Path, source: str) -> None:
+    """It refuses to, whatever else the function does that has it, and whether or not that is a task."""
+    files = SUPPORT | {"src/app/tasks.py": f"{HEADER}{BY_HAND}", "src/app/api.py": SERVES + source}
+    entries = convert_files(tmp_path, files).entries
+    lines = enumerate((SERVES + source).splitlines(), start=1)
+    expected = [number for number, line in lines for _ in range(line.count("CV042"))]
+    assert [(entry.path.name, entry.line, entry.code) for entry in entries] == [
+        ("api.py", line, "CV042") for line in expected
+    ]
+
+
+def test_messages_on_a_runner_that_starts_where_a_loop_runs(tmp_path: Path) -> None:
+    """Only a task is called one, and only a task can be sent."""
+    source = (
+        "@router.get('/1')\nasync def one():\n    return bound(1), plain(1)\n"
+        "@router.get('/2')\ndef two():\n    return runner.run(load, 1)\n"
+    )
+    files = SUPPORT | {"src/app/tasks.py": f"{HEADER}{BY_HAND}", "src/app/api.py": SERVES + source}
+    direct, task, plain = sorted(convert_files(tmp_path, files).entries, key=lambda entry: entry.message)
+    assert task.message.startswith("`app.tasks.bound` is a task whose runner starts an event loop")
+    assert "send it with `.delay(...)`" in (task.fix or "")
+    place = "in `app.api.one` (line 9)"
+    assert plain.message == (
+        f"`app.tasks.plain` starts an event loop with its runner, and it is called where one runs already, {place}"
+    )
+    assert direct.message == "`app.api.two` starts an event loop with its runner, and it runs where one runs already"
+    assert plain.fix == direct.fix
+    assert plain.fix == (
+        "await there what `load` does, in an `async def` function that takes the session of the caller: the "
+        "`transaction` of a runner works only in what the runner runs"
+    )
+
+
 def test_async_code_that_gives_a_task_away(tmp_path: Path) -> None:
     """It has an entry when it calls the task from a table, or gives it to what calls it; what sends it needs none."""
     api = (
