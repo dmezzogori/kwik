@@ -19,6 +19,7 @@ import gc
 import inspect
 import itertools
 import os
+import re
 import signal
 import sys
 import threading
@@ -68,6 +69,8 @@ CALLBACK_ERROR = "callback failure for the test"
 TASK_ERROR = "background task failure for the test"
 # Part of the message `run` logs when it stops waiting for the clean-up.
 CUT_SHORT = "was cut short"
+# What `run` says to do where it refuses to work: only awaiting the function would fail in its `transaction()`.
+INSTEAD_OF_RUN = r"await the coroutine function.*transaction\(\).*session as a parameter.*task_runner"
 SETTINGS_ERROR = "settings failure for the test"
 # How often a signal that found the loop busy is sent again.
 SIGNAL_INTERVAL = 0.01
@@ -309,7 +312,7 @@ async def test_transaction_outside_run_is_refused() -> None:
 
 
 async def test_run_is_refused_where_a_loop_runs() -> None:
-    """Inside a running loop `run` raises and does not call the coroutine function."""
+    """Inside a running loop `run` raises with what to do instead, and does not call the coroutine function."""
     calls: list[str] = []
 
     async def body() -> None:
@@ -319,7 +322,7 @@ async def test_run_is_refused_where_a_loop_runs() -> None:
         calls.append(name)
         return body()
 
-    with pytest.raises(RuntimeError, match="event loop is running"):
+    with pytest.raises(RuntimeError, match=rf"event loop is running.*{INSTEAD_OF_RUN}"):
         AsyncRunner(refuse_settings).run(call, SECOND)
 
     assert calls == []
@@ -347,7 +350,7 @@ async def test_run_is_refused_in_an_anyio_worker_thread(is_cancelled: bool) -> N
 
     assert calls == []
     assert len(errors) == 1
-    assert "AnyIO worker thread" in errors[0]
+    assert re.search(rf"AnyIO worker thread.*{INSTEAD_OF_RUN}", errors[0])
 
 
 # Contexts, settings and engines.

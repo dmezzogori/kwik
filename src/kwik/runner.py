@@ -46,6 +46,12 @@ CLEANUP_TIMEOUT = 15.0
 # The exceptions that end the process, not only the task.
 _EXITS = (SystemExit, KeyboardInterrupt)
 
+# The second half of the errors that `AsyncRunner.run` raises where it refuses to work.
+_INSTEAD_OF_RUN = (
+    "await the coroutine function instead. If it uses transaction(), which works only in a coroutine started with "
+    "run(), let it take its session as a parameter; a test that awaits it uses the task_runner fixture"
+)
+
 # When set, `AsyncRunner.transaction` makes its sessions with this factory; see `_override_transactions`.
 _transaction_override: contextvars.ContextVar[Callable[[], KwikAsyncSession] | None] = contextvars.ContextVar(
     "kwik_transaction_override",
@@ -80,13 +86,13 @@ def _refuse_where_a_loop_runs() -> None:
     else:
         msg = (
             "AsyncRunner.run starts an event loop, so it cannot be called where an event loop is running: "
-            "await the coroutine function instead"
+            f"{_INSTEAD_OF_RUN}"
         )
         raise RuntimeError(msg)
     if _in_anyio_worker_thread():
         msg = (
             "AsyncRunner.run cannot be called in an AnyIO worker thread, which works for a running event loop: "
-            "make the caller async and await the coroutine function instead"
+            f"make the caller async and {_INSTEAD_OF_RUN}"
         )
         raise RuntimeError(msg)
 
