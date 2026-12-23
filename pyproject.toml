@@ -10,7 +10,6 @@ authors = [
 ]
 keywords = ["fastapi", "sqlalchemy", "asyncio", "postgresql", "rest", "crud", "web framework"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
     "Framework :: AsyncIO",
     "Framework :: FastAPI",
     "Framework :: Pydantic :: 2",

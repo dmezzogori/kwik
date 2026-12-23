@@ -1,7 +1,7 @@
 # Kwik
 
 <div align="center">
-<img src="docs/handbook/docs/img/logo.png" alt="Kwik Logo" width="400">
+<img src="https://raw.githubusercontent.com/dmezzogori/kwik/main/docs/handbook/docs/img/logo.png" alt="Kwik Logo" width="400">
 </div>
 
 > **Production Ready**
