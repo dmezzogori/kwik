@@ -652,6 +652,8 @@ REPLACING_FUNCTIONS = frozenset(
 )
 SIDE_EFFECT = "side_effect"
 """The argument of a mock with the function that it calls."""
+CALLED_BY_MOCKS = frozenset({SIDE_EFFECT, "wraps"})
+"""Those of the arguments of a mock: an ``AsyncMock`` awaits what a coroutine function there gives."""
 ONLY_READ = frozenset(
     {
         *(

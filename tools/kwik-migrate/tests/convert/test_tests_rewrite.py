@@ -1481,6 +1481,9 @@ def fake(): return MagicMock()
         ("monkeypatch.setattr(session, 'scalar', partial(awaited))", None),
         ("monkeypatch.setattr(client, 'get', awaited)", None),
         ("patch.object(session, 'flush', awaited)", None),
+        # The mock becomes an ``AsyncMock``, which awaits what it wraps.
+        ("monkeypatch.setattr('app.crud.crud_books.get', MagicMock(wraps=awaited))", None),
+        ("monkeypatch.setattr('app.crud.crud_books.get', MagicMock(side_effect=awaited))", None),
         # A plain method of it is another matter, and so is an object that nobody knows.
         ("monkeypatch.setattr(session, 'add', awaited)", "CV022"),
         ("monkeypatch.setattr(unknown, 'commit', awaited)", "CV022"),

@@ -81,7 +81,8 @@ class Meeting:
     of the rule that wins, and not the ``left`` one. ``kept`` is code of a module that stays sync, and has the names of
     the other one. ``test`` is code of a module of tests, which has the names of both. The entries of one that
     ``is_lost`` are not there in a second run, when nobody corrected anything: a function is only given away, an engine
-    became async in code that stays sync, or a coroutine that was one before goes out of sight.
+    became async in code that stays sync, a coroutine that was one before goes out of sight, or a fake has the place of
+    what became one.
     """
 
     left: str
@@ -727,6 +728,70 @@ MEETINGS = [
         test=(
             "def test_a(session):\n    event.listen(session, 'after_commit', on)  # CV072\n"
             "def test_b(session):\n    event.listen(session, 'before_flush', on)  # CV054\n"
+        ),
+    ),
+    # -- functions, factories and classes as values, in tests
+    # In a test that is left, its entry stands for the class it asks for, and for the factory that it gives away.
+    *(
+        Meeting(left, "", kept=TOTAL, test=f"{start}def test_a(session, x):  # CV054\n    total(session)\n    {line}\n")
+        for start in ("", "async ")
+        for left, line in (
+            ("CV033", "made(isinstance(session, Session))"),
+            ("CV033", "made(isinstance(x, Session))"),
+            ("CV011", "made(create_session)"),
+            ("CV072", "event.listen(session, 'after_commit', made)"),
+        )
+    ),
+    # The graph knows what calls the function of a fixture: it is no parameter that other code fills.
+    Meeting(
+        "CV011",
+        "",
+        test=(
+            f"{FIXTURE}make():\n    def _make(s):\n        return {KWIK}\n    return _make\n"
+            "def test_a(make, session):\n    make(session)\n"
+        ),
+    ),
+    # A table that the test fills: the call that does not await is named, and not only that there may be one.
+    Meeting(
+        "CV011",
+        f"{LOAD}TABLE = {{}}\ndef call(name):\n    return TABLE[name]()\n",
+        test="def test_a():\n    TABLE['a'] = load  # CV022\n    call('a')\n",
+        is_lost=True,
+    ),
+    # A star import below the others hides what a test uses.
+    Meeting(
+        "CV010",
+        "",
+        test=(
+            f"from vendor import *  # CV011\ndef test_a(session):\n    {KWIK}\n    crud_users.get(1, context=session)\n"
+        ),
+    ),
+    # What a lambda gives in the place of a dependency, and the coroutine that it uses for that.
+    *(
+        Meeting(
+            left,
+            (
+                f"class Desk:\n    def go(self):\n        return {KWIK}\ndef desk():\n    return Desk()\n"
+                "@router.get('/desk')\ndef go(one: Desk = Depends(desk)):\n    return one.go()\n"
+            ),
+            test=(
+                "class Fake:\n    def go(self):\n        return 1\n"
+                f"def fake():\n    {KWIK}\n    return Fake()\n"
+                f"def test_a(app):\n    app.dependency_overrides[desk] = lambda: {given}\n"
+            ),
+            is_lost=left == "CV011",
+        )
+        for left, given in (("CV011", "Fake()  # CV050"), ("CV050", "fake()  # CV030"))
+    ),
+    # The mock in the place of a coroutine awaits what it wraps: only what the test itself lacks is left.
+    Meeting(
+        "CV011",
+        LOAD,
+        kept=TOTAL,
+        test=(
+            "import MODULE as target\nfrom unittest.mock import Mock\n"
+            "def test_a(monkeypatch, session):  # CV054\n    total(session)\n"
+            "    monkeypatch.setattr(target, 'load', Mock(wraps=load))  # CV051\n"
         ),
     ),
     # What code of the application does with a function of a fixture is not followed there, in a task or elsewhere.

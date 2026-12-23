@@ -95,7 +95,7 @@ class References:
         Return the functions of the project or of kwik that a test puts a function in the place of.
 
         That is what ``monkeypatch.setattr(target, "name", function)`` and ``patch.object(target, "name", function)``
-        do, also with the function in ``partial``, or as the ``side_effect`` of a mock.
+        do, also with the function in ``partial``, or as the ``side_effect`` of a mock or what that ``wraps``.
         """
         place = self.place_taken(reference)
         if isinstance(place, libcst.SimpleString):
@@ -106,8 +106,8 @@ class References:
         """Return what a test puts a function in the place of, as ``session.commit`` or as a path in quotes."""
         call, scope = reference.receiver, self._scope(reference)
         if call is not None and not self._is_replacing(call, scope):  # it may be a mock with the function
-            is_effect = _keyword(call, reference.node) == names.SIDE_EFFECT
-            call = self._graph.code.receivers.get(call) if is_effect else None
+            is_called = _keyword(call, reference.node) in names.CALLED_BY_MOCKS
+            call = self._graph.code.receivers.get(call) if is_called else None
         if call is None or not self._is_replacing(call, scope):
             return None
         target, name = argument(call, 0, "target"), argument(call, 1, "name", "attribute")
