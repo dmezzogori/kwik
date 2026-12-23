@@ -58,6 +58,11 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    uvx kwik-migrate prepare query src --diff-out query.diff > query.txt
    ```
 
+   `LZ001` names a relationship without a fix, since the loading that suits it depends on the code that reads it;
+   `lazy="selectin"` is the usual one. It sends another query for the relationship after a statement that loads such
+   objects, also where nothing reads it. A test that counts queries can fail for that reason alone: give it the new
+   number.
+
 2. **Look at the conversion without making it,** and repeat this while the 1.x code can still take a correction.
 
    ```bash
@@ -160,7 +165,8 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    coroutine already, and nothing in sight awaits it". It leads from each function that you corrected to those that call
    it. Where the tool cannot tell whether somebody did what the first report asked for, as in a lambda, or for a function
    that code out of sight gets, the entry is a `review` now (`CV010`, `CV011`). So go through this report as in step 4,
-   with its `review` entries, commit, and convert again, until each entry that is left is right as it is.
+   with its `review` entries, commit, and convert again, until each entry that is left is right as it is. The conversion
+   is not finished then: the tests of step 6 find what no report names.
 
    It does not say again
 
@@ -187,7 +193,9 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    that it converted. When the library awaits it, there is nothing to do; with the function in `async_roots`, the entry
    is gone.
 
-6. **Run the tests.** With the testing plugin of kwik 2.0 a coroutine that nobody awaits fails the test. When a test
+6. **Run the tests.** With the testing plugin of kwik 2.0 a coroutine that nobody awaits fails the test. It can be a
+   later test than the one that lost it: look for what calls the function that the warning names, as `load` in
+   `coroutine 'load' was never awaited`, and not for a fault in the test that failed. When a test
    fails, look for its `review` entries first, then at the others of the first report, and start the application, its
    tasks and its scripts once.
 
@@ -273,6 +281,10 @@ error says why. Move the hooks first, or pass `--allow-query-hooks` to write any
 that reach kwik or a session `async def`, awaits their calls, and changes sessions, fixtures, tests and Celery tasks to
 match. It rewrites only what it can prove right; the rest is in the report. **It writes the files in place** unless
 `--dry-run` is given, so commit first. What to do before and after it is [above](#a-conversion-step-by-step).
+
+A dependency or a route that gets the session of the request, or a context, becomes `async def` also when it only hands
+it on, since kwik 2.0 names each plain one in a warning when the application starts. When other code of the project uses
+such a function too, or a decorator that the tool does not know changes it, it stays as it is, and has a `CV021`.
 
 A project of 200 files takes about a minute, more on a busy machine, and nothing is printed before the end.
 
