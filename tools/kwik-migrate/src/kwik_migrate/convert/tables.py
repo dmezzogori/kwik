@@ -1134,7 +1134,7 @@ def _fields_of(kind: type[libcst.CSTNode]) -> tuple[str, ...]:
     return tuple(field.name for field in fields(kind) if not field.name.startswith(others))
 
 
-def _parts(node: libcst.CSTNode) -> Iterator[libcst.CSTNode]:
+def code_in(node: libcst.CSTNode) -> Iterator[libcst.CSTNode]:
     """Yield the code that is directly in some other: like ``node.children``, which copies each node for it."""
     for name in _fields_of(type(node)):
         value = getattr(node, name)
@@ -1157,7 +1157,7 @@ def names_in(node: libcst.CSTNode) -> Iterator[libcst.Name]:
     """Yield the names in some code, without those of attributes and keywords."""
     if isinstance(node, libcst.Name):
         yield node
-    for part in _parts(node):
+    for part in code_in(node):
         if part is not getattr(node, "attr", None) and part is not getattr(node, "keyword", None):
             yield from names_in(part)
 
@@ -1166,7 +1166,7 @@ def _calls_in(node: libcst.CSTNode) -> Iterator[libcst.Call]:
     """Yield the calls in some code, those around others first."""
     if isinstance(node, libcst.Call):
         yield node
-    for part in _parts(node):
+    for part in code_in(node):
         yield from _calls_in(part)
 
 
@@ -1289,7 +1289,7 @@ class _Uses:
                 self._visit_all(node, scope, is_known=True)
             case libcst.If(test=test) | libcst.While(test=test) | libcst.IfExp(test=test) | libcst.CompIf(test=test):
                 self._visit(test, scope, is_known=True)
-                for part in _parts(node):
+                for part in code_in(node):
                     if part is not test:
                         self._visit(part, scope, is_known=is_known)
             case libcst.BooleanOperation() | libcst.NamedExpr() | libcst.StarredElement():
@@ -1306,7 +1306,7 @@ class _Uses:
                 self._visit_all(node, scope, is_known=is_known)
 
     def _visit_all(self, node: libcst.CSTNode, scope: Scope, *, is_known: bool = False) -> None:
-        for part in _parts(node):
+        for part in code_in(node):
             self._visit(part, scope, is_known=is_known)
 
     def _visit_definition(self, node: libcst.FunctionDef | libcst.ClassDef, scope: Scope) -> None:

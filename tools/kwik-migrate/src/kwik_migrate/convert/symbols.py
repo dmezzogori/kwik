@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from kwik_migrate.convert.calls import CallGraph
+    from kwik_migrate.convert.held import Body
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.models import Models
     from kwik_migrate.convert.scopes import Binding, ModuleScopes, RawClass, RawFunction, Scope
@@ -137,6 +138,8 @@ class SymbolIndex(Inference):
         """What other modules take from each one, once ``mentions.names_taken`` has found it."""
         self.models: Models | None = None
         """The mapped classes, once ``models.models_of`` has read them."""
+        self.bodies: dict[RawFunction, Body] = {}
+        """What is around the code of functions, once ``held.Held`` has read it."""
 
         self._fill(collected)
 

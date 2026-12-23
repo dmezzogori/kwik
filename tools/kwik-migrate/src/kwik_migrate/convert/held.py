@@ -39,8 +39,9 @@ from kwik_migrate.convert.callables import CallableReader, Passing
 from kwik_migrate.convert.inference import FIRST_ITEM, is_none
 from kwik_migrate.convert.references import is_stub
 from kwik_migrate.convert.resolve import Resolved, is_transparent, method_of, resolve_call
-from kwik_migrate.convert.scopes import ADDING, Assigned, Derived
+from kwik_migrate.convert.scopes import ADDING, LOCALS, Assigned, Derived
 from kwik_migrate.convert.solver import Solver
+from kwik_migrate.convert.tables import code_in
 from kwik_migrate.convert.wrappers import is_runner, run_by
 
 if TYPE_CHECKING:
@@ -135,49 +136,36 @@ class _Place:
     entered.
     """
 
-    body: _Body
+    body: Body
     scope: Scope
     is_manager: bool = False
 
 
-class _Body(libcst.CSTVisitor):
+class Body:
     """What is around each part of the code of a function, and where that reads variables, by their name."""
 
     def __init__(self, function: RawFunction, scopes: Mapping[libcst.CSTNode, Scope]) -> None:
-        super().__init__()
+        """Read the code of ``function``; ``scopes`` has those of the functions in it."""
         self.around: dict[libcst.CSTNode, libcst.CSTNode] = {}
         self.names: dict[str, list[tuple[libcst.Name, Scope]]] = {}
         """Each name with the scope of the code around it; also where it is bound."""
-        self._scopes = scopes
-        self._open: list[libcst.CSTNode] = [function.node]
-        self._in = [function.scope]
-        function.node.body.visit(self)
+        pending: list[tuple[libcst.CSTNode, libcst.CSTNode, Scope]] = [
+            (function.node.body, function.node, function.scope)
+        ]
+        while pending:
+            node, outer, scope = pending.pop()
+            self.around[node] = outer
+            if isinstance(node, libcst.Name):
+                self._note_name(node, outer, scope)
+            elif isinstance(node, libcst.FunctionDef):
+                scope = scopes[node]
+            pending += [(part, node, scope) for part in code_in(node)]
 
-    def on_visit(self, node: libcst.CSTNode) -> bool:
-        self.around[node] = self._open[-1]
-        self._open.append(node)
-        if isinstance(node, libcst.Name):
-            self._note_name(node)
-        elif isinstance(node, libcst.FunctionDef):
-            self._in.append(self._scopes[node])
-        return True
-
-    def on_leave(self, original_node: libcst.CSTNode) -> None:
-        self._open.pop()
-        if isinstance(original_node, libcst.FunctionDef):
-            self._in.pop()
-
-    def on_visit_attribute(self, node: libcst.CSTNode, attribute: str) -> None:
-        """Do nothing, and so spare the search for a method of each attribute: all functions are read."""
-
-    def on_leave_attribute(self, original_node: libcst.CSTNode, attribute: str) -> None:
-        """Do nothing either."""
-
-    def _note_name(self, node: libcst.Name) -> None:
-        match self.around[node]:
+    def _note_name(self, node: libcst.Name, outer: libcst.CSTNode, scope: Scope) -> None:
+        match outer:
             case libcst.Attribute(attr=other) | libcst.Arg(keyword=other) | libcst.Param(name=other) if other is node:
                 return
-        self.names.setdefault(node.value, []).append((node, self._in[-1]))
+        self.names.setdefault(node.value, []).append((node, scope))
 
 
 class Held:
@@ -191,7 +179,7 @@ class Held:
         self._callers = graph.callers
         self._reader = CallableReader(symbols, graph.code)
         self._scopes = {raw.node: raw.scope for raw in symbols.raw_functions.values()}
-        self._bodies: dict[RawFunction, _Body] = {}
+        self._bodies = symbols.bodies
         self._classes_read: dict[str, dict[str | None, list[Site[libcst.Attribute]]]] = {}
         self._ordered: dict[frozenset[Fate], frozenset[Fate]] = {}
         self._callees: dict[libcst.CSTNode, list[str]] = {}
@@ -219,12 +207,34 @@ class Held:
                 runs[site.node] = runner
                 self.runners.update(dict.fromkeys(coroutines_in(arg.value, is_many=is_many), runner))
         known = self._code.awaited | self.runners.keys()
-        for site in calls if known else ():  # without any of these, nothing is run later either
-            fates = self.fates(site) if site.node not in known and site.scope in self._symbols.raw_functions else ()
+        going_on = self._going_on() if known else ()  # without any of these, nothing is run later either
+        for site in calls:
+            is_asked = site.node in going_on and site.node not in known and site.scope in self._symbols.raw_functions
+            fates = self.fates(site) if is_asked else ()
             found = [fate for fate in fates if fate.kind == "run"]
             is_certain = any(not fate.path for fate in found) and all(fate.kind != "needed" for fate in fates)
             if found and (is_certain or len(found) == len(fates)):
                 self.runners[site.node] = runs.get(min(map(self._place_of, found), key=itemgetter(0))[1], awaited)
+
+    def _going_on(self) -> set[libcst.CSTNode]:
+        """
+        Return the calls whose value goes into a call, a container or a variable: something may run it later.
+
+        That of others is dropped, returned or used where it is. When only variables have it, a function around the
+        call awaits one of them, or has it go on in the same way.
+        """
+        passed = [(_outermost(site.scope), site.node, variables) for site, variables in self._code.passed]
+        used = {
+            (_outermost(site.scope), site.node.value)
+            for site in self._code.started
+            if isinstance(site.node, libcst.Name)
+        }
+        used |= {(function, node.value) for function, node, _ in passed if isinstance(node, libcst.Name)}
+        return {
+            node
+            for function, node, variables in passed
+            if variables is None or not used.isdisjoint((function, name) for name in variables)
+        }
 
     def _place_of(self, fate: Fate) -> tuple[tuple[object, ...], libcst.CSTNode]:
         """Return where the code of a fate is, by which several have an order, with that code."""
@@ -427,12 +437,12 @@ class Held:
         found = self._around(around if is_async else node, _Place(body, passing.scope, is_manager), back.path)
         return self._with_callers(found, is_manager=is_manager)
 
-    def _body_of(self, scope: Scope) -> _Body:
+    def _body_of(self, scope: Scope) -> Body:
         return self._body(self._symbols.raw_functions[scope])
 
-    def _body(self, function: RawFunction) -> _Body:
+    def _body(self, function: RawFunction) -> Body:
         if function not in self._bodies:
-            self._bodies[function] = _Body(function, self._scopes)
+            self._bodies[function] = Body(function, self._scopes)
         return self._bodies[function]
 
     def _of_variable(self, name: str, scope: Scope, path: Path, *, is_manager: bool = False) -> frozenset[Fate]:
@@ -898,6 +908,11 @@ class Held:
         if any(fate.scope is not function.scope or info.is_async for fate in back):
             return found - back | lost
         return found.difference(back).union(*(self._around(outer, at, (*step, *fate.path)) for fate in back))
+
+
+def _outermost(scope: Scope) -> str:
+    """Return the name of a scope, or that of the function around all others that it is in."""
+    return scope.name.partition(f".{LOCALS}")[0]
 
 
 def _value_of(binding: Binding) -> tuple[libcst.BaseExpression | None, Scope | None]:

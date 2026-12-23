@@ -15,7 +15,7 @@ from kwik_migrate.convert.scopes import bound_names, parameters_of
 from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Iterator, Mapping, Sequence
 
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.symbols import SymbolIndex
@@ -82,6 +82,12 @@ class Code:
     """For each of these names in a list, tuple, set or dictionary, however deep, the outermost one."""
     receivers: dict[libcst.BaseExpression, libcst.Call] = field(default_factory=dict)
     """For each call, tuple and list that is an argument of a call, that call."""
+    passed: list[tuple[Site[libcst.BaseExpression], frozenset[str] | None]] = field(default_factory=list)
+    """
+    The names and calls whose value goes on: into a call, a container or a variable.
+
+    Each comes with the variables that get it, or None when something else does.
+    """
     bound: set[libcst.CSTNode] = field(default_factory=set)
     """The names in a lambda or comprehension that it binds itself, whatever the scope around it binds them to."""
     loops: dict[libcst.Name, libcst.BaseExpression] = field(default_factory=dict)
@@ -251,6 +257,7 @@ class _Collector(libcst.CSTVisitor):
         self._refer(node.value)
         if node.value is not None:
             self._store(node.target, node.value)
+            self._pass(node.value, [node.target])
 
     def visit_Subscript(self, node: libcst.Subscript) -> None:
         arguments = [item.slice.value for item in node.slice if isinstance(item.slice, libcst.Index)]
@@ -269,6 +276,7 @@ class _Collector(libcst.CSTVisitor):
         for arg in node.args:
             if not arg.star:
                 self._refer(arg.value, "argument", node)
+                self._pass(arg.value)
 
     def visit_Attribute(self, node: libcst.Attribute) -> None:
         if node not in self.called and self.anchor is None:
@@ -308,10 +316,22 @@ class _Collector(libcst.CSTVisitor):
         self._refer(node.value)
         for target in node.targets:
             self._store(target.target, node.value)
+        self._pass(node.value, [target.target for target in node.targets])
 
     def _store(self, target: libcst.BaseExpression, value: libcst.BaseExpression) -> None:
         if isinstance(target, libcst.Subscript | libcst.Attribute):
             self.code.stored.append((target, self._site(value)))
+
+    def visit_NamedExpr(self, node: libcst.NamedExpr) -> None:
+        self._pass(node.value)
+
+    def _pass(self, node: libcst.BaseExpression, targets: Sequence[libcst.BaseExpression] = ()) -> None:
+        """Note the names and calls that may give the value of an expression, and the variables that get it."""
+        names = [target.value for target in targets if isinstance(target, libcst.Name)]
+        variables = frozenset(names) if names and len(names) == len(targets) else None
+        for part in parts_of(node):
+            if isinstance(part, libcst.Name | libcst.Call):
+                self.code.passed.append((self._site(part), variables))
 
     def visit_AugAssign(self, node: libcst.AugAssign) -> None:
         if isinstance(node.operator, libcst.BitOrAssign):
@@ -355,9 +375,11 @@ class _Collector(libcst.CSTVisitor):
 
     def visit_Element(self, node: libcst.Element) -> None:
         self._refer(node.value, "item")
+        self._pass(node.value)
 
     def visit_DictElement(self, node: libcst.DictElement) -> None:
         self._refer(node.value, "item")
+        self._pass(node.value)
 
     def visit_Return(self, node: libcst.Return) -> None:
         self._refer(node.value)
@@ -434,6 +456,7 @@ class _Collector(libcst.CSTVisitor):
         self.loops = kept | {name: source for name, source in names.items() if source is not None}
         for value in values:
             self._refer(value)
+            self._pass(value)
         for part in (*values, *others):
             part.visit(self)
         self.within, self.bound, self.loops = outer

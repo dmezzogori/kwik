@@ -2,7 +2,10 @@
 
 from pathlib import Path
 
+import libcst
 import pytest
+from kwik_migrate.convert.held import Fate, Held
+from kwik_migrate.convert.sites import Site
 
 from .snippets import Project, convert_files
 
@@ -749,3 +752,44 @@ def test_a_connection_that_code_of_both_sides_gets(tmp_path: Path) -> None:
     assert [(entry.code, entry.message.split("`")[1]) for entry in project.entries if entry.severity == "edit"] == [
         ("CV022", "app.m.script")
     ]
+
+
+FOLLOWED = """
+def f(data):
+    made(1)
+    made(2).x
+    a = made(3)
+    print(a.x, a[0])
+    b: str = made(4)
+    for c in made(5):
+        c += made(6)
+    return made(7) if made(8) else a
+
+async def g(data):
+    a = b = made(11)
+    print(b)
+    d: str = made(12) or None
+    await d
+    data.x = made(13)
+    e, h = made(14)
+    if i := made(15):
+        asyncio.create_task(i)
+    data.append((made(16), {1: made(17)}))
+    j = made(18)
+    async def inner():
+        await j
+    return [made(19) for _ in data], inner
+"""
+
+
+def test_what_is_followed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """What becomes of a value is asked where code keeps it or gives it away: each question reads whole functions."""
+    asked, fates = set(), Held.fates
+
+    def ask(held: Held, site: Site, **options: bool) -> frozenset[Fate]:
+        asked.update(int(arg.value.value) for arg in site.node.args if isinstance(arg.value, libcst.Integer))
+        return fates(held, site, **options)
+
+    monkeypatch.setattr(Held, "fates", ask)
+    convert_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": f"{HEADER}{FOLLOWED}"})
+    assert asked == {*range(11, 20)}
