@@ -1066,6 +1066,46 @@ def test_code_that_may_be_right(tmp_path: Path, source: str) -> None:
     assert (result.sources, entries) == ({}, announced(files, 2))
 
 
+KINDS = (
+    "class Kind:\n    def __init__(self, build):\n        self.build = build\n"
+    f"{LOAD}KIND = Kind(load)  # CV022e CV022e\n{ROUTE}return KIND.build(1)\n"
+)
+"""An object that keeps a function under the name of the method below."""
+BUILDERS = (
+    f"{KINDS}class Builder:\n    def build(self, session: Session):\n        return session.scalar(1)\n"
+    "class Seeded(Builder):\n    def build(self, session: Session):\n        {}\n"
+    "@router.get('/seeded')\ndef seeded(session: Session):\n    return Seeded().build(session)\n"
+)
+ABOVE = [
+    "return super().build(session)",
+    "return super(Seeded, self).build(session) + 1",
+    "return getattr(super(), 'build')(session)",
+    "above = super()\n        return above.build(session)  # CV022e CV010r",
+    "return (lambda: super(Seeded, self).build(session))()  # CV030e CV010r",
+]
+
+
+@pytest.mark.parametrize("body", ABOVE)
+def test_the_method_above_where_an_object_keeps_a_function_of_that_name(tmp_path: Path, body: str) -> None:
+    """What the attributes of an unknown object may be is asked once for each call."""
+    files = {"src/app/m.py": HEADER + BUILDERS.format(body)}
+    write_files(tmp_path, {"pyproject.toml": ""} | files)
+    assert run(tmp_path)[1] == announced(files, 1)
+    result, entries = run(tmp_path)
+    assert (result.sources, entries) == ({}, announced(files, 2))
+
+
+def test_a_coroutine_of_the_method_above_that_nothing_awaits(tmp_path: Path) -> None:
+    """A statement drops it, and the object that keeps a function of that name does not speak for it."""
+    files = {"src/app/m.py": HEADER + BUILDERS.format("return super().build(session)")}
+    write_files(tmp_path, {"pyproject.toml": ""} | files)
+    source = run(tmp_path)[0].sources[(tmp_path / "src/app/m.py").resolve()]
+    source = source.replace("return await super().build(session)", "super().build(session)  # - CV010e")
+    write_files(tmp_path, files := {"src/app/m.py": source})
+    result, entries = run(tmp_path)
+    assert (result.sources, entries) == ({}, announced(files, 2))
+
+
 @pytest.mark.parametrize("code", ["dispose()", "connect()", "raw_connection()"])
 def test_what_code_that_stays_sync_gives_back_of_an_async_engine(tmp_path: Path, code: str) -> None:
     """It needs an engine of its own, whatever its callers do with the coroutine."""

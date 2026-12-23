@@ -212,6 +212,8 @@ LAST = (
     "t += lent(Lent({s}))",
     "t += Stored({s}).run() + Silent({s}).run()",
 )
+ABOVE = ("t += Seeded({s}).run()", "t += Seeded({s}).run() + Chosen(counting).run(1)")
+"""What calls the method above its own, where an object may keep a function under the name of that."""
 LAST_IN_ASYNC = (
     "t += await asyncio.to_thread(add, {s}, 2, 3)",
     "t += await asyncio.to_thread(add, {s}, more=2, count=3)",
@@ -481,6 +483,17 @@ class Stored:
 class Silent(Hushed, Stored):
     pass
 
+class Seeded(Base):
+    def run(self):
+        return super().run() + super(Seeded, self).run()
+
+class Chosen:
+    def __init__(self, run):
+        self.run = run
+
+def counting(n):
+    return n
+
 TABLE = [{f}]
 """
 KEPT_VALUES = """
@@ -722,7 +735,7 @@ NAMES += (
     "delegated",
 )
 NAMES += ("audit", "measure", "register", "both", "hidden", "raw_session", "get_db", "loose", "chain", "Loose")
-NAMES += ("clocked", "Db", "Old", "add", "Lent", "lent", "Stored", "Silent")
+NAMES += ("clocked", "Db", "Old", "add", "Lent", "lent", "Stored", "Silent", "Seeded", "Chosen", "counting")
 NAMES += ("copied", "Dual", "Record", "several", "pair", "held", "given", "saving", "counted", "named")
 NAMES += ("nested", "linked", "Unit")
 NAMES += ("Box", "atick", "echo", "schedule", "begun", "handed")
@@ -895,6 +908,8 @@ def random_project(seed: int, *, with_values: bool = False) -> dict[str, str]:
     files = {name: _extended(source, rng) for name, source in files.items()}
     rng = random.Random(f"circles of {seed}")
     files = {name: _extended(source, rng, CIRCLES, CIRCLES) for name, source in files.items()}
+    rng = random.Random(f"methods above in {seed}")
+    files = {name: _extended(source, rng, ABOVE, ABOVE) for name, source in files.items()}
     files["pyproject.toml"] = '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n'
     if with_values:
         rng = random.Random(f"values of {seed}")

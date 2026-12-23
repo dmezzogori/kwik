@@ -1668,15 +1668,17 @@ class _Outcome:
             self._record_given(edge, site, passed, holder)
         return is_given
 
-    def _drops(self, code: Site[libcst.Call]) -> bool:
+    def _drops(self, code: Site[libcst.Call], asked: frozenset[libcst.Call] = frozenset()) -> bool:
         """
         Tell whether nothing runs a coroutine that a call gives: a statement of its own, or one in a property.
 
-        Of a call that ``partial`` makes later, the calls of what it gives tell.
+        Of a call that ``partial`` makes later, the calls of what it gives tell. An attribute of an object that is not
+        known, as ``super().build``, may be any function that an object keeps under that name: then the call itself is
+        one of these, and those that are ``asked`` already tell nothing more.
         """
-        facts = self.facts
-        if later := facts.references.tables.calls_of(code.node.func):
-            return all(map(self._drops, later))
+        facts, asked = self.facts, asked | {code.node}
+        if later := [one for one in facts.references.tables.calls_of(code.node.func) if one.node not in asked]:
+            return all(self._drops(one, asked) for one in later)
         cannot_await = code.caller in facts.sync_only and code.node not in facts.uses.run_by
         return code.node in facts.graph.code.statements or cannot_await
 
