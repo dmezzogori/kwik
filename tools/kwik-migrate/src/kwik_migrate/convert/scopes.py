@@ -181,6 +181,8 @@ class RawFunction:
     returned: list[libcst.BaseExpression] = field(default_factory=list)
     """The values of its ``return`` statements."""
     yielded: list[libcst.BaseExpression] = field(default_factory=list)
+    delegated: set[libcst.BaseExpression] = field(default_factory=set)
+    """Those of the yielded values that ``yield from`` reads, which give what the function yields."""
     calls: list[libcst.Call] = field(default_factory=list)
     """All calls in its own code."""
     constructor_calls: list[libcst.Call] = field(default_factory=list)
@@ -349,6 +351,8 @@ class _Collector(libcst.CSTVisitor):
             value = node.value.item if isinstance(node.value, libcst.From) else node.value
             if value is not None:
                 self.function.yielded.append(value)
+            if isinstance(node.value, libcst.From):
+                self.function.delegated.add(node.value.item)
 
     def visit_Call(self, node: libcst.Call) -> None:
         if self.function is not None:

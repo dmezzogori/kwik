@@ -1943,7 +1943,8 @@ class Inference:
         """Return the class of the value of a fixture, None when it is not known."""
         if fixture is None or fixture.function is None:
             return None if fixture is None or fixture.kwik is None else self.fixture_type(fixture.kwik)
-        return self._given_type(fixture.function)
+        is_manager = not YIELDED_TYPES.keys().isdisjoint(self._decorated(fixture.function))
+        return None if is_manager else self._given_type(fixture.function)
 
     def _kwik_fixture(self, function: RawFunction, name: str) -> str | None:
         """Return the fixture of kwik that a parameter is named like, or gets under the name that an import gives it."""

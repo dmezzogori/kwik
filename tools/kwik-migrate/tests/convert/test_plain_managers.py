@@ -60,6 +60,7 @@ def in_class(*lines: str, entered: str = "self.held", imports: str = "") -> str:
 INIT = ("def __init__(self, session: Session):", "    self.session = session")
 MAKE = "def make(session: Session):\n    return HELD\n"
 PAIR = "def make(session: Session):\n    return HELD, 1\n"
+DELEGATED = f"{MAKE.replace('return', 'yield')}def both(session: Session):\n    yield from make(session)\n"
 WAYS = {
     "itself": in_function(*with_("HELD")),
     "a variable": in_function("held = HELD", *with_("held")),
@@ -123,6 +124,8 @@ WAYS = {
     ),
     "a generator": in_function("for held in make(session):", *with_("held", 1), before=MAKE.replace("return", "yield")),
     "next of a generator": in_function(*with_("next(make(session))"), before=MAKE.replace("return", "yield")),
+    "yield from": in_function("for held in both(session):", *with_("held", 1), before=DELEGATED),
+    "next of yield from": in_function(*with_("next(both(session))"), before=DELEGATED),
     "another context manager": in_function(
         "with outer(session) as held:",
         *with_("held", 1),
@@ -272,6 +275,12 @@ SESSIONS = {
     "a loop": in_function("for held in [session]:", *with_("held", 1)),
     "next of a generator": in_function(*with_("next(make(session))"), before=MAKE.replace("return", "yield")),
     "a generator": in_function("for held in make(session):", *with_("held", 1), before=MAKE.replace("return", "yield")),
+    "yield from": in_function("for held in both(session):", *with_("held", 1), before=DELEGATED),
+    "next of yield from": in_function(*with_("next(both(session))"), before=DELEGATED),
+    "yield from a generator that does the same": in_function(
+        *with_("next(all_of(session))"),
+        before=f"{DELEGATED}def all_of(session: Session):\n    yield from both(session)\n",
+    ),
     "what a context manager gives": in_function("with lent(session) as held:", *with_("held", 1)),
     "what one in a variable gives": in_function("first = lent(session)", "with first as held:", *with_("held", 1)),
     "what nullcontext gives": in_function("with nullcontext(session) as held:", *with_("held", 1)),
@@ -381,4 +390,82 @@ def test_a_context_manager_that_a_test_takes_out(tmp_path: Path, test: str) -> N
     found = convert_test(tmp_path, test, pair + several)
     assert entered(found.files["tests/test_m.py"]) == entered(test)
     assert "assert await s.scalar(1)\n" in found.files["tests/test_m.py"]
+    assert found.codes == []
+
+
+FACTORY = "from kwik.database import create_session_factory\n"
+MADE = f"{FACTORY}def made(engine):\n    yield create_session_factory(engine)\n"
+DELEGATING = {
+    "a session": (
+        f"def one(session):\n    yield session\n{FIXTURE}def own(session):\n    yield from one(session)\n",
+        "def test_a(own):\n    with own as s:\n        assert s.scalar(1)\n",
+    ),
+    "a factory": (
+        f"{MADE}{FIXTURE}def factory(engine):\n    yield from made(engine)\n",
+        "def test_a(factory):\n    with factory() as s:\n        assert s.scalar(1)\n",
+    ),
+    "a table of factories": (
+        (
+            f"{MADE.replace('yield create_session_factory(engine)', 'yield {1: create_session_factory(engine)}')}"
+            f"{FIXTURE}def factories(engine):\n    yield from made(engine)\n"
+        ),
+        "def test_a(factories):\n    with factories[1]() as s:\n        assert s.scalar(1)\n",
+    ),
+    "a factory of a context manager": (
+        "",
+        (
+            f"{MADE}@contextmanager\ndef opened(engine):\n    yield from made(engine)\n"
+            "def test_a(engine):\n    with opened(engine) as factory:\n"
+            "        with factory() as s:\n            assert s.scalar(1)\n"
+        ),
+    ),
+}
+"""What ``yield from`` gives a fixture or a context manager: the code of the conftest, and the test."""
+
+
+@pytest.mark.parametrize("way", DELEGATING)
+def test_a_session_that_another_generator_yields(tmp_path: Path, way: str) -> None:
+    """``yield from`` gives what the other generator yields, and not that generator."""
+    conftest, test = DELEGATING[way]
+    found = convert_test(tmp_path, test, conftest)
+    *others, last = entered(test)
+    assert entered(found.files["tests/test_m.py"]) == [*others, f"async {last}"]
+    assert "assert await s.scalar(1)\n" in found.files["tests/test_m.py"]
+    assert found.codes == []
+
+
+@pytest.mark.parametrize("decorator", ["@contextmanager", "@contextlib.contextmanager"])
+@pytest.mark.parametrize("given", ["held", "first"])
+def test_a_fixture_that_is_a_context_manager(tmp_path: Path, decorator: str, given: str) -> None:
+    """The fixture gives the context manager, not what that yields, also through another fixture."""
+    fixture = f"{FIXTURE}{decorator}\ndef {given}(session):\n    yield session\n"
+    fixture += f"{FIXTURE}def held(first):\n    return first\n" if given == "first" else ""
+    test = "def test_a(held):\n    with held as s:\n        assert s.scalar(1)\n"
+    found = convert_test(tmp_path, test, fixture)
+    assert entered(found.files["tests/test_m.py"]) == entered(test)
+    assert "assert await s.scalar(1)\n" in found.files["tests/test_m.py"]
+    assert found.codes == []
+
+
+def test_a_fixture_that_is_an_async_context_manager(tmp_path: Path) -> None:
+    """Only ``async with`` enters it, as one that a test is written with already."""
+    fixture = f"{FIXTURE}@contextlib.asynccontextmanager\nasync def held(session):\n    yield session\n"
+    test = "def test_a(held):\n    with held as s:\n        assert s.scalar(1)\n"
+    done = "async def test_b(held):\n    async with held as s:\n        assert await s.scalar(1)\n"
+    found = convert_test(tmp_path, f"{test}{done}", fixture)
+    assert entered(found.files["tests/test_m.py"]) == ["async with held as s:"] * 2
+    assert found.codes == []
+
+
+@pytest.mark.parametrize("returns", ["", " -> Iterator[Session]"])
+def test_what_a_context_manager_of_a_fixture_gives(tmp_path: Path, returns: str) -> None:
+    """A session that it gives is entered with ``async with``, and what enters the context manager stays."""
+    fixture = (
+        f"from collections.abc import Iterator\n{FIXTURE}@contextmanager\ndef first(session){returns}:\n"
+        f"    yield session\n{FIXTURE}def given(first):\n    with first as s:\n        yield s\n"
+    )
+    test = "def test_a(first, given):\n    with first as own:\n        with own as s:\n            assert s.scalar(1)\n"
+    found = convert_test(tmp_path, test, fixture)
+    assert entered(found.files["tests/test_m.py"]) == ["with first as own:", "async with own as s:"]
+    assert entered(found.files["tests/conftest.py"]) == ["with first as s:"]
     assert found.codes == []

@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.inference import FixtureAt
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.symbols import Span, SymbolIndex
+    from kwik_migrate.convert.values import WithKind
 
     Given = tuple[tuple[str, Value], ...]
     """What a call passes to the function whose body is read, by parameter: empty when no call is in sight."""
@@ -128,6 +129,8 @@ KEEP_RESULTS = frozenset().union(
     (names.CONTEXT_MANAGER, ASYNC_MANAGER),
 )
 """The decorators under which a call gives what the function does, or a context manager made of the generator."""
+MANAGERS: dict[str, WithKind] = {names.CONTEXT_MANAGER: "sync", ASYNC_MANAGER: "async"}
+"""The kind of ``with`` that enters what each of these decorators makes of a generator."""
 
 
 @dataclass(frozen=True)
@@ -705,7 +708,11 @@ class Origins:
             return self._given_by_kwik(fixture.kwik)
         if fixture is None or fixture.function is None:
             return UNPROVEN if name in names.SYNC_FIXTURES else PLAIN  # it may be that of kwik
-        return self._result(fixture.function, ())
+        found = self._result(fixture.function, ())
+        # pytest reads a generator, and gives the context manager that a decorator below its own makes of one.
+        decorators = self._symbols.function_of[fixture.function.scope].decorators
+        made = next((MANAGERS[one] for one in decorators if one in MANAGERS), None)
+        return found if made is None else found.inside(made)
 
     def _given_by_kwik(self, fixture: str) -> Value:
         """Return the value of a fixture of kwik, by its name in the API table."""
@@ -800,8 +807,12 @@ class Origins:
         passed = tuple((name, set_aside(value, (name,), kept)) for name, value in given)
         if not self._is_read_for(function, passed):
             return UNPROVEN
-        key = ("result", function, passed)
-        return put_back(self._solve(key, lambda: unite(self._values(values, function.scope, passed))), kept)
+
+        def read() -> Value:
+            found = zip(values, self._values(values, function.scope, passed), strict=True)
+            return unite(value.taken_out() if node in function.delegated else value for node, value in found)
+
+        return put_back(self._solve(("result", function, passed), read), kept)
 
     def _ran(self, function: RawFunction, given: Given) -> Value:
         """
