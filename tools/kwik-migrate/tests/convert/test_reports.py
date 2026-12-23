@@ -732,6 +732,33 @@ MEETINGS = [
     # What the listener of a commit does with the client comes after the listener.
     Meeting("CV061", "", test=f"{CLIENT}event.listen(session, 'after_commit', client.close)  # CV072\n"),
     Meeting("CV061", "", test=f"{CLIENT}event.listen(session, 'after_commit', lambda _: client.close())  # CV072\n"),
+    Meeting(
+        "CV061",
+        "",
+        test=(
+            f"{CLIENT}def on(_):\n        client.close()\n        partial(client.get, 1)\n"
+            "    event.listen(session, 'after_commit', on)  # CV072\n"
+        ),
+    ),
+    # What a test that is left gives to code that stays sync, whose parameter has no type.
+    *(
+        Meeting(
+            "CV022",
+            "",
+            kept="def total(own):\n    return own.scalar(1)\n",
+            test=f"{start}def test_a(session):  # CV054\n    total(session)\n",
+        )
+        for start in ("", "async ")
+    ),
+    # What is not known in a lambda has its own, and what is known has one.
+    Meeting(
+        "CV010",
+        f"{REPO}{LOAD}",
+        test=(
+            f"{CLIENT}made(\n        lambda: (\n            load(),  # CV030\n"
+            "            x.load(1),  # CV010\n        )\n    )\n"
+        ),
+    ),
     # Two coroutines in one lambda, or in a test that stays sync, of which one was a coroutine before a second run.
     Meeting("CV010", LOAD, test=f"{CLIENT}made(lambda: client.get(load()))  # CV030\n"),
     Meeting(

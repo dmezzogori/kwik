@@ -1343,7 +1343,9 @@ class _Outcome:
         }
         # What shares one with async code is reported, and needs one of its own.
         makers -= facts.shares.keys()
-        infos = [i for i in facts.symbols.function_of.values() if i.name in makers or self._runs_async(i)]
+        # A test that is left gets a sync session in the place of what it gives now.
+        infos = [i for i in facts.symbols.function_of.values() if i.name not in facts.in_left_test]
+        infos = [i for i in infos if i.name in makers or self._runs_async(i)]
         given = [
             (around.wrapper, given_to_wrapper(around.wrapper, around.calls, info, facts.symbols))
             for info in infos

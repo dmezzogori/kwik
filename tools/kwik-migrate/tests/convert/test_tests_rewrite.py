@@ -270,6 +270,8 @@ async def give_async(): return 1
             patch("app.services.plain")
             patch("app.services.already", MagicMock(return_value=give_async()))
             patch("app.services.already", give)
+            patch("app.services.already.__doc__", "a")
+            patch.object(services.already, unknown, "a")
             patch("json.dumps")
             patch.object(json, "dumps", lambda _: "x")
             patch.object(json, NAME, lambda _: "x")
@@ -448,6 +450,21 @@ def make(admin_context):
     return _make
 {tests}"""
     assert [*entries_at(converted(tmp_path, test_a=source), "test_a", source).values()] == ["CV011"] * len(calls)
+
+
+def test_a_lambda_that_calls_what_a_fixture_gives(tmp_path: Path) -> None:
+    """The function of the fixture is a coroutine function in 2.0, and so the lambda may take the place of one."""
+    source = (
+        "import pytest\nfrom app import services\n@pytest.fixture\ndef make(admin_context):\n"
+        "    def _make(): return services.add_book(admin_context)\n    return _make\n"
+        "def test_a(make, monkeypatch):\n"
+        "    monkeypatch.setattr(services, 'send_book', lambda: make(), raising=False)\n"
+        "    monkeypatch.setattr(services, 'hashed_later', lambda: make())\n"
+        "    monkeypatch.setattr(services, 'one', lambda: make())\n"
+    )
+    found = entries_at(converted(tmp_path, test_a=source), "test_a", source)
+    in_place_of_none = [line for line in source.splitlines() if "'send_book'" in line or "'one'" in line]
+    assert found == {line.strip(): "CV030" for line in in_place_of_none}
 
 
 def test_a_fake_for_a_method_of_a_class(tmp_path: Path) -> None:
@@ -1439,6 +1456,7 @@ def test_a_client_in_a_thread_that_the_analysis_knows(tmp_path: Path) -> None:
         "Thread(target=self.identity.token_for).start()",
         "await asyncio.to_thread(identity.token_for, None)",
         "ThreadPoolExecutor().submit(self.identity.token_for, None)",
+        "await asyncio.to_thread(self.identity.token_for, None)",
     ]
     source = (
         "import asyncio\nfrom concurrent.futures import ThreadPoolExecutor\nfrom threading import Thread\n"
@@ -1451,7 +1469,8 @@ def test_a_client_in_a_thread_that_the_analysis_knows(tmp_path: Path) -> None:
     found = converted(tmp_path, test_a=source)
     # A function has one entry for all threads that the analysis reports.
     assert entries_at(found, "test_a", source) == {lines[0]: "CV022", lines[2]: "CV061"}
-    assert f"{' ' * 8}await identity.token_for(None)\n" in found.files["tests/test_a.py"]
+    for name in ("identity", "self.identity"):
+        assert f"{' ' * 8}await {name}.token_for(None)\n" in found.files["tests/test_a.py"]
 
 
 @pytest.mark.parametrize(
@@ -1459,12 +1478,14 @@ def test_a_client_in_a_thread_that_the_analysis_knows(tmp_path: Path) -> None:
     [
         *('api.client.get("/")', 'getattr(api.client, "get")("/")', '[api.client][0].get("/")'),
         *('functools.partial(api.client.get, "/")()', "wrap(api.client)"),
+        'patch.object(api.client, "get", api.client.post)',
     ],
 )
 def test_a_client_that_is_kwiks_for_some_callers(tmp_path: Path, request_: str) -> None:
     """Nothing shows that the requests are coroutines for all of them, so they stay, with one entry in a function."""
     source = f"""
         import functools
+        from unittest.mock import patch
         import pytest
         from fastapi import FastAPI
         from fastapi.testclient import TestClient

@@ -6,8 +6,9 @@ mock without a coroutine of that name fails there, and so does an object of a cl
 A mock is reported once, for the first test that has it, and so is a class whose objects are such fakes:
 
 - where a function or class gets it that awaits one of its methods: also through an attribute that the constructor
-  sets, and through the functions that it is passed on to. Two things do not count, since they do not run: a coroutine
-  that the test patches, and a method of another mock in the same call;
+  sets, through the functions that it is passed on to, and through ``partial`` or a call that runs the function in a
+  thread. Two things do not count, since they do not run: a coroutine that the test patches, and a method of another
+  mock in the same call;
 - where it takes the place of an object with coroutines, because a test patches that, assigns it to an attribute of an
   object of the project, or overrides a dependency.
 

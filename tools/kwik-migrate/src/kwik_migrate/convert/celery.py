@@ -93,7 +93,7 @@ def bodies_of_tasks(analysis: Analysis) -> dict[str, str]:
     before = {
         name: _body_run_by(functions[name], analysis.facts.symbols)
         for name, task in analysis.tasks.items()
-        if task.shape is None and task.starts_loop
+        if task.shape is None
     }
     return split_tasks(analysis) | {name: body for name, body in before.items() if body is not None}
 

@@ -243,6 +243,11 @@ def run_twice(engine):
 @pytest.fixture
 def prepared(engine): engine.dispose()
 def test_b(prepared): make(9)
+SCOPE = "function"
+@pytest.fixture(scope=SCOPE)
+def chosen(engine, task_runner):
+    engine.dispose()
+    return make(10)
 """
 """Tasks where an event loop runs for another reason, or only because of them."""
 
@@ -310,8 +315,9 @@ def test_a_task_in_a_test_that_was_corrected(tmp_path: Path) -> None:
     test = "from app.kept import total\nfrom app.tasks import make\n{}def test_a(session):\n    {}\n    make(1)\n"
     files = {name: dedent(text).lstrip() for name, text in (APP | TASKS).items()} | {"src/app/kept.py": kept}
     files["pyproject.toml"] = f'{files["pyproject.toml"]}keep_sync = ["app.kept"]\n'
-    before = of_tests(convert_files(tmp_path, files | {"tests/test_a.py": test.format("", "total(session)")}))
-    assert before.codes == ["CV054"]
+    for kind in ("async ", ""):
+        before = of_tests(convert_files(tmp_path, files | {"tests/test_a.py": test.format(kind, "total(session)")}))
+        assert before.codes == ["CV054"]
     corrected = test.format("async ", "await session.run_sync(total)")
     after = of_tests(convert_files(tmp_path / "again", before.files | {"tests/test_a.py": corrected}))
     assert entries_at(after, "test_a", corrected) == {"make(1)": "CV042"}

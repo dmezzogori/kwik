@@ -150,9 +150,9 @@ class UnresolvedCalls:
                 continue
             if self._hidden.is_behind(called.func, called.site.scope) or self._is_made_by_value(called):
                 continue
-            is_already = all(map(self._is_already, targets))
-            if is_already and is_known and self._is_part_of_entry(called.site):
+            if is_known and self._is_part_of_entry(called.site):
                 continue
+            is_already = all(map(self._is_already, targets))
             if not self._may_be_right(called, is_already=is_already):
                 yield Found(called, tuple(targets), is_known=is_known, is_already=is_already)
 

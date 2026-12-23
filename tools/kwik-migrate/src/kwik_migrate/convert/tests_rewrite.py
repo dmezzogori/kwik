@@ -6,8 +6,8 @@ those that call any other coroutine. The rest is done here:
 
 - a fixture ``client`` that only makes one by hand gives way to that of kwik, and annotations name ``KwikClient``;
 - a task that is split is called through its body, since its runner refuses to start in the event loop of a test, and
-  the test requests ``task_runner``, which puts the body on its connection; where no loop runs it stays as it is
-  (``with_task_calls``);
+  the test requests ``task_runner``, which puts the body on its connection; where no loop runs it stays as it is, and
+  where one does and nothing can await, it is reported (``with_task_calls``);
 - a plain mock that takes the place of a coroutine becomes an ``AsyncMock`` (``patches``).
 
 What else does not work with an async client or session is reported: see also ``client_uses``, and ``held_reads`` and

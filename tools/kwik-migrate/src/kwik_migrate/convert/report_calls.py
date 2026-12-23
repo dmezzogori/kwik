@@ -51,6 +51,9 @@ kwik makes that is a value, as in ``go(create_session)``: the import, or the pla
 (``CV011``). A test that is left because it gives its session to code that stays sync has its entry as well
 (``CV054``), and to await what else it does is a part of what that asks for. A ``partial`` has none where a fixture
 gives it, since the graph of the fixtures finds its calls, nor in a place with an entry, as ``request.addfinalizer``.
+What a test puts in the place of a coroutine function is left to ``patches``, and a request of kwik's client that is
+named or in a thread to ``client_uses``. In a second run, what is in a lambda or in a test that stays sync has no
+``CV010`` beside the entry for another coroutine there, which asks for the same.
 
 **CV011** is here for a lambda that is registered as a handler or background task, as in ``FastAPI(on_startup=[lambda:
 go()])``, when nothing in it has an entry, unless it calls at most ``print`` and the like.

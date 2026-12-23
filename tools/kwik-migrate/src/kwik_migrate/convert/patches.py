@@ -6,7 +6,8 @@ method, and whatever ``return_value``, ``side_effect``, ``wraps``, ``autospec`` 
 ``mocker.patch``. Nothing is left to do there. It fails, or gives something that cannot be awaited, when:
 
 - a test brings the replacement itself: a ``Mock`` or ``MagicMock`` that is made there becomes an ``AsyncMock``, and
-  anything else that is no coroutine function is reported, also a mock in a variable or one that a function makes;
+  anything else that gives no coroutine is reported, also a mock in a variable or one that a function makes. A lambda
+  that uses a coroutine in another way than to give it has an entry for that (``report_calls``), which comes first;
 - the coroutine function is under a decorator of the project whose wrapper is a plain function: ``patch`` sees only that
   and is told to make an ``AsyncMock``;
 - an object, class or module is replaced that has coroutines in it: a mock without a ``spec`` has none. ``doubles``
