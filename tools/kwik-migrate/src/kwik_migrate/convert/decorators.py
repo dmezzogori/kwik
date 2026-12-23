@@ -94,6 +94,8 @@ class Stack:
     """The function gives an async generator: a call of it runs nothing yet, and it is no coroutine function."""
     plain: RawFunction | None = None
     """The plain wrapper that hides the coroutine function from the decorators above it."""
+    asks: bool = False
+    """One of them asks whether it gets a coroutine function: for a plain one, it may give another wrapper."""
 
     @property
     def idle(self) -> set[str]:
@@ -315,6 +317,7 @@ class Decorators:
             return False
         is_async = {one: one.wrapper.node.asynchronous is not None for one in wrappers if one.wrapper is not None}
         asks = any(self._asks(one) for one in found)
+        stack.asks |= asks
         if len(set(is_async.values())) > 1 and not asks:
             return False
         # One that asks gives a coroutine function its async variant, or gives it back.

@@ -1442,6 +1442,43 @@ def test_a_route_whose_decorator_awaits_what_it_gives(
     assert len(entries) == len(expected) + bool(more)
 
 
+RETRIES = WRAPPER.format("async def", "for _ in range(3):\n            return await fn(*args)")
+CHOOSES = (
+    "import inspect\ndef deco(fn):\n    async def awaits(*args):\n        return await fn(*args)\n"
+    "    def plain(*args):\n        return fn(*args)\n"
+    "    return awaits if inspect.iscoroutinefunction(fn) else plain\n"
+)
+
+
+@pytest.mark.parametrize("function", ["httpx", "kwik"])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (AWAITS_IT, "@router.get('/')\n@deco\nasync def price(code):\n    return fetch(code)\n"),
+        (AWAITS_IT, "@router.get('/')\n@deco\n@deco\nasync def price(code):\n    return fetch(code)\n"),
+        (AWAITS_IT, "@router.get('/')\n@deco\nasync def price(code):\n    x = fetch(code)\n    return x\n"),
+        (AWAITS_IT, f"@deco\nasync {BETWEEN}{IN_ROUTE.format('await price(code)').replace('def', 'async def')}"),
+        (
+            AWAITS_IT,
+            "class Shelf:\n    @router.get('/')\n    @deco\n    async def price(self):\n        return fetch(1)\n",
+        ),
+        (RETRIES, "@router.get('/')\n@deco\nasync def price(code):\n    return fetch(code)\n"),
+        (f"import inspect\n{ASKS}", "@router.get('/')\n@deco\nasync def price(code):\n    return fetch(code)\n"),
+        (CHOOSES, "@router.get('/')\n@deco\nasync def price(code):\n    return fetch(code)\n"),
+        # The plain wrapper is the one that runs.
+        (CHOOSES, "@router.get('/')\n@deco\ndef price(code):\n    return fetch(code)\n"),
+    ],
+)
+def test_a_decorator_that_awaits_the_function_and_not_what_it_gives(
+    tmp_path: Path, function: str, before: str, after: str
+) -> None:
+    """A coroutine function has a coroutine of its own, so another one that it gives is still there after that."""
+    fetch = CORRECTED.get(function, f"async def fetch(code):\n    return {AWAITS}\n")
+    [entry] = entries_of(tmp_path, f"{before}{fetch}{after}")
+    assert (entry.code, entry.severity) == ("CV010", "edit")
+    assert line_of(entry).endswith(("fetch(code)", "fetch(1)"))
+
+
 @pytest.mark.parametrize("function", ["httpx", "kwik"])
 @pytest.mark.parametrize(
     ("before", "found"),

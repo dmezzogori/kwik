@@ -477,19 +477,25 @@ def _calls_by_callee(facts: Facts) -> dict[str, list[Place]]:
 
 def _awaits_around(function: str, facts: Facts, fates: _Fates, *, or_awaited: bool = True) -> bool:
     """
-    Tell whether a decorator of the project awaits or runs what a function gives.
+    Tell whether a decorator of the project awaits or runs the coroutine that a function gives.
 
-    Without ``or_awaited``, only one with a plain wrapper counts: a call of the function gives no coroutine then. One
-    that has a thread call the function does not: the thread gives the coroutine back. That call is in no module.
+    A coroutine function has one of its own, which is what a wrapper awaits then, also in one that asks for more with
+    ``while isawaitable(found)``. Under a decorator that asks for a coroutine function, another wrapper may run. So
+    neither counts, and code that awaits twice may have an entry. Without ``or_awaited``, the question is about the
+    coroutine of the function itself, and only a plain wrapper counts: a call of the function gives no coroutine then.
+    A thread that calls the function gives the coroutine back; that call is in no module.
     """
     info = facts.symbols.functions.get(function)
+    stack = None if info is None else facts.uses.decorators.of(info)
+    if stack is None or (or_awaited and (stack.asks or function in facts.asynchronous)):
+        return False
 
     def is_used(call: libcst.Call, raw: RawFunction) -> bool:
         return call in facts.calls_at and fates.of(call, raw.scope.module, raw.scope.name) == "used"
 
     return any(
         around.calls and all(is_used(call, raw) for call in around.calls)
-        for around in (() if info is None else facts.uses.decorators.of(info).wrappers)
+        for around in stack.wrappers
         if (raw := around.wrapper) is not None and (or_awaited or raw.node.asynchronous is None)
     )
 
