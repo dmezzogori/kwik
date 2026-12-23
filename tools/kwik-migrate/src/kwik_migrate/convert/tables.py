@@ -134,8 +134,8 @@ class Tables:
         """The names in what is put there, each with what stands for its tables."""
         self._under: dict[libcst.BaseExpression, frozenset[str]] = {}
         """For the functions that an object has, the attributes that may have them."""
-        self._objects: dict[libcst.Name, list[libcst.Call]] = {}
-        """The calls around the names in what is put in a table later, as ``Spec(load)``."""
+        self._objects: dict[libcst.BaseExpression, tuple[Scope, list[libcst.Call]]] = {}
+        """The calls around each name in what is put in a table later, as ``Spec(load)``, after its scope."""
         self._read_filled()
         self._callers = graph.callers
         self._packages = {name.partition(".")[0] for name in symbols.module_scopes}
@@ -197,7 +197,7 @@ class Tables:
                 self._named.setdefault(one, scope.module)
         for call in _calls_in(value):
             for one in (name for arg in call.args for name in names_in(arg.value) if _gives(arg.value, name)):
-                self._objects[one] = [*_calls_in(value)]
+                self._objects[one] = scope, [*_calls_in(value)]
                 if found := self._attributes_with(one, call, scope):
                     self._under[one] = found
         return True
@@ -317,9 +317,10 @@ class Tables:
         may be the one with it, or gives such an object to code that is not in sight: then there is no attribute.
 
         Not seen: a read by ``__dict__``, ``attrgetter``, ``popitem`` or a pattern, one of an object with a protocol as
-        its type, and an object that is set on one of a library, but for the state of an application.
+        its type, and an object that is set on one of a library, but for the state of an application. Nor is a library
+        that gets a table which is written with objects that have the function, or by ``dict(a=load)``.
         """
-        inside = self._under.get(name, frozenset())  # these have the function, and not its table
+        inside = frozenset(self.attributes_with(name))  # these have the function, and not its table
         if named := sorted(inside & self._read_by_name.keys()):
             return self._read_by_name[named[0]], named[0]
         holders = sorted(one for one in self._holders.get(name, ()) if one[1] not in inside)
@@ -328,8 +329,8 @@ class Tables:
             if (gone := self._loose_read(attribute) or self._lost_read(attribute, related, name)) is not None:
                 return gone, attribute
         given = [gone for cls in related if (gone := self._given_objects.get(cls)) is not None]
-        for call in self._objects.get(name, ()):  # type: ignore[call-overload]
-            given += [gone for gone in self._gone.get(call, {}).values() if gone.call is not None]
+        calls = [call for one in self._names_of(name) if one in self._objects for call in self._objects[one][1]]
+        given += [gone for call in calls for gone in self._gone.get(call, {}).values() if gone.call is not None]
         return (min(given, key=self._place), "") if given else None
 
     @cached_property
@@ -421,7 +422,20 @@ class Tables:
 
     def attributes_with(self, name: libcst.BaseExpression) -> Sequence[str]:
         """Return the attributes that an object has the function under which ``name`` gives it."""
-        return sorted(self._under.get(name, ()))
+        return sorted({attribute for one in self._names_of(name) for attribute in self._under.get(one, ())})
+
+    def _names_of(self, name: libcst.BaseExpression) -> list[libcst.BaseExpression]:
+        """Return a name of a function, with those under which an object in a table gets it, as in a loop."""
+        return [name, *self._given_as.get(name, ())]
+
+    @cached_property
+    def _given_as(self) -> dict[libcst.BaseExpression, list[libcst.BaseExpression]]:
+        """The names in what is put in a table later, by what each of them stands for."""
+        found: dict[libcst.BaseExpression, list[libcst.BaseExpression]] = {}
+        for one, (scope, _) in self._objects.items():
+            for thing in self._read(one, scope):
+                found.setdefault(thing.node, []).append(one)
+        return found
 
     def unknown_reads(self, attribute: str) -> Sequence[libcst.Attribute]:
         """Return the reads of an attribute of objects of which nothing says what they are."""

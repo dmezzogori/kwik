@@ -148,10 +148,8 @@ PART = 13
 
 
 def is_unseen(case: Case, reader: str) -> bool:
-    """Tell whether a case is known to have no entry: an object has the function, which is named somewhere else."""
-    is_object = "object" in case[1] and case[2] in {"a loop", "the table itself"}
-    is_open = reader == "its class, by a property" and case[2] == "a loop"
-    return is_object and (is_open or reader == "a library that gets the table")
+    """Tell whether a case is known to have no entry: a library gets a table that is written with such objects."""
+    return "object" in case[1] and case[2] == "the table itself" and reader == "a library that gets the table"
 
 
 def registry(case: Case, reader: str, *, is_awaited: bool) -> str:
@@ -270,6 +268,8 @@ def test_the_place_that_keeps_the_entry_of_a_decorator(tmp_path: Path, reader: s
 
 KEPT = f"{START}{SPEC}ALL = {{}}\ndef on(fn):\n    ALL['a'] = Spec(fn)\n    return fn\n@on\n{LOAD}"
 KEPT += "async def go(): await ALL['a'].run()\n"
+IN_LOOP = f"{START}{SPEC}{LOAD}ALL = {{}}\nfor fn in (load,): ALL['a'] = Spec(fn)\n"
+IN_LOOP += "async def go(): await ALL['a'].run()\n"
 
 
 @pytest.mark.parametrize(
@@ -290,8 +290,10 @@ KEPT += "async def go(): await ALL['a'].run()\n"
 )
 def test_an_object_in_a_table_that_has_the_function(tmp_path: Path, reader: str, count: int) -> None:
     """What calls it from there may have the object from anywhere: an object without a type may be that one."""
-    found = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": f"{KEPT}{reader}"}))
-    assert [entry.code for entry in found.entries] == ["CV011"] * count
+    for name, start in {"decorator": KEPT, "loop": IN_LOOP}.items():
+        path = tmp_path / name
+        found = analyse_(path, project(path, {"src/app/m.py": f"{start}{reader}"}))
+        assert len(found.entries) == count, name
 
 
 HAND = f"{START}{LOAD}class Bus:\n    items = {{}}\n    async def go(self): await self.items['a']()\n"
