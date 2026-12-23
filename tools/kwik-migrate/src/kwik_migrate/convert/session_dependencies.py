@@ -26,9 +26,9 @@ from kwik_migrate.convert.roots import OVERRIDES
 from kwik_migrate.convert.scopes import LOCALS, Assigned, TypeAliased
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Iterable, Iterator, Mapping
 
-    from kwik_migrate.convert.calls import CallGraph
+    from kwik_migrate.convert.calls import CallGraph, ValueReference
     from kwik_migrate.convert.families import Families
     from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
@@ -70,9 +70,15 @@ class SessionDependencies:
     """Those that nothing else uses, as far as their code tells it."""
 
 
-def find_session_dependencies(symbols: SymbolIndex, graph: CallGraph, families: Families) -> SessionDependencies:
-    """Return the dependencies that get the session from kwik, and are no coroutine functions."""
-    registered = _Registered(symbols, graph)
+def find_session_dependencies(
+    symbols: SymbolIndex, graph: CallGraph, families: Families, in_tests: Iterable[ValueReference] = ()
+) -> SessionDependencies:
+    """
+    Return the dependencies that get the session from kwik, and are no coroutine functions.
+
+    ``in_tests`` are the places where tests name one without its name, as with ``MARKED.dependency``.
+    """
+    registered = _Registered(symbols, graph, in_tests)
     asked = [name for name in registered.functions if _is_plain(name, symbols, graph) and _gets_session(name, symbols)]
     others = {name: next(filter(None, map(registered.other_use, families.of(name))), None) for name in asked}
     alone = (
@@ -91,8 +97,9 @@ def _is_plain(name: str, symbols: SymbolIndex, graph: CallGraph) -> bool:
 class _Registered:
     """Tells what is given to ``Depends`` and to nothing else."""
 
-    def __init__(self, symbols: SymbolIndex, graph: CallGraph) -> None:
+    def __init__(self, symbols: SymbolIndex, graph: CallGraph, in_tests: Iterable[ValueReference]) -> None:
         self._symbols, self._graph = symbols, graph
+        self._references = (*graph.references, *in_tests)
         self._places: dict[libcst.CSTNode, str] = {}
         """The arguments of ``Depends``, each with the name that it resolves to."""
         self._in_partial: set[str] = set()
@@ -117,7 +124,7 @@ class _Registered:
         for edge in self._graph.edges:
             if edge.callee == function:
                 return OtherUse(edge.caller, edge.span.line, is_call=True)
-        for one in self._graph.references:
+        for one in self._references:
             is_given_back = function.startswith(f"{one.holder}.{LOCALS}.")
             if one.function == function and not is_given_back and not self._is_for_fastapi(one.node, one.module):
                 return OtherUse(one.holder, one.span.line, is_call=False)

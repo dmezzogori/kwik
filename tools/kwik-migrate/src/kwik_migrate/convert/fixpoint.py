@@ -218,7 +218,7 @@ class Facts:
         )
         self.test_modules = symbols.test_modules
         self.families = Families.build(graph)
-        self.session_dependencies = find_session_dependencies(symbols, graph, self.families)
+        self.session_dependencies = find_session_dependencies(symbols, graph, self.families, fixtures.passed_on)
         """Those that kwik gives the session: it wants coroutine functions there, whatever they do with it."""
         self.stores = find_stores(symbols, config, graph)
         self.forced, self.missing, self.unfit = find_forced(

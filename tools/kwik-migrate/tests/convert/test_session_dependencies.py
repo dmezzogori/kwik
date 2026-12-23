@@ -206,6 +206,26 @@ def test_a_dependency_that_a_test_calls(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "use",
     [
+        "assert MARKED.dependency(None).session is None",
+        "check = MARKED.dependency\n    assert check(None).session is None",
+        "pytest.raises(ValueError, MARKED.dependency, None)",
+        "threading.Thread(target=MARKED.dependency, args=(None,)).start()",
+    ],
+)
+def test_a_dependency_that_a_test_takes_out_of_its_marker(tmp_path: Path, use: str) -> None:
+    """It is one that a test calls, or gives to something that does, as with the function itself."""
+    source = (
+        "def dependency(session: Session):\n    return Report(session)\nMARKED = Depends(dependency)\n"
+        f"{ROUTE.format('got = MARKED')}"
+    )
+    test = f"import threading\nimport pytest\nfrom app.deps import MARKED\ndef test_it():\n    {use}\n"
+    result = convert_(tmp_path, source, tests__test_deps=test)
+    assert (is_async(result), said(result.entries)) == (False, [("CV021", "review")])
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
         "app.dependency_overrides[dependency] = lambda: None",
         "app.dependency_overrides.pop(dependency, None)",
         "monkeypatch.setitem(app.dependency_overrides, dependency, lambda: None)",
