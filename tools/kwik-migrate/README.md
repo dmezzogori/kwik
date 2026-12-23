@@ -411,26 +411,50 @@ src/app/jobs.py:21: CV022 [edit] `app.jobs.hourly` uses `AsyncSession.execute` w
     fix: await it in the event loop, or add the function that calls it to `async_roots`
 ```
 
-Entries are in the order of the files, but the `CV010` and `CV070` entries of the tests come last. `--format json` adds
-the family of each entry: `conversion` (the application), `prepare` (better solved before the move, with the `prepare`
-commands), `blocking` (calls that block the event loop) or `test`; `PARSE` and `REPORT` have none, and count as
-`none`. It also has the counts per family and severity, `counts_by_family` for the whole project and
-`counts_by_family_src` without the tests, and the numbers of the run under `summary`. Standard error ends with these
-numbers in one line, with how many files of these directories the migrations of Alembic and each pattern of `exclude`
-leave out, and which links are not followed, with the files outside `ROOT` that a link leads to, with what to run next
-when files change, with the files that were not converted, and with a line when the report is not complete:
+Entries are in the order of the files, but the `CV010` and `CV070` entries of the tests come last in the text.
+`--format json` prints one object:
+
+| Field | What it holds |
+|-------|---------------|
+| `entries` | one object for each entry, all of them in the order of the files |
+| `entries[].code` | the code, one of those [below](#report-codes) |
+| `entries[].path` | the file, relative to `ROOT`; absolute when it is outside, and `.` for the project in a `REPORT` |
+| `entries[].line` | the line in the file as it was before the conversion, from 1 |
+| `entries[].message` | what was found |
+| `entries[].fix` | what to do about it, or null |
+| `entries[].severity` | `edit`, `review` or `info` |
+| `entries[].family` | `conversion` (the application), `prepare` (better solved before the move, with the `prepare` commands), `blocking` (calls that block the event loop) or `test`; null for `PARSE` and `REPORT` |
+| `counts` | the number of entries of each code |
+| `counts_by_severity` | the number of entries of each severity |
+| `counts_by_family` | the same for each family, where `none` is for the entries without one |
+| `counts_by_family_src` | the same without the tests |
+| `summary` | the numbers of the run, each by its name: |
+| `summary.functions_converted` | functions that became `async def`, those of the tests included |
+| `summary.awaits_inserted_src` | `await`s written into the application |
+| `summary.cv010` | `CV010` entries of the application |
+| `summary.conversion_edit_src`, `summary.conversion_edit_tests` | `edit` entries of the family `conversion`: in the application, and in the tests, as for a call there that nothing awaits |
+| `summary.prepare_edit`, `summary.blocking_edit`, `summary.test_edit` | `edit` entries of the three other families |
+| `summary.review`, `summary.info` | entries of these severities |
+| `summary.uncalled` | converted functions that nothing in the project calls or names, such as those that only a script outside it runs; they have no entry |
+| `summary.not_converted` | files that were not converted: those with a `PARSE` |
+| `summary.failed_reports` | parts of the report that are missing: the `REPORT` entries |
+
+The `prepare` commands print `entries`, `counts` and `counts_by_severity` alone, and every `family` is null. The entries
+about the recording as a whole (`LZ013`, `LZ014`) have the line 0.
+
+Standard error ends with the numbers of `summary` in one line, with how many files of these directories the migrations of
+Alembic and each pattern of `exclude` leave out, and which links are not followed, with the files outside `ROOT` that a
+link leads to, with what to run next when files change, with the files that were not converted, and with a line when the
+report is not complete:
 
 ```text
 functions_converted=18 awaits_inserted_src=11 cv010=0 conversion_edit_src=9 conversion_edit_tests=2 prepare_edit=0
 blocking_edit=0 test_edit=0 review=11 info=0 uncalled=0 not_converted=0 failed_reports=0
 ```
 
-`cv010` and the numbers that end in `_src` leave out the tests. An edit in the tests counts in `conversion_edit_tests`
-when it is one of the family `conversion`, as a call that nothing awaits there, and in `test_edit` when it is one of the
-family `test`. Nothing is left to edit when the five numbers with `edit` in their name and the last two are 0. The first
-three show how much the tool resolved: few edits together with few conversions mean that it did little, not that little
-is left to do; look at `async_roots` and `stores` then. `uncalled` counts the converted functions that nothing in the
-project calls or names, such as those that only a script outside it runs; they have no entry.
+Nothing is left to edit when the five numbers with `edit` in their name and the last two are 0. The first three show how
+much the tool resolved: few edits together with few conversions mean that it did little, not that little is left to do;
+look at `async_roots` and `stores` then.
 
 The exit status is 0 when the command ran, whatever it reports, and also when there was nothing to do; 2 for an error of
 use, such as an invalid configuration, and when the report, the diff or a file cannot be written; 130 after Ctrl-C.

@@ -778,6 +778,19 @@ FOUND = (
 )
 
 
+def test_the_readme_names_each_field_of_the_json(tmp_path: Path) -> None:
+    """Programs read them, so that a new one, or another name, is a decision."""
+    payload = json.loads(hand_made_report(tmp_path, ("CV010", "a.py")).to_json())
+    expected = {*payload}
+    expected |= {f"entries[].{name}" for name in payload["entries"][0]} | {
+        f"summary.{name}" for name in payload["summary"]
+    }
+    readme = (Path(__file__).parents[2] / "README.md").read_text(encoding="utf-8")
+    fields = readme.partition("| Field |")[2].partition("\n\n")[0]
+    first_cells = re.findall(r"(?m)^\| (.*?) \|", fields)
+    assert set(re.findall(r"`([^`]+)`", " ".join(first_cells))) == expected
+
+
 def test_the_summary_has_its_numbers_in_a_fixed_order(tmp_path: Path) -> None:
     """The numbers of the application leave out the directory of the tests, whatever its name; the others do not."""
     (tmp_path / "src").mkdir()
