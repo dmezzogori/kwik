@@ -106,10 +106,10 @@ def of_tests(found: Project) -> Project:
     """
     Return a project without the entries of application code that stays sync, which other tests are about.
 
-    No line has two of the others.
+    No line has two of the others, but for a call that has to change and gives a mock, which has to change as well.
     """
     entries = [one for one in found.entries if one.code != "CV021" or "tests" in one.path.parts]
-    places = [(one.path, one.line) for one in entries]
+    places = [(one.path, one.line, "that is given here" in one.message) for one in entries]
     assert len(places) == len(set(places)), entries
     return replace(found, entries=entries)
 

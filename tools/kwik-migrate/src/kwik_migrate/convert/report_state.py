@@ -20,7 +20,7 @@ from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.contexts import EVENT_HANDLER, RUN_SYNC, STORE_FACTORY, WITH_SYNC_SESSION
 from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.given_to_sync import context_session
-from kwik_migrate.convert.held_reads import GET_PERMISSIONS, unloaded_reads
+from kwik_migrate.convert.held_reads import GET_PERMISSIONS, HeldReads
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.loading import dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE
@@ -283,7 +283,7 @@ class _Rules:
         ``Computed``), and on any flush for a ``column_property`` and for an attribute that was assigned SQL. An insert
         gives the other values back. When the class is not known, it is an attribute with the name of such a one of some
         model. After ``expire(x)`` or ``expire_all()``, it is any attribute that nothing loaded again, the primary key
-        and relationships included.
+        and relationships included. In a test, a request of kwik's client loads the columns again.
 
         ``CV045`` is for a relationship that the object was not loaded with, and ``CV038`` for one where that is not
         proven: the class of the object, or its options, are not in sight, or it is loaded on another path. An object is
@@ -321,7 +321,9 @@ class _Rules:
         classes of functions and classes inside the function, or what these read. What ``.query(...)`` gives has a code
         of its own.
         """
-        reader, unloaded = ObjectReader(self._sessions), unloaded_reads(self._analysis)
+        reader, held = ObjectReader(self._sessions), HeldReads(self._analysis)
+        # To load the attribute after the request, as the entry for that says, does for whatever else is wrong there.
+        unloaded = {site.node for site, _, _ in held.read()}
         for info in self._symbols.function_of.values():
             if is_inside(info.name, self._analysis.excluded):
                 continue
@@ -330,7 +332,8 @@ class _Rules:
                 if read.node in unloaded:
                     continue
                 if isinstance(read, StaleRead):
-                    yield self._stale_entry(info, read)
+                    if not held.is_loaded_again(info, read.cause.call, read.node):
+                        yield self._stale_entry(info, read)
                 elif not is_test or read.missing[0].stage != "given":
                     yield self._lazy_entry(info, read, is_async=is_async)
 

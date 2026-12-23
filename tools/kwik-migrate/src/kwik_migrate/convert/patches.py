@@ -34,7 +34,7 @@ from kwik_migrate.convert.clients import Finding
 from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.mentions import NameReader
 from kwik_migrate.convert.resolve import Resolved, resolve_call
-from kwik_migrate.convert.scopes import LOCALS, Assigned, Imported, Received
+from kwik_migrate.convert.scopes import LOCALS, Assigned, Imported, Received, parameters_of
 from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
@@ -210,8 +210,12 @@ class Patches:
         """What makes the ``AsyncMock`` in the place of a coroutine in 2.0, with the patch and what that replaces."""
         self.given: dict[libcst.CSTNode, tuple[libcst.BaseExpression, Scope]] = {}
         """What a test brings itself, by the call of ``patch`` that gives it back."""
-        self.objects: list[tuple[Site[libcst.BaseExpression], str, list[str], libcst.BaseExpression]] = []
-        """What a test puts in the place of an object, class or module: where, of what, with which coroutines."""
+        self.objects: list[tuple[Site[libcst.BaseExpression], str, list[str], libcst.BaseExpression, bool]] = []
+        """
+        What a test puts in the place of an object, class or module: where, of what, with which coroutines.
+
+        The last one tells whether that is a class: then what a call of a mock in its place gives needs them.
+        """
         self.followed = {one.call for one in graph.passed_on if self.is_coroutine(one.function)}
         """What gets a function of a fixture that gives a coroutine: the analysis finds its calls, or reports it."""
         self._patched: dict[str, dict[str, libcst.CSTNode]] = {}
@@ -245,16 +249,14 @@ class Patches:
             message = OF_TASK.format(holder, listed([one.text for one in ones]))
             self.findings.append(Finding("CV044", ones[0].site.node, message, TAKE_RUNNER))
         for site, dependency, value in overrides_in(code, self._symbols):
-            symbols, coroutines = self._symbols, self._coroutines_given_by(dependency, site.scope)
-            # The analysis reports what is no function or class of the project.
-            if coroutines and (symbols.functions_behind(value, site.scope) or symbols.classes_named(value, site.scope)):
-                self.objects.append((site, f"{code_of(dependency)}()", coroutines, libcst.Call(value)))
+            coroutines = self._coroutines_given_by(dependency, site.scope)
+            given = given_by_override(value, site.scope, self._symbols)
+            if coroutines and given is not None and not is_none(given):
+                self.objects.append((site, f"{code_of(dependency)}()", coroutines, given, False))
 
     def _coroutines_given_by(self, dependency: libcst.BaseExpression, scope: Scope) -> list[str]:
-        """Return the names of the coroutines of what a dependency gives, which is a function or a class."""
-        symbols = self._symbols
-        name = symbols.resolve(dependency, scope) or ""
-        types = [name] if name in symbols.classes else map(symbols.given_type, symbols.definitions_of(name))
+        """Return the names of the coroutines of what a dependency gives."""
+        types = _types_given_by(dependency, scope, self._symbols)
         return [coroutine for cls in types if cls is not None for coroutine in self.coroutines_in(cls)]
 
     def patched_in(self, function: str) -> dict[str, libcst.CSTNode]:
@@ -299,10 +301,6 @@ class Patches:
         calls = [one.decorator for one in decorators if one.decorator in self._injecting]
         place = position - int(cls is not None)
         return calls[place] if 0 <= place < len(calls) else None
-
-    def _is_left(self, site: Site[libcst.BaseExpression]) -> bool:
-        """Tell whether a test is left as it is, since it uses code that stays sync: see ``is_left``."""
-        return is_left(self._holder(site), self._analysis)
 
     def _holder(self, site: Site[libcst.BaseExpression]) -> str:
         """Return the test that a patch is for: the function around it, or the one that it decorates."""
@@ -679,13 +677,10 @@ class Patches:
                 self.async_mocks[cast("libcst.Call", one.call)] = (one.site, one.text)
                 self._decide_options(one, is_hidden=is_hidden)
             case "mock":
-                if self._is_left(one.site):
-                    pass  # the finding of the test covers it
-                elif isinstance(value, libcst.Call) and self.class_of_mock(value, one.site.scope) in MOCKS:
-                    self.plain_mocks[value.func] = one.site.scope
-                    self.async_mocks[value] = (one.site, one.text)
-                else:
-                    self._report("CV051", one, NO_COROUTINE.format(one.text, "a plain mock"), GIVE_MOCK)
+                is_made = isinstance(value, libcst.Call) and self.class_of_mock(value, one.site.scope) in MOCKS
+                made = cast("libcst.Call", value) if is_made else None
+                if self._becomes_async(one, made and made.func) and made is not None:
+                    self.async_mocks[made] = (one.site, one.text)
             case "lambda":
                 fix = GIVE_METHOD if is_on_class else GIVE_LAMBDA
                 self._report("CV051", one, NO_COROUTINE.format(one.text, "a lambda"), fix)
@@ -696,6 +691,23 @@ class Patches:
             case "unknown":
                 self._report("CV050", one, NOT_SHOWN.format(one.text), CHECK_VALUE)
 
+    def _becomes_async(self, one: _Replaced, name: libcst.CSTNode | None) -> bool:
+        """
+        Make a plain mock an ``AsyncMock``, by the name of its class where a test makes it, or report it.
+
+        In a test that has a finding it is reported: once that test is async, nothing shows that the mock replaces what
+        was no coroutine before. A test that is left without one keeps it.
+        """
+        holder = self._holder(one.site)
+        has_finding = is_covered(holder, self._analysis)
+        if is_left(holder, self._analysis) and not has_finding:
+            return False
+        if name is None or has_finding:
+            self._report("CV051", one, NO_COROUTINE.format(one.text, "a plain mock"), GIVE_MOCK)
+            return False
+        self.plain_mocks[name] = one.site.scope
+        return True
+
     def _decide_options(self, one: _Replaced, *, is_hidden: bool) -> None:
         """Look at what the mock that ``patch`` makes in the place of a coroutine function is told to be."""
         scope = one.site.scope
@@ -703,8 +715,7 @@ class Patches:
         if made is not None:
             name = self._symbols.resolve(made, scope)
             if name in PLAIN_MOCKS:
-                if not self._is_left(one.site):
-                    self.plain_mocks[made] = scope
+                self._becomes_async(one, made)
             elif name not in ASYNC_MOCKS:
                 self._report("CV050", one, NOT_SHOWN.format(one.text), CHECK_VALUE)
         elif spec is not None and not _is_true(spec):
@@ -731,7 +742,7 @@ class Patches:
             if not is_async and all(self._option(one, name) is None for name in SPECS):
                 self._report("CV050", one, WITHOUT_SPEC.format(one.text, listed(coroutines)), WITH_SPEC)
         elif one.value is not None and kind not in {"async", "value"}:
-            self.objects.append((one.site, one.text, coroutines, one.value))
+            self.objects.append((one.site, one.text, coroutines, one.value, is_class))
 
     def kind_of(self, value: libcst.BaseExpression | None, scope: Scope) -> _Kind:
         """Return what kind of thing takes the place of something, which is ``value`` in ``scope``."""
@@ -790,6 +801,39 @@ def _items(node: libcst.BaseExpression, site: Site[libcst.BaseExpression], symbo
         for item in value.elements if isinstance(value, libcst.Dict) else ():
             if isinstance(item, libcst.DictElement):
                 yield replace(site, node=item), item.key, item.value
+
+
+def given_by_override(value: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> libcst.BaseExpression | None:
+    """
+    Return what stands in the place of a dependency gives: a call of a function or class, or what a lambda names.
+
+    ``lambda: service`` runs nothing. None stands for anything else, which the analysis reports.
+    """
+    if isinstance(value, libcst.Lambda) and isinstance(value.body, libcst.Name | libcst.Attribute):
+        return None if any(parameters_of(value.params)) else value.body
+    is_known = symbols.functions_behind(value, scope) or symbols.classes_named(value, scope)
+    return libcst.Call(value) if is_known else None
+
+
+def _types_given_by(dependency: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> list[str | None]:
+    """Return the classes of what a dependency gives, which is a function or a class, None for one that is not known."""
+    name = symbols.resolve(dependency, scope) or ""
+    return [name] if name in symbols.classes else [*map(symbols.given_type, symbols.definitions_of(name))]
+
+
+def is_plain_override(
+    dependency: libcst.BaseExpression, value: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex
+) -> bool:
+    """
+    Tell whether an override is a lambda that only names an object, and nothing is left to say of that.
+
+    ``Patches`` looks at it for the class that the dependency gives, but not where that is unknown, or a session.
+    """
+    if not isinstance(value, libcst.Lambda) or given_by_override(value, scope, symbols) is None:
+        return False
+    types = _types_given_by(dependency, scope, symbols)
+    bases = (names.CONTEXT, *names.ASYNC_CLASSES, *names.ASYNC_CLASSES.values())
+    return bool(types) and not any(cls is None or any(symbols.is_subclass(cls, one) for one in bases) for cls in types)
 
 
 def is_session_dependency(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> bool:

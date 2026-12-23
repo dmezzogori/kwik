@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.scopes import Binding, Scope
     from kwik_migrate.convert.sites import Code, Site
+    from kwik_migrate.convert.symbols import FunctionInfo
     from kwik_migrate.convert.tests_graph import Fixture
     from kwik_migrate.report import Entry
 
@@ -59,7 +60,7 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
     """Return an entry for each attribute of an object that is read after a request, at the first read after that."""
     symbols = analysis.facts.symbols
     found: dict[tuple[str, str, str, Place], Entry] = {}
-    reads = _HeldReads(analysis)
+    reads = HeldReads(analysis)
     for site, name, request in reads.read():
         attribute, line = site.node.attr.value, symbols.span_of(site.module, site.node).line
         says, fix = UNLOADED.format(f"{name}.{attribute}", name), LOAD_AGAIN.format(name, attribute)
@@ -69,15 +70,11 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
     return [*found.values()]
 
 
-def unloaded_reads(analysis: Analysis) -> set[libcst.Attribute]:
-    """Return all these reads: to load the attribute after the request does for whatever else is wrong with them."""
-    return {site.node for site, _, _ in _HeldReads(analysis).read()}
-
-
-class _HeldReads:
+class HeldReads:
     """Finds these reads in the tests of a converted project."""
 
     def __init__(self, analysis: Analysis) -> None:
+        """Read the tests of ``analysis``."""
         self._analysis, self._graph = analysis, graph_of(analysis)
         self._symbols = analysis.facts.symbols
         self._models = models_of(self._symbols)
@@ -86,23 +83,38 @@ class _HeldReads:
 
     def read(self) -> Iterator[tuple[Site[libcst.Attribute], str, Place]]:
         """Yield the reads in all modules, each with the name of the object and the end of the request before it."""
-        deferred = (*self._models.deferred, *names.KWIK_DEFERRED, *names.KWIK_PROPERTIES)
-        lazy = self._models.lazy_names.keys() | {attribute for _, attribute in deferred}
         for code in self._graph.clients.code.values():
-            reads = [site for site in code.reads if not site.within and site.node.attr.value in lazy]
+            reads = [site for site in code.reads if not site.within and site.node.attr.value in self._unloaded]
             yield from self._read(code, reads) if reads else ()
+
+    def is_loaded_again(self, function: FunctionInfo, cause: libcst.Call, read: libcst.Attribute) -> bool:
+        """Tell whether a request between a call and a read in a function loads what is read: a plain column."""
+        start, end = self._span(function.module, cause)[1], self._span(function.module, read)[0]
+        requests = () if read.attr.value in self._unloaded else self._requests.get(function.name, ())
+        return any(start <= at <= end for at in requests)
+
+    @cached_property
+    def _unloaded(self) -> set[str]:
+        """The names of the relationships and deferred columns, which a request does not load."""
+        deferred = (*self._models.deferred, *names.KWIK_DEFERRED, *names.KWIK_PROPERTIES)
+        return self._models.lazy_names.keys() | {attribute for _, attribute in deferred}
+
+    @cached_property
+    def _requests(self) -> dict[str, list[Place]]:
+        """The end of each request that a function sends, by the function."""
+        found: dict[str, list[Place]] = {}
+        for site in (site for code in self._graph.clients.code.values() for site in code.calls):
+            if site.node in self._sending and _runs_there(site.within) and not is_covered(site.caller, self._analysis):
+                found.setdefault(site.caller, []).append(self._span(site.module, site.node)[1])
+        return found
 
     def _read(
         self, code: Code, reads: Iterable[Site[libcst.Attribute]]
     ) -> Iterator[tuple[Site[libcst.Attribute], str, Place]]:
-        requests: dict[str, list[Place]] = {}
-        for site in code.calls:
-            if site.node in self._sending and _runs_there(site.within) and not is_covered(site.caller, self._analysis):
-                requests.setdefault(site.caller, []).append(self._span(site.module, site.node)[1])
         written = {target for target, _ in code.stored}
         for site in reads:
             holder, (place, _) = site.node.value, self._span(site.module, site.node)
-            before = [end for end in requests.get(site.caller, ()) if end <= place]
+            before = [end for end in self._requests.get(site.caller, ()) if end <= place]
             self.is_property = False
             if before and isinstance(holder, libcst.Name | libcst.Attribute) and site.node not in written:
                 last = max(before)
@@ -253,7 +265,7 @@ def _runs_there(within: Iterable[libcst.BaseExpression]) -> bool:
 
 def _as_assigned(binding: Binding) -> Binding:
     """Return an item of a tuple that is written out where it is unpacked as what is assigned to the name for it."""
-    if not isinstance(binding, Derived) or not binding.path or binding.is_rest:
+    if not isinstance(binding, Derived) or not binding.path:
         return binding
     value = binding.source
     for index in binding.path:

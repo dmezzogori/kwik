@@ -12,8 +12,10 @@ A mock is reported once, for the first test that has it, and so is a class whose
   object of the project, or overrides a dependency.
 
 A mock has the coroutines of its ``spec``, and those that a test sets, as in ``session.flush = AsyncMock()`` or
-``Mock(flush=AsyncMock())``. What an ``AsyncMock`` returns is one too: a test that sets a method of the result of a mock
-that becomes one, also through a variable, is reported as well. The magic methods of an ``AsyncMock`` are plain ones.
+``Mock(flush=AsyncMock())``; one that raises an exception as its ``side_effect`` needs no coroutine. A mock in the place
+of a class gives another one, which needs them itself, whatever ``spec`` the first has. What an ``AsyncMock`` returns is
+one too: a test that sets a method of the result of a mock that becomes one, also through a variable, is reported as
+well. The magic methods of an ``AsyncMock`` are plain ones.
 
 Not seen are what ``configure_mock`` sets, a fake whose plain ``begin()`` the code enters with ``async with``, and an
 object that is neither a mock nor of a class of the tests, as ``SimpleNamespace(commit=lambda: None)``.
@@ -21,6 +23,7 @@ object that is neither a mock nor of a class of the tests, as ``SimpleNamespace(
 
 from __future__ import annotations
 
+import builtins
 from dataclasses import dataclass, replace
 from functools import cached_property
 from itertools import takewhile
@@ -39,9 +42,9 @@ from kwik_migrate.convert.patches import (
     MOCKS,
     PLAIN_MOCKS,
     Patches,
+    is_covered,
     is_left,
     listed,
-    reported_calls,
     site_of,
 )
 from kwik_migrate.convert.scopes import Assigned, Entered, RawFunction, Received
@@ -74,6 +77,10 @@ GIVE_SPEC = (
     "give the mock the class whose place it takes as `spec=...`: what is a coroutine there is an `AsyncMock` then"
     f"{CHAINED}"
 )
+RETURN_SPEC = (
+    "set its `return_value` to a mock with that class as `spec=...`, since what the mock of a class makes does not get "
+    f"its `spec`: what is a coroutine there is an `AsyncMock` then{CHAINED}"
+)
 GIVE_SESSION = (
     ". For a session that class is `AsyncSession` of `sqlalchemy.ext.asyncio`; for a context, make a `Context` with a "
     "mock of one"
@@ -92,7 +99,8 @@ OF_KWIK = {"context": ("session", ANY), "session": (ANY,)}
 """What the coroutines of kwik await of their arguments."""
 CONTEXT_FIELDS = ("session", "user")
 RETURNED = "return_value"
-OF_MOCKS = frozenset({RETURNED, "side_effect", "called", "call_count", "call_args", "call_args_list"})
+SIDE_EFFECT = "side_effect"
+OF_MOCKS = frozenset({RETURNED, SIDE_EFFECT, "called", "call_count", "call_args", "call_args_list"})
 ASSERTS, MAGIC = "assert_", "__"
 """How the methods start that a mock has of its own, and those that an ``AsyncMock`` has as plain ones."""
 MAX_CALLS = 6
@@ -134,7 +142,6 @@ class _Doubles:
         self._analysis, self._graph, self._patches = analysis, graph, patches
         self._symbols = analysis.facts.symbols
         self._calls: dict[RawFunction, list[tuple[libcst.Call, str, set[str]]]] = {}
-        self._places = reported_calls(analysis)
         self._reported: set[libcst.Call | str] = set()
         """The calls that make mocks, and the names of the classes of fakes."""
 
@@ -142,14 +149,15 @@ class _Doubles:
         """Yield the entries, for all modules of the tests."""
         for code in self._graph.clients.code.values():
             for site in code.calls:
-                place = site_of(site.node, site.module, self._symbols)
-                if place not in self._places and not is_left(site.caller, self._analysis):
+                # Where the test or the call has a finding, the mock has its own: once that is settled, what is called
+                # is no new coroutine any more, and nothing is said of the mock.
+                if is_covered(site.caller, self._analysis) or not is_left(site.caller, self._analysis):
                     yield from self._given_to(site)
             for node, site in (*((one.node, one) for one in code.reads), *((one.node.func, one) for one in code.calls)):
                 for holder, path, at in self._parts_of(node, site):
                     yield from self._on_result(self._mocks(holder, at) if _is_of_result(path) else (), site)
-        for one in self._patches.objects:
-            yield from self._in_place(*one)
+        for site, text, coroutines, value, is_class in self._patches.objects:
+            yield from self._in_place(site, text, coroutines, value, is_class=is_class)
         for call, (site, _) in self._patches.async_mocks.items():
             if any(_is_of_result(path) for path, _ in _set_by(call)):
                 yield from self._on_result([(call, site.scope)], site)
@@ -188,9 +196,15 @@ class _Doubles:
         return GIVEN_MOCK.format(says, name), "; ".join([*fixes, *([GIVE_FIXTURE] if ANY in methods else [])])
 
     def _in_place(
-        self, site: Site[libcst.BaseExpression], text: str, coroutines: Sequence[str], value: libcst.BaseExpression
+        self,
+        site: Site[libcst.BaseExpression],
+        text: str,
+        coroutines: Sequence[str],
+        value: libcst.BaseExpression,
+        *,
+        is_class: bool,
     ) -> Iterator[Entry]:
-        """Yield the entries for what a test puts in the place of ``text``, an object with ``coroutines``."""
+        """Yield the entries for what a test puts in the place of ``text``, an object or class with ``coroutines``."""
         if self._symbols.resolve(value, site.scope) in self._symbols.classes:
             value = libcst.Call(value)
         made = [*self._made(value, site.scope)]
@@ -201,9 +215,10 @@ class _Doubles:
         if not known or any(name not in MOCKS and name not in self._symbols.classes for name in known):
             yield self._entry(site, UNKNOWN.format(text, listed(coroutines)), CHECK_OBJECT)
             return
-        for lacking, fake in self._unfit(made, [("", (name,)) for name in coroutines], site):
-            message, fix = (FAKE_IN_PLACE, MAKE_ASYNC) if fake else (MOCK_IN_PLACE, GIVE_SPEC)
-            yield self._entry(site, message.format(text, listed([name for _, (name,) in lacking]), fake), fix)
+        above, give = ((RETURNED,), RETURN_SPEC) if is_class and PLAIN_MOCKS.issuperset(known) else ((), GIVE_SPEC)
+        for lacking, fake in self._unfit(made, [("", (*above, name)) for name in coroutines], site):
+            message, fix = (FAKE_IN_PLACE, MAKE_ASYNC) if fake else (MOCK_IN_PLACE, give)
+            yield self._entry(site, message.format(text, listed([path[-1] for _, path in lacking]), fake), fix)
 
     def _unfit(
         self, made: Iterable[Made], wanted: Sequence[Awaited], site: Site[libcst.BaseExpression]
@@ -504,14 +519,21 @@ class _Doubles:
         return None
 
     def _is_set(self, call: libcst.Call, scope: Scope, chain: Path, site: Site[libcst.BaseExpression]) -> bool:
-        """Tell whether a test gives an object a coroutine for a method, or something that has it."""
+        """Tell whether a test gives an object a coroutine for a method, or something that has it, or makes it raise."""
         for path, value, evaluated in self._set_on(call, scope, site):
+            if path == (*chain, SIDE_EFFECT) and self._raises(value, evaluated):
+                return True
             rest = chain[len(path) :]
             if len(path) <= len(chain) and all(one in {name, ANY} for name, one in zip(path, chain, strict=False)):
                 is_kept = self._lacking(value, evaluated, rest, site) is None
                 if is_kept if rest else self._patches.kind_of(value, evaluated) == "async":
                     return True
         return False
+
+    def _raises(self, value: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether a ``side_effect`` is an exception, by its name: then a call gives nothing that is awaited."""
+        name = self._symbols.resolve(value.func if isinstance(value, libcst.Call) else value, scope) or ""
+        return any(map(_is_exception, self._symbols.order_behind(name)))
 
     def _set_on(
         self, call: libcst.Call, scope: Scope, site: Site[libcst.BaseExpression]
@@ -520,8 +542,11 @@ class _Doubles:
         yield from ((path, value, scope) for path, value in _set_by(call))
         for module in dict.fromkeys((scope.module, site.module)):
             for target, stored in self._graph.clients.code.get(module, Code()).stored:
-                for holder, path in _parts(target) if stored.scope in (scope, site.scope) else ():
-                    if any(one is call for one, _ in self._mocks(holder, stored)):
+                parts = _parts(target) if stored.scope in (scope, site.scope) else ()
+                found = [path for holder, path in parts if any(one is call for one, _ in self._mocks(holder, stored))]
+                for path in found:
+                    # A mock stands for each of its attributes, but ``x.y.return_value`` is what ``y`` returns.
+                    if path[0] != RETURNED or path is found[-1]:
                         yield path, stored.node, stored.scope
 
     def _is_async(self, spec: libcst.BaseExpression, scope: Scope, chain: Path) -> bool:
@@ -576,6 +601,14 @@ def _is_of_result(path: Path) -> bool:
     """
     path = (*takewhile(lambda one: not one.startswith(MAGIC), path),)
     return len(path) > 1 and path[0] == RETURNED and (path[-1] in OF_MOCKS or path[-1].startswith(ASSERTS))
+
+
+def _is_exception(cls: str) -> bool:
+    """Tell whether a class is an exception, by its full name: a built-in one, or what a library names like one."""
+    module, _, name = cls.rpartition(".")
+    built_in = getattr(builtins, name, None) if module == "builtins" else None
+    is_named = name.endswith(("Error", "Exception")) or not {"exc", "exceptions"}.isdisjoint(module.split("."))
+    return issubclass(built_in, BaseException) if isinstance(built_in, type) else is_named and name[:1].isupper()
 
 
 def _dotted(node: libcst.BaseExpression) -> Path:

@@ -335,10 +335,10 @@ def check(
     """
     Run a project before and after its conversion, and once more with what the entries say done by hand.
 
-    ``broken`` has the tests that have to be edited, each with its code, or none when the entry of another test is about
-    the same thing: these fail once converted, and all others pass. ``fixes`` has the edits, as text to find in the
-    converted tests and what takes its place; the project is converted again after them. ``others`` has the codes of the
-    other entries, for what may still work. With the edited tests in the place of those that were written, the first
+    ``broken`` has the tests that have to be edited, each with its codes, or none when the entry of another test is
+    about the same thing: these fail once converted, and all others pass. ``fixes`` has the edits, as text to find in
+    the converted tests and what takes its place; the project is converted again after them. ``others`` has the codes of
+    the other entries, for what may still work. With the edited tests in the place of those that were written, the first
     conversion gives no other entry for a mock. Return the files of that conversion.
     """
     project = tmp_path / "project"
@@ -362,7 +362,7 @@ def check(
     failed, said = run(project, new, *ids) if ids else ({}, "")
     assert not any(failed.values()), said + found
     # The application of the tests takes the place of that of kwik, which is reported in every project.
-    assert sorted(result.codes) == sorted([*filter(None, broken.values()), *others, "CV082"]), found
+    assert sorted(result.codes) == sorted([*" ".join(broken.values()).split(), *others, "CV082"]), found
     unused = set(fixes)
     for name, text in result.files.items():
         for old_text, new_text in fixes.items() if name.startswith("tests/") else ():
@@ -1000,6 +1000,11 @@ def test_objects_that_are_given(tmp_path: Path) -> None:
                     def make(): return MagicMock(**{"send.return_value": 5})
                     monkeypatch.setitem(kwik_app.app.dependency_overrides, get_mailer, make)
                     assert client.get("/send").json() == 5
+                def test_lambda_for_a_dependency(client, kwik_app, monkeypatch):
+                    by = MagicMock()
+                    by.send.return_value = 14
+                    monkeypatch.setitem(kwik_app.app.dependency_overrides, get_mailer, lambda: by)
+                    assert client.get("/send").json() == 14
                 def test_mock_of_a_session():
                     session = MagicMock()
                     session.scalar.return_value.label.return_value = 6
@@ -1021,6 +1026,20 @@ def test_objects_that_are_given(tmp_path: Path) -> None:
                     given = MagicMock(**{"send.return_value": 12})
                     monkeypatch.setattr("app.shelves.Mailer", MagicMock(return_value=given))
                     assert announce() == 12
+                def test_class_in_a_variable(monkeypatch):
+                    made = MagicMock()
+                    made.return_value.send.return_value = 15
+                    monkeypatch.setattr("app.shelves.Mailer", made)
+                    assert announce() == 15
+                def test_class_with_a_spec(monkeypatch):
+                    of_class = MagicMock(spec=Mailer)
+                    of_class.return_value.send.return_value = 16
+                    monkeypatch.setattr("app.shelves.Mailer", of_class)
+                    assert announce() == 16
+                def test_class_that_gives_a_spec(monkeypatch):
+                    made = MagicMock(return_value=MagicMock(spec=Mailer, **{"send.return_value": 17}))
+                    monkeypatch.setattr("app.shelves.Mailer", made)
+                    assert announce() == 17
                 def test_result_of_a_class():
                     with patch("app.shelves.Mailer") as made:
                         made.return_value = given = Mock()
@@ -1043,9 +1062,11 @@ def test_objects_that_are_given(tmp_path: Path) -> None:
             [
                 *("test_mock", "test_session", "test_spec", "test_autospec", "test_fake", "test_fake_repo"),
                 *("test_context", "test_mock_of_a_context", "test_dependency", "test_function_for_a_dependency"),
+                "test_lambda_for_a_dependency",
                 *("test_mock_of_a_session", "test_result_of_a_method", "test_result_of_an_object"),
                 *("test_object_of_a_class", "test_mock_of_a_class", "test_assigned"),
                 *("test_mock_that_gives_a_mock", "test_result_of_a_class"),
+                *("test_class_in_a_variable", "test_class_with_a_spec"),
             ],
             "CV050",
         )
@@ -1062,6 +1083,7 @@ def test_objects_that_are_given(tmp_path: Path) -> None:
             "def test_mock_of_a_context(": "def test_mock_of_a_context(admin_context",
             "assert (await add(MagicMock())).id == 0": "assert (await add(admin_context)).id == 2",
             "    def send": "    async def send",
+            "by = MagicMock()": "by = MagicMock(spec=Mailer)",
             'MagicMock(**{"send': 'MagicMock(spec=Mailer, **{"send',
             "    session = MagicMock()\n    session.scalar": (
                 "    session = MagicMock(spec=AsyncSession)\n"
@@ -1075,6 +1097,10 @@ def test_objects_that_are_given(tmp_path: Path) -> None:
             'fake = Mock(**{"send': 'fake = Mock(spec=Mailer, **{"send',
             "made.return_value = given = Mock()": "made.return_value = given = Mock(spec=Mailer)",
             "sender.by = Mock()": "sender.by = Mock(spec=Mailer)",
+            "    made.return_value.send.return_value = 15": (
+                "    made.return_value = MagicMock(spec=Mailer)\n    made.return_value.send.return_value = 15"
+            ),
+            "of_class = MagicMock(spec=Mailer)": "of_class = MagicMock(return_value=MagicMock(spec=Mailer))",
         },
         "CV050",  # nothing shows that `test_unused` calls no method that awaits
     )
@@ -1424,12 +1450,13 @@ SYNC_CODE = {
 
 
 def test_a_test_of_sync_code_keeps_its_mocks(tmp_path: Path) -> None:
-    """One that has a finding for the session it gives to such code is not changed besides."""
+    """One that has a finding for the session it gives to such code is not changed besides: its mocks have their own."""
     out = check(
         tmp_path,
         SYNC_CODE
         | {
             "tests/test_a.py": """
+                from unittest import TestCase
                 from unittest.mock import MagicMock
                 from fastapi.testclient import TestClient
                 from app import services
@@ -1440,10 +1467,26 @@ def test_a_test_of_sync_code_keeps_its_mocks(tmp_path: Path) -> None:
                 def test_other(monkeypatch):
                     monkeypatch.setattr(services, "add_book", MagicMock(return_value=2))
                     assert services.add_book(None) == 2
+                def test_given(session):
+                    by = MagicMock(**{"send.return_value": 3})
+                    assert total(session) == 1
+                    assert services.deliver(by, None) == 3
+                class TestIn(TestCase):
+                    def test_in_a_test_case(self):
+                        by = MagicMock(**{"send.return_value": 4})
+                        self.assertEqual(services.deliver(by, None), 4)
             """
         },
-        {"test_kept": "CV054"},
+        {"test_kept": "CV051 CV054", "test_given": "CV050 CV054", "test_in_a_test_case": "CV050 CV054"},
         {
+            '"add_book", MagicMock(return_value=1)': '"add_book", AsyncMock(return_value=1)',
+            "def test_given(session)": "async def test_given(sync_session)",
+            "def test_in_a_test_case": "async def test_in_a_test_case",
+            "import TestCase": "import IsolatedAsyncioTestCase",
+            "(TestCase)": "(IsolatedAsyncioTestCase)",
+            "MagicMock(**": "MagicMock(spec=services.Mailer, **",
+            "assert services.deliver(by, None)": "assert (await services.deliver(by, None))",
+            "(services.deliver(by, None)": "(await services.deliver(by, None)",
             "def test_kept(session, monkeypatch, client: TestClient)": "def test_kept(sync_session, monkeypatch)",
             "total(session)": "total(sync_session)",
         },

@@ -4,6 +4,9 @@ What tests do with a client that does not work with kwik's async one, or that ca
 A client that a test makes by hand stays a sync one and is reported where it is made. So is what kwik's client cannot
 do: requests from several threads, ``with client``, and the members of ``TestClient`` that it does not have. When the
 client is given to something that is not followed, nothing shows that its requests are awaited there.
+
+Not seen is a client that leaves a tuple in another way than by an unpacking or a plain index: ``pair[-1]``,
+``pair[i]``, ``pair[:1]``, ``match pair``, ``iter(pair)`` and ``pair + (1,)``.
 """
 
 from __future__ import annotations

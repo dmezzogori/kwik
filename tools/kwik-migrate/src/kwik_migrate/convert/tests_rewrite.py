@@ -16,7 +16,7 @@ What else does not work with an async client or session is reported: see also ``
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import astuple, replace
 from typing import TYPE_CHECKING, cast
 
 import libcst
@@ -28,8 +28,9 @@ from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
 from kwik_migrate.convert.patches import (
     ASYNC_MOCK,
     Patches,
-    is_inside,
+    given_by_override,
     is_left,
+    is_plain_override,
     is_session_dependency,
     listed,
     overrides_in,
@@ -42,6 +43,7 @@ from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
 from kwik_migrate.convert.tests_graph import FixtureGraph
 from kwik_migrate.convert.transform import Hook
 from kwik_migrate.convert.type_names import type_names
+from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
     from collections.abc import Container, Iterable, Iterator, Sequence
@@ -73,21 +75,26 @@ WITHOUT_RUNNER = "`{}` awaits `{}`, which needs the fixture `task_runner` outsid
 FOR_EACH_TEST = "make it a fixture for each test, without a wider `scope`, and request `task_runner` in it"
 
 
-def without_session_overrides(roots: Roots, graph: FixtureGraph, symbols: SymbolIndex) -> Roots:
+def without_settled_overrides(roots: Roots, graph: FixtureGraph, symbols: SymbolIndex) -> Roots:
     """
-    Return the roots without what is not followed of a function that a test puts in the place of ``_get_session``.
+    Return the roots without the overrides in tests that are not followed and need not be.
 
-    The finding for that, which is made here, says to remove it, whatever it runs.
+    For what takes the place of ``_get_session``, the finding that is made here says to remove it, whatever it runs. A
+    lambda that only names an object runs nothing, and ``patches`` looks at the object where it can.
     """
-    items = [
-        (site_of(value, module, symbols), is_session_dependency(dependency, site.scope, symbols))
-        for module, code in graph.clients.code.items()
-        for site, dependency, value in overrides_in(code, symbols)
-    ]
+    settled, open_ = set[CallSite](), set[CallSite]()
+    """The places that put such items in the dictionary, and those that put in others which are not followed."""
+    for module, code in graph.clients.code.items():
+        for site, dependency, value in overrides_in(code, symbols):
+            place, scope = site_of(site.anchor, module, symbols), site.scope
+            is_session = is_session_dependency(dependency, scope, symbols)
+            if is_session or is_plain_override(dependency, value, scope, symbols):
+                settled.add(place)
+            elif isinstance(value, libcst.Lambda) or given_by_override(value, scope, symbols) is None:
+                open_.add(place)
 
     def is_settled(one: Unfollowed) -> bool:
-        inside = [is_session for place, is_session in items if is_inside(place, one)]
-        return bool(inside) and all(inside)
+        return CallSite(one.module, *astuple(one.span)) in settled - open_
 
     return replace(roots, unfollowed=tuple(one for one in roots.unfollowed if not is_settled(one)))
 
