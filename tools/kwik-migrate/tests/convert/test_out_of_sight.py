@@ -341,6 +341,45 @@ def test_a_listener_that_is_removed_again(
     assert [entry.severity for entry in entries] == found, entries
 
 
+ATTACH = "def attach(session: Session, fn):\n    event.listen(session, 'before_flush', {})\n"
+RUN = "async def attach(session: Session, fn):\n    await {}\n"
+
+
+@pytest.mark.parametrize("item", ["ALL['a']", "put"])
+@pytest.mark.parametrize(
+    ("helper", "use", "is_given"),
+    [
+        (ATTACH.format("fn"), "attach(session, {})", False),
+        (ATTACH.format("fn"), "attach(session, fn={})", False),
+        (f"{ATTACH.format('fn')}def more(db: Session, fn):\n    attach(db, fn)\n", "more(session, {})", False),
+        (
+            "class Hub:\n    def attach(self, session: Session, fn):\n        event.listen(session, 'a', fn)\n",
+            "Hub().attach(session, {})",
+            False,
+        ),
+        (RUN.format("session.run_sync(fn)"), "await attach(session, {})", False),
+        (RUN.format("call_sync(session, fn, 1)"), "await attach(session, {})", False),
+        # What gives it to something else as well, or runs it, may give it the async one.
+        (
+            f"{RUN.format('session.run_sync(fn)')}    await asyncio.to_thread(fn, session)\n",
+            "attach(session, {})",
+            True,
+        ),
+        (f"{RUN.format('session.run_sync(fn)')}    fn(session)\n", "attach(session, {})", True),
+        (RUN.format("asyncio.to_thread(fn, session)"), "await attach(session, {})", True),
+        (RUN.format("session.run_sync(partial(fn, session))"), "await attach(session, {})", True),
+    ],
+)
+def test_a_function_that_one_of_the_project_attaches(
+    tmp_path: Path, helper: str, use: str, item: str, *, is_given: bool
+) -> None:
+    """It has the sync session there too, when that is all that is done with it."""
+    source = f"from kwik.bridge import call_sync\n{PUT}ALL = {{'a': put}}\n{helper}"
+    source += f"async def go(session: Session):\n    {KWIK}\n    {use.format(item)}\n"
+    severities = {entry.severity for entry in kept(source_analysis(tmp_path, source))}
+    assert severities <= {"review"} if not is_given else severities == {"edit"}
+
+
 @pytest.mark.parametrize("item", ["ALL['a']", "put"])
 @pytest.mark.parametrize(
     "use",

@@ -87,7 +87,7 @@ class OutOfSight:
         self._reader = LimitedReader(
             facts.symbols, facts.graph.code, facts.graph.callers, is_open=lambda name: name in facts.open
         )
-        self._lent: dict[libcst.Call, bool] = {}
+        self._lent: dict[libcst.BaseExpression, bool] = {}
         self._run: dict[libcst.Call, frozenset[str] | None] = {}
         """The methods that a call of one by its name may run, None when that may be any."""
 
@@ -330,45 +330,48 @@ class OutOfSight:
         for attribute in tables.attributes_with(reference.node):
             for read in tables.unknown_reads(attribute):
                 yield from self._calls_from_table(read)
-        yield from self._around(reference.call)
+        yield from self._around(reference.call, reference.node)
         for function, parameter in references.receiving(reference):
             yield from (self._sites[call] for call in calls_of(function, parameter) if call in self._sites)
         yield from self._calls_from_places(self._facts.kept_where_given(reference))
 
-    def _around(self, call: libcst.Call | None) -> list[Site[libcst.Call]]:
+    def _around(self, call: libcst.Call | None, node: libcst.BaseExpression) -> list[Site[libcst.Call]]:
         """
-        Return a call that gets a function, those that get what it gives, and the calls of that.
+        Return a call that gets a function as ``node``, those that get what it gives, and the calls of that.
 
         They end before the first one that gives the function the sync session: that is the one it has there.
         """
         found = []
         while call is not None:
             site = self._sites.get(call)
-            if site is not None and self._lends_sync(site):
+            if site is not None and self._lends_sync(site, node):
                 break
             found += [site, self._results.get(call)]  # ``table.get(key, function)(session)``
-            call = self._code.receivers.get(call)
+            node, call = call, self._code.receivers.get(call)
         return [site for site in found if site is not None]
 
-    def _lends_sync(self, site: Site[libcst.Call]) -> bool:
+    def _lends_sync(self, site: Site[libcst.Call], node: libcst.BaseExpression) -> bool:
         """
-        Tell whether a call gives a function the sync session inside the async one that it gets.
+        Tell whether a call gives a function, its argument ``node``, the sync session inside the async one that it gets.
 
-        What looks a listener up, or removes it, has the session for that and does not call it.
+        So does a function of the project that only gives it to such calls. What looks a listener up does not call it.
         """
-        if site.node not in self._lent:
+        if node not in self._lent:
+            self._lent[node] = False  # for a function that gives it to itself
             lending = names.LISTENER_FUNCTIONS | {names.BRIDGE_CALL}
-            self._lent[site.node] = self._symbols.resolve(site.node.func, site.scope) in lending or (
+            is_lent = self._symbols.resolve(site.node.func, site.scope) in lending or (
                 run_sync_callback(site.node, module=site.module, function=site.owner, symbols=self._symbols) is not None
             )
-        return self._lent[site.node]
+            uses = [(self._sites[call], one) for call, one in self._facts.references.given_on(site, node)]
+            self._lent[node] = is_lent or (bool(uses) and all(self._lends_sync(*use) for use in uses))
+        return self._lent[node]
 
     def _calls_from_table(self, name: libcst.BaseExpression) -> Iterator[Site[libcst.Call]]:
         """Yield the calls of a function from where ``name`` puts it, and those that get it there, as of a thread."""
         tables = self._facts.references.tables
         yield from tables.calls_of(name)
-        for call in tables.given_to(name):
-            yield from self._around(call)
+        for call, node in tables.given_to(name):
+            yield from self._around(call, node)
 
     def _calls_from_places(self, places: Iterable[Place]) -> Iterator[Site[libcst.Call]]:
         """Yield the same for a function that code keeps in some places."""

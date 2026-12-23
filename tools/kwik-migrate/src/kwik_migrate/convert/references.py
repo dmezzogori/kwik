@@ -348,6 +348,26 @@ class References:
                     pending += [(call, node, receiver.scope) for call, node in uses.given]
         yield from (site.node for site in self._calls_of([reference.node]))
 
+    def given_on(
+        self, site: Site[libcst.Call], node: libcst.BaseExpression
+    ) -> list[tuple[libcst.Call, libcst.BaseExpression]]:
+        """
+        Return the calls to which a function of the project gives ``node``, an argument of a call of it.
+
+        Each comes with the name that it has there. There are none when more is done with it, as in ``partial``.
+        """
+        call, found = site.node, list[tuple[libcst.Call, libcst.BaseExpression]]()
+        for receiver in self._receivers(call.func, site.scope):
+            name = parameter_of(receiver, call, node, is_bound=self._is_bound(receiver, call.func, site.scope))
+            if name is None:
+                return []
+            for own, uses in self._names_in(receiver, name):
+                is_changed = any(not isinstance(given, libcst.Name) for _, given in uses.given)
+                if uses.is_open or uses.is_in_closure or is_changed or calls_of(receiver, own):
+                    return []
+                found += uses.given
+        return found
+
     def _asks(self, call: libcst.Call | None, scope: Scope) -> bool:
         """Tell whether a call asks if its argument is a coroutine function, also about what it is a wrapper of."""
         name = None if call is None else self._symbols.resolve(call.func, scope)

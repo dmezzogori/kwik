@@ -305,21 +305,22 @@ class Tables:
         found = [gone for holder, (gone, *_) in self._gone.get(name, {}).items() if holder not in without]
         return min(found, key=self._place, default=None)
 
-    def given_to(self, name: libcst.BaseExpression) -> list[libcst.Call]:
-        """Return the calls that get the function itself from there: of ``partial``, a thread and code not in sight."""
+    def given_to(self, name: libcst.BaseExpression) -> list[tuple[libcst.Call, libcst.BaseExpression]]:
+        """Return the calls that get the function itself from there, as of a thread, each with that argument."""
         self.given_away(name, without=frozenset())  # reads the modules
         gone = sorted((one for some in self._gone.get(name, {}).values() for one in some), key=self._place)
-        found = [one.call for one in gone if one.call is not None and self.gives(one.node, one.scope, name)]
+        found = [(one.call, one.node) for one in gone if one.call is not None and self.gives(one.node, one.scope, name)]
         return [*self._in_partial.get(name, ()), *found]
 
     @cached_property
-    def _in_partial(self) -> dict[libcst.BaseExpression, list[libcst.Call]]:
+    def _in_partial(self) -> dict[libcst.BaseExpression, list[tuple[libcst.Call, libcst.BaseExpression]]]:
         """The calls of ``partial``, by the names that put their functions in a table."""
-        found: dict[libcst.BaseExpression, list[libcst.Call]] = {}
+        found: dict[libcst.BaseExpression, list[tuple[libcst.Call, libcst.BaseExpression]]] = {}
         for site in self._code.calls:
             if not site.is_quoted and self._symbols.resolve(site.node.func, site.scope) == names.PARTIAL:
-                for thing in self._read(argument(site.node, 0) or site.node.func, site.scope):
-                    found.setdefault(thing.node, []).append(site.node)
+                given = argument(site.node, 0) or site.node.func
+                for thing in self._read(given, site.scope):
+                    found.setdefault(thing.node, []).append((site.node, given))
         return found
 
     def _related(self, cls: str) -> list[str]:
