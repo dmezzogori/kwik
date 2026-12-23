@@ -13,6 +13,7 @@ import libcst.matchers as m
 import pytest
 from kwik_migrate.convert import names
 from kwik_migrate.convert.manifest import Manifest
+from kwik_migrate.convert.scopes import RawFunction
 from kwik_migrate.convert.symbols import UNKNOWN, SymbolIndex
 
 from .conftest import build, project
@@ -1138,6 +1139,302 @@ def test_a_project_fixture_hides_the_kwik_fixture_type(tmp_path: Path, files: di
     assert (session.type, session.fixture) == (None, "session")
     assert local(s, "tests.test_m.test_f", "session") is None
     assert s.resolve(expression("session.get"), s.functions["tests.test_m.test_f"].scope) is None
+
+
+def fixtures_of(s: SymbolIndex, function: RawFunction, name: str) -> list[str | None]:
+    """Return the functions of the fixtures of the project that a request may get, None for one that is not known."""
+    return [one and one.function and one.function.name for one in s.fixtures_filling(function, name)]
+
+
+MAKES = "import pytest\nimport functools\nfrom kwik.database import create_session\n"
+BODY = "(engine):\n    return create_session(engine)\n"
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        # The marker is kept in a variable, called or not, also of another module, or in a ``partial``.
+        ({"tests/test_m.py": f"{MAKES}fx = pytest.fixture\n@fx\ndef db{BODY}"}, "tests.test_m.db"),
+        ({"tests/test_m.py": f"{MAKES}fx = pytest.fixture(scope='module')\n@fx\ndef db{BODY}"}, "tests.test_m.db"),
+        ({"tests/test_m.py": f"{MAKES}fx = pytest.fixture(name='db')\n@fx\ndef other{BODY}"}, "tests.test_m.other"),
+        (
+            {"tests/test_m.py": f"{MAKES}fx = functools.partial(pytest.fixture, name='db')\n@fx()\ndef other{BODY}"},
+            "tests.test_m.other",
+        ),
+        (
+            {
+                "tests/marks.py": "import pytest\nfx = pytest.fixture(scope='module')\n",
+                "tests/test_m.py": f"{MAKES}from tests.marks import fx\n@fx\ndef db{BODY}",
+            },
+            "tests.test_m.db",
+        ),
+        # The function is given to the marker by hand.
+        ({"tests/test_m.py": f"{MAKES}def raw{BODY}db = pytest.fixture(raw)\n"}, "tests.test_m.raw"),
+        ({"tests/test_m.py": f"{MAKES}def raw{BODY}x = pytest.fixture(name='db')(raw)\n"}, "tests.test_m.raw"),
+        (
+            {
+                "tests/fakes.py": f"{MAKES}def raw{BODY}made = pytest.fixture(raw)\n",
+                "tests/test_m.py": "from tests.fakes import made as db\n",
+            },
+            "tests.fakes.raw",
+        ),
+        # A fixture has a second name, in the module that defines it or in another one.
+        ({"tests/test_m.py": f"{MAKES}@pytest.fixture\ndef fake{BODY}db = fake\n"}, "tests.test_m.fake"),
+        (
+            {
+                "tests/fakes.py": f"{MAKES}@pytest.fixture\ndef fake{BODY}",
+                "tests/test_m.py": "from tests import fakes\ndb = fakes.fake\n",
+            },
+            "tests.fakes.fake",
+        ),
+        (
+            {
+                "tests/fakes.py": f"{MAKES}@pytest.fixture\ndef fake{BODY}db = fake\n",
+                "tests/test_m.py": "from tests.fakes import db\n",
+            },
+            "tests.fakes.fake",
+        ),
+        # A plugin that lies beside the conftest that names it, or in a directory without ``__init__.py`` there.
+        (
+            {
+                "tests/conftest.py": "pytest_plugins = ('beside',)\n",
+                "tests/beside.py": f"{MAKES}@pytest.fixture\ndef db{BODY}",
+            },
+            "tests.beside.db",
+        ),
+        (
+            {
+                "tests/conftest.py": "pytest_plugins = ['support.more']\n",
+                "tests/support/more.py": f"{MAKES}@pytest.fixture\ndef db{BODY}",
+            },
+            "tests.support.more.db",
+        ),
+    ],
+)
+def test_how_a_fixture_can_be_made(tmp_path: Path, files: dict[str, str], expected: str) -> None:
+    """Each of these is what pytest gives a test that asks for ``db``, and nothing else can be."""
+    test = "def test_f(db):\n    db.get(1)\n"
+    s = project(tmp_path, files | {"tests/test_m.py": files.get("tests/test_m.py", "") + test})
+    function = s.raw_functions[s.functions["tests.test_m.test_f"].scope]
+    assert fixtures_of(s, function, "db") == [expected]
+    assert s.functions[expected].pytest_role == "fixture"
+    assert [parameter.fixture for parameter in s.functions[expected].parameters] == ["engine"]
+    assert local(s, "tests.test_m.test_f", "db") == SESSION
+
+
+@pytest.mark.parametrize("value", ["pytest.fixture(scope='module')", "functools.partial(pytest.fixture, name='db')"])
+def test_a_marker_is_no_fixture(tmp_path: Path, value: str) -> None:
+    """A variable that holds what makes fixtures has the name of none."""
+    s = project(tmp_path, {"tests/test_m.py": f"{MAKES}db = {value}\ndef test_f(db): ...\n"})
+    assert fixtures_of(s, s.raw_functions[s.functions["tests.test_m.test_f"].scope], "db") == []
+
+
+@pytest.mark.parametrize(
+    ("mark", "expected"),
+    [
+        ("'client, x', [], indirect=True", ["client", None, "session"]),
+        ("'client, x', [], True", ["client", None, "session"]),
+        ("('client', 'x'), [], indirect=['client']", ["client", None, "session"]),
+        ("('client', 'x'), [], indirect=['x']", [None, None, "session"]),
+        ("('client', 'x'), [], indirect=False", [None, None, "session"]),
+        ("('client', 'x'), [], indirect=NAMES", [None, None, "session"]),
+    ],
+)
+def test_indirect_parameters(tmp_path: Path, mark: str, expected: list[str | None]) -> None:
+    """A fixture fills the parameters that ``indirect`` gives to it, and the values of the mark the others."""
+    source = f"import pytest\n@pytest.mark.parametrize({mark})\ndef test_f(client, x, session): ...\n"
+    s = project(tmp_path, {"tests/test_m.py": source})
+    assert [parameter.fixture for parameter in s.functions["tests.test_m.test_f"].parameters] == expected
+
+
+def test_a_name_that_is_a_fixture_twice(tmp_path: Path) -> None:
+    """Which of the two is there may depend on a condition, so both count."""
+    fixture = "import pytest\n@pytest.fixture\ndef {}(): ...\n"
+    source = f"{fixture.format('own')}db = own\nif own:\n    from tests.fakes import other as db\ndef test_f(db): ...\n"
+    s = project(tmp_path, {"tests/fakes.py": fixture.format("other"), "tests/test_m.py": source})
+    function = s.raw_functions[s.functions["tests.test_m.test_f"].scope]
+    assert set(fixtures_of(s, function, "db")) == {"tests.test_m.own", "tests.fakes.other"}
+
+
+@pytest.mark.parametrize(
+    ("other", "expected"),
+    [
+        ("@pytest.fixture\ndef db(): ...\n", ["tests.plugin.db"]),
+        ("@pytest.fixture(name=str())\ndef made(): ...\n", ["tests.plugin.made", None]),
+        ("", []),
+    ],
+)
+def test_a_fixture_that_asks_for_its_own_name(tmp_path: Path, other: str, expected: list[str | None]) -> None:
+    """It gets the next one out, which is known when nothing else has the name."""
+    files = {
+        "tests/conftest.py": "pytest_plugins = ['tests.plugin', 'tests.second']\n",
+        "tests/plugin.py": f"import pytest\n{other}",
+        "tests/second.py": "import pytest\n@pytest.fixture\ndef db(db): ...\n",
+    }
+    s = project(tmp_path, files)
+    assert fixtures_of(s, s.raw_functions[s.functions["tests.second.db"].scope], "db") == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "leads"),
+    [
+        ("def test_d(thing): ...\n", True),
+        ("@pytest.fixture\ndef other(thing): ...\ndef test_d(other): ...\n", True),
+        ("pytestmark = pytest.mark.usefixtures('thing')\ndef test_d(): ...\n", True),
+        # A mark may be in a variable, also of another module, and in a list there.
+        ("db = pytest.mark.usefixtures('thing')\n@db\ndef test_d(): ...\n", True),
+        ("from tests.base import with_thing\n@with_thing\nclass TestD:\n    def test_d(self): ...\n", True),
+        ("db = [pytest.mark.usefixtures('thing')]\nmarks = db\npytestmark = marks\ndef test_d(): ...\n", True),
+        ("db = pytest.mark.usefixtures('thing')\npytestmark = [pytest.mark.slow, db]\ndef test_d(): ...\n", True),
+        ("db = pytest.mark.usefixtures('thing')\ndb = pytest.mark.slow\ndef test_d(): ...\n", False),
+        ("def test_d(request):\n    request.getfixturevalue('thing')\n", True),
+        # It may be any fixture.
+        (
+            (
+                "@pytest.fixture\ndef get(request):\n    return lambda name: request.getfixturevalue(name)\n"
+                "def test_d(get): ...\n"
+            ),
+            True,
+        ),
+        ("@pytest.mark.parametrize(NAMES, [])\ndef test_d(thing): ...\n", True),
+        # The tests of a base class run in the classes that derive from it, and pytest runs those of ``unittest``.
+        ("from tests.base import Base\nclass TestD(Base): ...\n", True),
+        (
+            (
+                "import unittest\nclass Books(unittest.TestCase):\n    @pytest.fixture(autouse=True)\n"
+                "    def setup(self, thing): ...\n    def test_d(self): ...\n"
+            ),
+            True,
+        ),
+        # A fixture of kwik requests one of the project.
+        ("def test_d(client): ...\n", True),
+        ("def test_d(session): ...\n", False),
+        ("def helper(thing): ...\nclass Other:\n    def test_d(self, thing): ...\ndef test_d(): ...\n", False),
+    ],
+)
+def test_the_tests_that_lead_to_a_fixture(tmp_path: Path, source: str, *, leads: bool) -> None:
+    """What a deeper conftest puts in the place of kwik's session counts when a test there leads to the fixture."""
+    files = {
+        "tests/conftest.py": (
+            "import pytest\n@pytest.fixture\ndef thing(session): ...\n@pytest.fixture\ndef kwik_app(thing): ...\n"
+        ),
+        "tests/base.py": (
+            "import pytest\nwith_thing = pytest.mark.usefixtures('thing')\n"
+            "class Base:\n    def test_b(self, thing): ...\n"
+        ),
+        "tests/test_a.py": "def test_a(thing): ...\n",
+        "tests/deep/conftest.py": "import pytest\n@pytest.fixture\ndef session(): ...\n",
+        "tests/deep/test_d.py": f"import pytest\n{source}",
+    }
+    s = project(tmp_path, files)
+    found = s.fixtures_filling(s.raw_functions[s.functions["tests.conftest.thing"].scope], "session")
+    assert {one and (one.kwik or one.function.name) for one in found} == (
+        {"session", "tests.deep.conftest.session"} if leads else set()
+    )
+
+
+FROM_PLUGINS = {
+    "('tests.one', 'tests.two')": "tests.two.session",
+    "('tests.two', 'tests.one')": "tests.one.session",
+    # Each is loaded once, and before those that it names.
+    "('tests.two', 'tests.one', 'tests.two')": "tests.one.session",
+    "('tests.names_two', 'tests.one')": "tests.one.session",
+    "('tests.one', 'tests.names_two')": "tests.two.session",
+    "('tests.names_two', 'tests.names_two')": "tests.two.session",
+    "('kwik.testing.fixtures', 'tests.one')": "tests.one.session",
+    "('tests.one', 'kwik.testing.fixtures')": "session",
+    "('tests.one', 'kwik.testing.fixtures', 'tests.two')": "tests.two.session",
+    "('tests.one', 'kwik.testing.fixtures', 'kwik.testing.fixtures.factories')": "session",
+    "NAMES": "tests.one.session tests.two.session",
+}
+
+
+@pytest.mark.parametrize("plugins", FROM_PLUGINS)
+def test_the_order_of_the_plugins(tmp_path: Path, plugins: str) -> None:
+    """The one that pytest loads last wins, also over that of kwik."""
+    fixture = "import pytest\n@pytest.fixture\ndef session(): ...\n"
+    files = {
+        "tests/conftest.py": f"pytest_plugins = {plugins}\n",
+        "tests/one.py": fixture,
+        "tests/two.py": fixture,
+        "tests/names_two.py": "pytest_plugins = 'tests.two'\n",
+        "tests/test_m.py": "def test_f(session): ...\n",
+    }
+    s = project(tmp_path, files)
+    function = s.raw_functions[s.functions["tests.test_m.test_f"].scope]
+    found = s.fixtures_filling(function, "session") or [s.kwik_fixture_at("session", function)]
+    assert " ".join(one.kwik or one.function.name for one in found if one) == FROM_PLUGINS[plugins]
+
+
+def test_the_plugins_of_a_test_module(tmp_path: Path) -> None:
+    """They are loaded after those of the conftest."""
+    fixture = "import pytest\n@pytest.fixture\ndef db(): ...\n"
+    files = {
+        "tests/conftest.py": "pytest_plugins = ('tests.one',)\n",
+        "tests/one.py": fixture,
+        "tests/two.py": fixture,
+        "tests/a_test.py": "pytest_plugins = ('tests.two',)\ndef test_f(db): ...\n",
+    }
+    s = project(tmp_path, files)
+    assert s.registered_plugins() == ("tests.one", "tests.two")
+    assert fixtures_of(s, s.raw_functions[s.functions["tests.a_test.test_f"].scope], "db") == ["tests.two.db"]
+
+
+def test_a_name_that_is_new_in_a_plugin_before_that_of_kwik(tmp_path: Path) -> None:
+    """Kwik's plugin of 1.x has no fixture of that name, so the one of the project is what the tests get."""
+    fixture = "import pytest\n@pytest.fixture\ndef {}(): ...\n"
+    files = {
+        "tests/conftest.py": "pytest_plugins = ('tests.one', 'kwik.testing.fixtures')\n",
+        "tests/one.py": fixture.format("sync_session") + fixture.format("engine"),
+        "tests/test_m.py": "def test_f(sync_session, engine): ...\n",
+    }
+    s = project(tmp_path, files)
+    function = s.raw_functions[s.functions["tests.test_m.test_f"].scope]
+    assert fixtures_of(s, function, "sync_session") == ["tests.one.sync_session"]
+    assert fixtures_of(s, function, "engine") == []
+
+
+def test_a_module_that_nothing_loads(tmp_path: Path) -> None:
+    """Its fixtures may be meant when there is no other, but not next to those of a plugin."""
+    fixture = "import pytest\n@pytest.fixture\ndef {}(): ...\n"
+    files = {
+        "tests/conftest.py": "pytest_plugins = ['tests.plugin']\n",
+        "tests/plugin.py": fixture.format("db"),
+        "tests/unused.py": fixture.format("db") + fixture.format("other"),
+        "tests/test_m.py": "def test_f(db, other): ...\n",
+    }
+    s = project(tmp_path, files)
+    function = s.raw_functions[s.functions["tests.test_m.test_f"].scope]
+    assert fixtures_of(s, function, "db") == ["tests.plugin.db"]
+    assert fixtures_of(s, function, "other") == ["tests.unused.other", None]
+
+
+def test_a_kwik_fixture_under_another_name(tmp_path: Path) -> None:
+    """A fixture of kwik that is imported under another name, or gets a second one, is still that fixture."""
+    files = {
+        "tests/conftest.py": (
+            "import pytest\nfrom kwik.testing.fixtures import session as kwik_session, user_factory\n"
+            "users = user_factory\n@pytest.fixture\ndef session(kwik_session):\n    return kwik_session\n"
+        ),
+        "tests/test_m.py": "def test_f(session, users): ...\n",
+    }
+    s = project(tmp_path, files)
+    assert [p.fixture for p in s.functions["tests.conftest.session"].parameters] == ["session"]
+    assert local(s, "tests.conftest.session", "kwik_session") == "kwik.database.KwikAsyncSession"
+    assert [p.fixture for p in s.functions["tests.test_m.test_f"].parameters] == ["session", "user_factory"]
+
+
+def test_what_a_library_puts_in_the_place_of_a_kwik_fixture(tmp_path: Path) -> None:
+    """Tests that import something of the name may get another fixture; elsewhere such an import says nothing."""
+    test = "def test_f(session, client): ...\n"
+    files = {
+        "tests/conftest.py": "from vendor.fixtures import make as session\n",
+        "tests/test_m.py": test,
+        "src/app/m.py": "from vendor import client\n",
+    }
+    s = project(tmp_path, files)
+    session, client = s.functions["tests.test_m.test_f"].parameters
+    assert (session.type, client.type) == (None, "kwik.testing.KwikClient")
 
 
 def test_the_annotation_of_a_fixture_parameter_wins(tmp_path: Path) -> None:

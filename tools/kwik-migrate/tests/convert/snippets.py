@@ -156,7 +156,7 @@ def convert_files(tmp_path: Path, files: dict[str, str]) -> Project:
     again = convert(tmp_path, config, manifest)
     assert again.sources == {}
     codes = {entry.code for entry in result.entries}
-    is_dropped = not codes.isdisjoint({"CV011", "CV030"})
+    is_dropped = not codes.isdisjoint({"CV011", "CV022", "CV030", "CV054"})
     assert {entry.code for entry in again.entries} <= codes | ({"CV010"} if is_dropped else set())
     texts = {tmp_path / name: text for name, text in files.items() if name.endswith(".py")} | result.sources
     return Project(

@@ -15,7 +15,7 @@ from kwik_migrate.convert.analysis import Analysis
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.pipeline import convert
-from kwik_migrate.convert.report_state import report
+from kwik_migrate.convert.report_state import OTHER_OBJECT, OWN_SESSION, report
 from kwik_migrate.report import Entry
 
 from tests.conftest import write
@@ -686,6 +686,61 @@ def test_function_that_stays_sync_with_a_session_of_the_application(tmp_path: Pa
     """
     [entry] = check(tmp_path, f"class H(Hook):\n    def emit(self, app):  # CV021\n        {body}\n")
     assert entry.fix == "give it a sync engine or session of its own: it cannot use one of the async code"
+
+
+@pytest.mark.parametrize(
+    ("body", "fix"),
+    [
+        ("made(Context(session=session, user=None))", OTHER_OBJECT),
+        ("return Context(session, None)", OTHER_OBJECT),
+        ("return NoUserCtx(session=session, user=None)", OTHER_OBJECT),
+        ("return Context[None](session=session, user=None)", OTHER_OBJECT),
+        ("return Context(session=create_session(create_engine()), user=None)", OTHER_OBJECT),
+        ("with session_scope(eng) as s:\n        made(Context(session=s, user=None))", OTHER_OBJECT),
+        # What it does with the session itself is right, or needs one of its own as well.
+        ("session = Session(eng)\n    session.scalar(1)\n    made(Context(session, None))", OTHER_OBJECT),
+        ("session.scalar(1)\n    made(Context(session, None))", f"{OWN_SESSION}; {OTHER_OBJECT}"),
+    ],
+)
+def test_context_in_a_function_that_stays_sync(tmp_path: Path, body: str, fix: str) -> None:
+    """In 2.0 a context refuses a sync session, so the function has an entry that says what to give in its place."""
+    kept = f"from kwik.crud import NoUserCtx\ndef main(session: Session):  # CV027\n    {body}\n"
+    [entry] = check(tmp_path, "", kept=kept)
+    assert (entry.severity, entry.family) == ("edit", "conversion")
+    assert "makes a `Context`, which refuses a sync session in 2.0: the `keep_sync` setting" in entry.message
+    assert entry.fix == fix
+
+
+@pytest.mark.parametrize(
+    ("source", "kept"),
+    [
+        # Its session is an async one, or nothing says which it is.
+        (f"{GET}def route(session: Session):\n    return Context(session, None)\n", ""),
+        ("def get_context(session: Session):\n    return Context(session, None)\n", ""),
+        # It has the entry for the coroutine that gets the context.
+        ("", f"def main(session: Session):\n    {KWIK.replace('None', 'Context(session, None)')}\n"),
+        ("", "class Context: ...\ndef main(session: Session):\n    made(Context(session, None))\n"),
+        # What it is given is no session.
+        ("", "class Fake: ...\ndef main():\n    made(Context(Fake(), None), Context(session=None, user=None))\n"),
+    ],
+)
+def test_context_that_is_right_or_reported(tmp_path: Path, source: str, kept: str) -> None:
+    """It gets no entry of its own."""
+    check(tmp_path, source, kept=kept)
+
+
+def test_context_on_a_sync_session_in_async_code(tmp_path: Path) -> None:
+    """There it is reported as well: the session is a sync one for certain."""
+    source = f"{GET}def route():  # CV027\n    return made(Context(Session(eng), None))\n"
+    [entry] = check(tmp_path, source)
+    assert entry.fix == OTHER_OBJECT
+
+
+def test_context_on_a_session_whose_factories_stay_sync(tmp_path: Path) -> None:
+    """Nothing async uses what they make, so it is a sync one also where no setting keeps the function sync."""
+    source = "def nightly():  # CV027\n    s = create_session(create_engine(1))\n    made(Context(s, None))\n"
+    [entry] = check(tmp_path, source)
+    assert entry.fix == OTHER_OBJECT
 
 
 def test_other_reads_of_the_factory_in_a_function_that_stays_sync(tmp_path: Path) -> None:

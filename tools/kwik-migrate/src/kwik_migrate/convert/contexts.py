@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import libcst
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.calls import is_finalizer
 from kwik_migrate.convert.decorators import Decorators, inner_functions
 from kwik_migrate.convert.inference import PROPERTIES, argument, is_accessor
 from kwik_migrate.convert.references import References
@@ -37,8 +38,11 @@ DELEGATING = "generator with `yield from` or a returned value, which an async on
 VARIANT = "sync variant of a function that is also defined as async"
 WRAPPER = "wrapper of a decorator, which may be around functions that stay sync too"
 CALLBACK = "callback that is called without being awaited"
+FINALIZER = "finalizer, which pytest calls without awaiting it"
 RUN_SYNC = "function run by `run_sync`"
 BRIDGED = "function run by the bridge of kwik"
+CALLED = frozenset({CALLBACK, FINALIZER})
+"""The reasons of the functions that are called where they are given away, with what they have from there."""
 STORE_FACTORY = "factory of a store of auth sessions, which 2.0 refuses as a coroutine function"
 ENGINE_CALLBACK = "callback of `on_engine_created`, which 2.0 refuses as a coroutine function"
 
@@ -134,9 +138,11 @@ def consumer_of(reference: ValueReference, symbols: SymbolIndex) -> str | None:
     if name in names.EVENT_QUERIES:
         return None
     method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
-    if name in names.SYNC_CONSUMERS or method in names.SYNC_CONSUMER_METHODS:
-        return CALLBACK
-    return CALLBACK if name.startswith(names.SYNC_CONSUMER_PACKAGES) and method != names.RUN_SYNC else None
+    if method == names.FINALIZER:
+        return FINALIZER
+    is_consumer = name in names.SYNC_CONSUMERS or method in names.SYNC_CONSUMER_METHODS
+    is_of_library = name.startswith(names.SYNC_CONSUMER_PACKAGES) and method != names.RUN_SYNC
+    return CALLBACK if is_consumer or is_of_library else None
 
 
 def _store_factories(symbols: SymbolIndex, roots: Roots) -> Iterator[tuple[str, str]]:
@@ -170,15 +176,24 @@ def _by_definition(info: FunctionInfo, symbols: SymbolIndex, roots: Roots) -> st
     is_special = name.startswith("__") and name.endswith("__") and name not in AWAITABLE_METHODS
     if is_special and (info.class_name is not None or info.scope.parent is symbols.module_scopes[info.module]):
         return SPECIAL_METHOD
+    if (reason := _by_decorator(info)) is not None:
+        return reason
+    reason = _of_generator(info, symbols, roots) if info.is_generator else None
+    return reason if names.CACHES.isdisjoint(info.decorators) else CACHED
+
+
+def _by_decorator(info: FunctionInfo) -> str | None:
+    """Return the reason that a decorator gives, but for one that keeps results."""
     if not PROPERTIES.isdisjoint(info.decorators) or is_accessor(info.node):
         return PROPERTY
     if given := [GIVEN_TO[decorator] for decorator in info.decorators if decorator in GIVEN_TO]:
         return given[0]
+    if any(is_finalizer(decorator.decorator) for decorator in info.node.decorators):
+        return FINALIZER
     for package, reason in (("pydantic.", VALIDATOR), ("sqlalchemy.", SQLALCHEMY)):
         if any(name.startswith(package) and name not in names.COROUTINE_DECORATORS for name in info.decorators):
             return reason
-    reason = _of_generator(info, symbols, roots) if info.is_generator else None
-    return reason if names.CACHES.isdisjoint(info.decorators) else CACHED
+    return None
 
 
 def _of_generator(info: FunctionInfo, symbols: SymbolIndex, roots: Roots) -> str | None:

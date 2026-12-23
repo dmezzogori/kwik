@@ -14,10 +14,11 @@ from kwik_migrate.convert import (
     report_state,
     rewrite_core,
     rewrite_special,
+    tests_graph,
 )
 from kwik_migrate.convert.analysis import analyse
 from kwik_migrate.convert.roots import find_roots
-from kwik_migrate.convert.symbols import SymbolIndex
+from kwik_migrate.convert.symbols import ROOT_CONFTEST, SymbolIndex
 from kwik_migrate.convert.transform import LINE_END, ModuleTransformer
 from kwik_migrate.index import SRC_DIR, ProjectIndex
 from kwik_migrate.report import Entry
@@ -36,6 +37,7 @@ HOOKS: tuple[Callable[[ModuleContext], Hook], ...] = (
     rewrite_core.CoreRewrites,
     rewrite_special.SpecialRewrites,
     celery.CeleryTasks,
+    tests_graph.FixtureRewrites,
 )
 """What edits each module, in this order: core, special rewrites, tasks of Celery, tests. See ``transform.Hook``."""
 
@@ -43,6 +45,7 @@ REPORTS: tuple[Callable[[Analysis, Config], list[Entry]], ...] = (
     rewrite_core.report,
     report_calls.report,
     report_blocking.report,
+    tests_graph.report,
     report_state.report,
     celery.report,
 )
@@ -69,19 +72,27 @@ class ConvertResult:
     """The encoding of each of them: with it, the source gives the bytes to write."""
 
 
+def indexed_paths(root: Path, config: Config) -> list[Path]:
+    """Return the directories and files that the conversion of a project reads."""
+    sources = root / SRC_DIR
+    paths = [sources if sources.is_dir() else root, root / config.tests_path, root / ROOT_CONFTEST]
+    return [path for path in paths if path.exists()]
+
+
 def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
     """
     Convert the project at ``root``: its ``src`` directory, or all of it without one, and its tests.
+
+    ``conftest.py`` beside them is one of the tests: pytest wants the plugins there.
 
     The analysis decides for the whole project at once, and then each module is rewritten in one pass. When ``root``
     was converted before, nothing changes. A file that cannot be rewritten stays as it is and has a ``PARSE`` entry
     that says why; the others are converted.
     """
-    sources = root / SRC_DIR
-    paths = [sources if sources.is_dir() else root, root / config.tests_path]
-    index = ProjectIndex.build([path for path in paths if path.exists()], root=root, exclude=config.exclude)
+    index = ProjectIndex.build(indexed_paths(root, config), root=root, exclude=config.exclude)
     symbols = SymbolIndex.build(index, manifest, tests_path=config.tests_path)
-    analysis = analyse(symbols, find_roots(symbols, config, manifest), config, manifest)
+    fixtures = tests_graph.FixtureGraph.build(symbols, config, manifest)
+    analysis = analyse(symbols, find_roots(symbols, config, manifest), config, manifest, fixtures)
     analysis, entries = purity.with_pure_dependencies(analysis, config)
     entries += [
         *(replace(error, fix=CORRECT_IT, severity="edit") for error in index.parse_errors),

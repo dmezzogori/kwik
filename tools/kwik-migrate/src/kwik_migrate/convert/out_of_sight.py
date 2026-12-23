@@ -350,6 +350,8 @@ class OutOfSight:
 
     def _takes_a_function(self, binding: Received) -> bool:
         kind, param = binding.function.parameters[binding.position]
+        if param.name.value in self._symbols.fixture_parameters(binding.function):
+            return False  # the graph of the fixtures knows what calls the function that one gives
         if kind.startswith("var_") or param.annotation is None:
             return not kind.startswith("var_")
         annotation, scope = param.annotation.annotation, binding.function.outer

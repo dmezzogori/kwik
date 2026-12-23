@@ -81,6 +81,7 @@ class UnresolvedCalls:
             *self._offloads,
         }
         """The places that the analysis awaits, leaves for a reason, or reports."""
+        self._blocked = analysis.blocked
         reported = {(item.site, item.target) for item in analysis.blocked if item.entry is not None}
         self._reported = {(item.holder, item.target) for item in analysis.blocked if item.code is not None}
         """What the entries of the analysis are about, by the code that they name."""
@@ -102,6 +103,9 @@ class UnresolvedCalls:
         self._wrapped: dict[libcst.CSTNode, list[str]] = {}
         """The calls that wrappers make of functions that are coroutines already, where they have to change for them."""
         self._hidden = HiddenNames(self._symbols)
+        fixtures = (info for info in self._symbols.functions.values() if info.pytest_role == "fixture")
+        raws = (self._symbols.raw_functions[info.scope] for info in fixtures)
+        self._given_by_fixtures = {value for raw in raws for value in self._facts.uses.held.given_by(raw)}
         self._find_converted()
 
     def _find_converted(self) -> None:
@@ -130,7 +134,7 @@ class UnresolvedCalls:
 
     def find(self) -> Iterator[Found]:
         """Yield each call that may give a coroutine, and that nothing explains."""
-        settled: set[libcst.CSTNode] = {*self._code.awaited, *self._facts.more}
+        settled: set[libcst.CSTNode] = {*self._code.awaited, *self._facts.fixtures.calls}
         # ``@x.get("/")`` gives a decorator, and no coroutine.
         settled |= {site.node for site, _ in self._code.decorators}
         for called in find_called(self._code.calls, self._symbols):
@@ -139,9 +143,9 @@ class UnresolvedCalls:
             targets, is_known = self._targets(called)
             if not targets or self._is_explained(called) or self._is_run(called, targets):
                 continue
-            if self._is_told(called) or self._hidden.is_behind(called.func, called.site.scope):
+            if self._is_told(called) or (is_known and self._is_followed(called, targets)):
                 continue
-            if self._is_made_by_value(called):
+            if self._hidden.is_behind(called.func, called.site.scope) or self._is_made_by_value(called):
                 continue
             is_already = all(map(self._is_already, targets))
             if not self._may_be_right(called, is_already=is_already):
@@ -167,7 +171,8 @@ class UnresolvedCalls:
 
     def _is_explained(self, called: Called) -> bool:
         """Tell whether the analysis says what becomes of a call, or leaves the whole function around it alone."""
-        if called.site.caller in self._analysis.excluded or self._analysis.is_in_left_task(called.site.caller):
+        analysis, caller = self._analysis, called.site.caller
+        if caller in analysis.excluded or analysis.is_in_left_task(caller) or analysis.is_in_left_test(caller):
             return True
         known = self._named.get(called.site.node, ()) if called.runs == "later" else ()
         if any((called.site.caller, name) in self._reported for name in known):
@@ -195,6 +200,19 @@ class UnresolvedCalls:
         values = [(node, at.module) for node, at in behind]
         values += [(arg.value, module) for node, module in values if isinstance(node, libcst.Call) for arg in node.args]
         return any(CallSite(module, *astuple(self._symbols.span_of(module, node))) in passed for node, module in values)
+
+    def _is_followed(self, called: Called, targets: Sequence[str]) -> bool:
+        """
+        Tell whether what is done with a ``partial`` is known: what gets it has an entry, or a fixture gives it.
+
+        The graph of the fixtures has what calls or keeps what one gives, but for the methods of a session.
+        """
+        if called.runs != "later":
+            return False
+        if called.outer.node in self._given_by_fixtures:
+            return not any(name.startswith(f"{SESSION}.") for name in targets)
+        place = self.place_of(called.outer)
+        return any(item.code is not None and item.target in targets and item.site.has(place) for item in self._blocked)
 
     def _is_run(self, called: Called, targets: Sequence[str]) -> bool:
         """Tell whether something runs what a call gives, and gets from it what it got before the conversion."""

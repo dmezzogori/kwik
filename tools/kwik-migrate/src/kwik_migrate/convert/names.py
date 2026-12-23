@@ -31,6 +31,8 @@ DECLARATIVE_BASE = "sqlalchemy.orm.declarative_base"
 CONTEXT = "kwik.crud.context.Context"
 AUTO_CRUD = "kwik.crud.autocrud.AutoCRUD"
 KWIK_BASE = "kwik.models.base.Base"
+CONTEXT_SESSION = "session"
+"""The attribute of a context that is its session."""
 SESSION_FACTORY = "kwik.database.create_session_factory"
 
 EXTERNAL_CLASSES = frozenset(
@@ -219,7 +221,7 @@ CLASS_ALIASES = {
 """Rows of the table that are a class under another name in 2.0: they are taken as subclasses of it."""
 
 ATTRIBUTE_TYPES = {
-    (CONTEXT, "session"): ASYNC_SESSION,
+    (CONTEXT, CONTEXT_SESSION): ASYNC_SESSION,
     (CONTEXT, "user"): "kwik.models.user.User",
     (CONNECTION, "engine"): ENGINE,
     (ASYNC_CONNECTION, "engine"): ASYNC_ENGINE,
@@ -313,8 +315,50 @@ SYNC_MEMBERS = {"AsyncSession": "sync_session", "AsyncEngine": "sync_engine", "A
 SYNC_LINKS = frozenset(SYNC_MEMBERS.values())
 """All of them."""
 
+WITH_ATTRIBUTES = frozenset(
+    {
+        "types.SimpleNamespace",
+        *(f"unittest.mock.{name}" for name in ("MagicMock", "Mock", "NonCallableMagicMock", "NonCallableMock")),
+    }
+)
+"""What gets its attributes as keywords, and takes the place of other objects in tests."""
+MOCKS = "unittest.mock."
+"""What makes objects in the place of others, whatever they are given."""
+TEST_CLIENTS = frozenset({"fastapi.testclient.TestClient", "starlette.testclient.TestClient"})
+"""The clients that a test may make by hand, where kwik gives one."""
+
 SYNC_FIXTURES = frozenset({"sync_session", "sync_engine"})
 """The fixtures of kwik that stay sync in 2.0."""
+SYNC_COUNTERPARTS = {"session": "sync_session", "engine": "sync_engine"}
+"""Those that a test of sync code asks for in the place of others."""
+REQUEST = "request"
+"""The fixture of pytest that leads to every other one, by its name."""
+TASK_RUNNER = "task_runner"
+"""The fixture of kwik that puts the transactions of an ``AsyncRunner`` on the connection of the test."""
+KWIK_REQUESTS = {
+    "admin_context": ("session", "admin_user"),
+    "admin_user": ("settings", "engine", "kwik_schema"),
+    "client": ("kwik_app", "session", "kwik_allowed_thread_prefixes"),
+    "engine": ("settings", "engine_registry"),
+    "kwik_app": ("settings", "auth_store"),
+    "kwik_schema": ("engine",),
+    "no_user_context": ("session",),
+    "permission_factory": ("admin_context",),
+    "regular_user": ("engine", "kwik_schema"),
+    "role_factory": ("admin_context",),
+    "session": ("engine", "kwik_schema", "admin_user", "regular_user"),
+    "settings": ("postgres",),
+    "sibling_session": ("session",),
+    "sync_engine": ("settings", "kwik_schema", "engine_registry"),
+    "sync_session": ("sync_engine", "admin_user", "regular_user"),
+    TASK_RUNNER: ("session",),
+    "user_factory": ("admin_context",),
+}
+"""
+What the public fixtures of kwik request of each other in 2.0, which the API table does not say.
+
+That of the table, the type, does not show that ``task_runner`` or ``admin_context`` are set up with the session.
+"""
 
 RUN_SYNC = "run_sync"
 """The method of ``AsyncSession`` and ``AsyncConnection`` that calls a function with their sync counterpart."""
@@ -398,6 +442,8 @@ SYNC_CONSUMERS = frozenset(
 """The functions that call, without awaiting, a function they are given."""
 SYNC_CONSUMER_PACKAGES = ("sqlalchemy.", "pydantic.")
 """The libraries that do so in every place that takes a function."""
+FINALIZER = "addfinalizer"
+"""The method of the ``request`` of pytest that does so when a test is over."""
 SYNC_CONSUMER_METHODS = frozenset(
     {
         *("sort", "submit", "run_in_executor", "add_done_callback"),
@@ -446,6 +492,8 @@ SYNC_OBJECT_FUNCTIONS = frozenset(
 """The functions that need a sync engine, connection or session, whatever they do with other objects."""
 SYNC_OBJECT_METHODS = frozenset({"create_all", "drop_all", "reflect"})
 """The methods of the metadata of SQLAlchemy that do."""
+BIND = "bind"
+"""The argument of these that is the engine or connection."""
 CONNECTING = frozenset({"begin", "connect"})
 """The methods of an engine that do, when the engine is the sync one of an async session."""
 TABLES = frozenset({"sqlalchemy.Table", "sqlalchemy.schema.Table", "sqlalchemy.sql.schema.Table"})

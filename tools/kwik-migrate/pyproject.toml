@@ -25,6 +25,7 @@ kwik-migrate = "kwik_migrate.cli:main"
 [dependency-groups]
 dev = [
     "pytest>=8",
+    "pytest-asyncio>=1.0",
     "pytest-xdist>=3.8",
     "sqlalchemy>=2.1,<2.2",
     "fastapi",
@@ -45,6 +46,7 @@ include = ["src/kwik_migrate/**", "README.md", "LICENSE"]
 testpaths = ["tests"]
 norecursedirs = ["tests/fixtures"]
 addopts = ""
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.uv]
 exclude-newer = "7 days"

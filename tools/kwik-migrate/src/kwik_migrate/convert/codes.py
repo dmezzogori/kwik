@@ -56,6 +56,9 @@ CODES: dict[str, CodeSpec] = {
     "CV024": CodeSpec("edit", "conversion", "per block", "`with Session(...)`/`sessionmaker()()` in converted code"),
     "CV025": CodeSpec("edit", "conversion", "per call", "`AsyncSession` method not in the manifest"),
     "CV026": CodeSpec("edit", "conversion", "per method", "override lacks a parameter added in 2.0"),
+    "CV027": CodeSpec(
+        "edit", "conversion", "per function", "stays sync and makes a `Context`, which refuses a sync session"
+    ),
     "CV030": CodeSpec("edit", "conversion", "per site", "sync-only context reaches a coroutine"),
     "CV031": CodeSpec("edit", "conversion", "per method", "override of an external base reaches a coroutine"),
     "CV032": CodeSpec("edit", "conversion", "per call", "async context manager held in a variable"),
@@ -102,6 +105,9 @@ CODES: dict[str, CodeSpec] = {
     "CV080": CodeSpec("edit", "conversion", "per import", "import of a removed name"),
     "CV081": CodeSpec("edit", "test", "per fixture", "override of a retyped kwik fixture"),
     "CV082": CodeSpec("review", "test", "per fixture", "override of another kwik fixture"),
+    "CV083": CodeSpec(
+        "review", "test", "per function", "gets kwik's `engine` alone, which no longer creates the tables"
+    ),
 }
 
 

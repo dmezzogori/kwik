@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import cached_property
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import libcst
@@ -38,6 +39,9 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.scopes import Binding, ModuleScopes, RawClass, RawFunction, Scope
     from kwik_migrate.index import ProjectIndex
+
+ROOT_CONFTEST = "conftest.py"
+"""The file at the root of a project whose fixtures and plugins are for all its tests."""
 
 
 @dataclass(frozen=True)
@@ -99,9 +103,15 @@ class SymbolIndex(Inference):
 
     def __init__(self, index: ProjectIndex, manifest: Manifest, *, tests_path: str) -> None:
         """Index the modules of ``index``; ``tests_path`` is that of the configuration."""
+        root = (index.root or Path()).resolve()
+        tests, conftest = (root / tests_path).resolve(), root / ROOT_CONFTEST
+        self.test_modules = frozenset(
+            info.name for info in index.iter_modules() if info.path.is_relative_to(tests) or info.path == conftest
+        )
+        """The modules in the path of the tests, with the conftest at the root of the project."""
         imports = ImportRoots(index.modules, tests_path)
         collected = {module.name: collect(module, imports) for module in index.iter_modules()}
-        super().__init__(collected, manifest)
+        super().__init__(collected, manifest, imports)
         self.index = index
         self._tests_path = tests_path
         self._read: dict[libcst.Call, libcst.Attribute] = {}

@@ -14,7 +14,8 @@ depend on what is converted:
   a session that is sync for certain: by a call, by what calls it when it is passed on, or by a closure that takes it
   from a pinned function around it. It does not go through forced functions nor through those that are ``async def``
   already, whose body runs in an event loop. Its functions are pinned. It is found before anything is converted, so a
-  pinned function never becomes a coroutine, and a forced one is never pinned. Tests pin only code of tests.
+  pinned function never becomes a coroutine, and a forced one is never pinned. Tests pin only code of tests, and a
+  method in the tests that a library calls, as one of ``unittest``, only code of its class: others may share the rest.
 - the functions that stay sync because of what they are (``contexts``), the tasks of Celery (``tasks``) and those that
   work on a sync connection.
 
@@ -50,6 +51,18 @@ that is consistent. Of these, the ones that a session of async code comes from a
 and all that depends on them, also when a caller gives them the engine. Code on the sync side that uses what a module
 makes with one is then reported.
 
+**Fixtures.** What the graph of the fixtures adds is given (``fixpoint.FixtureCalls``): the calls of functions that
+fixtures give, which are calls like any other; the functions of the tests that take the place of each other, which are
+a family; and the fixtures in the place of those of kwik, whose session or engine kwik itself uses. A function of the
+tests that creates or drops tables on an engine is converted when that engine becomes async for another reason, which is
+known once the factories are; the rules are then applied again with it.
+
+**Tests of sync code.** A test that gives an async session to the sync side, directly or in an object, cannot be right,
+and one that may do so is treated alike (``given_to_sync``). It is a sync root of its own then, with one finding, and
+nothing in it changes: by hand it gets a sync session, or runs the sync side through its async one. That is known once
+the factories are, and the facts are then read again without what the graph of the fixtures says of its code. There are
+only more of them each time, so this ends. A fixture is converted all the same: other tests may need what it gives.
+
 **Twice.** Everything is done once as if the sync side pinned nothing. What is converted then and not with the pins was
 kept sync by them: such a function that an async root leads to, other than a test, has to be split by hand. So has one
 whose closures use what both sides give it.
@@ -69,29 +82,31 @@ from __future__ import annotations
 from copy import copy
 from dataclasses import astuple, dataclass, field, replace
 from functools import cached_property, partial
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, cast
 
 import libcst
 
 from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.aliases import retyped_elsewhere
-from kwik_migrate.convert.annotations import RETYPED, Annotations
+from kwik_migrate.convert.annotations import Annotations
 from kwik_migrate.convert.beside_session import tasks_to_leave
 from kwik_migrate.convert.blocking import BlockingCalls
 from kwik_migrate.convert.blocking_reach import Reach
 from kwik_migrate.convert.by_name import ReadByName
+from kwik_migrate.convert.calls import is_finalizer
 from kwik_migrate.convert.class_checks import class_checks
 from kwik_migrate.convert.contexts import (
-    CALLBACK,
     EVENT_HANDLER,
+    FINALIZER,
     GENERATOR,
     RUN_SYNC,
     STORE_FACTORY,
     WRAPPER,
     consumer_of,
 )
-from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
+from kwik_migrate.convert.fixpoint import Facts, FixtureCalls, callers_in, nearest, own_stay, solve
 from kwik_migrate.convert.flow import Flow, Transactions
+from kwik_migrate.convert.given_to_sync import SyncCodeReader, context_session
 from kwik_migrate.convert.held_managers import HeldManagers
 from kwik_migrate.convert.hidden_names import HiddenNames
 from kwik_migrate.convert.inference import argument
@@ -99,25 +114,27 @@ from kwik_migrate.convert.listeners import Listeners
 from kwik_migrate.convert.out_of_sight import OutOfSight
 from kwik_migrate.convert.references import RIGHT
 from kwik_migrate.convert.resolve import Resolved, resolve_call
-from kwik_migrate.convert.roots import ALREADY_ASYNC, CONFIGURED, FIXTURE, SEED, TEST
+from kwik_migrate.convert.roots import ALREADY_ASYNC, CONFIGURED, EXTERNAL_OVERRIDE, FIXTURE, SEED, TEST
 from kwik_migrate.convert.scopes import ADDING, LOCALS
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.sync_objects import listened
 from kwik_migrate.convert.sync_sessions import BEGIN, SyncSessions
 from kwik_migrate.convert.tasks import is_task
-from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
+from kwik_migrate.convert.untyped import UntypedReader, awaitable_name, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, code_of, direct_offload, given_to
 from kwik_migrate.convert.values import ASYNC, SYNC, State
 from kwik_migrate.convert.wrappers import calls_of
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
     from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.calls import CallEdge, ValueReference
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.decorators import Around
     from kwik_migrate.convert.fixpoint import Solution
+    from kwik_migrate.convert.given_to_sync import Arrival
+    from kwik_migrate.convert.inference import FixtureAt
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.origins import Given
     from kwik_migrate.convert.references import Kept
@@ -130,7 +147,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.uses import Factory, Use
     from kwik_migrate.report import Entry
 
-__all__ = ["Analysis", "Blocked", "CallSite", "FixtureCalls", "analyse", "extend_with_fixtures"]
+__all__ = ["Analysis", "Blocked", "CallSite", "FixtureCalls", "analyse"]
 
 
 @dataclass(frozen=True)
@@ -139,11 +156,11 @@ class Blocked:
     A place where a coroutine is called, or a session is used or made, that is left as it is.
 
     ``code`` is that of the finding that covers it: ``entry`` when it is made here, and None when a later rule makes it
-    from this data (``CV030``, ``CV034``). Without a code nothing is reported: the ``holder`` is a task of Celery that
-    is not split, or a function in one, which has a finding of its own, or works on a sync connection. ``within`` is
-    the lambda or generator expression that cannot await. ``cause`` is the place that is covered instead, and then
-    there is no entry: the call of a factory that is not rewritten, for a session that therefore stays sync, or a
-    context manager of the project.
+    from this data (``CV030``, ``CV034``, ``CV081``). Without a code nothing is reported: the ``holder`` is a task of
+    Celery that is not split, or a function in one, which has a finding of its own, or works on a sync connection.
+    ``within`` is the lambda or generator expression that cannot await. ``cause`` is the place that is covered instead,
+    and then there is no entry: the call of a factory that is not rewritten, for a session that therefore stays sync,
+    or a context manager of the project.
     """
 
     site: CallSite
@@ -190,6 +207,12 @@ class Analysis:
     function replaces.
 
     ``names.THREAD_ONLY_KEYWORDS`` has the arguments that are for the thread and not for the function.
+    """
+    table_sites: dict[CallSite, str]
+    """
+    The calls in tests, as in ``metadata.create_all(engine)``, that ``run_sync`` of a connection has to run.
+
+    ``tests_graph.FixtureRewrites`` applies them.
     """
     factory_sites: dict[CallSite, str]
     """The calls of factories of kwik that become calls of their async counterpart, in any function or module."""
@@ -335,6 +358,11 @@ class Analysis:
         task = self.tasks.get(self.facts.in_task.get(name, ""))
         return task is not None and task.state == "reported"
 
+    def is_in_left_test(self, name: str) -> bool:
+        """Tell whether a function is a test that is left as it is because of sync code, or in one: it has its entry."""
+        test = self.facts.left_with(name)
+        return test in self.facts.left and test in self.sync_tests
+
     def is_async(self, node: libcst.BaseExpression, needs: AbstractSet[CallSite], scope: Scope) -> bool:
         """Tell whether an object that may become async, once the factories in ``needs`` are rewritten, does so."""
         if needs:
@@ -375,51 +403,44 @@ class Analysis:
         return None if found is None else found.owner
 
 
-class FixtureCalls(Protocol):
-    """What the graph of the fixtures adds: the calls of functions that fixtures give."""
-
-    @property
-    def calls(self) -> Mapping[libcst.Call, str]:
-        """
-        Return the calls in tests and fixtures whose callee is the value of a fixture, by the node of the index.
-
-        Each has the function of the project that the fixture returns, as in
-        ``tests.conftest.make_book.<locals>._make``, or the name of a fixture of kwik whose value is an async callable.
-        """
-        ...
+WITHOUT_FIXTURES = FixtureCalls()
 
 
-def analyse(symbols: SymbolIndex, roots: Roots, config: Config, manifest: Manifest) -> Analysis:
-    """Decide what the conversion of a project changes."""
-    return _analyse(Facts(symbols, roots, config, manifest, {}))
-
-
-def extend_with_fixtures(analysis: Analysis, graph: FixtureCalls) -> Analysis:
+def analyse(
+    symbols: SymbolIndex,
+    roots: Roots,
+    config: Config,
+    manifest: Manifest,
+    fixtures: FixtureCalls = WITHOUT_FIXTURES,
+) -> Analysis:
     """
-    Return the analysis with the calls that only the graph of the fixtures explains.
+    Decide what the conversion of a project changes; ``fixtures`` has what only the graph of the fixtures shows.
 
-    Such a call is one more use, with the rules of all others: it gives a coroutine when the function is converted,
-    which may convert the test or fixture around it and, through its other callers, what calls that. The whole analysis
-    is made again, so the result replaces the first one, its entries included, and does not depend on the order of the
-    calls. It converts everything ``analysis`` does. A fixture that is requested, and not called, is not a use: whether
-    a test can request an async fixture is for the caller to decide.
+    That is ``facts.fixtures`` in the result, without what the tests do that are left as they are. With more calls in
+    it, another analysis converts everything that this one does.
     """
-    facts = analysis.facts
-    return _analyse(Facts(facts.symbols, facts.roots, facts.config, facts.manifest, graph.calls))
-
-
-def _analyse(facts: Facts) -> Analysis:
-    outcome = _Outcome(facts, solve(facts, with_pins=True), solve(facts, with_pins=False))
-    outcome.place_shared()
-    outcome.place_factories()
-    outcome.place_kept_factories()
-    outcome.place_calls()
-    if left := tasks_to_leave(facts, outcome.converted, outcome.blocked.keys()):
-        return _analyse(facts.leaving(left))
+    facts = Facts(symbols, roots, config, manifest, fixtures)
+    while True:
+        outcome = _Outcome(facts, solve(facts, with_pins=True), solve(facts, with_pins=False))
+        if left := outcome.find_left():
+            given = replace(facts.fixtures, left={**facts.left, **left})
+            facts = Facts(symbols, roots, config, manifest, given, left_tasks=facts.left_tasks)
+            continue
+        if not (tables := outcome.find_with_tables()) <= facts.with_tables:
+            facts.with_tables |= tables
+            continue
+        outcome.place_shared()
+        outcome.place_factories()
+        outcome.place_kept_factories()
+        outcome.place_calls()
+        tasks = tasks_to_leave(facts, outcome.converted, outcome.blocked.keys())
+        if not tasks:
+            break
+        facts = facts.leaving(tasks, fixtures)
     outcome.place_listeners()
     outcome.place_untyped()
     outcome.place_sync_tests_of_factories()
-    outcome.place_tests_of_sync_code()
+    outcome.place_left()
     outcome.place_entry_points()
     outcome.place_parameters()
     annotations = outcome.annotations()
@@ -436,6 +457,7 @@ def _analyse(facts: Facts) -> Analysis:
         run_sites=_in_order(outcome.run),
         loop_sites=_in_order(outcome.loops),
         offload_sites=_in_order(outcome.offloaded),
+        table_sites=_in_order(outcome.tables),
         factory_sites=outcome.factories(of_maker=False),
         maker_calls=outcome.factories(of_maker=True),
         listener_targets=_in_order(outcome.listened),
@@ -494,6 +516,7 @@ class _Outcome:
         self.listened: dict[CallSite, str] = {}
         self.always: set[tuple[str, str]] = set()
         """The parameters, each with its function, that a listener is put on and every call gives an async object."""
+        self.tables: dict[CallSite, str] = {}
         self.blocked: dict[tuple[CallSite, str], tuple[Blocked, Key]] = {}
         """With each, what stands for its finding: all that have the same key are covered by one entry."""
         self.covered: set[CallSite] = set()
@@ -506,11 +529,17 @@ class _Outcome:
         """The functions that a wrapper calls without awaiting them, each with the wrapper."""
         self.causes: dict[CallSite, tuple[Blocked, Key]] = {}
         """The factories that stay sync, with their findings."""
+        self.finalizers = {
+            arg.value: site for site in facts.graph.code.calls if is_finalizer(site.node.func) for arg in site.node.args
+        }
+        """What the tests give to ``request.addfinalizer``, each with the call."""
         self.managers = self._find_managers()
         self.async_labels = self._async_labels()
         self.split = self._find_split()
         self.demanded, needed = self._find_demanded()
         self.rewritten = self._find_rewritten(needed)
+        self.giving: dict[str, Arrival] = {}
+        """The fixtures that themselves give their session to code that stays sync."""
         self.stale: set[CallSite] = set()
         """The factories that stay sync, and that a caller gives an engine or session which becomes async."""
         self._rewrite_stale()
@@ -624,6 +653,18 @@ class _Outcome:
         factories, failed = self.facts.uses.factories, self.final.failed
         found: dict[CallSite, str] = {}
         needed: set[CallSite] = set()
+
+        def stuck_of(sites: AbstractSet[CallSite]) -> AbstractSet[CallSite]:
+            """Return those of the factories of an object that fail, with all others when one gets a sync object."""
+            stuck = sites & failed  # what else the session is made from is given to the one that fails
+            return stuck if stuck.isdisjoint(self.facts.given_sync[False]) else sites
+
+        # The fixtures of kwik use what a fixture in the place of one of them gives.
+        symbols, uses = self.facts.symbols, self.facts.uses
+        given = [
+            (name, uses.sites_of(symbols.origins.result(symbols.raw_functions[symbols.functions[name].scope])))
+            for name in sorted(self.facts.fixtures.replacing)
+        ]
         for use in self.facts.uses.uses:
             owner = use.code.owner
             if use.is_untold or use.is_mixed or use.place == "run_sync" or not self._runs_async(owner):
@@ -632,13 +673,14 @@ class _Outcome:
                 use.kind == "project" and self.facts.gives_coroutine(use, self.converted)
             )
             sites = use.needs if use.is_of_session else use.passes if is_coroutine else frozenset()
-            stuck = sites & failed
-            if not stuck.isdisjoint(self.facts.given_sync[False]):
-                stuck = sites  # what else the session is made from is given to the one that fails
+            stuck = stuck_of(sites)
             if use.is_offload and use.is_of_session and (stuck or not self._replaces_thread(use)):
                 continue  # a thread uses the sync session as before
+            given.append((use.holder, sites))
+        for holder, sites in given:
             for site in sites:
-                found[site] = min(use.holder, found.get(site, use.holder))
+                found[site] = min(holder, found.get(site, holder))
+            stuck = stuck_of(sites)
             needed |= sites - stuck - {need for site in stuck if site in factories for need in factories[site].needs}
         return found, needed
 
@@ -728,7 +770,7 @@ class _Outcome:
                 if (place := _at(facts, call)) not in known:
                     known.add(place)
                     blocked = Blocked(place, holder.caller, call.caller, "CV054", findings.MAKES_OF_SYNC)
-                    self._record(blocked, ("test", call.caller))
+                    self._record(blocked, self._test_key(call.caller))
 
     def _gets_async(self, factory: Factory) -> bool:
         """Tell whether a factory is given an engine or session that was async before this run."""
@@ -761,12 +803,16 @@ class _Outcome:
         self.place_edges()
         self.place_wrappers()
         self.place_references(with_values=with_values)
+        self.place_passed_on()
+        self.place_finalizers()
         self.place_fakes()
 
     def place_uses(self) -> None:
         """Decide for each use whether it is awaited, run by something else, or left and why."""
         for use in self.facts.uses.uses:
             owner = use.code.owner
+            if use.is_of_session and self._is_left(use):
+                continue
             if use.is_offload:
                 self._place_offload(use)
                 continue
@@ -809,16 +855,22 @@ class _Outcome:
         """Tell whether the source of a function is left as it is, with what it runs in threads."""
         return holder in self.facts.kept or holder in self.facts.in_task or holder in self.facts.excluded
 
+    def _is_left(self, use: Use) -> bool:
+        """Tell whether a use is in a test that is left: what it does with the session is right with the sync one."""
+        return self.facts.left_with(use.holder) in self.facts.left
+
     def _block_special(self, use: Use) -> bool:
         """Record what an ``await`` would not make right wherever it is, and tell whether ``use`` is of that kind."""
         facts = self.facts
-        if use.kind == "started":
+        if self._runs_through_connection(use) and self._awaits(use.code.owner):
+            self.tables[use.site] = use.target
+        elif use.kind == "started":
             self._place_started(use)
         elif use.kind in {"consumer", "maker"}:
             self._place_need(use.code, use.site, use.target, use.kind)
         elif facts.is_sync_test_call(use):
             blocked = Blocked(use.site, use.target, use.holder, "CV054", findings.GIVEN_SYNC)
-            self._record(blocked, ("test", use.holder))
+            self._record(blocked, self._test_key(use.holder))
         elif facts.gives_sync_to_forced(use):
             fix = findings.AWAIT_WITH_ASYNC
             self._block(use.code, use.target, use.site, use=use, detail=findings.GIVEN_SYNC, fix=fix)
@@ -857,6 +909,18 @@ class _Outcome:
         if code == "CV022" and self._awaits(use.code.owner):
             reason, key = findings.STARTED, ("started", use.site)
         self._record(Blocked(use.site, use.target, use.holder, code, reason, use.within, fix=use.fix), key)
+
+    def _runs_through_connection(self, use: Use) -> bool:
+        """Tell whether ``run_sync`` of a connection can run a call that needs a sync engine or connection."""
+        return use.kind == "consumer" and use.place == "body" and use.code.node in self.facts.fixtures.tables
+
+    def find_with_tables(self) -> frozenset[str]:
+        """Return the functions that create or drop tables on what becomes async, and that may await it."""
+        stays, others = self.final.stays, self.facts.asynchronous
+        uses = [
+            use for use in self.facts.uses.uses if self._runs_through_connection(use) and self._gives_coroutine(use)
+        ]
+        return frozenset(use.holder for use in uses if use.holder not in stays and use.holder not in others)
 
     def _place_coroutine(self, use: Use) -> None:
         handling = self.facts.handling(use, self.converted)
@@ -919,7 +983,16 @@ class _Outcome:
             return is_awaited and is_async
         if use.kind in {"consumer", "maker"} and not use.needs and not isinstance(use.code.owner, FunctionInfo):
             return True  # code of a module gets an object from no caller: one that was async before this run
-        return use.needs <= self.rewritten if use.needs else self._is_given_async(use)
+        return use.needs <= self.rewritten if use.needs else self._is_given_async(use) or self._is_of_fixture(use)
+
+    def _is_of_fixture(self, use: Use) -> bool:
+        """Tell whether a test that stays sync uses the session of an async fixture: what requests it is not known."""
+        facts, node, name = self.facts, use.code.node, use.holder
+        if name not in facts.kept or not facts.is_test_code(name):
+            return False
+        if isinstance(node, libcst.Call) and isinstance(node.func, libcst.Attribute):
+            node = node.func.value
+        return facts.fixtures.is_async_fixture(node, use.code.scope)
 
     def _passes_async_session(self, code: Site[libcst.Call], callee: str) -> bool:
         """
@@ -972,6 +1045,8 @@ class _Outcome:
             detail = findings.OF_HANDLER if use.is_of_session else ""
             fix = findings.USE_GIVEN if use.is_of_session else findings.CALL_SYNC
             fix = self._use_given(code.caller, fix, holder=code.caller)
+        if fix is None and (reason == FINALIZER or (use is not None and self.finalizers.keys() & use.code.within)):
+            fix = findings.AFTER_YIELD
         self._record(Blocked(site, target, code.caller, found, detail or reason, within=within, fix=fix), key)
 
     def _finding(  # noqa: C901, PLR0911, PLR0912
@@ -986,7 +1061,7 @@ class _Outcome:
         if is_function and holder in facts.excluded:
             return None, findings.EXCLUDED, ("", holder)
         if use is not None and use.place == "run_sync" and self._is_of_test(module, use.target):
-            return "CV054", findings.CALLED_BACK, ("test", holder)
+            return "CV054", findings.CALLED_BACK, self._test_key(holder)
         if use is not None and use.place != "body":
             code = "CV034" if use.consumer is not None else "CV030"
             return code, findings.PLACES[use.place], ("", holder)
@@ -995,7 +1070,7 @@ class _Outcome:
             return "CV020", findings.PINNED.format(self.split[around][1]), self._family_key("CV020", around)
         own = own_stay(facts, holder, facts.pinned) if is_function else None
         outside = facts.roots_outside(holder) if own is not None else ()
-        if outside and holder in facts.roots.helpers and holder not in self.split:
+        if outside and holder in facts.roots.helpers and holder not in self.split and not is_test:
             return "CV031", findings.EXTERNAL, ("external", outside)
         if own is not None and own.kind == "context":
             return "CV030", own.detail, ("", holder)
@@ -1005,7 +1080,7 @@ class _Outcome:
         is_main = not is_function and use is not None and findings.is_in_main(use.site, facts.symbols)
         is_sync_test = is_test and not is_main and (not is_function or (stay is not None and stay.kind in OF_TESTS))
         if is_sync_test:
-            return "CV054", findings.OF_TEST, ("test", holder)
+            return "CV054", findings.OF_TEST, self._test_key(holder)
         if holder in self.sharing:
             return "CV020", findings.SHARED, ("own", holder)
         if not is_function:
@@ -1028,6 +1103,10 @@ class _Outcome:
         """Return the key of the finding for a function whose family stays sync: the reason is reported once for all."""
         return (code, self.facts.families.of(function))
 
+    def _test_key(self, holder: str) -> Key:
+        """Return the key of the finding for a test: that of one that is left covers the functions in it."""
+        return ("test", self.facts.left_with(holder))
+
     # -- calls the resolver does not prove, threads and values --------------------------------------------------
 
     def place_edges(self) -> None:
@@ -1042,7 +1121,7 @@ class _Outcome:
         settled = facts.graph.code.awaited | proven
         calls = {site.node: site for site in facts.graph.code.calls}
         for edge in facts.graph.edges:
-            if edge.node not in calls or edge.node in facts.more:
+            if edge.node not in calls:
                 continue
             code = calls[edge.node]
             site = CallSite(edge.module, *astuple(edge.span))
@@ -1063,6 +1142,7 @@ class _Outcome:
                 if isinstance(edge.node.func, libcst.Call) and self._makes_manager(edge.node.func, code.scope):
                     continue  # the function is reported where ``contextmanager`` gets it
                 detail, fix = self._why_hidden(edge.callee, edge.node)
+                fix = findings.AWAIT_OF_FIXTURE if edge.node in facts.fixtures.unproven else fix
                 self._block(code, edge.callee, site, detail=detail, fix=fix)
 
     def _place_given(self, edge: CallEdge, code: Site[libcst.Call], site: CallSite) -> None:
@@ -1070,36 +1150,141 @@ class _Outcome:
         if edge.kind in {"call", "unproven"} and self._passes_async_session(code, edge.callee):
             self._block(code, edge.callee, site, detail=findings.PASSES_ASYNC)
 
-    def place_tests_of_sync_code(self) -> None:
+    def find_left(self) -> dict[str, Arrival]:
         """
-        Record the tests that give an async session to code that stays sync, directly or through other functions.
+        Return the tests, but for those that are known, that give an async session to code that stays sync.
 
-        When other async code does so too, that code is reported instead. A function that makes its own session, or
-        gets one that stays sync, has none of the test.
+        When other async code gives it one too, that code is reported instead. A fixture is never left, because others
+        may need what it gives: one that itself gives its session to such code goes to ``giving``.
+        """
+        facts, functions = self.facts, self.facts.symbols.functions
+        # What a method that a library calls keeps sync in its class has a finding of its own.
+        stay = {n for n, root in facts.pinned.items() if n not in self.async_labels and root not in facts.keeping_own}
+        reader = SyncCodeReader(facts, self.rewritten, stay)
+        leading = nearest({name: name for name in stay}, callers_in(facts.called))
+        found: dict[str, Arrival] = {}
+        for name in sorted(leading.keys() & functions.keys() - facts.left.keys()):
+            is_test = functions[name].pytest_role is not None or facts.kept.get(name) == EXTERNAL_OVERRIDE
+            if not is_test or not facts.is_test_code(name):
+                continue
+            arrival = reader.arrival(facts.symbols.raw_functions[functions[name].scope], leading[name])
+            if arrival is not None:
+                found[name] = arrival
+        self.giving = {name: found.pop(name) for name in sorted(found) if functions[name].pytest_role == "fixture"}
+        return found
+
+    def place_left(self) -> None:
+        """Record the tests and fixtures that give an async session to code that stays sync."""
+        for name, arrival in {**self.facts.left, **self.giving}.items():
+            if name in self.facts.left and self._is_right_as_left(name, arrival):
+                continue
+            info = self.facts.symbols.functions[name]
+            given = findings.IS_GIVEN if arrival.is_certain else findings.MAY_GET
+            reason = findings.KEPT_SYNC.format(self.facts.pinned[arrival.function], given)
+            if arrival.through:
+                reason += f" through the fixture{'s' * (len(arrival.through) > 1)} {findings.quoted(arrival.through)}"
+            fix = f"{findings.GIVE_SYNC}{self._on_context(name)}" if name in self.giving else ""
+            fix = fix or self._sync_fixtures(name, arrival)
+            site = CallSite(info.module, *astuple(info.span))
+            # A fixture in the place of one of kwik has one entry, which the report of the fixtures makes.
+            code = "CV081" if name in self.facts.fixtures.overriding else "CV054"
+            self._record(Blocked(site, arrival.function, name, code, reason, fix=fix), ("test", name))
+
+    def _is_right_as_left(self, test: str, arrival: Arrival) -> bool:
+        """
+        Tell whether a test that is left has the sync session that it makes, and nothing else that 2.0 changes.
+
+        In an ``async def`` the factories make an async one, and a context refuses the sync one.
+        """
+        is_alone = arrival.is_own and not arrival.others and test not in self.facts.asynchronous
+        return is_alone and not self._calls_coroutine(arrival.calls) and not self._makes_context(test)
+
+    def _sync_fixtures(self, test: str, arrival: Arrival) -> str:
+        """
+        Return what to do for a test that is left: which fixtures have to give it a sync session.
+
+        That is only right when nothing else uses the async one, whose connection is another. An engine is shared by
+        all connections, and what is seen through it is committed: the sync code gets a sync one in any case, and the
+        test may keep a session that others share. So it is with a session that the test makes, unless a coroutine gets
+        that one as well.
         """
         facts = self.facts
-        users = {name for name in facts.with_sessions if facts.uses_given_session(name)}
-        # What a function is given is used in its closures as well.
-        users |= {name for uses in facts.with_sessions.values() for use in uses if not use.needs for name in use.takes}
-        left = {name: name for name in users if name in facts.pinned and name not in self.async_labels}
-        callers: dict[str, set[str]] = {}
-        for caller, callees in facts.calls_that(
-            lambda edge: (
-                facts.in_loop(edge) and facts.uses.passes.get(edge.node, frozenset()).isdisjoint(self.final.failed)
-            )
-        ).items():
-            for callee in callees:
-                callers.setdefault(callee, set()).add(caller)
-        own = {name for name in facts.kept if not _takes_session(facts.symbols.functions[name])}
-        reached = nearest(left, {name: sorted(found) for name, found in callers.items()}, without=facts.apart | own)
-        for name, target in reached.items():
-            info = facts.symbols.functions.get(name)
-            is_test = info is not None and info.module in facts.test_modules and info.pytest_role is not None
-            if info is None or not is_test or not self._runs_async(info):
-                continue
-            site = CallSite(info.module, *astuple(info.span))
-            reason = findings.KEPT_SYNC.format(facts.pinned[target])
-            self._record(Blocked(site, target, name, "CV054", reason), ("test", name))
+        engines = [name for name in arrival.through if self._gives_engine(test, name)]
+        is_engine = bool(engines) and len(engines) == len(arrival.through)
+        is_apart = is_engine or (arrival.is_own and not self._calls_coroutine(arrival.sharing))
+        awaits = self._calls_coroutine(arrival.calls)
+        # An ``async def`` can await what it does with the others, and needs a fixture for the one that it makes.
+        is_shared = awaits or facts.fixtures.shares_session(test) or (arrival.is_own and test in facts.asynchronous)
+        others = () if is_apart and is_shared else arrival.others
+        awaits = awaits or others != arrival.others
+        if (awaits or is_shared) and facts.roots.sync_roots.get(test) == EXTERNAL_OVERRIDE:
+            return findings.FIX_TEST  # no ``await`` helps in it
+        if is_shared and not is_apart:
+            *steps, last = [*self._sync_steps(test, engines), findings.THROUGH_ASYNC]
+        else:
+            steps = self._sync_steps(test, (*others, *arrival.through)) or [findings.OWN_FIXTURE.format("sync_session")]
+            *steps, last = [*steps, *([findings.AWAIT_COROUTINES] if awaits else [])]
+            last += self._on_context(test)
+        fix = f"{', '.join(steps)}, and {last}" if steps else last
+        return fix if arrival.is_certain else f"{fix}{findings.IF_NONE}"
+
+    def _on_context(self, function: str) -> str:
+        """Return what to say of kwik's context, when a test or fixture has one: that one takes no sync session."""
+        symbols, info = self.facts.symbols, self.facts.symbols.functions[function]
+        given = [symbols.origins.value(libcst.Name(one.name), info.scope).cls for one in info.parameters]
+        has_one = any(cls is not None and symbols.is_subclass(cls, names.CONTEXT) for cls in given)
+        return findings.NO_CONTEXT if has_one or self._makes_context(function) else ""
+
+    def _makes_context(self, function: str) -> bool:
+        """Tell whether a test or fixture makes a context of kwik, itself or in a helper that stays sync."""
+        return any(f"{name}.".startswith(f"{function}.") for name in self._with_contexts)
+
+    @cached_property
+    def _with_contexts(self) -> frozenset[str]:
+        """The functions of the tests that make a context, or call a function there that stays sync and does."""
+        facts = self.facts
+        makers = [site for site in facts.graph.code.calls if context_session(site, facts.symbols) is not None]
+        beyond = {
+            name
+            for name, info in facts.symbols.functions.items()
+            if not facts.is_test_code(name)
+            or (info.pytest_role is None and (name in self.converted or name in facts.asynchronous))
+        }
+        return frozenset(nearest({site.caller: "" for site in makers}, callers_in(facts.called), without=beyond))
+
+    def _calls_coroutine(self, calls: Iterable[str]) -> bool:
+        """Tell whether some of what a test that is left calls is a coroutine, one of an earlier run included."""
+        return any(name in self.facts.asynchronous or self._becomes_coroutine(name) for name in calls)
+
+    def _sync_steps(self, test: str, requested: Iterable[str]) -> list[str]:
+        """Return what a test has to use in the place of the fixtures that it asks for by these names."""
+        steps: list[str] = []
+        own: dict[str, list[str]] = {}
+        for name in requested:
+            sync = {names.SYNC_COUNTERPARTS.get((one and one.kwik) or "") for one in self._filling(test, name)}
+            if None in sync:
+                own.setdefault("sync_engine" if self._gives_engine(test, name) else "sync_session", []).append(name)
+            else:
+                steps.append(findings.USE_SYNC.format(sync.pop(), name))
+        return steps + [
+            findings.OWN_FIXTURE.format(sync) + findings.INSTEAD.format(findings.quoted(found))
+            for sync, found in own.items()
+        ]
+
+    def _filling(self, test: str, name: str) -> Sequence[FixtureAt | None]:
+        """Return the fixtures that a test may get as ``name``."""
+        symbols = self.facts.symbols
+        raw = symbols.raw_functions[symbols.functions[test].scope]
+        return symbols.fixtures_filling(raw, name) or [symbols.kwik_fixture_at(name, raw)]
+
+    def _gives_engine(self, test: str, name: str) -> bool:
+        """Tell whether what a test gets as ``name`` is an engine: that of kwik, or one that the project gives."""
+        origins = self.facts.symbols.origins
+        return all(
+            one is not None
+            and (one.kwik == "engine" or (one.function and origins.result(one.function).kind == names.ENGINE))
+            for one in self._filling(test, name)
+        )
 
     def _why_hidden(self, function: str, call: libcst.CSTNode) -> tuple[str, str]:
         """Return why a call that leads to a function does not prove that it gives its coroutine, and what to do."""
@@ -1387,8 +1572,21 @@ class _Outcome:
                     self._place_library(function, around)
                 else:
                     self._place_wrapper(function, around, around.wrapper)
+            if info.pytest_role is not None and not info.is_generator:
+                self._place_hidden(function)
             if not facts.uses.decorators.give_coroutine(info):
                 self._place_unknown(function)
+
+    def _place_hidden(self, function: str) -> None:
+        """Record the plain wrappers around a test or fixture: pytest awaits what a coroutine function gives alone."""
+        stack, hiding = self.facts.uses.decorators.of(self.facts.symbols.functions[function]), []
+        for around in stack.wrappers:  # from the nearest one out
+            if around.wrapper is not None:
+                hiding = [] if around.wrapper.node.asynchronous is not None else [*hiding, (around.wrapper, around)]
+        for wrapper, around in hiding:
+            for call in around.calls:
+                site = CallSite(wrapper.scope.module, *astuple(self._span(wrapper, call)))
+                self._place_around(site, function, wrapper.name, findings.DECORATED, findings.AWAIT_IN_WRAPPER)
 
     def _place_wrapper(self, function: str, around: Around, wrapper: RawFunction) -> None:
         """Record the calls of a function in a wrapper: the wrapper has one finding, whatever it is around."""
@@ -1459,7 +1657,6 @@ class _Outcome:
         facts = self.facts
         in_threads = {(edge.node, edge.callee) for edge in facts.graph.edges if edge.kind in {"thread", "run_sync"}}
         called = self._called_families()
-        given = set(facts.more.values())
         seen: set[str] = set()
         """Those with a finding, which has to be the only one that says that nothing calls the function."""
         kept: set[str] = set()
@@ -1474,8 +1671,7 @@ class _Outcome:
                 continue
             if self._is_looked_at(reference):
                 continue
-            # A fixture gives its closure to the calls that are known.
-            if (function in given and reference.use == "value") or self._place_passed(reference):
+            if self._is_given_by_fixture(reference) or self._place_passed(reference):
                 continue
             if not with_values or not (is_in_task or self._is_unrooted(function) or self._is_dropped(reference)):
                 continue
@@ -1711,6 +1907,45 @@ class _Outcome:
         is_own = function in self.converted or function in facts.asynchronous
         return is_own or (function not in facts.symbols.functions and facts.manifest.is_coroutine(function))
 
+    def _is_given_by_fixture(self, reference: ValueReference) -> bool:
+        """Tell whether a fixture gives a function: the calls of it are known."""
+        facts, holder = self.facts, reference.holder
+        if (holder, reference.function) not in facts.fixtures.given:
+            return False
+        call = reference.receiver
+        scope = facts.symbols.scope_named(holder, reference.module)
+        is_bound = call is not None and facts.symbols.resolve(call.func, scope) == names.PARTIAL
+        return reference.use == "value" or is_bound
+
+    def place_passed_on(self) -> None:
+        """Record what a fixture gives where nothing says what calls it, or where a call may lead to a coroutine."""
+        sites = {site.node: site for site in self.facts.graph.code.calls}
+        for node, targets in self.facts.fixtures.unproven.items():
+            code = sites[node]
+            for target in (name for name in targets if name not in self.facts.symbols.functions):
+                site = _at(self.facts, code)
+                self._block(code, target, site, detail=findings.UNPROVEN, fix=findings.AWAIT_OF_FIXTURE)
+        for node, functions in self.facts.fixtures.unnamed.items():
+            code = sites[node]
+            target = next(filter(self._becomes_coroutine, functions), None)
+            if target is not None:
+                place, reason, fix = _at(self.facts, code), findings.ASKED_BY_NAME, findings.AWAIT_ASKED
+                self._record(Blocked(place, target, code.caller, "CV011", reason, fix=fix), ("asked", place))
+        passed: dict[CallSite, list[ValueReference]] = {}
+        reported = {site for (site, _), (item, _) in self.blocked.items() if item.code is not None}
+        for reference in self.facts.fixtures.passed_on:
+            calls = [sites[node] for node in self.facts.fixtures.called_there.get(reference.node, ())]
+            is_right = bool(calls) and all(self._is_awaited(one) or _at(self.facts, one) in reported for one in calls)
+            if self._becomes_coroutine(reference.function) and not is_right and not self._place_passed(reference):
+                passed.setdefault(_place_of(reference), []).append(reference)
+        for place, references in passed.items():
+            # The fixture may be one of several: they have one finding, also for the other places in the function.
+            functions = tuple(reference.function for reference in references)
+            for function in functions:
+                reason, fix = findings.PASSED_ON, findings.AWAIT_PASSED_ON
+                blocked = Blocked(place, function, references[0].holder, "CV011", reason, fix=fix)
+                self._record(blocked, ("value", (blocked.holder, functions)))
+
     def _called_families(self) -> set[str]:
         """Return the families, by their first member, of the functions that something in sight calls."""
         facts = self.facts
@@ -1732,8 +1967,8 @@ class _Outcome:
         site = _place_of(reference)
         if holder in facts.in_task or holder in facts.excluded:
             self._record(Blocked(site, function, holder, None, findings.TASK), ("", holder))
-        elif consumer_of(reference, facts.symbols) is not None:
-            self._place_callback(site, function, holder, CALLBACK)
+        elif (reason := consumer_of(reference, facts.symbols)) is not None:
+            self._place_callback(site, function, holder, reason)
         elif self._is_managed(reference, scope):
             self._record(Blocked(site, function, holder, "CV022", findings.MANAGED), ("holder", holder))
         else:
@@ -1742,11 +1977,47 @@ class _Outcome:
 
     def _place_callback(self, site: CallSite, function: str, holder: str, reason: str) -> None:
         """Record a coroutine that is given to what calls it without awaiting it: in a test, it is the test's."""
-        if self._is_of_test(site.module, function):
+        if reason == FINALIZER:
+            self._record(Blocked(site, function, holder, "CV030", reason, fix=findings.AFTER_YIELD), ("", holder))
+        elif self._is_of_test(site.module, function):
             blocked = Blocked(site, function, holder, "CV054", findings.CALLED_BACK, fix=findings.AWAIT_IN_TEST)
-            self._record(blocked, ("test", holder))
+            self._record(blocked, self._test_key(holder))
         else:
             self._record(Blocked(site, function, holder, "CV030", reason), ("", holder))
+
+    def _is_awaited(self, code: Site[libcst.Call]) -> bool:
+        """Tell whether a call is awaited or run by something, now or once the project is converted."""
+        site = _at(self.facts, code)
+        return code.node in self.facts.graph.code.awaited or site in self.awaited or site in self.run
+
+    def _becomes_coroutine(self, function: str) -> bool:
+        """Tell whether a function that a fixture gives becomes a coroutine function: one of kwik does."""
+        return function in self.converted or function not in self.facts.symbols.functions
+
+    def place_finalizers(self) -> None:
+        """Record the methods of kwik and of async sessions that pytest calls when a test is over."""
+        for given, code in self.finalizers.items():
+            is_bound = (
+                isinstance(given, libcst.Call) and self.facts.symbols.resolve(given.func, code.scope) == names.PARTIAL
+            )
+            target = self._coroutine_outside(given.args[0].value if is_bound and given.args else given, code)
+            if target is not None:
+                self._place_callback(_at(self.facts, code), target, code.caller, FINALIZER)
+
+    def _coroutine_outside(self, function: libcst.BaseExpression, code: Site[libcst.Call]) -> str | None:
+        """Return the coroutine of kwik, or of an async session, that an expression names."""
+        symbols = self.facts.symbols
+        name = symbols.resolve(function, code.scope) or ""
+        if symbols.manifest.is_coroutine(name):
+            return name
+        if not isinstance(function, libcst.Attribute):
+            return None
+        value = symbols.origins.value(function.value, code.scope)
+        needs = self.facts.uses.sites_of(value)
+        is_async = needs <= self.rewritten if needs else self._has_async_session(code.owner)
+        if value.state != State.ASYNC or not is_async:
+            return None
+        return awaitable_name(function.attr.value, value.kind, symbols, is_entered=False)
 
     def place_fakes(self) -> None:
         """Record the methods of tests that stay sync in the place of a method that is converted."""
@@ -1838,7 +2109,8 @@ class _Outcome:
         """Return the converted functions that nothing in sight leads to."""
         graph = self.facts.graph
         known = {edge.callee for edge in graph.edges if edge.caller != edge.callee}
-        known |= {reference.function for reference in graph.references} | set(self.facts.more.values())
+        known |= {reference.function for reference in graph.references}
+        known |= {function for _, function in self.facts.fixtures.given}
         known |= {blocked.target for blocked, _ in self.blocked.values()}
         unrooted = filter(self._is_unrooted, sorted(self.converted))
         return tuple(name for name in unrooted if known.isdisjoint(self.facts.families.of(name)))
@@ -2008,7 +2280,7 @@ class _Outcome:
         found: dict[str, set[str]] = {}
         for item, _ in self.blocked.values():
             if item.code == "CV054":
-                found.setdefault(item.holder, set()).add(item.target)
+                found.setdefault(self.facts.left_with(item.holder), set()).add(item.target)
         return {name: tuple(sorted(targets)) for name, targets in sorted(found.items())}
 
     # -- annotations -------------------------------------------------------------------------------------------
@@ -2027,7 +2299,7 @@ class _Outcome:
     def place_models(self, annotations: Annotations) -> None:
         """Record the tests that give a model of the application a sync session, and the models that get both kinds."""
         for site, cls, holder in annotations.refused():
-            self._record(Blocked(site, cls, holder, "CV054", findings.MODEL_GIVEN_SYNC), ("test", holder))
+            self._record(Blocked(site, cls, holder, "CV054", findings.MODEL_GIVEN_SYNC), self._test_key(holder))
         for cls, attribute, first, other in annotations.divided():
             info = self.facts.symbols.classes[cls]
             site, reason = CallSite(info.module, *astuple(info.span)), findings.DIVIDED.format(attribute, first, other)
@@ -2085,10 +2357,6 @@ def _name_of(decorator: Site[libcst.BaseExpression], symbols: SymbolIndex) -> st
     """Return the name of a decorator, without the arguments of a call, or its source when it has none."""
     node = decorator.node.func if isinstance(decorator.node, libcst.Call) else decorator.node
     return symbols.resolve(node, decorator.scope) or code_of(node)
-
-
-def _takes_session(info: FunctionInfo) -> bool:
-    return any(parameter.annotation in RETYPED for parameter in info.parameters)
 
 
 def _is_of_self(node: libcst.BaseExpression, method: FunctionInfo) -> bool:

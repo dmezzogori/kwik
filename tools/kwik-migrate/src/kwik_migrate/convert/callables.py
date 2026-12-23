@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.sites import Code
     from kwik_migrate.convert.symbols import SymbolIndex
 
-ThingKind = Literal["function", "class", "instance", "outside", "made", "lambda", "unknown"]
+ThingKind = Literal["function", "class", "instance", "outside", "made", "lambda", "fixture", "tuple", "unknown"]
 
 MAX_FRAMES = 4
 """How many calls inside each other are followed to what they return."""
@@ -53,7 +53,8 @@ class Thing:
     One value an expression may have.
 
     ``name`` is the qualified name of a ``function`` or ``class`` of the project, or the class of an ``instance``. An
-    ``outside`` name is not of the project, and what is ``made`` is the result of calling one.
+    ``outside`` name is not of the project, and what is ``made`` is the result of calling one. Only the reader of
+    ``tests_graph`` gives a ``fixture`` or a ``tuple``.
     """
 
     kind: ThingKind

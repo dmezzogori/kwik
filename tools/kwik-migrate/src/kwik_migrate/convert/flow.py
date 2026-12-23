@@ -201,7 +201,9 @@ class Flow:
     def _injected(self, function: RawFunction, param: libcst.Param) -> Iterator[Placed]:
         """Yield what pytest or FastAPI fills a parameter with: what a fixture or dependency returns or yields."""
         symbols = self.symbols
-        found = [raw for raw in symbols.fixtures_for(function, param.name.value) if raw is not None]
+        is_requested = param.name.value in symbols.fixture_parameters(function)
+        fixtures = symbols.fixtures_filling(function, param.name.value) if is_requested else []
+        found = [one.function for one in fixtures if one is not None and one.function is not None]
         markers = [] if param.default is None else [(param.default, function.enclosing)]
         if param.annotation is not None:
             markers += symbols.annotation_metadata(param.annotation.annotation, function.outer)

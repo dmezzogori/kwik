@@ -19,6 +19,7 @@ from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.contexts import EVENT_HANDLER, RUN_SYNC, STORE_FACTORY, WITH_SYNC_SESSION
 from kwik_migrate.convert.fixpoint import nearest
+from kwik_migrate.convert.given_to_sync import context_session
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.loading import dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE
@@ -51,6 +52,11 @@ CHECK_FACTORY = "check what the session it makes is used for: `async with` enter
 LEFT_QUERY = "`{}(...)` in `{}`: the session becomes an `AsyncSession`, which has no `query`"
 TRANSLATE = "write it with `select(...)`, as `kwik-migrate prepare query` does, and convert again"
 OWN_SESSION = "give it a sync engine or session of its own: it cannot use one of the async code"
+REFUSED = "makes a `Context`, which refuses a sync session in 2.0"
+OTHER_OBJECT = (
+    "make it `async def`, or give what it calls the session itself, or `types.SimpleNamespace(session=..., user=...)`, "
+    "in the place of the context"
+)
 NOTHING_TO_DO = "its session needs no change while it stays sync"
 ADD_ROOT = "add it to `async_roots` when async code runs it"
 ONLY_TASKS = "only tasks of Celery that stay sync lead to it"
@@ -118,13 +124,15 @@ class _Use:
     A use of a session, with its code as ``text``.
 
     The session ``is_own`` when it is certainly a sync one that the function makes. One from the factory of the
-    application is not: in 2.0 it is an async one, wherever it is made. ``shared`` has the calls of that factory.
+    application is not: in 2.0 it is an async one, wherever it is made. ``shared`` has the calls of that factory. A use
+    ``is_refused`` when it makes a ``Context`` of kwik with a sync session, which 2.0 refuses.
     """
 
     site: Site[libcst.BaseExpression]
     text: str
     is_own: bool
-    shared: frozenset[CallSite]
+    shared: frozenset[CallSite] = frozenset()
+    is_refused: bool = False
 
 
 class _Rules:
@@ -462,6 +470,9 @@ class _Rules:
         session. A task of Celery that is not split has rules of its own, with the functions in it and those that only
         it leads to; one that is split is a coroutine function here.
 
+        One that makes a ``Context`` with a sync session has a ``CV027`` in its place, whatever it does with the
+        session, also in the tests: 2.0 refuses that.
+
         Not seen: a function that only makes a session, or passes one on, to code that is reported itself or that is
         not in the project; code of a module or class; engines and connections; a session that nothing in the function
         shows to be one; and the async session of an object whose method the bridge runs, as in
@@ -482,9 +493,13 @@ class _Rules:
             is_told = reason == ONLY_TASKS and info.name in self._from_left_tasks
             if (is_told or info.name in self._facts.of_left_tasks) and not is_async:
                 continue
-            message = f"`{info.name}` stays sync and uses a session, as in `{uses[0].text}`: {reason}"
-            found = self._entry("CV021", info.module, info.span.line, message, fix)
             is_sure = info.name in self._analysis.out_of_sight or fix == findings.IN_STORE
+            code, says = "CV021", f"uses a session, as in `{uses[0].text}`"
+            if any(use.is_refused for use in uses):
+                code, says = "CV027", REFUSED
+                fix = OTHER_OBJECT if fix.endswith(NOTHING_TO_DO) else f"{fix}; {OTHER_OBJECT}"
+            message = f"`{info.name}` stays sync and {says}: {reason}"
+            found = self._entry(code, info.module, info.span.line, message, fix)
             yield replace(found, severity="edit") if is_sure else found
 
     @cached_property
@@ -504,11 +519,26 @@ class _Rules:
             info = use.site.owner
             if not isinstance(info, FunctionInfo) or info.name in covered or not self._stays_sync(info):
                 continue
+            if info.name in self._told_by_tests:
+                continue
             if (self._symbols.index.modules[info.module].path, info.span.line) in at:
                 continue
-            if not self._is_right(info, is_own=use.is_own):
+            if use.is_refused or not self._is_right(info, is_own=use.is_own):
                 found.setdefault(info, []).append(use)
         return found
+
+    @cached_property
+    def _told_by_tests(self) -> frozenset[str]:
+        """The functions of the tests that only tests with a ``CV054`` lead to, which says what to do about them."""
+        facts, symbols = self._facts, self._symbols
+        left = {item.holder for item in self._analysis.blocked if item.code == "CV054"} & facts.left.keys()
+        run = {
+            name
+            for name, info in symbols.functions.items()
+            if symbols.is_run_by_pytest(symbols.raw_functions[info.scope])
+        }
+        others = run - left
+        return frozenset(filter(facts.is_test_code, self._reached_from(left) - self._reached_from(others)))
 
     def _session_uses(self) -> list[_Use]:
         """Return where a session is used, in the order of the source."""
@@ -537,6 +567,7 @@ class _Rules:
                 value = self._symbols.origins.entered(site.node, site.scope)
                 text = f"with {self._shown(site.module, site.node)}"
                 found.append(use(site, text, self._facts.uses.sites_of(value), is_sync=value.is_sync))
+        found += [_Use(site, "", is_own=True, is_refused=True) for site in self._code.calls if self._is_refused(site)]
         return sorted(found, key=lambda use: (use.site.module, self._line(use.site.module, use.site.node), use.text))
 
     def _is_told(self, call: SessionCall, method: SessionMethod | None) -> bool:
@@ -555,6 +586,19 @@ class _Rules:
     @cached_property
     def _entered(self) -> set[libcst.CSTNode]:
         return {site.node for site in self._code.entered}
+
+    def _is_refused(self, site: Site[libcst.Call]) -> bool:
+        """
+        Tell whether a call makes a ``Context`` of kwik with a sync session.
+
+        On the sync side each one is, and so is one from a factory of kwik that stays sync.
+        """
+        value = context_session(site, self._symbols)
+        if value is None:
+            return False
+        is_pinned = isinstance(site.owner, FunctionInfo) and site.owner.name in self._facts.pinned
+        needs = self._facts.uses.sites_of(value)
+        return is_pinned or value.is_sync or (bool(needs) and not self._sessions.is_rewritten(needs))
 
     def _enters_session(self, site: Site[libcst.BaseExpression]) -> bool:
         if self._code.is_bound(site.node):

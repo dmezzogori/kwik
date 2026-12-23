@@ -135,6 +135,7 @@ if TYPE_CHECKING:
 GIVEN_TO = {
     contexts.CALLBACK: "what calls it without awaiting it",
     contexts.RUN_SYNC: "`run_sync`, which does not await it",
+    contexts.FINALIZER: f"`{names.FINALIZER}`, and pytest does not await it",
 }
 """What a coroutine is given to, by the reason that this does not await it."""
 
@@ -227,7 +228,7 @@ class _Report:
         found: dict[tuple[str, object], list[Blocked]] = {}
         told = self._told()
         for item in self._analysis.blocked:
-            is_told = item.site in told or self._is_right_in_tasks(item)
+            is_told = item.site in told or self._is_right_in_tasks(item) or self._analysis.is_in_left_test(item.holder)
             if item.code in {"CV030", "CV034"} and item.cause is None and not is_told:
                 # A lambda or generator expression has to become another one, whatever it uses.
                 found.setdefault((item.code, item.within or (item.site, item.target)), []).append(item)

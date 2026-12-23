@@ -23,6 +23,8 @@ Receiver = Literal["instance", "class"]
 ParameterKind = Literal["positional_only", "positional", "var_positional", "keyword_only", "var_keyword"]
 
 LOCALS = "<locals>"
+GET_FIXTURE = "getfixturevalue"
+"""The method of the ``request`` of pytest that gives a fixture by its name."""
 IMPLICIT_CLASS_METHODS = frozenset({"__new__", "__init_subclass__", "__class_getitem__"})
 DECLARED = "declared_attr"
 """SQLAlchemy calls a method under ``declared_attr``, or under a modifier of it, with the class."""
@@ -97,6 +99,8 @@ class Derived:
     scope: Scope
     path: tuple[int | None, ...] = ()
     key: libcst.BaseExpression | None = None
+    is_rest: bool = False
+    """The name is starred: it has a list of some of the items there."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -181,6 +185,8 @@ class RawFunction:
     """All calls in its own code."""
     constructor_calls: list[libcst.Call] = field(default_factory=list)
     """Its calls of ``<something>.__init__``."""
+    asked: list[libcst.Call] = field(default_factory=list)
+    """The calls of ``<something>.getfixturevalue`` in it, also in the functions that it defines."""
 
 
 @dataclass(eq=False)
@@ -269,6 +275,8 @@ class _Collector(libcst.CSTVisitor):
         self.scopes: list[Scope] = []
         self.scope = self.module
         self.function: RawFunction | None = None
+        self.around: tuple[RawFunction, ...] = ()
+        """The functions around the code that is read, the innermost last, also through classes."""
         self.subjects: list[libcst.BaseExpression] = []
 
     # -- scopes ------------------------------------------------------------------------------------------------
@@ -305,7 +313,9 @@ class _Collector(libcst.CSTVisitor):
                 scope.owner = next(c for c in reversed(self.classes) if c.scope is enclosing)
 
         self.scope, self.function = scope, function
+        self.around = (*self.around, function)
         node.body.visit(self)
+        self.around = self.around[:-1]
         self.scope, self.function = enclosing, enclosing_function
         return False
 
@@ -345,6 +355,9 @@ class _Collector(libcst.CSTVisitor):
             self.function.calls.append(node)
             if isinstance(node.func, libcst.Attribute) and node.func.attr.value == "__init__":
                 self.function.constructor_calls.append(node)
+        if isinstance(node.func, libcst.Attribute) and node.func.attr.value == GET_FIXTURE:
+            for function in self.around:
+                function.asked.append(node)
         match node:
             case libcst.Call(
                 func=libcst.Attribute(value=libcst.Name(value=name), attr=libcst.Name(value=method)), args=[first, *_]
@@ -385,8 +398,8 @@ class _Collector(libcst.CSTVisitor):
                 case Entered(context=context):
                     binding = Derived(context, self.scope)
             for element, step in zip(target.elements, _steps(target), strict=True):
-                inner = replace(binding, path=(*binding.path, *step)) if isinstance(binding, Derived) else binding
-                self._bind_target(element.value, inner)
+                is_rest = isinstance(element, libcst.StarredElement)
+                self._bind_target(element.value, _part_of(binding, step, is_rest=is_rest))
         elif isinstance(target, libcst.Subscript) and isinstance(target.value, libcst.Name):
             source = binding.value if isinstance(binding, Assigned) else None
             if source is not None:
@@ -510,6 +523,13 @@ def _bound_items(
     elif isinstance(target, libcst.Tuple | libcst.List):
         for element, step in zip(target.elements, _steps(target), strict=True):
             yield from _bound_items(element.value, (*path, *step))
+
+
+def _part_of(binding: Binding, step: tuple[int | None, ...], *, is_rest: bool) -> Binding:
+    """Return the binding of a part of what a name is bound to."""
+    if not isinstance(binding, Derived):
+        return binding
+    return replace(binding, path=(*binding.path, *step), is_rest=is_rest)
 
 
 def _steps(target: libcst.Tuple | libcst.List) -> Iterator[tuple[int | None, ...]]:

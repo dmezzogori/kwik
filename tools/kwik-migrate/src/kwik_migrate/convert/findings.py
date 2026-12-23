@@ -18,7 +18,7 @@ from kwik_migrate.convert.symbols import ClassInfo
 from kwik_migrate.convert.uses import CallSite, code_of
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from libcst.metadata import MetadataWrapper
 
@@ -44,7 +44,9 @@ PLACES = {
 OUTSIDE = "outside any function, where nothing can await"
 NOT_CONVERTED = "in a function that stays sync"
 OF_TEST = "it becomes async, and the test stays sync"
-KEPT_SYNC = "it stays sync for `{}`, and is given an async session"
+KEPT_SYNC = "it stays sync for `{}`, and {} an async session"
+IS_GIVEN = "is given"
+MAY_GET = "may be given"
 GIVEN_SYNC = "it is given a sync session, and becomes a coroutine that needs an async one"
 AWAIT_WITH_ASYNC = "await it in an `async def` function that gives it an async session"
 MODEL_GIVEN_SYNC = "it is given a sync session, and its attribute is annotated as an async one"
@@ -97,6 +99,7 @@ HANDLED = {
 LOST = "it goes to `{}` in line {}: that may run it, or need its result"
 GIVEN_LAMBDA = "`{}`, which gets the lambda, calls it without awaiting it"
 PASSED_ON = "it is named here and not called: what calls it from there must await it"
+ASKED_BY_NAME = "it gets a fixture by a name that is not literal, which may give a coroutine function"
 UNDER_DECORATOR = "a decorator that is not known calls it, and nothing in sight does"
 SESSION_FOR = "it makes a session that `{}` uses, in a function that stays sync"
 GIVEN_ASYNC = "it is given an engine or a session that becomes async"
@@ -162,8 +165,25 @@ SPLIT = "split it by hand: an async version for the first and a sync one for the
 SPLIT_CALL = "make both async, or do what works on the sync one in a function of its own"
 OWN_SYNC = "give it a sync engine or session of its own"
 FIX_TEST = "make the test async, with the fixtures of kwik, or test a function that stays sync with `sync_session`"
+AWAIT_PASSED_ON = "call it in the test and await that, or await what it gives where it is called from there"
+AWAIT_ASKED = "await what a call of the value returns, when the fixture gives a coroutine function"
+AWAIT_OF_FIXTURE = "await the call, and make what each fixture of the name gives a coroutine function"
+USE_SYNC = "use `{}` in the place of `{}`"
+OWN_FIXTURE = "give this test a fixture of its own on `{}`"
+INSTEAD = " in the place of {}"
+AWAIT_COROUTINES = "make the test async and await the coroutines in it"
+IF_NONE = "; if none arrives there, await by hand what the test needs"
+NO_CONTEXT = (
+    "; in the place of kwik's `Context`, which refuses a sync session, `types.SimpleNamespace(session=..., user=...)`"
+)
+THROUGH_ASYNC = (
+    "make the test async with the session that the others use, as the fixture `session`, await the coroutines in it, "
+    "and run what stays sync as `await session.run_sync(<function>, ...)`: the function gets a sync session on the "
+    f"same connection as its first argument, and makes there any object that needs one{NO_CONTEXT}"
+)
 AWAIT_IN_TEST = "await it in the test, or give what calls it a function that stays sync"
 FAKE_ASYNC = "make it a coroutine as well: a method that is awaited, without a base that calls it"
+AFTER_YIELD = "move the clean-up after a `yield` in the fixture, where it can be awaited"
 GIVE_SYNC = "call it through `run_sync`: `await connection.run_sync(...)`, or `await session.run_sync(...)`"
 MAKE_ASYNC = (
     "make it with `async_sessionmaker` or `kwik.database.create_async_session_factory`, or give it a sync engine"
@@ -223,6 +243,11 @@ def shown(node: libcst.CSTNode) -> str:
     """Return the source of some code, of a call without its arguments when it is long."""
     text = code_of(node)
     return text if len(text) <= MAX_CODE else shortened(node)
+
+
+def quoted(names: Iterable[str]) -> str:
+    """Return names as a part of a sentence."""
+    return listed([f"`{name}`" for name in names])
 
 
 def describe(stay: Stay) -> str:
@@ -330,8 +355,11 @@ class Findings:
             case "lost":
                 message = f"`{first.holder}` calls the coroutine `{first.target}` without awaiting it: {first.reason}"
                 return self._entry("CV011", *place, message, AWAIT_LOST)
+            case "asked":
+                return self._entry("CV011", *place, f"in `{first.holder}` {first.reason}", first.fix or "")
             case "value":
-                message = f"`{first.target}` becomes a coroutine, and in `{first.holder}` {first.reason}"
+                becomes = "becomes a coroutine" if len({item.target for item in items}) == 1 else "become coroutines"
+                message = f"{targets} {becomes}, and in `{first.holder}` {first.reason}"
                 return self._entry(first.code or "", *place, message, first.fix or ADD_ROOT)
         return self._caller(first, items)
 

@@ -251,6 +251,8 @@ class _Collector(libcst.CSTVisitor):
         if isinstance(node.value, libcst.Call):
             self.code.annotations[node.value, self.scope] = (node.annotation.annotation, self.scope)
         self._refer(node.value)
+        if node.value is not None:
+            self._store(node.target, node.value)
 
     def visit_Subscript(self, node: libcst.Subscript) -> None:
         arguments = [item.slice.value for item in node.slice if isinstance(item.slice, libcst.Index)]
@@ -309,8 +311,11 @@ class _Collector(libcst.CSTVisitor):
     def visit_Assign(self, node: libcst.Assign) -> None:
         self._refer(node.value)
         for target in node.targets:
-            if isinstance(target.target, libcst.Subscript | libcst.Attribute):
-                self.code.stored.append((target.target, self._site(node.value)))
+            self._store(target.target, node.value)
+
+    def _store(self, target: libcst.BaseExpression, value: libcst.BaseExpression) -> None:
+        if isinstance(target, libcst.Subscript | libcst.Attribute):
+            self.code.stored.append((target, self._site(value)))
 
     def visit_AugAssign(self, node: libcst.AugAssign) -> None:
         if isinstance(node.operator, libcst.BitOrAssign):

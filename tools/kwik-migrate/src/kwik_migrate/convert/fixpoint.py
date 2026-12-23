@@ -6,7 +6,7 @@ What decides which functions are converted, and the two nested fixpoints that do
 
 from __future__ import annotations
 
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, field, replace
 from functools import cached_property
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
@@ -15,7 +15,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.contexts import (
-    CALLBACK,
+    CALLED,
     VARIANT,
     WITH_SYNC_SESSION,
     WRAPPER,
@@ -28,7 +28,7 @@ from kwik_migrate.convert.contexts import (
 from kwik_migrate.convert.families import Families, find_forced, find_stores, given_to_kwik, store_sessions
 from kwik_migrate.convert.references import References
 from kwik_migrate.convert.registries import Registries
-from kwik_migrate.convert.roots import ALREADY_ASYNC, BACKGROUND_TASK, EXTERNAL_OVERRIDE, ROUTE, is_in_tests
+from kwik_migrate.convert.roots import ALREADY_ASYNC, BACKGROUND_TASK, EXTERNAL_OVERRIDE, ROUTE
 from kwik_migrate.convert.runners import find_runner
 from kwik_migrate.convert.scopes import LOCALS, parameters_of
 from kwik_migrate.convert.shared_engines import SharedEngines, names_in
@@ -42,8 +42,9 @@ from kwik_migrate.convert.values import Handed, State
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
-    from kwik_migrate.convert.calls import CallEdge
+    from kwik_migrate.convert.calls import CallEdge, CallGraph, ValueReference
     from kwik_migrate.convert.config import Config
+    from kwik_migrate.convert.given_to_sync import Arrival
     from kwik_migrate.convert.held import Fate
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.roots import Roots
@@ -82,38 +83,114 @@ class Shared:
     factories: frozenset[CallSite]
 
 
+@dataclass(frozen=True)
+class FixtureCalls:
+    """
+    What the graph of the fixtures adds to what the source shows by itself; the default is nothing.
+
+    A call stands for itself, as the node of the index, and a function by its qualified name.
+    """
+
+    calls: Mapping[libcst.Call, str] = field(default_factory=dict)
+    """
+    The calls whose callee is the value of a fixture, with what they lead to.
+
+    That is the function of the project that the fixture returns, as in ``tests.conftest.make_book.<locals>._make``, or
+    a coroutine of kwik, for which the name of a fixture stands when its value is an async callable.
+    """
+    unproven: Mapping[libcst.Call, tuple[str, ...]] = field(default_factory=dict)
+    """Those that may lead to one of these functions or coroutines, or to something else."""
+    alike: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    """For a function of the tests, others that the same call may lead to: they are converted together."""
+    given: frozenset[tuple[str, str]] = frozenset()
+    """Each function of a fixture with a function that it gives: whoever calls that one is in the tables above."""
+    passed_on: tuple[ValueReference, ...] = ()
+    """The places that give such a function to something that is not followed, or keep it there."""
+    called_there: Mapping[libcst.CSTNode, tuple[libcst.Call, ...]] = field(default_factory=dict)
+    """For what is given to a mock as one of its attributes, the calls of that: nothing is left when all await."""
+    unnamed: Mapping[libcst.Call, tuple[str, ...]] = field(default_factory=dict)
+    """The calls of ``getfixturevalue`` whose name is not literal, with the functions that the fixture may give."""
+    replacing: frozenset[str] = frozenset()
+    """The functions of fixtures in the place of one of kwik that gives something async, which kwik's own then use."""
+    overriding: frozenset[str] = frozenset()
+    """The functions of all fixtures in the place of one of kwik: the report of the graph has an entry for each."""
+    coroutines: frozenset[str] = frozenset()
+    """The functions of the tests that take the place of an async callable of kwik, for some callers or for all."""
+    tables: frozenset[libcst.Call] = frozenset()
+    """The calls in tests that create or drop tables, each a statement, which ``run_sync`` can run."""
+    left: Mapping[str, Arrival] = field(default_factory=dict)
+    """
+    The tests that are left as they are, because they give an async session to code that stays sync: each with what
+    arrives there. The analysis finds them; what is in them is then missing from the tables above. Their entries say
+    what to do by hand.
+    """
+
+    def is_async_fixture(self, expression: libcst.BaseExpression, scope: Scope) -> bool:  # noqa: ARG002
+        """Tell whether an expression is the session or engine that an async fixture of kwik gives, for certain."""
+        return False
+
+    def leading_to_session(self, function: str) -> Sequence[str]:  # noqa: ARG002
+        """Return the fixtures through which a test or fixture may get an async session or engine, by their names."""
+        return ()
+
+    def shares_session(self, function: str) -> bool:  # noqa: ARG002
+        """Tell whether something else than one test, or one fixture of it, may use the session of kwik in the test."""
+        return False
+
+    def without_left(self, graph: CallGraph) -> FixtureCalls:
+        """Return the same without what is in the code of the tests that are left, and of the functions in them."""
+
+        def is_left(name: str) -> bool:
+            return any(outer in self.left for outer in _around(name))
+
+        nodes = {site.node for site in graph.code.calls if is_left(site.caller)}
+        return replace(
+            self,
+            calls={node: callee for node, callee in self.calls.items() if node not in nodes},
+            unproven={node: callees for node, callees in self.unproven.items() if node not in nodes},
+            passed_on=tuple(reference for reference in self.passed_on if not is_left(reference.holder)),
+            unnamed={node: given for node, given in self.unnamed.items() if node not in nodes},
+            tables=self.tables - nodes,
+        )
+
+
 class Facts:
     """What is known of a project before it is decided what is converted."""
 
-    def __init__(  # noqa: PLR0913
+    def __init__(  # noqa: PLR0913, PLR0915
         self,
         symbols: SymbolIndex,
         roots: Roots,
         config: Config,
         manifest: Manifest,
-        more: Mapping[libcst.Call, str],
+        fixtures: FixtureCalls,
         *,
-        left: Mapping[str, Problem] = MappingProxyType({}),
+        left_tasks: Mapping[str, Problem] = MappingProxyType({}),
     ) -> None:
         """
-        Read the project; ``more`` has the targets of calls that their own code does not prove.
+        Read the project; ``fixtures`` has the targets of calls that their own code does not prove.
 
-        ``left`` has tasks of Celery that are not split although they could be, each with the reason.
+        ``left_tasks`` has tasks of Celery that are not split although they could be, each with the reason.
         """
-        graph = roots.graph
+        self.left, self.left_tasks = fixtures.left, left_tasks
+        fixtures = fixtures.without_left(roots.graph) if fixtures.left else fixtures
+        graph = roots.graph.with_calls(fixtures.calls, fixtures.unproven, fixtures.alike, symbols)
         self.symbols, self.roots, self.config, self.manifest, self.graph = symbols, roots, config, manifest, graph
-        self.more, self.left = more, left
+        self.fixtures = fixtures
+        self.with_tables: frozenset[str] = frozenset()
+        """The functions of the tests to convert because they create or drop tables on an async engine."""
         self.asynchronous = frozenset(
             name
             for name, info in symbols.functions.items()
             if all(getattr(one, "is_async", True) for one in symbols.redefinitions.get(name, (info,)))
         )
-        self.test_modules = frozenset(name for name in symbols.module_scopes if is_in_tests(name, symbols, config))
+        self.test_modules = symbols.test_modules
         self.families = Families.build(graph)
         self.stores = find_stores(symbols, config, graph)
         self.forced, self.missing, self.unfit = find_forced(
             symbols, manifest, self.families, given_to_kwik(symbols, manifest, self.stores, roots), self.test_modules
         )
+        self.forced |= fixtures.coroutines
         self.listening = find_listening(symbols, graph, self.is_for_tests)
         """The functions that one of the project gives to ``event.listen``, each with the calls of it."""
         self.sync_only = {
@@ -122,21 +199,20 @@ class Facts:
             if name not in self.forced
         }
         self.excluded = find_excluded(symbols) - self.forced
-        self.uses = find_uses(symbols, graph, store_sessions(symbols, self.stores), more, self.excluded)
+        self.uses = find_uses(symbols, graph, store_sessions(symbols, self.stores), fixtures.calls, self.excluded)
         self._answers: dict[tuple[object, ...], bool] = {}
         self.kept = {name: reason for name, reason in roots.sync_roots.items() if name not in self.forced}
         """The sync roots."""
+        self.keeping_own = self._find_keeping_own()
+        """Those in the tests that keep only code of their own sync: other tests may use what they call."""
         self.wrapped = {
             name: found
             for name, others in graph.wrappers.items()
             if (found := tuple(other for other in others if self.sync_only.get(other) in {WRAPPER, VARIANT}))
         }
         """For each function under decorators of the project, the plain wrappers in its place, which stay sync."""
-        self.around: dict[str, list[str]] = {}
+        self.around = callers_in(self.wrapped)
         """For each of those wrappers, the functions it is around."""
-        for name, others in self.wrapped.items():
-            for other in others:
-                self.around.setdefault(other, []).append(name)
         self._sort_tasks()
 
         with_sync_session = {name for name, reason in self.sync_only.items() if reason in WITH_SYNC_SESSION}
@@ -161,7 +237,8 @@ class Facts:
         What it gives to ``wait`` of the bridge is left out: that runs in the event loop, whatever keeps this one sync.
         """
         self.pinned, self.failing, self.shares = self._sync_side(with_sync_session)
-        self.loop_starts = sorted((roots.async_roots.keys() | self.split_tasks) - self.outside - self._only_with_sync())
+        starts = roots.async_roots.keys() | self.split_tasks | self._given_to_tests()
+        self.loop_starts = sorted(starts - self.outside - self._only_with_sync())
         self.idle = {
             name: found
             for name in self.wrapped
@@ -191,10 +268,15 @@ class Facts:
                 self.dependents.setdefault(need, []).append(site)
         self.makers = {site for site, factory in self.uses.factories.items() if self._only_makes(factory)}
 
-    def leaving(self, tasks: Mapping[str, Problem]) -> Facts:
-        """Return the same with more tasks of Celery that are not split."""
-        left = {**self.left, **tasks}
-        return Facts(self.symbols, self.roots, self.config, self.manifest, self.more, left=left)
+    def leaving(self, tasks: Mapping[str, Problem], fixtures: FixtureCalls) -> Facts:
+        """
+        Return the facts with more tasks of Celery that are not split.
+
+        ``fixtures`` is what the analysis began with: without these tasks, a test may be right that was left because of
+        what they make async.
+        """
+        left = {**self.left_tasks, **tasks}
+        return Facts(self.symbols, self.roots, self.config, self.manifest, fixtures, left_tasks=left)
 
     def _sort_tasks(self) -> None:
         """Find the tasks of Celery, and which of them are split."""
@@ -210,10 +292,25 @@ class Facts:
         self.reaching = self._reaching()
         shared_by = SharedEngines(symbols).used_by
         around = Surroundings(
-            symbols, graph, self.references, self.reaching, self.kept, setting, self.runner, shared_by, self.left
+            symbols, graph, self.references, self.reaching, self.kept, setting, self.runner, shared_by, self.left_tasks
         )
         self.tasks = classify_tasks(tasks, around)
         self.split_tasks = frozenset(name for name, task in self.tasks.items() if task.state == "split")
+
+    def _find_keeping_own(self) -> frozenset[str]:
+        """Add the tests that are left to the sync roots; return them with those that a library calls."""
+        external = {name for name, reason in self.kept.items() if reason == EXTERNAL_OVERRIDE}
+        left = {name: outer for name in self.symbols.functions if (outer := self.left_with(name)) in self.left}
+        self.kept |= {name: outer for name, outer in left.items() if name not in self.forced | self.asynchronous}
+        return frozenset(filter(self.is_test_code, external)) | left.keys()
+
+    def left_with(self, name: str) -> str:
+        """Return the test that a function is left with, or the function itself."""
+        return next((outer for outer in _around(name) if outer in self.left), name)
+
+    def _given_to_tests(self) -> set[str]:
+        """Return the functions of the tests that fixtures give: only a test can call them, in sight or not."""
+        return {function for _, function in self.fixtures.given if self.is_test_code(function)}
 
     def _sort_uses(self) -> None:
         """Fill the tables that say what each function awaits."""
@@ -640,7 +737,7 @@ class Facts:
                 found.setdefault(edge.caller, {})[edge.callee] = None
         handed = {call.reference: call for call in self.uses.handed}
         for reference in self.graph.references:
-            is_run = consumer_of(reference, self.symbols) == CALLBACK and (
+            is_run = consumer_of(reference, self.symbols) in CALLED and (
                 with_threads or not is_run_in_thread(reference, self.symbols)
             )
             # What another method of its class does with a private method is all that is ever done with it.
@@ -681,10 +778,7 @@ class Facts:
 
     def _reaching(self) -> frozenset[str]:
         """Return the functions that lead to the use of a coroutine if everything that can be converted is."""
-        callers: dict[str, list[str]] = {}
-        for caller, callees in self.calls_that(lambda edge: edge.kind != "run_sync").items():
-            for callee in callees:
-                callers.setdefault(callee, []).append(caller)
+        callers = callers_in(self.calls_that(lambda edge: edge.kind != "run_sync"))
         found: set[str] = set()
         pending = [use.holder for use in self.uses.uses if use.kind != "project" and use.place != "run_sync"]
         pending += self.forced
@@ -729,7 +823,7 @@ class Facts:
         while (more := self._given_by_closures(pinned)).keys() - starts.keys():
             starts = more | starts
             pinned = self._pinned_by(starts)
-        self.sole_roots = self._sole_roots(starts)
+        self.sole_roots = self._sole_roots({n: label for n, label in starts.items() if n not in self.keeping_own})
         by_roots = self._pinned_by(roots)
         failing = {
             site: label
@@ -782,12 +876,25 @@ class Facts:
         return self.forced | self.split_tasks | (self.asynchronous - starts.keys())
 
     def _pinned_by(self, starts: Mapping[str, str]) -> dict[str, str]:
+        own, starts = self._of_classes(starts), {n: label for n, label in starts.items() if n not in self.keeping_own}
         application = {name: label for name, label in starts.items() if self._module_of(name) not in self.test_modules}
         without = self._is_beyond(starts)
         outside = {name for name in self.symbols.functions if self._module_of(name) not in self.test_modules}
-        return nearest(starts, self.called, without=without | outside) | nearest(
-            application, self.called, without=without
-        )
+        found = nearest(starts, self.called, without=without | outside)
+        return own | found | nearest(application, self.called, without=without)
+
+    def _of_classes(self, starts: Mapping[str, str]) -> dict[str, str]:
+        """Return the tests that are left, and the methods that a library calls with what they lead to of their own."""
+        found = {name: starts[name] for name in sorted(self.keeping_own) if name in starts}
+        pending, beyond = [name for name in found if self.kept.get(name) == EXTERNAL_OVERRIDE], self._is_beyond(starts)
+        while pending:
+            name = pending.pop()
+            cls = self.symbols.functions[name.partition(f".{LOCALS}.")[0]].class_name
+            own = [callee for callee in self.called.get(name, ()) if callee.startswith(f"{cls}.")]
+            new = [callee for callee in own if callee not in found and callee not in beyond]
+            found |= dict.fromkeys(new, found[name])
+            pending += new
+        return found
 
     def _sole_roots(self, starts: Mapping[str, str]) -> dict[str, str]:
         """Return the functions of the sync side that only one start leads to, with that start."""
@@ -854,7 +961,8 @@ class Facts:
         owner = factory.code.owner
         if not isinstance(owner, FunctionInfo) or owner.name in self.outside:
             return False
-        if any(factory.site in use.needs for use in self.by_holder.get(owner.name, ()) if not use.is_done):
+        others = [use for use in self.by_holder.get(owner.name, ()) if use.code.node not in self.fixtures.tables]
+        if any(factory.site in use.needs for use in others if not use.is_done):
             return False
         raw = self.symbols.raw_functions[owner.scope]
         return any(factory.site in self.makes(node, owner.scope) for node in (*raw.returned, *raw.yielded))
@@ -883,6 +991,15 @@ class Facts:
             value = value.item  # a container is made for what is in it
         is_kept = value.state == State.ASYNC or value.cls is not None
         return self.uses.sites_of(value) if is_kept else frozenset()
+
+
+def callers_in(table: Mapping[str, Iterable[str]]) -> dict[str, list[str]]:
+    """Return, for each name that ``table`` has functions lead to, these functions."""
+    found: dict[str, list[str]] = {}
+    for name, others in table.items():
+        for other in others:
+            found.setdefault(other, []).append(name)
+    return found
 
 
 def _around(name: str) -> Iterator[str]:
@@ -1023,7 +1140,7 @@ def _convert(
         return (name, *(wrapper for wrapper in wrappers if wrapper not in facts.idle.get(name, ())))
 
     pending: list[tuple[str, set[str]]] = [(name, running) for name in facts.loop_starts]
-    pending += [(name, converted) for name in facts.forced]
+    pending += [(name, converted) for name in (*facts.forced, *facts.with_tables)]
     pending += [(name, converted) for holder in facts.await_kwik for name in facts.awaiting(holder)]
     while pending:
         name, found = pending.pop()
@@ -1056,6 +1173,6 @@ def is_made_for_async(facts: Facts, factory: Factory, converted: set[str]) -> bo
     owner = factory.code.owner
     if owner is not None and owner.name in facts.in_task:
         return False
-    if not isinstance(owner, FunctionInfo):
+    if not isinstance(owner, FunctionInfo) or owner.name in facts.fixtures.replacing:
         return True
     return owner.is_async or owner.name in converted or owner.name in facts.split_tasks or factory.site in facts.makers

@@ -2013,6 +2013,7 @@ DEEP, DEEP_TEST = "tests/api/conftest.py", "tests/api/test_m.py"
 SVC_FIXTURE = "@pytest.fixture\ndef svc(session: Session):\n    session.flush()\n    return Svc(session)\n"
 NEW_FIXTURE = OWN_FIXTURE.replace("engine", "")
 ASKS_ITSELF = "    @pytest.fixture\n    def session(self, session: Session):\n        session.flush()\n"
+ASKS_IN_CLASS = "    def test_asks(self, svc): ...\n"
 IN_BASE = "    @pytest.fixture\n    def svc(self, session: Session):\n        session.flush()\n"
 
 
@@ -2022,8 +2023,12 @@ IN_BASE = "    @pytest.fixture\n    def svc(self, session: Session):\n        se
         # The fixture is asked for by the tests below it, and gets what they see.
         ({"tests/conftest.py": SVC_FIXTURE, DEEP: SYNC_FIXTURE}, "tests.conftest.svc", "unresolved"),
         ({"tests/conftest.py": SVC_FIXTURE, DEEP_TEST: SYNC_FIXTURE}, "tests.conftest.svc", "unresolved"),
-        ({"tests/conftest.py": SVC_FIXTURE, TOP: f"class TestY:\n{IN_CLASS}"}, "tests.conftest.svc", "unresolved"),
-        ({TOP: f"{SVC_FIXTURE}class TestY:\n{IN_CLASS}"}, "tests.test_top.svc", "unresolved"),
+        (
+            {"tests/conftest.py": SVC_FIXTURE, TOP: f"class TestY:\n{IN_CLASS}{ASKS_IN_CLASS}"},
+            "tests.conftest.svc",
+            "unresolved",
+        ),
+        ({TOP: f"{SVC_FIXTURE}class TestY:\n{IN_CLASS}{ASKS_IN_CLASS}"}, "tests.test_top.svc", "unresolved"),
         (
             {"tests/conftest.py": SYNC_FIXTURE + SVC_FIXTURE, DEEP: SYNC_FIXTURE},
             "tests.conftest.svc",
@@ -2058,18 +2063,18 @@ IN_BASE = "    @pytest.fixture\n    def svc(self, session: Session):\n        se
         (
             {
                 "tests/base.py": f"class Base:\n{IN_BASE}",
-                TOP: f"from tests.base import Base\nclass TestX(Base):\n{IN_CLASS}",
+                TOP: f"from tests.base import Base\nclass TestX(Base):\n{IN_CLASS}{ASKS_IN_CLASS}",
             },
             "tests.base.Base.svc",
-            "unresolved",
+            "session_sync",
         ),
         (
             {
                 "tests/base.py": f"class Base:\n{IN_BASE}",
-                TOP: f"from tests.base import Base\n{SYNC_FIXTURE}class TestX(Base): ...\n",
+                TOP: f"from tests.base import Base\n{SYNC_FIXTURE}class TestX(Base):\n{ASKS_IN_CLASS}",
             },
             "tests.base.Base.svc",
-            "unresolved",
+            "session_sync",
         ),
         (
             {"tests/base.py": f"class Base:\n{IN_BASE}", TOP: f"class TestX:\n{IN_CLASS}"},
@@ -2092,16 +2097,27 @@ IN_BASE = "    @pytest.fixture\n    def svc(self, session: Session):\n        se
                 DEEP_TEST: "from tests.base import Base\nclass TestX(Base): ...\n",
             },
             "tests.base.Base.test_x",
+            "session_sync",
+        ),
+        (
+            {
+                "tests/base.py": f"class TestBase:\n{USE_IN_CLASS}",
+                DEEP: SYNC_FIXTURE,
+                TOP: "from tests.base import TestBase\nclass TestX(TestBase): ...\n",
+                DEEP_TEST: "from tests.base import TestBase\nclass TestX(TestBase): ...\n",
+            },
+            "tests.base.TestBase.test_x",
             "unresolved",
         ),
         # The next one out of a base class is that of the module of the subclass.
         (
             {
                 "tests/base.py": f"class Base:\n{ASKS_ITSELF}",
-                TOP: f"from tests.base import Base\n{SYNC_FIXTURE}class TestX(Base): ...\n",
+                TOP: f"from tests.base import Base\n{SYNC_FIXTURE}class TestX(Base):\n"
+                "    def test_x(self, session): ...\n",
             },
             "tests.base.Base.session",
-            "unresolved",
+            "session_sync",
         ),
         (
             {TOP: f"class TestB:\n{ASKS_ITSELF}class TestX(TestB):\n{IN_CLASS}"},
@@ -2115,7 +2131,10 @@ def test_a_fixture_gets_what_the_test_that_asks_for_it_sees(
 ) -> None:
     """A name is looked up from the test, so a deeper fixture may take the place of the one next to it."""
     packages = {"src/app/__init__.py": "", "tests/__init__.py": "", "tests/api/__init__.py": ""}
-    s = project(tmp_path, {**packages, **{name: FIXTURE_HEADER + text for name, text in files.items()}})
+    asks = f"def test_asks({fixture.rpartition('.')[2]}): ...\n"
+    texts = {TOP: "", DEEP_TEST: ""} | files
+    asking = {name: FIXTURE_HEADER + text + asks * (name in {TOP, DEEP_TEST}) for name, text in texts.items()}
+    s = project(tmp_path, {**packages, **asking})
     assert answers(s, fixture) == {"session.flush": expected}
 
 
@@ -2126,6 +2145,8 @@ def test_a_deeper_fixture_in_place_of_a_sync_one_of_kwik(tmp_path: Path) -> None
         "src/app/__init__.py": "",
         "tests/conftest.py": f"{header}@pytest.fixture\ndef svc(sync_session: Session):\n    sync_session.flush()\n",
         DEEP: f"{header}@pytest.fixture\ndef sync_session(session):\n    return session\n",
+        TOP: "def test_a(svc): ...\n",
+        DEEP_TEST: "def test_a(svc): ...\n",
     }
     assert answers(project(tmp_path, files), "tests.conftest.svc") == {"sync_session.flush": "unresolved"}
 

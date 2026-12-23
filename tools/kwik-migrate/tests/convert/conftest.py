@@ -12,19 +12,20 @@ from typing import override
 import libcst
 import libcst.matchers as m
 import pytest
-from kwik_migrate.convert import names
+from kwik_migrate.convert import names, pipeline
 from kwik_migrate.convert.analysis import Analysis, CallSite, analyse
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
-from kwik_migrate.convert.pipeline import convert
 from kwik_migrate.convert.resolve import Resolved, Unresolved, method_of, resolve_call, run_sync_callback
 from kwik_migrate.convert.roots import ALREADY_ASYNC, BACKGROUND_TASK, Roots, find_roots
 from kwik_migrate.convert.scopes import Scope
 from kwik_migrate.convert.sites import Site
 from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
+from kwik_migrate.convert.tests_graph import FixtureGraph
 from kwik_migrate.convert.uses import given_to
 from kwik_migrate.convert.values import ANYTHING, State, Value
 from kwik_migrate.index import ProjectIndex
+from kwik_migrate.report import Entry
 
 from tests.conftest import write
 
@@ -60,9 +61,7 @@ def symbol_row(name: str, **changes: object) -> str:
 def build(path: Path) -> SymbolIndex:
     """Return the symbols of the project at ``path``: its sources, and its tests when it has some."""
     config = Config.load(path)
-    sources = path / "src" if (path / "src").is_dir() else path
-    paths = [sources, *(p for p in [path / config.tests_path] if p.is_dir())]
-    index = ProjectIndex.build(paths, root=path, exclude=config.exclude)
+    index = ProjectIndex.build(pipeline.indexed_paths(path, config), root=path, exclude=config.exclude)
     assert index.parse_errors == []
     manifest = Manifest.load(overlays=config.manifest_overlays)
     return SymbolIndex.build(index, manifest, tests_path=config.tests_path)
@@ -145,6 +144,31 @@ def convert_basic(tmp_path: Path) -> Path:
     return Path(shutil.copytree(FIXTURES / "convert_basic", tmp_path / "convert_basic"))
 
 
+@pytest.fixture
+def convert_tests() -> Path:
+    """Return the fixture project whose tests have fixtures, factories, a base class and overrides of kwik's own."""
+    return FIXTURES / "convert_tests"
+
+
+def convert_with_entries(path: Path) -> tuple[dict[str, str], list[Entry]]:
+    """
+    Convert a copy of the project at ``path``.
+
+    Return the source of each module, changed or not, by its path below the project, and the entries.
+    """
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(shutil.copytree(path, Path(directory).resolve() / path.name))
+        config = Config.load(root)
+        result = pipeline.convert(root, config, Manifest.load(overlays=config.manifest_overlays))
+        sources = {file: file.read_text(encoding="utf-8") for file in sorted(root.rglob("*.py"))} | result.sources
+        return {file.relative_to(root).as_posix(): source for file, source in sources.items()}, result.entries
+
+
+def convert(path: Path) -> dict[str, str]:
+    """Convert a copy of the project at ``path`` and return the source of each module, by its path."""
+    return convert_with_entries(path)[0]
+
+
 @dataclass(frozen=True)
 class Converted:
     """What the conversion makes of a module: its imports, the rest, and the codes of the entries of the project."""
@@ -160,7 +184,7 @@ def convert_snippet(header: str, body: str) -> Converted:
         root = Path(shutil.copytree(FIXTURES / "convert_basic", Path(directory).resolve() / "convert_basic"))
         path = write(root / "src/app/probe.py", header + body)
         config = Config.load(root)
-        result = convert(root, config, Manifest.load(overlays=config.manifest_overlays))
+        result = pipeline.convert(root, config, Manifest.load(overlays=config.manifest_overlays))
         source = result.sources.get(path, header + body)
         statements = libcst.parse_module(source).body
         imports = [m.matches(line, m.SimpleStatementLine([m.Import() | m.ImportFrom()])) for line in statements]
@@ -177,9 +201,10 @@ def roots_of(path: Path, symbols: SymbolIndex | None = None) -> Roots:
 
 
 def analyse_(path: Path, symbols: SymbolIndex | None = None) -> Analysis:
-    """Return the analysis of the project at ``path``."""
-    symbols = build(path) if symbols is None else symbols
-    return analyse(symbols, roots_of(path, symbols), Config.load(path), symbols.manifest)
+    """Return the analysis of the project at ``path`` with the graph of its fixtures, as the pipeline makes it."""
+    symbols, config = build(path) if symbols is None else symbols, Config.load(path)
+    fixtures = FixtureGraph.build(symbols, config, symbols.manifest)
+    return analyse(symbols, roots_of(path, symbols), config, symbols.manifest, fixtures)
 
 
 def analyse_backwards(path: Path) -> Analysis:
@@ -405,7 +430,9 @@ def _check_origins(a: Analysis, known: set[CallSite], rewritten: set[CallSite]) 
         # What a closure takes from the function around it is what the callers of that one give.
         giver = _binder(symbols, func.value, site.scope) or site.caller
         is_async = needs <= rewritten if needs else {site.caller, giver} <= running[site.module.startswith("tests")]
-        if is_async and site.caller not in a.excluded:
+        # A test that is left as it is has one finding, and none for each use of the session.
+        is_left = a.facts.left_with(site.caller) in a.facts.left
+        if is_async and site.caller not in a.excluded and not is_left:
             assert _place(symbols, site) in known
 
 

@@ -25,7 +25,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import CallableReader
 from kwik_migrate.convert.calls import CONSTRUCTORS, CallGraph
 from kwik_migrate.convert.hidden_names import HiddenNames
-from kwik_migrate.convert.inference import TYPING, UNKNOWN, argument, without_subscript
+from kwik_migrate.convert.inference import TYPING, UNITTEST, UNKNOWN, argument, without_subscript
 from kwik_migrate.convert.scopes import LOCALS, Assigned
 from kwik_migrate.convert.symbols import ClassInfo
 
@@ -134,9 +134,6 @@ TASK_LISTS = (
 HTTP_MIDDLEWARE = "starlette.middleware.base.BaseHTTPMiddleware"
 MOCKS = ("unittest.mock.", "mock.")
 
-UNITTEST = "TestCase"
-"""How the names of the classes of ``unittest`` end, and of those that other libraries derive from them."""
-
 KNOWN_CLASSES = names.EXTERNAL_CLASSES | {*APPLICATIONS, *TASK_LISTS}
 OVERRIDES = "dependency_overrides"
 """The attribute of an application with the functions it calls in the place of its dependencies."""
@@ -201,7 +198,7 @@ def find_roots(symbols: SymbolIndex, config: Config, manifest: Manifest) -> Root
         if config.matches_async_root(info.name):
             found.add(info.name, CONFIGURED)
         if info.pytest_role is not None and not _is_run_by_unittest(info, bases):
-            _add_test(info, found, is_inside=is_in_tests(info.module, symbols, config))
+            _add_test(info, found, is_inside=info.module in symbols.test_modules)
         if info.is_async:
             found.add(info.name, ALREADY_ASYNC)
     found.unfollowed.update(_tests_with_an_unknown_base(symbols, found, bases))
@@ -212,7 +209,7 @@ def find_roots(symbols: SymbolIndex, config: Config, manifest: Manifest) -> Root
             sync_roots[info.name] = KEEP_SYNC
         elif info.name in found.reasons or info.name in helpers:
             continue
-        elif _is_run_from_outside(info, symbols, config, bases):
+        elif _is_run_from_outside(info, symbols, bases):
             sync_roots[info.name] = EXTERNAL_OVERRIDE
     reasons = {name: tuple(filter(found.reasons[name].__contains__, REASONS)) for name in sorted(found.reasons)}
     return Roots(
@@ -227,19 +224,13 @@ def find_roots(symbols: SymbolIndex, config: Config, manifest: Manifest) -> Root
     )
 
 
-def is_in_tests(module: str, symbols: SymbolIndex, config: Config) -> bool:
-    """Tell whether a module is in the path of the tests."""
-    tests = (config.root / config.tests_path).resolve()
-    return symbols.index.modules[module].path.is_relative_to(tests)
-
-
 def _is_run_by_unittest(info: FunctionInfo, bases: _Bases) -> bool:
     """Tell whether a class of ``unittest`` runs a test or fixture, also of a base class: it does not await it."""
     is_test = info.pytest_role is not None or info.node.name.value.startswith("test")
     return is_test and info.class_name is not None and bases.is_unittest(info.class_name)
 
 
-def _is_run_from_outside(info: FunctionInfo, symbols: SymbolIndex, config: Config, bases: _Bases) -> bool:
+def _is_run_from_outside(info: FunctionInfo, symbols: SymbolIndex, bases: _Bases) -> bool:
     """
     Tell whether code that is not of the project may call a method, which then has to stay sync.
 
@@ -248,7 +239,7 @@ def _is_run_from_outside(info: FunctionInfo, symbols: SymbolIndex, config: Confi
     cls = info.class_name
     if cls is None or not bases.has_foreign_base(cls):
         return _is_run_by_unittest(info, bases)
-    return bases.is_unittest(cls) or not (_is_of_tests(cls, symbols) and is_in_tests(info.module, symbols, config))
+    return bases.is_unittest(cls) or not (_is_of_tests(cls, symbols) and info.module in symbols.test_modules)
 
 
 def _find_helpers(symbols: SymbolIndex, graph: CallGraph, bases: _Bases) -> set[str]:

@@ -20,7 +20,14 @@ from typing import TYPE_CHECKING, Any, Literal
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.inference import FIRST_ITEM, is_annotated, is_declaration, is_none, without_subscript
+from kwik_migrate.convert.inference import (
+    FIRST_ITEM,
+    argument,
+    is_annotated,
+    is_declaration,
+    is_none,
+    without_subscript,
+)
 from kwik_migrate.convert.scopes import Assigned, Defined, Derived, Entered, Imported, Received
 from kwik_migrate.convert.solver import Solver
 from kwik_migrate.convert.values import (
@@ -58,6 +65,7 @@ from kwik_migrate.convert.values import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
 
+    from kwik_migrate.convert.inference import FixtureAt
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.symbols import Span, SymbolIndex
 
@@ -350,8 +358,12 @@ class Origins:
         return value if found is None else found.needing(value.conditions)
 
     def _declared(self, value: Value, type_: str | None) -> Value:
-        """Return a value whose type an annotation gives: the annotation decides when nothing else is known of it."""
-        if value.state != State.PLAIN or type_ is None:
+        """
+        Return a value whose type an annotation gives: the annotation decides when nothing else is known of it.
+
+        An object whose construction is in sight is of its own class, as a fake or a mock is.
+        """
+        if value.state != State.PLAIN or value.cls is not None or type_ is None:
             return value
         is_async = type_ in CONVERTED_ANNOTATIONS or self._is_async(type_)
         return ASYNC.needing(value.conditions).of_kind(self._kind(type_)) if is_async else value
@@ -477,10 +489,10 @@ class Origins:
             definition = self._symbols.lookup(name, scope)
             if definition is not None:
                 return self._definition(definition)
-        if binder not in {None, scope}:
-            if name in (around := dict(given)):  # a handler gets the variables of the function around it
-                return around[name]
-            given = ()  # what a call passes to an enclosing function is not known here
+        if given and binder not in {None, scope}:
+            # What a call passes to an enclosing function is only known when it is given with the parameters.
+            own = {param.name.value for _, param in self._symbols.raw_functions[scope].parameters}
+            given = tuple((variable, value) for variable, value in given if variable not in own)
         key = ("name", binder, scope if name in scope.inner_names else None, name, given)
         added = [] if binder is None else binder.added.get(name, [])
         return self._solve(key, lambda: self._bound(bindings, added, given)) if bindings else PLAIN
@@ -558,15 +570,13 @@ class Origins:
         param = function.parameters[position][1]
         parameter = self._symbols.function_of[function.scope].parameters[position]
         type_ = self._followed(parameter.type)
-        if fixtures := self._symbols.fixtures_for(function, parameter.name):
-            unknown = UNPROVEN if parameter.name in names.SYNC_FIXTURES else PLAIN  # it may be that of kwik
-            found = unite(unknown if fixture is None else self._result(fixture, ()) for fixture in fixtures)
-            # The annotation of a test says nothing of what the fixture gives, unless it names an async class.
-            return self._declared(found, type_) if type_ and self._is_async(type_) else found
-        if parameter.fixture in names.SYNC_FIXTURES:
-            return SYNC.of_kind(names.SESSION if parameter.fixture == "sync_session" else names.ENGINE)
-        if parameter.fixture is not None:
-            return self._declared(PLAIN, self._followed(self._symbols.fixture_type(parameter.fixture)))
+        if parameter.name in self._symbols.fixture_parameters(function):
+            if fixtures := self._symbols.fixtures_filling(function, parameter.name):
+                found = unite(self._given_by(fixture, parameter.name) for fixture in fixtures)
+                # The annotation of a test says nothing of what the fixture gives, unless it names an async class.
+                return self._declared(found, type_) if type_ and self._is_async(type_) else found
+            if parameter.fixture is not None:
+                return self._given_by_kwik(parameter.fixture)
         annotation = None if param.annotation is None else param.annotation.annotation
         dependencies = self._dependencies(param.default, function.enclosing, annotation, function.outer)
         if dependencies is not None:
@@ -596,6 +606,23 @@ class Origins:
                     if binder is function.scope and len(bindings) == 1:
                         found.append(Site(scope, call, factory))
         return found
+
+    def _given_by(self, fixture: FixtureAt | None, name: str) -> Value:
+        """Return the value of a fixture that is requested as ``name``; None is one that is not known."""
+        if fixture is not None and fixture.kwik is not None:
+            return self._given_by_kwik(fixture.kwik)
+        if fixture is None or fixture.function is None:
+            return UNPROVEN if name in names.SYNC_FIXTURES else PLAIN  # it may be that of kwik
+        return self._result(fixture.function, ())
+
+    def _given_by_kwik(self, fixture: str) -> Value:
+        """Return the value of a fixture of kwik, by its name in the API table."""
+        if fixture in names.SYNC_FIXTURES:
+            return SYNC.of_kind(names.SESSION if fixture == "sync_session" else names.ENGINE)
+        type_ = self._symbols.fixture_type(fixture) or ""
+        if self._symbols.is_subclass(type_, names.CONTEXT):
+            return build(type_, [(names.CONTEXT_SESSION, ASYNC.of_kind(names.SESSION))])
+        return self._declared(PLAIN, self._followed(type_))
 
     def _dependencies(
         self,
@@ -696,8 +723,10 @@ class Origins:
         Return what ``call`` passes to ``function``, by parameter.
 
         ``receiver`` is the first argument of a method when Python passes it. A parameter the call does not certainly
-        pass may have its default, or an item of an unpacked argument.
+        pass may have its default, or an item of an unpacked argument. The annotation of a parameter says nothing of
+        what a test passes, which may be a fake.
         """
+        is_test = scope.module in self._symbols.test_modules
         positional = [*takewhile(lambda arg: not arg.star and arg.keyword is None, call.args)]
         by_position = [None] * (receiver is not None) + [arg.value for arg in positional]
         by_name = {arg.keyword.value: arg.value for arg in call.args if arg.keyword is not None}
@@ -705,7 +734,8 @@ class Origins:
         found = []
         for position, (kind, param) in enumerate(function.parameters):
             name = param.name.value
-            type_ = self._followed(self._symbols.function_of[function.scope].parameters[position].type)
+            type_ = self._symbols.function_of[function.scope].parameters[position].type
+            type_ = None if is_test else self._followed(type_)
             if kind.startswith("var_"):
                 others = self._values((arg.value for arg in call.args), scope, given)
                 own = by_position[position:] if kind == "var_positional" else self._unnamed(function, by_name)
@@ -777,10 +807,9 @@ class Origins:
         if run := self._run(call, callee, scope, given):
             return self._declared(unite(run), type_)
         symbol = self._symbols.manifest.symbols.get(callee)
-        if symbol is not None and symbol.kind == "class":
-            named = [(arg.keyword.value, self._value(arg.value, scope, given)) for arg in call.args if arg.keyword]
-            others = self._values((arg.value for arg in call.args if not arg.keyword), scope, given)
-            return build(callee, named, others)
+        is_mock = callee in names.WITH_ATTRIBUTES or callee.startswith(names.MOCKS)
+        if is_mock or (symbol is not None and symbol.kind == "class"):
+            return self._of_library(call, callee, scope, given)
         if symbol is not None:
             return PLAIN  # a function of kwik gives data
         if isinstance(func, libcst.Attribute) and self._type(func.value, scope) is not None:
@@ -807,9 +836,26 @@ class Origins:
                 return made.of_kind(names.SESSIONMAKER)
         return None
 
+    def _of_library(self, call: libcst.Call, cls: str, scope: Scope, given: Given) -> Value:
+        """Return an object of a class of kwik, or a mock: what it is given by name, and the session of a context."""
+        named = {arg.keyword.value: arg.value for arg in call.args if arg.keyword}
+        session = argument(call, 0) if self._symbols.is_subclass(cls, names.CONTEXT) else None
+        if session is not None:
+            named[CONTEXT_SESSION] = session
+        others = self._values((arg.value for arg in call.args if not arg.keyword), scope, given)
+        return build(cls, [(name, self._value(value, scope, given)) for name, value in named.items()], others)
+
     def _by_kind(self, call: libcst.Call, scope: Scope, given: Given) -> Value | None:
-        """Return the session of a session factory, or connection of an engine, that only its origin shows to be one."""
+        """
+        Return the session of a session factory, or connection of an engine, that only its origin shows to be one.
+
+        A call that gives back an object made in sight, as ``update_wrapper(Fake(), other)``, gives that.
+        """
         func, at = self._symbols.callee(call.func, scope)
+        place = names.WRAPPER_ARGUMENTS.get(self._symbols.resolve(func, scope) or "")
+        same = None if place is None else argument(call, place)
+        if same is not None and (made := self._value(same, scope, given)).cls is not None:
+            return made
         if isinstance(func, libcst.Attribute):
             holder, method = self._value(func.value, at, given if at is scope else ()), func.attr.value
             if holder.item is not None and method in names.ITEM_METHODS:
@@ -1144,7 +1190,7 @@ class Origins:
                 found += self._values(named, scope, given)
             elif not bindings or (others and is_field):
                 found.append(derive(self._values(others, scope, given)))
-        is_built = instance.given is not None
+        is_built = instance.given is not None or self._symbols.is_made_by_pytest(cls)
         if not construction.runs and not is_built and self._symbols.may_take_fields(cls):
             found.append(PLAIN)  # its constructor may be given the attribute, by a caller that is not in sight
         return found

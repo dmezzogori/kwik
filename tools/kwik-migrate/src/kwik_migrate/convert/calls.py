@@ -7,7 +7,7 @@ which. What it leads to is the static definition; ``overrides`` has what other c
 
 from __future__ import annotations
 
-from dataclasses import astuple, dataclass, field
+from dataclasses import astuple, dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -20,7 +20,7 @@ from kwik_migrate.convert.several import SeveralClasses
 from kwik_migrate.convert.sites import collect_code
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
     from kwik_migrate.convert.scopes import RawFunction
     from kwik_migrate.convert.sites import Code, Site, Use
@@ -114,10 +114,7 @@ class CallGraph:
     @classmethod
     def _build(cls, symbols: SymbolIndex) -> CallGraph:
         builder = _Builder(symbols)
-        edges = tuple(sorted(builder.edges, key=lambda edge: (edge.module, astuple(edge.span), edge.callee, edge.kind)))
-        outgoing: dict[str, list[CallEdge]] = {}
-        for edge in edges:
-            outgoing.setdefault(edge.caller, []).append(edge)
+        edges = _in_order(builder.edges)
         return cls(
             edges,
             tuple(sorted(builder.references, key=lambda ref: (ref.module, astuple(ref.span), ref.function, ref.use))),
@@ -127,12 +124,61 @@ class CallGraph:
             builder.several,
             builder.callers,
             builder.code,
-            {caller: tuple(found) for caller, found in outgoing.items()},
+            _by_caller(edges),
         )
+
+    def with_calls(
+        self,
+        proven: Mapping[libcst.Call, str],
+        unproven: Mapping[libcst.Call, Sequence[str]],
+        alike: Mapping[str, Sequence[str]],
+        symbols: SymbolIndex,
+    ) -> CallGraph:
+        """
+        Return the graph with what calls lead to that their own code does not show.
+
+        It takes the place of what was not proven for them. ``alike`` has functions that others may take the place of
+        for the same callers, as a method that overrides another one does.
+        """
+        if not proven and not unproven:
+            return self
+        sites = {site.node: site for site in self.code.calls}
+        targets = [(node, "call", (callee,)) for node, callee in proven.items()]
+        targets += [(node, "unproven", callees) for node, callees in unproven.items()]
+        edges = [
+            edge for edge in self.edges if edge.kind != "unproven" or edge.node not in proven.keys() | unproven.keys()
+        ]
+        for node, kind, callees in targets:
+            site = sites[node]
+            span = symbols.span_of(site.module, site.anchor)
+            edges += [
+                CallEdge(site.caller, callee, site.module, span, kind, node, site.within)
+                for callee in callees
+                if callee in symbols.functions
+            ]
+        overrides = {name: tuple(sorted({*self.overrides.get(name, ()), *others})) for name, others in alike.items()}
+        merged = dict(sorted((self.overrides | overrides).items()))
+        return replace(self, edges=_in_order(edges), overrides=merged, _outgoing=_by_caller(_in_order(edges)))
 
     def edges_from(self, caller: str) -> tuple[CallEdge, ...]:
         """Return the calls in the body of a function, class or module."""
         return self._outgoing.get(caller, ())
+
+
+def is_finalizer(node: libcst.BaseExpression) -> bool:
+    """Tell whether an expression is ``request.addfinalizer``, by the name of the method."""
+    return isinstance(node, libcst.Attribute) and node.attr.value == names.FINALIZER
+
+
+def _in_order(edges: Iterable[CallEdge]) -> tuple[CallEdge, ...]:
+    return tuple(sorted(edges, key=lambda edge: (edge.module, astuple(edge.span), edge.callee, edge.kind)))
+
+
+def _by_caller(edges: Iterable[CallEdge]) -> dict[str, tuple[CallEdge, ...]]:
+    outgoing: dict[str, list[CallEdge]] = {}
+    for edge in edges:
+        outgoing.setdefault(edge.caller, []).append(edge)
+    return {caller: tuple(found) for caller, found in outgoing.items()}
 
 
 def _overrides(symbols: SymbolIndex) -> dict[str, tuple[str, ...]]:
@@ -179,6 +225,8 @@ class _Builder:
             self._add_decorator(site, info)
 
     def _add_decorator(self, site: Site[libcst.BaseExpression], info: FunctionInfo) -> None:
+        if is_finalizer(site.node):
+            self._add(site, info.name, "implicit")  # the test or fixture runs it when it is over
         passing = Passing(site.scope, decorated=info.name)
         for thing in self._reader.read(site.node, site.scope):
             if thing.kind != "function":

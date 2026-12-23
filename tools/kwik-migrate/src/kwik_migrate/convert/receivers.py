@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.callables import _Frame
     from kwik_migrate.convert.callers import Callers
+    from kwik_migrate.convert.inference import FixtureAt
     from kwik_migrate.convert.scopes import Binding, RawFunction
     from kwik_migrate.convert.sites import Code
     from kwik_migrate.convert.symbols import SymbolIndex
@@ -195,9 +196,10 @@ class ReceiverReader(LimitedReader):
         kind, param = function.parameters[position]
         if kind.startswith("var_"):
             return [Thing("made", "builtins.tuple" if kind == "var_positional" else "builtins.dict")]
-        if fixtures := self._symbols.fixtures_for(function, param.name.value):
-            given = [[UNKNOWN] if one is None else self._given_by(one, frames, seen) for one in fixtures]
-            return [thing for things in given for thing in things]
+        name = param.name.value
+        is_requested = name in self._symbols.fixture_parameters(function)
+        if fixtures := self._symbols.fixtures_filling(function, name) if is_requested else ():
+            return [thing for one in fixtures for thing in self._given_by_fixture(one, frames, seen)]
         markers = [(param.default, function.enclosing)]
         if param.annotation is not None:
             markers += self._symbols.annotation_metadata(param.annotation.annotation, function.outer)
@@ -224,6 +226,15 @@ class ReceiverReader(LimitedReader):
             given = [one for raw in raws for one in self._given_by(raw, frames, seen)]
             found += given or self._called(thing, Passing(scope), frames, seen)
         return found
+
+    def _given_by_fixture(
+        self, fixture: FixtureAt | None, frames: tuple[_Frame, ...], seen: set[object]
+    ) -> list[Thing]:
+        """Return what a request of a fixture gives; None is one that is not known."""
+        if fixture is not None and fixture.function is not None:
+            return self._given_by(fixture.function, frames, seen)
+        type_ = None if fixture is None or fixture.kwik is None else self._symbols.fixture_type(fixture.kwik)
+        return [UNKNOWN if type_ is None else Thing("instance", type_)]
 
     def _given_by(self, function: RawFunction, frames: tuple[_Frame, ...], seen: set[object]) -> list[Thing]:
         """Return what a function returns or, for a dependency or a fixture, what it yields."""

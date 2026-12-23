@@ -220,7 +220,16 @@ class Held:
 
     def returned(self, function: RawFunction) -> Iterator[libcst.BaseExpression]:
         """Yield what a function returns besides None: for a variable, each value that it is given."""
-        pending, seen = [*function.returned], set()
+        return self._behind(function.returned, function)
+
+    def given_by(self, fixture: RawFunction) -> Iterator[libcst.BaseExpression]:
+        """Yield the same for a fixture, which may yield its value."""
+        return self._behind(fixture.yielded if fixture.is_generator else fixture.returned, fixture)
+
+    def _behind(
+        self, values: Iterable[libcst.BaseExpression], function: RawFunction
+    ) -> Iterator[libcst.BaseExpression]:
+        pending, seen = [*values], set()
         while pending:
             value = pending.pop()
             if value in seen or is_none(value):

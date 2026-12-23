@@ -127,7 +127,8 @@ class Advice:
             return findings.OWN_SYNC
         if item.reason in OF_GIVEN and item.reason != own:
             return OF_GIVEN[item.reason]
-        if item.reason == findings.PLACES["lambda"] and item.within in self._lambda_at:
+        is_lambda = item.reason == findings.PLACES["lambda"] and item.fix != findings.AFTER_YIELD
+        if is_lambda and item.within in self._lambda_at:
             return self._of_lambda(self._lambda_at[item.within])
         # An annotation is no help in a function that cannot await what it would show.
         if item.fix is not None and (own is None or item.fix != findings.ANNOTATE):
@@ -165,6 +166,8 @@ class Advice:
     def of_call(self, found: Found) -> str:
         """Return what to do about a call that may give a coroutine."""
         called = found.called
+        if called.runs is None and called.outer.node in self._facts.fixtures.unproven:
+            return findings.AWAIT_OF_FIXTURE
         how = self._how(called)
         is_awaited = how in {AWAIT, self._convert(called.site)} and called.is_written
         # Code that stays sync is left as it is, also when it is ``async def``.

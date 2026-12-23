@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
-from kwik_migrate.convert.analysis import Analysis, analyse, extend_with_fixtures
+from kwik_migrate.convert.analysis import Analysis, FixtureCalls, analyse
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.contexts import EVENT_HANDLER
 from kwik_migrate.convert.manifest import Manifest
@@ -652,6 +652,18 @@ def test_a_test_is_no_reason_to_split(tmp_path: Path, body: str) -> None:
     assert a.sync_tests == {"tests.test_m.test_x": ("app.m.read",)}
 
 
+def test_a_test_of_code_that_both_sides_need(tmp_path: Path) -> None:
+    """The code is reported, and the test says nothing more."""
+    test = (
+        "from app.m import read\nfrom sqlalchemy.orm import Session\ndef test_x(session: Session):\n    read(session)\n"
+    )
+    source = f"{HEADER}{READ}{ROUTE}return read(session)\n"
+    files = {"tests/test_m.py": test, "src/app/m.py": source, "src/app/kept.py": HEADER + KEPT_READ}
+    write(tmp_path / "pyproject.toml", '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n')
+    a = analyse_(tmp_path, project(tmp_path, files))
+    assert (codes(a), a.sync_tests) == (["CV020"], {})
+
+
 @pytest.mark.parametrize(
     ("code", "call", "is_reported"),
     [
@@ -1158,21 +1170,20 @@ def test_the_calls_that_only_the_fixtures_explain(tmp_path: Path) -> None:
     test = "def helper(make):\n    make()\ndef test_a(make):\n    make()\ndef test_b(make):\n    assert make\n"
     files = {"src/app/m.py": HEADER + LOAD, "tests/conftest.py": conftest, "tests/test_m.py": test}
     symbols = project(tmp_path, files)
-    first = analyse_(tmp_path, symbols)
+    first = analyse(symbols, roots_of(tmp_path, symbols), Config.load(tmp_path), symbols.manifest)
     assert not any(name.startswith("tests.test_m") for name in first.to_async)
     assert codes(first) == ["CV022"]
 
     bodies = [symbols.functions[f"tests.test_m.{name}"].node.body for name in ("helper", "test_a")]
 
-    class Graph:
-        calls = dict.fromkeys(map(last_call, bodies), "tests.conftest.make.<locals>._make")
-
-    second = extend_with_fixtures(first, Graph())
+    make = "tests.conftest.make"
+    calls = dict.fromkeys(map(last_call, bodies), f"{make}.<locals>._make")
+    fixtures = FixtureCalls(calls, given=frozenset({(make, f"{make}.<locals>._make")}))
+    second = analyse(symbols, first.facts.roots, first.facts.config, symbols.manifest, fixtures)
     check_invariants(second)
     assert second.to_async - first.to_async == {"tests.test_m.helper", "tests.test_m.test_a"}
     assert first.to_async <= second.to_async
     assert (codes(second), second.await_sites.keys() > first.await_sites.keys()) == ([], True)
-    assert extend_with_fixtures(second, Graph()) == second
 
 
 # -- every project ---------------------------------------------------------------------------------------------

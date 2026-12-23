@@ -17,11 +17,12 @@ to that are asked in a lower level, which is solved first and does not depend on
 from __future__ import annotations
 
 import builtins
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
 import libcst
+import libcst.matchers as m
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.imports import CONFTEST, is_test_module
@@ -40,8 +41,9 @@ from kwik_migrate.convert.scopes import (
 from kwik_migrate.convert.solver import NOTHING, Solver, join
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
+    from kwik_migrate.convert.imports import ImportRoots
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.scopes import Binding, Derived, ModuleScopes, ParameterKind, RawFunction, Scope
 
@@ -100,7 +102,7 @@ CONTAINER_TYPES = MAPPING_TYPES | {
 """The last part, in lower case, of the names of the generic types whose arguments are those of their items."""
 FIRST_ITEM = frozenset({"builtins.next", "builtins.anext"})
 
-PLUGIN = (3, 0, 0)
+PLUGIN = 3
 """How far the fixtures of a plugin are from any code: farther than those of a class, a module or a conftest."""
 FIXTURE_DECORATORS = frozenset({"pytest.fixture", "pytest_asyncio.fixture"})
 NAMES, TYPES, EVERYTHING = range(3)
@@ -119,7 +121,14 @@ ANY_FIXTURE = "*"
 """Stands for a fixture whose name is not a literal: it may have any name."""
 KWIK = "kwik."
 PYTEST_PLUGINS = "pytest_plugins"
+USE_FIXTURES = "pytest.mark.usefixtures"
+TEST_MARKS = "pytestmark"
+"""The variable of a module or class with the marks of its tests."""
+UNITTEST = "TestCase"
+"""How the names of the classes of ``unittest`` end, and of those that other libraries derive from them."""
 PARAMETRIZE = "pytest.mark.parametrize"
+INDIRECT = 2
+"""The position of the argument of that mark which names the parameters that fixtures fill."""
 PATCHES = {"unittest.mock.patch": 1, "unittest.mock.patch.object": 2}
 """Decorators that pass a mock as the first free argument, with the position of the argument that prevents it."""
 
@@ -156,20 +165,34 @@ class HidingStar:
 
 
 @dataclass(frozen=True)
-class _Fixture:
+class FixtureAt:
     """
     A fixture where pytest finds it: in the class or module that defines it, or in a module that imports it.
 
-    ``attribute`` is the name of its function there, and ``function`` is None when it is not known, and for a fixture of
-    kwik. It is not ``is_certain`` in a module that nothing is known to load as a plugin.
+    ``attribute`` is what it is called there, and ``function`` is None when it is not known, and for a fixture of kwik,
+    whose name in the API table is ``kwik``. It is not ``is_certain`` in a module that nothing is known to load as a
+    plugin. ``is_autouse`` tells that pytest runs it without a request. ``node`` is what makes it: its function, or the
+    value of an assignment.
     """
 
     name: str
     attribute: str
     function: RawFunction | None
     place: Scope
-    is_kwik: bool = False
+    kwik: str | None = None
     is_certain: bool = True
+    is_autouse: bool = False
+    node: libcst.CSTNode | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class _Made:
+    """What makes a fixture: its function or its name in kwik, and the keywords that ``pytest.fixture`` is given."""
+
+    function: RawFunction | None
+    given: Mapping[str, libcst.BaseExpression]
+    kwik: str | None = None
+    node: libcst.CSTNode | None = None
 
 
 def is_none(node: libcst.CSTNode | None) -> bool:
@@ -288,9 +311,12 @@ class Inference:
     The scope is ``module_scopes[module]``, or the ``scope`` of a function or class.
     """
 
-    def __init__(self, collected: Mapping[str, ModuleScopes], manifest: Manifest) -> None:
-        """Answer for the scopes of the modules of a project, by module name."""
+    def __init__(
+        self, collected: Mapping[str, ModuleScopes], manifest: Manifest, imports: ImportRoots | None = None
+    ) -> None:
+        """Answer for the scopes of the modules of a project; ``imports`` locates the plugins that tests name."""
         self.manifest = manifest
+        self._imports = imports
         self.module_scopes: dict[str, Scope] = {name: module.scope for name, module in collected.items()}
         self._packages = {name[:i] for name in collected for i, char in enumerate(name) if char == "."} - set(collected)
         self._raw_functions = {
@@ -333,9 +359,12 @@ class Inference:
         self._bases_of: dict[str, tuple[str, ...]] = {}
         self._markers: dict[RawFunction, frozenset[str]] = {}
         self._given: dict[RawFunction, frozenset[str]] = {}
-        self._fixtures: dict[str, list[_Fixture]] | None = None
+        self._fixtures: dict[str, list[FixtureAt]] | None = None
         self._places: dict[RawFunction, list[Scope]] = {}
-        self._from_place: dict[tuple[str, Scope, RawFunction | None], list[RawFunction | None]] = {}
+        self._by_hand: set[RawFunction] = set()
+        """The functions that are given to ``pytest.fixture`` in an assignment, and not under it."""
+        self._from_place: dict[tuple[str, Scope, RawFunction | None], list[FixtureAt | None]] = {}
+        self._run_places: dict[RawFunction, dict[Scope, None]] | None = None
         self._star_names: dict[str, frozenset[str]] = {}
         self._exported: dict[tuple[str | None, str], frozenset[str]] = {}
         self._open: dict[str | None, bool] = {}
@@ -1793,13 +1822,13 @@ class Inference:
     # Parameters.
 
     def _parameters(self, raw: RawFunction) -> tuple[Parameter, ...]:
-        requested = self._fixture_parameters(raw)
+        requested = self.fixture_parameters(raw)
         found = []
         for kind, param in raw.parameters:
             name, node = param.name.value, param.annotation
             annotation = None if node is None else self._annotated(node.annotation, raw.outer, follow=False) or None
             type_ = self._parameter_type(raw, param) or None
-            fixture = name if name in requested and name in self.manifest.fixtures else None
+            fixture = self._kwik_fixture(raw, name) if name in requested else None
             found.append(Parameter(name, kind, annotation, type_, param.default is not None, fixture))
         return tuple(found)
 
@@ -1808,88 +1837,186 @@ class Inference:
         if param.annotation is not None:
             return self._annotated(param.annotation.annotation, raw.outer)
         name = param.name.value
-        if self._level != EVERYTHING or name not in self._fixture_parameters(raw):
+        if self._level != EVERYTHING or name not in self.fixture_parameters(raw):
             return None
         # A fixture of the project may replace kwik's for this test.
-        if fixtures := self.fixtures_for(raw, name):
-            return self._solve(
-                ("fixture", raw, name),
-                lambda: join([None if fixture is None else self._given_type(fixture) for fixture in fixtures]),
-            )
-        return self.fixture_type(name)
+        if fixtures := self.fixtures_filling(raw, name):
+            return self._solve(("fixture", raw, name), lambda: join(map(self._type_given_by, fixtures)))
+        return self.fixture_type(self._kwik_fixture(raw, name) or "")
+
+    def _type_given_by(self, fixture: FixtureAt | None) -> str | None:
+        """Return the class of the value of a fixture, None when it is not known."""
+        if fixture is None or fixture.function is None:
+            return None if fixture is None or fixture.kwik is None else self.fixture_type(fixture.kwik)
+        return self._given_type(fixture.function)
+
+    def _kwik_fixture(self, function: RawFunction, name: str) -> str | None:
+        """Return the fixture of kwik that a parameter is named like, or gets under the name that an import gives it."""
+        if name in self.manifest.fixtures:
+            return name
+        found = {None if fixture is None else fixture.kwik for fixture in self.fixtures_filling(function, name)}
+        return found.pop() if len(found) == 1 else None
 
     def fixture_type(self, name: str) -> str | None:
         """Return the class of the value of a fixture of kwik."""
         spec = self.manifest.fixtures.get(name)
         return None if spec is None else self._manifest_type(spec.type)
 
-    def fixtures_for(self, function: RawFunction, name: str) -> Sequence[RawFunction | None]:
+    def fixtures_filling(self, function: RawFunction, name: str) -> Sequence[FixtureAt | None]:
         """
-        Return the fixtures of the project that may fill the parameter ``name`` of a test or fixture.
+        Return the fixtures that pytest may give a test or fixture that asks for ``name``, by a parameter or otherwise.
 
-        It is the nearest one pytest finds from the file that asks for it: in its class, its module, a conftest of its
-        directory or of one above, or a plugin. There are several when that is not certain, and none when it is the
-        fixture of kwik. None stands for one whose function is not known. A fixture that asks for its own name gets the
+        It is the nearest one that pytest finds from the test: in its class, its module, a conftest of its directory or
+        of one above, or a plugin. A fixture is looked up from the tests that lead to it, so there are several when
+        these have different ones; without such a test, from where it is itself. One that asks for its own name gets the
         next one out, never itself.
 
-        For a fixture, pytest looks the name up from the test that asks for the fixture, so what a deeper conftest,
-        module or class puts in its place counts too. The same goes for the subclasses of a class of tests.
+        One of kwik is there when it is imported, or in the place of another one for some tests. None stands for one
+        that is not known; the result is empty when the project has nothing of the name.
         """
-        if name not in self._fixture_parameters(function):
-            return []
-        fixtures = self._project_fixtures()
-        named = fixtures.get(name, [])
-        candidates = [f for f in (*named, *fixtures.get(ANY_FIXTURE, [])) if f.function is not function]
-        places = self._places.get(function, [function.enclosing])  # a fixture is also where it is imported
-        is_beyond = any(fixture.function is function for fixture in named)
-        found = [self._nearest(name, candidates, place, is_beyond=is_beyond) for place in places]
-        found += self._from_below(function, name, candidates, places, is_beyond=is_beyond)
+        found = [self._seen_from(place, name, function) for place in self.places_of(function)]
         if not any(found):
             return []
-        return list(dict.fromkeys(function for functions in found for function in functions or [None]))
+        own = self.kwik_fixture_at(name, function)
+        return list(dict.fromkeys(fixture for fixtures in found for fixture in fixtures or [own]))
 
-    def _from_below(
-        self,
-        function: RawFunction,
-        name: str,
-        candidates: Sequence[_Fixture],
-        places: Sequence[Scope],
-        *,
-        is_beyond: bool,
-    ) -> list[list[RawFunction | None]]:
-        """Return the fixtures ``name`` may be for the tests that see ``function`` from farther in than its places."""
-        if not candidates:
-            return []
-        inner = [
-            self._raw_classes[cls].scope
-            for place in places
-            if place.kind == "class"
-            for cls in self.subclasses(place.name)
-        ]
-        if is_beyond:
-            # The fixture of a class takes the place of the one of its base, which then never asks for the next.
-            outside = [fixture for fixture in candidates if fixture.place.kind != "class"]
-            return [self._nearest(name, outside, place, is_beyond=False) for place in inner]
-        if self._pytest_role(function) == "fixture":
-            inner += [
-                fixture.place
-                for fixture in candidates
-                if any(
-                    self._distance(place, fixture.place) is not None and self._distance(fixture.place, place) is None
-                    for place in places
-                )
-            ]
-        # Only a fixture with a computed name is ever missing from the candidates here.
-        excluded = (
-            function if any(f.function is function for f in self._project_fixtures().get(ANY_FIXTURE, [])) else None
-        )
-        found = []
-        for place in dict.fromkeys(inner):
-            key = (name, place, excluded)
-            if key not in self._from_place:
-                self._from_place[key] = self._nearest(name, candidates, place, is_beyond=False)
-            found.append(self._from_place[key])
+    def places_of(self, function: RawFunction) -> Iterable[Scope]:
+        """Return the places from which pytest looks up what a test or fixture requests: those of the tests."""
+        if self._run_places is None:
+            self._run_places = self._at(TYPES, self._find_run_places)
+        self._project_fixtures()  # a fixture is also where it is imported
+        return self._run_places.get(function) or self._places.get(function, [function.enclosing])
+
+    def kwik_fixture_at(self, name: str, function: RawFunction) -> FixtureAt | None:
+        """Return the fixture of kwik of a name, as a test or fixture sees it when the project has no other."""
+        is_known = name in self.manifest.fixtures
+        return FixtureAt(name, name, None, function.enclosing, kwik=name) if is_known else None
+
+    def project_fixtures(self) -> Iterator[FixtureAt]:
+        """Yield the fixtures that the project defines, imports or gives a name, wherever pytest may find them."""
+        for fixtures in self._project_fixtures().values():
+            yield from fixtures
+
+    def reaches(self, fixture: FixtureAt, function: RawFunction) -> bool:
+        """Tell whether pytest finds a fixture from a test, whether or not a nearer one has its name."""
+        return self._distance(fixture.place, function.enclosing) is not None
+
+    def given_type(self, function: RawFunction) -> str | None:
+        """Return the class of what a function returns, or of the items it yields."""
+        return self._given_type(function) or None
+
+    def _find_run_places(self) -> dict[RawFunction, dict[Scope, None]]:
+        """Return for each test, and each fixture that one leads to, the classes and modules whose tests run it."""
+        found: dict[RawFunction, dict[Scope, None]] = {}
+        requested: dict[Scope, dict[str, None]] = {}
+        for raw in (raw for module in self._collected.values() for raw in module.functions):
+            for place in self._test_places(raw):
+                found.setdefault(raw, {})[place] = None
+                names_ = requested.setdefault(place, {})
+                names_.update(dict.fromkeys([*self.used_fixtures(raw), *self._asked_for(raw)]))
+        always = [fixture for fixture in self.project_fixtures() if fixture.is_autouse]
+        for place, names_ in requested.items():
+            running = [fixture.name for fixture in always if self._distance(fixture.place, place) is not None]
+            pending: list[tuple[str, RawFunction | None]] = [(name, None) for name in (*running, *names_)]
+            seen: set[str] = set()
+            while pending:
+                name, asking = pending.pop()
+                fixtures = self._seen_from(place, name, asking)
+                if not any(fixtures) and name not in seen:
+                    seen.add(name)
+                    pending += [(other, None) for other in names.KWIK_REQUESTS.get(name, ())]
+                for raw in (fixture.function for fixture in fixtures if fixture is not None):
+                    if raw is not None and place not in found.setdefault(raw, {}):
+                        found[raw][place] = None
+                        pending += [(other, raw) for other in self._asked_for(raw)]
         return found
+
+    def is_run_by_pytest(self, raw: RawFunction) -> bool:
+        """Tell whether a function is a fixture or a test, also one of ``unittest``."""
+        return self._pytest_role(raw) is not None or any(self._test_places(raw))
+
+    def _test_places(self, raw: RawFunction) -> Iterator[Scope]:
+        """Yield the module that a test is in, or the classes that pytest makes objects of to run it."""
+        name, enclosing = raw.node.name.value, raw.enclosing
+        if enclosing.kind != "class":
+            if self._pytest_role(raw) == "test":
+                yield enclosing
+            return
+        for cls in (enclosing.name, *self.subclasses(enclosing.name)) if name.startswith("test") else ():
+            if self.is_made_by_pytest(cls) and self._definer(cls, name) == enclosing.name:
+                yield self._raw_classes[cls].scope
+
+    def is_made_by_pytest(self, cls: str) -> bool:
+        """Tell whether pytest makes the objects of a class, without arguments: in ``unittest`` it may have any name."""
+        if cls not in self._raw_classes:
+            return False
+        scope = self._raw_classes[cls].scope
+        is_unittest = any(base.endswith(UNITTEST) and base not in self._raw_classes for base in self._order(cls))
+        return self._is_collected(scope) or (is_unittest and is_test_module(scope.module))
+
+    def _asked_for(self, raw: RawFunction) -> Iterator[str]:
+        """Yield what a test or fixture requests itself, everything there is when that is not known."""
+        filled = self.fixture_parameters(raw)
+        # Nothing is certain to be a fixture when the names that a mark gives values to are not known.
+        yield from filled or (param.name.value for _, param in raw.parameters if param.default is None)
+        for call in raw.asked:
+            found = self.names_asked(raw, call)
+            yield from self._project_fixtures() if found is None else found
+
+    def names_asked(self, raw: RawFunction, call: libcst.Call) -> list[str] | None:
+        """
+        Return the fixtures that a call of ``getfixturevalue`` in a test may name, None when they are not known.
+
+        The name is literal, or it is a parameter to which a mark of the test gives literal values.
+        """
+        name = argument(call, 0, "argname")
+        if not isinstance(name, libcst.Name):
+            literal = None if name is None else _string(name)
+            return None if literal is None else [literal]
+        marks = [decorator.decorator for decorator in raw.node.decorators]
+        for mark in marks:
+            if isinstance(mark, libcst.Call) and self.resolve(mark.func, raw.enclosing) == PARAMETRIZE:
+                given = argument(mark, 0, "argnames")
+                if given is not None and _string(given) == name.value:
+                    return _strings(argument(mark, 1, "argvalues"))
+        return None
+
+    def used_fixtures(self, raw: RawFunction) -> Iterator[str]:
+        """Yield the fixtures that the marks of a test, its classes and its module name."""
+        node, scope = raw.node, raw.enclosing
+        marks: list[tuple[libcst.BaseExpression, Scope]] = []
+        while True:
+            marks += [(decorator.decorator, scope) for decorator in getattr(node, "decorators", ())]
+            marks += [
+                (binding.value, scope)
+                for binding in scope.bindings.get(TEST_MARKS, ())
+                if isinstance(binding, Assigned) and binding.value is not None
+            ]
+            if scope.kind != "class" or scope.parent is None:
+                break
+            node, scope = self._raw_classes[scope.name].node, scope.parent
+        for mark, evaluated in marks:  # it grows
+            for call in m.findall(mark, m.Call()):
+                if isinstance(call, libcst.Call) and self.resolve(call.func, evaluated) == USE_FIXTURES:
+                    yield from filter(None, (_string(arg.value) for arg in call.args))
+            for one in [element.value for element in mark.elements] if isinstance(mark, libcst.List) else [mark]:
+                bindings = self.variable_bindings(self._path(one, evaluated) or "")
+                held = [(found.value, found.scope) for found in bindings if isinstance(found, Assigned)]
+                marks += [found for found in held if found[0] is not None and found not in marks]
+
+    def _seen_from(self, place: Scope, name: str, asking: RawFunction | None) -> list[FixtureAt | None]:
+        """Return what a test in ``place`` may get as ``name``, or a fixture ``asking`` for it that the test runs."""
+        fixtures = self._project_fixtures()
+        named, any_name = fixtures.get(name, []), fixtures.get(ANY_FIXTURE, [])
+        if not named and not any_name:
+            return []
+        own = [f for f in (*named, *any_name) if asking is not None and f.function is asking]
+        key = (name, place, asking if own else None)
+        if key not in self._from_place:
+            candidates = [fixture for fixture in (*named, *any_name) if fixture not in own]
+            within = [fixture.place for fixture in own if fixture.name == name]
+            self._from_place[key] = self._nearest(name, candidates, place, within)
+        return self._from_place[key]
 
     def subclasses(self, cls: str) -> Sequence[str]:
         """Return the classes known to derive from a class, by the names of their bases alone."""
@@ -1902,10 +2029,12 @@ class Inference:
         return self._named_subclasses.get(cls, ())
 
     def _nearest(
-        self, name: str, candidates: Sequence[_Fixture], place: Scope, *, is_beyond: bool
-    ) -> list[RawFunction | None]:
+        self, name: str, candidates: Sequence[FixtureAt], place: Scope, within: Sequence[Scope]
+    ) -> list[FixtureAt | None]:
         """
-        Return the fixtures ``name`` may be for code in ``place``; with ``is_beyond``, for the fixture that is there.
+        Return the fixtures ``name`` may be for a test in ``place``, or the next ones out from ``within``.
+
+        That is where a fixture is that asks for its own name.
 
         Two of a name in one class or module, under different names of functions, count both: pytest takes the last one
         in an order that is not that of the source.
@@ -1919,9 +2048,10 @@ class Inference:
                 for (*other_level, other_position), other in visible
             )
         ]
-        found: list[_Fixture] = []
-        if is_beyond:
-            *itself, _ = self._distance(place, place) or PLUGIN
+        found: list[FixtureAt] = []
+        if within:
+            seen = [distance for scope in within if (distance := self._distance(scope, place)) is not None]
+            *itself, _ = min(seen, default=(PLUGIN, 0, 0))
             found = [fixture for level, fixture in visible if level == itself]
             visible = [(level, fixture) for level, fixture in visible if level > itself]
         nearest = min((level for level, fixture in visible if fixture.name == name), default=None)
@@ -1930,10 +2060,12 @@ class Inference:
             for level, fixture in visible
             if level == nearest or (fixture.name == ANY_FIXTURE and (nearest is None or level < nearest))
         ]
-        if all(fixture.is_kwik for fixture in found):
-            return []
-        is_certain = nearest is not None and all(fixture.is_certain for fixture in found)
-        return [*(fixture.function for fixture in found), *([] if is_certain else [None])]
+        # A module that nothing is known to load does not count next to a plugin.
+        found = [fixture for fixture in found if fixture.is_certain] or found
+        # Without one of kwik, nothing is farther out than those beside the fixture that asks for its own name.
+        is_own = any(fixture.name == name for fixture in found) and name not in self.manifest.fixtures
+        is_certain = (nearest is not None or is_own) and all(fixture.is_certain for fixture in found)
+        return [*found, *([] if is_certain or not found else [None])]
 
     def _distance(self, place: Scope, other: Scope) -> tuple[int, int, int] | None:
         """Return how far a fixture in ``place`` is from the code in ``other``, None when pytest does not find it."""
@@ -1946,7 +2078,7 @@ class Inference:
                 enclosing, depth = enclosing.parent, depth + 1
             return None
         if not is_test_module(place.module, or_conftest=True):
-            return PLUGIN
+            return PLUGIN, -self._plugin_order.get(place.module, 0), 0  # what is loaded last is the nearest
         if place.module == other.module:
             return 1, 0, 0
         package, _, last = place.module.rpartition(".")
@@ -1956,7 +2088,7 @@ class Inference:
             return (2, -len(package), 0) if is_above else None
         return None
 
-    def _project_fixtures(self) -> dict[str, list[_Fixture]]:
+    def _project_fixtures(self) -> dict[str, list[FixtureAt]]:
         """Return the fixtures the project defines or imports, by name, with every place where pytest finds them."""
         if self._fixtures is None:
             self._fixtures = {}
@@ -1966,85 +2098,215 @@ class Inference:
                     self._places.setdefault(fixture.function, []).append(fixture.place)
         return self._fixtures
 
-    def _find_fixtures(self) -> list[_Fixture]:
-        found: list[_Fixture] = []
+    def _find_fixtures(self) -> list[FixtureAt]:
+        found: list[FixtureAt] = []
         for module in self._collected.values():
-            for raw in module.functions:
-                names_ = [
-                    name
-                    for decorator in raw.node.decorators
-                    for name in self._registered(decorator.decorator, raw.node.name.value, raw.enclosing)
-                ]
-                found += [_Fixture(name, raw.node.name.value, raw, raw.enclosing) for name in names_]
-            for scope in (module.scope, *(cls.scope for cls in module.classes)):
-                for name, bindings in scope.bindings.items():
-                    for binding in bindings:
-                        if isinstance(binding, Assigned) and isinstance(binding.value, libcst.Call):
-                            made = self._registered(binding.value, name, binding.scope)
-                            found += [_Fixture(fixture, name, None, scope) for fixture in made]
-        # Those of kwik are in the manifest, also when kwik itself is the project.
-        found = [fixture for fixture in found if not fixture.place.module.startswith(KWIK)]
-        imported = self._imported_fixtures({f.function.name: f.function for f in found if f.function is not None})
-        # A module that is no plugin is only seen where something is imported from it.
-        plugins = self._registered_plugins()
-        local = {f.function for f in imported if f.function and is_test_module(f.place.module, or_conftest=True)}
-        seen: list[_Fixture] = []
-        for fixture in (*found, *imported):
-            if is_test_module(fixture.place.module, or_conftest=True) or fixture.place.module in (plugins or ()):
-                seen.append(fixture)
-            elif plugins is None or fixture.function not in local:
-                seen.append(replace(fixture, is_certain=False))
-        return seen
-
-    def _imported_fixtures(self, functions: Mapping[str, RawFunction]) -> list[_Fixture]:
-        """Return the fixtures that modules import, given the functions of those of the project by qualified name."""
-        last_names = {raw.node.name.value for raw in functions.values()} | set(self.manifest.fixtures)
-        found: list[_Fixture] = []
-        for scope in self.module_scopes.values():
-            if scope.name.startswith(KWIK):
+            # Those of kwik are in the manifest, also when kwik itself is the project.
+            if module.scope.name.startswith(KWIK):
                 continue
-            imported = {
-                name: binding.name
-                for name, bindings in scope.bindings.items()
-                for binding in bindings
-                if isinstance(binding, Imported) and binding.name in last_names
-            }
-            imported |= {name: name for name in self.names_from_stars(scope) & last_names}
-            for name, origin in imported.items():
-                target = self._name_in(scope, name) or ""
-                raw = functions.get(target)
-                if raw is not None:
-                    registered = (self._registered(d.decorator, name, raw.enclosing) for d in raw.node.decorators)
-                    found += [_Fixture(fixture, name, raw, scope) for names_ in registered for fixture in names_]
-                elif target.startswith(KWIK) and origin in self.manifest.fixtures:
-                    found.append(_Fixture(name, name, None, scope, is_kwik=True))
+            for raw in module.functions:
+                for decorator in raw.node.decorators:
+                    given = self._marker(decorator.decorator, raw.enclosing)
+                    if given is not None:
+                        found.append(self._fixture_at(raw.node.name.value, _Made(raw, given), raw.enclosing))
+        found += self._renamed_fixtures({fixture.attribute for fixture in found} | set(self.manifest.fixtures))
+        return list(self._seen(found))
+
+    def _seen(self, found: Sequence[FixtureAt]) -> Iterator[FixtureAt]:
+        """Yield the fixtures that a test may get: a module that is no plugin only gives those that a test imports."""
+        order, is_known = self._plugin_order, self.registered_plugins() is not None
+        # Those of kwik win over those of the plugins before its own; 1.x has none with the names that are new.
+        after = max((place for name, place in order.items() if f"{name}.".startswith(KWIK)), default=0)
+        hidden = {name for name, spec in self.manifest.fixtures.items() if spec.fate != "new"}
+        local = {
+            f.function
+            for f in found
+            if f.function and f.place is not f.function.enclosing and is_test_module(f.place.module, or_conftest=True)
+        }
+        for fixture in found:
+            module = fixture.place.module
+            if is_test_module(module, or_conftest=True):
+                yield fixture
+            elif module in order:
+                if order[module] > after or fixture.name not in hidden:
+                    yield fixture
+            elif not is_known or fixture.function not in local:
+                yield replace(fixture, is_certain=False)
+
+    def _fixture_at(self, attribute: str, made: _Made, place: Scope) -> FixtureAt:
+        """Return a fixture under what it is called in a module or class: that is its name unless it is given one."""
+        given = made.given.get("name")
+        name = attribute if given is None or is_none(given) else _string(given) or ANY_FIXTURE
+        autouse = made.given.get("autouse")
+        is_autouse = isinstance(autouse, libcst.Name) and autouse.value == "True"
+        node = made.node if made.function is None else made.function.node
+        return FixtureAt(name, attribute, made.function, place, kwik=made.kwik, is_autouse=is_autouse, node=node)
+
+    def _renamed_fixtures(self, known: set[str]) -> list[FixtureAt]:
+        """
+        Return the fixtures that a module or class makes in an assignment, gives a second name, or imports.
+
+        ``known`` has the last parts of the names of the others: what is imported or assigned under none of them, nor
+        under one that is found here, is not looked at.
+        """
+        made: dict[str, _Made] = {}
+        found: list[FixtureAt] = []
+        pending: list[tuple[Scope, str, Binding | None, str]] = []
+
+        def add(scope: Scope, name: str, new: _Made) -> None:
+            found.append(self._fixture_at(name, new, scope))
+            made[f"{scope.name}.{name}"] = new
+            known.add(name)
+
+        modules = [module for module in self._collected.values() if not module.scope.name.startswith(KWIK)]
+        for scope in (scope for module in modules for scope in (module.scope, *(cls.scope for cls in module.classes))):
+            pending += [(scope, *item) for item in self._second_names(scope)]
+            for name, call, evaluated in self._assigned_calls(scope):
+                if (new := self._made_by_hand(call, evaluated)) is not None:
+                    add(scope, name, new)
+        size = -1
+        while size != len(found):  # each may be a name of one that comes later
+            size, others = len(found), []
+            for item in pending:
+                scope, name, binding, last = item
+                new = None
+                if last in known or name in self.manifest.fixtures:
+                    path = self._before(binding, scope, name)
+                    new = self._fixture_of(path or "", made) or self._from_library(name, path, scope)
+                if new is None:
+                    others.append(item)
+                else:
+                    add(scope, name, new)
+            pending = others
         return found
 
-    def _registered_plugins(self) -> frozenset[str] | None:
-        """Return the modules that ``pytest_plugins`` names anywhere, None when one of its values is not literal."""
-        found: set[str] = set()
-        for scope in self.module_scopes.values():
-            for binding in scope.bindings.get(PYTEST_PLUGINS, []):
-                value = binding.value if isinstance(binding, Assigned) else None
-                text = None if value is None else _string(value)
-                listed = _strings(value) if text is None else [text]
-                if listed is None:
-                    return None
-                found.update(listed)
-        return frozenset(found)
+    def _before(self, binding: Binding | None, scope: Scope, name: str) -> str | None:
+        """Return what a name that is imported or assigned stands for; without a binding, it comes from a star."""
+        if binding is None:
+            return self._name_in(scope, name)
+        if isinstance(binding, Assigned) and binding.value is not None:
+            return self._path(binding.value, binding.scope)
+        return self._target(binding, scope, name)
 
-    def _registered(self, marker: libcst.BaseExpression, name: str, scope: Scope) -> set[str]:
-        """
-        Return the name of the fixture ``marker`` makes, if it makes one of what is called ``name``.
+    def _second_names(self, scope: Scope) -> Iterator[tuple[str, Binding | None, str]]:
+        """Yield the names that a module or class imports or assigns, with the binding and what they were before."""
+        for name, bindings in scope.bindings.items():
+            for binding in bindings:
+                match binding:
+                    case Imported(name=str(last)) if scope.kind == "module":
+                        yield name, binding, last
+                    case Assigned(value=libcst.Name(value=last) | libcst.Attribute(attr=libcst.Name(value=last))):
+                        yield name, binding, last
+        yield from ((name, None, name) for name in sorted(self.names_from_stars(scope)))
 
-        ``marker`` is a decorator, or the value of an assignment: ``fixture(make)`` or ``fixture(...)(make)``.
+    @staticmethod
+    def _assigned_calls(scope: Scope) -> Iterator[tuple[str, libcst.Call, Scope]]:
+        for name, bindings in scope.bindings.items():
+            for binding in bindings:
+                if isinstance(binding, Assigned) and isinstance(binding.value, libcst.Call):
+                    yield name, binding.value, binding.scope
+
+    def _made_by_hand(self, call: libcst.Call, scope: Scope) -> _Made | None:
+        """Return the fixture that a call of ``pytest.fixture``, or of what it gives, makes of a function."""
+        function = argument(call, 0, "fixture_function")
+        if function is None or self._path(call.func, scope) == names.PARTIAL:
+            return None
+        given = self._marker(call, scope)
+        if given is None:
+            return None
+        raw = self._raw_functions.get(self._path(function, scope) or "")
+        if raw is not None:
+            self._by_hand.add(raw)
+        return _Made(raw, given, node=call)
+
+    def _fixture_of(self, name: str, named: Mapping[str, _Made]) -> _Made | None:
+        """Return the fixture that a qualified name stands for; ``named`` has those that variables hold."""
+        last = name.rpartition(".")[2]
+        if name.startswith(KWIK):
+            return _Made(None, {}, kwik=last) if last in self.manifest.fixtures else None
+        if name in named:
+            return named[name]
+        raw = self._raw_functions.get(name)
+        given = [self._marker(d.decorator, raw.enclosing) for d in raw.node.decorators] if raw is not None else []
+        return next((_Made(raw, one) for one in given if one is not None), None)
+
+    def _from_library(self, name: str, path: str | None, scope: Scope) -> _Made | None:
         """
-        while isinstance(marker, libcst.Call):
-            given = argument(marker, None, "name")
-            if given is not None:
-                name = _string(given) or ANY_FIXTURE
-            marker = marker.func
-        return {name} if self._path(marker, scope) in FIXTURE_DECORATORS else set()
+        Return a fixture that is not known for what tests import from a library under the name of one of kwik.
+
+        Nothing says that it is one, but if it is, what the tests request is not kwik's.
+        """
+        packages = {module.partition(".")[0] for module in self.module_scopes}
+        is_inside = path is None or path.partition(".")[0] in packages
+        is_seen = name in self.manifest.fixtures and is_test_module(scope.module, or_conftest=True)
+        return _Made(None, {}) if is_seen and not is_inside else None
+
+    def registered_plugins(self) -> tuple[str, ...] | None:
+        """
+        Return the modules that ``pytest_plugins`` names, None when one of its values is not literal.
+
+        They come in the order in which pytest loads them, and a fixture of a later one wins: those of the conftest
+        files first, then those of the tests. A plugin is loaded once, before those that it names itself.
+        """
+        named = {module: self._plugins_of(scope) for module, scope in self.module_scopes.items()}
+        if any(found is None for found in named.values()):
+            return None
+        found: dict[str, None] = {}
+
+        def load(module: str) -> None:
+            for name in named.get(module) or ():
+                if name not in found:
+                    found[name] = None
+                    load(name)
+
+        tests = [name for name in named if is_test_module(name, or_conftest=True)]
+        for module in sorted(tests, key=lambda name: (is_test_module(name), name.count("."), name)):
+            load(module)
+        # What names the others is loaded in a way that is not in sight, such as an option, and before a conftest.
+        others = {name: None for module in sorted(named.keys() - {*tests, *found}) for name in named[module] or ()}
+        return tuple(dict.fromkeys((*(name for name in others if name not in found), *found)))
+
+    def _plugins_of(self, scope: Scope) -> list[str] | None:
+        """Return the plugins that a module names, by their names in the index."""
+        listed: list[str] = []
+        for binding in scope.bindings.get(PYTEST_PLUGINS, []):
+            value = binding.value if isinstance(binding, Assigned) else None
+            text = None if value is None else _string(value)
+            names_ = _strings(value) if text is None else [text]
+            if names_ is None:
+                return None
+            listed += names_
+        # A test may name one by the directory of tests that it lies in, as it may import it.
+        return [name if self._imports is None else self._imports.prefix(scope.module, name) + name for name in listed]
+
+    @cached_property
+    def _plugin_order(self) -> dict[str, int]:
+        """The plugins that are known, each with its place in the order in which pytest loads them, from 1."""
+        return {name: place for place, name in enumerate(self.registered_plugins() or (), start=1)}
+
+    def _marker(self, node: libcst.BaseExpression, scope: Scope) -> Mapping[str, libcst.BaseExpression] | None:
+        """
+        Return the keywords that ``pytest.fixture`` is given, None for an expression that makes no fixture.
+
+        ``node`` is a decorator, or the value of an assignment: ``fixture``, ``fixture(...)``, ``fixture(make)`` or
+        ``fixture(...)(make)``. Each may be in a variable, and ``partial(fixture, ...)`` makes fixtures too.
+        """
+        given: dict[str, libcst.BaseExpression] = {}
+        seen: set[libcst.BaseExpression] = set()
+        while node not in seen:
+            seen.add(node)
+            if isinstance(node, libcst.Call):
+                given = {arg.keyword.value: arg.value for arg in node.args if arg.keyword is not None} | given
+                is_partial = self._path(node.func, scope) == names.PARTIAL and bool(node.args)
+                node = node.args[0].value if is_partial else node.func
+                continue
+            name = self._path(node, scope) or ""
+            if name in FIXTURE_DECORATORS:
+                return given
+            match self.variable_bindings(name):
+                case [Assigned(value=value, scope=evaluated)] if value is not None:
+                    node, scope = value, evaluated
+        return None
 
     def _manifest_type(self, text: str) -> str | None:
         head = text.partition("[")[0].strip()
@@ -2053,7 +2315,9 @@ class Inference:
         return self.canonical(head if "." in head else f"builtins.{head}")
 
     def _pytest_role(self, raw: RawFunction) -> PytestRole | None:
-        if FIXTURE_DECORATORS & set(self._at(TYPES, lambda: self._decorators(raw))):
+        markers = self._at(TYPES, lambda: [self._marker(d.decorator, raw.enclosing) for d in raw.node.decorators])
+        self._project_fixtures()  # it finds those made by hand
+        if raw in self._by_hand or any(given is not None for given in markers):
             return "fixture"
         name, enclosing = raw.node.name.value, raw.enclosing
         if not name.startswith("test"):
@@ -2085,7 +2349,7 @@ class Inference:
         raws = (self._raw_classes.get(current) for current in self._order(cls))
         return next((raw.name for raw in raws if raw is not None and name in raw.scope.bindings), None)
 
-    def _fixture_parameters(self, raw: RawFunction) -> frozenset[str]:
+    def fixture_parameters(self, raw: RawFunction) -> frozenset[str]:
         """Return the parameters of a test or fixture that pytest fills with fixtures."""
         if raw not in self._given:
             self._given[raw] = frozenset(self._at(TYPES, lambda: self._find_fixture_parameters(raw)))
@@ -2115,10 +2379,18 @@ class Inference:
                     listed = parametrized_names(call)
                     if listed is None:
                         return set()  # any parameter may be a value of the test
-                    given.update(listed)
+                    given.update(set(listed) - self._indirect(call, listed))
                 elif callee in PATCHES and argument(call, PATCHES[callee], "new") is None:
                     mocks += 1
         return set(requested[mocks:]) - given
+
+    @staticmethod
+    def _indirect(call: libcst.Call, listed: Sequence[str]) -> set[str]:
+        """Return the parameters among ``listed`` whose values the mark gives to the fixture of their name."""
+        indirect = argument(call, INDIRECT, "indirect")
+        if isinstance(indirect, libcst.Name) and indirect.value == "True":
+            return set(listed)
+        return set(_strings(indirect) or ())
 
     # Class hierarchies.
 
