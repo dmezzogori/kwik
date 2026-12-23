@@ -349,13 +349,21 @@ directly. These calls check nothing without `await`: `require_active_session`, `
 `forbid_privilege_escalation`, which also takes `context=` now, and the endpoint functions of kwik, such as
 `read_users`.
 
-One rule about authentication is new. On a route with API key authentication (`ApiKeyRouter`), the API key alone decides
-who made the request, also when a bearer token is sent along: `current_user`, `current_token` and `UserContext` answer
-401 there. Use `resolved_user` or `ApiKeyContext`.
+These rules of authentication and access are new:
 
-An `AuthenticatedRouter` checks the account on each of its routes, also where the endpoint asks only for
-`current_token` or for the session: it refuses the token of an account that is inactive or gone. Such a route sends one
-statement more than before, the others send none.
+- On a route with API key authentication (`ApiKeyRouter`), the API key alone decides who made the request, also when a
+  bearer token is sent along: `current_user`, `current_token` and `UserContext` answer 401 there. Use `resolved_user` or
+  `ApiKeyContext`.
+- An `AuthenticatedRouter` checks the account on each of its routes, also where the endpoint asks only for
+  `current_token` or for the session: it refuses the token of an account that is inactive or gone. Such a route sends
+  one statement more than before, and holds a connection of the pool from its start, as a route that asks for the user
+  always did. If it then waits for something else, call `await session.commit()` first, which gives the connection back
+  ([the pool](database.md#pool-size)). A route that asked for the user already sends the same statements.
+- Whoever impersonates has to hold the permission `impersonification`, on each request and whichever route began the
+  impersonation. If your application starts one itself, with `open_session` or `create_token` and
+  `impersonator_user_id=`, grant the permission to those who may use that route.
+- The privilege escalation guard refuses more: a new name for a permission, and taking away from others what the caller
+  lacks. See [Privilege escalation guard](authentication.md#escalation-guard).
 
 ### Replacing methods of `crud_users` {#override-contract}
 
@@ -682,8 +690,8 @@ request, as by `kwik.auth.store_for(app, session)`. `get` is called once per req
 permission check called it twice. In tests, `IdentityAwareTestClient(client)` finds a store that the function builds, so
 its argument `auth_session_store=` can go.
 
-A route of your own that calls `refresh_session` passes `context=` as well, a `NoUserContext`. With it kwik checks at
-the refresh of an impersonation that it may go on; without it, a warning in the log says that nobody checked.
+`refresh_session` takes `context=` now. In a route of your own that calls it, pass a `NoUserContext`: kwik checks with
+it, at the refresh of an impersonation, that it may go on.
 
 `get` has to read the row again when the session holds it already:
 `await self.db.get(AuthSessionRow, session_id, populate_existing=True)`. The store in the handbook of 1.18 does not.
@@ -709,7 +717,8 @@ the event loop in every request. Keep overrides for tests. kwik logs a warning w
 `APP_ENV="production"` starts with overrides, and names them. For an auth session store, use the function above; for a
 route of kwik that you replace, [`build_api_router(exclude=...)`](writing-endpoints.md#overriding-built-in-routes).
 
-An override of `get_token` no longer reaches `current_user` and `UserContext`. Its row in the [table](#names) says what
+An override of `get_token` no longer reaches `current_user` and `UserContext`, nor the check of the account that every
+route of an `AuthenticatedRouter` makes: with that override alone they all answer 401. Its row in the [table](#names) says what
 to override in tests instead.
 
 ### Blocking calls {#blocking}

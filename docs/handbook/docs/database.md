@@ -67,8 +67,8 @@ database at the same time. The others wait in line.
 - With slow statements the pool sets the pace: 30 connections and statements of 0.2 seconds
   give at most 150 requests per second.
 - A request keeps its connection while it awaits something else, such as an external service
-  or `run_blocking`. On a route that needs the user it has one before the endpoint begins,
-  because Kwik loads the user first. Do slow work [after the commit](#after-commit), or call
+  or `run_blocking`. On every route of an `AuthenticatedRouter`, and on any other that needs
+  the user, it has one before the endpoint begins, because Kwik loads the user first. Do slow work [after the commit](#after-commit), or call
   `await context.session.commit()` before it: that saves what was written so far and gives the
   connection back, and the objects stay loaded.
 - A [WebSocket](writing-endpoints.md#websockets) or a [stream](writing-endpoints.md#streaming)

@@ -36,7 +36,8 @@ class AuthenticatedRouter(APIRouter):
         super().__init__(
             prefix=prefix,
             tags=[prefix.strip("/")],
-            # The second needs no result of the first, which stays for the applications that override it.
+            # The second needs no result of the first. That one stays so that an override of it, such as one that
+            # refuses more tokens, still runs on each route; it does not take the place of the second.
             dependencies=[Depends(get_token), Depends(_get_current_user)],
         )
 

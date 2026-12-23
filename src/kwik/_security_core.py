@@ -60,6 +60,10 @@ def create_token(  # noqa: PLR0913
     hash of the *acting* account (the impersonator under impersonation); when given, the token
     carries its fingerprint in ``pwd`` and is refused once that account's password changes.
     A token without a session cannot be revoked, so kwik's own endpoints always pass it.
+
+    ``impersonator_user_id`` makes it the token of an impersonation. The impersonator has to hold
+    the permission ``impersonification``, whichever route makes the token: kwik refuses each
+    request with it otherwise.
     """
     claims: dict[str, object] = {
         "exp": expires_at or datetime.now(UTC) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
