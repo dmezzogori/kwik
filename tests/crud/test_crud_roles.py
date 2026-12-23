@@ -208,6 +208,25 @@ class TestRoleCRUD:
         minimum_expected_users = 2
         assert len(users_without_target_role) >= minimum_expected_users
 
+    async def test_get_users_without_leaves_out_a_user_who_has_other_roles_too(
+        self, role_factory: RoleFactory, user_factory: UserFactory, admin_context: UserCtx
+    ) -> None:
+        """A user in the role is left out whatever else they are in; a user in several other roles comes once."""
+        target_role = await role_factory(name="Target Role")
+        other_roles = [await role_factory(name=name) for name in ("Other Role", "Third Role")]
+        inside = await user_factory(name="Inside")
+        outside = await user_factory(name="Outside")
+        await crud_roles.assign_user(role=target_role, user=inside, context=admin_context)
+        for role in other_roles:
+            for user in (inside, outside):
+                await crud_roles.assign_user(role=role, user=user, context=admin_context)
+
+        users = await crud_roles.get_users_without(role_id=target_role.id, context=admin_context)
+
+        user_ids = [user.id for user in users]
+        assert inside.id not in user_ids
+        assert user_ids.count(outside.id) == 1
+
     async def test_get_users_without_all_users_have_no_roles(
         self, role_factory: RoleFactory, user_factory: UserFactory, admin_context: UserCtx
     ) -> None:

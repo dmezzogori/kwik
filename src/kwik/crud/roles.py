@@ -22,7 +22,7 @@ from __future__ import annotations
 from contextlib import suppress
 from typing import TYPE_CHECKING, ClassVar
 
-from sqlalchemy import inspect, literal, or_, select
+from sqlalchemy import inspect, literal, select
 
 from kwik.exceptions import DuplicatedEntityError
 from kwik.models import Permission, Role, RolePermission, User, UserRole
@@ -121,12 +121,9 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
         return list((await context.session.scalars(stmt)).all())
 
     async def get_users_without(self, *, role_id: int, context: UserCtx) -> list[User]:
-        """Get all users not involved in the given role, including users with no role."""
-        stmt = (
-            select(User)
-            .outerjoin(UserRole, User.id == UserRole.user_id)
-            .where(or_(UserRole.role_id.is_(None), UserRole.role_id != role_id))
-        )
+        """Get all users not involved in the given role, each once, including users with no role."""
+        involved = select(UserRole.user_id).where(UserRole.role_id == role_id)
+        stmt = select(User).where(User.id.not_in(involved))
         return list((await context.session.scalars(stmt)).all())
 
     async def get_permissions_assigned_to(self, *, role: Role, context: UserCtx) -> list[Permission]:
