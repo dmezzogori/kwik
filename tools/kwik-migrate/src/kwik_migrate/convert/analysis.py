@@ -134,6 +134,7 @@ from kwik_migrate.convert.origins import CONTEXT_SESSION
 from kwik_migrate.convert.out_of_sight import OutOfSight
 from kwik_migrate.convert.own_apps import OwnApps
 from kwik_migrate.convert.patches import Patches
+from kwik_migrate.convert.plain_lambdas import plain_lambdas
 from kwik_migrate.convert.raised import find_raised
 from kwik_migrate.convert.references import RIGHT, is_stub
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, OWNERS, Resolved, resolve_call
@@ -2770,6 +2771,14 @@ class _Outcome:
                 blocked = Blocked(
                     place, reference.function, reference.holder, "CV022", reason, fix=findings.MAKE_ASYNC_TOO
                 )
+                self._record(blocked, ("read", place))
+        for site, node, calls in plain_lambdas(facts, self._is_plain):
+            found = [one for one in calls if one.node in awaited and one.caller not in asking]
+            if found:
+                first, caller = min((_at(facts, one), one.caller) for one in found)
+                place = CallSite(site.module, *astuple(facts.symbols.span_of(site.module, node)))
+                reason, text = findings.AWAITED_PLAIN.format(caller, first.line), findings.shown(node)
+                blocked = Blocked(place, text, site.caller, "CV022", reason, fix=findings.GIVE_ASYNC_TOO)
                 self._record(blocked, ("read", place))
 
     def _is_plain(self, function: str) -> bool:

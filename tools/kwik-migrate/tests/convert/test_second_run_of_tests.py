@@ -440,6 +440,7 @@ def run_command(command, *args):
     with session_scope(session=create_session(engine)) as session:
         return command(session, *args)
 EXPORTERS = {'a': load}
+OTHERS = {'a': str}
 def export(kind, context):
     return EXPORTERS[kind](context)
 """
@@ -545,9 +546,16 @@ def test_what_to_do_about_a_test_of_unittest(
 def test_what_tests_call_of_the_application_once_somebody_has_corrected_it(tmp_path: Path) -> None:
     """A test that calls it has an entry then, whatever it gives to it, and before only for what is a coroutine."""
     test = (
-        "from app.running import export, load, run_command, with_retry\n"
+        "from app import running\nfrom app.running import export, load, run_command, with_retry\n"
         "def test_a(admin_context):\n    assert with_retry(load, admin_context)  # CV022e CV022e CV010e\n"
-        "def test_b():\n    assert with_retry(lambda: 1)  # - - CV010e\n"
+        "def test_b():\n    assert with_retry(  # - - CV010e\n        lambda: 1  # - - CV022e\n    )\n"
+        "    assert with_retry(  # - - CV010e\n        lambda: given(1)\n    )\n"
+        "def named(text):\n    return f'{text}'\n"
+        "def test_e(monkeypatch):\n"
+        "    monkeypatch.setitem(running.EXPORTERS, 'b', lambda context: named(context))  # - - CV022e\n"
+        "    monkeypatch.setitem(running.EXPORTERS, 'c', lambda context: None)  # - - CV022e\n"
+        "    monkeypatch.setitem(running.OTHERS, 'c', lambda context: None)\n"
+        "    monkeypatch.setitem(running.EXPORTERS, 'd', lambda context: given(context))\n"
         "def test_c():\n    assert run_command(lambda *_: 1)\n"
         "def test_d(admin_context):\n    assert export('a', admin_context)  # - - CV010e\n"
         "@pytest.fixture\ndef done(admin_context):\n"
@@ -566,5 +574,8 @@ def test_what_tests_call_of_the_application_once_somebody_has_corrected_it(tmp_p
     }.items():
         assert path.read_text().count(old) == 1, old
         path.write_text(path.read_text().replace(old, new))
-    _, entries = run(tmp_path)
+    result, entries = run(tmp_path)
     assert [one for one in entries if one[0] == "test_m"] == said(tmp_path, 2)
+    [given, *_] = [one for one in result.entries if one.code == "CV022" and one.path.name == "test_m.py"]
+    text = "`lambda: 1` is no coroutine function, and `app.running.with_retry` awaits what it gives in line 9"
+    assert (given.message, given.fix) == (text, "give an `async def` function in its place")

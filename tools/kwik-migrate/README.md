@@ -101,8 +101,16 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    The report is in the order of the files, not of the work. Begin with what other entries wait for: context managers
    that make a session (`CV030`), and functions that return a function (`CV011`, a `review`, which `grep` leaves out).
    Then do the rest of the application, from the functions that are called to those that call them, then the calls that
-   block the event loop (`CV070`, `CV071`), then the tests. The line numbers are those before the conversion: look for
-   the function that the entry names.
+   block the event loop (`CV070`, `CV071`), then the tests. There too, begin with what the others use: each
+   `conftest.py` and the modules with helpers, which come after some of the tests in the report, and then the tests
+   themselves. The line numbers are those before the conversion: look for the function that the entry names.
+
+   A test that fails may have only a `review`, as for a mock (`CV050`) or for an object that it reads after
+   `session.expire_all()` (`CV037`). This shows them for the tests:
+
+   ```bash
+   grep -A1 '^tests/.*\[review\]' convert.txt
+   ```
 
    When you make a function `async def`, await it wherever you see it called: step 5 names the calls that you missed.
    For a context manager that you made async, step 5 writes `async with` where the `with` has
@@ -145,8 +153,9 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
      registry of the application is followed, whether a decorator fills it or a call such as `bus.on("name", load)`: its
      entry stays until the code that calls its functions awaits them, and then those that call that code have one.
 
-6. **Run the tests.** With the testing plugin of kwik 2.0 a coroutine that nobody awaits fails the test. Then look at
-   the `review` entries of the first report, and start the application, its tasks and its scripts once.
+6. **Run the tests.** With the testing plugin of kwik 2.0 a coroutine that nobody awaits fails the test. When a test
+   fails, look for its `review` entries first, then at the others of the first report, and start the application, its
+   tasks and its scripts once.
 
 When the first conversion went wrong in many places, go back to the commit before it, correct the settings or the 1.x
 code, and convert again. The page *Migrating to kwik 2.0* of the kwik handbook lists what changes for each public name.

@@ -563,6 +563,12 @@ REGISTRIES = {
 """Registries whose functions nothing awaits: what the first run, a second one, and one after the edits say."""
 
 
+def advice_with_a_root(results: list[tuple[ConvertResult, list[tuple[str, int, str]]]]) -> list[str]:
+    """Return the advice of some runs that speaks of the setting."""
+    fixes = [entry.fix or "" for result, _ in results for entry in result.entries]
+    return [fix for fix in fixes if "async_roots" in fix]
+
+
 @pytest.mark.parametrize("async_roots", [[], ["app.m.load"]])
 @pytest.mark.parametrize("kind", REGISTRIES)
 def test_what_calls_the_functions_of_a_registry(tmp_path: Path, kind: str, async_roots: list[str]) -> None:
@@ -570,7 +576,10 @@ def test_what_calls_the_functions_of_a_registry(tmp_path: Path, kind: str, async
     source, edits = REGISTRIES[kind]
     write_files(tmp_path, {"pyproject.toml": f"[tool.kwik-migrate]\nasync_roots = {async_roots}\n"})
     write_files(tmp_path, {"src/app/m.py": HEADER + source})
-    path, found = tmp_path / "src/app/m.py", [run(tmp_path)[1], run(tmp_path)[1]]
+    path, results = tmp_path / "src/app/m.py", [run(tmp_path), run(tmp_path)]
+    found = [entries for _, entries in results]
+    if async_roots:
+        assert not advice_with_a_root(results)
     for old, new in edits.items():
         assert path.read_text().count(old) == 1, old
         path.write_text(path.read_text().replace(old, new))
@@ -630,7 +639,9 @@ def test_what_the_project_does_with_a_configured_root(tmp_path: Path, source: st
     """The setting speaks for code that is not in sight; what drops the coroutine in sight has its entry."""
     files = {"src/app/m.py": HEADER + source}
     write_files(tmp_path, {"pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.m:load"]\n'} | files)
-    assert [run(tmp_path)[1] for _ in range(2)] == [announced(files, 1), announced(files, 2)]
+    results = [run(tmp_path) for _ in range(2)]
+    assert [entries for _, entries in results] == [announced(files, 1), announced(files, 2)]
+    assert not advice_with_a_root(results)
 
 
 A_ADD = (

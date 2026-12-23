@@ -170,6 +170,11 @@ def test_a_test_that_patches_several_names_of_tasks(tmp_path: Path) -> None:
     files = APP | TASKS | {"tests/test_a.py": test}
     found = of_tests(convert_files(tmp_path, {name: dedent(text).lstrip() for name, text in files.items()}))
     assert entries_at(found, "test_a", test) == {'@patch("app.tasks.session_scope")': "CV044"}
+    [entry] = [one for one in found.entries if one.code == "CV044"]
+    assert "request the fixture `task_runner`" in (entry.fix or "")
+    assert "and `await session.refresh(x)` for each object `x` that the test holds, before it reads" in (
+        entry.fix or ""
+    )
 
 
 @pytest.mark.parametrize(

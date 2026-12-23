@@ -107,7 +107,8 @@ PATCH_NEW = "patch `{}`, and give an async object from it"
 OF_TASK = "`{}` patches {}, and the tasks of that module get their session from `runner.transaction()` in 2.0"
 TAKE_RUNNER = (
     "leave these patches out, and request the fixture `task_runner`: it puts the transactions of the tasks on the "
-    "connection of the test"
+    "connection of the test; and `await session.refresh(x)` for each object `x` that the test holds, before it reads "
+    "what a task changed in it, since a task has a session of its own"
 )
 
 GIVE_ASYNC = "give it `AsyncMock(side_effect=...)` with that function, or make the function an `async def`"

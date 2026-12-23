@@ -13,7 +13,7 @@ from libcst.metadata import PositionProvider
 from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.inference import AWAITING, argument
-from kwik_migrate.convert.roots import LAMBDA, OUTSIDE_TESTS, SEED, is_of_unittest
+from kwik_migrate.convert.roots import CONFIGURED, LAMBDA, OUTSIDE_TESTS, SEED, is_of_unittest
 from kwik_migrate.convert.scopes import LOCALS, Assigned
 from kwik_migrate.convert.scripts import is_in_main, start_in_main
 from kwik_migrate.convert.symbols import ClassInfo
@@ -180,7 +180,10 @@ AWAIT_SEVERAL = "await the call, and make the method a coroutine in every class 
 AWAIT_HIDDEN = "await the call, once what is between it and the function gives the coroutine"
 ADD_ROOT = 'add it to `async_roots` when what calls it awaits it, or all of its module: `async_roots = ["{}"]`'
 AWAIT_VALUE = "check that what calls it from there awaits it, or give it a plain function that can do without"
-AWAIT_GIVEN = "await it in `{}`, or give it a function that stays sync"
+AWAIT_GIVEN = (
+    "await it in `{}`, and give that nothing but coroutine functions then, so no plain lambda and no class; or give "
+    "it a function that stays sync"
+)
 AWAIT_ATTRIBUTE = "await what is called from there, or put a function that stays sync in its place"
 AWAIT_TABLE = "await what is called from the table"
 AWAIT_CALL = {"called": "await the call in {}", "threaded": "await the call in the place of the thread in {}"}
@@ -189,6 +192,7 @@ EVERY_FUNCTION = (
     ". Every function of the table has to be a coroutine: add those that use a session to `async_roots`, and write "
     "`async def` before the others"
 )
+EVERY_OTHER = ". Every function of the table has to be a coroutine: write `async def` before those that are none"
 """One that awaits nothing is converted by no setting, and awaiting what it gives would raise."""
 AWAIT_LOST = "leave it if it is awaited or run from there, and await the call if its result is needed"
 MAY_BE_GIVEN = "`{}` gives an async session to what may be this function, or may call it, in line {}{}"
@@ -204,10 +208,11 @@ TAKEN_ELSEWHERE = {
     "unknown": "; `{0}` uses the `{2}` of an object that may have it, in line {1}",
 }
 """What is said after it of the first place that is not right, or not in sight."""
-AWAIT_REGISTERED = "await what is called from there, and add what the decorator is written on to `async_roots`"
+AWAIT_THERE = "await what is called from there"
+AWAIT_REGISTERED = f"{AWAIT_THERE}, and add what the decorator is written on to `async_roots`"
 BY_NAME = "`{0}` may find {1} by a name that is made when it runs: what calls {1} from there must await {1}"
 AWAIT_BY_NAME = (
-    "await what is called from there, in an `async def` that its callers await; add those that use a session to "
+    f"{AWAIT_THERE}, in an `async def` that its callers await; add those that use a session to "
     "`async_roots`, and write `async def` before whatever else may be found there"
 )
 AWAIT_AGAIN = "await what it gives too, as in `await (await load())`, or await it in `{}` before it is returned"
@@ -302,6 +307,7 @@ RUN_AS_TASK = (
 )
 ADD_FIXTURE = "put its module in the path of the tests (`tests_path`), or add it to `async_roots`"
 READ_IT = "read it with `async for`, or `await anext(...)`, in an `async def` function"
+GIVE_ASYNC_TOO = "give an `async def` function in its place"
 MAKE_ASYNC_TOO = "make it an `async def` function, and await its other calls"
 AWAIT_BACK = "leave it if what calls it awaits or enters what it gives, and make it a coroutine that awaits it if not"
 NOW = {"becomes": "is", "become": "are"}
@@ -488,7 +494,7 @@ class Findings:
             case "by name":
                 become, them = _become(items)
                 message = f"{become}, and {BY_NAME.format(first.holder, them)}"
-                return self._entry("CV011", *place, message, AWAIT_BY_NAME)
+                return self._entry("CV011", *place, message, AWAIT_THERE if self._are_set(items) else AWAIT_BY_NAME)
             case "lost":
                 message = f"`{first.holder}` calls the coroutine `{first.target}` without awaiting it: {first.reason}"
                 return self._entry("CV011", *place, message, first.fix or "")
@@ -537,7 +543,8 @@ class Findings:
         elsewhere = items[0].reason.removeprefix(REGISTERED.format(items[0].holder, "it"))
         message = f"{become}, and {REGISTERED.format(items[0].holder, them)}{elsewhere}"
         code = max(item.code or "" for item in items)  # it is an edit when a call in sight drops one of them
-        return self._entry(code, items[0].site.module, items[0].site.line, message, AWAIT_REGISTERED)
+        fix = AWAIT_THERE if self._are_set(items) else AWAIT_REGISTERED
+        return self._entry(code, items[0].site.module, items[0].site.line, message, fix)
 
     def _table(self, table: CallSite, items: Sequence[Blocked]) -> Entry:
         """Return the entry of a table with functions that become coroutines, which it names one by one."""
@@ -545,7 +552,13 @@ class Findings:
         message = f"{become}, and in `{items[0].holder}` a table has {them}: {items[0].reason}"
         is_alone = items[0].reason == IN_TABLE_ALONE
         fix = self._add_root(items[0].target) if is_alone else items[0].fix or AWAIT_TABLE
-        return self._entry(items[0].code or "", table.module, table.line, message, fix + EVERY_FUNCTION)
+        fix += EVERY_OTHER if self._are_set(items) else EVERY_FUNCTION
+        return self._entry(items[0].code or "", table.module, table.line, message, fix)
+
+    def _are_set(self, items: Sequence[Blocked]) -> bool:
+        """Tell whether the settings have the functions of some items as async roots already."""
+        reasons = self._facts.roots.async_reasons
+        return all(CONFIGURED in reasons.get(item.target, ()) for item in items)
 
     def _add_root(self, function: str) -> str:
         """Return what to do about a function that is called where nothing shows it, by something that awaits it."""
