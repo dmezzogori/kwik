@@ -290,7 +290,7 @@ class SqlStore:
         )
 ```
 
-Wire the store in with the `make_store` factory shown above. `self.db.bind` is the async engine; `get_bind()` returns the synchronous one, which an `AsyncSession` refuses.
+Wire the store in with the `make_store` factory shown above. `self.db.bind` is the engine of the session.
 
 ## Impersonation {#impersonation}
 
@@ -315,6 +315,8 @@ Acting on oneself is always allowed. Assigning permissions to roles is not cover
 ## API keys {#api-keys}
 
 `kwik.routers.ApiKeyRouter` authenticates with an `X-API-Key` header instead of a bearer token, against the hashed keys in the table of `kwik.models.ApiKey`. An endpoint on it gets its context from `ApiKeyContext` and the user from `resolved_user`; `has_permission` works as on an `AuthenticatedRouter`. The key alone decides who makes the request: a bearer token sent with it is not looked at, and `current_user`, `current_token` and `UserContext` answer `401` there.
+
+Your application makes the key and adds the row, with the `user_id` and a `name`: `key_hash` is `hashlib.sha256(key.encode()).hexdigest()`, and `key_suffix` the last four characters of the key. The key itself is not stored.
 
 ## Outside FastAPI {#outside-fastapi}
 

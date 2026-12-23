@@ -25,7 +25,7 @@ await session.refresh(project, ["creator"])  # loads a relationship
 await session.commit()
 ```
 
-- **Nothing is loaded on access.** Reading a relationship or a deferred column that is not loaded raises; the error usually names `MissingGreenlet`. Load it with the query, see [Relationships in responses](writing-endpoints.md#relationships), or with `refresh` as above. `await project.awaitable_attrs.creator` also works for your own models, not for the relationships of Kwik’s models, which are mapped with `lazy="raise"`.
+- **Nothing is loaded on access.** Reading a relationship or a deferred column that is not loaded raises; the error usually names `MissingGreenlet`. Load it with the query, see [Relationships in responses](writing-endpoints.md#relationships), or with `refresh` as above. `await project.awaitable_attrs.creator` also works for your own models, not for `User.roles`, `Role.permissions`, `Role.users` and `Permission.roles`, which are mapped with `lazy="raise"`.
 - **Objects keep what is loaded after a commit** (`expire_on_commit=False`). A rollback expires them.
 - **A session serves one task at a time.** Statements of one session cannot run at once, so do not use a session in `asyncio.gather`; give each task its own.
 
@@ -39,6 +39,8 @@ async with async_session_scope(session=app.state.SessionLocal(), commit=True) as
 ```
 
 With `commit=True` it commits when the block completes; without it nothing is committed. An exception or a cancellation rolls back, and the session is always closed.
+
+`Kwik(..., seed_db=seed)` calls the coroutine function `seed(session, settings)` at every start of a worker process and commits when it returns. Write it so that it can run again, and in several processes at the same time.
 
 ## Database connection pool {#database-connection-pool}
 
@@ -65,8 +67,10 @@ database at the same time. The others wait in line.
 - With slow statements the pool sets the pace: 30 connections and statements of 0.2 seconds
   give at most 150 requests per second.
 - A request keeps its connection while it awaits something else, such as an external service
-  or `run_blocking`. Do slow work before the first statement or
-  [after the commit](#after-commit), not between two statements.
+  or `run_blocking`. On a route that needs the user it has one before the endpoint begins,
+  because Kwik loads the user first. Do slow work [after the commit](#after-commit), or call
+  `await context.session.commit()` before it: that saves what was written so far and gives the
+  connection back, and the objects stay loaded.
 - A [WebSocket](writing-endpoints.md#websockets) or a [stream](writing-endpoints.md#streaming)
   keeps its connection until it commits.
 
@@ -99,6 +103,11 @@ the connections taken by other clients of the same database (background workers,
 migrations, administration tools). Set `POSTGRES_MAX_CONNECTIONS` to the server's limit:
 at startup Kwik logs a warning that names the three numbers when the product exceeds it.
 
+`BACKEND_WORKERS` takes effect when Kwik starts the server: with `KWIK_APP_ENV=production`,
+which requires `KWIK_SECRET_KEY`, `kwik.run(kwik_app)` starts gunicorn with that many workers.
+`kwik_app` is the `Kwik` object, not its `.app`. If you start the server another way, set
+`BACKEND_WORKERS` to the same number of workers, or Kwik cannot warn you.
+
 Example: with 4 workers and the defaults, the workers can open 4 × 30 = 120 connections.
 That is more than PostgreSQL's default `max_connections` of 100, so lower the overflow
 (for example `POSTGRES_MAX_OVERFLOW=10`, giving 80) or raise the server's limit.
@@ -118,7 +127,8 @@ async def create_project(project_in: ProjectDefinition, context: UserContext) ->
     return project
 ```
 
-- The callbacks run in the order of their registration, after the commit and before the response is sent. A rollback drops them. The release of a savepoint does not run them.
+- The callbacks run in the order of their registration, after the commit and before the response is sent. A rollback of the whole transaction drops them.
+- A savepoint does not count: its release does not run them, and a callback registered in a savepoint that is rolled back still runs at the commit. So register it after the `begin_nested()` block.
 - A coroutine function is awaited. Any other function runs in a worker thread, so it may block.
 - An exception in a callback is logged; the other callbacks still run, and the client gets its normal response.
 - Pass plain values, not ORM objects or the session.
@@ -160,7 +170,8 @@ def rename_project(project_id: int, name: str, user_id: int) -> None:  # registe
 
 - The argument of `AsyncRunner` is a function that returns the settings, such as the settings class. It is called at the first transaction and its result is kept.
 - `runner.transaction()` commits when its block completes, unless you pass `commit=False`, and rolls back on an exception. It runs callbacks of `after_commit` too.
-- Each `run` has an event loop, an engine and connections of its own, and closes them at its end. It can be called from several threads at once, not where an event loop already runs: there you await the coroutine function.
+- Each `run` has an event loop, an engine and connections of its own, and closes them at its end. It can be called from several threads at once, but not where an event loop already runs, such as in an endpoint.
+- `runner.transaction()` works only inside `run`, and in tests with `task_runner`. So code that an endpoint needs too takes the session or the context as a parameter.
 - `run` returns what the coroutine returns. A context variable that the coroutine sets is not visible after it.
 
 For a script, `runner.script(main)` runs `main` and exits with the status it returns:

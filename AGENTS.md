@@ -36,6 +36,8 @@ src/kwik/
 └── settings.py    # Application settings and configuration
 ```
 
+`tools/kwik-migrate` is a package of its own, with its own tests. A change of kwik's public API also needs a change of its table, `tools/kwik-migrate/src/kwik_migrate/data/kwik_2_0.toml`, which `tests/test_api_table.py` checks.
+
 ## Common Commands
 
 ### Development
@@ -67,7 +69,7 @@ uv run pytest tests/crud/test_crud_users.py
 uv run pytest tests/crud/test_crud_users.py::TestUserCRUD::test_create_user
 
 # Disable coverage for even faster execution during development
-uv run pytest --disable-warnings --tb=short
+uv run pytest --no-cov --disable-warnings --tb=short
 ```
 
 #### Test Database
@@ -98,7 +100,7 @@ tests/
 ```
 
 #### Continuous Integration
-- **GitHub Actions**: Automatically runs tests on PRs and pushes to main/develop
+- **GitHub Actions**: Automatically runs tests on every push and pull request
 - **Test Workflow**: `.github/workflows/test.yml`
 - **Database**: Uses testcontainers for automatic PostgreSQL management
 - **Coverage**: Uploads coverage reports to Codecov
@@ -165,7 +167,6 @@ docker compose up
 
 - **ORM**: SQLAlchemy 2.1, `AsyncSession` (`KwikAsyncSession`)
 - **Database**: PostgreSQL (via psycopg 3)
-- **Migrations**: Alembic
 - **Loading**: Nothing is loaded on access; name relationships in `select_options` or a loader option
 - **Timestamps**: Naive UTC; the database time zone is assumed to be UTC
 
@@ -182,7 +183,7 @@ docker compose up
 ## Development Workflow
 
 1. **Setup**: Install dependencies with `uv sync`
-2. **Development**: Run `kwik` for hot-reload server
+2. **Development**: Run `kwik` for a server with kwik's own routes
 3. **Git Workflow**: Use feature branches (`feature/your-feature-name`)
 4. **Before starting work**: Run `uv run pytest` to have a reference for existing tests results and coverage
 5. **After changes**: Run `uv run pytest` to ensure tests pass
@@ -241,7 +242,7 @@ Kwik releases through GitHub Actions and PyPI trusted publishing: pushing a `vX.
 
 ## Repository Context
 
-- **Status**: Pre-release, active development
+- **Status**: Stable, active development
 - **License**: MIT
 - **Documentation**: https://davide.mezzogori.com/kwik/
 - **Repository**: https://github.com/dmezzogori/kwik
@@ -258,11 +259,6 @@ Kwik releases through GitHub Actions and PyPI trusted publishing: pushing a `vX.
 - Run tests and linting and formatting until everything is green
 - You cannot skip any of the steps related to running tests and linting and formatting
 - You cannot commit if there are any linting or formatting errors, there are pre-commit hooks in place to enforce this.
-
-## Remaining Planned Migrations
-
-### Critical Dependencies
-- **Alembic**: Currently v1.8.1, update to latest stable planned
 
 ## Testing Recommendations
 

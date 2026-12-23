@@ -8,7 +8,7 @@
 > 
 > Kwik is ready for production use. The internal APIs, data structures, and framework interfaces are now stable. While not guaranteed, we strive to maintain backward compatibility following semantic versioning principles.
 >
-> An application on kwik 1.x moves with [Migrating to kwik 2.0](https://davide.mezzogori.com/kwik/migration-2.0/).
+> To move an application from kwik 1.x, read [Migrating to kwik 2.0](https://davide.mezzogori.com/kwik/migration-2.0/).
  
 ---
 
@@ -59,7 +59,7 @@ cd kwik
 # Install dependencies using uv
 uv sync
 
-# Start development server with hot reload
+# Start the development server with kwik's own routes
 uv run kwik
 ```
 

@@ -6,6 +6,7 @@ description: How to build a new REST endpoint in Kwik
 This guide shows how to create a new API endpoint in Kwik. We’ll build a complete “Projects” feature end‑to‑end so you can follow along and reuse the pattern for your own modules.
 
 What you’ll learn:
+
 - The `AuthenticatedRouter` pattern used across Kwik
 - How to declare routes with request/response schemas
 - How to require permissions on endpoints
@@ -60,6 +61,7 @@ async def read_projects(q: ListQuery, context: UserContext) -> Paginated[Project
 ```
 
 Notes:
+
 - `ListQuery` merges pagination, sorting, and filters into a single dict.
 - `UserContext` carries both the DB session and (when available) the current user.
 - Return simple dicts that match the response schema; FastAPI validates/serializes.
@@ -89,7 +91,7 @@ async def require_member(user: current_user, context: UserContext) -> None:
 
 These find a missing `await`:
 
-- mypy, with `enable_error_code = ["truthy-bool"]` and `check_untyped_defs = true`: it reports a dropped coroutine as `unused-coroutine` and one in a condition as `truthy-bool`. Kwik ships its types. mypy cannot tell for a value without a type, nor when the coroutine is assigned first and compared with `None` later.
+- mypy, with `enable_error_code = ["truthy-bool"]` and `check_untyped_defs = true`: it reports a dropped coroutine as `unused-coroutine` and one in a condition as `truthy-bool`. Kwik ships its types. mypy cannot tell for a value without a type, nor when the coroutine is assigned first and compared with `None` later. It also reports that the list endpoints return a dict; `--disable-error-code return-value` leaves that out.
 - The [testing plugin](testing.md#missing-awaits), which fails a test that leaves a coroutine without an `await`.
 - The application at startup: it logs a warning with the names of the endpoints and dependencies that get a session or a context and are not `async def`.
 - Python, with the warning `coroutine '...' was never awaited` on stderr, in production too, once per line of code.
@@ -104,6 +106,7 @@ from kwik.concurrency import run_blocking
 @projects_router.get("/{project_id}/summary")
 async def read_project_summary(project_id: int, context: UserContext) -> Response:
     project = await crud_projects.get_if_exist(entity_id=project_id, context=context)
+    await context.session.commit()  # gives the database connection back meanwhile
     summary = await run_blocking(render_summary, project.name)  # `render_summary` is a plain, slow function
     return Response(summary, media_type="text/plain")
 ```
@@ -115,7 +118,7 @@ A plain `def` endpoint still works for what needs no database: FastAPI runs it i
 
 ## Relationships in Responses {#relationships}
 
-Kwik’s sessions load nothing on their own when an attribute is read. A relationship that a response contains has to be loaded by the query. Name it in the `select_options` of the CRUD class, and every read, `create()` and `update()` of the class loads it:
+Kwik’s sessions load nothing on their own when an attribute is read. A relationship that a response contains has to be loaded by the query. Name it in the `select_options` of the CRUD class, and the methods of `AutoCRUD` load it:
 
 ```python
 from sqlalchemy.orm import joinedload
@@ -125,11 +128,11 @@ class ProjectCRUD(AutoCRUD[UserCtx, Project, ProjectDefinition, ProjectUpdate, i
     select_options = (joinedload(Project.creator),)
 ```
 
-Use `joinedload` for a single object and `selectinload` for a collection. A query of your own takes the same options with `select(...).options(...)`.
+Use `joinedload` for a single object and `selectinload` for a collection. A query of your own adds the options itself: in a method of the class with `.options(*self.select_options)`, as `get_by_name` in the [walkthrough](#example-projects) does.
 
 Without the option, FastAPI cannot build the response: the request fails with a `ResponseValidationError` that names the field, and the client gets a 500. It can go unnoticed at first: a `creator` that the session already holds, such as the current user, is found without a query. If the endpoint itself calls `ProjectProfile.model_validate(project)`, the client gets a 400 “Invalid request”, because Kwik maps `ValueError` to that and pydantic’s error is one. So an unexpected 400 can mean a relationship that was not loaded.
 
-The relationships of Kwik’s own models (`User.roles`, `Role.permissions`, `Role.users`, `Permission.roles`) raise in the same way until they are loaded. They are for reading only: assigning to them saves nothing, `crud_roles` has the methods for that. Read them through `crud_users.get_roles` and `crud_users.get_permissions`, which count active roles only, and `crud_roles.get_users_with` and `crud_roles.get_permissions_assigned_to`, or load them with an option, for example `selectinload(User.roles).selectinload(Role.permissions)`.
+The relationships of Kwik’s own models (`User.roles`, `Role.permissions`, `Role.users`, `Permission.roles`) raise in the same way until they are loaded. They are for reading only: assigning to them saves nothing, `crud_roles` has the methods for that. Read them through `crud_users.get_roles` and `crud_users.get_permissions`, which go by the active roles only, and `crud_roles.get_users_with` and `crud_roles.get_permissions_assigned_to`, or load them with an option, for example `selectinload(User.roles).selectinload(Role.permissions)`.
 
 
 ## Requiring Permissions {#permissions}
@@ -176,7 +179,7 @@ class ProjectPermissions(PermissionNamesBase):
     project_delete = "project_delete"
 ```
 
-Ensure your seeds/migrations create these permissions so roles can grant them.
+Ensure your seeds/migrations create these permissions so roles can grant them. A script for the first ones is described in [Wire It Into the API](#wiring).
 
 
 ## Kwik Dependencies (what to inject and when) {#dependencies}
@@ -215,7 +218,7 @@ async def create_unless_taken(project_in: ProjectDefinition, context: UserContex
         raise DuplicatedEntityError from None
 ```
 
-`await context.session.rollback()` is the other way, but it undoes the whole request so far and expires what the session has loaded, `context.user` included: reading it afterwards raises `MissingGreenlet`.
+`await context.session.rollback()` is the other way, but it undoes the whole request so far and expires what the session has loaded, `context.user` included: reading it afterwards raises `MissingGreenlet`, until `await context.session.refresh(context.user)` loads it again.
 
 ### Context (UserContext / NoUserContext)
 
@@ -262,6 +265,7 @@ dependencies = (has_permission(ProjectPermissions.project_read),)
 ## Why `context` matters (CRUD boundary) {#context}
 
 The `context` dependency is the bridge between your route and the data layer. It centralizes:
+
 - The active SQLAlchemy session
 - The current user (for auditing/ownership checks)
 
@@ -271,6 +275,7 @@ By always calling CRUD functions with `context=...`, your endpoints stay small a
 ## Why `settings` matters (security/config) {#settings}
 
 Many security utilities depend on application configuration (e.g., `SECRET_KEY`, token expiration). Inject `settings: Settings` whenever you need to:
+
 - Create or validate tokens
 - Access environment‑driven configuration (ports, DB, debug flags, etc.)
 
@@ -280,6 +285,7 @@ You should not instantiate settings manually inside handlers—always inject wit
 ## Annotating Endpoints Cleanly {#annotations}
 
 Follow these conventions to keep handlers clear and type‑safe:
+
 - Use explicit input schemas (e.g., `ProjectDefinition`, `ProjectUpdate`) and annotate return types with your response model types.
 - Always pass `context: UserContext` (or `NoUserContext`) to CRUD functions.
 - Use `current_user` when you need the user model (e.g., for ownership).
@@ -305,6 +311,7 @@ async def update_project(project_id: int, project_in: ProjectUpdate, context: Us
 Raise the lightweight Kwik exceptions instead of FastAPI’s `HTTPException`. They’re converted into proper JSON responses by the global exception handler.
 
 Common ones:
+
 - `DuplicatedEntityError` → 409 Conflict
 - `AccessDeniedError` → 403 Forbidden
 - `EntityNotFoundError` → 404 Not Found
@@ -452,7 +459,8 @@ What you’d have around it, besides the [permissions](#defining-new-permissions
       select_options = (joinedload(Project.creator),)  # `ProjectProfile` contains it
 
       async def get_by_name(self, *, name: str, context: UserCtx) -> Project | None:
-          return await context.session.scalar(select(Project).where(Project.name == name))
+          statement = select(Project).options(*self.select_options).where(Project.name == name)
+          return await context.session.scalar(statement)
 
 
   crud_projects = ProjectCRUD()
@@ -481,6 +489,8 @@ app = Kwik(settings=BaseKwikSettings(), api_router=api_router).app
 ```
 
 That’s it — you now have a fully authenticated, permission‑aware, typed endpoint that plays nicely with Kwik’s patterns. `uvicorn myapp.main:app --reload` starts it.
+
+The tables, the permissions and a first user come from a script like `first_run.py` on the [home page](index.md). It imports `myapp.main`, so that the models are known, and creates the names in `ProjectPermissions`.
 
 
 ## Streaming Responses {#streaming}

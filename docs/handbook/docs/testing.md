@@ -27,6 +27,7 @@ All async tests and fixtures of a run share one event loop, so that they can sha
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
+pythonpath = ["."]  # so that the tests can import myapp
 ```
 
 Enable the fixtures in the `conftest.py` at the root of your tests, and tell them which application to test:
@@ -188,9 +189,9 @@ The test and the application have sessions of their own on one connection, insid
 
 1. **Flush before a request.** The application sees what is flushed. The test fails before the request if `session` holds changes that are not, and names the objects. Factories and scenarios flush by themselves.
 2. **A running request has the connection for itself.** Await one request before the next one, and do not use `session` in another task meanwhile. Either fails the test at once.
-3. **A rollback reaches back.** After `await session.rollback()` in a test, what earlier requests committed can be gone too. Roll back only a part with `async with session.begin_nested():`.
+3. **A rollback reaches back.** After `await session.rollback()` in a test, what earlier requests committed can be gone too. Roll back only a part with `async with session.begin_nested():`. If the auth session store works on the database session, the rollback discards the sessions of the tokens too: call `clear_token_cache()` of the `IdentityAwareTestClient` after it.
 4. **A second session of the application is inside the request's transaction.** What it commits is lost when the request is rolled back, and it has to end before the request's own session commits. In production the two are independent.
-5. **What the lifespan does is committed for real.** That holds for `seed_db`, for a background task that the lifespan starts, and for a job that a request puts into a queue which the lifespan serves. This code does not see what the test wrote, and what it writes stays for the next tests.
+5. **What the lifespan does is committed for real.** That holds for [`seed_db`](database.md#engine-and-sessions), for a background task that the lifespan starts, and for a job that a request puts into a queue which the lifespan serves. This code does not see what the test wrote, and what it writes stays for the next tests.
 6. **What needs independent commits needs `concurrent_client`,** see [below](#concurrency).
 
 ## After a request {#refresh}

@@ -20,7 +20,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 ```
 
-`kwik.testing.fixtures` is the single plugin entry: it registers the core fixtures, the factories, the HTTP clients and the bcrypt memo, and the `real_bcrypt` marker. Its submodules are no entry points of their own. Nothing starts until a test requests it: the PostgreSQL container, the schema and the seeded users are created by the first test that asks for `session`, `client`, a factory or a context, so a run of tests that do not use the database never starts Docker.
+`kwik.testing.fixtures` is the single plugin entry: it registers the core fixtures, the factories, the HTTP clients and the bcrypt memo, and the `real_bcrypt` marker. Load this name, not one of its submodules. Nothing starts until a test requests it: the PostgreSQL container, the schema and the seeded users are created by the first test that asks for `session`, `client`, a factory or a context, so a run of tests that do not use the database never starts Docker.
 
 Fixtures are designed to be safe defaults you can override locally. Use your own `conftest.py` to replace or tweak any fixture documented here. Override `postgres`, `settings`, `engine` and `kwik_schema` in the root `conftest.py` only: a pytest worker has one database, and with several versions it would depend on the order of the tests which one they get.
 

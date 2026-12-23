@@ -30,8 +30,9 @@ class MyCRUD(AutoCRUD[UserCtx, Model, CreateSchema, UpdateSchema, int]): ...
 - `PkType`: the primary key type, usually `int`.
 
 Important:
+
 - If your model has audit columns (`creator_user_id`, `last_modifier_user_id`), you must use `UserCtx`. AutoCRUD validates this at construction and raises a `ValueError` otherwise.
-- AutoCRUD infers the model type from the generics. If you forget to specify them, it raises `ValueError` explaining what’s missing. The constructor takes no arguments: `MyCRUD()`.
+- AutoCRUD takes the model type from the generics, so a class without them cannot be constructed. The constructor takes no arguments: `MyCRUD()`.
 
 ## Context and Audit Fields {#context-audit}
 
@@ -64,6 +65,7 @@ count, rows = await crud.get_multi(
 ```
 
 Notes:
+
 - Sorting uses a list of `(field, direction)` pairs. If not set, results default to primary key(s) ascending for stable pagination.
 - Filters are passed as keyword arguments. AutoCRUD validates both sort and filter fields; invalid fields raise `ValueError` which Kwik maps to HTTP 400.
 - In routes, prefer the `ListQuery` dependency to build these parameters consistently:

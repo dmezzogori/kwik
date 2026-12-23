@@ -16,7 +16,7 @@ subtitle: Fast, batteries-included, business-oriented, opinionated REST APIs fra
     
     Kwik is ready for production use. The internal APIs, data structures, and framework interfaces are now stable. While not guaranteed, we strive to maintain backward compatibility following semantic versioning principles.
 
-    An application on kwik 1.x moves with [Migrating to kwik 2.0](migration-2.0.md).
+    To move an application from kwik 1.x, read [Migrating to kwik 2.0](migration-2.0.md).
 
 ---
 
@@ -28,17 +28,17 @@ subtitle: Fast, batteries-included, business-oriented, opinionated REST APIs fra
 
 Kwik is a batteries-included web framework designed for developers who need to build robust, enterprise-grade backends **fast**. Built on top of FastAPI with business-oriented enhancements, Kwik strives to eliminate boilerplate and provides the patterns you need for real-world applications.
 
-**Stop writing CRUD endpoints. Start building business logic.**
+**Stop rewriting the same CRUD code. Start building business logic.**
 
 ```python
 # main.py: this is all you need for a complete business API
 from decimal import Decimal
-from enum import StrEnum
 
 from pydantic import BaseModel
 from sqlalchemy.orm import Mapped, mapped_column
 
 from kwik import Kwik, api_router
+from kwik.core.enum import PermissionNamesBase
 from kwik.models import Base, RecordInfoMixin
 from kwik.crud import AutoCRUD
 from kwik.crud.context import UserCtx
@@ -89,7 +89,7 @@ crud_customers = CustomerCRUD()
 
 
 # 4. Name the permissions that the endpoints require
-class CustomerPermissions(StrEnum):
+class CustomerPermissions(PermissionNamesBase):
     customers_create = "customers_create"
     customers_read = "customers_read"
     customers_update = "customers_update"
@@ -194,7 +194,7 @@ if __name__ == "__main__":
     runner.script(main)
 ```
 
-Point Kwik at an empty PostgreSQL database with the variables `KWIK_POSTGRES_SERVER`, `KWIK_POSTGRES_PORT`, `KWIK_POSTGRES_USER`, `KWIK_POSTGRES_PASSWORD` and `KWIK_POSTGRES_DB`, then:
+Install Kwik with `pip install kwik` and save the two files as `main.py` and `first_run.py`. Point Kwik at an empty PostgreSQL database with the variables `KWIK_POSTGRES_SERVER`, `KWIK_POSTGRES_PORT`, `KWIK_POSTGRES_USER`, `KWIK_POSTGRES_PASSWORD` and `KWIK_POSTGRES_DB`. Set `KWIK_SECRET_KEY` too, to a random text of at least 32 bytes: without it Kwik makes a new key at every start, and all tokens stop working. Then:
 
 ```console
 $ python first_run.py
@@ -202,13 +202,13 @@ $ uvicorn main:app --port 8080 --reload
 $ curl -d "username=ada@example.com" -d "password=correct horse battery" http://localhost:8080/api/v1/login/access-token
 ```
 
-The last command returns the bearer token for the endpoints; `http://localhost:8080/docs` lists them. An application in production creates its tables with migrations.
+The last command returns the bearer token for the endpoints; `http://localhost:8080/docs` lists them. The paths of the example end in a slash; `/api/v1/customers` without it is a 404. An application in production creates its tables with migrations.
 
 ### Key Features Explained
 
 That's it! You now have a complete REST API with:
 
- - **AutoCRUD**: The `AutoCRUD` class automatically provides all the standard CRUD operations (`create()`, `get_multi()`, `get_if_exist()`, `update()`, `delete()`) as coroutines, with built-in audit trails, validation, and business rule enforcement. You can override any method to add custom business logic while keeping the automatic features.
+ - **AutoCRUD**: The `AutoCRUD` class automatically provides all the standard CRUD operations (`create()`, `get_multi()`, `get_if_exist()`, `update()`, `delete()`) as coroutines. It records who created a row and who changed it last, and refuses to sort or filter by a field that the model does not have. You can override any method to add custom business logic while keeping the automatic features.
 
  - **AuthenticatedRouter**: Using `AuthenticatedRouter` instead of FastAPI's standard router automatically ensures all endpoints require bearer authentication. Users must provide a valid bearer token to access any endpoint on this router.
 
@@ -219,19 +219,19 @@ That's it! You now have a complete REST API with:
 - **Async throughout** - endpoints, database sessions and CRUD operations run on the event loop, so a request that waits for the database holds no thread
 - **Automatic AutoCRUD subclasses type-annotations** - through the use of Python generics
 - **Endpoint built-in utilities** - Paginated, filterable, sortable listings (via `ListQuery`)
+- **Automatic audit trails** - Who created a row and who changed it last, and when
+- **Input validation** - Pydantic schemas for what an endpoint takes and returns
+- **Role-based permissions** - Each route names the permissions that it requires
 
 ### Listing Queries
 
 - Use `ListQuery` dependency to get unified list parameters: pagination, sorting, and filtering in one object.
 - Query params:
-  - `skip`, `limit` for pagination
-  - `sorting` as comma-separated fields with optional `:asc`/`:desc` (e.g., `?sorting=name:asc,id:desc`)
-  - `filter_key` and `value` for simple equality filters (e.g., `?filter_key=is_active&value=true`)
+    - `skip`, `limit` for pagination
+    - `sorting` as comma-separated fields with optional `:asc`/`:desc` (e.g., `?sorting=name:asc,id:desc`)
+    - `filter_key` and `value` for simple equality filters (e.g., `?filter_key=is_active&value=true`)
 - Stable default order: when not specified, results are ordered by primary key ascending to ensure deterministic pagination.
 - Invalid sort/filter fields return HTTP 400 with a clear error.
-- **Automatic audit trails** - Who created/modified what and when
-- **Input validation** - Business rule enforcement
-- **Role-based permissions** - Resource access control
 
 
 ## Why Kwik?
@@ -240,32 +240,32 @@ That's it! You now have a complete REST API with:
 
 You've built FastAPI applications before. You know the drill: define models, write schemas, create CRUD operations, add authentication, implement permissions, set up database connections, write tests... **It's the same code, every time.**
 
-Kwik gives you all of this **out of the box**, with patterns that scale from startup to enterprise.
+**Out of the box**, Kwik gives you what is the same in every application, with patterns that scale from startup to enterprise.
 
 ### Enterprise Features That Matter
 
-**Complete Audit System**: Every change tracked automatically with user context, timestamps, and business event logging.
+**Audit Fields**: For a model with `RecordInfoMixin`, AutoCRUD records who created a row and when, and who changed it last and when.
 
-**Granular Permissions**: Role-based access control with resource-level permissions and business rule enforcement.
+**Granular Permissions**: Role-based access control, with the permissions that each route requires.
 
-**AutoCRUD with Intelligence**: CRUD operations that understand your business logic, not just database operations.
+**AutoCRUD**: Create, read, update, delete and list operations for a model, in a class that you extend with your own logic.
 
 **Real Database Testing**: Testcontainers integration means your tests run against actual PostgreSQL, not mocks.
 
-**Production-Ready Defaults**: Security headers, rate limiting, connection pooling, health checks, and monitoring built-in.
+**Production-Ready Defaults**: Connection pooling, a secret key that production requires, API documentation and tracebacks switched off in production.
 
 
 ## Start Building, Stop Configuring
 
 Kwik is opinionated because **you shouldn't have to make the same architectural decisions over and over again**.
 
-**Security**: bearer-token authentication, RBAC permissions, audit trails, rate limiting, security headers - all configured and working.
+**Security**: bearer-token authentication, API keys, RBAC permissions, and sessions that can be refreshed and revoked once you add a [store](authentication.md#store).
 
 **Database**: PostgreSQL with async SQLAlchemy 2.1 sessions over psycopg 3, connection pooling, model mixins - all integrated.
 
-**Testing**: Real database testing with testcontainers, user simulation, business scenario testing - all provided.
+**Testing**: Real database testing with testcontainers, requests as any user, a builder for users, roles and permissions - all provided.
 
-**Production**: Multi-worker deployment, health checks, metrics, logging, Docker images - all ready.
+**Production**: Gunicorn with several workers, graceful shutdown, logging - all ready.
 
 **Focus on what makes your application unique - the business logic.**
 
@@ -283,7 +283,7 @@ Kwik stands on the shoulders of giants:
 
 ## Next Steps
 
-**✅ Testing**: Real database testing with business scenarios
+**[Testing](testing.md)**: Real database testing, with scenarios of users, roles and permissions
 
 ---
 
