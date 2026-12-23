@@ -2186,6 +2186,54 @@ def test_what_a_test_gives_to_known_code(tmp_path: Path, body: str, code: str | 
     assert found == ({} if code is None else {body: code})
 
 
+STORES = """
+class DbStore:
+    def create(self, session): ...
+    def get(self, session_id): ...
+    def update(self, session): ...
+    def rotate(self, session_id, *, expected_token_id, new_token_id, expires_at, rotated_at): ...
+    def revoke(self, session_id, *, at): ...
+class Whole(DbStore):
+    def revoke_user(self, user_id, *, at, except_session_id=None): ...
+class Lacking:
+    def get(self, session_id): ...
+class Half(DbStore):
+    def revoke_user(self, user_id, *, at, except_session_id=None): ...
+"""
+SERVED = "from kwik import Kwik\nfrom app.stores import {0}\napp = Kwik(settings=None, auth_session_store={0}())\n"
+TO_KWIK = "Kwik(auth_session_store={})"
+
+
+@pytest.mark.parametrize(
+    ("call", "codes"),
+    [
+        (TO_KWIK.format("MagicMock(spec=Whole)"), []),
+        (TO_KWIK.format("Mock(spec_set=Whole)"), []),
+        (TO_KWIK.format("Mock(spec=Whole())"), []),
+        ("revoke_session(session_id='a', store=MagicMock(spec=Whole))", []),
+        # 2.0 does without `revoke_user`, and not without a coroutine function where there is one
+        (TO_KWIK.format("MagicMock(spec=DbStore)"), []),
+        ("revoke_user_sessions(user_id=1, store=MagicMock(spec=DbStore))", []),
+        (TO_KWIK.format("MagicMock(spec=Half)"), ["CV050"]),
+        (TO_KWIK.format("MagicMock(spec=Lacking)"), ["CV050"]),
+        (TO_KWIK.format("MagicMock()"), ["CV050"]),
+    ],
+)
+def test_a_mock_with_the_store_of_the_project_as_its_spec(tmp_path: Path, call: str, codes: list[str]) -> None:
+    """It has the coroutines of the class, also when an earlier run made them."""
+    source = (
+        "from unittest.mock import MagicMock, Mock\nfrom kwik import Kwik\n"
+        "from kwik.auth import revoke_session, revoke_user_sessions\n"
+        f"from app.stores import DbStore, Half, Lacking, Whole\ndef test_a():\n    {call}\n"
+    )
+    served = {f"src/app/{name.lower()}.py": SERVED.format(name) for name in ("DbStore", "Whole")}
+    first = converted_with(tmp_path / "first", {"src/app/stores.py": STORES} | served, source)
+    again = convert_files(tmp_path / "again", first.files)
+    assert "async def get(" in first.files["src/app/stores.py"]
+    for found in (first, again):
+        assert [entry.code for entry in of_tests(found).entries] == codes
+
+
 def test_a_seed_that_is_a_mock(tmp_path: Path) -> None:
     """The entry says what the application does, and what to give it."""
     source = (

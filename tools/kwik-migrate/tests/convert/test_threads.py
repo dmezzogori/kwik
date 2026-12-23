@@ -780,6 +780,25 @@ def test_a_method_that_is_given_to_what_awaits_it(tmp_path: Path, body: str) -> 
     assert (project.files["src/app/m.py"], project.entries) == (source, [])
 
 
+DISPATCHER = (
+    "class Dispatcher:\n    def __init__(self):\n        self.all = {{}}\n"
+    "    def {}(self, name, function):\n        self.all[name] = function\n"
+    "    {}def run(self, name, **given):\n        return {}self.all[name](**given)\ndispatcher = Dispatcher()\n"
+)
+
+
+@pytest.mark.parametrize("name", ["add_route", "add_api_route", "add_task", "add_event_handler", "start_soon"])
+def test_a_method_that_an_own_object_gets(tmp_path: Path, name: str) -> None:
+    """What the class does with it counts, and not that a router has a method of that name."""
+    for number, (start, wait, codes) in enumerate((("", "", ["CV022"]), ("async ", "await ", []))):
+        body = f"dispatcher.{name}('a', crud_users.get)\n    return await dispatcher.run('a', entity_id=1, context=ctx)"
+        source = f"{HEADER}{DISPATCHER.format(name, start, wait)}{F}{body if wait else body.replace('await ', '')}\n"
+        project = convert_files(tmp_path / f"first{number}", {"pyproject.toml": "", "src/app/m.py": source})
+        for entries in (project.entries, convert_files(tmp_path / f"again{number}", project.files).entries):
+            assert [entry.code for entry in entries] == codes
+            assert all("`app.m.Dispatcher.run` calls it from there" in entry.message for entry in entries)
+
+
 OWN = "class Own:\n    def __init__(self, {}):\n        self.get = partial(s.scalar, 1)\n        self.end = s.commit\n"
 OF_UNKNOWN = [
     (

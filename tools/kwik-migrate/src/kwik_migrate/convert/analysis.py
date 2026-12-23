@@ -2834,7 +2834,9 @@ class _Outcome:
         is_key = call is not None and place is not None and argument(call, place) is reference.node
         # The ``start`` of a task group is awaited, and other objects may have one too.
         is_group = method != names.START or call in facts.graph.code.awaited or call in facts.uses.run_by
-        is_awaited = name in names.CALL_COROUTINE_FUNCTIONS or method in names.CALL_COROUTINE_METHODS
+        # A method of that name of an object of the project does what its body says.
+        is_own = call is not None and bool(facts.symbols.definitions_behind(call.func, scope))
+        is_awaited = name in names.CALL_COROUTINE_FUNCTIONS or (method in names.CALL_COROUTINE_METHODS and not is_own)
         if is_key or (is_awaited and is_group) or facts.uses.held.are_items_run(call, scope):
             return
         if self._place_passed(reference):

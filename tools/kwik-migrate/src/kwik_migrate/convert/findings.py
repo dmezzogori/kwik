@@ -363,7 +363,7 @@ SPLIT_FACTORY = "make a sync one of its own for the code that stays sync"
 BRIDGE = "give the coroutine to `kwik.bridge.wait`, which runs it there, or keep a sync version of what it needs"
 BIND_SESSIONS = (
     "`async with bind_app_sessions(app, session):` of `kwik.testing.fixtures`, where `session` is the fixture of that "
-    "name: a session that the test makes itself is refused. What it holds is not read again after a request, so "
+    "name: a session that the test makes itself is refused. What `session` holds is not read again after a request, so "
     "`await session.refresh(x)` before the test reads `x`"
 )
 KEEP_VERSION = "keep a sync version of what it needs, or make it async, with an async session"
