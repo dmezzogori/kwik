@@ -811,7 +811,8 @@ class _Rules:
         # Of a method, the analysis may have an entry for what kwik or a library does with it.
         at = {(item.path, item.line) for item in self._analysis.entries if item.code in OWN_FINDINGS}
         found: dict[FunctionInfo, list[_Use]] = {}
-        for use in self._session_uses():
+        uses = self._session_uses()
+        for use in uses:
             info = use.site.owner
             if not isinstance(info, FunctionInfo) or info.name in covered or not self._stays_sync(info):
                 continue
@@ -829,6 +830,10 @@ class _Rules:
             info = site.owner
             if site.node in nodes and isinstance(info, FunctionInfo) and info not in found:
                 found[info] = [_Use(site, self._shown(site.module, site.node.func), is_own=False, shared=frozenset())]
+        # One that returns the function which uses the session calls none.
+        for info in (self._symbols.functions[name] for name in sorted(passing)):
+            if info not in found and (inner := [use for use in uses if use.site.caller in passing[info.name]]):
+                found[info] = inner[:1]
         return found
 
     @cached_property

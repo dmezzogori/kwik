@@ -2835,7 +2835,14 @@ class _Outcome:
         running = self.final.running - facts.pinned.keys()  # a test may lead to one that stays sync
         settled = self.converted | facts.asynchronous | running | facts.in_task.keys() | facts.excluded
         settled |= self.right_elsewhere
-        return [*filter(self._is_given, sorted(facts.with_sessions.keys() - settled))]
+        in_lambdas = {
+            use.holder
+            for use in facts.uses.uses
+            if use.place == "lambda" and use.is_of_session and not (use.is_done or use.needs or use.is_untold)
+            if use.holder in facts.symbols.functions
+        }
+        own = {name for name in facts.with_sessions if self._is_given(name)} | in_lambdas
+        return sorted(own - settled)
 
     @cached_property
     def right_elsewhere(self) -> frozenset[str]:

@@ -811,3 +811,66 @@ def test_a_long_chain_of_callers(tmp_path: Path) -> None:
     steps = "".join(f"def f{number}(x, s):\n    f{number - 1}(x, s)\n" for number in range(1, count))
     a = source_analysis(tmp_path, f"{first}{steps}{ROUTE}session.flush()\n    f{count - 1}(made(), session)\n")
     assert "app.m.Shelf.fetch" in a.out_of_sight
+
+
+RETURNING = "def held(session: Session):\n    def read():\n        return session.execute(1)\n    return read\n"
+WITH_JOB = "def with_job(session: Session, job):\n    return session.execute(1) + job(session)\n"
+CALLS_HELD = "def total(session: Session):\n    return 1 + held(session)()\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "function", "use", "call"),
+    [
+        (
+            f"{RETURNING}{CALLS_HELD}{WITH_JOB}{GO.format('with_job(session, total)')}",
+            "total",
+            "held",
+            "(session, total)",
+        ),
+        (
+            (
+                f"{RETURNING}def total(session: Session):\n    read = held(session)\n    return read()\n"
+                f"{WITH_JOB}{GO.format('with_job(session, total)')}"
+            ),
+            "total",
+            "held",
+            "(session, total)",
+        ),
+        (
+            (
+                f"{PUT}def held(session: Session):\n    return partial(put, session)\n{CALLS_HELD}"
+                f"{WITH_JOB}{GO.format('with_job(session, total)')}"
+            ),
+            "total",
+            "held",
+            "(session, total)",
+        ),
+        (f"{RETURNING}{CALLS_HELD}T = {{'a': total}}\n{GO.format('T[made()](session)')}", "total", "held", "T[made()]"),
+        (
+            (
+                f"def held(session: Session):\n    return lambda: session.execute(1)\n{CALLS_HELD}"
+                f"{WITH_JOB}{GO.format('with_job(session, total)')}"
+            ),
+            "total",
+            "held",
+            "(session, total)",
+        ),
+        # The one that returns the function is given a session itself.
+        (f"{RETURNING}{WITH_JOB}{GO.format('with_job(session, held)')}", "held", "session.execute", "(session, held)"),
+    ],
+)
+def test_a_session_that_a_returned_function_uses(
+    tmp_path: Path, source: str, function: str, use: str, call: str
+) -> None:
+    """What calls the function that another one returns has the entry, with the call that gives it an async session."""
+    [entry] = kept(source_analysis(tmp_path, source))
+    assert (entry.severity, entry.line) == ("edit", line_of(source, f"def {function}("))
+    assert f"`app.m.{function}` stays sync and uses a session, as in `{use}`: " in entry.message
+    assert entry.message.endswith(f"in line {line_of(source, call)}")
+    assert "nothing in sight" not in entry.message
+
+
+def test_a_returned_function_that_nothing_gives_an_async_session(tmp_path: Path) -> None:
+    """It is still a question when no call with an async session leads there."""
+    [entry] = kept(source_analysis(tmp_path, f"{RETURNING}{CALLS_HELD}"))
+    assert (entry.severity, "nothing in sight runs it" in entry.message) == ("review", True)

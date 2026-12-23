@@ -2030,7 +2030,12 @@ from kwik import Kwik
 from kwik.crud import Context
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.crud import crud_books
+from fastapi.testclient import TestClient
+from kwik.auth import AuthSessionStore, InMemoryAuthSessionStore, open_session, refresh_session, revoke_session
+from kwik.testing import IdentityAwareTestClient
 class Own(Kwik): ...
+class Plain:
+    def get(self, session_id): return 1
 def awaited(): return crud_books.get(entity_id=1, context=None)
 def plain(): return 1
 async def waits(fn): return await fn()
@@ -2081,6 +2086,21 @@ def fake(): return MagicMock()
         ("Kwik(settings=None, seed_db=AsyncMock())", None),
         ("Kwik(settings=MagicMock(), seed_db=None)", None),
         ("def seed(session, settings): session.add(1)\n    Kwik(settings=None, seed_db=seed)", None),
+        # The functions for sessions of users await the store.
+        ("open_session(user_id=1, settings=None, store=MagicMock())", "CV050"),
+        ("revoke_session(session_id='a', store=fake)", "CV050"),
+        ("refresh_session(refresh_token='a', settings=None, store=MagicMock(rotate=AsyncMock()))", "CV050"),
+        ("refresh_session(refresh_token='a', settings=None, store=Plain())", None),  # its methods are converted
+        ("open_session(user_id=1, settings=None, store=MagicMock(spec=AuthSessionStore))", None),
+        ("open_session(user_id=1, settings=None, store=MagicMock(create=AsyncMock()))", None),
+        ("open_session(user_id=1, settings=None, store=InMemoryAuthSessionStore())", None),
+        # The client for users awaits the one that it is given, when it sends a request.
+        ("IdentityAwareTestClient(Mock(spec=TestClient), 1).get_as(1, '/')", "CV050"),
+        ("inner = MagicMock(); api = IdentityAwareTestClient(client=inner, settings=1); api.post_as(1, '/')", "CV050"),
+        ("IdentityAwareTestClient(Mock(spec=TestClient), 1).token_for(1)", None),
+        ("IdentityAwareTestClient(Mock(spec=httpx2.AsyncClient), 1).get_as(1, '/')", None),
+        ("IdentityAwareTestClient(Mock(get=AsyncMock()), 1).get_as(1, '/')", None),
+        ("IdentityAwareTestClient(AsyncMock(), 1).get_as(1, '/')", None),
     ],
 )
 def test_what_a_test_gives_to_known_code(tmp_path: Path, body: str, code: str | None) -> None:
@@ -2104,6 +2124,28 @@ def test_a_seed_that_is_a_mock(tmp_path: Path) -> None:
         "coroutine function"
     )
     assert entry.fix == "give it an `AsyncMock`"
+
+
+def test_what_is_said_of_a_store_and_a_client(tmp_path: Path) -> None:
+    """The entries name what is awaited, and the class for the mock."""
+    source = (
+        "from unittest.mock import Mock\nfrom fastapi.testclient import TestClient\n"
+        "from kwik.auth import open_session\n"
+        "from kwik.testing import IdentityAwareTestClient\ndef test_a(settings):\n"
+        "    open_session(user_id=1, settings=settings, store=Mock())\n"
+        "    IdentityAwareTestClient(Mock(spec=TestClient), settings).get_as(1, '/')\n"
+    )
+    store, client = converted(tmp_path, test_a=source).entries
+    assert store.message == (
+        "in 2.0 `kwik.auth.service.open_session` awaits `store.create`, and the mock that is given here as `store` has "
+        "no coroutine for that"
+    )
+    assert (store.fix or "").startswith("give the mock the class whose place it takes as `spec=...`")
+    assert client.message == (
+        "in 2.0 `kwik.testing.client.IdentityAwareTestClient` awaits `client.get`, and the mock that is given here as "
+        "`client` has no coroutine for that"
+    )
+    assert client.fix == "give the mock `spec=httpx2.AsyncClient`"
 
 
 @pytest.mark.parametrize(

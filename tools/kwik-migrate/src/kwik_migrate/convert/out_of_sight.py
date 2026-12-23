@@ -27,7 +27,7 @@ from kwik_migrate.convert.callables import UNTYPED, LimitedReader
 from kwik_migrate.convert.contexts import BRIDGED, EVENT_HANDLER, consumer_of
 from kwik_migrate.convert.inference import without_subscript
 from kwik_migrate.convert.resolve import run_sync_callback
-from kwik_migrate.convert.scopes import Assigned, Derived, Received
+from kwik_migrate.convert.scopes import LOCALS, Assigned, Derived, Received
 from kwik_migrate.convert.tables import parameter_of, table_of
 from kwik_migrate.convert.uses import given_to, handed_to, with_first
 from kwik_migrate.convert.values import State
@@ -189,19 +189,23 @@ class OutOfSight:
 
     def _edges_with_session(self, without: Collection[str]) -> Iterator[tuple[str, str]]:
         """Yield each function that gives a session on, which it gets itself, with the one that it calls so."""
-        symbols, origins = self._symbols, self._symbols.origins
+        symbols = self._symbols
         for edge in self._facts.graph.edges:
             if edge.caller in without or edge.callee in without or edge.caller not in symbols.functions:
                 continue
-            scope = symbols.functions[edge.caller].scope
             given = given_to(edge.node) if isinstance(edge.node, libcst.Call) else ()
-            values = (
-                value
-                for node in given
-                for _, value in origins.sessions_in(origins.value(node, scope), symbols.type_of(node, scope))
-            )
-            if any(value.kind == names.SESSION and not self._facts.uses.sites_of(value) for value in values):
+            if any(map(self._has_own_session(symbols.functions[edge.caller]), given)):
                 yield edge.caller, edge.callee
+
+    def _has_own_session(self, function: FunctionInfo) -> Callable[[libcst.BaseExpression], bool]:
+        """Return what tells whether an expression in a function has a session that the function gets itself."""
+        symbols, origins, scope = self._symbols, self._symbols.origins, function.scope
+
+        def has_one(node: libcst.BaseExpression) -> bool:
+            found = origins.sessions_in(origins.value(node, scope), symbols.type_of(node, scope))
+            return any(value.kind == names.SESSION and not self._facts.uses.sites_of(value) for _, value in found)
+
+        return has_one
 
     def passing(self, functions: Iterable[str], *, without: Collection[str]) -> dict[str, tuple[str, ...]]:
         """
@@ -217,11 +221,24 @@ class OutOfSight:
         for name in pending:  # it grows
             if name not in seen:
                 seen.add(name)
-                callers.setdefault(name, []).extend(set(self._using_its_object(name)) - {*without})
+                others = {*self._using_its_object(name), *self._returning(name)}
+                callers.setdefault(name, []).extend(sorted(others - {*without}))
                 pending += callers.get(name, ())
                 for caller in callers.get(name, ()):
                     found.setdefault(caller, []).append(name)
         return {name: tuple(callees) for name, callees in found.items()}
+
+    def _returning(self, function: str) -> Iterator[str]:
+        """Yield those whose session a function has that they return: it is inside them, or in a ``partial`` there."""
+        for use in self._facts.with_sessions.get(function, ()):
+            yield from (name for name in use.takes if function.startswith(f"{name}.{LOCALS}."))
+        for reference in self._references.get(function, ()):
+            holder = self._symbols.functions.get(reference.holder)
+            if holder is not None and reference.call is not None:
+                raw = self._symbols.raw_functions[holder.scope]
+                is_returned = any(reference.call is one for one in raw.returned)
+                if is_returned and any(map(self._has_own_session(holder), given_to(reference.call))):
+                    yield holder.name
 
     def _using_its_object(self, method: str) -> Iterator[str]:
         """Yield the methods that find another one of their object in a table, or by a name, and not by an edge."""

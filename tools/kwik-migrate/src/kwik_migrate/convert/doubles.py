@@ -39,6 +39,7 @@ import libcst.matchers as m
 from kwik_migrate.convert import names
 from kwik_migrate.convert.called import find_called
 from kwik_migrate.convert.codes import entry
+from kwik_migrate.convert.entered_mocks import entered_mocks
 from kwik_migrate.convert.held_reads import as_assigned
 from kwik_migrate.convert.inference import argument, without_subscript
 from kwik_migrate.convert.patches import (
@@ -106,6 +107,17 @@ ANY = "*"
 """Stands for the methods of a session that a coroutine of kwik awaits."""
 OF_KWIK = {"context": ("session", ANY), "session": (ANY,)}
 """What the coroutines of kwik await of their arguments."""
+OF_STORE = {
+    "kwik.auth.service.open_session": "create",
+    "kwik.auth.service.refresh_session": "get",
+    "kwik.auth.service.require_active_session": "get",
+    "kwik.auth.service.revoke_session": "revoke",
+    "kwik.auth.service.revoke_user_sessions": "revoke_user",
+}
+"""What those with a ``store`` for the sessions of users await of that, each its first."""
+AS_A_USER = "_as"
+"""How the names of the methods of the client for users end that send a request."""
+GIVE_CLIENT = "give the mock `spec=httpx2.AsyncClient`"
 CONTEXT_FIELDS = ("session", "user")
 NAMESPACE = "types.SimpleNamespace"
 """What takes the place of a context in some tests."""
@@ -138,7 +150,7 @@ class _Run:
 
 def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
     """Return an entry for each such object in the tests of a project."""
-    return [*_Doubles(analysis).read()]
+    return [*_Doubles(analysis).read(), *entered_mocks(analysis)]
 
 
 class _Doubles:
@@ -207,16 +219,33 @@ class _Doubles:
                 if self._patches.class_of_mock(made, scope) in PLAIN_MOCKS and made not in self._reported:
                     self._reported.add(made)
                     yield self._entry(site, SEED_GIVEN, GIVE_ASYNC_MOCK)
+        yield from self._given_to_client(site, call)
         found = resolve_call(call, module=site.module, function=site.owner, symbols=symbols, manifest=symbols.manifest)
         target = found.target if isinstance(found, Resolved) and found.kind == "kwik" else ""
         if not symbols.manifest.is_coroutine(target) or target in self._patches.patched_in(site.caller):
             return
-        for name, chain in OF_KWIK.items():
+        for name, chain in (OF_KWIK | ({"store": (OF_STORE[target],)} if target in OF_STORE else {})).items():
             value = argument(call, None, name)
             calls = [] if value is None else [*self._made(value, site.scope)]
             if any(self._is_double(*one) or self._holds_double(*one) for one in calls):
                 for lacking, fake in self._unfit(calls, [(target, chain)], site):
                     yield self._entry(site, *self._says(name, lacking, fake))
+
+    def _given_to_client(self, site: Site[libcst.Call], call: libcst.Call) -> Iterator[Entry]:
+        """Yield the same for a client for users that a test makes around a mock, and sends a request with."""
+        symbols, client = self._symbols, argument(call, 0, names.CLIENT)
+        cls = symbols.resolve(call.func, site.scope) or ""
+        calls = self._graph.clients.code[site.module].calls if symbols.is_subclass(cls, names.IDENTITY_CLIENT) else []
+        sent = {one.node.func.attr.value for one in calls if one.caller == site.caller and _is_as_a_user(one.node)}
+        for made, scope in self._made(client, site.scope) if client is not None and sent else ():
+            method = min(sent).removesuffix(AS_A_USER)
+            spec = argument(made, 0, "spec", "spec_set")
+            is_right = spec is not None and symbols.resolve(spec, scope) not in names.TEST_CLIENTS
+            is_right = is_right or self._is_set(made, scope, (method,), site) or made in self._reported
+            if self._patches.class_of_mock(made, scope) in PLAIN_MOCKS and not is_right:
+                self._reported.add(made)
+                message, _ = self._says(names.CLIENT, [(names.IDENTITY_CLIENT, (method,))], "")
+                yield self._entry(site, message, GIVE_CLIENT)
 
     def _says(self, name: str, lacking: Iterable[Awaited], fake: str) -> tuple[str, str]:
         """Return the message and the fix for an object that is given as ``name``."""
@@ -619,8 +648,10 @@ class _Doubles:
         """Tell whether a mock with a ``spec`` has a coroutine for a method."""
         symbols = self._symbols
         cls = symbols.type_of(spec, scope) or symbols.canonical(symbols.resolve(spec, scope) or "")
-        is_session = any(symbols.is_subclass(cls, one) for one in names.ASYNC_CLASSES.values())
-        return is_session or (len(chain) == 1 and chain[0] in self._patches.coroutines_in(cls))
+        if any(symbols.is_subclass(cls, one) for one in names.ASYNC_CLASSES.values()):
+            return True
+        is_of_kwik = len(chain) == 1 and symbols.manifest.is_coroutine(f"{cls}.{chain[0]}")
+        return is_of_kwik or (len(chain) == 1 and chain[0] in self._patches.coroutines_in(cls))
 
     def _lacking_in(self, cls: str, chain: Path, site: Site[libcst.BaseExpression]) -> str | None:
         """Return the class when its objects have a plain function for a method, or what an attribute of them lacks."""
@@ -649,6 +680,12 @@ def _set_by(call: libcst.Call) -> Iterator[tuple[Path, libcst.BaseExpression]]:
         for item in arg.value.elements if arg.star and isinstance(arg.value, libcst.Dict) else ():
             if isinstance(item, libcst.DictElement) and isinstance(item.key, libcst.SimpleString):
                 yield tuple(str(item.key.evaluated_value).split(".")), item.value
+
+
+def _is_as_a_user(call: libcst.Call) -> bool:
+    """Tell whether a call is that of a method such as ``get_as``, by its name."""
+    name = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
+    return name.endswith(AS_A_USER) and name.removesuffix(AS_A_USER) in names.CLIENT_COROUTINES
 
 
 def _parts(node: libcst.BaseExpression) -> Iterator[tuple[libcst.BaseExpression, Path]]:
