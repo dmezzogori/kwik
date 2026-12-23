@@ -21,7 +21,13 @@ if TYPE_CHECKING:
 
 
 class AllFields(Enum):
-    """The type of `ALL_FIELDS`."""
+    """
+    The type of `ALL_FIELDS`.
+
+    A type checker needs it where a base class allows all fields and its subclasses may name some instead::
+
+        list_allowed_fields: ClassVar[set[str] | AllFields | None] = ALL_FIELDS
+    """
 
     ALL_FIELDS = "all fields"
 

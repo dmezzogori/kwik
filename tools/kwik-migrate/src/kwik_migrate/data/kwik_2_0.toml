@@ -1118,6 +1118,19 @@ blocking = false
 note = "The value of list_allowed_fields that allows every column whose name does not look like a secret"
 
 [[symbol]]
+name = "kwik.crud.autocrud.AllFields"
+kind = "class"
+fate = "new"
+aliases = ["kwik.crud.AllFields"]
+instance_of = ""
+bases = ["enum.Enum"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The type of ALL_FIELDS, for an annotation of list_allowed_fields"
+
+[[symbol]]
 name = "kwik.crud.autocrud.AutoCRUD"
 kind = "class"
 fate = "unchanged"

@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
     from kwik.dependencies.sorting_query import ParsedSortingQuery
 
-__all__ = ["ALL_FIELDS", "AutoCRUD", "NoDatabaseConnectionError", "sort_query"]
+__all__ = ["ALL_FIELDS", "AllFields", "AutoCRUD", "NoDatabaseConnectionError", "sort_query"]
 
 if not TYPE_CHECKING:
     __getattr__ = removed_names(__name__, {"_sort_query": "kwik.crud.sort_query"})

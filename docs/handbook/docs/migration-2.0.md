@@ -510,9 +510,14 @@ are needed, but none that the response leaves out: a client can work out the val
 a filter of your own on such a column, write a query. One line in a base class for all of yours keeps what 1.x did:
 
 ```python
+from kwik.crud import ALL_FIELDS, AllFields, AutoCRUD, Context
+
+
 class AppCRUD[C: Context, M: Base, In: BaseModel, Up: BaseModel, Pk](AutoCRUD[C, M, In, Up, Pk]):
-    list_allowed_fields = ALL_FIELDS  # from kwik.crud
+    list_allowed_fields: ClassVar[set[str] | AllFields | None] = ALL_FIELDS
 ```
+
+With the annotation a type checker accepts a subclass that names its fields.
 
 ### Relationships {#relationships}
 
@@ -1276,6 +1281,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.core.password_policy.configure_password_policy` | function | unchanged | Also importable as `kwik.security.configure_password_policy`. |
 | `kwik.core.password_policy.password_min_length` | function | unchanged | Also importable as `kwik.security.password_min_length`. |
 | `kwik.crud.autocrud.ALL_FIELDS` | attribute | new | The value of list_allowed_fields that allows every column whose name does not look like a secret. Also importable as `kwik.crud.ALL_FIELDS`. |
+| `kwik.crud.autocrud.AllFields` | class | new | The type of ALL_FIELDS, for an annotation of list_allowed_fields. Bases: `enum.Enum`. Also importable as `kwik.crud.AllFields`. |
 | `kwik.crud.autocrud.AutoCRUD` | class | unchanged | Without list_allowed_fields clients filter and sort lists by no field. Also importable as `kwik.crud.AutoCRUD`. |
 | `kwik.crud.autocrud.AutoCRUD.create` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.create`. |
 | `kwik.crud.autocrud.AutoCRUD.create_if_not_exist` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.create_if_not_exist`. |
