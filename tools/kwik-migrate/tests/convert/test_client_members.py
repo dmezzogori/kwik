@@ -33,6 +33,7 @@ class Signer:
     @classmethod
     def made(cls, request): return cls("a").later(request)
 def saving(signer, request): return signer.later(request)
+TABLE = {"sign": sign, "later": later}
 class Signing:
     def __call__(self, request): request.headers["x-name"] = "a"
 @pytest.fixture
@@ -73,6 +74,11 @@ def other(): return TestClient(FastAPI())
             client.event_hooks["request"].append(seen.append)
             client.event_hooks["request"].append(print)
             client.event_hooks["request"].append(MagicMock())
+            setattr(client, "event_hooks", {"request": [sign]})
+            monkeypatch.setattr(client, "event_hooks", {"request": [sign]})
+            monkeypatch.setitem(client.event_hooks, "request", [sign])
+            monkeypatch.setitem(client.event_hooks, name="request", value=[sign])
+            every = client.event_hooks; every["request"].append(sign)
             """,
             "edit",
         ),
@@ -82,6 +88,8 @@ def other(): return TestClient(FastAPI())
             client.event_hooks["request"].append(unsure)
             client.event_hooks["request"].append(lambda request: signed(request))
             client.event_hooks["request"].append(unknown)
+            client.event_hooks["request"].append(TABLE["later"])
+            client.event_hooks = other.event_hooks
             client.event_hooks["request"].append(partial(saving, Signer("a")))
             client.event_hooks["request"].append(lambda request, signer=Signer("a"): signer.later(request))
             """,
@@ -99,6 +107,15 @@ def other(): return TestClient(FastAPI())
             client.event_hooks["request"].append(lambda request: later(request))
             client.event_hooks["response"].append(lambda response: response.aread())
             client.event_hooks["request"].append(AsyncMock())
+            hooks = client.event_hooks
+            client.event_hooks = {**client.event_hooks, "request": [later]}
+            client.event_hooks = {**hooks, "request": [*hooks["request"], later]}
+            client.event_hooks = hooks
+            kept = client.event_hooks; kept = kept
+            monkeypatch.setitem(client.event_hooks, "request", [*client.event_hooks["request"], later])
+            monkeypatch.setattr(client, "base_url", sign)
+            setattr(other, "event_hooks", {"request": [sign]})
+            monkeypatch.setitem(other.event_hooks, "request", [sign])
             client.event_hooks["request"].remove(sign)
             client.event_hooks["request"].clear()
             client.event_hooks = {}
@@ -115,7 +132,7 @@ def test_the_hooks_of_the_client(tmp_path: Path, adding: str, severity: str | No
     """An async client awaits its hooks, so each of them has to give something to await."""
     lines = dedent(adding).strip().splitlines()
     body = "".join(f"    {line}\n" for line in lines)
-    source = f"{HOOKS.lstrip()}def test_a(client, signer, other, unknown):\n    own = [sign]\n{body}"
+    source = f"{HOOKS.lstrip()}def test_a(client, signer, other, unknown, monkeypatch):\n    own = [sign]\n{body}"
     found = converted(tmp_path, test_a=source)
     at = entries_at(found, "test_a", source)
     assert at.pop("def other(): return TestClient(FastAPI())") == "CV061"
@@ -202,9 +219,11 @@ def test_the_members_that_only_a_sync_client_has(tmp_path: Path) -> None:
     assert at.pop("def other(): return TestClient(FastAPI())") == "CV061"
     assert at == dict.fromkeys(lines, "CV061")
     fixes = [entry.fix or "" for entry in found.entries if "`httpx2.AsyncClient`" in entry.message]
-    assert ["in the place of `client.portal.call(function, ...)`" in fix for fix in fixes].count(True) == len(
-        [line for line in lines if ".portal" in line]
-    )
+    of_portal = [fix for fix in fixes if "in the place of `client.portal.call(function, ...)`" in fix]
+    assert len(of_portal) == len([line for line in lines if ".portal" in line])
+    assert "call a function that is no coroutine function without `await`" in of_portal[0]
+    [of_state] = [fix for fix in fixes if "`client.app.state`" in fix]
+    assert "have the application read it from `request.app.state` in the place of `request.state`" in of_state
 
 
 @pytest.mark.parametrize("member", ["portal.call(later, None)", "wait_startup()", "app_state.clear()", "close()"])

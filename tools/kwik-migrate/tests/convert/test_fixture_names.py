@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from .test_tests_graph import APP, CREATE, IMPORTS, Project, convert_files, of_tests
+from .test_tests_graph import APP, CREATE, IMPORTS, MADE, Project, convert_files, of_tests
 
 CONFTEST = f"""{IMPORTS}
 @pytest.fixture
@@ -13,7 +13,7 @@ def reader(admin_context): return {CREATE}
 def writer(admin_context): return {CREATE}
 @pytest.fixture
 def number(): return 1
-"""
+{MADE}"""
 CONSTANTS = """
 RIGHTS = {"reader": 1, "writer": 2}
 FIXTURES = {1: "reader", 2: "writer"}
@@ -119,6 +119,24 @@ def test_names_that_are_not_in_sight(tmp_path: Path, given: str) -> None:
     assert code == "CV011"
     assert "cannot set up an async one where an event loop runs" in message
     assert "request it by a parameter" in fix
+
+
+@pytest.mark.parametrize("given", ['"name", ["make_book"]', '"name", ["number", "make_book"]'])
+def test_names_of_a_fixture_that_gives_a_function(tmp_path: Path, given: str) -> None:
+    """They are in sight and can be set up: only what calls the function is not known."""
+    code, message, fix = entry_of(tmp_path, TEST.format(given, ASKED)) or ("", "", "")
+    assert code == "CV011"
+    assert "gives a coroutine function, and nothing in sight shows what calls that" in message
+    assert fix == "`await` what a call of the value returns"
+
+
+def test_names_of_an_async_fixture_and_of_one_that_gives_a_function(tmp_path: Path) -> None:
+    """Both are known, so each has its entry in the first run."""
+    test = f"{IMPORTS}{TEST.format('"name", ["reader", "make_book"]', ASKED)}    {CREATE}\n"
+    found = convert_files(tmp_path, APP | {"tests/conftest.py": CONFTEST, "tests/test_m.py": test})
+    at_call = [entry for entry in found.entries if entry.path.name == "test_m.py"]
+    assert sorted(entry.code for entry in at_call) == ["CV011", "CV052"]
+    assert ["set up `reader`: " in entry.message for entry in at_call if entry.code == "CV052"] == [True]
 
 
 def test_what_follows_from_a_name_that_cannot_be_set_up(tmp_path: Path) -> None:

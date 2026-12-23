@@ -94,8 +94,8 @@ OF_LOOP = "leave it out: the client runs in the event loop of the test"
 OF_LIFESPAN = "leave it out: the fixture starts and stops the application"
 INSTEAD = {
     "app_state": (
-        "put what the requests read there on `client.app.state`, which the application has as `request.app.state`, and "
-        "take it away at the end of the test"
+        "put what the requests read there on `client.app.state`, and have the application read it from "
+        "`request.app.state` in the place of `request.state`; take it away at the end of the test"
     ),
     "async_backend": OF_LOOP,
     "backend": OF_LOOP,
@@ -103,7 +103,8 @@ INSTEAD = {
     "lifespan": OF_LIFESPAN,
     "portal": (
         "`await` the coroutine itself, as `await function(...)` in the place of `client.portal.call(function, ...)`, "
-        "in an `async def` test or fixture: the client runs in the event loop of the test"
+        "in an `async def` test or fixture, and call a function that is no coroutine function without `await`: the "
+        "client runs in the event loop of the test"
     ),
     "stream": "enter it with `async with`, and read the response with `await response.aread()` or `aiter_lines()`",
     "wait_shutdown": OF_LIFESPAN,

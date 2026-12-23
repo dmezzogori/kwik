@@ -3322,7 +3322,7 @@ class _Outcome:
             code = sites[node]
             target = next(filter(self._becomes_coroutine, functions), None)
             if target is not None:
-                place, reason, fix = _at(self.facts, code), findings.ASKED_BY_NAME, findings.AWAIT_ASKED
+                place, (reason, fix) = _at(self.facts, code), findings.OF_ASKED[node in self.facts.fixtures.named]
                 self._record(Blocked(place, target, code.caller, "CV011", reason, fix=fix), ("asked", place))
         passed: dict[CallSite, list[ValueReference]] = {}
         reported = {site for site, _ in self.blocked}

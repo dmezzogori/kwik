@@ -135,6 +135,9 @@ ASKED_BY_NAME = (
     "it gets a fixture by a name whose values are not in sight: `getfixturevalue` cannot set up an async one where an "
     "event loop runs, and the fixture may give a coroutine function"
 )
+GIVEN_BY_FIXTURE = (
+    "a fixture that it gets by its name gives a coroutine function, and nothing in sight shows what calls that"
+)
 UNDER_DECORATOR = "a decorator that is not known calls it, and nothing in sight does"
 SESSION_FOR = "it makes a session that `{}` uses, in a function that stays sync"
 OF_ITS_OWN = "it makes a session of its own, in a function that stays sync"
@@ -262,10 +265,13 @@ CALLED_BY = "`{}` calls it without awaiting it"
 WRITE_WITH = "write `with {}:` and `await` the call in it"
 IN_ASYNC_TEST = ", in an `async def` test"
 AWAIT_PASSED_ON = "call it in the test and await that, or await what it gives where it is called from there"
+AWAIT_RESULT = "`await` what a call of the value returns"
 AWAIT_ASKED = (
     "when the fixture is async, request it by a parameter or with `@pytest.mark.usefixtures(...)`; when it gives a "
     "coroutine function, await what a call of the value returns"
 )
+OF_ASKED = {False: (ASKED_BY_NAME, AWAIT_ASKED), True: (GIVEN_BY_FIXTURE, AWAIT_RESULT)}
+"""What is said of a fixture that a test asks for by a name, and what to do; by whether the name is in sight."""
 AWAIT_OF_FIXTURE = (
     "await the call, and make each function that it may get from a fixture or a `Depends(...)` a coroutine function"
 )

@@ -794,6 +794,7 @@ class _Builder:
         self._unproven: dict[libcst.Call, tuple[str, ...]] = {}
         self._alike: dict[str, set[str]] = {}
         self._coroutines: set[str] = set()
+        self._named: set[libcst.Call] = set()
         self._of_markers: list[tuple[libcst.Call, list[tuple[libcst.BaseExpression, Scope]]]] = []
         """The calls of ``marker.dependency`` of which nothing says so far what the marker is, each with the marker."""
 
@@ -832,6 +833,7 @@ class _Builder:
             overriding=frozenset(one.function.name for one in self._replacing if one.function is not None),
             coroutines=frozenset(one for one in self._coroutines if not self._symbols.functions[one].is_async),
             corrected=frozenset(one for one in self._coroutines if self._symbols.functions[one].is_async),
+            named=frozenset(self._named),
             tables=frozenset(self._tables()),
             fixtures=self._nodes(),
             replacing_kwik=tuple({(one.name, one.function or one.place): one for one in self._replacing}.values()),
@@ -1104,6 +1106,7 @@ class _Builder:
                     if self._has_kwik:
                         given += [name for name, spec in self._manifest.fixtures.items() if spec.use == "await_call"]
                 else:
+                    self._named.add(call)
                     fixtures = [one for name in named for one in self._reader.filling(raw, name) if one is not None]
                     given = [name for one in fixtures for name in self._given_through(one)]
                 found[call] = tuple(dict.fromkeys(given))

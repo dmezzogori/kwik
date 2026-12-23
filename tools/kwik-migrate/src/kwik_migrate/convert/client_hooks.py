@@ -5,7 +5,8 @@ The client is an async one in 2.0 and awaits what each hook gives, so a plain fu
 statement puts there is read where ``event_hooks`` is named, or a variable with nothing but that, and so is the argument
 ``event_hooks=`` of a ``KwikClient``. A hook that nothing is known of is one to look at.
 
-Not seen are the hooks that a loop over ``event_hooks`` puts there, and those of a container that a function gives.
+``setattr`` and the methods of ``monkeypatch`` put them there too. Not seen are the hooks that a loop over
+``event_hooks`` puts there, and those of a container that a function gives.
 """
 
 from __future__ import annotations
@@ -41,6 +42,9 @@ ASYNC_METHODS = frozenset({"aclose", "aread"})
 """The methods of a request and a response that give a coroutine."""
 READS_BODY = m.Call(func=m.Attribute(attr=m.Name("read")), args=[])
 
+SETATTR = m.Name("setattr") | m.Attribute(attr=m.Name("setattr"))
+SETITEM = m.Attribute(attr=m.Name("setitem"))
+
 Gives = Literal["plain", "unknown", "awaitable"]
 """What a call gives; the first of these counts when it may give several."""
 
@@ -73,6 +77,25 @@ class ClientHooks:
             given = argument(call.node, None, EVENT_HOOKS)
             if given is not None and clients.is_client(call.node, call.scope):
                 yield from self._of_hooks(call.node, call.scope, [given])
+            given = argument(call.node, 2, "value")
+            if given is not None and self._sets_hooks(call.node, call.scope):
+                yield from self._of_hooks(call.node, call.scope, [given])
+
+    def _sets_hooks(self, call: libcst.Call, scope: Scope) -> bool:
+        """Tell whether ``setattr`` or ``setitem`` gives a client its hooks, or some of them."""
+        holder = argument(call, 0)
+        if holder is not None and m.matches(call.func, SETATTR) and m.matches(call.args[1].value, m.SimpleString()):
+            name = cast("libcst.SimpleString", call.args[1].value).evaluated_value
+            return name == EVENT_HOOKS and self._graph.clients.is_client(holder, scope)
+        return holder is not None and m.matches(call.func, SETITEM) and self._has_hooks(holder, scope)
+
+    def _has_hooks(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether an expression is what kwik's client has as hooks, or some of them, also in a variable."""
+        behind = value_behind(node, scope, self._symbols)
+        if isinstance(behind, libcst.Subscript):
+            behind = value_behind(behind.value, scope, self._symbols)
+        is_one = isinstance(behind, libcst.Attribute) and behind.attr.value == EVENT_HOOKS
+        return is_one and self._graph.clients.is_client(behind.value, scope)
 
     def _put_into(
         self, node: libcst.BaseExpression, site: Site[libcst.Attribute], *, is_variable: bool = False
@@ -122,8 +145,8 @@ class ClientHooks:
         self, node: libcst.BaseExpression, scope: Scope, seen: set[libcst.BaseExpression]
     ) -> Iterator[tuple[libcst.BaseExpression, Scope]]:
         """Yield the hooks in what is put there: a hook, or a container of them, also in a variable."""
-        if node in seen:
-            return
+        if node in seen or self._has_hooks(node, scope):
+            return  # what is there already
         seen.add(node)
         parts: list[tuple[libcst.BaseExpression, Scope]] = []
         match node:
@@ -142,8 +165,8 @@ class ClientHooks:
                     return
                 added = [] if binder is None else binder.added.get(name, [])
                 parts = [*values, *((one.source, one.scope) for one in added)]
-            case libcst.Subscript() | libcst.BaseString() | libcst.BaseNumber():
-                return  # what is there already, or where it goes
+            case libcst.BaseString() | libcst.BaseNumber():
+                return  # where it goes
             case _:
                 yield node, scope
         for part, at in parts:

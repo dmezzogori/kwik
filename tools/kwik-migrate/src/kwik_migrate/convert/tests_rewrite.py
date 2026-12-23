@@ -325,8 +325,9 @@ class CallsInTests(Hook):
             elif not isinstance(func, libcst.Attribute):
                 continue
             elif func.attr.value == GET_FIXTURE:
-                # What the fixture gives may have a finding there: it is not known which function that is.
-                if self.context.at(site.node) not in reported and (missing := self._missing(site)):
+                # What the fixture gives may have a finding there: one that says both when the name is not in sight.
+                is_said = self.context.at(site.node) in reported and site.node not in self._graph.named
+                if not is_said and (missing := self._missing(site)):
                     yield Finding("CV052", site.node, IN_LOOP.format(listed(missing)), REQUEST_IT)
             elif func.attr.value == APPLY and (task := _task_called(site, analysis, APPLY)) in bodies:
                 yield from self._of_task(site, RUNS_TASK.format(task), bodies[task])

@@ -136,6 +136,8 @@ class FixtureCalls:
     """The functions of the tests that take the place of an async callable of kwik, for some callers or for all."""
     corrected: frozenset[str] = frozenset()
     """Others that do, and that are ``async def`` already."""
+    named: frozenset[libcst.Call] = frozenset()
+    """Those in ``unnamed`` whose names are in sight, as in a mark: ``getfixturevalue`` can set these fixtures up."""
     tables: frozenset[libcst.Call] = frozenset()
     """The calls in tests that create or drop tables, each a statement, which ``run_sync`` can run."""
     left: Mapping[str, Arrival] = field(default_factory=dict)
