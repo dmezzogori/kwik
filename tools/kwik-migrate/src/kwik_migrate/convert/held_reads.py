@@ -111,6 +111,11 @@ class HeldReads:
         return any(start <= at <= end for at in requests)
 
     @cached_property
+    def _sites(self) -> dict[libcst.Call, Site[libcst.Call]]:
+        """The calls in the tests."""
+        return {site.node: site for code in self._graph.clients.code.values() for site in code.calls}
+
+    @cached_property
     def _unloaded(self) -> set[str]:
         """The names of the relationships and deferred columns, which a request does not load."""
         deferred = (*self._models.deferred, *names.KWIK_DEFERRED, *names.KWIK_PROPERTIES)
@@ -345,9 +350,13 @@ class HeldReads:
         crud = symbols.type_of(func.value, scope) if isinstance(func, libcst.Attribute) else None
         if crud is not None and self._models.is_crud(crud):
             return self._models.model_of(crud) if func.attr.value in WITH_MODEL else None
-        match self._graph.things(call, scope):  # what a factory of the project makes
+        match self._graph.things(call, scope):  # what a factory of the project makes, itself or with a CRUD class
             case [Thing(kind="instance", name=cls)] if self._models.is_mapped(cls):
                 return cls
+            case [Thing(kind="made")]:
+                made = self._graph.clients.made_behind(call, scope) - {call}
+                found = {self._model_of(one, self._sites[one].scope) for one in made if one in self._sites}
+                return found.pop() if len(found) == len(made) == 1 else None
         return None
 
     def _is_unloaded(self, model: str, attribute: str) -> bool:

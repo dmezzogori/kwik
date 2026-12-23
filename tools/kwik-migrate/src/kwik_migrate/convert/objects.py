@@ -15,7 +15,7 @@ relationships of kwik that raise unless they are loaded.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from functools import reduce
+from functools import partial, reduce
 from itertools import accumulate
 from typing import TYPE_CHECKING, Literal
 
@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from kwik_migrate.convert.held_reads import Held, HeldReads
-    from kwik_migrate.convert.loaded import Cause, Note, Value, Values
+    from kwik_migrate.convert.loaded import Cause, Key, Note, Value, Values
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.session_calls import SessionCalls
     from kwik_migrate.convert.symbols import FunctionInfo
@@ -335,8 +335,10 @@ class _Walker(CallReader):
         is_part = not whole or any(findall(value, PART | EMPTY) for name in listed for value in self._assigned(name))
         for key in {one.key for one in last}:
             names = frozenset.intersection(*(one.held for one in last if one.key == key))
+            is_fresh = all(one.expired is None for one in last if one.key == key)
             for other, values in self._state.values.items():
                 after = load(values, {key}, names)
+                after = change(after, partial(_without_expiration, key)) if is_fresh else after
                 self._state.values[other] = united(values | after) if is_part and other not in whole else after
 
     def _assigned(self, name: str) -> list[libcst.BaseExpression]:
@@ -717,7 +719,8 @@ class _Walker(CallReader):
         is_property = any(len(self._models.reads(one.cls, attribute)) > 1 for one in objects)
         if is_property or attribute in UNMAPPED or attribute.startswith("__"):
             return None
-        cause = next((one.expired for one in objects if one.expired), None) if track is None else track.cause(attribute)
+        left = (one.expired for one in objects if one.expired and attribute not in one.held)
+        cause = next(left, None) if track is None else track.cause(attribute)
         if cause is None:
             return None
         classes = {one.cls for one in objects} or self._classes_under(name)
@@ -770,6 +773,11 @@ class _Walker(CallReader):
         if lazy is None and one.stage == "made" and self._models.target(one.cls, attribute) is not None:
             return WITH_QUERY
         return lazy
+
+
+def _without_expiration(key: Key, one: Entity) -> Entity:
+    """Return an object that is loaded again as a whole, when it has a key, and any other as it is."""
+    return replace(one, expired=None) if one.key == key else one
 
 
 def _objects_of(held: Held, one: Entity) -> Values:

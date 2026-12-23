@@ -2319,6 +2319,9 @@ IN_TESTS = (
     "@pytest.fixture\ndef stock(session, book):\n    shelf = Shelf(name='a')\n    session.add(shelf)\n"
     "    session.flush()\n    yield shelf, book\n"
     "@pytest.fixture\ndef shelf(stock):\n    return stock[0]\n"
+    "@pytest.fixture\ndef create(admin_context):\n    def _create(title):\n"
+    "        return books.create(obj_in=title, context=admin_context)\n    return _create\n"
+    "@pytest.fixture\ndef created(create):\n    return create('a')\n"
 )
 """Fixtures of a project that give objects whose class no annotation names."""
 
@@ -2333,6 +2336,9 @@ IN_TESTS = (
         "session.expire_all()\nassert stock[1].title and shelf.name  # CV037 CV037",
         "found = [book_factory(one) for one in 'ab']\nsession.expire_all()\nassert [x.title for x in found]  # CV037",
         "if made():\n    session.expire_all()\nassert book.title  # CV037",
+        "book = create('a')\nsession.expire_all()\nassert book.title and created.title  # CV037 CV037",
+        "found = [create(one) for one in 'ab']\nsession.expire_all()\nassert [x.title for x in found]  # CV037",
+        "session.expire_all()\nassert created.text()",
         "session.expire(book)\nassert book.title  # CV037",
         "session.expire(book, ['title'])\nassert book.id and book.title  # CV037",
         "session.expire_all()\nother = book_factory()\nassert other.title and book.title  # CV037",
@@ -2343,6 +2349,11 @@ IN_TESTS = (
         # Loaded again, by a statement, a CRUD class, the application or a request; a relationship is not.
         "session.expire_all()\nsession.refresh(book)\nassert book.title",
         "session.expire_all()\nassert session.get(Book, 1).title == book.title\nassert book.shelf  # CV037",
+        *(
+            "found = [book_factory(one) for one in 'ab']\nsession.expire_all()\nfor one in found:\n"
+            f"    session.refresh({what})\nassert [x.title for x in found]\nassert found[0].size  # CV037"[:end]
+            for what, end in (("one, ['title']", None), ("one", -len("\nassert found[0].size  # CV037")))
+        ),
         "session.expire_all()\nsession.scalars(select(Book)).all()\nassert book.title",
         "session.expire_all()\nbooks.get(entity_id=1, context=admin_context)\nassert book.title",
         "session.expire_all()\nassert service.find(session, 1).title == book.title",
@@ -2358,7 +2369,7 @@ IN_TESTS = (
 )
 def test_an_object_of_a_fixture_that_is_expired(tmp_path: Path, body: str) -> None:
     """A test holds it by a name whose class only the fixtures show, and an async session does not load it on access."""
-    requests = "session, client, admin_context, book_factory, book, stock, shelf"
+    requests = "session, client, admin_context, book_factory, book, stock, shelf, create, created"
     used = [name for name in requests.split(", ") if re.search(rf"\b{name}\b", body)]
     tests = f"{IN_TESTS}def test_one({', '.join(used)}):\n{indent(body, '    ')}\n"
     service = (

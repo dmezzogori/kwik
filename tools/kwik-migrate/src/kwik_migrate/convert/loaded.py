@@ -409,7 +409,9 @@ class Track:
 def started(values: Values) -> Track | None:
     """Return the track of a name that gets some values, None when there is no object among them."""
     tracks = [
-        Track(written=one.held, computed=one.computed) if one.stage == "new" else Track(expired=one.expired)
+        Track(written=one.held, computed=one.computed)
+        if one.stage == "new"
+        else Track(expired=one.expired, kept=one.held if one.expired else NAMES)
         for one in entities(values)
     ]
     return reduce(Track.__or__, tracks) if tracks else None
