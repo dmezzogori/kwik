@@ -318,6 +318,21 @@ async def test_refresh_child_refused_when_parent_revoked_without_cascade(
     assert (await _record(store, _sid(child, settings))).revoked_at == later
 
 
+async def test_refresh_warns_about_an_impersonation_that_it_cannot_check(
+    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime, loguru_messages: list[str]
+) -> None:
+    """Without a context nobody asks the database about the impersonator, and the log says so; others need none."""
+    own = await open_session(user_id=ADMIN_ID, settings=settings, store=store, now=now)
+    await refresh_session(refresh_token=own.refresh_token, settings=settings, store=store, now=now)
+    assert loguru_messages == []
+    _, child = await _impersonation(settings, store, now)
+
+    await refresh_session(refresh_token=child.refresh_token, settings=settings, store=store, now=now)
+
+    assert len(loguru_messages) == 1
+    assert f"user {ADMIN_ID} may still impersonate user {USER_ID} is not checked" in loguru_messages[0]
+
+
 async def test_refresh_child_refused_when_parent_expired(
     settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime
 ) -> None:

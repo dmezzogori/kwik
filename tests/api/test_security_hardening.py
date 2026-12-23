@@ -21,11 +21,15 @@ from kwik.settings import BaseKwikSettings
 from kwik.testing.client import KwikClient
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from kwik.auth import InMemoryAuthSessionStore
     from kwik.models import User
 
 API = "/api/v1"
 LOGIN_URL = f"{API}/login/access-token"
 TEST_TOKEN_URL = f"{API}/login/test-token"
+REFRESH_URL = f"{API}/login/refresh"
 IMPERSONATE_URL = f"{API}/login/impersonate"
 STOP_IMPERSONATING_URL = f"{API}/login/stop_impersonating"
 RESET_PASSWORD_URL = f"{API}/login/reset-password"
@@ -220,6 +224,96 @@ class TestImpersonationTokenLifetime:
         assert decode_token(token=impersonation, settings=settings).exp == original_expiry
         assert decode_token(token=stopped, settings=settings).exp == original_expiry
         assert await _is_accepted(legacy_client, stopped)
+
+
+class TestImpersonationEnds:
+    """An impersonation lasts as long as the rights that allowed it."""
+
+    @pytest.fixture
+    async def impersonation(
+        self, client: KwikClient, settings: BaseKwikSettings, regular_user: User
+    ) -> tuple[dict[str, str], str, dict]:
+        """Return the administrator's headers, the path of the impersonator in their role, and the impersonation."""
+        admin_token = await _admin_login(client, settings)
+        user_id, role_id, token = await _limited_user(client, admin_token, Permissions.impersonification)
+        started = await client.post(IMPERSONATE_URL, params={"user_id": regular_user.id}, headers=_bearer(token))
+        assert started.status_code == HTTPStatus.OK
+        return _bearer(admin_token), f"{API}/roles/{role_id}/users/{user_id}", started.json()
+
+    async def test_losing_the_permission_ends_it(
+        self,
+        client: KwikClient,
+        settings: BaseKwikSettings,
+        auth_store: InMemoryAuthSessionStore,
+        impersonation: tuple[dict[str, str], str, dict],
+    ) -> None:
+        """The next request is refused, and the refresh revokes the session of the impersonation."""
+        admin, membership, pair = impersonation
+        assert await _is_accepted(client, pair["access_token"])
+
+        removed = await client.delete(membership, headers=admin)
+
+        assert removed.status_code == HTTPStatus.OK
+        assert not await _is_accepted(client, pair["access_token"])
+        refreshed = await client.post(REFRESH_URL, json={"refresh_token": pair["refresh_token"]})
+        assert refreshed.status_code == HTTPStatus.UNAUTHORIZED
+        assert refreshed.headers["WWW-Authenticate"] == 'Bearer error="invalid_token"'
+        record = await auth_store.get(decode_token(token=pair["access_token"], settings=settings).sid)
+        assert record is not None
+        assert record.revoked_at is not None
+
+    async def test_impersonator_without_the_permission_may_stop(
+        self, client: KwikClient, impersonation: tuple[dict[str, str], str, dict]
+    ) -> None:
+        """Whoever lost the permission still gets back to their own account."""
+        admin, membership, pair = impersonation
+        await client.delete(membership, headers=admin)
+
+        stopped = await client.post(STOP_IMPERSONATING_URL, headers=_bearer(pair["access_token"]))
+
+        assert stopped.status_code == HTTPStatus.OK
+        back = await client.post(TEST_TOKEN_URL, headers=_bearer(stopped.json()["access_token"]))
+        assert back.json()["email"] == LIMITED_EMAIL
+
+    @pytest.mark.parametrize(("guard", "expected"), [(True, HTTPStatus.UNAUTHORIZED), (False, HTTPStatus.OK)])
+    async def test_refresh_checks_the_permissions_of_the_target_again(  # noqa: PLR0913
+        self,
+        client: KwikClient,
+        settings: BaseKwikSettings,
+        regular_user: User,
+        impersonation: tuple[dict[str, str], str, dict],
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        guard: bool,
+        expected: HTTPStatus,
+    ) -> None:
+        """A target who gained more than the impersonator holds is out of reach from the next refresh on."""
+        admin, _, pair = impersonation
+        found = await client.get(f"{API}/roles/", headers=admin, params={"filter_key": "name", "value": "admin"})
+        admin_role_id = found.json()["data"][0]["id"]
+        promoted = await client.post(
+            f"{API}/roles/{admin_role_id}/users", headers=admin, json={"user_id": regular_user.id}
+        )
+        assert promoted.status_code == HTTPStatus.OK
+        monkeypatch.setattr(settings, "PRIVILEGE_ESCALATION_GUARD", guard)
+
+        refreshed = await client.post(REFRESH_URL, json={"refresh_token": pair["refresh_token"]})
+
+        assert refreshed.status_code == expected
+
+    async def test_refresh_of_an_own_session_reads_no_account(
+        self, client: KwikClient, settings: BaseKwikSettings, count_statements: Callable[[], int]
+    ) -> None:
+        """Only the refresh of an impersonation asks the database who may do what."""
+        login = await client.post(
+            LOGIN_URL, data={"username": settings.FIRST_SUPERUSER, "password": settings.FIRST_SUPERUSER_PASSWORD}
+        )
+        before = count_statements()
+
+        refreshed = await client.post(REFRESH_URL, json={"refresh_token": login.json()["refresh_token"]})
+
+        assert refreshed.status_code == HTTPStatus.OK
+        assert count_statements() == before
 
 
 class TestPrivilegeEscalationGuard:

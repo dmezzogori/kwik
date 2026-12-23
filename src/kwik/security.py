@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 import jwt
 
+from kwik._access import may_impersonate
 from kwik._security_core import (
     ALGORITHM,
     SECONDS_PER_MINUTE,
@@ -94,31 +95,30 @@ async def verify_password_reset_token(token: str, settings: BaseKwikSettings, co
 
 async def _assert_acting_account_active(*, user: User, payload: schemas.TokenPayload, session: AsyncSession) -> None:
     """
-    Refuse a bearer token whose acting account is inactive or has changed its password.
+    Refuse a bearer token whose acting account is inactive, has changed its password or may not impersonate any more.
 
-    Under impersonation the acting account is the impersonator, which must exist and be
-    active; the impersonated ``user`` may be inactive, so an administrator can inspect a
-    deactivated account. Otherwise ``user`` must be active. The bearer dependencies in
-    :mod:`kwik.dependencies.users` share this rule.
+    Under impersonation the acting account is the impersonator, which must exist, be active and
+    still hold the permission to impersonate; the impersonated ``user`` may be inactive, so an
+    administrator can inspect a deactivated account. Otherwise ``user`` must be active. The bearer
+    dependencies in :mod:`kwik.dependencies.users` share this rule.
 
     A token that carries a ``pwd`` claim (every token kwik's endpoints issue without an auth
     session) is also refused once the acting account's password no longer matches it.
 
     Raises:
-        InvalidBearerTokenError: If the acting account is missing or inactive, or its password
-            changed after the token was issued.
+        InvalidBearerTokenError: If the acting account is missing or inactive, its password
+            changed after the token was issued, or it impersonates without the permission.
 
     """
-    if payload.kwik_impersonate:
-        acting = await crud_users.get(
-            entity_id=int(payload.kwik_impersonate), context=Context(session=session, user=None)
-        )
-    else:
-        acting = user
+    context = Context(session=session, user=None)
+    impersonating = bool(payload.kwik_impersonate)
+    acting = await crud_users.get(entity_id=int(payload.kwik_impersonate), context=context) if impersonating else user
     if acting is None or not acting.is_active:
         raise InvalidBearerTokenError(detail="Inactive user")
     if payload.pwd is not None and payload.pwd != password_fingerprint(acting.hashed_password):
         raise InvalidBearerTokenError
+    if impersonating and not await may_impersonate(acting, context):
+        raise InvalidBearerTokenError(detail="Impersonation no longer allowed")
 
 
 async def authenticate_from_token(
@@ -148,7 +148,8 @@ async def authenticate_from_token(
     Raises:
         TokenValidationError: If the token is invalid or expired.
         InvalidBearerTokenError: If ``store`` is given and the token's session is not active,
-            or if the acting account (the impersonator under impersonation) is missing or inactive.
+            or if the acting account (the impersonator under impersonation) is missing or inactive,
+            changed its password since, or impersonates without the permission.
         AccessDeniedError: If the user does not exist.
 
     """

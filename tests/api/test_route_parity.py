@@ -48,8 +48,10 @@ if TYPE_CHECKING:
 ROUTES_1_18 = json.loads((Path(__file__).parent / "data" / "routes_1_18.json").read_text("utf-8"))
 ROUTE_COUNT = 44
 # The dependencies that a route has besides those of 1.18. The permissions and roles of a user were attributes of the
-# user; now they are read through the CRUD context. The settings say whether the privilege escalation guard is on.
+# user; now they are read through the CRUD context, and so is what allowed an impersonation when it is refreshed. The
+# settings say whether the privilege escalation guard is on.
 ADDED_DEPENDENCIES = {
+    ("POST", "/login/refresh"): ["_get_no_user_context"],
     ("GET", "/users/me/permissions"): ["_get_user_context"],
     ("GET", "/users/me/roles"): ["_get_user_context"],
     ("PUT", "/permissions/{permission_id}"): ["_get_settings"],

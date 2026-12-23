@@ -407,6 +407,31 @@ async def test_authenticated_router_reads_the_account_once(
     assert count_statements() - before == ACCOUNT_STATEMENTS
 
 
+async def test_impersonation_needs_the_permission_on_every_request(
+    legacy_client: KwikClient, settings: BaseKwikSettings, admin_user: User, regular_user: User
+) -> None:
+    """The token of an impersonator who holds the permission is accepted; without the permission it is refused."""
+    url = f"{settings.API_V1_STR}{ME_PATH}"
+    allowed = create_token(user_id=regular_user.id, impersonator_user_id=admin_user.id, settings=settings)
+    refused = create_token(user_id=admin_user.id, impersonator_user_id=regular_user.id, settings=settings)
+
+    assert (await legacy_client.get(url, headers=_bearer(allowed.access_token))).status_code == HTTPStatus.OK
+    response = await legacy_client.get(url, headers=_bearer(refused.access_token))
+
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
+    assert response.headers["WWW-Authenticate"] == INVALID_TOKEN_CHALLENGE
+
+
+async def test_authenticate_from_token_refuses_an_impersonator_without_the_permission(
+    settings: BaseKwikSettings, session: KwikAsyncSession, admin_user: User, regular_user: User
+) -> None:
+    """authenticate_from_token applies the rule of the bearer dependencies."""
+    token = create_token(user_id=admin_user.id, impersonator_user_id=regular_user.id, settings=settings)
+
+    with pytest.raises(InvalidBearerTokenError):
+        await authenticate_from_token(token=token.access_token, settings=settings, session=session)
+
+
 async def test_impersonating_an_inactive_user_works(
     legacy_client: KwikClient,
     settings: BaseKwikSettings,

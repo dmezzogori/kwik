@@ -13,6 +13,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+from kwik._access import impersonation_may_go_on
 from kwik._security_core import decode_token
 
 # The record helpers live in a module of their own; they stay importable from here.
@@ -28,6 +29,7 @@ from kwik.exceptions.auth import InvalidBearerTokenError, SessionRevokedError
 from kwik.exceptions.base import TokenValidationError
 
 if TYPE_CHECKING:
+    from kwik.crud import MaybeUserCtx
     from kwik.schemas import Token, TokenPayload
     from kwik.settings import BaseKwikSettings
 
@@ -78,12 +80,44 @@ async def open_session(  # noqa: PLR0913
     return _pair(record, settings)
 
 
+async def _impersonation_ended(
+    record: AuthSession,
+    *,
+    settings: BaseKwikSettings,
+    store: AuthSessionStore,
+    context: MaybeUserCtx | None,
+    now: datetime,
+) -> bool:
+    """
+    Return whether ``record`` is an impersonation session that may not go on.
+
+    It cannot outlive the impersonator's own session, nor the rights that allowed it, which take a ``context`` to check.
+    """
+    if record.parent_session_id is not None:
+        parent = await store.get(record.parent_session_id)
+        if parent is None or not parent.is_active(now=now):
+            return True
+    if record.impersonator_user_id is None:
+        return False
+    if context is None:
+        logger.warning(
+            "refresh_session got no context: whether user {} may still impersonate user {} is not checked",
+            record.impersonator_user_id,
+            record.user_id,
+        )
+        return False
+    return not await impersonation_may_go_on(
+        impersonator_user_id=record.impersonator_user_id, user_id=record.user_id, settings=settings, context=context
+    )
+
+
 async def refresh_session(
     *,
     refresh_token: str,
     settings: BaseKwikSettings,
     store: AuthSessionStore,
     now: datetime | None = None,
+    context: MaybeUserCtx | None = None,
 ) -> Token:
     """
     Exchange a refresh token for a new access and refresh token pair.
@@ -92,11 +126,16 @@ async def refresh_session(
     ``REFRESH_REUSE_GRACE_SECONDS`` of the rotation, returns the same successor. Any other
     token for the session is reuse and revokes the session and its impersonation children.
 
+    ``context`` is the CRUD context (``NoUserContext`` in an endpoint) with which an impersonation
+    session is checked again: the impersonator still holds the permission to impersonate and, with
+    the privilege escalation guard on, no permission of the target is one that they lack. Without
+    it the session is refreshed unchecked, with a warning in the log. No other session uses it.
+
     Raises:
         SessionRevokedError: After revoking the session, if the token was reused, or if it is an
-            impersonation session whose parent session is unknown, revoked or expired. Under a
-            ``Kwik`` app the request's database session is committed before it propagates, so a
-            revocation the store wrote through that session is kept.
+            impersonation session that may not go on or whose parent session is unknown, revoked
+            or expired. Under a ``Kwik`` app the request's database session is committed before it
+            propagates, so a revocation the store wrote through that session is kept.
         InvalidBearerTokenError: If the token is invalid, expired or not a refresh token, or if
             the session is unknown, revoked or expired; nothing is revoked.
 
@@ -109,13 +148,10 @@ async def refresh_session(
     record = await store.get(payload.sid) if payload.sid else None
     if record is None or not record.is_active(now=now):
         raise InvalidBearerTokenError
-    if record.parent_session_id is not None:
-        # An impersonation session cannot outlive the impersonator's session; a dead parent
-        # does not come back, so the child is revoked for good.
-        parent = await store.get(record.parent_session_id)
-        if parent is None or not parent.is_active(now=now):
-            await store.revoke(record.id, at=now)
-            raise SessionRevokedError
+    if await _impersonation_ended(record, settings=settings, store=store, context=context, now=now):
+        # An impersonation that ended does not go on when its conditions hold again: the session is revoked for good.
+        await store.revoke(record.id, at=now)
+        raise SessionRevokedError
     if payload.jti == record.refresh_token_id:
         # Current generation: rotate through the store's compare-and-set.
         rotated = await store.rotate(

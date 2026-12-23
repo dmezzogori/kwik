@@ -63,19 +63,21 @@ async def login_access_token(
 
 
 @login_router.post("/refresh", response_model=Token)
-async def refresh(body: RefreshRequest, settings: Settings, store: AuthSessions) -> Token:
+async def refresh(body: RefreshRequest, settings: Settings, store: AuthSessions, context: NoUserContext) -> Token:
     """
     Exchange a refresh token for a new access and refresh token pair (public route).
 
     Raises:
         AuthSessionsNotConfiguredError: If the application configured no auth session store.
         InvalidBearerTokenError: If the refresh token is invalid or expired.
-        SessionRevokedError: If the token was reused, or its impersonation parent is dead; the session is revoked.
+        SessionRevokedError: If the token was reused, or its session is an impersonation that may not go on, because
+            the parent session is dead, the impersonator may not impersonate any more, or the user has gained a
+            permission that the impersonator lacks; the session is revoked.
 
     """
     if store is None:
         raise AuthSessionsNotConfiguredError
-    return await refresh_session(refresh_token=body.refresh_token, settings=settings, store=store)
+    return await refresh_session(refresh_token=body.refresh_token, settings=settings, store=store, context=context)
 
 
 @login_router.post("/logout")
@@ -167,7 +169,8 @@ async def stop_impersonating(
     With an auth session store, this revokes the impersonation session and opens a fresh session
     for the impersonator; the impersonator's own session, which may be in use elsewhere, is left
     alone. Otherwise it returns a plain access token for the impersonator, which expires when
-    the impersonation token would have: impersonating and stopping does not renew a token.
+    the impersonation token would have: impersonating and stopping does not renew a token. An
+    impersonator who no longer holds the permission to impersonate can stop all the same.
 
     Raises:
         TokenValidationError: If the token is not an impersonation token.
@@ -181,7 +184,9 @@ async def stop_impersonating(
     impersonator = await crud_users.get(entity_id=impersonator_user_id, context=context)
     if impersonator is None:
         raise InvalidBearerTokenError
-    await _assert_acting_account_active(user=impersonator, payload=token, session=context.session)
+    # Whoever lost the permission to impersonate may still go back, so the impersonator is checked as their own user.
+    own = token.model_copy(update={"kwik_impersonate": ""})
+    await _assert_acting_account_active(user=impersonator, payload=own, session=context.session)
     if store is None:
         return create_token(
             user_id=impersonator.id,

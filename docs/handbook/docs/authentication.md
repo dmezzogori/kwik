@@ -116,15 +116,18 @@ Content-Type: application/json
 from fastapi import APIRouter, Request, Response
 from kwik.api import build_api_router
 from kwik.auth import refresh_session
-from kwik.dependencies import AuthSessions, Settings
+from kwik.dependencies import AuthSessions, NoUserContext, Settings
 from kwik.schemas import Token
 
 api_router = APIRouter()
 
 
 @api_router.post("/login/refresh", response_model=Token)
-async def refresh_from_cookie(request: Request, response: Response, settings: Settings, store: AuthSessions) -> Token:
-    pair = await refresh_session(refresh_token=request.cookies.get("refresh_token", ""), settings=settings, store=store)
+async def refresh_from_cookie(
+    request: Request, response: Response, settings: Settings, store: AuthSessions, context: NoUserContext
+) -> Token:
+    token = request.cookies.get("refresh_token", "")
+    pair = await refresh_session(refresh_token=token, settings=settings, store=store, context=context)
     response.set_cookie("refresh_token", pair.refresh_token, httponly=True, secure=True, samesite="strict")
     return pair.model_copy(update={"refresh_token": None})
 
@@ -132,7 +135,7 @@ async def refresh_from_cookie(request: Request, response: Response, settings: Se
 api_router.include_router(build_api_router(exclude=[("POST", "/login/refresh")]))
 ```
 
-The login sets the cookie for the first time, so it is re-declared in the same way.
+`context` is for the sessions of an [impersonation](#impersonation), which are checked again at the refresh. The login sets the cookie for the first time, so it is re-declared in the same way.
 
 `POST /login/logout` revokes the current session, so its access and refresh tokens stop working.
 
@@ -325,6 +328,8 @@ Wire the store in with the `make_store` factory shown above. `self.db.bind` is t
 - Impersonating a user who holds permissions the caller lacks is refused with `403` (see below).
 - Without a store, the impersonation token and the token `stop_impersonating` returns expire when the caller's original token does, so the pair cannot be used to renew a token.
 - `POST /login/stop_impersonating` revokes the child session and opens a fresh session for the impersonator. The impersonator's own session, possibly in use in another tab, is left alone. It answers `401` if the child or the parent is no longer active.
+- An impersonation ends when the impersonator no longer holds the impersonation permission: each request with such a token is refused with `401`, with or without a store, and a refresh revokes the child session. `POST /login/stop_impersonating` still works and gives the impersonator their own token.
+- That the target holds no permission the impersonator lacks is checked again at `POST /login/refresh`, and not on each request: a target who gains one stays within reach until the access token expires. Without a store there is no refresh, so it holds until the impersonation token ends.
 - Revoking the parent revokes the children, so the store's `revoke` must cascade.
 - `refresh_session` refuses a child whose parent session is missing or inactive, and revokes the child. The per-request check does not look at the parent; it relies on the cascade.
 

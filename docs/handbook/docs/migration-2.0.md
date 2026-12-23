@@ -682,6 +682,9 @@ request, as by `kwik.auth.store_for(app, session)`. `get` is called once per req
 permission check called it twice. In tests, `IdentityAwareTestClient(client)` finds a store that the function builds, so
 its argument `auth_session_store=` can go.
 
+A route of your own that calls `refresh_session` passes `context=` as well, a `NoUserContext`. With it kwik checks at
+the refresh of an impersonation that it may go on; without it, a warning in the log says that nobody checked.
+
 `get` has to read the row again when the session holds it already:
 `await self.db.get(AuthSessionRow, session_id, populate_existing=True)`. The store in the handbook of 1.18 does not.
 When two refreshes of one session come at the same time and something else in the slower request holds the row, such a
@@ -1221,7 +1224,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.api.endpoints.login.login_access_token` | function | coroutine |  |
 | `kwik.api.endpoints.login.login_router` | instance | unchanged | Instance of `fastapi.routing.APIRouter`. Also importable as `kwik.api.endpoints.login_router`. |
 | `kwik.api.endpoints.login.logout` | function | coroutine |  |
-| `kwik.api.endpoints.login.refresh` | function | coroutine |  |
+| `kwik.api.endpoints.login.refresh` | function | coroutine | New parameters, passed by keyword: `context`. |
 | `kwik.api.endpoints.login.reset_password` | function | coroutine |  |
 | `kwik.api.endpoints.login.stop_impersonating` | function | coroutine |  |
 | `kwik.api.endpoints.login.test_token` | function | coroutine |  |
@@ -1276,7 +1279,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.auth.memory.InMemoryAuthSessionStore.rotate` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.rotate`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.update` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.update`. |
 | `kwik.auth.service.open_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.open_session`. |
-| `kwik.auth.service.refresh_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.refresh_session`. |
+| `kwik.auth.service.refresh_session` | function | coroutine | Awaited; the store is an async store. New parameters, passed by keyword: `context`. Also importable as `kwik.auth.refresh_session`. |
 | `kwik.auth.service.require_active_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.require_active_session`. |
 | `kwik.auth.service.revoke_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_session`. |
 | `kwik.auth.service.revoke_user_sessions` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_user_sessions`. |
