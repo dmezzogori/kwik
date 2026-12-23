@@ -225,10 +225,10 @@ class _Rules:
         Yield ``CV036`` for each read of ``app.state.SessionLocal``, also where it is called.
 
         One whose session ``async with`` enters, also through ``begin()``, is as 2.0 has it already, or is once the
-        project is converted. One whose call has a finding, or gives the session of a ``query``, has the entry of that.
-        One that has a listener, whose ``begin()`` nothing enters, or that a listener of a commit reads, has that of the
-        special rewrites, and one that gives the session of a function that stays sync has that of the function. The
-        application is an object known to be a FastAPI one, or a name or attribute ``app``.
+        project is converted. One whose call has a finding, or a method that is called on what it gives, as ``query``,
+        has the entry of that. One that has a listener, whose ``begin()`` nothing enters, or that a listener of a commit
+        reads, has that of the special rewrites, and one that gives the session of a function that stays sync has that
+        of the function. The application is an object known to be a FastAPI one, or a name or attribute ``app``.
 
         Not seen: the state under a name of its own (``state = app.state``), ``getattr``, and an application of another
         name whose class nothing says.
@@ -241,6 +241,7 @@ class _Rules:
         }
         entered |= {func.value for func in entered if isinstance(func, libcst.Attribute) and func.attr.value == BEGIN}
         calls = {site.node.func: site.node for site in self._code.calls}
+        used = {func.value: call for func, call in calls.items() if isinstance(func, libcst.Attribute)}
         reported = {item.site for item in self._analysis.blocked if item.code is not None}
         reported |= {self._place(site.module, site.node.value) for site in self._reported_queries}
         told = {(info, place) for info, uses in self._kept.items() for use in uses for place in use.shared}
@@ -250,9 +251,8 @@ class _Rules:
             if is_told or is_inside(site.caller, self._analysis.excluded):
                 continue
             if self._symbols.is_app_session_factory(site.node, site.scope) and self._is_read(site):
-                own, *around = (
-                    self._place(site.module, node) for node in (calls.get(site.node, site.node), *site.within)
-                )
+                made = calls.get(site.node, site.node)
+                own, *around = (self._place(site.module, node) for node in (made, used.get(made, made), *site.within))
                 if (site.owner, own) in told or not reported.isdisjoint((own, *around)):
                     continue
                 message = FACTORY.format(self._shown(site.module, site.node))

@@ -159,7 +159,7 @@ MEETINGS = [
         "CV021", f"import pytest\n@pytest.fixture\ndef db(flag):  # CV011\n    if flag:\n        {OWN}    yield flag\n"
     ),
     # The session factory of the application: called in a lambda, and with a query.
-    Meeting("CV036", f"{OF_APP}return lambda: app.state.SessionLocal().scalar(1)  # CV022\n"),
+    Meeting("CV036", f"{OF_APP}return lambda: app.state.SessionLocal().scalar(1)  # CV030\n"),
     Meeting("CV036", f"{OF_APP}return app.state.SessionLocal().query(Book)  # CV039\n"),
     # What the special rewrites say of a call: of its function, or of what makes the session, there is no more to say.
     Meeting("CV021", f"async def run():\n    load()\ndef load():\n    {OWN.replace('own:', 'own:  # CV024')}"),

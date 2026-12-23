@@ -181,6 +181,38 @@ def test_an_attribute_that_makes_sessions(tmp_path: Path, body: str, line: str, 
     assert (blocked(a), names(a)) == ([], {"route", "Store.add"})
 
 
+KEEPS_LATER = "self.made = made\n    def opened(self):\n        self.s = self.made(){}\n        return self.s"
+
+
+@pytest.mark.parametrize(
+    ("holder", "use", "code"),
+    [("self.s = made(){}", "Holder(made).s", "CV030"), (KEEPS_LATER, "Holder(made).opened()", "CV022")],
+)
+def test_a_plain_function_that_keeps_an_async_session(tmp_path: Path, holder: str, use: str, code: str) -> None:
+    """To call its factory needs no ``await``, also where no type shows that it is async; to use the session does."""
+    source = (
+        "from fastapi import APIRouter\nfrom kwik.database import create_async_engine, create_async_session_factory\n"
+        "router = APIRouter()\nmade = create_async_session_factory(create_async_engine(1))\n"
+        f"class Holder:\n    def __init__(self, made):\n        {holder}\n"
+        f"@router.get('/')\nasync def route():\n    s = {use}\n    await s.scalar(1)\n"
+    )
+    right = source.format("")
+    result = convert_files(tmp_path / "right", {"src/app/m.py": right})
+    assert (result.entries, result.files["src/app/m.py"]) == ([], right)
+    result = convert_files(tmp_path / "wrong", {"src/app/m.py": source.format("\n        self.s.flush()")})
+    [entry] = result.entries
+    assert (entry.code, "uses `AsyncSession.flush`" in entry.message) == (code, True)
+
+
+def test_a_constructor_that_keeps_a_session(tmp_path: Path) -> None:
+    """The factory that it gets becomes async, and with it what the methods of the object use."""
+    holder = "class Holder:\n    def __init__(self, made: sessionmaker):\n        self.s = made()\n"
+    more = f"{holder}    def count(self):\n        return self.s.scalar(1)\nmade = create_session_factory(engine)\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{more}{ROUTE}return Holder(made).count()\n")
+    assert (blocked(a), names(a)) == ([], {"route", "Holder.count"})
+    assert "made: async_sessionmaker):\n        self.s = made()\n" in converted(a)
+
+
 def test_a_namespace_of_a_test_that_makes_sessions(tmp_path: Path) -> None:
     """The code is in one function, or behind a fixture, so what it makes is certain."""
     made = "from types import SimpleNamespace\nimport pytest\nfrom kwik.database import create_session_factory\n"

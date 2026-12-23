@@ -861,15 +861,14 @@ class _Outcome:
 
     def following(self) -> set[CallSite]:
         """
-        Return the calls of rewritten session factories in code that stays sync, when they still count as failed.
+        Return the calls of session factories in code that stays sync, when they still count as failed.
 
-        What they give is async wherever it is, and what uses it is converted, as it would be in the next run.
+        A factory that is rewritten, or an async one as it is, gives an async session wherever it is called. What uses
+        that is converted, as it would be in the next run.
         """
         facts, factories = self.facts, self.facts.uses.factories
         failed = (factories[site] for site in self.final.failed - facts.following)
-        return {
-            one.site for one in failed if one.name == names.SESSIONMAKER and one.needs and one.needs <= self.rewritten
-        }
+        return {one.site for one in failed if one.name == names.SESSIONMAKER and one.needs <= self.rewritten}
 
     def _rewrite_stale(self) -> None:
         """Add the factories that are given what becomes async by a caller, where that is all their function makes."""
