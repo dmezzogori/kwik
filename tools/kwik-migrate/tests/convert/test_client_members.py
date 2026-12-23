@@ -1,0 +1,167 @@
+"""Tests for what tests do with a client besides its requests: the hooks they give it, and what only a sync one has."""
+
+from pathlib import Path
+from textwrap import dedent
+
+import pytest
+
+from .test_tests_rewrite import converted, entries_at
+
+HOOKS = """
+from functools import partial
+from unittest.mock import AsyncMock, MagicMock
+import pytest
+from app.crud import crud_books
+from app.services import http
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from vendor import signed
+seen = []
+def sign(request): request.headers["x-name"] = "a"
+def named(request, name): request.headers["x-name"] = name
+def told(request) -> None: return request.headers.update({"x-name": "a"})
+def through(request): return later(request)
+def unsure(request): return signed(request)
+async def later(request): request.headers["x-name"] = "a"
+def audit(request): crud_books.get(entity_id=1, context=None)
+class Signer:
+    def __init__(self, name): self.name = name
+    def sign(self, request): request.headers["x-name"] = self.name
+    async def later(self, request): request.headers["x-name"] = self.name
+class Signing:
+    def __call__(self, request): request.headers["x-name"] = "a"
+@pytest.fixture
+def signer(): return Signer("a")
+@pytest.fixture
+def other(): return TestClient(FastAPI())
+"""
+
+
+@pytest.mark.parametrize(
+    ("adding", "severity"),
+    [
+        (
+            """
+            client.event_hooks["request"].append(sign)
+            client.event_hooks["request"].insert(0, sign)
+            client.event_hooks["response"].extend([later, sign])
+            client.event_hooks["request"] = [sign]
+            client.event_hooks["request"] = [*client.event_hooks["request"], sign]
+            client.event_hooks["request"] += [sign]
+            client.event_hooks = {"request": [sign], "response": [later]}
+            client.event_hooks = {"request": own}
+            client.event_hooks = dict(request=[sign])
+            client.event_hooks.update({"request": [sign]})
+            client.event_hooks |= {"request": [sign]}
+            client.event_hooks.setdefault("request", []).append(sign)
+            hooks = client.event_hooks["request"]; hooks.append(sign)
+            client.sibling().event_hooks["request"].append(sign)
+            client.event_hooks["request"].append(told)
+            client.event_hooks["request"].append(partial(named, name="a"))
+            client.event_hooks["request"].append(signer.sign)
+            client.event_hooks["request"].append(Signer("a").sign)
+            client.event_hooks["request"].append(Signing())
+            client.event_hooks["request"].append(lambda request: None)
+            client.event_hooks["request"].append(lambda request: sign(request))
+            client.event_hooks["request"].append(lambda request: request.headers.update(a="b"))
+            client.event_hooks["request"].append(seen.append)
+            client.event_hooks["request"].append(print)
+            client.event_hooks["request"].append(MagicMock())
+            """,
+            "edit",
+        ),
+        (
+            """
+            client.event_hooks["request"].append(signed)
+            client.event_hooks["request"].append(unsure)
+            client.event_hooks["request"].append(lambda request: signed(request))
+            client.event_hooks["request"].append(unknown)
+            """,
+            "review",
+        ),
+        (
+            """
+            client.event_hooks["request"].append(later)
+            client.event_hooks["request"] = [later, signer.later]
+            client.event_hooks["request"].append(through)
+            client.event_hooks["request"].append(partial(later))
+            client.event_hooks["request"].append(lambda request: later(request))
+            client.event_hooks["response"].append(lambda response: response.aread())
+            client.event_hooks["request"].append(AsyncMock())
+            client.event_hooks["request"].remove(sign)
+            client.event_hooks["request"].clear()
+            client.event_hooks = {}
+            assert sign not in client.event_hooks["request"]
+            print(client.event_hooks, sign)
+            other.event_hooks["request"].append(sign)
+            http.event_hooks["request"].append(sign)
+            """,
+            None,
+        ),
+    ],
+)
+def test_the_hooks_of_the_client(tmp_path: Path, adding: str, severity: str | None) -> None:
+    """An async client awaits its hooks, so each of them has to give something to await."""
+    lines = dedent(adding).strip().splitlines()
+    body = "".join(f"    {line}\n" for line in lines)
+    source = f"{HOOKS.lstrip()}def test_a(client, signer, other, unknown):\n    own = [sign]\n{body}"
+    found = converted(tmp_path, test_a=source)
+    at = entries_at(found, "test_a", source)
+    assert at.pop("def other(): return TestClient(FastAPI())") == "CV061"
+    assert at == ({} if severity is None else dict.fromkeys(lines, "CV061"))
+    hooks = [entry for entry in found.entries if "hook" in entry.message]
+    assert {entry.severity for entry in hooks} == ({severity} if severity else set())
+
+
+def test_what_the_entry_of_a_hook_says(tmp_path: Path) -> None:
+    """It names the function to change, which may be behind an object, a parameter or ``partial``."""
+    source = f"""{HOOKS.lstrip()}def read(response): seen.append(response.read())
+def with_hook(client, hook):
+    client.event_hooks["request"].append(hook)
+def test_a(client):
+    with_hook(client, sign)
+    client.event_hooks["response"] = [read, Signing(), partial(named, name="a")]
+    client.event_hooks["request"] += [seen.append, MagicMock()]
+"""
+    found = converted(tmp_path, test_a=source)
+    fixes = [entry.fix for entry in found.entries if "hook" in entry.message]
+    [of_parameter, of_list, of_others] = fixes
+    assert of_parameter == "write `tests.test_a.sign` as `async def`, and `await` its other calls"
+    names = ("tests.test_a.read", "tests.test_a.Signing.__call__", "tests.test_a.named")
+    written = [f"write `{name}` as `async def`, and `await` its other calls" for name in names]
+    body = "in a hook of a response, `await response.aread()` takes the place of `response.read()`"
+    assert of_list == "; ".join([written[0], body, *written[1:]])
+    another = "write an `async def` function that does the same as `seen.append`, and take it here"
+    assert of_others == f"{another}; make `MagicMock()` an `AsyncMock`"
+
+
+@pytest.mark.parametrize(("other", "count"), [("TestClient(FastAPI())", 1), ("client.sibling()", 0)])
+def test_the_hooks_of_a_client_that_is_kwiks_for_some(tmp_path: Path, other: str, count: int) -> None:
+    """No hook is right for a client that awaits it and for one that does not."""
+    source = f"""{HOOKS.lstrip()}def with_hook(client):
+    client.event_hooks["request"].append(later)
+def test_a(client):
+    with_hook(client)
+    with_hook({other})
+"""
+    found = converted(tmp_path, test_a=source)
+    assert [entry.code for entry in found.entries if "for some callers" in entry.message] == ["CV061"] * count
+
+
+def test_the_hooks_of_a_client_of_2_0(tmp_path: Path) -> None:
+    """They may be an argument too; coroutine functions have no entry, wherever they are."""
+    source = f"""{HOOKS.lstrip()}from kwik.testing import KwikClient
+KEPT = {{"request": [later], "response": []}}
+async def test_a(client: KwikClient, signer):
+    client.event_hooks = {{**KEPT, "request": [later, signer.later]}}
+    async def inner(request): ...
+    client.event_hooks["request"].append(inner)
+    async with KwikClient(FastAPI(), event_hooks=KEPT) as own:
+        await own.get("/")
+async def test_b():
+    client = KwikClient(FastAPI(), event_hooks={{"request": [later, sign]}})
+    await client.get("/")
+"""
+    found = converted(tmp_path, test_a=source)
+    [entry] = [entry for entry in found.entries if "hook" in entry.message]
+    assert (entry.severity, "`sign` gives nothing" in entry.message) == ("edit", True)

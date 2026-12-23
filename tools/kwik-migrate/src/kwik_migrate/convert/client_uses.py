@@ -23,6 +23,7 @@ import libcst.matchers as m
 from libcst.metadata import ParentNodeProvider
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.client_hooks import EVENT_HOOKS, ClientHooks
 from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
 from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.patches import code_of, is_inside
@@ -130,6 +131,7 @@ class ClientUses:
         """The fixtures in the place of ``client``, by their function."""
         self._registered = analysis.facts.roots.unfollowed
         """The registrations that the analysis reports, as it does not know what they are given."""
+        self._hooks = ClientHooks(analysis, graph)
         self._mixed: set[tuple[str, str]] = set()
         """What has an entry because it is kwik's client for some callers only, by the function that uses it."""
 
@@ -147,7 +149,7 @@ class ClientUses:
             given = [arg.value for arg in site.node.args if isinstance(arg.value, libcst.Name | libcst.Attribute)]
             if known.isdisjoint(site_of(node, module, symbols) for node in (site.node, *given)):
                 yield Finding("CV061", site.node, IN_THREADS, CONCURRENTLY)
-        yield from self._entered(code)
+        yield from (*self._entered(code), *self._hooks.read(code))
         said = set[tuple[int, str]]()
         for finding in (*self._called(code), *self._read(code), *self._given(code)):
             place = site_of(finding.node, module, symbols)
@@ -173,6 +175,9 @@ class ClientUses:
 
     def _is_client(self, node: libcst.BaseExpression, scope: Scope) -> bool:
         return self._clients.is_client(node, scope)
+
+    def _is_client_for_some_only(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        return self._clients.is_client_for_some(node, scope) and not self._is_client(node, scope)
 
     def _made(self, code: Code) -> Iterator[Finding]:
         """Yield the clients that are made by hand and stay."""
@@ -262,7 +267,9 @@ class ClientUses:
                 place = site_of(site.node, site.module, self._symbols)
                 if site.node not in self._patches.settled and place not in self._analysis.reported:
                     yield Finding("CV011", site.node, NAMED.format(code_of(site.node)), AWAIT_THERE)
-            elif method in names.CLIENT_COROUTINES and self._clients.is_client_for_some(holder, site.scope):
+            elif method in names.CLIENT_COROUTINES | {EVENT_HOOKS} and self._is_client_for_some_only(
+                holder, site.scope
+            ):
                 yield from self._for_some(site, holder)
 
     def _given(self, code: Code) -> Iterator[Finding]:
