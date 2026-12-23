@@ -118,9 +118,15 @@ That is more than PostgreSQL's default `max_connections` of 100, so lower the ov
 
 ## What a database error says {#error-values}
 
-The errors of kwik’s engines name the statement, the constraint and the column, but not the values: neither the parameters of the statement nor the detail in which PostgreSQL quotes the row, such as `Key (email)=(...) already exists`. An error that nobody catches goes to the log, and with it would go e-mail addresses and password hashes. `POSTGRES_HIDE_PARAMETERS=False` (`KWIK_POSTGRES_HIDE_PARAMETERS`) shows them, for example in local development; the `settings` fixture of the testing plugin does so too. The first line of an error can still quote one value that PostgreSQL could not read, as in `invalid input syntax for type integer: "abc"`.
+The errors of kwik’s engines name the statement, the constraint and the column, but not the values. An error that nobody catches goes to the log, and with it would go e-mail addresses and password hashes. Hidden are:
 
-Code that needs the values finds them in the error: `error.params`, and `error.orig.diag.message_detail`.
+- the parameters of the statement;
+- the detail of PostgreSQL, such as `Key (email)=(...) already exists`. It stays where it names only objects, types or processes: what depends on a table, a missing permission, two types that do not match, a deadlock (the SQLSTATE classes 0A, 25, 2B, 40, 42 without 42601, 53, 54, 55 and 57);
+- the context, except for the lines that say where the error was raised: `PL/pgSQL function check_order() line 3 at RAISE`, or the table and the place of the row that a statement waited for.
+
+`POSTGRES_HIDE_PARAMETERS=False` (`KWIK_POSTGRES_HIDE_PARAMETERS`) shows all of it, for example in local development; the `settings` fixture of the testing plugin does so too. Code that needs the hidden text finds it in the error: `error.params`, `error.orig.diag.message_detail` and `error.orig.diag.context`. PostgreSQL also writes the detail and the context to its own log, unless it is configured otherwise.
+
+A value can still be in the message itself, as in `invalid input syntax for type integer: "abc"`; in the text, the hint or the detail that a function of your database gives to `RAISE`; and in the lines `LINE` and `QUERY`, which show a statement as it was sent. An error of psycopg that does not pass through SQLAlchemy, such as one of `cursor.copy`, is not changed.
 
 ## Work after a commit {#after-commit}
 

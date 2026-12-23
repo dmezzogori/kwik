@@ -6,10 +6,11 @@ import traceback
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from kwik.database import create_async_engine, create_engine
+from kwik.models import User
 from kwik.runner import AsyncRunner
 from kwik.settings import BaseKwikSettings
 
@@ -27,8 +28,15 @@ INSERT = text("INSERT INTO people (email, hash, name) VALUES (:email, :hash, :na
 # The rows whose insertion fails at the last one, with what PostgreSQL says of the error.
 DUPLICATE = ([ROW, ROW], "duplicate key value violates unique constraint")
 MISSING_NAME = ([WITHOUT_NAME], 'null value in column "name"')
-DEADLOCK_DETAIL = "Process 1 waits for ShareLock on transaction 2"
-DEADLOCK = text(f"DO $$ BEGIN RAISE deadlock_detected USING DETAIL = '{DEADLOCK_DETAIL}'; END $$")
+QUOTED_DETAIL = f"Key (email)=({EMAIL})"
+# They put the value together, since the text of the statement stays in the error.
+RAISE = """
+DO $$ BEGIN RAISE 'no' USING ERRCODE = '{code}', DETAIL = concat('Key (email)=(somebody', '@example.com)'); END $$
+"""
+UPDATE = """
+DO $$ BEGIN EXECUTE concat('UPDATE users SET email = ''somebody', '@example.com'' WHERE id = {id}'); END $$
+"""
+SHORT_LOCK_TIMEOUT = "SET lock_timeout = '10ms'"
 
 
 def told(error: BaseException) -> str:
@@ -107,15 +115,69 @@ async def test_the_setting_shows_the_parameters(
     assert EMAIL in str(caught.value.orig)
 
 
-async def test_the_detail_of_a_deadlock_stays(settings: BaseKwikSettings) -> None:
-    """It names processes and no values, and nothing else says who waited for whom."""
+async def error_of(settings: BaseKwikSettings, *statements: str) -> DBAPIError:
+    """Return the error of the last statement, with the parameters hidden."""
     engine = create_async_engine(with_parameters(settings, hidden=True))
+    *first, last = statements
     try:
         async with engine.connect() as connection:
-            with pytest.raises(OperationalError, match=DEADLOCK_DETAIL):
-                await connection.execute(DEADLOCK)
+            for statement in first:
+                await connection.execute(text(statement))
+            with pytest.raises(DBAPIError) as caught:
+                await connection.execute(text(last))
     finally:
         await engine.dispose()
+    return caught.value
+
+
+@pytest.mark.parametrize("code", ["0A000", "2BP01", "40001", "40P01", "42501", "42804", "42P01", "53200", "55P03"])
+async def test_a_detail_that_names_objects_stays(settings: BaseKwikSettings, code: str) -> None:
+    """Tables, types, processes and sizes are no values, and nothing else says what they are."""
+    error = await error_of(settings, RAISE.format(code=code))
+
+    assert QUOTED_DETAIL in str(error)
+    assert QUOTED_DETAIL in str(error.orig)
+
+
+# Of the view that is refreshed, of a syntax, of a duplicate, of a function in Python, of a check of a view, of a
+# function, of PostgreSQL itself and of an application.
+@pytest.mark.parametrize("code", ["21000", "42601", "23505", "38000", "44000", "P0001", "P0003", "XX000", "AB001"])
+async def test_a_detail_that_can_quote_a_row_is_hidden(settings: BaseKwikSettings, code: str) -> None:
+    """So is one of an error that kwik does not know."""
+    error = await error_of(settings, RAISE.format(code=code))
+
+    assert QUOTED_DETAIL not in told(error)
+    # Where the error was raised is no value.
+    assert "PL/pgSQL function inline_code_block line 1 at RAISE" in str(error)
+    assert error.orig.diag.message_detail == QUOTED_DETAIL
+
+
+async def test_what_depends_on_a_table_is_named(settings: BaseKwikSettings) -> None:
+    """A migration that drops it needs that."""
+    error = await error_of(
+        settings,
+        "CREATE TEMPORARY TABLE parents (id int PRIMARY KEY)",
+        "CREATE TEMPORARY TABLE children (parent_id int CONSTRAINT children_parent_fkey REFERENCES parents)",
+        "DROP TABLE parents",
+    )
+
+    assert "children_parent_fkey" in str(error)
+
+
+async def test_the_context_says_where_and_not_what(settings: BaseKwikSettings, admin_user: User) -> None:
+    """The row that is waited for, by its place, and the line of a function stay; the statement may hold values."""
+    engine = create_async_engine(settings)
+    try:
+        async with engine.connect() as holder:
+            await holder.execute(select(User.id).where(User.id == admin_user.id).with_for_update())
+            error = await error_of(settings, SHORT_LOCK_TIMEOUT, UPDATE.format(id=admin_user.id))
+    finally:
+        await engine.dispose()
+
+    assert 'in relation "users"' in str(error)
+    assert "PL/pgSQL function inline_code_block line 1 at EXECUTE" in str(error)
+    assert EMAIL not in told(error)
+    assert EMAIL in error.orig.diag.context
 
 
 def test_the_engine_of_a_runner_hides_them_too(settings: BaseKwikSettings) -> None:

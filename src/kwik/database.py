@@ -19,7 +19,9 @@ Functions:
 from __future__ import annotations
 
 import inspect
+import re
 from contextlib import asynccontextmanager, contextmanager
+from itertools import groupby
 from typing import TYPE_CHECKING, Any, Concatenate
 
 import anyio
@@ -41,6 +43,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Generator
     from types import TracebackType
 
+    from psycopg.errors import Diagnostic
     from sqlalchemy.engine import Engine, ExceptionContext
     from sqlalchemy.ext.asyncio import AsyncConnection
     from sqlalchemy.pool import Pool
@@ -50,8 +53,18 @@ if TYPE_CHECKING:
 _POOL_RECYCLE_SECONDS = 3600
 # What stands in the text of an error in place of what PostgreSQL says of the row.
 _HIDDEN_VALUES = "(hidden, see POSTGRES_HIDE_PARAMETERS)"
-# The class of the SQLSTATE codes of deadlocks and serialization failures.
-_TRANSACTION_ROLLBACK = "40"
+# The classes of the SQLSTATE codes whose detail names objects, types, processes and sizes but no values, by the sources
+# of PostgreSQL 15 and 18: not supported, state of the transaction, dependent objects, deadlocks and serialization
+# failures, access and names, resources, limits, objects in use, and cancelled statements. Every other detail may quote
+# a row, also that of a code that kwik does not know.
+_CLASSES_WITHOUT_VALUES = frozenset({"0A", "25", "2B", "40", "42", "53", "54", "55", "57"})
+# The syntax errors are an exception: one of them quotes a value that is no path in a JSON document.
+_SYNTAX_ERROR = "42601"
+# The lines of a context without values: the place in a function, and the row that a statement waits for, by its number.
+# The others quote a statement that a function has sent, or a line of `COPY`, whatever the class of the error is.
+_CONTEXT_WITHOUT_VALUES = re.compile(
+    r"""PL/pgSQL function [^"\n]+ line \d+ [\w ]+|while [a-z ]+ \(\d+,\d+\) [a-z ]*in relation "[^"\n]+\""""
+)
 _PENDING_KEY = "kwik_after_commit"
 _READY_KEY = "kwik_after_commit_ready"
 _END_KEY = "kwik_after_commit_end"
@@ -129,22 +142,37 @@ def _engine_arguments(settings: BaseKwikSettings, poolclass: type[Pool] | None) 
     return arguments
 
 
+def _without_values(diagnostics: Diagnostic) -> Generator[tuple[str, str], None, None]:
+    """Yield what PostgreSQL adds to the text of an error and can hold values, each part with what replaces it."""
+    code = diagnostics.sqlstate or ""
+    if diagnostics.message_detail and (code[:2] not in _CLASSES_WITHOUT_VALUES or code == _SYNTAX_ERROR):
+        yield diagnostics.message_detail, _HIDDEN_VALUES
+    if diagnostics.context:
+        lines = (
+            line if _CONTEXT_WITHOUT_VALUES.fullmatch(line) else _HIDDEN_VALUES
+            for line in diagnostics.context.split("\n")
+        )
+        # A statement can have many lines.
+        yield diagnostics.context, "\n".join(line for line, _ in groupby(lines))
+
+
 def _hide_row_values(context: ExceptionContext) -> None:
     """
-    Take the detail and the context that PostgreSQL adds to an error out of its text.
+    Take the values of rows out of the text that PostgreSQL gives an error.
 
-    They quote values, which `hide_parameters` leaves there: "Key (email)=(...) already exists", or the whole row that
-    violates a constraint. Code that needs them finds them in ``error.orig.diag``. For a deadlock and a serialization
-    failure they say which processes and tables were involved, so there they stay.
+    The detail and the context quote them, which `hide_parameters` leaves there: "Key (email)=(...) already exists", or
+    the whole row that violates a constraint. Code that needs them finds them in ``error.orig.diag``. A detail of the
+    other kinds stays, such as the objects that depend on a table, or the processes of a deadlock. So do the lines of
+    the context that say where the error was raised.
     """
     diagnostics = getattr(context.original_exception, "diag", None)
     # An error of another library than psycopg has none.
-    if diagnostics is None or (diagnostics.sqlstate or "").startswith(_TRANSACTION_ROLLBACK):
+    if diagnostics is None:
         return
-    for quoted in filter(None, (diagnostics.message_detail, diagnostics.context)):
+    for quoted, replacement in _without_values(diagnostics):
         for error in filter(None, (context.original_exception, context.sqlalchemy_exception)):
             error.args = tuple(
-                part.replace(quoted, _HIDDEN_VALUES) if isinstance(part, str) else part for part in error.args
+                part.replace(quoted, replacement) if isinstance(part, str) else part for part in error.args
             )
 
 
