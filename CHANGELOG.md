@@ -55,6 +55,7 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 - **The auth session was read twice** on a route with a permission check, and the token was decoded twice. Both happen once per request now.
 - **Every user came with its roles and every role with its permissions**, in statements of their own, whether anything used them or not.
 - **WebSocket routes did not work in a `Kwik` application**, not even one without dependencies. They do now, with `Session`, `Settings` and `AuthSessions`.
+- The usage text of the `kwik` command and the docstring of `kwik.run` named an argument that does not start, `myproject.main`. The one that works is `myproject.main:kwik_app`, the module and the name of its `Kwik` object.
 - `Scenario` keeps copies of the lists of roles and permissions that it is given. It added the admin role to the caller's own list.
 
 ### Removed

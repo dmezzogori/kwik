@@ -12,8 +12,8 @@ Server Selection Logic:
   for better process management, load handling, and stability in production environments.
 
 Input Types:
-- **String module path**: For running external applications (e.g., "myapp.main")
-  - The module must contain an instance of the Kwik app
+- **String "<module>:<name>"**: For running external applications (e.g., "myapp.main:kwik_app")
+  - The name is that of a Kwik object in the module
   - Hot-reload is automatically enabled in development mode
 
 - **Kwik application instance**: For running pre-configured Kwik applications
@@ -23,7 +23,7 @@ Input Types:
 Configuration:
 - Server settings come from the `settings` argument, else from the Kwik instance's settings,
   else from a `ServerSettings` read from the environment. `run()` never builds the full
-  `BaseKwikSettings`, so it needs no secret key to start a module path in production.
+  `BaseKwikSettings`, so it needs no secret key to start an application given as a string in production.
 - Production server uses KwikUvicornWorker for optimized performance
 - Development server uses direct uvicorn.run() for simplicity and debugging
 """
@@ -47,17 +47,17 @@ def run(kwik_app: str | Kwik, *, settings: ServerSettings | None = None) -> None
     Run a Kwik application using the optimal server configuration for the current environment.
 
     This function intelligently selects between Uvicorn (development) and Gunicorn (production)
-    based on the APP_ENV setting, and handles both string module paths and Kwik application instances.
+    based on the APP_ENV setting, and handles both strings of the form "<module>:<name>" and Kwik application instances.
 
     Args:
-        kwik_app: Either a string representing a module path containing a FastAPI 'app' attribute,
+        kwik_app: Either a string of the form "<module>:<name>", with the name of a Kwik object in the module,
                  or a Kwik application instance with direct access to the underlying FastAPI app.
         settings: Server settings to run with. Defaults to the Kwik instance's settings, or, for a
-                 module path, to ``ServerSettings()`` read from the environment.
+                 string, to ``ServerSettings()`` read from the environment.
 
     Behavior:
-        **String input (e.g., "myproject.main")**:
-        - Constructs the app path as "{module_path}.app"
+        **String input (e.g., "myproject.main:kwik_app")**:
+        - Constructs the app path as "{kwik_app}.app", the FastAPI application of the Kwik object
         - Enables hot-reload in development mode for file change detection
         - Suitable for running external applications or development workflows
 
@@ -101,8 +101,8 @@ def run(kwik_app: str | Kwik, *, settings: ServerSettings | None = None) -> None
 
     # Determine application path and hot-reload behavior based on input type
     if isinstance(kwik_app, str):
-        # String input: treat as module path and construct ASGI app path
-        # Expected format: "myproject.main" -> "myproject.main.app"
+        # String input: construct the path of the ASGI application
+        # Expected format: "myproject.main:kwik_app" -> "myproject.main:kwik_app.app"
         fastapi_app = f"{kwik_app}.app"
         # Keep reload setting from configuration (typically enabled in development)
     else:
