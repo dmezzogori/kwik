@@ -10,7 +10,9 @@ import pytest
 from kwik_migrate.convert.analysis import Analysis, analyse, extend_with_fixtures
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.contexts import EVENT_HANDLER
+from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.names import SESSION
+from kwik_migrate.convert.pipeline import convert
 
 from tests.conftest import write
 
@@ -957,8 +959,8 @@ def test_a_seed_that_does_nothing_with_its_session(tmp_path: Path) -> None:
 )
 def test_a_seed_that_is_no_coroutine_function(tmp_path: Path, seed: str, code: str, fix: str) -> None:
     """There is one entry for it, with what 2.0 needs."""
-    a = source_analysis(tmp_path, f"{KWIK_APP}{seed}app = Kwik(settings=1, api_router=router, seed_db=seed)\n")
-    [entry] = a.entries
+    source_analysis(tmp_path, f"{KWIK_APP}{seed}app = Kwik(settings=1, api_router=router, seed_db=seed)\n")
+    [entry] = convert(tmp_path, Config.load(tmp_path), Manifest.load()).entries
     assert (entry.code, fix in (entry.fix or "")) == (code, True), entry
 
 

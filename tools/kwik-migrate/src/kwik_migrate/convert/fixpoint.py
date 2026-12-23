@@ -26,7 +26,8 @@ from kwik_migrate.convert.contexts import (
 )
 from kwik_migrate.convert.families import Families, find_forced, find_stores, given_to_kwik, store_sessions
 from kwik_migrate.convert.references import References
-from kwik_migrate.convert.roots import BACKGROUND_TASK, EXTERNAL_OVERRIDE, ROUTE, is_in_tests
+from kwik_migrate.convert.registries import Registries
+from kwik_migrate.convert.roots import ALREADY_ASYNC, BACKGROUND_TASK, EXTERNAL_OVERRIDE, ROUTE, is_in_tests
 from kwik_migrate.convert.runners import find_runner
 from kwik_migrate.convert.scopes import LOCALS, parameters_of
 from kwik_migrate.convert.shared_engines import SharedEngines, names_in
@@ -258,6 +259,37 @@ class Facts:
     def references(self) -> References:
         """What reads the uses of functions that are named and not called."""
         return References(self.symbols, self.graph)
+
+    @cached_property
+    def registries(self) -> Registries:
+        """What finds where the decorators of the project keep a function, or give it to other code."""
+        return Registries(self.symbols, self.uses.decorators, self.references.runs)
+
+    @cached_property
+    def of_left_tasks(self) -> frozenset[str]:
+        """
+        The functions that only tasks which are left as they are lead to, also from a table or by giving them to a call.
+
+        The entry of the task says what to do about them too.
+        """
+        left = {name for name, task in self.in_task.items() if self.tasks[task].state == "reported"}
+        if not left:
+            return frozenset()
+        runs, tables = {name: [*callees] for name, callees in self.called.items()}, self.references.tables
+        for reference in self.graph.references:
+            holders = {reference.holder}
+            if self.references.kept(reference, lambda _: True).handling == "awaited":
+                holders = {site.caller for site in tables.calls_of(reference.node)} or holders
+            for holder in holders:
+                runs.setdefault(holder, []).append(reference.function)
+        for name in {info.name for _, info in self.graph.code.decorators}:
+            nodes = [one for place in self.registries.places_of(name) for one in tables.put_in(place.node)]
+            for site in (site for node in nodes for site in tables.calls_of(node)):
+                runs.setdefault(site.caller, []).append(name)
+        found = nearest({name: name for name in left}, runs).keys()
+        registered = {name for name, reasons in self.roots.async_reasons.items() if set(reasons) != {ALREADY_ASYNC}}
+        starts = (runs.keys() - found) | registered | self.forced | self.kept.keys()
+        return frozenset(found - nearest({name: name for name in starts}, runs, without=left).keys())
 
     @cached_property
     def given_both(self) -> dict[str, tuple[str, tuple[Part, ...]]]:

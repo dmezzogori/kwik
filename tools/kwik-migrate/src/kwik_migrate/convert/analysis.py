@@ -88,7 +88,6 @@ from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.listeners import Listeners
 from kwik_migrate.convert.out_of_sight import OutOfSight
 from kwik_migrate.convert.references import RIGHT
-from kwik_migrate.convert.registries import Registries
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, SEED, TEST
 from kwik_migrate.convert.scopes import ADDING, LOCALS
@@ -1459,8 +1458,15 @@ class _Outcome:
         return call is not None and symbols.resolve(call.func, scope) in names.ONLY_LOOKED_AT
 
     def place_parameters(self) -> None:
-        """Record the calls of parameters that are given an async session and that nothing awaits."""
+        """
+        Record the calls of parameters that are given an async session and that nothing awaits.
+
+        In a function that an earlier run made ``async def``, and that only a task leads to which is left, the entry of
+        the task says what to do about the call.
+        """
         for site, parameter in self.unseen.parameters():
+            if site.caller in self.facts.of_left_tasks:
+                continue
             place, reason = _at(self.facts, site), findings.CALLS_WITH_ASYNC.format(parameter)
             blocked = Blocked(place, parameter, site.caller, "CV011", reason, fix=findings.MAKE_IT_ASYNC)
             self._record(blocked, ("parameter", place))
@@ -1493,10 +1499,9 @@ class _Outcome:
         what it calls.
         """
         facts, found = self.facts, set()
-        registries = Registries(facts.symbols, facts.uses.decorators, facts.references.runs)
         for name in filter(self._is_unrooted, sorted(self.converted)):
             is_run = partial(self._is_run, function=name)
-            places = registries.places_of(name)
+            places = facts.registries.places_of(name)
             found |= {name} if places else set()
             kept = ((one, facts.references.kept_by(one.node, is_run)) for one in places)
             if (lost := next((one for one in kept if one[1].handling != "awaited"), None)) is not None:

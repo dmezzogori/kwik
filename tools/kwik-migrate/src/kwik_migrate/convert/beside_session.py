@@ -20,6 +20,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.fixpoint import nearest
+from kwik_migrate.convert.references import RIGHT
 from kwik_migrate.convert.runners import values_behind
 from kwik_migrate.convert.scopes import LOCALS, parameters_of
 from kwik_migrate.convert.sites import TABLES
@@ -138,7 +139,7 @@ def _beside(
         known = facts.references.given_to(reference)
         handling = "unknown" if known is None else known.handling
         is_taken_for_done = asks and name not in converted and name not in facts.asynchronous
-        if (handling != "awaited" or is_taken_for_done) and _may_use_session(name, facts):
+        if (handling not in RIGHT or is_taken_for_done) and _may_use_session(name, facts):
             yield f"`{name}`", handling != "unknown" or is_taken_for_done
     for node, scope in passed:
         if isinstance(node, libcst.Lambda):

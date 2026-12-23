@@ -269,7 +269,7 @@ def check(tmp_path: Path, source: str, start: str) -> list[str]:
         (f"{REPO}def f(x):\n    list(map(x.load, [1]))\n", "f(Repo())", ["list(map(x.load, [1]))"]),
         (f"{REPO}def f(x):\n    sorted([1], key=x.load)\n", "f(Repo())", ["sorted([1], key=x.load)"]),
         (f'{REPO}def f(x):\n    getattr(x, "load")(1)\n', "f(Repo())", ['getattr(x, "load")(1)']),
-        (f'{REPO}def f(x: Repo):\n    getattr(x, "load")(1)\n', "f(Repo())", ['getattr(x, "load")(1)']),
+        (f'{REPO}def f(x: Repo):\n    getattr(x, "load")(1)\n', "f(Repo())", []),
         (
             "async def f(db):\n    await asyncio.to_thread(db.commit)\n",
             "f(Database())",

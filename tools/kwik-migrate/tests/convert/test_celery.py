@@ -2150,6 +2150,46 @@ def test_a_task_that_is_left_has_one_entry(tmp_path: Path, line: str, codes: lis
         assert convert_files(tmp_path / "split", {"pyproject.toml": SUPPORT["pyproject.toml"]}).codes == codes
 
 
+PASSES = "def call(function, *args):\n    function(*args)\ndef put(session: Session):\n    session.scalar(1)\n"
+KEEPS = (
+    "HANDLERS = {}\ndef on(function):\n    HANDLERS['a'] = function\n    return function\n"
+    "@on\ndef save(session: Session):\n    session.scalar(1)\n"
+)
+"""Functions that only a task gives its session: by a call, from a table, or from where a decorator keeps it."""
+
+
+@pytest.mark.parametrize("code", ["CV042", "CV043"])
+@pytest.mark.parametrize(
+    ("helpers", "line"),
+    [
+        (PASSES, "call(put, db)"),
+        (PASSES, "log(put, db)"),
+        (f"{PASSES}T = {{'a': put}}\n", "T['a'](db)"),
+        (
+            f"{PASSES}class Spec:\n    def __init__(self, run):\n        self.run = run\nT = [Spec(put)]\n",
+            "T[0].run(db)",
+        ),
+        (f"{PASSES}def job(own: Session, function):\n    function(own)\n", "job(db, put)"),
+        (KEEPS, "HANDLERS['a'](db)"),
+    ],
+)
+def test_what_only_a_task_that_is_left_passes_on(tmp_path: Path, helpers: str, line: str, code: str) -> None:
+    """The entry of the task says what to do about it: no other one says that nothing in sight runs the function."""
+    body = f"{PLAIN_BODY if code == 'CV043' else PLAIN_BODY.partition(chr(10))[2]}        {line}\n"
+    files = SUPPORT | {
+        "src/app/repo.py": f"{HEADER}from sqlalchemy.orm import Session\n{helpers}",
+        "src/app/tasks.py": f"{HEADER}from app.repo import *\n{REASONS[code]}{body}",
+    }
+    if code == "CV043":
+        files["pyproject.toml"] = ""
+    left = convert_files(tmp_path / "left", files)
+    assert len(left.codes) == 1
+    assert convert_files(tmp_path / "again", files | left.files).codes == left.codes
+    # Another caller may give it an async session: then it has an entry too.
+    others = f"from app.repo import *\n{HEADER}def other(session):\n    {line.replace('db', 'session')}\n"
+    assert "CV021" in convert_files(tmp_path / "other", files | {"src/app/other.py": others}).codes
+
+
 def test_an_object_with_a_session_of_its_own(tmp_path: Path) -> None:
     """In a task it works as before; where async code uses it as well, it blocks the event loop of the application."""
     hub = (

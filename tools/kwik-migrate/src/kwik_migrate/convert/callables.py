@@ -97,7 +97,7 @@ class CallableReader:
 
         ``is_open`` tells of a function that others may call as well: what its parameters are is not known then.
         """
-        self._is_open = is_open
+        self._has_others = is_open
         self._symbols = symbols
         self._code = code
         self._callers = callers
@@ -215,7 +215,7 @@ class CallableReader:
             for passing in (self._callers or {}).get(function, ())
             for thing in self._argument(function, position, passing, (), seen)
         ]
-        is_known = bool((self._callers or {}).get(function)) and not self._is_open(function.name)
+        is_known = bool((self._callers or {}).get(function)) and not self._has_others(function.name)
         return passed if is_known else [*passed, UNKNOWN]
 
     def _argument(

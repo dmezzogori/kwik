@@ -22,7 +22,6 @@ import libcst
 from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.callables import UNTYPED, CallableReader
 from kwik_migrate.convert.inference import without_subscript
-from kwik_migrate.convert.registries import Registries
 from kwik_migrate.convert.roots import ALREADY_ASYNC
 from kwik_migrate.convert.scopes import Assigned, Derived, Received
 from kwik_migrate.convert.tables import parameter_of, table_of
@@ -85,7 +84,6 @@ class OutOfSight:
         )
         self._run: dict[libcst.Call, frozenset[str] | None] = {}
         """The methods that a call of one by its name may run, None when that may be any."""
-        self._registries = Registries(facts.symbols, facts.uses.decorators, facts.references.runs)
 
     def gives_async(self, site: Site[libcst.Call]) -> bool:
         """
@@ -150,7 +148,7 @@ class OutOfSight:
         found |= roots.sync_roots.keys() | self._references.keys()
         unknown = {info.name for info in self._symbols.function_of.values() if uses.decorators.of(info).unknown}
         decorated = {info.name for _, info in self._code.decorators}
-        return found | unknown | {name for name in decorated if self._registries.places_of(name)}
+        return found | unknown | {name for name in decorated if self._facts.registries.places_of(name)}
 
     # -- the functions that may be called with one ---------------------------------------------------------------
 
@@ -244,7 +242,7 @@ class OutOfSight:
     def _calls_from_registry(self, function: str) -> Iterator[Site[libcst.Call]]:
         """Yield the calls from where a decorator keeps a function, or those of the function that registers it."""
         tables = self._facts.references.tables
-        for place in self._registries.places_of(function):
+        for place in self._facts.registries.places_of(function):
             yield from (site for name in tables.put_in(place.node) for site in tables.calls_of(name))
         for site in self._facts.uses.decorators.of(self._symbols.functions[function]).unknown:
             node = site.node.func if isinstance(site.node, libcst.Call) else site.node
@@ -254,7 +252,7 @@ class OutOfSight:
 
     def _given_by_decorator(self, function: str) -> tuple[str, libcst.CSTNode] | None:
         """Return where a decorator gives a function to other code, None when none does."""
-        for place in self._registries.places_of(function):
+        for place in self._facts.registries.places_of(function):
             return place.scope.module, place.node
         unknown = self._facts.uses.decorators.of(self._symbols.functions[function]).unknown
         return (unknown[0].module, unknown[0].node) if unknown else None

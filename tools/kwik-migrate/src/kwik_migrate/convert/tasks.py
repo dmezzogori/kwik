@@ -19,6 +19,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.calls import CallEdge
 from kwik_migrate.convert.contexts import CALLBACK, consumer_of, is_run_in_thread
 from kwik_migrate.convert.inference import argument
+from kwik_migrate.convert.references import RIGHT
 from kwik_migrate.convert.runners import settings_of, values_behind
 from kwik_migrate.convert.scopes import LOCALS
 from kwik_migrate.convert.task_shapes import BY_HAND, Plain, Problem, read_task, site_of, starts_loop
@@ -152,7 +153,7 @@ def runs_in_place(
         name, holder, module = reference.function, reference.holder, reference.module
         given = references.given_to(reference)
         is_run = given is not None and (
-            given.handling == "called" or (given.handling != "awaited" and name not in tasks)
+            given.handling == "called" or (given.handling not in RIGHT and name not in tasks)
         )
         if (is_run or consumer_of(reference, symbols) == CALLBACK) and not is_run_in_thread(reference, symbols):
             yield CallEdge(holder, name, module, reference.span, "unproven", reference.node, reference.within)

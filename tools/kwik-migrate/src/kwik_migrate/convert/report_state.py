@@ -477,7 +477,8 @@ class _Rules:
             has_own, is_async = all(use.is_own for use in uses), any(use.shared for use in uses)
             is_async = is_async or info.name in on_async_engine
             reason, fix = self._why_sync(info.name, has_own=has_own, is_async=is_async)
-            if reason == ONLY_TASKS and info.name in self._from_left_tasks and not is_async:
+            is_told = reason == ONLY_TASKS and info.name in self._from_left_tasks
+            if (is_told or info.name in self._facts.of_left_tasks) and not is_async:
                 continue
             message = f"`{info.name}` stays sync and uses a session, as in `{uses[0].text}`: {reason}"
             found = self._entry("CV021", info.module, info.span.line, message, fix)

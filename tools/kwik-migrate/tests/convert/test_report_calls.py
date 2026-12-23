@@ -634,9 +634,9 @@ def test_method_that_is_given_and_not_called(tmp_path: Path) -> None:
         ("getattr(x, 'fetch').other(1)", []),
         ("vendor.getattr(x, 'fetch')(1)", []),
         ("asyncio.run(getattr(x, 'fetch')(1))", []),
-        # The object is known, and nobody else says what becomes of the coroutine.
-        ("getattr(Shelf(), 'fetch')(1)", ["getattr(Shelf(), 'fetch')"]),
-        ("getattr(crud_users, 'get')(entity_id=1, context=None)", ["getattr(crud_users, 'get')"]),
+        # The object is known, and the call is awaited like any other one.
+        ("getattr(Shelf(), 'fetch')(1)", []),
+        ("getattr(crud_users, 'get')(entity_id=1, context=None)", []),
         ("getattr(crud_users, 'exists')(1)", []),
         # The analysis reports what an executor gets.
         ("x.submit(crud_users.get, entity_id=1, context=None)", []),
@@ -665,7 +665,7 @@ def test_methods_that_are_given_and_not_called(tmp_path: Path, body: str, expect
         ("x.submit(session.commit)", []),
         ("asyncio.to_thread(session.add, x)", []),
         ("map(session.merge, x)", ["session.merge"]),
-        ("getattr(session, 'commit')()", ["getattr(session, 'commit')"]),
+        ("getattr(session, 'commit')()", []),
         ("with create_session(engine) as s:\n        map(s.merge, x)\n        s.flush()", ["s.merge"]),
         ("with factory() as s:\n        map(s.merge, x)\n        s.flush()", ["s.merge"]),
         ("s = Session(eng)\n    map(s.merge, x)", []),
@@ -852,9 +852,20 @@ def test_several_functions_of_a_name(tmp_path: Path, parameters: list[str], name
     ],
 )
 def test_object_that_is_one_of_two(tmp_path: Path, holder: str, source: str, call: str, method: str) -> None:
-    """The method of the first one is known, and is no proof that it is the one that runs."""
+    """
+    The method of the first one is known, and is no proof that it is the one that runs.
+
+    Where it is called by its name, and becomes a coroutine now, the analysis has the entry, which names both.
+    """
     classes = f"class Other:\n    def fetch(self, key): ...\nclass Shelf:\n    {method} {KWIK}\n"
-    [entry] = entries_of(tmp_path, f"{classes}{source}{call.format(holder)}\n")
+    entries = entries_of(tmp_path, f"{classes}{source}{call.format(holder)}\n")
+    if method.startswith("def ") and f"{holder}.fetch(1)" in call.format(holder):
+        assert entries == []
+        [entry] = source_analysis(tmp_path, f"{classes}{source}{call.format(holder)}\n").entries
+        assert (entry.code, "of another class as well, with `app.m.Other.fetch`" in entry.message) == ("CV022", True)
+        assert (entry.fix or "").endswith(", and make the method a coroutine in every class that may be there")
+        return
+    [entry] = entries
     assert "may be `app.m.Shelf.fetch`" in entry.message
     assert entry.message.endswith(f"it is not known what `{holder}` is")
     # An annotation with one of the classes would be wrong for the other one.
