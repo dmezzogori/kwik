@@ -44,6 +44,7 @@ METHODS = frozenset(
         "offset",
         "distinct",
         "execution_options",
+        "with_for_update",
     }
 )
 JOINS = frozenset({"join", "outerjoin"})

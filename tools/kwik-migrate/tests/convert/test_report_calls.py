@@ -1867,6 +1867,50 @@ def test_names_of_the_methods_of_containers(tmp_path: Path, body: str, expected:
     assert subjects(entries_of(tmp_path, f"{source}{F}return x.get(1)\n")) == expected
 
 
+@pytest.mark.parametrize(
+    ("body", "is_reported"),
+    [
+        ("if 'a' in x:\n        x['a'] = x.get('b', False)\n    return x", False),
+        ("return [x['a'], x.get('b'), x.items(), {**x}]", False),
+        # The function does not say it, does something else with it as well, or has another object under the name.
+        ("return x.get('b', False)", True),
+        ("return x[0], x.get('b')", True),
+        ("x['a'] = 1\n    x.name = x.get('b')", True),
+        ("made(x, x['a'], x.get('b'))", True),
+        ("x = made(x)\n    return x['a'], x.get('b')", True),
+        ("y = x\n    return y['a'], y.get('b')", True),
+    ],
+)
+def test_a_parameter_that_is_only_used_as_a_dictionary(tmp_path: Path, body: str, *, is_reported: bool) -> None:
+    """Its ``get`` is that of a dictionary, unless a class that has the method can be asked for items too."""
+    source = f"class Prices:\n    def get(self, key, other=None):\n        return {KWIK}\nMOREdef f(x):\n    {body}\n"
+    found = subjects([one for one in entries_of(tmp_path / "a", source.replace("MORE", "")) if one.code == "CV010"])
+    assert [name.partition(".")[2] for name in found] == ["get"] * is_reported
+    items = "    def __getitem__(self, key): ...\n"
+    assert len([one for one in entries_of(tmp_path / "b", source.replace("MORE", items)) if one.code == "CV010"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("bases", "more", "is_reported"),
+    [
+        ("", "", False),
+        ("ABC, Generic[T]", "", False),
+        ("dict", "", True),
+        ("UserDict", "", True),
+        ("", "class Shelf(Prices):\n    def __getitem__(self, key): ...\n", True),
+        ("", "class Shelf(Prices, dict): ...\n", True),
+    ],
+)
+def test_what_may_be_asked_for_items(tmp_path: Path, bases: str, more: str, *, is_reported: bool) -> None:
+    """A base from elsewhere may give them to a class, and a class that derives from it may have them."""
+    source = (
+        "from abc import ABC\nfrom collections import UserDict\nfrom typing import Generic, TypeVar\n"
+        f"T = TypeVar('T')\nclass Prices({bases}):\n    def get(self, key, other=None):\n        return {KWIK}\n{more}"
+        "def f(x):\n    return x['a'], x.get('b')\n"
+    )
+    assert [one.code for one in entries_of(tmp_path, source) if one.code == "CV010"] == ["CV010"] * is_reported
+
+
 def test_what_overrides_a_function_that_was_converted(tmp_path: Path) -> None:
     """Methods of one name are converted together, also those that await nothing."""
     source = (

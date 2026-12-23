@@ -352,6 +352,10 @@ GIVE_SEED = "give it an `async def` function: 2.0 refuses any other"
 IN_STORE = "await it in the methods of the store, or in the lifespan of the application, and only make the store here"
 SPLIT_FACTORY = "make a sync one of its own for the code that stays sync"
 BRIDGE = "give the coroutine to `kwik.bridge.wait`, which runs it there, or keep a sync version of what it needs"
+BIND_SESSIONS = (
+    "`async with bind_app_sessions(app, session):` of `kwik.testing.fixtures`, where `session` is the fixture of that "
+    "name: a session that the test makes itself is refused"
+)
 KEEP_VERSION = "keep a sync version of what it needs, or make it async, with an async session"
 THROUGH_BRIDGE = (
     "call the library through `await kwik.bridge.call_sync(session, ...)`, and give the coroutine to "

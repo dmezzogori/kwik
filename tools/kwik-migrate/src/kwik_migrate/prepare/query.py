@@ -122,6 +122,9 @@ def _check_arguments(chain: Chain) -> None:
     if terminator == "count" and any(name == "execution_options" for name, _ in chain.methods):
         msg = "the options of 'execution_options' would be those of the subquery that select() counts, and be lost"
         raise _Refusal(msg)
+    if terminator == "count" and any(name == "with_for_update" for name, _ in chain.methods):
+        msg = "'with_for_update' also locks the count itself here, which PostgreSQL refuses, and select() does not"
+        raise _Refusal(msg)
     if terminator == "get":
         if chain.methods:
             msg = f"query method 'get' after {chain.methods[0][0]!r} is not supported"

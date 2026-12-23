@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 import libcst
 import pytest
 from kwik_migrate.prepare.query import rewrite_module
-from sqlalchemy import ForeignKey, create_engine, delete, func, select, update
+from sqlalchemy import ForeignKey, create_engine, delete, event, func, select, update
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import Engine, Row
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, joinedload, mapped_column, relationship
 from sqlalchemy.pool import StaticPool
 
 pytestmark = pytest.mark.filterwarnings("ignore::sqlalchemy.exc.LegacyAPIWarning")  # the legacy API runs on purpose
@@ -41,6 +43,7 @@ SHAPES = [
     "session.query(B).execution_options(populate_existing=True).all()",
     "session.query(B).execution_options(yield_per=2).all()",  # raises in both
     "session.query(B.id).execution_options(yield_per=2).order_by(B.id).all()",
+    "session.query(B).with_for_update().all()",
     "session.query(A).filter(A.x == session.query(func.count(B.id)).filter(B.a_id == A.id).scalar_subquery()).all()",
     "session.query(A).filter(A.id.in_(select(session.query(B.a_id).subquery()))).all()",
     "session.query(A.id, A.x).order_by(A.id).subquery().c.keys()",
@@ -113,6 +116,7 @@ def outcome(session: Session, snippet: str) -> tuple[Any, ...]:
         "update": update,
         "delete": delete,
         "func": func,
+        "joinedload": joinedload,
     }
     try:
         if snippet.startswith("_r = "):
@@ -124,6 +128,38 @@ def outcome(session: Session, snippet: str) -> tuple[Any, ...]:
     except Exception as error:  # noqa: BLE001
         return ("raises", type(error))
     return ("ok", normalise(result), rows_after)
+
+
+LOCK = re.compile(r"\bFOR (?:NO KEY )?(?:UPDATE|SHARE)(?: OF \w+)?(?: NOWAIT| SKIP LOCKED)?")
+LOCKED = [
+    "session.query(A).filter(A.x == 1).with_for_update().all()",
+    "session.query(A, B).join(B).with_for_update(of=B, nowait=True).all()",
+    "session.query(A.id).with_for_update(read=True).order_by(A.id).limit(2).all()",
+    "session.query(A).options(joinedload(A.bs)).with_for_update(skip_locked=True).limit(2).all()",
+    "session.query(A).with_for_update(key_share=True).first()",
+    "session.query(A).with_for_update(of=[A]).one_or_none()",
+    "session.query(A.id).with_for_update().scalar()",
+    "session.query(A).filter(session.query(B).filter(B.a_id == A.id).with_for_update().exists()).all()",
+    "session.query(A).filter(A.id.in_(select(session.query(B.a_id).with_for_update().subquery()))).all()",
+    "[a for a in session.query(A).with_for_update()]",
+]
+
+
+@pytest.mark.parametrize("legacy", LOCKED)
+def test_same_lock(engine: Engine, legacy: str) -> None:
+    """The translated snippet has the same locks in the same order in its SQL for PostgreSQL: SQLite has none."""
+    ran: list[list[str]] = []
+    for snippet in (legacy, translate_expression(legacy)):
+        with Session(engine) as session:
+            ran.append(statements := [])
+            event.listen(
+                session,
+                "do_orm_execute",
+                lambda state, into=statements: into.append(str(state.statement.compile(dialect=postgresql.dialect()))),
+            )
+            outcome(session, snippet)
+    legacy_locks, locks = (LOCK.findall(" ".join(statements)) for statements in ran)
+    assert locks == legacy_locks != []
 
 
 @pytest.mark.parametrize("legacy", SHAPES)

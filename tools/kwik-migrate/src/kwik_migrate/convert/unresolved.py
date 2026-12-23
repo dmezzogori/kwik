@@ -11,6 +11,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 import libcst
+import libcst.matchers as m
 
 from kwik_migrate.convert import names, signatures
 from kwik_migrate.convert.called import find_called
@@ -18,12 +19,13 @@ from kwik_migrate.convert.callers import find_callers, given_away
 from kwik_migrate.convert.contexts import VARIANT
 from kwik_migrate.convert.coroutines import Coroutines
 from kwik_migrate.convert.hidden_names import HiddenNames, root_of
-from kwik_migrate.convert.inference import PROPERTIES
+from kwik_migrate.convert.inference import PROPERTIES, WITHOUT_MEMBERS
 from kwik_migrate.convert.receivers import SESSION_NAMES, ReceiverReader
 from kwik_migrate.convert.resolve import Resolved, resolve_call
-from kwik_migrate.convert.scopes import LOCALS, Defined, Entered, Imported
+from kwik_migrate.convert.scopes import LOCALS, Defined, Entered, Imported, Received
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.sync_objects import value_behind
+from kwik_migrate.convert.tables import names_in
 from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
@@ -456,12 +458,37 @@ class UnresolvedCalls:
                 return []
             if self._is_result(func.value, site):
                 return []
+            if self._is_dictionary(func.value, site.scope):  # unless what has the method has items as well
+                fitting = [name for name in fitting if self._has_items(name.rpartition(".")[0])]
         callees = self.reader.read(func, site.scope)
         named = {thing.name for thing in callees if thing.kind == "function"}
         if not callees or any(self._may_be_function(thing, method) for thing in callees):
             is_open = isinstance(func, libcst.Name) or method in self._put_in_objects
             return [name for name in fitting if is_open or name in self._kept or not self._is_local(name)]
         return [name for name in fitting if name in named]
+
+    def _is_dictionary(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether a parameter is asked for texts as its keys, and all else that is done with it fits that."""
+        function = self._symbols.raw_functions.get(scope)
+        name = node.value if isinstance(node, libcst.Name) else ""
+        if function is None or not all(isinstance(one, Received) for one in scope.bindings.get(name, [None])):
+            return False
+        one, body = m.Name(name), function.node.body
+        item = m.Subscript(value=one, slice=[m.SubscriptElement(m.Index(m.SimpleString()))])
+        method = m.Attribute(value=one, attr=m.MatchIfTrue(lambda attr: hasattr(dict, attr.value)))
+        others = method | m.Return(one) | m.StarredDictElement(one) | m.Arg(one, star="**")
+        others |= m.ComparisonTarget(m.In() | m.NotIn(), one)
+        items, count = len(m.findall(body, item)), sum(used.value == name for used in names_in(body))
+        return items > 0 and items + len(m.findall(body, others)) == count
+
+    def _has_items(self, cls: str) -> bool:
+        """Tell whether an object of a class of the project may be asked for items, as by a base from elsewhere."""
+        symbols = self._symbols
+        known = {*symbols.classes, *symbols.manifest.symbols, *WITHOUT_MEMBERS}
+        return cls in symbols.classes and any(
+            symbols.find_method(one, "__getitem__") or not known.issuperset(symbols.mro(one))
+            for one in symbols.family(cls)
+        )
 
     def _methods_told(self, func: libcst.Attribute, scope: Scope) -> set[str]:
         """Return the methods that a call may run when all classes of its object have an entry where it is made."""

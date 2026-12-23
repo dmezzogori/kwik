@@ -27,7 +27,7 @@ from kwik_migrate.convert.analysis import analyse
 from kwik_migrate.convert.celery import bodies_of_tasks, split_tasks
 from kwik_migrate.convert.client_uses import ClientUses
 from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
-from kwik_migrate.convert.findings import PLACES
+from kwik_migrate.convert.findings import BIND_SESSIONS, PLACES
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.patches import (
     ASYNC_MOCK,
@@ -73,7 +73,7 @@ REQUEST_IT = (
 OWN_SESSION = "`_get_session` is overridden here, which gives an `AsyncSession` in 2.0"
 REMOVE_IT = (
     "remove it: `client` puts the sessions of the application on the connection of the test; for another application, "
-    "send the requests inside `async with bind_app_sessions(app, session):`, of `kwik.testing.fixtures`"
+    f"send the requests inside {BIND_SESSIONS}"
 )
 MOCK_IT = (
     "give it an async mock, to go on seeing what the application does with its session: an `async def` override that "

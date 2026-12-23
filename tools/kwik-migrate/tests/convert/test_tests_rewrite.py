@@ -1957,6 +1957,7 @@ def test_the_lifespan_of_a_client_that_is_made_by_hand(tmp_path: Path, source: s
     """The advice names it where a ``with`` enters the client, also when a helper makes it for that."""
     [entry] = [one for one in converted(tmp_path, test_a=f"{SMALL}{source}").entries if one.code == "CV061"]
     assert ("LifespanTask(app)" in (entry.fix or "")) == has_lifespan
+    assert "where `session` is the fixture of that name" in (entry.fix or "")
 
 
 GIVE_A_MANAGER = """
@@ -2558,6 +2559,7 @@ def test_overrides_of_the_session(tmp_path: Path, override: str, is_reported: bo
     entries = [one for one in converted(tmp_path, test_a=source).entries if one.code == "CV055"]
     line = override.splitlines()[-1].strip()
     assert [source.splitlines()[one.line - 1].strip() for one in entries] == [line] * is_reported
+    assert all("where `session` is the fixture of that name" in (one.fix or "") for one in entries)
 
 
 OWN_DATABASE = """

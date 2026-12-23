@@ -83,6 +83,15 @@ TABLE = [
         "session.query(A.id).execution_options(**options).first()",
         "session.execute(select(A.id).execution_options(**options).limit(1)).first()",
     ),
+    # .with_for_update()
+    (
+        "session.query(A).filter(A.x == 1).with_for_update().one()",
+        "session.execute(select(A).filter(A.x == 1).with_for_update()).scalars().unique().one()",
+    ),
+    (
+        "session.query(A.id).with_for_update(of=A, skip_locked=True).order_by(A.id).first()",
+        "session.execute(select(A.id).with_for_update(of=A, skip_locked=True).order_by(A.id).limit(1)).first()",
+    ),
     # .update() / .delete()
     (
         "session.query(A).filter_by(x=1).update({A.y: 2}, synchronize_session=False)",
@@ -261,6 +270,9 @@ def test_name_bound_to_something_else_is_refused(source: str) -> None:
         ("session.query(A).execution_options(x=1).count()", "QY011"),
         ("session.query(A).execution_options(x=1).get(1)", "QY011"),
         ("session.query(A).execution_options(x=1).update({A.y: 2})", "QY011"),
+        ("session.query(A).with_for_update().get(1)", "QY011"),
+        ("session.query(A).with_for_update().count()", "QY011"),
+        ("session.query(A).with_for_update().delete()", "QY011"),
         # filter_by on several entities or on columns
         ("session.query(A, B).filter_by(x=1).all()", "QY016"),
         ("session.query(A.id).filter_by(x=1).all()", "QY016"),

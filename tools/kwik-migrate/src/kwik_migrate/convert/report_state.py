@@ -120,7 +120,7 @@ WORKER_CLIENTS = "kwik.testing.fixtures.worker_client."
 OWN_CLIENT = (
     "for a client of another application than that of `kwik_app`, make a fixture that starts it with "
     "`LifespanTask(app)` of `kwik.testing.lifespan`, and gives a `KwikClient(app)` of `kwik.testing` inside "
-    "`async with bind_app_sessions(app, session):` of `kwik.testing.fixtures`; for any other use, remove it"
+    f"{findings.BIND_SESSIONS}; for any other use, remove it"
 )
 READS_BY_HAND = "`{}` uses `{}` without awaiting: {}"
 READ_ASYNC = (

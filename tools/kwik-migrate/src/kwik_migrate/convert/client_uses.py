@@ -25,6 +25,7 @@ from libcst.metadata import ParentNodeProvider
 from kwik_migrate.convert import names
 from kwik_migrate.convert.client_hooks import ClientHooks
 from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
+from kwik_migrate.convert.findings import BIND_SESSIONS
 from kwik_migrate.convert.given_hooks import EVENT_HOOKS
 from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.patches import code_of, is_inside
@@ -51,8 +52,7 @@ OF_TESTED = (
 )
 OF_OTHER = (
     "for the application of `kwik_app`, request the fixture `client`; for another one, make a "
-    "`kwik.testing.KwikClient(app)` in each test, inside `async with bind_app_sessions(app, session):`, of "
-    "`kwik.testing.fixtures`{}. `await` the requests of either"
+    f"`kwik.testing.KwikClient(app)` in each test, inside {BIND_SESSIONS}{{}}. `await` the requests of either"
 )
 LEAVE_OWN = (
     "leave it: it works as it is, with an application of the test's own. When its requests have to share the session "

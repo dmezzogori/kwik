@@ -175,7 +175,6 @@ def test_unterminated(source: str) -> None:
         "yield_per(10)",
         "cte()",
         "correlate(A)",
-        "with_for_update()",
         "select_from(A)",
         "union(B)",
     ],
