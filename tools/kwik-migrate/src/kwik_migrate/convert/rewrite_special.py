@@ -301,7 +301,7 @@ class SpecialRewrites(Hook):
 
     def _note_missing(self, call: libcst.Call, updated: libcst.Call) -> None:
         """Report a method that the async class lacks."""
-        func, found = call.func, self._async_owner(call)
+        func, found = call.func, self._async_owner(call) or self._analysis.missing.get(call)
         if found is None or found.kind != "session_unknown" or found.target in {QUERY, *names.STARTS}:
             return
         self._report_unknown(call, func, libcst.ensure_type(updated.func, libcst.Attribute).value, found)

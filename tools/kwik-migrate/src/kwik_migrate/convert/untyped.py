@@ -23,7 +23,7 @@ import libcst
 
 from kwik_migrate.convert import arguments, names
 from kwik_migrate.convert.inference import argument
-from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, method_of, resolve_call
+from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Resolved, Unresolved, method_of, resolve_call
 from kwik_migrate.convert.sync_objects import SyncNeed, listened, may_be_inside, sync_need, value_behind
 from kwik_migrate.convert.uses import CallSite, call_in_thread, given_to, handed_to, is_mixed
 from kwik_migrate.convert.values import ANYTHING, ASYNC, LITERAL_NONE, PLAIN, SYNC, UNPROVEN, Handed, State, pack
@@ -57,7 +57,7 @@ class UntypedUse:
 
     With ``is_mixed``, one source of the object is certainly sync, and others become async. ``need`` says what a call
     of a library needs a sync object for, when it is one that gets the async one, and ``listened`` is the object that a
-    listener is put on.
+    listener is put on. A ``missing`` method is one that the async object does not have.
     """
 
     site: CallSite
@@ -66,6 +66,7 @@ class UntypedUse:
     is_mixed: bool
     need: SyncNeed | None = None
     listened: libcst.BaseExpression | None = None
+    missing: Resolved | None = None
 
 
 def awaitable_name(method: str, kind: str | None, symbols: SymbolIndex, *, is_entered: bool) -> str | None:
@@ -83,6 +84,24 @@ def awaitable_name(method: str, kind: str | None, symbols: SymbolIndex, *, is_en
         if known is not None and (known.context_manager if is_entered else known.awaitable):
             return f"{candidate}.{method}" if owner is not None else method
     return None
+
+
+def missing_method(method: str, kind: str | None, symbols: SymbolIndex) -> Resolved | None:
+    """
+    Return a method that an object of ``kind`` has only while it is sync, None for others and those of Python.
+
+    One that a class of the project adds to it is none either: nothing shows of which class the object is. The function
+    may also get another of these objects, which has the method.
+    """
+    owner = CONVERTED_OWNERS.get(kind or "")
+    if kind is None or owner is None or method.startswith("__") or method in names.STARTS:
+        return None
+    if any(method_of(one, method, symbols.manifest) is not None for one in CONVERTED_OWNERS.values()):
+        return None
+    own = (cls for base in (kind, names.ASYNC_CLASSES.get(kind, kind)) for cls in symbols.subclasses(base))
+    if any(symbols.find_method(cls, method) in symbols.functions for cls in own):
+        return None
+    return Resolved(method, "session_unknown", owner)
 
 
 def given_to_wrapper(
@@ -454,9 +473,13 @@ class UntypedReader:
                 # A transaction that is begun and dropped, or that ``with`` begins and ends.
                 if target is None and (site.node in self._code.statements or self._is_begun_by_with(site)):
                     target = awaitable_name(func.attr.value, holder.kind, self._symbols, is_entered=True)
+                missing = missing_method(func.attr.value, holder.kind, self._symbols) if call is site.node else None
                 if target is not None:
                     self.named.pop(func, None)  # a thread runs it, as this one says
                     yield UntypedUse(self._at(site), site, target, is_mixed(holder))
+                elif missing is not None and not self._is_asked_for(func.value, scope):
+                    name = f"{missing.owner}.{missing.target}"
+                    yield UntypedUse(self._at(site), site, name, is_mixed(holder), missing=missing)
         for item in self._entered.get(scope, ()):
             if (item.node, "enter") in self._known or item.node in self._settled:
                 continue
@@ -467,6 +490,15 @@ class UntypedReader:
             if (value.state == State.ASYNC or is_mixed(value)) and value.kind in ENTERED and None in value.entered:
                 target = (value.kind or "").rpartition(".")[2]
                 yield UntypedUse(self._at(item), item, target, is_mixed(value))
+
+    def _is_asked_for(self, node: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether a function asks what an object is, as with ``isinstance(db, AsyncSession)``, and may branch."""
+        return any(
+            site.node.args
+            and site.node.args[0].value.deep_equals(node)
+            and self._symbols.resolve(site.node.func, scope) in names.ASKS_WHAT_IT_IS
+            for site in self._calls.get(scope, ())
+        )
 
     def _is_begun_by_with(self, site: Site[libcst.Call]) -> bool:
         """Tell whether a method that ``with`` calls makes a transaction and keeps it, for the other one to end it."""

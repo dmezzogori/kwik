@@ -628,15 +628,16 @@ class _Rules:
 
         It is reported whether or not the function is converted: a function, or the factory of its session, may stay
         sync only because the query is all that it does. Code of the sync side is not reported, where ``query`` still
-        works, unless an earlier run made its session an async one. Not seen: ``session.query`` that is passed on, and a
-        session that nothing in the function shows to be one, as a parameter without annotation or the variable of a
-        comprehension.
+        works, unless an earlier run made its session an async one. A session that nothing in the function shows to be
+        one, as a parameter without annotation, counts where async code gives it. Not seen: ``session.query`` that is
+        passed on, and the variable of a comprehension.
         """
         for site in self._reported_queries:
             is_async = self._symbols.origins.is_async_class(self._symbols.type_of(site.node.value, site.scope))
             verb = "is" if is_async else "becomes"
             message = LEFT_QUERY.format(self._shown(site.module, site.node), site.caller, verb)
-            is_kept = site.caller in self._facts.pinned
+            # What some callers give an async session is no matter of one side.
+            is_kept = site.caller in self._facts.pinned and is_async
             is_test = site.module in self._facts.test_modules
             own = findings.fix_test(site.caller, self._symbols) if is_test else findings.OWN_SYNC
             line, fix = self._line(site.module, site.node.attr), own if is_kept else TRANSLATE
@@ -645,6 +646,8 @@ class _Rules:
     @cached_property
     def _reported_queries(self) -> list[Site[libcst.Attribute]]:
         calls = [call.site for call in self._calls if call.method == QUERY and self._becomes_async(call)]
+        missing = self._analysis.missing
+        calls += (one for one in self._code.calls if one.node in missing and missing[one.node].target == QUERY)
         return [_at(site, libcst.ensure_type(site.node.func, libcst.Attribute)) for site in calls]
 
     def _becomes_async(self, call: SessionCall) -> bool:

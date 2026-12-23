@@ -971,7 +971,7 @@ class Facts:
         info = self.symbols.functions[function]
         reader = UntypedReader(self.symbols, self.graph, self.uses, frozenset(), frozenset())
         return any(
-            use.code.caller == around.wrapper.name
+            use.code.caller == around.wrapper.name and use.missing is None
             for around in self.uses.decorators.of(info).wrappers
             if around.wrapper is not None
             and around.wrapper.node.asynchronous is None

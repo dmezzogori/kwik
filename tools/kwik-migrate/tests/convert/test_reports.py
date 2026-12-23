@@ -1378,6 +1378,54 @@ def test_a_listener_that_a_test_calls(tmp_path: Path) -> None:
     assert [entry.code for entry in result.entries if entry.path.stem == "m"] == ["CV072", "CV072"]
 
 
+FILL = "def fill(s):\n    {}\n"
+FILLS = f"{ROUTE}fill(session)\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"{FILL.format('return s.query(Book).all()  # CV039')}{FILLS}",
+        f"{FILL.format('s.bulk_save_objects([])  # CV025')}{FILLS}",
+        f"{FILL.format('s.scalar(1)  # CV022')}    q = s.query(Book)  # CV039\n    return q.all()\n{FILLS}",
+        f"def fill(*args):\n    return deep(args[0])\ndef deep(s):\n    return s.query(Book).all()  # CV039\n{FILLS}",
+        f"{FILL.format('return s.query(Book).all()  # CV039')}ALL = {{1: fill}}\n{ROUTE}ALL[ctx.key](session)\n",
+        f"async def fill(s):\n    return s.query(Book).all()  # CV039\n{WITH_X}await fill(session)\n",
+        (
+            "class Shelves:\n    def __init__(self, db):\n        self.db = db\n"
+            f"    def all(self):\n        return self.db.query(Book).all()  # CV039\n{ROUTE}Shelves(session).all()\n"
+        ),
+        # On an engine too, and what the sync side calls as well.
+        (
+            f"engine = create_engine('x')\n{ROUTE}create_session(engine).scalar(1)\n    run(engine)\n"
+            "def run(e):\n    e.has_table(1)  # CV025\n"
+        ),
+        f"{FILL.format('return s.query(Book).all()  # CV039')}{FILLS}def main():\n    fill(Session(eng))\n",
+        # There it works: on the sync side alone, for ``run_sync``, and where a class of the project has the method.
+        f"{FILL.format('return s.query(Book).all()')}def main():\n    fill(Session(eng))\n",
+        f"{FILL.format('return s.query(Book).all()')}{WITH_X}await session.run_sync(fill)\n",
+        f"class Own(Session):\n    def query(self, x):\n        return x\n{FILL.format('return s.query(1)')}{FILLS}",
+        f"{FILL.format('s.expunge_all(), s.in_transaction(), s.sync_session.query(1)')}{FILLS}",
+        f"{FILL.format('return hasattr(s, "query") and s.query(1)')}{FILLS}",
+        # The object may be a session as well.
+        (
+            f"engine = create_engine('x')\n{ROUTE}create_session(engine).scalar(1)\n    bind(engine)\n"
+            "def bind(e):\n    return e.sync_engine if made(e) else e.get_bind()\n"
+        ),
+    ],
+)
+def test_what_an_async_object_does_not_have_in_code_without_types(tmp_path: Path, source: str) -> None:
+    """It is reported as with a type, also in a second run: nothing else would say that the call fails."""
+    one = Meeting("", source)
+    first = converted(tmp_path, [one])
+    assert places(first) == expected([one])
+    for path, text in first.sources.items():
+        path.write_text(text, encoding="utf-8")
+    again = convert(tmp_path, Config.load(tmp_path), Manifest.load())
+    codes = [[code for _, code in places(result).get("p0", [])] for result in (first, again)]
+    assert codes[0] == codes[1]
+
+
 def entries_of(root: Path, source: str) -> list[Entry]:
     """Return the entries of a module whose ``Holder`` code of the sync side makes."""
     return [entry for entry in converted(root, [Meeting("", source, HOLDS)]).entries if entry.path.stem == "p0"]

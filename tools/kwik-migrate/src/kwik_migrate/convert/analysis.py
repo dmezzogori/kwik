@@ -298,6 +298,12 @@ class Analysis:
     A method of a fake in the tests that stays sync is one too, with the method whose place it takes. Each has one
     ``CV054`` among the ``entries``.
     """
+    missing: dict[libcst.CSTNode, Resolved]
+    """
+    The calls of a method that the async class lacks, where only the callers of the function show that it is one.
+
+    In ``def fill(db): db.query(Book)`` that is ``query``. Of an object with a type, ``async_method`` tells it.
+    """
     retyped_functions: dict[str, tuple[str, ...]]
     """
     The parameters whose annotation changes, by function, with ``return`` for what it returns or yields.
@@ -573,6 +579,7 @@ def analyse(
         factory_sites=outcome.factories(of_maker=False),
         maker_calls=outcome.factories(of_maker=True),
         listener_targets=_in_order(outcome.listened),
+        missing=outcome.missing,
         passed_factories=frozenset(),
         split_needed=dict(sorted(outcome.split.items())),
         sync_tests={},
@@ -646,6 +653,7 @@ class _Outcome:
         self.loops: dict[CallSite, str] = {}
         self.offloaded: dict[CallSite, str] = {}
         self.listened: dict[CallSite, str] = {}
+        self.missing: dict[libcst.CSTNode, Resolved] = {}
         self.always: set[tuple[str, str]] = set()
         """The parameters, each with its function, that a listener is put on and every call gives an async object."""
         self.tables: dict[CallSite, str] = {}
@@ -1441,7 +1449,8 @@ class _Outcome:
         givers = {edge.caller for edge in facts.graph.edges if edge.node in facts.uses.gives_async}
         starts = [info.scope for info in facts.symbols.function_of.values() if info.name in givers]
         uses = reader.read([scope for scope in starts if scope.name in facts.on_kept_side])
-        return {use.code.caller for use in uses} | {facts.uses.factories[one].code.caller for one in reader.stale}
+        fails = {use.code.caller for use in uses if use.missing is None}  # a missing method has its own entry
+        return fails | {facts.uses.factories[one].code.caller for one in reader.stale}
 
     def _leave(self, use: Use) -> None:
         """Record a use of a session that stays sync, when async code would have had an async one."""
@@ -2174,6 +2183,9 @@ class _Outcome:
                 continue
             if use.need is None and self._handler_of(use.code.caller) is not None:
                 self._place_in_handler(use.site, use.target, use.code.caller)
+                continue
+            if use.missing is not None:
+                self.missing[use.code.node] = use.missing
                 continue
             if use.need is not None and not use.is_mixed:
                 self._place_need(use.code, use.site, use.target, use.need.kind)

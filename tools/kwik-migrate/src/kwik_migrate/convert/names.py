@@ -749,6 +749,9 @@ LOG_METHODS = frozenset(
 )
 """The methods of a logger, which put the arguments after a text into it."""
 
+ASKS_WHAT_IT_IS = frozenset({"builtins.hasattr", "builtins.isinstance", "builtins.type"})
+"""What code asks of an object before it does one thing or another."""
+
 ONLY_LOOKED_AT = (ONLY_READ | ASKS_FOR_COROUTINE | {f"builtins.{name}" for name in ("bool", "len", "type")}) - {
     "builtins.getattr",
     "functools.update_wrapper",
