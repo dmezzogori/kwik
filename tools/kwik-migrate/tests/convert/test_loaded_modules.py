@@ -137,6 +137,8 @@ OF_PROJECT = {
         ("", "import_module('app').m.fill(session)"),
         ("", "getattr(import_module('app.m'), 'fill')(session)"),
         ("fill = import_module('app.m').fill\n", "fill(session)"),
+        ("", "__import__('app.m', fromlist=['x']).fill(session)"),
+        ("NAME = 'm'\n", "getattr(__import__(f'app.{NAME}', fromlist=['x']), 'fill')(session)"),
     ],
 )
 def test_a_function_of_the_project_that_is_converted(tmp_path: Path, before: str, call: str) -> None:
@@ -320,6 +322,29 @@ def test_a_plugin_that_gets_an_async_one(tmp_path: Path, name: str) -> None:
     )
     done = convert_files(tmp_path, {"src/app/m.py": source})
     assert (done.entries, done.files["src/app/m.py"]) == ([], source)
+
+
+@pytest.mark.parametrize("parameter", ["one", "one: Any"])
+@pytest.mark.parametrize("given", ["engine", "make"])
+def test_a_plugin_that_gets_one_from_a_dependency(tmp_path: Path, parameter: str, given: str) -> None:
+    """Without its class, what it comes from shows whether it is async already, or only becomes it in this run."""
+    source = (
+        "from importlib import import_module\nfrom typing import Any\nfrom fastapi import APIRouter, Depends\n"
+        "from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine\n"
+        "engine = create_async_engine('x')\nmake = async_sessionmaker(engine)\nrouter = APIRouter()\n"
+        "PLUGIN = import_module('vendor.plugin')\n"
+        f"async def get_one():\n    return {given}\n@router.get('/')\n"
+        f"async def route({parameter}=Depends(get_one)):\n    PLUGIN.touch(one)\n"
+    )
+    done = convert_files(tmp_path / "right", {"src/app/m.py": source})
+    assert (done.entries, done.files["src/app/m.py"]) == ([], source)
+    given = given.replace("make", "SessionLocal")
+    own = f"from typing import Any\ndef get_one():\n    return {given}\n@router.get('/one')\n"
+    source = f"{WITH_ENGINE}{own}def other({parameter}=Depends(get_one)):\n    PLUGIN.touch(one)\n"
+    first = convert_files(tmp_path / "first", {"src/app/m.py": source})
+    [edit] = [entry for entry in first.entries if entry.severity == "edit"]
+    assert (edit.code, "`app.m.other` uses `touch`" in edit.message) == ("CV030", True)
+    assert convert_files(tmp_path / "second", {"src/app/m.py": first.files["src/app/m.py"]}).entries == []
 
 
 def test_an_async_test_that_gives_a_plugin_the_engine(tmp_path: Path) -> None:

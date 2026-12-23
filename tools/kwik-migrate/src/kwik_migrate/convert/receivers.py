@@ -56,8 +56,12 @@ HOLDERS = frozenset(
     }
 )
 """The packages whose functions and objects give back what they got: an item, a copy, the value of a variable."""
-GIVING = frozenset(f"builtins.{name}" for name in ("getattr", "max", "min", "next", "type"))
-"""The functions of Python that do so; its other names are classes, or give something of their own."""
+GIVING = frozenset(f"builtins.{name}" for name in ("__import__", "getattr", "max", "min", "next", "type"))
+"""
+The functions of Python that do so, or give a module, which may be one of the project.
+
+Its other names are classes, or give something of their own.
+"""
 TYPE = "builtins.type"
 PLAIN = ("builtins.bool", "builtins.int", "builtins.open", "builtins.str")
 """What has nothing but texts and numbers in it."""

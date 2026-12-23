@@ -770,7 +770,9 @@ class _Finder:
         plain = [one for info in givers if info is not None and not info.is_async for one in info.parameters]
         is_of_kwik = any(one.fixture and one.annotation is None and one.type == type_ for one in plain)
         is_named = self._symbols.origins.is_async_class(type_) and not is_of_kwik
-        return is_named or self._symbols.origins.is_async_today(node, scope)
+        # Without a class, as what a dependency gives, it becomes async only where this run rewrites what makes it.
+        is_made = type_ not in names.ANY_OBJECT or any(isinstance(one, FactorySite) for one in value.conditions)
+        return is_named or not is_made or self._symbols.origins.is_async_today(node, scope)
 
     def _read_set(self, target: libcst.BaseExpression, site: Site[libcst.BaseExpression]) -> None:
         """Add an async connection that is set for the ``env.py`` of Alembic, which is sync code."""
