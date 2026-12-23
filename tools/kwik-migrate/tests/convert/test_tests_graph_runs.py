@@ -460,10 +460,17 @@ def converted_again(root: Path, names: Iterable[str]) -> list[Entry]:
 
 
 def passes_when_followed(found: Run, tmp_path: Path, sources: dict[str, str]) -> None:
-    """Assert that all tests pass once what the entries say is done, and that nothing is left to do."""
+    """
+    Assert that all tests pass once what the entries say is done, and that nothing is left to do.
+
+    A session that only the client of kwik refuses is made as before, so its entry is there again.
+    """
     root = tmp_path / "project"
     assert follow(found.project.entries, sources) == found.analysis.sync_tests.keys()
-    assert converted_again(root, sources) == []
+    left = [entry.path for entry in found.project.entries if MAKE_SESSION in (entry.fix or "")]
+    again = converted_again(root, sources)
+    assert [entry.path for entry in again if MAKE_SESSION in (entry.fix or "")] == left
+    assert [entry for entry in again if MAKE_SESSION not in (entry.fix or "")] == []
     passed, said = run(root, tmp_path / "two")
     assert passed == dict.fromkeys(found.passed, True), said
 

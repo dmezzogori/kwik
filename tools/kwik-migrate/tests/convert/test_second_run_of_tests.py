@@ -77,6 +77,29 @@ STEPS: dict[str, tuple[str, str, dict[str, str]]] = {
         ),
         {"(unittest.TestCase)": ""},
     ),
+    **{
+        f"a session of the tests that the client of kwik refuses: {how}": (
+            (
+                f"{PLUGIN}from kwik.database import create_session\n"
+                "from kwik.testing.fixtures import rolled_back_session\n"
+                f"@pytest.fixture\ndef session(engine, kwik_schema):  # CV081e CV081e -\n{body}"
+            ),
+            "def test_a(session):\n    session.flush()\n",
+            {wrong: "async with rolled_back_session(engine) as made:\n        yield made\n"},
+        )
+        for how, body, wrong in (
+            (
+                "entered",
+                "    with create_session(engine) as made:\n        yield made\n",
+                "async with create_async_session(engine) as made:\n        yield made\n",
+            ),
+            (
+                "kept",
+                "    made = create_session(engine)\n    made.flush()\n    yield made\n",
+                "made = create_async_session(engine)\n    await made.flush()\n    yield made\n",
+            ),
+        )
+    },
     "a session of a function that is given away, in a test of `unittest`": (
         "",
         (

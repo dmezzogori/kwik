@@ -56,7 +56,7 @@ from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.models import Models
 from kwik_migrate.convert.origins import ASYNC_CLASSES
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
-from kwik_migrate.convert.scopes import GET_FIXTURE, LOCALS, Derived, Received
+from kwik_migrate.convert.scopes import GET_FIXTURE, LOCALS, Assigned, Derived, Entered, Received
 from kwik_migrate.convert.transform import Hook
 from kwik_migrate.convert.values import Handed, State
 
@@ -1077,6 +1077,8 @@ USED_BY_KWIK = "the other fixtures of kwik use what it gives"
 GIVE_ASYNC = "make it give that"
 MAKE_SESSION = "make the session with `rolled_back_session(engine)`: kwik's `client` refuses one made in another way"
 AGAIN = "convert again: what uses it here stays as it is until then"
+MADE_OTHERWISE = frozenset({"kwik.database.create_async_session", "kwik.database.async_session_scope"})
+"""What makes a session that does not record its connection, as ``rolled_back_session`` does for kwik's ``client``."""
 CHECK_OTHER = "check that it still does what is needed next to the fixtures of 2.0, or remove it"
 WITHOUT_TABLES = "`{}` gets kwik's `engine` alone, which no longer creates the tables"
 REQUEST_SCHEMA = "request `kwik_schema` too"
@@ -1242,6 +1244,7 @@ class _Overrides:
             says = f"{says}, {OTHER_FATES[spec.fate]}"
         elif spec.fate == "retyped":
             is_right = function is not None and (self._builds_client(fixture) or self._is_settled(function, spec))
+            is_right = is_right and not (fixture.name == SESSION and self._is_refused(function))
             is_converted = function is not None and self._gives_async(function, spec)
             if given is None and (is_right or not (is_converted or self._is_used_by_async(fixture))):
                 return None
@@ -1265,6 +1268,7 @@ class _Overrides:
         if any(fixture.name in requested for requested in names.KWIK_REQUESTS.values()):
             fix = f"{fix}: {USED_BY_KWIK}"
         is_right = all(condition.factory not in names.ASYNC_FACTORIES for condition in made)
+        is_right = is_right and not (converted is not None and self._is_refused(converted))
         return fix if is_right or not is_session else f"{fix}, and {MAKE_SESSION}"
 
     def _functions_given(self, fixture: RawFunction) -> list[str]:
@@ -1300,6 +1304,23 @@ class _Overrides:
         is_async = passes_on or (value.state == State.ASYNC and not needs)
         # Nothing shows whether what it does with the one of kwik is written for 2.0, unless it can await.
         return is_async and (can_await or not passes_on)
+
+    def _is_refused(self, fixture: RawFunction | None) -> bool:
+        """Tell whether a fixture gives a session that kwik's ``client`` refuses, and that is an async one by now."""
+        if fixture is None:
+            return False
+        given = [(value, fixture.scope) for value in (*fixture.yielded, *fixture.returned)]
+        for node, scope in given:  # it grows
+            match node:
+                case libcst.Name(value=name):
+                    for binding in self._symbols.possible_bindings(name, scope)[1]:
+                        if isinstance(binding, Entered):
+                            given.append((binding.context, binding.scope))
+                        elif isinstance(binding, Assigned) and isinstance(binding.value, libcst.Call):
+                            given.append((binding.value, binding.scope))
+                case libcst.Call(func=func) if self._symbols.resolve(func, scope) in MADE_OTHERWISE:
+                    return True
+        return False
 
     def _is_used_by_async(self, fixture: FixtureAt) -> bool:
         """Tell whether something async gets a fixture, or nothing in sight gets it: a fake for sync code is right."""
