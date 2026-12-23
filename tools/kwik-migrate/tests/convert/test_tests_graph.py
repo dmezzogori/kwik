@@ -514,6 +514,13 @@ def test_tables_that_are_left(tmp_path: Path, body: str) -> None:
         # These are of 2.0 already.
         ("@pytest.fixture\nasync def session(session):\n    await session.flush()\n    return session\n", []),
         ("@pytest.fixture\ndef user_factory():\n    async def _make(): ...\n    return _make\n", []),
+        (
+            (
+                "from sqlalchemy.ext.asyncio import AsyncSession\n@pytest.fixture\nasync def session(engine):\n"
+                "    session = AsyncSession(engine)\n    async with session as session:\n        yield session\n"
+            ),
+            [],
+        ),
     ],
 )
 def test_which_overrides_are_reported(tmp_path: Path, conftest: str, expected: list[str]) -> None:

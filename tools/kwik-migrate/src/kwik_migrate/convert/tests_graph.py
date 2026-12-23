@@ -582,20 +582,27 @@ class _Reader(CallableReader):
                 value=value, slice=[libcst.SubscriptElement(slice=libcst.Index(value=libcst.Integer() as index))]
             ) if self._stops and (expression, scope, frames) not in seen:
                 return self._part(value, scope, (index.evaluated_value,), frames, {*seen, (expression, scope, frames)})
-            case libcst.Attribute(value=marker, attr=libcst.Name(value=method)) if method == DEPENDENCY:
-                if found := self._given_to_marker(marker, scope, frames, seen):
+            case libcst.Attribute(value=marker, attr=libcst.Name(value=method)) if (
+                method == DEPENDENCY and self._markers is None  # no marker is what another one was given
+            ):
+                # Each call of a function has a frame of its own, so a marker that is made of itself is known by them.
+                key = expression, tuple(frame.passing.call for frame in frames)
+                if key in seen:
+                    return []
+                seen.add(key)
+                if (found := self._given_to_marker(marker, scope, frames, seen)) is not None:
                     return found
         return super()._read(expression, scope, frames, seen)
 
     def _given_to_marker(
         self, marker: libcst.BaseExpression, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]
-    ) -> list[Thing]:
-        """Return what ``Depends(...)`` was given, when an expression can be nothing else than that."""
+    ) -> list[Thing] | None:
+        """Return what ``Depends(...)`` was given, None when an expression may be something else than that."""
         outer, self._markers = self._markers, []
         things, given = self._read(marker, scope, frames, {*seen}), self._markers
         self._markers = outer
         if not things or any(one != MARKER for one in things):
-            return []
+            return None
         self.is_through = True
         return [thing for value, at, inside in given for thing in self._read(value, at, inside, seen)]
 
@@ -917,6 +924,8 @@ class _Builder:
                 for function, passing in functions
             )  # what the application does with it is not read
         name = self._symbols.resolve(call.func, site.scope) or ""
+        if name in names.DEPENDENCY_MARKERS:
+            return True  # FastAPI awaits a coroutine function, and ``_given_to_marker`` finds it for a test
         if name == names.PARTIAL:
             return arg is call.args[0]
         return name.startswith("builtins.") and name not in names.SYNC_CONSUMERS | KEEPING
@@ -1428,10 +1437,10 @@ class _Overrides:
             match node:
                 case libcst.Name(value=name):
                     for binding in self._symbols.possible_bindings(name, scope)[1]:
-                        if isinstance(binding, Entered):
-                            given.append((binding.context, binding.scope))
-                        elif isinstance(binding, Assigned) and isinstance(binding.value, libcst.Call):
-                            given.append((binding.value, binding.scope))
+                        match binding:
+                            case Entered(context=value, scope=at) | Assigned(value=libcst.Call() as value, scope=at):
+                                # ``with session as session`` leads to itself.
+                                given += [] if (value, at) in given else [(value, at)]
                 case libcst.Call(func=func) if self._symbols.resolve(func, scope) in MADE_OTHERWISE:
                     return True
         return False

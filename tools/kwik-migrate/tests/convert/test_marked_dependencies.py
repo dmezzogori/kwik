@@ -24,6 +24,7 @@ def requires_name(name):
     return Depends(_check)
 def through(entity_id): return requires_book(entity_id)
 def either(entity_id): return requires_book(entity_id) if entity_id else requires_name("a")
+def uncached(marker): return Depends(marker.dependency, use_cache=False)
 def load(context: NoUserContext): return crud_books.get(entity_id=1, context=context)
 LOADED = Depends(load)
 class Marked:
@@ -35,7 +36,8 @@ def with_tests(tmp_path: Path, body: str) -> Project:
     """Convert an application with functions that give a ``Depends``, and a test with some lines."""
     lines = "".join(f"    {line}\n" for line in body.splitlines())
     test = (
-        "import pytest\nfrom app import guards\nfrom app.guards import LOADED, requires_book\n"
+        "import pytest\nfrom fastapi import Depends\nfrom app import guards\n"
+        "from app.guards import LOADED, requires_book\n"
         "@pytest.fixture\ndef guard(): return requires_book(1)\n"
         f"def test_a(admin_context, guard, unknown):\n{lines}"
     )
@@ -62,6 +64,25 @@ def test_a_call_of_what_a_marker_was_given(tmp_path: Path, body: str, call: str 
     assert f"await {call or body}\n" in source
     assert "async def test_a(" in source
     assert not [entry for entry in found.entries if "tests" in entry.path.parts]
+
+
+@pytest.mark.parametrize(
+    ("first", "again"),
+    [
+        ("LOADED", "marker = Depends(marker.dependency)"),
+        ("requires_book(1)", "marker = Depends(marker.dependency, use_cache=False)"),
+        ("requires_book(1)", "marker = guards.uncached(marker)"),
+        ("requires_book(1)", "marker = guards.uncached(marker)\nmarker = guards.uncached(marker=marker)"),
+        ("requires_book(1)", "for _ in range(2): marker = guards.uncached(guards.uncached(marker))"),
+        ("requires_book(1)", "\n".join(["marker = Depends(marker.dependency)"] * 9)),
+    ],
+)
+def test_a_marker_that_is_made_of_itself(tmp_path: Path, first: str, again: str) -> None:
+    """What the variable was given at first is found, and the search for it ends."""
+    found = with_tests(tmp_path, f"marker = {first}\n{again}\nmarker.dependency(admin_context)")
+    assert "    await marker.dependency(admin_context)\n" in found.files[TEST_FILE]
+    of_test = [entry for entry in found.entries if "tests" in entry.path.parts]
+    assert all(entry.message.startswith("dependency in ") for entry in of_test)  # what ``Depends`` gets there
 
 
 @pytest.mark.parametrize(
