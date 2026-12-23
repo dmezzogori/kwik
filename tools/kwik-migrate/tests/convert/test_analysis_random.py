@@ -1910,9 +1910,8 @@ def check_entries(first: Analysis, result: ConvertResult, second: Analysis, last
     second run. Of a function that nothing in sight runs, it only knows then that the session is an async one. A
     function that stays sync, and that had an entry for something in it, may be reported as a whole. So may a test that
     gives a sync session to a function which an entry of the first run names, or to one that leads there: only the
-    second run knows that it needs an async one, since the first has converted it.
-    Of a function that makes a session which stays sync, for whatever reason, it is said what it gives that session
-    to.
+    second run knows that it needs an async one, since the first has converted it. Of a function that makes a session
+    which stays sync, for whatever reason, it is said what it gives that session to.
     """
     now = names_after(first)
     known = {(entry.code, now(entry.message.split("`")[1])) for entry in result.entries}
