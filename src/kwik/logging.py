@@ -40,6 +40,7 @@ Examples:
 
 """
 
+import contextlib
 import os
 import sys
 from typing import Literal
@@ -55,9 +56,20 @@ DEFAULT_FORMAT = "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name} [{file.n
 # Get log level from environment or default to INFO
 DEFAULT_LEVEL = os.getenv("KWIK_LOG_LEVEL", "INFO")
 
-# Configure the logger with default settings
-_logger.remove()  # Remove default handler
-_logger.add(
+# The handler that loguru adds when it is imported.
+_LOGURU_HANDLER_ID = 0
+
+
+def _remove_handler(handler_id: int) -> None:
+    """Remove a handler, unless the application has removed it already."""
+    with contextlib.suppress(ValueError):
+        _logger.remove(handler_id)
+
+
+# Only the default handler: the application may have added its own before it imported kwik.
+_remove_handler(_LOGURU_HANDLER_ID)
+# The handler of kwik, which `configure_logging` replaces.
+_handler_id = _logger.add(
     sys.stderr,
     format=DEFAULT_FORMAT,
     level=DEFAULT_LEVEL,
@@ -80,7 +92,7 @@ def configure_logging(
     **kwargs: object,
 ) -> None:
     """
-    Configure the kwik logging system.
+    Configure the kwik logging system: replace the handler of kwik, and leave those that the application added.
 
     Args:
         level: Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
@@ -91,14 +103,13 @@ def configure_logging(
         **kwargs: Additional arguments passed to logger.add()
 
     """
-    # Remove existing handlers
-    _logger.remove()
+    global _handler_id  # noqa: PLW0603 - the one handler of the process that is kwik's
+    _remove_handler(_handler_id)
 
     # Use provided format or default
     fmt = format_string or DEFAULT_FORMAT
 
-    # Add new handler with specified configuration
-    _logger.add(
+    _handler_id = _logger.add(
         sys.stderr,
         format=fmt,
         level=level,

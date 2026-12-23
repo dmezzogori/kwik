@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -43,6 +42,4 @@ def loguru_messages() -> Generator[list[str], None, None]:
     try:
         yield messages
     finally:
-        # A test that reconfigures logging has already removed every handler, this one included.
-        with contextlib.suppress(ValueError):
-            logger.remove(handler_id)
+        logger.remove(handler_id)

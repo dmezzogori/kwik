@@ -658,6 +658,8 @@ with something else, say so where you make them: `ApiKey(..., prefix="tbk_")`.
 - The errors of the database no longer show the values of a row, which went to the log with them. Code that searches the
   text of an `IntegrityError` for a value has to read `error.orig.diag` instead. `POSTGRES_HIDE_PARAMETERS=False` brings
   them back: see [What a database error says](database.md#error-values).
+- The import of kwik and `configure_logging` leave the handlers that your application added to loguru. If it adds one
+  for the terminal before the import, each line now comes twice: call `logger.remove()` after the import and then add it.
 
 ### Auth session stores {#auth-stores}
 
