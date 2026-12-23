@@ -67,7 +67,7 @@ count, rows = await crud.get_multi(
 Notes:
 
 - Sorting uses a list of `(field, direction)` pairs. If not set, results default to primary key(s) ascending for stable pagination.
-- Filters are passed as keyword arguments. AutoCRUD validates both sort and filter fields; invalid fields raise `ValueError` which Kwik maps to HTTP 400.
+- Filters are passed as keyword arguments. AutoCRUD validates both sort and filter fields; invalid ones raise `BadRequestError`, a 400 for the client.
 - In routes, prefer the `ListQuery` dependency to build these parameters consistently:
 
 ```python
@@ -93,7 +93,7 @@ if sort:
     stmt = sort_query(model=Product, stmt=stmt, sort=sort)
 ```
 
-`sort_query` raises `ValueError` for a field that is not a mapped column of the model. It does not read `list_allowed_fields`, so check those first if you restrict sorting.
+`sort_query` raises `BadRequestError` for a field that is not a mapped column of the model. It does not read `list_allowed_fields`, so check those first if you restrict sorting.
 
 ## Core Methods {#methods}
 
@@ -139,7 +139,7 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
     list_allowed_fields = {"id", "name", "status"}
 ```
 
-A client that can filter by a column can work out its value, also when the response leaves the column out. So name only what the response shows. The names hold for the filters that your own code gives to `get_multi()` too; for one that clients must not have, write a query of your own. Another field causes a `ValueError` → HTTP 400 via Kwik’s `value_error_handler`; its text says what to set, and does not tell whether the model has a column of the name.
+A client that can filter by a column can work out its value, also when the response leaves the column out. So name only what the response shows. The names hold for the filters that your own code gives to `get_multi()` too; for one that clients must not have, write a query of your own. Another field raises `BadRequestError` → HTTP 400; its text says what to set, and does not tell whether the model has a column of the name.
 
 `ALL_FIELDS`, of `kwik.crud`, allows every mapped column, except those whose name contains `password`, `secret`, `token` or `hash`. The name rule is a safety net, not a guarantee: a column `iban` or `pin` passes it.
 

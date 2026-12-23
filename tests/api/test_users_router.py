@@ -15,6 +15,8 @@ import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
+import pytest
+
 from tests.support import admin_headers_for
 
 if TYPE_CHECKING:
@@ -34,6 +36,7 @@ NONEXISTENT_USER_ID = 99999
 SEEDED_USERS = 2
 MORE_USERS = ("anna", "bruno", "carla")
 AUTHENTICATION_STATEMENTS = 2  # the user of the token, and the permission check
+FIELD_NOT_NAMED = "list_allowed_fields of _CRUDUsers does not name it"
 PAGE_STATEMENTS = 2  # the count and the page
 ADMIN_ROLE_USERS = 1
 CONCURRENT_CREATIONS = 3
@@ -170,6 +173,29 @@ class TestUsersRouter:
         response = await identity_aware_client.get_as(admin_user, "/api/v1/users/?filter_key=id&value=abc")
 
         assert response.status_code == HTTPStatus.BAD_REQUEST
+
+    @pytest.mark.parametrize(
+        ("query", "detail"),
+        [
+            ("filter_key=limit&value=1", "Invalid filter field 'limit'"),
+            ("filter_key=shoe_size&value=1", f"Invalid filter field 'shoe_size' for model User: {FIELD_NOT_NAMED}"),
+            ("filter_key=id&value=abc", "Invalid filter value 'abc': expected int"),
+            ("sorting=shoe_size", f"Invalid sort field 'shoe_size' for model User: {FIELD_NOT_NAMED}"),
+        ],
+    )
+    async def test_mistakes_in_a_list_query_are_those_of_the_client(
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        admin_user: User,
+        loguru_messages: list[str],
+        query: str,
+        detail: str,
+    ) -> None:
+        """The client reads what is wrong, and the log has no line about it."""
+        response = await identity_aware_client.get_as(admin_user, f"/api/v1/users/?{query}")
+
+        assert (response.status_code, response.json()) == (HTTPStatus.BAD_REQUEST, {"detail": detail})
+        assert loguru_messages == []
 
     async def test_list_users_without_permission(
         self, identity_aware_client: IdentityAwareTestClient, regular_user: User

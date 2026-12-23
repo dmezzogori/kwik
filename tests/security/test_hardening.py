@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pickle
 from datetime import UTC, datetime
 from http import HTTPStatus
 from unittest.mock import MagicMock
@@ -11,11 +12,13 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from sqlalchemy import select
 from starlette.testclient import WebSocketDenialResponse
 
 from kwik.auth import AuthSession, InMemoryAuthSessionStore, revoke_user_sessions
-from kwik.crud.autocrud import _is_sensitive_column
-from kwik.exceptions import value_error_handler
+from kwik.crud.autocrud import _is_sensitive_column, sort_query
+from kwik.exceptions import BadRequestError, KwikError, kwik_exception_handler, value_error_handler
+from kwik.models import User
 from kwik.settings import REDACTED, SECRET_KEY_MIN_BYTES, BaseKwikSettings, redacted_settings_dump
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -23,6 +26,7 @@ USER_ID = 7
 STRONG_KEY = "k" * SECRET_KEY_MIN_BYTES
 SHORT_KEY = "k" * (SECRET_KEY_MIN_BYTES - 1)
 SECRET_INPUT = "the-secret-input-value"
+BAD_REQUEST = "Name a year after 1900"
 
 
 class TestSettingsDefaults:
@@ -89,7 +93,7 @@ class TestRedaction:
 
 
 class TestValueErrorHandler:
-    """Only the message of a plain ValueError reaches the client."""
+    """Only the message of a plain ValueError reaches the client, and each error is logged without it."""
 
     @pytest.mark.asyncio
     async def test_plain_value_error_message_is_returned(self) -> None:
@@ -132,18 +136,64 @@ class TestValueErrorHandler:
         assert "ValidationError in WebSocket /socket: " in logged
         assert SECRET_INPUT not in logged
 
-    def test_a_message_for_the_client_is_not_logged(self, loguru_messages: list[str]) -> None:
-        """A plain ValueError is meant for the client, which has its message."""
+    def test_a_plain_error_is_logged_too(self, loguru_messages: list[str]) -> None:
+        """The line says what a later kwik answers, and nothing of the data."""
         app = FastAPI(exception_handlers={ValueError: value_error_handler})
 
         @app.get("/number")
         async def read_number() -> None:
-            raise ValueError(SECRET_INPUT)
+            int(SECRET_INPUT)
 
         with TestClient(app) as client:
-            assert client.get("/number").json() == {"detail": SECRET_INPUT}
+            response = client.get("/number")
 
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        assert SECRET_INPUT in response.json()["detail"]
+        assert len(loguru_messages) == 1
+        assert "ValueError in GET /number: " in loguru_messages[0]
+        assert "kwik 3 will answer with 500" in loguru_messages[0]
+        assert "BadRequestError" in loguru_messages[0]
+        assert SECRET_INPUT not in loguru_messages[0]
+
+
+class TestBadRequestError:
+    """The error for a request that cannot be answered, with a text for the client."""
+
+    def test_it_is_an_error_of_kwik_and_a_value_error(self) -> None:
+        """Code that catches a ValueError of kwik still does, and reads the same text."""
+        with pytest.raises(ValueError, match=f"^{BAD_REQUEST}$") as caught:
+            raise BadRequestError(BAD_REQUEST)
+
+        assert isinstance(caught.value, KwikError)
+        assert caught.value.status_code == HTTPStatus.BAD_REQUEST
+        assert caught.value.detail == BAD_REQUEST
+        assert pickle.loads(pickle.dumps(caught.value)).detail == BAD_REQUEST  # noqa: S301 - made here
+
+    @pytest.mark.parametrize(
+        "handlers",
+        [
+            {ValueError: value_error_handler},
+            {ValueError: value_error_handler, KwikError: kwik_exception_handler},
+        ],
+    )
+    def test_the_client_gets_its_text(self, loguru_messages: list[str], handlers: dict[type, object]) -> None:
+        """With a 400 and nothing in the log, whichever handlers of kwik an application has."""
+        app = FastAPI(exception_handlers=handlers)
+
+        @app.get("/number")
+        async def read_number() -> None:
+            raise BadRequestError(BAD_REQUEST)
+
+        with TestClient(app) as client:
+            response = client.get("/number")
+
+        assert (response.status_code, response.json()) == (HTTPStatus.BAD_REQUEST, {"detail": BAD_REQUEST})
         assert loguru_messages == []
+
+    def test_sorting_by_what_is_no_column(self) -> None:
+        """`sort_query`, which an application calls with the fields of the client, raises it too."""
+        with pytest.raises(BadRequestError, match=r"^Invalid sort field 'shoe_size' for model User$"):
+            sort_query(model=User, stmt=select(User), sort=[("shoe_size", "asc")])
 
 
 class TestListFieldDefaults:

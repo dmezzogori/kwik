@@ -13,7 +13,14 @@ from .auth import (
     MissingBearerTokenError,
     SessionRevokedError,
 )
-from .base import AccessDeniedError, DuplicatedEntityError, EntityNotFoundError, FileTooLargeError, KwikError
+from .base import (
+    AccessDeniedError,
+    BadRequestError,
+    DuplicatedEntityError,
+    EntityNotFoundError,
+    FileTooLargeError,
+    KwikError,
+)
 from .handler import kwik_exception_handler, value_error_handler
 from .users import AuthenticationFailedError, InactiveUserError, UserNotFoundError
 
@@ -21,6 +28,7 @@ __all__ = [
     "AccessDeniedError",
     "AuthSessionsNotConfiguredError",
     "AuthenticationFailedError",
+    "BadRequestError",
     "DuplicatedEntityError",
     "EntityNotFoundError",
     "FileTooLargeError",

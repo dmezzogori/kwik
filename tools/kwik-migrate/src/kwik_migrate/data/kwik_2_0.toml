@@ -2497,6 +2497,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.exceptions.base.BadRequestError"
+kind = "class"
+fate = "new"
+aliases = ["kwik.exceptions.BadRequestError"]
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError", "builtins.ValueError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Answers 400 with its text; raise it in place of a ValueError for the client"
+
+[[symbol]]
 name = "kwik.exceptions.base.DuplicatedEntityError"
 kind = "class"
 fate = "unchanged"
@@ -2585,7 +2598,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "Logs a warning for each ValueError it answers; kwik 3 will answer them with 500"
 
 [[symbol]]
 name = "kwik.exceptions.users.AuthenticationFailedError"

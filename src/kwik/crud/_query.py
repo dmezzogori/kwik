@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Final
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import inspect
 
+from kwik.exceptions import BadRequestError
 from kwik.models import Base
 
 if TYPE_CHECKING:
@@ -57,7 +58,7 @@ def _coerce_filter_value(attribute: object, value: object) -> object:
     type has no known Python type, are returned unchanged.
 
     Raises:
-        ValueError: If the string cannot be read as the column's type.
+        BadRequestError: If the string cannot be read as the column's type.
 
     """
     if not isinstance(value, str):
@@ -72,7 +73,7 @@ def _coerce_filter_value(attribute: object, value: object) -> object:
         return TypeAdapter(python_type).validate_python(value)
     except ValidationError:
         msg = f"Invalid filter value {value!r}: expected {python_type.__name__}"
-        raise ValueError(msg) from None
+        raise BadRequestError(msg) from None
 
 
 def sort_query[ModelType: Base](
@@ -94,7 +95,7 @@ def sort_query[ModelType: Base](
         The statement with an `ORDER BY` clause per pair, in the given order.
 
     Raises:
-        ValueError: If a field is not a mapped column of `model`.
+        BadRequestError: If a field is not a mapped column of `model`.
 
     """
     mapper_columns = inspect(model).columns
@@ -102,7 +103,7 @@ def sort_query[ModelType: Base](
     for attr, order in sort:
         if attr not in mapper_columns:
             msg = f"Invalid sort field '{attr}' for model {model.__name__}"
-            raise ValueError(msg)
+            raise BadRequestError(msg)
         model_attr = getattr(model, attr)
         if order == "asc":
             order_by.append(model_attr.asc())

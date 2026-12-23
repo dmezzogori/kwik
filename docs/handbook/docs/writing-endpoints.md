@@ -315,6 +315,7 @@ Raise the lightweight Kwik exceptions instead of FastAPI’s `HTTPException`. Th
 
 Common ones:
 
+- `BadRequestError` → 400 Bad Request
 - `DuplicatedEntityError` → 409 Conflict
 - `AccessDeniedError` → 403 Forbidden
 - `EntityNotFoundError` → 404 Not Found
@@ -335,6 +336,8 @@ async def create_project(project_in: ProjectDefinition, context: UserContext) ->
         raise DuplicatedEntityError
     return await crud_projects.create(obj_in=project_in, context=context)
 ```
+
+`BadRequestError("Name a year after 1900")` is for a request that is wrong in a way that its schema cannot tell. The client gets the text. Do not raise a `ValueError` for that. Kwik still answers one with 400, but `int()` and many libraries raise `ValueError` too, for mistakes of the server. So each one logs a warning with its class, the method and the path, and kwik 3 will answer it with 500. `BadRequestError` is a `ValueError` as well, so an `except ValueError` catches it.
 
 
 ## Complete Walkthrough: Projects {#example-projects}

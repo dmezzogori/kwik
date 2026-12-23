@@ -367,6 +367,11 @@ These rules of authentication and access are new:
 - The privilege escalation guard refuses more: a new name for a permission, and taking away from others what the caller
   lacks. See [Privilege escalation guard](authentication.md#escalation-guard).
 
+Raise `kwik.exceptions.BadRequestError` where you raised a `ValueError` to answer 400 with a text for the client. It is
+a `ValueError` too, and the one that kwik raises for a wrong filter or sort field and a wrong path of an upload. Any
+other `ValueError` still gets a 400, but logs a warning, and kwik 3 will answer it with 500: look for
+`kwik 3 will answer with 500` in the log of your application.
+
 ### Replacing methods of `crud_users` {#override-contract}
 
 kwik's own dependencies and routes call the methods of the instance `crud_users`. An application that replaces some of
@@ -1435,13 +1440,14 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.exceptions.auth.MissingBearerTokenError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.MissingBearerTokenError`. |
 | `kwik.exceptions.auth.SessionRevokedError` | class | unchanged | Bases: `kwik.exceptions.auth.InvalidBearerTokenError`. Also importable as `kwik.exceptions.SessionRevokedError`. |
 | `kwik.exceptions.base.AccessDeniedError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AccessDeniedError`. |
+| `kwik.exceptions.base.BadRequestError` | class | new | Answers 400 with its text; raise it in place of a ValueError for the client. Bases: `kwik.exceptions.base.KwikError`, `builtins.ValueError`. Also importable as `kwik.exceptions.BadRequestError`. |
 | `kwik.exceptions.base.DuplicatedEntityError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.DuplicatedEntityError`. |
 | `kwik.exceptions.base.EntityNotFoundError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.EntityNotFoundError`. |
 | `kwik.exceptions.base.FileTooLargeError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.FileTooLargeError`. |
 | `kwik.exceptions.base.KwikError` | class | unchanged | Bases: `builtins.Exception`. Also importable as `kwik.exceptions.KwikError`. |
 | `kwik.exceptions.base.TokenValidationError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. |
 | `kwik.exceptions.handler.kwik_exception_handler` | function | unchanged | Also importable as `kwik.exceptions.kwik_exception_handler`. |
-| `kwik.exceptions.handler.value_error_handler` | function | unchanged | Also importable as `kwik.exceptions.value_error_handler`. |
+| `kwik.exceptions.handler.value_error_handler` | function | unchanged | Logs a warning for each ValueError it answers; kwik 3 will answer them with 500. Also importable as `kwik.exceptions.value_error_handler`. |
 | `kwik.exceptions.users.AuthenticationFailedError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AuthenticationFailedError`. |
 | `kwik.exceptions.users.InactiveUserError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.InactiveUserError`. |
 | `kwik.exceptions.users.PasswordTooLongError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. |

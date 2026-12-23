@@ -26,7 +26,7 @@ from kwik.crud._query import (  # noqa: F401
     _is_sensitive_column,
     sort_query,
 )
-from kwik.exceptions import DuplicatedEntityError, EntityNotFoundError
+from kwik.exceptions import BadRequestError, DuplicatedEntityError, EntityNotFoundError
 from kwik.models import Base
 
 from ._loading import one_or_none
@@ -125,8 +125,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         Refuse a field that clients may not `use`, for a ``filter`` or a ``sort``.
 
         Raises:
-            ValueError: If the field is not allowed. A client reads the text too, so it does not say whether the model
-                has a column of the name.
+            BadRequestError: If the field is not allowed. A client reads the text too, so it does not say whether the
+                model has a column of the name.
 
         """
         if field in self._list_allowed_fields:
@@ -142,7 +142,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         else:
             remedy = f"list_allowed_fields of {name} does not name it"
         msg = f"Invalid {use} field '{field}' for model {self.model.__name__}: {remedy}"
-        raise ValueError(msg)
+        raise BadRequestError(msg)
 
     def _missing_entity_error(self, entity_id: PkType) -> EntityNotFoundError:
         """Return the error for an entity ID that no row has."""
@@ -202,8 +202,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         Get multiple records with pagination, filtering, and sorting: one statement counts, one reads the page.
 
         Raises:
-            ValueError: If a filter or the sort names a field that `list_allowed_fields` does not allow, or if the
-                value of a filter cannot be read as the type of its column
+            BadRequestError: If a filter or the sort names a field that `list_allowed_fields` does not allow, or if
+                the value of a filter cannot be read as the type of its column
 
         """
         # Build base select statement

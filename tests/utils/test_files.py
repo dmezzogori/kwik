@@ -11,7 +11,7 @@ from uuid import UUID
 import pytest
 from fastapi import UploadFile
 
-from kwik.exceptions import FileTooLargeError
+from kwik.exceptions import BadRequestError, FileTooLargeError
 from kwik.settings import BaseKwikSettings
 from kwik.utils.files import store_file
 
@@ -101,11 +101,11 @@ async def test_store_file_with_nested_subdirectory() -> None:
 
 @pytest.mark.asyncio
 async def test_store_file_invalid_path_empty() -> None:
-    """Test that an empty path raises a ValueError."""
+    """Test that an empty path raises a BadRequestError."""
     with tempfile.TemporaryDirectory() as temp_dir:
         settings = BaseKwikSettings(UPLOADS_DIR=temp_dir)
         mock_file = MagicMock(spec=UploadFile)
-        with pytest.raises(ValueError, match="Invalid path: empty after cleaning"):
+        with pytest.raises(BadRequestError, match="Invalid path: empty after cleaning"):
             await store_file(in_file=mock_file, path="/", settings=settings)
 
 
@@ -117,7 +117,7 @@ async def test_store_file_directory_traversal() -> None:
         mock_file = MagicMock(spec=UploadFile)
 
         # Act & Assert - test various traversal attempts
-        with pytest.raises(ValueError, match="Invalid path: directory traversal detected"):
+        with pytest.raises(BadRequestError, match="Invalid path: directory traversal detected"):
             await store_file(in_file=mock_file, path="../../etc", settings=settings)
 
 
@@ -138,7 +138,7 @@ async def test_store_file_directory_traversal_with_dots() -> None:
             # Create a fresh mock for each attempt
             mock_file = MagicMock(spec=UploadFile)
             mock_file.read = AsyncMock(side_effect=[TEST_CONTENT, b""])
-            with pytest.raises(ValueError, match="Invalid path: directory traversal detected"):
+            with pytest.raises(BadRequestError, match="Invalid path: directory traversal detected"):
                 await store_file(in_file=mock_file, path=path_attempt, settings=settings)
 
 

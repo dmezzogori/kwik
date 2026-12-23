@@ -21,6 +21,20 @@ class KwikError(Exception):
         return HTTPException(status_code=self.status_code, detail=self.detail, headers=self.headers)
 
 
+class BadRequestError(KwikError, ValueError):
+    """
+    Exception raised when a request asks for something that cannot be done; the client gets the text.
+
+    It is a `ValueError` as well, so code that catches one catches this too.
+    """
+
+    def __init__(self, detail: str = "Bad request") -> None:
+        """Initialize bad request exception with the message for the client."""
+        super().__init__(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+        # The text of a `ValueError` is its argument.
+        self.args = (detail,)
+
+
 class DuplicatedEntityError(KwikError):
     """Exception raised when attempting to create a duplicate entity."""
 

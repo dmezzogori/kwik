@@ -6,7 +6,7 @@ from uuid import uuid4
 import aiofiles
 from fastapi import UploadFile
 
-from kwik.exceptions.base import FileTooLargeError
+from kwik.exceptions.base import BadRequestError, FileTooLargeError
 from kwik.settings import UploadSettings
 
 
@@ -42,7 +42,7 @@ async def store_file(
         >>> # Returns: ("documents/{uuid}", file_size)
 
     Raises:
-        ValueError: If path contains directory traversal attempts or is invalid
+        BadRequestError: If path contains directory traversal attempts or is invalid
         FileTooLargeError: If the file is larger than the limit (HTTP 413)
 
     """
@@ -68,7 +68,7 @@ async def store_file(
         clean_path = path.strip("/").strip("\\")
         if not clean_path:
             msg = "Invalid path: empty after cleaning"
-            raise ValueError(msg)
+            raise BadRequestError(msg)
 
         # Construct the target path using pathlib
         potential_path = base_uploads_dir / clean_path
@@ -81,7 +81,7 @@ async def store_file(
             relative_subpath = clean_path
         except ValueError as e:
             msg = "Invalid path: directory traversal detected"
-            raise ValueError(msg) from e
+            raise BadRequestError(msg) from e
 
         # Create subdirectory structure if it doesn't exist
         target_dir.mkdir(parents=True, exist_ok=True)
