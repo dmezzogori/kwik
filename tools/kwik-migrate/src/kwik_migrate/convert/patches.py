@@ -786,7 +786,7 @@ class Patches:
         readers = [(receivers.get(edge.node), edge) for edge in graph.edges if edge.callee == name]
         if any(
             call is None
-            or self._symbols.resolve(call.func, self._symbols.scope_named(edge.caller, edge.module))
+            or self._symbols.resolve(call.func, self._symbols.scope_named(edge.caller, edge.module, edge.span))
             not in names.READ_IN_THREAD
             for call, edge in readers
         ):

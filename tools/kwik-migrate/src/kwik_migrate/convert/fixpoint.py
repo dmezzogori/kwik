@@ -438,7 +438,7 @@ class Facts:
 
     def _is_of_tests(self, reference: ValueReference) -> bool:
         info, receiver = self.symbols.functions.get(reference.holder), reference.receiver
-        scope = self.symbols.scope_named(reference.holder, reference.module)
+        scope = self.symbols.scope_named(reference.holder, reference.module, reference.span)
         name = None if receiver is None else self.symbols.resolve(receiver.func, scope)
         is_given = info is not None and info.pytest_role == "fixture" and name in {None, names.PARTIAL}
         is_client = reference.function.startswith("kwik.testing.")
@@ -539,7 +539,7 @@ class Facts:
     def _filled_before(self, reference: ValueReference) -> int:
         """Return how many parameters of a function are filled, by their place, before it is called."""
         symbols, node, call = self.symbols, reference.node, reference.call
-        scope = symbols.scope_named(reference.holder, reference.module)
+        scope = symbols.scope_named(reference.holder, reference.module, reference.span)
         is_bound = isinstance(node, libcst.Attribute) and not symbols.reads_class(node.value, scope)
         filled = int(is_bound and symbols.functions[reference.function].class_name is not None)
         while call is not None and symbols.resolve(call.func, scope) == names.PARTIAL:
@@ -880,7 +880,7 @@ class Facts:
 
     def _gives_async(self, edge: CallEdge) -> bool:
         """Tell whether a call passes a session, engine or the like that is or becomes async."""
-        origins, scope = self.symbols.origins, self.symbols.scope_named(edge.caller, edge.module)
+        origins, scope = self.symbols.origins, self.symbols.scope_named(edge.caller, edge.module, edge.span)
         given = given_to(edge.node) if isinstance(edge.node, libcst.Call) else ()
         return any(origins.value(node, scope).state == State.ASYNC for node in given)
 
@@ -924,10 +924,11 @@ class Facts:
         For a function that SQLAlchemy calls, that may be its sync session.
         """
         lambdas = [node for node in edge.within if isinstance(node, libcst.Lambda)]
+        around = self.symbols.function_of.get(self.symbols.scope_named(edge.caller, edge.module, edge.span))
         if lambdas:
             own = {param.name.value for _, param in parameters_of(lambdas[-1].params)}
-        elif edge.caller in self.symbols.functions:
-            own = {parameter.name for parameter in self.symbols.functions[edge.caller].parameters}
+        elif around is not None:
+            own = {parameter.name for parameter in around.parameters}
         else:
             return False
         return isinstance(edge.node, libcst.Call) and any(_starts_from(node, own) for node in given_to(edge.node))
@@ -1121,7 +1122,7 @@ class Facts:
 
     def passed_as_async(self, edge: CallEdge) -> Iterator[Value]:
         """Yield the sessions, engines and the like in what a call passes to parameters that have async ones."""
-        origins, scope = self.symbols.origins, self.symbols.scope_named(edge.caller, edge.module)
+        origins, scope = self.symbols.origins, self.symbols.scope_named(edge.caller, edge.module, edge.span)
         for function in self.symbols.definitions_of(edge.callee) if isinstance(edge.node, libcst.Call) else ():
             info = self.symbols.function_of[function.scope]
             types = {parameter.name: parameter.type for parameter in info.parameters}

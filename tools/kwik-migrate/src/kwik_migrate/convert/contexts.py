@@ -133,7 +133,7 @@ def consumer_of(reference: ValueReference, symbols: SymbolIndex) -> str | None:
     call = reference.receiver
     if call is None:
         return None
-    name = symbols.resolve(call.func, symbols.scope_named(reference.holder, reference.module)) or ""
+    name = symbols.resolve(call.func, symbols.scope_named(reference.holder, reference.module, reference.span)) or ""
     if name in GIVEN_TO:
         return GIVEN_TO[name]
     if name == names.BRIDGE_CALL:
@@ -170,7 +170,7 @@ def is_run_in_thread(reference: ValueReference, symbols: SymbolIndex) -> bool:
     call = reference.receiver
     if call is None:
         return False
-    name = symbols.resolve(call.func, symbols.scope_named(reference.holder, reference.module))
+    name = symbols.resolve(call.func, symbols.scope_named(reference.holder, reference.module, reference.span))
     method = call.func.attr.value if isinstance(call.func, libcst.Attribute) else ""
     return name in names.THREAD_CONSUMERS or method in names.THREAD_CONSUMER_METHODS
 

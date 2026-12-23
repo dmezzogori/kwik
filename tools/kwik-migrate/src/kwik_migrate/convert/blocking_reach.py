@@ -275,7 +275,7 @@ class Reach:
 
     def _is_given(self, ref: ValueReference, how: str) -> bool:
         """Tell whether what gets a function that is named runs it in one of the ways of ``HOW``."""
-        scope = self._symbols.scope_named(ref.holder, ref.module)
+        scope = self._symbols.scope_named(ref.holder, ref.module, ref.span)
         return ref.receiver is not None and self.how_given(ref.receiver, scope) == how
 
     def _with_called(self, functions: Iterable[str]) -> set[str]:
@@ -429,7 +429,7 @@ class Reach:
 
     def _object_of(self, edge: CallEdge) -> tuple[str, bool]:
         """Return the class of the object that a call runs a method on, as ``Step`` has it, and whether it is exact."""
-        symbols, scope = self._symbols, self._symbols.scope_named(edge.caller, edge.module)
+        symbols, scope = self._symbols, self._symbols.scope_named(edge.caller, edge.module, edge.span)
         if edge.callee.startswith(f"{edge.caller}.{LOCALS}."):
             return SAME, False  # a function in the method, which may use its object
         func = edge.node.func if isinstance(edge.node, libcst.Call) else edge.node
@@ -466,7 +466,7 @@ class Reach:
         for ref in self._graph.references:
             if ref.module in self._facts.test_modules or ref.receiver is None:
                 continue
-            how = self.how_given(ref.receiver, self._symbols.scope_named(ref.holder, ref.module))
+            how = self.how_given(ref.receiver, self._symbols.scope_named(ref.holder, ref.module, ref.span))
             if how not in {None, THREAD, EXIT, LISTEN}:
                 self._add(self._locate(ref, ref.holder, how or "", ref.receiver), ref.function)
 
@@ -672,7 +672,7 @@ class Reach:
                     found.add((edge.caller, edge.callee))
         for ref in self._graph.references:
             if ref.module not in facts.test_modules and ref.receiver is not None:
-                runner = symbols.resolve(ref.receiver.func, symbols.scope_named(ref.holder, ref.module))
+                runner = symbols.resolve(ref.receiver.func, symbols.scope_named(ref.holder, ref.module, ref.span))
                 if self._starts_loop(ref.holder, runner):
                     found.add((ref.holder, ref.function))
         return found

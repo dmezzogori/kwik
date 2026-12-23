@@ -102,7 +102,7 @@ class References:
         self._sites: dict[tuple[libcst.BaseExpression, ...], list[Site[libcst.Call]]] = {}
 
     def _scope(self, reference: ValueReference) -> Scope:
-        return self._symbols.scope_named(reference.holder, reference.module)
+        return self._symbols.scope_named(reference.holder, reference.module, reference.span)
 
     # -- in the place of another function ----------------------------------------------------------------------
 

@@ -158,7 +158,7 @@ class Tables:
         self._callers = graph.callers
         self._packages = {name.partition(".")[0] for name in symbols.module_scopes}
         for reference in references:
-            scope = symbols.scope_named(reference.holder, reference.module)
+            scope = symbols.scope_named(reference.holder, reference.module, reference.span)
             if found := self._attributes_with(reference.node, reference.call, scope):
                 self._under[reference.node] = found
         self._read_as = frozenset().union(*self._under.values())

@@ -122,7 +122,7 @@ class _Fates:
         """Return what ``caller`` does with the coroutine that an expression in it gives."""
         if node in self._used:
             return "used"
-        return self._of(node, self._parents_in(module), self._symbols.scope_named(caller, module))
+        return self._of(node, self._parents_in(module), self._scope_of(node, module, caller))
 
     def of_partial(self, node: libcst.CSTNode, module: str, caller: str) -> Fate:
         """Return what ``caller`` does with the coroutine that a call of a ``partial`` in it gives."""
@@ -141,7 +141,7 @@ class _Fates:
 
     def is_read_as_sync(self, node: libcst.CSTNode, module: str, caller: str) -> bool:
         """Tell whether ``caller`` reads an async generator as a sync one, in its place or from a variable."""
-        parents, scope = self._parents_in(module), self._symbols.scope_named(caller, module)
+        parents, scope = self._parents_in(module), self._scope_of(node, module, caller)
         nodes: list[libcst.CSTNode] = [node]
         match parents[node]:
             case libcst.NamedExpr(target=target) as named:
@@ -152,7 +152,7 @@ class _Fates:
 
     def is_read_as_value(self, node: libcst.CSTNode, module: str, caller: str) -> bool:
         """Tell whether ``caller`` drops what an expression gives, or uses it as a plain value in its place."""
-        parents, scope = self._parents_in(module), self._symbols.scope_named(caller, module)
+        parents, scope = self._parents_in(module), self._scope_of(node, module, caller)
         return self._is_value(parents[node], node, parents, scope)
 
     def places_of(
@@ -163,7 +163,7 @@ class _Fates:
 
         One that gets another value too has no such places, unless they are asked for with ``of_several``.
         """
-        parents, scope = self._parents_in(module), self._symbols.scope_named(caller, module)
+        parents, scope = self._parents_in(module), self._scope_of(node, module, caller)
         match parents[node]:
             case libcst.NamedExpr(target=target) as named:
                 return [named, *self._reads_of(target, parents, scope, of_several=of_several)]
@@ -260,6 +260,10 @@ class _Fates:
                 is_method = isinstance(call.func, libcst.Attribute) and call.func.attr.value in names.ITERATING_METHODS
                 return star == "*" or is_method or name in names.ITERATORS or name.startswith("itertools.")
         return False
+
+    def _scope_of(self, node: libcst.CSTNode, module: str, caller: str) -> Scope:
+        """Return the scope of ``caller``, or of the definition of that name with ``node``."""
+        return self._symbols.scope_named(caller, module, self._symbols.span_of(module, node))
 
     def _parents_in(self, module: str) -> Parents:
         if module not in self._parents:

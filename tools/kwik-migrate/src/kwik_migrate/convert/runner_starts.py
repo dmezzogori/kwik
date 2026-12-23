@@ -67,7 +67,7 @@ def given_to_anyio(analysis: Analysis) -> Iterator[CallEdge]:
     facts, symbols = analysis.facts, analysis.facts.symbols
     for edge in facts.graph.edges:
         if edge.kind == "thread" and edge.module not in facts.test_modules and isinstance(edge.node, libcst.Call):
-            scope = symbols.scope_named(edge.caller, edge.module)
+            scope = symbols.scope_named(edge.caller, edge.module, edge.span)
             if symbols.resolve(edge.node.func, scope) in names.ANYIO_THREADS:
                 yield edge
 

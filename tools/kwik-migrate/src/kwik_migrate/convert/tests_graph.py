@@ -978,7 +978,7 @@ class _Builder:
         found: dict[str, list[tuple[libcst.Call, libcst.CSTNode]]] = {}
         for reference in passed_on:
             call = reference.call
-            scope = self._symbols.scope_named(reference.holder, reference.module)
+            scope = self._symbols.scope_named(reference.holder, reference.module, reference.span)
             if call is not None and self._symbols.resolve(call.func, scope) in names.WITH_ATTRIBUTES:
                 arg = next(arg for arg in call.args if reference.node in _named_by(arg.value))
                 if arg.keyword is not None:

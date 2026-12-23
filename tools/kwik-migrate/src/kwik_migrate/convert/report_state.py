@@ -1029,12 +1029,12 @@ class _Rules:
         """Tell whether a function is the one that ``kwik.bridge.call_sync`` runs."""
         if item.receiver is None or argument(item.receiver, 1) not in (item.node, item.call):
             return False
-        scope = self._symbols.scope_named(item.holder, item.module)
+        scope = self._symbols.scope_named(item.holder, item.module, item.span)
         return self._symbols.resolve(item.receiver.func, scope) == names.BRIDGE_CALL
 
     def _is_handed_async(self, item: ValueReference) -> bool:
         """Tell whether the bridge gives a function an async session or a context, and not the sync one inside it."""
-        symbols, scope = self._symbols, self._symbols.scope_named(item.holder, item.module)
+        symbols, scope = self._symbols, self._symbols.scope_named(item.holder, item.module, item.span)
         in_partial = () if item.call in (None, item.receiver) else item.call.args[1:]
         given = [arg.value for arg in (*item.receiver.args[2:], *in_partial)]
         return any(

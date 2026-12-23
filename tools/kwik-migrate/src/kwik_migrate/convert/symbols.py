@@ -55,6 +55,11 @@ class Span:
     end_line: int
     end_column: int
 
+    def has(self, other: Span) -> bool:
+        """Tell whether ``other`` is the same place, or one inside it."""
+        is_after = (self.line, self.column) <= (other.line, other.column)
+        return is_after and (other.end_line, other.end_column) <= (self.end_line, self.end_column)
+
 
 @dataclass(frozen=True, eq=False)
 class FunctionInfo:
@@ -183,9 +188,15 @@ class SymbolIndex(Inference):
                     return self._read.setdefault(call, libcst.Attribute(holder, libcst.Name(str(attribute))))
         return None
 
-    def scope_named(self, name: str, module: str) -> Scope:
-        """Return the scope of the function or class ``name``, or that of ``module`` when it is neither."""
+    def scope_named(self, name: str, module: str, place: Span | None = None) -> Scope:
+        """
+        Return the scope of the function or class ``name``, or that of ``module`` when it is neither.
+
+        Of several definitions of that name, it is the one with the code at ``place``, and the last one without it.
+        """
         info = self.functions.get(name) or self.classes.get(name)
+        if place is not None:
+            info = next((one for one in self.redefinitions.get(name, ()) if one.span.has(place)), info)
         return self.module_scopes[module] if info is None else info.scope
 
     @cached_property

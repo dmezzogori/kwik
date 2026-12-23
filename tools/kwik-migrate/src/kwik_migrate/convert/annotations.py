@@ -236,14 +236,14 @@ class Annotations:
         calls = [edge for edge in facts.edges if isinstance(edge.node, libcst.Call)]
         for edge in calls:
             # What a script makes stays a sync one when nothing rewrites the factory there.
-            scope, value = symbols.scope_named(edge.caller, edge.module), symbols.origins.value
+            scope, value = symbols.scope_named(edge.caller, edge.module, edge.span), symbols.origins.value
             made = [facts.uses.sites_of(value(arg.value, scope)) for arg in edge.node.args]
             if edge.caller not in self._running and any(one and one.isdisjoint(self._rewritten) for one in made):
                 found.add(edge.callee)
         passing = [
             edge
             for edge in calls
-            for scope in (symbols.scope_named(edge.caller, edge.module),)
+            for scope in (symbols.scope_named(edge.caller, edge.module, edge.span),)
             for arg in edge.node.args
             if self._is_given(arg.value, scope) and symbols.origins.value(arg.value, scope).state == State.ASYNC
         ]
@@ -266,8 +266,9 @@ class Annotations:
             for edge in facts.edges
             if edge.callee == function and isinstance(edge.node, libcst.Call)
             if edge.caller not in facts.shares and edge.caller not in facts.in_task
+            for scope in (facts.symbols.scope_named(edge.caller, edge.module, edge.span),)
             for arg in edge.node.args
-            if (one := value(arg.value, facts.symbols.scope_named(edge.caller, edge.module))).state == State.ASYNC
+            if (one := value(arg.value, scope)).state == State.ASYNC
         )
 
     @cached_property

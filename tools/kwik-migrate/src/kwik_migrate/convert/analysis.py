@@ -2088,7 +2088,7 @@ class _Outcome:
         filled: dict[bool, set[int]] = {True: set(), False: set()}
         for reference in self.facts.graph.references:
             if reference.function == info.name:
-                call, scope = reference.call, symbols.scope_named(reference.holder, reference.module)
+                call, scope = reference.call, symbols.scope_named(reference.holder, reference.module, reference.span)
                 is_partial = call is not None and symbols.resolve(call.func, scope) == names.PARTIAL
                 count = sum(arg.keyword is None for arg in call.args) - 1 if call is not None and is_partial else 0
                 options = [arg.keyword.value for arg in getattr(reference.receiver, "args", ()) if arg.keyword]
@@ -2452,7 +2452,7 @@ class _Outcome:
 
     def _given_in(self, edge: CallEdge) -> Iterator[libcst.BaseExpression]:
         """Yield what a call gives a function, also in a context or to the object of a method, which the code makes."""
-        symbols, scope = self.facts.symbols, self.facts.symbols.functions[edge.caller].scope
+        symbols, scope = self.facts.symbols, self.facts.symbols.scope_named(edge.caller, edge.module, edge.span)
         calls = [edge.node]
         for call in calls:  # it grows
             if isinstance(call, libcst.Call):
@@ -2473,10 +2473,13 @@ class _Outcome:
 
     def _is_of_event(self, edge: CallEdge) -> bool:
         """Tell whether a call is of a method of an object that has what an event handler is given: a sync session."""
-        symbols, info = self.facts.symbols, self.facts.symbols.functions[edge.caller]
+        symbols = self.facts.symbols
+        info = symbols.function_of.get(symbols.scope_named(edge.caller, edge.module, edge.span))
         func = edge.node.func if isinstance(edge.node, libcst.Call) else edge.node
+        if info is None or not isinstance(func, libcst.Attribute):
+            return False
         given = tuple((one.name, SYNC) for one in info.parameters if one.name != info.scope.self_name)
-        return isinstance(func, libcst.Attribute) and symbols.origins.value_for(func.value, info.scope, given).is_sync
+        return symbols.origins.value_for(func.value, info.scope, given).is_sync
 
     @cached_property
     def _handlers(self) -> dict[str, str]:
@@ -2568,7 +2571,7 @@ class _Outcome:
         symbols, found = self.facts.symbols, dict[str, set[str]]()
         for one in self.facts.graph.references:
             call = one.call if one.function in self._event_handlers else None
-            scope = symbols.scope_named(one.holder, one.module)
+            scope = symbols.scope_named(one.holder, one.module, one.span)
             if call is not None and symbols.resolve(call.func, scope) == names.PARTIAL:
                 named = [arg.keyword.value for arg in call.args if arg.keyword is not None]
                 by_place = self._parameters_of(one.function)[: len(call.args) - len(named) - 1]
@@ -2703,7 +2706,8 @@ class _Outcome:
                 continue
             # What a function of the project makes of another one is in the table, and not that one.
             table = None if facts.references.given_to(reference) is not None else reference.table
-            tables, scope = facts.references.tables, facts.symbols.scope_named(reference.holder, reference.module)
+            tables = facts.references.tables
+            scope = facts.symbols.scope_named(reference.holder, reference.module, reference.span)
             is_gathered = table is None and tables.is_gathered(reference.call, reference.node, scope)
             if is_gathered and tables.calls_of(reference.node):
                 table = reference.call
@@ -2731,7 +2735,7 @@ class _Outcome:
         """Tell whether a star import may hide what gets a function: that import has the entry."""
         if reference.receiver is None:
             return False
-        scope = self.facts.symbols.scope_named(reference.holder, reference.module)
+        scope = self.facts.symbols.scope_named(reference.holder, reference.module, reference.span)
         calls = [call for call in (reference.call, reference.receiver) if call is not None]
         return any(self.hidden.is_behind(call.func, scope) for call in calls)
 
@@ -2744,7 +2748,7 @@ class _Outcome:
 
     def _place_method_value(self, reference: ValueReference) -> None:
         """Record a coroutine of kwik or of a session that is named, as a converted function that is named."""
-        facts, scope = self.facts, self.facts.symbols.scope_named(reference.holder, reference.module)
+        facts, scope = self.facts, self.facts.symbols.scope_named(reference.holder, reference.module, reference.span)
         call = reference.receiver
         name = None if call is None else facts.symbols.resolve(call.func, scope)
         method = call.func.attr.value if call is not None and isinstance(call.func, libcst.Attribute) else ""
@@ -2769,7 +2773,7 @@ class _Outcome:
     def _is_looked_at(self, reference: ValueReference) -> bool:
         """Tell whether a function is named only to say something of it, as ``iscoroutinefunction(load)`` does."""
         symbols, call = self.facts.symbols, reference.receiver
-        scope = symbols.scope_named(reference.holder, reference.module)
+        scope = symbols.scope_named(reference.holder, reference.module, reference.span)
         return call is not None and symbols.resolve(call.func, scope) in names.ONLY_LOOKED_AT
 
     @cached_property
@@ -2835,7 +2839,8 @@ class _Outcome:
         for edge in facts.graph.edges:
             # What a function is given and passes on may be the session, when nothing says what it is.
             args = edge.node.args if isinstance(edge.node, libcst.Call) else ()
-            caller = facts.symbols.functions.get(edge.caller)
+            scope = facts.symbols.scope_named(edge.caller, edge.module, edge.span)
+            caller = facts.symbols.function_of.get(scope)
             own = {one.name for one in caller.parameters if one.type is None} if caller is not None else set()
             is_own = any(isinstance(arg.value, libcst.Name) and arg.value.value in own for arg in args)
             if is_own or edge.node in with_session:
@@ -3019,7 +3024,7 @@ class _Outcome:
             return True
         if receiver is None:
             return False
-        scope = facts.symbols.scope_named(reference.holder, reference.module)
+        scope = facts.symbols.scope_named(reference.holder, reference.module, reference.span)
         name = facts.symbols.resolve(receiver.func, scope) or ""
         if name == names.BRIDGE_CALL:
             return False
@@ -3041,7 +3046,8 @@ class _Outcome:
         function, holder = reference.function, reference.holder
         if any(place.has(_place_of(reference)) for place in self._registered):
             return False
-        scope, is_new = self.facts.symbols.scope_named(holder, reference.module), self._is_new(reference)
+        scope = self.facts.symbols.scope_named(holder, reference.module, reference.span)
+        is_new = self._is_new(reference)
         # Celery awaits nothing, whatever else calls the function.
         is_for_celery = reference.receiver is not None and is_task(reference.receiver.func, scope, self.facts.symbols)
         if not is_for_celery and (not self._is_open(reference) or (is_called and not is_new)):
@@ -3230,7 +3236,7 @@ class _Outcome:
         facts, place = self.facts, self.facts.references.place_taken(reference)
         if not isinstance(place, libcst.Attribute):
             return False
-        scope = facts.symbols.scope_named(reference.holder, reference.module)
+        scope = facts.symbols.scope_named(reference.holder, reference.module, reference.span)
         return facts.fixtures.is_request(place, scope) or self._coroutine_outside(place, scope) is not None
 
     def _place_kept_where_given(self, reference: ValueReference) -> bool:
@@ -3276,7 +3282,7 @@ class _Outcome:
         if (holder, reference.function) not in facts.fixtures.given:
             return False
         call = reference.receiver
-        scope = facts.symbols.scope_named(holder, reference.module)
+        scope = facts.symbols.scope_named(holder, reference.module, reference.span)
         is_bound = call is not None and facts.symbols.resolve(call.func, scope) == names.PARTIAL
         return reference.use == "value" or is_bound
 
@@ -3332,7 +3338,7 @@ class _Outcome:
     def _place_passed(self, reference: ValueReference) -> bool:
         """Record a function where it is given to what is known, and tell whether that is so."""
         facts, function, holder = self.facts, reference.function, reference.holder
-        scope = facts.symbols.scope_named(holder, reference.module)
+        scope = facts.symbols.scope_named(holder, reference.module, reference.span)
         site, is_already = _place_of(reference), not self._is_new(reference)
         if holder in facts.in_task or holder in facts.excluded:
             self._record(Blocked(site, function, holder, None, findings.TASK), ("", holder))

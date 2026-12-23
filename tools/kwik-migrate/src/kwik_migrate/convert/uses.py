@@ -856,7 +856,7 @@ class _Finder:
             call = call_made_of(reference, self._symbols, self._code)
             if call is None:
                 continue
-            scope = self._symbols.scope_named(reference.holder, reference.module)
+            scope = self._symbols.scope_named(reference.holder, reference.module, reference.span)
             owner = self._symbols.function_of.get(scope)
             site = Site(call, reference.module, scope, owner, reference.node, reference.within)
             edge = CallEdge(reference.holder, reference.function, reference.module, reference.span, "unproven", call)
@@ -1054,7 +1054,7 @@ def call_made_of(reference: ValueReference, symbols: SymbolIndex, code: Code) ->
     They are those of ``partial``, which count wherever its result goes, and of what is known to call it at once, in a
     thread or later. None when there are none, but for a method that is called so: it is given its object.
     """
-    scope = symbols.scope_named(reference.holder, reference.module)
+    scope = symbols.scope_named(reference.holder, reference.module, reference.span)
     node, call = reference.node, reference.call
     args: list[libcst.Arg] = []
     given: list[libcst.Arg] | None = None

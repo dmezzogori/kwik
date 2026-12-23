@@ -100,7 +100,7 @@ def gets_command(reference: ValueReference, symbols: SymbolIndex) -> str | None:
     """Return the library that is given a function as a command where the code names it."""
     if (call := reference.receiver) is None:
         return None
-    scope = symbols.scope_named(reference.holder, reference.module)
+    scope = symbols.scope_named(reference.holder, reference.module, reference.span)
     if isinstance(call.func, libcst.Call):
         return _library_of(call.func, scope, symbols)
     return CALLERS.get(symbols.resolve(call.func, scope) or "")

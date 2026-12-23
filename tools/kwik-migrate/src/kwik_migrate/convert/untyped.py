@@ -200,7 +200,7 @@ class UntypedReader:
             self._read_with(item)
         self._methods: dict[Scope, list[ValueReference]] = {}
         for reference in uses.unsure:
-            scope = symbols.scope_named(reference.holder, reference.module)
+            scope = symbols.scope_named(reference.holder, reference.module, reference.span)
             self._methods.setdefault(scope, []).append(reference)
         self.named: dict[libcst.CSTNode, ValueReference] = {}
         """The methods of async objects that are named and not called, each as a reference to that of the object."""

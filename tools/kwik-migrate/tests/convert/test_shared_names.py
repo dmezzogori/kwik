@@ -1,4 +1,4 @@
-"""Tests for a name that stands for a class in one place and for a function in another: nothing stops the run."""
+"""Tests for a name that stands for two functions, or for a class in one place and a function in another."""
 
 from itertools import product as pairs
 from pathlib import Path
@@ -11,7 +11,7 @@ from kwik_migrate.convert.pipeline import convert
 from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
 
 from .conftest import project, write_files
-from .snippets import HEADER, ROUTE, awaited, blocked, names, source_analysis
+from .snippets import HEADER, READ, ROUTE, awaited, blocked, codes, convert_files, names, source_analysis
 
 KINDS = {
     "class": "class read:\n    def __init__(self, session: Session): session.scalar(1)\n",
@@ -80,3 +80,59 @@ def test_a_shared_name_with_an_async_function(tmp_path: Path) -> None:
     code = f"if made:\n    class read: ...\nelse:\n{indent(KINDS['async'], '    ')}"
     a = source_analysis(tmp_path, f"{code}{ROUTE}session.flush()\n    return read(session)\n")
     assert (names(a), a.sync_only) == ({"route"}, {})
+
+
+# -- two functions of one name ---------------------------------------------------------------------------------
+
+OTHERS = (
+    READ.replace("read", "load")
+    + "def count(e):\n    with e.connect() as c:\n        c.scalar(1)\n"
+    + "async def rows(session: Session):\n    yield session.scalar(1)\n"
+    + "pool, engine = made(), create_engine(1)\n"
+)
+IN_FIRST = {
+    "pool": "pool.submit(load, session)",
+    "map": "list(map(partial(load, session), [1]))",
+    "key": "sorted([1], key=session.scalar)",
+    "partial": "found = partial(session.scalar, 1)\n    found()",
+    "thread": "from threading import Thread as T\n    T(target=load, args=(session,)).start()",
+    "engine": "from threading import Thread as T\n    e = engine\n    T(target=count, args=(e,)).start()",
+    "listener": "from sqlalchemy import event as events\n    events.listen(session, 'after_commit', load)",
+    "generator": "from itertools import chain\n    list(chain(rows(session)))",
+}
+"""What the first one does with another function, or with a method; the second one has none of its variables."""
+SECOND = "session.flush()"
+ONE, TWO = "def read(session: Session):\n    session.flush()\n    {0}\n", "def {2}(session: Session):\n    {1}\n"
+TWICE = {
+    "routes": f"@router.get('/a')\n{ONE}@router.get('/b')\n{TWO}",
+    "branches": f"try:\n{indent(ONE, '    ')}except ImportError:\n{indent(TWO, '    ')}",
+    "nested": f"def outer(session: Session):\n{indent(ONE + TWO, '    ')}    return session.scalar(1)\n",
+    "methods": f"class Store:\n{indent(ONE + TWO, '    ').replace('(session: S', '(self, session: S')}",
+}
+
+
+@pytest.mark.parametrize("place", TWICE)
+@pytest.mark.parametrize("first", IN_FIRST)
+def test_two_functions_of_one_name(tmp_path: Path, first: str, place: str) -> None:
+    """Each is read with its own variables: what comes out is the same as with a name for each."""
+    first = IN_FIRST[first] if place == "routes" else IN_FIRST[first].replace("\n", "\n    ")
+    found = []
+    for name in ("read", "read_again"):
+        source = f"{HEADER}{OTHERS}{TWICE[place].format(first, SECOND, name)}"
+        project = convert_files(tmp_path / name, {"src/app/m.py": source})
+        entries = [(entry.code, entry.line, entry.message, entry.fix) for entry in project.entries]
+        found.append(f"{project.files['src/app/m.py']}{entries}".replace("read_again", "read"))
+    assert found[0] == found[1]
+
+
+def test_two_event_handlers_of_one_name(tmp_path: Path) -> None:
+    """What the first one gives an object is the sync session that SQLAlchemy gives it, whatever the second one has."""
+    audit = "class Audit:\n    def __init__(self, db): self.db = db\n    def run(self): self.db.scalar(1)\n"
+    first = "@event.listens_for(Session, 'before_flush')\ndef on(session, *_):\n    Audit(session).run()\n"
+    second = "@event.listens_for(Session, 'after_flush')\ndef {}(one, *_): ...\n"
+    found = [
+        source_analysis(tmp_path / name, f"{audit}{first}{second.format(name)}{ROUTE}Audit(session).run()\n")
+        for name in ("on", "on_end")
+    ]
+    assert [codes(a) for a in found] == [["CV022"], ["CV022"]]
+    assert [item.reason for a in found for item in a.blocked] == [found[0].blocked[0].reason] * len(found)

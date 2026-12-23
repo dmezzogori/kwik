@@ -193,13 +193,14 @@ class OutOfSight:
         for edge in self._facts.graph.edges:
             if edge.caller in without or edge.callee in without or edge.caller not in symbols.functions:
                 continue
+            scope = symbols.scope_named(edge.caller, edge.module, edge.span)
             given = given_to(edge.node) if isinstance(edge.node, libcst.Call) else ()
-            if any(map(self._has_own_session(symbols.functions[edge.caller]), given)):
+            if any(map(self._has_own_session(scope), given)):
                 yield edge.caller, edge.callee
 
-    def _has_own_session(self, function: FunctionInfo) -> Callable[[libcst.BaseExpression], bool]:
+    def _has_own_session(self, scope: Scope) -> Callable[[libcst.BaseExpression], bool]:
         """Return what tells whether an expression in a function has a session that the function gets itself."""
-        symbols, origins, scope = self._symbols, self._symbols.origins, function.scope
+        symbols, origins = self._symbols, self._symbols.origins
 
         def has_one(node: libcst.BaseExpression) -> bool:
             found = origins.sessions_in(origins.value(node, scope), symbols.type_of(node, scope))
@@ -237,7 +238,7 @@ class OutOfSight:
             if holder is not None and reference.call is not None:
                 raw = self._symbols.raw_functions[holder.scope]
                 is_returned = any(reference.call is one for one in raw.returned)
-                if is_returned and any(map(self._has_own_session(holder), given_to(reference.call))):
+                if is_returned and any(map(self._has_own_session(holder.scope), given_to(reference.call))):
                     yield holder.name
 
     def _using_its_object(self, method: str) -> Iterator[str]:
