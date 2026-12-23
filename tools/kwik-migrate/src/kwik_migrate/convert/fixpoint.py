@@ -266,6 +266,16 @@ class Facts:
         return Registries(self.symbols, self.uses.decorators, self.references.runs)
 
     @cached_property
+    def open(self) -> frozenset[str]:
+        """The functions that other code calls as well, or may call: roots, those that are values or are decorated."""
+        roots, uses = self.roots, self.uses
+        found = {name for name, reasons in roots.async_reasons.items() if set(reasons) != {ALREADY_ASYNC}}
+        found |= roots.sync_roots.keys() | {reference.function for reference in self.graph.references}
+        found |= {info.name for info in self.symbols.function_of.values() if uses.decorators.of(info).unknown}
+        decorated = {info.name for _, info in self.graph.code.decorators}
+        return frozenset(found | {name for name in decorated if self.registries.places_of(name)})
+
+    @cached_property
     def of_left_tasks(self) -> frozenset[str]:
         """
         The functions that only tasks which are left as they are lead to, also from a table or by giving them to a call.

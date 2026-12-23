@@ -19,6 +19,7 @@ from dataclasses import astuple, dataclass, field
 from typing import TYPE_CHECKING
 
 import libcst
+from libcst import matchers
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import CallableReader
@@ -484,9 +485,21 @@ class _Registrations:
                     self.add(called or "", kind)
                 else:
                     self._report(kind, UNKNOWN_TARGET, site)
-            elif thing.kind == "unknown" or (thing.kind == "lambda" and kind != DEPENDENCY):
-                # A lambda for a dependency has nothing to follow: a coroutine in it is a finding of its own.
-                self._report(kind, LAMBDA if thing.kind == "lambda" else UNKNOWN_TARGET, site)
+            elif thing.kind == "unknown":
+                self._report(kind, UNKNOWN_TARGET, site)
+            elif thing.kind == "lambda" and (kind == SEED or not self._is_harmless(kind, value, scope or site.scope)):
+                self._report(kind, LAMBDA, site)
+
+    def _is_harmless(self, kind: str, value: libcst.BaseExpression | None, scope: Scope) -> bool:
+        """
+        Tell whether a lambda gives no coroutine that is lost: written here, it calls at most ``print`` and the like.
+
+        One for a dependency has nothing to follow: a coroutine in it is a finding of its own.
+        """
+        if kind == DEPENDENCY or not isinstance(value, libcst.Lambda):
+            return kind == DEPENDENCY
+        calls = matchers.findall(value.body, matchers.Call())
+        return all(self._symbols.resolve(call.func, scope) in names.ONLY_NEED_VALUES for call in calls)  # type: ignore[attr-defined]
 
     def _register_class(self, kind: str, cls: str) -> None:
         for name in CLASS_METHODS.get(kind, CONSTRUCTORS):

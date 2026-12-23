@@ -15,14 +15,14 @@ from __future__ import annotations
 
 import sys
 from functools import cached_property, reduce
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import libcst
 
 from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.callables import UNTYPED, CallableReader
+from kwik_migrate.convert.contexts import BRIDGED, EVENT_HANDLER, consumer_of
 from kwik_migrate.convert.inference import without_subscript
-from kwik_migrate.convert.roots import ALREADY_ASYNC
 from kwik_migrate.convert.scopes import Assigned, Derived, Received
 from kwik_migrate.convert.tables import parameter_of, table_of
 from kwik_migrate.convert.uses import handed_to
@@ -30,7 +30,7 @@ from kwik_migrate.convert.values import State
 from kwik_migrate.convert.wrappers import calls_of
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Callable, Collection, Iterable, Iterator
     from collections.abc import Set as AbstractSet
 
     from kwik_migrate.convert.calls import ValueReference
@@ -80,7 +80,7 @@ class OutOfSight:
         self._runs_async = runs_async
         self._given: dict[libcst.Call, bool] = {}
         self._reader = CallableReader(
-            facts.symbols, facts.graph.code, facts.graph.callers, is_open=lambda name: name in self._open
+            facts.symbols, facts.graph.code, facts.graph.callers, is_open=lambda name: name in facts.open
         )
         self._run: dict[libcst.Call, frozenset[str] | None] = {}
         """The methods that a call of one by its name may run, None when that may be any."""
@@ -108,10 +108,12 @@ class OutOfSight:
         origins, type_ = self._symbols.origins, self._symbols.type_of(node, site.scope)
         for _, value in origins.sessions_in(origins.value(node, site.scope), type_):
             factories = self._facts.uses.sites_of(value)
-            is_given = not factories and handed_to(value, site.caller).isdisjoint(self._facts.pinned)
             if value.state != State.ASYNC or value.kind != names.SESSION:
                 continue
-            if factories <= self._rewritten if factories else is_given and self._runs_async(site.owner):
+            around = handed_to(value, site.caller)
+            is_given = not factories and around.isdisjoint(self._facts.pinned)
+            owners = [site.owner, *(self._symbols.functions[name] for name in sorted(around))]
+            if factories <= self._rewritten if factories else is_given and any(map(self._runs_async, owners)):
                 return True
         return False
 
@@ -140,27 +142,26 @@ class OutOfSight:
                     for arg in _filling(function, kind, param.name.value, site.node):
                         yield reduce(libcst.Attribute, attributes, arg.value), site
 
-    @cached_property
-    def _open(self) -> set[str]:
-        """The functions that other code calls as well, or may call: roots, those that are values or are decorated."""
-        roots, uses = self._facts.roots, self._facts.uses
-        found = {name for name, reasons in roots.async_reasons.items() if set(reasons) != {ALREADY_ASYNC}}
-        found |= roots.sync_roots.keys() | self._references.keys()
-        unknown = {info.name for info in self._symbols.function_of.values() if uses.decorators.of(info).unknown}
-        decorated = {info.name for _, info in self._code.decorators}
-        return found | unknown | {name for name in decorated if self._facts.registries.places_of(name)}
-
     # -- the functions that may be called with one ---------------------------------------------------------------
 
-    def reasons(self, functions: Iterable[str]) -> dict[str, str]:
-        """Return where those of some ``functions`` that may be given an async session are, as the end of a sentence."""
+    def reasons(self, functions: Iterable[str], *, handlers: Collection[str]) -> dict[str, str]:
+        """
+        Return where those of some ``functions`` that may be given an async session are, as the end of a sentence.
+
+        What ``handlers`` of events give is left out: there the session is wrong, and not the function.
+        """
         found = {}
         for name in functions:
-            site = next(self._giving(name), None)
+            site = next((site for site in self._giving(name) if site.caller not in handlers), None)
             if site is not None:
                 line = self._symbols.span_of(site.module, site.node).line
                 found[name] = findings.MAY_BE_GIVEN.format(site.caller, line, self._of(site.module, name))
         return found
+
+    def given_in(self, handlers: Collection[str], functions: Iterable[str]) -> Iterator[tuple[Site[libcst.Call], str]]:
+        """Yield the calls in some event ``handlers`` that may give one of these functions an async session."""
+        for name in functions if handlers else ():
+            yield from ((site, name) for site in self._giving(name) if site.caller in handlers)
 
     def given_away(self, functions: Iterable[str]) -> dict[str, str]:
         """Return the same for those that a decorator gives to other code, which nothing shows to have a session."""
@@ -229,8 +230,14 @@ class OutOfSight:
         return found | {thing.name for thing in others} if found is not None and is_known else None
 
     def _calls_with(self, reference: ValueReference) -> Iterator[Site[libcst.Call]]:
-        """Yield the calls that get a function where it is named, and those of what has it from there."""
-        call = reference.call
+        """
+        Yield the calls that get a function where it is named, and those of what has it from there.
+
+        SQLAlchemy gives a function that it gets for an event, or for ``run_sync``, the sync session, and the bridge of
+        kwik what follows the function in the call.
+        """
+        is_lent = consumer_of(reference, self._symbols) in {EVENT_HANDLER, BRIDGED}
+        call = None if is_lent or reference.receiver in self._in_run_sync else reference.call
         while call is not None:
             if call in self._sites:
                 yield self._sites[call]
@@ -256,6 +263,11 @@ class OutOfSight:
             return place.scope.module, place.node
         unknown = self._facts.uses.decorators.of(self._symbols.functions[function]).unknown
         return (unknown[0].module, unknown[0].node) if unknown else None
+
+    @cached_property
+    def _in_run_sync(self) -> set[libcst.CSTNode | None]:
+        """The calls that run a function with the sync session."""
+        return {edge.node for edge in self._facts.graph.edges if edge.kind == "run_sync"}
 
     @cached_property
     def _sites(self) -> dict[libcst.CSTNode, Site[libcst.Call]]:
@@ -308,9 +320,11 @@ class OutOfSight:
 
     # -- the parameters that are called with one -----------------------------------------------------------------
 
-    def parameters(self) -> Iterator[tuple[Site[libcst.Call], str]]:
+    def parameters(self) -> Iterator[tuple[Site[libcst.Call], str, str]]:
         """
-        Yield the calls of parameters that give an async session away and do not await it, each with the parameter.
+        Yield the calls of parameters that give an async session away and do not await it.
+
+        Each comes with the parameter, and with the function that has it: the one around the call or one around that.
 
         One that only functions or classes in sight are given is left out: each function has its own finding, and a
         class makes an object.
@@ -323,7 +337,8 @@ class OutOfSight:
             if site.caller in self._asking or not self._runs_async(site.owner) or not self.gives_async(site):
                 continue
             if {thing.kind for thing in self._reader.read(func, site.scope)} - {"function", "class"}:
-                yield site, func.value
+                _, [binding, *_] = self._symbols.possible_bindings(func.value, site.scope)
+                yield site, func.value, cast("Received", binding).function.name
 
     def _is_callable(self, func: libcst.Name, scope: Scope) -> bool:
         """Tell whether a name is a parameter, of its function or one around it, that may be given a function."""

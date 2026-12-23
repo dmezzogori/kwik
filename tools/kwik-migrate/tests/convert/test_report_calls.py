@@ -2352,11 +2352,13 @@ def test_lambda_with_several_calls(tmp_path: Path) -> None:
 
 def test_lambda_that_is_registered(tmp_path: Path) -> None:
     """It has one entry to review, unless a call in it has one, which says what the lambda has to become."""
-    lines = "router.add_api_route('/', lambda: 1)\n" * 2 + "router.add_api_route(\n    '/',\n    lambda: load(),\n)\n"
+    lines = (
+        "router.add_api_route('/', lambda: made())\n" * 2 + "router.add_api_route(\n    '/',\n    lambda: load(),\n)\n"
+    )
     other, *entries = entries_of(tmp_path, f"{LOAD}any(load() for _ in 'ab')\n{lines}")
     assert other.code == "CV034"
     assert [(entry.code, entry.severity) for entry in entries] == [("CV011", "review")] * 2 + [("CV030", "edit")]
-    assert [line_of(entry) for entry in entries][1:] == ["router.add_api_route('/', lambda: 1)", "lambda: load(),"]
+    assert [line_of(entry) for entry in entries][1:] == ["router.add_api_route('/', lambda: made())", "lambda: load(),"]
     assert entries[0].message == "route handler: registers a lambda"
 
 

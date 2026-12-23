@@ -84,6 +84,7 @@ from kwik_migrate.convert.contexts import CALLBACK, EVENT_HANDLER, GENERATOR, RU
 from kwik_migrate.convert.fixpoint import Facts, nearest, own_stay, solve
 from kwik_migrate.convert.flow import Flow, Transactions
 from kwik_migrate.convert.held_managers import HeldManagers
+from kwik_migrate.convert.hidden_names import HiddenNames
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.listeners import Listeners
 from kwik_migrate.convert.out_of_sight import OutOfSight
@@ -252,6 +253,11 @@ class Analysis:
     """
     given_away: dict[str, str]
     """Those of the others that a decorator gives to such code, each with the place, as the end of a sentence too."""
+    of_kept: frozenset[libcst.CSTNode] = field(repr=False, compare=False)
+    """
+    The calls from tables, objects and registries, and the reads of an attribute, that an entry about a function there
+    is about: it says that they have to be awaited.
+    """
     blocked: tuple[Blocked, ...]
     """What is not awaited although it is a coroutine, in the order of the source."""
     entries: tuple[Entry, ...]
@@ -440,6 +446,7 @@ def _analyse(facts: Facts) -> Analysis:
         uncalled=outcome.uncalled(),
         out_of_sight=(out_of_sight := outcome.out_of_sight()),
         given_away=outcome.given_away(out_of_sight),
+        of_kept=frozenset(outcome.of_kept),
         blocked=blocked,
         entries=entries,
         facts=facts,
@@ -480,6 +487,9 @@ class _Outcome:
         self.covered: set[CallSite] = set()
         """The calls that are awaited or run, or have a finding, before it is asked what is kept in tables."""
         self.passed_factories: frozenset[CallSite] = frozenset()
+        self.of_kept: set[libcst.CSTNode] = set()
+        self.called_there: set[tuple[str, str]] = set()
+        """The parameters, each with its function, that get a function which has a finding where it is given."""
         self.in_wrappers: set[tuple[str, str]] = set()
         """The functions that a wrapper calls without awaiting them, each with the wrapper."""
         self.causes: dict[CallSite, tuple[Blocked, Key]] = {}
@@ -492,6 +502,7 @@ class _Outcome:
         self.stale: set[CallSite] = set()
         """The factories that stay sync, and that a caller gives an engine or session which becomes async."""
         self._rewrite_stale()
+        self.hidden = HiddenNames(facts.symbols)
         self.unseen = OutOfSight(facts, self.rewritten, self._runs_async)
         self.sharing = {
             name: min(places, key=lambda place: place.site)
@@ -1273,6 +1284,17 @@ class _Outcome:
             given = [arg.value for arg in edge.node.args] if isinstance(edge.node, libcst.Call) else []
             if is_open and (self._gives_around(edge) or self._has_own_async(edge.caller, given, annotations)):
                 self._place_in_handler(CallSite(edge.module, *astuple(edge.span)), edge.callee, edge.caller)
+        given_away = {*self._with_given_session} - handlers.keys()  # those have a finding of their own
+        for site, name in self.unseen.given_in(handlers, sorted(given_away)):
+            self._place_in_handler(_at(facts, site), name, site.caller)
+        for reference in facts.graph.references:
+            is_open = reference.holder in handlers and reference.function in given_away
+            call = reference.receiver if is_open else None
+            if call is not None and self._has_own_async(
+                reference.holder, [arg.value for arg in call.args], annotations
+            ):
+                site = CallSite(reference.module, *astuple(facts.symbols.span_of(reference.module, call)))
+                self._place_in_handler(site, reference.function, reference.holder)
 
     def _is_any_async(self, functions: Iterable[str]) -> bool:
         return any(self._has_async_session(self.facts.symbols.functions[name]) for name in functions)
@@ -1444,12 +1466,20 @@ class _Outcome:
             if is_reported is not None:
                 kept.add(function)
                 seen |= {function} if is_reported else set()
-            elif not self._place_received(reference) and function not in seen:
+            elif not self._place_received(reference) and function not in seen and not self._is_hidden(reference):
                 seen.add(function)
                 self._place_value(reference, is_called=facts.families.of(function)[0] in called)
         registered = self._place_registered() if with_values else set()
         for name in sorted(self.converted - seen - kept) if with_values else ():
             self._place_decorated(name, called, is_registered=name in registered)
+
+    def _is_hidden(self, reference: ValueReference) -> bool:
+        """Tell whether a star import may hide what gets a function: that import has the entry."""
+        if reference.receiver is None:
+            return False
+        scope = self.facts.symbols.scope_named(reference.holder, reference.module)
+        calls = [call for call in (reference.call, reference.receiver) if call is not None]
+        return any(self.hidden.is_behind(call.func, scope) for call in calls)
 
     def _is_looked_at(self, reference: ValueReference) -> bool:
         """Tell whether a function is named only to say something of it, as ``iscoroutinefunction(load)`` does."""
@@ -1457,15 +1487,25 @@ class _Outcome:
         scope = symbols.scope_named(reference.holder, reference.module)
         return call is not None and symbols.resolve(call.func, scope) in names.ONLY_LOOKED_AT
 
+    @cached_property
+    def _called_parameters(self) -> list[tuple[Site[libcst.Call], str, str]]:
+        """The calls of parameters that are given an async session, each with the parameter and its function."""
+        return list(self.unseen.parameters())
+
+    @cached_property
+    def _open_parameters(self) -> set[tuple[str, str]]:
+        return {(function, parameter) for _, parameter, function in self._called_parameters}
+
     def place_parameters(self) -> None:
         """
         Record the calls of parameters that are given an async session and that nothing awaits.
 
-        In a function that an earlier run made ``async def``, and that only a task leads to which is left, the entry of
-        the task says what to do about the call.
+        A function that one of them certainly gets, and that becomes a coroutine, has the finding instead: the same
+        ``await`` is missing. In a function that an earlier run made ``async def``, and that only a task leads to which
+        is left, the entry of the task says what to do about the call.
         """
-        for site, parameter in self.unseen.parameters():
-            if site.caller in self.facts.of_left_tasks:
+        for site, parameter, function in self._called_parameters:
+            if site.caller in self.facts.of_left_tasks or (function, parameter) in self.called_there:
                 continue
             place, reason = _at(self.facts, site), findings.CALLS_WITH_ASYNC.format(parameter)
             blocked = Blocked(place, parameter, site.caller, "CV011", reason, fix=findings.MAKE_IT_ASYNC)
@@ -1475,11 +1515,17 @@ class _Outcome:
         """
         Return the functions that stay sync and may be given an async session, each with the reason.
 
-        That other code gives one of them a sync session does not matter: it needs both then.
+        That other code gives one of them a sync session does not matter: it needs both then. One that an event handler
+        gives it has its finding there.
         """
+        return self.unseen.reasons(self._with_given_session, handlers=self._handlers)
+
+    @cached_property
+    def _with_given_session(self) -> list[str]:
+        """The functions that stay sync, use a session that they are given, and that nothing runs in the event loop."""
         facts = self.facts
-        settled = self.converted | facts.asynchronous | self.final.running | facts.apart
-        return self.unseen.reasons(filter(self._is_given, sorted(facts.with_sessions.keys() - settled)))
+        settled = self.converted | facts.asynchronous | self.final.running | facts.in_task.keys() | facts.excluded
+        return [*filter(self._is_given, sorted(facts.with_sessions.keys() - settled))]
 
     def given_away(self, others: Mapping[str, str]) -> dict[str, str]:
         """Return those that a decorator gives away, without the ``others`` and those that have a sync session."""
@@ -1510,6 +1556,7 @@ class _Outcome:
                 reason = findings.REGISTERED.format(place.scope.name, "it")
                 if elsewhere.handling in findings.TAKEN_ELSEWHERE:
                     reason += self._why_kept(elsewhere, findings.TAKEN_ELSEWHERE)[1]
+                self._note_calls(elsewhere, facts.references.tables.put_in(place.node), name)
                 self._record(Blocked(site, name, place.scope.name, "CV011", reason), ("registry", site))
         return found
 
@@ -1547,6 +1594,13 @@ class _Outcome:
     def _kept(self, reference: ValueReference) -> Kept:
         return self.facts.references.kept(reference, lambda site: self._is_run(site, reference.function))
 
+    def _note_calls(self, kept: Kept, nodes: Iterable[libcst.BaseExpression], function: str) -> None:
+        """Note what the finding for a function is about: what calls it from there, and the place that it names."""
+        sites = (site for node in nodes for site in self.facts.references.tables.calls_of(node))
+        self.of_kept |= {site.node for site in sites if not self._is_run(site, function)}
+        if kept.node is not None:
+            self.of_kept.add(kept.node)
+
     def _place_in_table(self, reference: ValueReference, table: libcst.BaseExpression) -> bool:
         """
         Record a function in a table, unless what calls it from there awaits it.
@@ -1559,6 +1613,7 @@ class _Outcome:
         if kept.handling == "awaited":
             return False
         site = CallSite(reference.module, *astuple(self.facts.symbols.span_of(reference.module, table)))
+        self._note_calls(kept, [reference.node], reference.function)
         code, reason = self._why_kept(kept, findings.KEPT_IN_TABLE)
         blocked = Blocked(_place_of(reference), reference.function, reference.holder, code, reason)
         self._record(blocked, ("table", (site, code, reason)))
@@ -1576,6 +1631,7 @@ class _Outcome:
         is_right = kept.handling == "awaited" or (kept.handling == "given" and is_name)
         if kept.handling == "alone" or is_right:
             return False if is_right else None
+        self._note_calls(kept, [reference.node], reference.function)
         code, reason = self._why_kept(kept, findings.KEPT_IN_OBJECT)
         site, fix = _place_of(reference), findings.AWAIT_ATTRIBUTE
         self._record(Blocked(site, reference.function, reference.holder, code, reason, fix=fix), ("value", site))
@@ -1606,6 +1662,10 @@ class _Outcome:
             is_known = given.handling != "unknown"
             reason = findings.HANDLED[given.handling].format(given.receiver)
             fix = findings.AWAIT_GIVEN.format(given.receiver) if is_known else None
+            receiving = {(raw.name, name) for raw, name in facts.references.receiving(reference)}
+            if given.handling == "unknown" and not receiving.isdisjoint(self._open_parameters):
+                return True  # the call there has the finding
+            self.called_there |= receiving
             site, code = _place_of(reference), "CV022" if is_known else "CV011"
             self._record(Blocked(site, reference.function, reference.holder, code, reason, fix=fix), ("value", site))
         return True
@@ -1695,7 +1755,7 @@ class _Outcome:
         if made or not self.facts.uses.decorators.is_outside(decorator):
             has_finding = any((name, one) in self.in_wrappers for one in made)
             return not is_registered and not has_finding and self.facts.asynchronous.isdisjoint(made)
-        return True
+        return not self.hidden.is_behind(decorator.node, decorator.scope)
 
     def place_entry_points(self) -> None:
         """Record the converted functions that a script or entry point of the project starts."""

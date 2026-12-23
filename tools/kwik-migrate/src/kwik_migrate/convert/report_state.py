@@ -15,9 +15,9 @@ import libcst
 from libcst.helpers import get_absolute_module_from_package_for_import, get_full_name_for_node
 from libcst.metadata import ExpressionContext, ExpressionContextProvider
 
-from kwik_migrate.convert import names
+from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.codes import entry
-from kwik_migrate.convert.contexts import WITH_SYNC_SESSION
+from kwik_migrate.convert.contexts import EVENT_HANDLER, WITH_SYNC_SESSION
 from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.loading import dotted
@@ -482,7 +482,7 @@ class _Rules:
                 continue
             message = f"`{info.name}` stays sync and uses a session, as in `{uses[0].text}`: {reason}"
             found = self._entry("CV021", info.module, info.span.line, message, fix)
-            yield replace(found, severity="edit") if reason == self._analysis.out_of_sight.get(info.name) else found
+            yield replace(found, severity="edit") if info.name in self._analysis.out_of_sight else found
 
     @cached_property
     def _kept(self) -> dict[FunctionInfo, list[_Use]]:
@@ -491,6 +491,9 @@ class _Rules:
         covered |= self._analysis.split_needed.keys() | {site.caller for site in self._reported_queries}
         covered |= {item.function for item in self._facts.roots.unfollowed if item.problem == OUTSIDE_TESTS}
         covered |= {user for made in self._analysis.sync_sessions.values() for user in made.users}
+        # What an event handler gives the wrong session is right with the one that the handler is given.
+        in_handlers = {item.target for item in self._analysis.blocked if item.reason == findings.OF_HANDLER}
+        covered |= in_handlers - self._analysis.out_of_sight.keys()
         # Of a method, the analysis may have an entry for what kwik or a library does with it.
         at = {(item.path, item.line) for item in self._analysis.entries if item.code in OWN_FINDINGS}
         found: dict[FunctionInfo, list[_Use]] = {}
@@ -575,9 +578,10 @@ class _Rules:
     @cached_property
     def _lent(self) -> frozenset[str]:
         """The functions of the application that only SQLAlchemy gives a session: the sync one inside an async one."""
-        facts, functions = self._facts, self._symbols.functions
-        starts = {name for name, reason in self._analysis.sync_only.items() if reason in WITH_SYNC_SESSION}
+        facts, functions, analysis = self._facts, self._symbols.functions, self._analysis
+        starts = {name for name, reason in analysis.sync_only.items() if reason in WITH_SYNC_SESSION}
         others = {name for name in facts.sync_roots if name not in functions or not facts.is_test_code(name)}
+        others |= analysis.out_of_sight.keys() | analysis.given_away.keys()
         for item in facts.graph.references:
             if self._is_in_bridge(item):
                 (others if self._is_handed_async(item) else starts).add(item.function)
@@ -629,10 +633,12 @@ class _Rules:
             return "the `keep_sync` setting keeps it sync", fix
         if facts.kept.get(function) == EXTERNAL_OVERRIDE:
             return "a library calls it without awaiting it", fix
-        if function in facts.sync_only:
-            return f"it cannot await ({facts.sync_only[function]})", fix
-        label = facts.pinned.get(function)
-        if (reason := self._analysis.out_of_sight.get(function)) is not None:
+        label, reason = facts.pinned.get(function), self._analysis.out_of_sight.get(function)
+        if (kind := facts.sync_only.get(function)) is not None:
+            if kind not in WITH_SYNC_SESSION or reason is None:
+                return f"it cannot await ({kind})", fix
+            label = names.EVENT_LISTEN if kind == EVENT_HANDLER else "run_sync"
+        if reason is not None:
             return reason, AWAIT_THERE if label is None else SPLIT_THERE.format(label)
         if label is not None:
             if label in facts.sync_roots:

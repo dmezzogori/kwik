@@ -99,8 +99,8 @@ class Listeners:
         callers: dict[str, set[str]] = {}
         for edge in self._graph.edges:
             callers.setdefault(edge.callee, set()).add(edge.caller)
-        for reference in self._graph.references:
-            callers.setdefault(reference.function, set()).add("")  # what is given away may be called from anywhere
+        for name in self._analysis.facts.open:
+            callers.setdefault(name, set()).add("")  # it may be called from anywhere
         while more := {name for name, by in callers.items() if name not in functions and by <= functions}:
             functions |= more
         return Replaced(calls, lambdas - {None}, frozenset(functions))

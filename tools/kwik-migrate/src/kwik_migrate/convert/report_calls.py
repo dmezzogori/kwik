@@ -35,7 +35,8 @@ the attribute that SQLAlchemy, SQLModel, Pydantic, ``dataclasses`` or ``attrs`` 
 ``relationship`` and ``field`` do. Nothing proves which one an object is that may be of two classes. It is reported when
 one of them has the coroutine, and also when the method stays sync in both, and a third class has a converted one of the
 name. ``receivers`` finds these. A function that a parameter or a variable holds is not reported where it is called when
-the analysis reports the place where it is given or named.
+the analysis reports the place where it is given or named, and so is one that a table, an object or a decorator keeps:
+only a call that the entry of that place does not name has its own.
 
 **CV030** and **CV034** are the places that ``Analysis.blocked`` has for them: this module only says what to do. All
 that one lambda or generator expression uses is one entry.
@@ -49,7 +50,8 @@ for a call on what a star import of a library may hide, by its own name or by th
 kwik makes that is a value, as in ``go(create_session)``: the import, or the place of that factory, has the entry
 (``CV011``).
 
-**CV011** is here for a lambda that is registered, as in ``Depends(lambda: settings)``, when no call in it has an entry.
+**CV011** is here for a lambda that is registered as a handler or background task, as in ``FastAPI(on_startup=[lambda:
+go()])``, when nothing in it has an entry, unless it calls at most ``print`` and the like.
 
 **CV035** is for ``object_session(x)``, and for ``.session`` of ``inspect(x)``, which give the sync session inside an
 async one. Such code stands in properties of models, which any code may read, so it is reported wherever it is not
@@ -278,10 +280,21 @@ class _Report:
         return self._entry("CV034", place, f"{message}, which cannot read an async one", fix)
 
     def lambdas(self) -> Iterator[Entry]:
-        """Yield an entry for each lambda that is registered, unless a call in it has one, which says more."""
+        """
+        Yield an entry for each lambda that is registered, unless something in it has one, which says more.
+
+        So has the session factory of the application, whose session has to be awaited.
+        """
+        reads = [*((site.module, site.node, site.scope) for site in self._code.reads)]
+        reads += ((site.module, site.node.func, site.scope) for site in self._code.calls)
+        told = self._places + [
+            CallSite(module, *astuple(self._symbols.span_of(module, node)))
+            for module, node, scope in reads
+            if self._symbols.is_app_session_factory(node, scope)
+        ]
         for item in self._facts.roots.unfollowed:
             place = CallSite(item.module, *astuple(item.span))
-            if item.problem == LAMBDA and not any(place.has(one) for one in self._places):
+            if item.problem == LAMBDA and not any(place.has(one) for one in told):
                 yield findings.Findings(self._facts).of_unfollowed(item)
 
     # -- the session of an object ------------------------------------------------------------------------------

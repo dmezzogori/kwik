@@ -57,6 +57,11 @@ def line_of(source: str, text: str) -> int:
             ),
             "svc.put(",
         ),
+        # The session is that of the function around it, whatever runs this one.
+        (
+            f"{PUT}{ROUTE}def work():\n        made(put, session, 1)\n    made(work)\n    session.scalar(1)\n",
+            "made(put, session",
+        ),
         (f"{SERVICE}T = {{'a': Notes}}\n{GO.format('T[made()]().put(session, 1)')}", "T[made()]()"),
         (f"{HOLDER}T = [Notes]\n{GO.format('all_ = [Notes(session)]; all_[0].put(1)')}", "all_[0].put(1)"),
         (
@@ -104,6 +109,33 @@ def test_a_function_that_nothing_gives_an_async_session(tmp_path: Path, source: 
     """Then it is a question as before."""
     [entry] = kept(source_analysis(tmp_path, source))
     assert (entry.severity, "nothing in sight runs it in the event loop" in entry.message) == ("review", True)
+
+
+@pytest.mark.parametrize(
+    ("source", "keeps"),
+    [
+        (f"{PUT}{ROUTE}event.listen(session, 'before_flush', put)\n    {{}}\n", "`sqlalchemy.event.listen`"),
+        (
+            f"{PUT}async def go(session: Session):\n    {KWIK}\n    await session.run_sync(put)\n    {{}}\n",
+            "`run_sync`",
+        ),
+    ],
+)
+def test_a_function_that_sqlalchemy_runs_too(tmp_path: Path, source: str, keeps: str) -> None:
+    """There it gets the sync session, and is right. A call that may give it an async one needs a version of its own."""
+    assert kept(source_analysis(tmp_path / "a", source.format("session.scalar(1)"))) == []
+    [entry] = kept(source_analysis(tmp_path / "b", source.format("made(put, session)")))
+    line = line_of(source.format("made(put, session)"), "made(put")
+    assert (entry.severity, entry.message.endswith(f"in line {line}")) == ("edit", True), entry.message
+    assert (entry.fix or "").endswith(f"and keep this one for {keeps}")
+
+
+def test_a_function_that_cannot_await(tmp_path: Path) -> None:
+    """It cannot use an async session at all, and code that is not in sight may give it one."""
+    source = f"@contextmanager\n{PUT}    yield\n{GO.format('made(put, session)')}"
+    [entry] = kept(source_analysis(tmp_path, source))
+    assert (entry.severity, "it cannot await" in entry.message) == ("edit", True)
+    assert (entry.fix or "").startswith("give it a sync engine or session of its own")
 
 
 @pytest.mark.parametrize(

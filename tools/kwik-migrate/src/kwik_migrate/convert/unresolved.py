@@ -172,6 +172,8 @@ class UnresolvedCalls:
         known = self._named.get(called.site.node, ()) if called.runs == "later" else ()
         if any((called.site.caller, name) in self._reported for name in known):
             return True  # where the ``partial`` is called or given
+        if not self._analysis.of_kept.isdisjoint((called.site.node, called.func)):
+            return True  # where the function that it calls is kept
         return self.place_of(called.outer) in self._offloads or self.place_of(called.site) in self._explained
 
     def _is_told(self, called: Called) -> bool:

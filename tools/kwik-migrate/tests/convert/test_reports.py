@@ -41,6 +41,15 @@ SHARED_BY = (
     "async def uses():\n    with create_session(shared) as s:\n        s.scalar(1)\n"
 )
 """An engine that becomes async."""
+SPEC = "class Spec:\n    def __init__(self, fetch):\n        self.fetch = fetch\n"
+FETCH = f"def fetch(ctx):\n    return {KWIK}\n"
+REGISTRY = (
+    "HANDLERS = {}\ndef on(key):\n    def keep(fn):\n        HANDLERS[key] = fn  # CV011\n        return fn\n"
+    "    return keep\n"
+)
+OF_SPECS = REGISTRY.replace("= fn  #", "= Spec(fn)  #")
+KEPT = f"@on('a')\n{FETCH}"
+"""Decorators that keep a function in a table, alone or in an object, and one that they keep."""
 HOLDS = "def main():\n    Holder()\n"
 """Code of the sync side that makes such an object."""
 
@@ -403,6 +412,109 @@ MEETINGS = [
         ),
         kept="def main():\n    with made_of(eng) as s:\n        s.scalar(1)\n",
     ),
+    # -- beside a function that is a value: its entry is about what calls it from where it is kept
+    Meeting("CV010", f"{REGISTRY}{KEPT}{ROUTE}fetch = HANDLERS['a']\n    fetch(ctx)\n"),
+    Meeting("CV010", f"{SPEC}{OF_SPECS}{KEPT}{ROUTE}HANDLERS['a'].fetch(ctx)\n"),
+    Meeting("CV010", f"{SPEC}{OF_SPECS}{KEPT}def f(x):\n    x.fetch(1)\n"),
+    Meeting("CV010", f"{SPEC}{FETCH}ALL = [Spec(fetch)]  # CV022\n{ROUTE}ALL[0].fetch(ctx)\n"),
+    Meeting(
+        "CV010", f"{SPEC}{FETCH}ALL = [Spec(fetch)]  # CV011\ndef f(x):\n    x.fetch(1)\n".replace("fetch", "pull")
+    ),
+    Meeting("CV010", f"{SPEC}{FETCH}def f():\n    one = Spec(fetch)  # CV022\n    one.fetch(1)\n"),
+    # The entry names one place; another one has its own.
+    Meeting(
+        "CV010",
+        (
+            f"{SPEC}{FETCH}ALL = [Spec(fetch)]  # CV011\ndef f(x):\n    x.fetch(1)\n"
+            "def g(x):\n    x.fetch(1)  # CV010\n"
+        ).replace("fetch", "push"),
+    ),
+    # What blocks in the function, and that its coroutine is dropped, are two things to do.
+    Meeting(
+        "CV011",
+        (
+            f"import requests\n{REGISTRY}{KEPT.replace(':\n', ':\n    requests.get(1)  # CV070\n')}"
+            f"{ROUTE}HANDLERS['a'](ctx)\n"
+        ),
+    ),
+    # A parameter that is called with a session, and what it is given: what is certain, or else where the call is.
+    Meeting(
+        "CV011",
+        (
+            f"{READ}def go(job, s: Session):\n    job(s)\n    s.scalar(1)\n"
+            f"{ROUTE}read(session)\n    go(read, session)  # CV022\n    go(made, session)\n"
+        ),
+    ),
+    Meeting(
+        "CV011",
+        (
+            f"{READ}def go(job, s: Session):\n    def inner():\n        job(s)  # CV011\n    inner()\n    s.scalar(1)\n"
+            f"{ROUTE}read(session)\n    go(read, session)\n    go(made, session)\n"
+        ),
+    ),
+    # A star import that may hide what gets a function, or is written on it: more is known once it has moved.
+    Meeting(
+        "CV022",
+        (
+            f"from kwik import Kwik\nfrom vendor import *  # CV011\nfrom kwik.crud import crud_users\n{FETCH}"
+            "app = Kwik(seed_db=fetch)\n"
+        ),
+    ),
+    Meeting(
+        "CV022",
+        (f"from vendor import *  # CV011\nfrom kwik.crud import crud_users\nown = APIRouter()\n@own.get('/')\n{FETCH}"),
+    ),
+    # A function that a listener calls, and that a decorator keeps for others, or that they give away.
+    Meeting(
+        "CV010",
+        (
+            f"{REPO}{REGISTRY.replace('  # CV011', '')}@on('a')\ndef save(x):\n    x.load(1)  # CV010\n"
+            f"{ROUTE}event.listen(session, 'after_commit', tell)  # CV072\n    {KWIK}\ndef tell(s):\n    save(s)\n"
+        ),
+    ),
+    Meeting(
+        "CV030",
+        (
+            f"{ROUTE}event.listen(session, 'before_flush', tell)\n    {KWIK}\n    made(save, session)\n"
+            "def tell(s, *_):\n    save(s)\ndef save(s: Session):  # CV021\n    s.scalar(1)\n"
+        ),
+    ),
+    # What a handler gives the session around it, or that of its object, to: called, or given to other code with it.
+    *(
+        Meeting(
+            "CV021",
+            (
+                f"{ROUTE}def on(s, *_):\n        {given}  # CV030\n    event.listen(session, 'before_flush', on)\n"
+                f"    {KWIK}\n{READ}"
+            ),
+        )
+        for given in ("read(session)", "made(read, session)")
+    ),
+    *(
+        Meeting(
+            "CV021",
+            (
+                f"{ROUTE}Audit(session)\n    {KWIK}\nclass Audit:\n    def __init__(self, session: Session):\n"
+                "        self.session = session\n        event.listen(session, 'before_commit', self.on)\n"
+                f"    def on(self, s):\n        {given}  # CV030\n{READ}"
+            ),
+        )
+        for given in ("read(self.session)", "made(read, self.session)")
+    ),
+    Meeting(
+        "CV021",
+        (
+            f"{ROUTE}Audit(session)\n    {KWIK}\nclass Audit:\n    def __init__(self, session: Session):\n"
+            "        self.session = session\n        event.listen(session, 'before_commit', self.on)\n"
+            "    def on(self, s):\n        made(self.write, self.session)  # CV030\n"
+            "    def write(self):\n        self.session.execute(1)\n"
+        ),
+    ),
+    # A lambda that is registered, and what it does with the session factory of the application.
+    Meeting(
+        "CV011",
+        "from fastapi import FastAPI\napp = FastAPI(on_startup=[lambda: app.state.SessionLocal()])  # CV036\n",
+    ),
     # A star import that may hide what is imported above it.
     Meeting("CV010", "from vendor import *  # CV011\nasync def f(s: Session):\n    s.commit()\n"),
     # The class that code asks for is one thing to look at, and the call of what is not known another one.
@@ -433,6 +545,7 @@ MEETINGS = [
 ]
 ALONE = (
     f"{REPO}{LOAD}{ROUTE}made(session.get(Book, 1).shelf)  # CV045\n"
+    f"def named():\n    return {KWIK}\nALL = [named]  # CV022\n"
     "def use(app, session: Session):  # CV021\n    made(app.state.SessionLocal)  # CV036\n    session.scalar(1)\n"
     f"{OF_APP}made(app.state.SessionLocal.begin())  # CV036\n"
     "def override(app):\n    app.dependency_overrides[made] = lambda: app.state.SessionLocal()  # CV036\n"
