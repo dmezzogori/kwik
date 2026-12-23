@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from kwik_migrate.convert.analysis import Analysis
+from kwik_migrate.convert.findings import ANNOTATE
 
 from .conftest import analyse_, check_invariants, project
 from .snippets import (
@@ -13,6 +14,7 @@ from .snippets import (
     assert_nothing_left,
     blocked,
     codes,
+    convert_files,
     converted_sources,
     copy_converted,
     names,
@@ -150,6 +152,46 @@ def test_a_variable_with_an_async_factory(tmp_path: Path) -> None:
     made = "from kwik.database import create_async_session\nmake = partial(create_async_session, engine)\n"
     a = source_analysis(tmp_path, f"{IMPORTS}{made}{ROUTE}with make() as s:\n        s.commit()\n")
     assert "async with make() as s:\n        await s.commit()" in converted(a)
+
+
+STORE = (
+    "local = create_session_factory(engine)\nclass Store:\n    def __init__(self, made):\n        self.made = made\n"
+    "    def add(self):\n        {}\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "line"),
+    [
+        ("with self.made() as s:\n            s.add(1)", "self.made()"),
+        ("with self.made() as s, s.begin():\n            s.add(1)", "self.made()"),
+        ("s = self.made()\n        s.add(1)\n        s.commit()", "s.commit()"),
+    ],
+)
+@pytest.mark.parametrize("use", ["Store(local).add()", "store.add()"])
+def test_an_attribute_that_makes_sessions(tmp_path: Path, body: str, line: str, use: str) -> None:
+    """Only the call that makes the object shows it, which has its entry; with a type, the conversion does the rest."""
+    source = (
+        f"{IMPORTS}{STORE.format(body)}store = Store(local)\n{ROUTE}{use}\n    return create_session(engine).scalar(1)"
+    )
+    a = source_analysis(tmp_path / "first", source)
+    assert blocked(a)[0] == (line, "CV022")
+    assert a.blocked[0].fix == ANNOTATE
+    a = source_analysis(tmp_path / "typed", source.replace("(self, made)", "(self, made: sessionmaker)"))
+    assert (blocked(a), names(a)) == ([], {"route", "Store.add"})
+
+
+def test_a_namespace_of_a_test_that_makes_sessions(tmp_path: Path) -> None:
+    """The code is in one function, or behind a fixture, so what it makes is certain."""
+    made = "from types import SimpleNamespace\nimport pytest\nfrom kwik.database import create_session_factory\n"
+    made += "@pytest.fixture\ndef db(engine):\n    return SimpleNamespace(make=create_session_factory(engine))\n"
+    use = "    with db.make() as own:\n        own.commit()\n"
+    own = f"def test_own(engine):\n    db = SimpleNamespace(make=create_session_factory(engine))\n{use}"
+    result = convert_files(tmp_path, {"tests/test_m.py": f"{made}def test_db(db):\n{use}{own}"})
+    use = "    async with db.make() as own:\n        await own.commit()\n"
+    own = f"async def test_own(engine):\n    db = SimpleNamespace(make=create_async_session_factory(engine))\n{use}"
+    assert result.files["tests/test_m.py"].endswith(f"async def test_db(db):\n{use}{own}")
+    assert result.entries == []
 
 
 @pytest.mark.parametrize(

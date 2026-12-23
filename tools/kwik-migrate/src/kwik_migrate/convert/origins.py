@@ -895,6 +895,10 @@ class Origins:
         if callee in self._symbols.classes:
             classes, _ = self._symbols.classes_read(without_subscript(func), scope)
             return unite(self._object(call, cls, scope, given) for cls in classes or (callee,))
+        # An attribute may have one that a call puts there, and only that says what it makes.
+        is_attribute = isinstance(func, libcst.Attribute) and callee not in self._symbols.functions
+        if is_attribute and self._value(func, scope, given).kind == names.SESSIONMAKER:
+            return self._from_maker(call, names.SESSIONMAKER, scope, given)
         if run := self._run(call, callee, scope, given):
             return self._declared(unite(run), type_)
         symbol = self._symbols.manifest.symbols.get(callee)
