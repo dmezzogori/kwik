@@ -793,7 +793,7 @@ CORRECTED = [
         f"{A_ROUTE}return Desk().act(kind)  # - CV010e\n"
     ),
     # It awaits only what was a coroutine before any conversion.
-    f"async def job():\n    ...\n{A_RETRY}{A_ROUTE}await made()\n    return retry(job)\n",
+    f"async def job():\n    ...\n{A_RETRY}{A_ROUTE}await made(retry(job))\n",
 ]
 
 

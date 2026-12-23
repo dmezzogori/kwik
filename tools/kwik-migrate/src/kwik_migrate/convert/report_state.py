@@ -557,7 +557,7 @@ class _Rules:
         covered |= (of_kept | self._analysis.giving_to_kept) - self._analysis.out_of_sight.keys()
         passed_on = self._analysis.passed_on
         covered |= {name for names in passed_on.values() for name in names} - self._analysis.out_of_sight.keys()
-        covered |= self._analysis.unresolved.dropping
+        covered |= self._analysis.unresolved.dropping | self._analysis.right_elsewhere
         # Of a method, the analysis may have an entry for what kwik or a library does with it.
         at = {(item.path, item.line) for item in self._analysis.entries if item.code in OWN_FINDINGS}
         found: dict[FunctionInfo, list[_Use]] = {}

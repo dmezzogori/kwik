@@ -91,3 +91,21 @@ def test_a_function_that_passes_on_the_session_of_a_test(tmp_path: Path, annotat
     test = "from app.m import both\ndef test_both(session):\n    assert both(session) == 0\n"
     a = analyse_with_test(tmp_path, source, test)
     assert {"app.m.both", "app.m.count"} <= a.to_async
+
+
+def test_a_test_does_not_hide_what_the_application_gives_a_function(tmp_path: Path) -> None:
+    """A library calls it too, so it stays sync: that a test leads to it takes nothing from its edit."""
+    source = (
+        "from kwik.dependencies import Session as Db\nfrom vendor import made_of\n"
+        "class Spec:\n    def __init__(self, function):\n        self.function = function\n"
+        "    def run(self, session: Session):\n        return self.function(session)\n"
+        "def leaf(session: Session):\n    return session.scalar(1)\n"
+        "def total(session: Db):\n    return 1 + leaf(made_of('x'))\n"
+        "class Base:\n    def __init__(self, session: Session):\n        self.session = session\n"
+        "    @property\n    def size(self):\n        return total(self.session)\n"
+        "class Own(Hook):\n    def _aid(self, session: Session):\n        return total(session)\n"
+        "@router.get('/0')\ndef route(session: Db):\n    return 1 + Spec(leaf).run(session)\n"
+    )
+    test = "from app.m import Base\ndef test_size(session):\n    assert Base(session).size\n"
+    a = analyse_with_test(tmp_path, source, test)
+    assert "gives an async session to what may be this function" in a.out_of_sight["app.m.leaf"]

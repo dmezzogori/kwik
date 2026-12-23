@@ -46,7 +46,7 @@ from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.sync_objects import value_behind
 from kwik_migrate.convert.tasks import Surroundings, classify_tasks, find_tasks
 from kwik_migrate.convert.untyped import SyncReader, UntypedReader, given_to_wrapper
-from kwik_migrate.convert.uses import AWAITED_LATER, CallSite, find_uses, given_to
+from kwik_migrate.convert.uses import AWAITED_LATER, CallSite, find_uses, given_to, with_first
 from kwik_migrate.convert.values import Handed, State
 
 if TYPE_CHECKING:
@@ -464,30 +464,32 @@ class Facts:
         return [*{site.node: site for site in sites}.values()]
 
     @cached_property
-    def called_elsewhere(self) -> dict[libcst.CSTNode, dict[str, int]]:
+    def called_elsewhere(self) -> dict[libcst.CSTNode, dict[str, libcst.Call]]:
         """
         The functions that calls find in a table, an object or a parameter, or by a name that is made when they run.
 
-        So are the methods of an object in a table.
-        Each comes with the number of its parameters that are filled before the first argument of the call.
+        So are the methods of an object in a table. Each comes with the call as the function gets it: with the object of
+        a method, and what ``partial`` has, before the other arguments.
         """
-        found: dict[libcst.CSTNode, dict[str, int]] = {}
+        found: dict[libcst.CSTNode, dict[str, libcst.Call]] = {}
         for reference in self.graph.references:
             for site in self.calls_from(reference):
-                found.setdefault(site.node, {})[reference.function] = self._filled_before(reference)
+                before = [libcst.Ellipsis()] * self._filled_before(reference)
+                found.setdefault(site.node, {})[reference.function] = with_first(site.node, *before)
         for name in sorted({info.name for _, info in self.graph.code.decorators}):
             for site in self.calls_from_registry(name):
-                found.setdefault(site.node, {})[name] = 0
+                found.setdefault(site.node, {})[name] = with_first(site.node)
         for name in self.symbols.functions:
             for site, read in self.read_by_name.calls_of(name).items():
-                found.setdefault(site.node, {})[name] = int(read.is_bound)
+                before = [read.site.node.args[0].value] if read.is_bound else []
+                found.setdefault(site.node, {})[name] = with_first(site.node, *before)
         known = {edge.node for edge in self.graph.edges}
         for site in self.graph.code.calls:
             if isinstance(func := site.node.func, libcst.Attribute) and site.node not in known:
                 classes = self.references.tables.classes_given(func.value, site.scope)
                 methods = {self.symbols.find_method(cls, func.attr.value) for cls in classes}
                 if own := sorted(methods & self.symbols.functions.keys()):
-                    found.setdefault(site.node, {}).update(dict.fromkeys(own, 1))
+                    found.setdefault(site.node, {}).update(dict.fromkeys(own, with_first(site.node, func.value)))
         return found
 
     def _filled_before(self, reference: ValueReference) -> int:

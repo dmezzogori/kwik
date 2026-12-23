@@ -1013,6 +1013,7 @@ TAKEN_FOR_PLAIN = (
     ("async def f(x):\n    await (x if load(1) else x)\n", ["load"]),
     ("def f():\n    load(1)\nasync def g():\n    await f()\n", ["load"]),
     ("def f():\n    return load(1)\nf()\n", ["load"]),
+    ("async def f():\n    return load(1)\nasync def g():\n    await f()\n", ["load"]),
 )
 """Calls that drop what they get, or use it as no coroutine can be used: they alone show that it was none before."""
 
@@ -1068,7 +1069,6 @@ TAKEN_FOR_PLAIN = (
             [],
         ),
         ("def f(n):\n    return f(n - 1) if n else load(1)\nasync def g():\n    await f(1)\n", []),
-        ("async def f():\n    return load(1)\nasync def g():\n    await f()\n", ["load"]),
         # The conversion awaits it where it makes the function around it a coroutine.
         (f"def f():\n    {KWIK}\n    return load(1)\nasync def g():\n    await f()\n", []),
         (
@@ -1175,7 +1175,14 @@ BETWEEN = "def price(code):\n    return fetch(code)\n"
         # The framework awaits nothing of a plain function.
         (CORRECTED["httpx"] + IN_ROUTE.format("fetch(code)"), "fetch"),
         (CORRECTED["httpx"] + IN_ROUTE.format("{'text': [fetch(code)]}"), "fetch"),
+        (CORRECTED["httpx"] + IN_ROUTE.format("fetch(code)").replace("def", "async def"), "fetch"),
         # What is done with what another function gives back.
+        (
+            CORRECTED["httpx"]
+            + BETWEEN.replace("def", "async def")
+            + IN_ROUTE.format("await price(code)").replace("def", "async def"),
+            "fetch",
+        ),
         (f"{CORRECTED['httpx']}{BETWEEN}{IN_ROUTE.format('price(code)')}", "fetch"),
         (f"{CORRECTED['httpx']}{BETWEEN}def f():\n    return price(1) * 2\n", "fetch"),
         # What they find by a name shows nothing, but its caller does.
@@ -1195,9 +1202,13 @@ def test_where_a_coroutine_ends_that_is_given_back(tmp_path: Path, source: str, 
     assert (entry.code, entry.severity, entry.message.split("`")[1]) == ("CV010", "edit", subject)
 
 
-def test_a_coroutine_that_is_given_back_to_what_awaits_it(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("between", "use"),
+    [(BETWEEN, "await price(code)"), (BETWEEN.replace("def", "async def"), "await (await price(code))")],
+)
+def test_a_coroutine_that_is_given_back_to_what_awaits_it(tmp_path: Path, between: str, use: str) -> None:
     """The function between them is right as it is."""
-    source = f"{CORRECTED['httpx']}{BETWEEN}{IN_ROUTE.format('await price(code)').replace('def', 'async def')}"
+    source = f"{CORRECTED['httpx']}{between}{IN_ROUTE.format(use).replace('def', 'async def')}"
     assert entries_of(tmp_path, source) == []
 
 

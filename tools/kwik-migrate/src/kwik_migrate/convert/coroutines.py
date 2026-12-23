@@ -161,6 +161,11 @@ class _Fates:
                     return True
         return matchers.matches(parent, AS_VALUE) or self._is_reader(parent, node, parents, scope)
 
+    def await_of(self, node: libcst.CSTNode, module: str) -> libcst.Await | None:
+        """Return the ``await`` of a call, None when it has none in its place."""
+        parent = self._parents_in(module)[node]
+        return parent if isinstance(parent, libcst.Await) else None
+
     def is_whole_result(self, node: libcst.CSTNode, module: str) -> bool:
         """Tell whether a function returns what an expression in it gives, and nothing around it."""
         return isinstance(self._parents_in(module)[node], libcst.Return)
@@ -287,19 +292,22 @@ class Conversions:
         """
         Tell whether a call in sight shows that code takes a coroutine function for a plain one.
 
-        So does the call of a plain function that only gives back what it gets, and a plain function that gives it to a
-        framework, which awaits nothing of one.
+        So does what is done with the result of another function, when that only gives back what it gets, and a function
+        that gives it to the framework, which awaits no result.
         """
         facts, pending = self._facts, [function]
         for name in pending:  # it grows
             info = facts.symbols.functions[name]
             is_open = info.is_generator or not facts.uses.decorators.give_coroutine(info)
-            for node, module, caller in () if is_open else self._calls.get(name, ()):
-                if node not in facts.calls_at or self._fates.of(node, module, caller) == "used":
+            for call, module, caller in () if is_open else self._calls.get(name, ()):
+                # What a coroutine function gives back is there once it is awaited.
+                is_inner = name != function and name in facts.asynchronous
+                node = self._fates.await_of(call, module) if is_inner else call
+                if call not in facts.calls_at or node is None or self._fates.of(node, module, caller) == "used":
                     continue
                 if self._fates.is_read_as_value(node, module, caller):
                     return True
-                if caller in facts.asynchronous or self._fates.of(node, module, caller) != "returned":
+                if self._fates.of(node, module, caller) != "returned":
                     continue
                 if facts.is_last(caller):
                     return True

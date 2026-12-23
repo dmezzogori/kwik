@@ -134,7 +134,7 @@ class UntypedReader:
         *,
         reported: AbstractSet[CallSite] = frozenset(),
         handlers: Iterable[str] = (),
-        elsewhere: Mapping[libcst.CSTNode, Mapping[str, int]] = MappingProxyType({}),
+        elsewhere: Mapping[libcst.CSTNode, Mapping[str, libcst.Call]] = MappingProxyType({}),
     ) -> None:
         """
         Follow the calls of ``graph``.
@@ -356,10 +356,9 @@ class UntypedReader:
                     yield function, call.with_changes(args=[*first, *call.args]) if first else call
 
     def _run_from(self, call: libcst.CSTNode) -> Iterator[tuple[RawFunction, libcst.Call]]:
-        """Yield the functions that a call finds where they are kept, in the same way: the object is not that of it."""
-        for name, filled in self._elsewhere.get(call, {}).items() if isinstance(call, libcst.Call) else ():
-            args = [libcst.Arg(libcst.Ellipsis())] * filled
-            yield from self._run_by(libcst.Call(libcst.Name("_"), [*args, *call.args]), [name])
+        """Yield the functions that a call finds where they are kept, in the same way."""
+        for name, passing in self._elsewhere.get(call, {}).items():
+            yield from self._run_by(passing, [name])
 
     def _bare(self, value: Value, scope: Scope) -> Value:
         """

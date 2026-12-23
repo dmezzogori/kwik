@@ -914,6 +914,28 @@ def test_an_engine_that_a_constructor_gives_another_object(tmp_path: Path) -> No
     assert blocked(a) == [("create_engine(2)", "CV011")]
 
 
+@pytest.mark.parametrize(
+    ("made", "expected"),
+    [
+        ("main.state.SessionLocal = create_session_factory(engine)", ["create_session_factory(engine)"]),
+        (
+            "main.state.engine = engine\nmain.state.SessionLocal = create_session_factory(engine)",
+            ["create_session_factory(engine)"],
+        ),
+        ("Local = create_session_factory(engine)\nmain.state.SessionLocal = Local", ["create_session_factory(engine)"]),
+        ("main.state.SessionLocal = create_async_session_factory(engine)", []),
+        ("main.state.engine = engine", []),
+    ],
+)
+def test_the_session_factory_of_an_application_of_its_own(tmp_path: Path, made: str, expected: list[str]) -> None:
+    """The dependency of kwik that gives each route its session reads it, and nothing in sight does."""
+    source = (
+        "from fastapi import FastAPI\nfrom kwik.database import create_async_session_factory\n"
+        f"engine = create_engine(2)\nmain = FastAPI()\n{made}\n{ROUTE}return session.scalar(1)\n"
+    )
+    assert blocked(source_analysis(tmp_path, source)) == [(code, "CV011") for code in expected]
+
+
 PUTS = "def put(self, engine):\n        self.made = engine\n"
 TAKES_OUT = "def of(self):\n        return create_session(self.made)\n"
 

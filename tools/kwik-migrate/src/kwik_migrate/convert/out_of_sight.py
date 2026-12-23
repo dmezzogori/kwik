@@ -29,7 +29,7 @@ from kwik_migrate.convert.inference import without_subscript
 from kwik_migrate.convert.resolve import run_sync_callback
 from kwik_migrate.convert.scopes import Assigned, Derived, Received
 from kwik_migrate.convert.tables import parameter_of, table_of
-from kwik_migrate.convert.uses import given_to, handed_to
+from kwik_migrate.convert.uses import given_to, handed_to, with_first
 from kwik_migrate.convert.values import State
 from kwik_migrate.convert.wrappers import calls_of
 
@@ -147,10 +147,24 @@ class OutOfSight:
                 type_ = self._symbols.annotated_type(param.annotation.annotation, function.outer)
                 if type_ is not None and type_ not in UNTYPED and function.name not in self._facts.pinned:
                     continue
-            for passing in self._facts.graph.callers.get(function, ()):
-                if (site := self._sites.get(passing.call)) is not None:  # type: ignore[arg-type]
-                    for arg in _filling(function, kind, param.name.value, site.node):
-                        yield reduce(libcst.Attribute, attributes, arg.value), site
+            for call, site in self._calls_of(function):
+                for arg in _filling(function, kind, param.name.value, call):
+                    yield reduce(libcst.Attribute, attributes, arg.value), site
+
+    def _calls_of(self, function: RawFunction) -> Iterator[tuple[libcst.Call, Site[libcst.Call]]]:
+        """Yield the calls of a function, also those that find it in a table or the like, each as it gets it."""
+        for passing in self._facts.graph.callers.get(function, ()):
+            if passing.call in self._sites:
+                yield passing.call, self._sites[passing.call]  # type: ignore[misc]
+        yield from self._elsewhere.get(function.name, ())
+
+    @cached_property
+    def _elsewhere(self) -> dict[str, list[tuple[libcst.Call, Site[libcst.Call]]]]:
+        found: dict[str, list[tuple[libcst.Call, Site[libcst.Call]]]] = {}
+        for node, functions in self._facts.called_elsewhere.items():
+            for name, call in functions.items():
+                found.setdefault(name, []).append((call, self._facts.calls_at[node]))
+        return found
 
     # -- the functions that may be called with one ---------------------------------------------------------------
 
@@ -257,7 +271,7 @@ class OutOfSight:
                 yield site
 
     @cached_property
-    def methods_by_name(self) -> dict[libcst.CSTNode, dict[str, int]]:
+    def methods_by_name(self) -> dict[libcst.CSTNode, dict[str, libcst.Call]]:
         """
         The methods that calls of the application may run by their names, in the form of ``called_elsewhere``.
 
@@ -270,9 +284,10 @@ class OutOfSight:
         found = {}
         for site in (site for name, own in self._by_method.items() if name in named for site in own):
             known = self._methods_run(site) if site.module not in self._facts.test_modules else frozenset()
+            func = libcst.ensure_type(site.node.func, libcst.Attribute)
             fitting = {
-                info.name: 1
-                for info in named[libcst.ensure_type(site.node.func, libcst.Attribute).attr.value]
+                info.name: with_first(site.node, func.value)
+                for info in named[func.attr.value]
                 if (signatures.fits(site.node, signatures.of_function(info)) if known is None else info.name in known)
             }
             found |= {site.node: fitting} if fitting else {}

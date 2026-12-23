@@ -647,8 +647,7 @@ OPTIONAL = [
     ("log", "use", "given", "found"),
     [
         *((log, use, "s", []) for log in (LOG, UNTYPED_LOG) for use in OPTIONAL),
-        *((UNTYPED_LOG, use, "", ["CV030"]) for use in OPTIONAL),
-        *((LOG, use, "", ["CV030"]) for use in OPTIONAL[:2]),
+        *((log, use, "", ["CV030"]) for log in (LOG, UNTYPED_LOG) for use in OPTIONAL),
     ],
 )
 def test_a_session_that_a_handler_may_give(tmp_path: Path, log: str, use: str, given: str, found: list[str]) -> None:

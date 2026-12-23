@@ -145,7 +145,7 @@ from kwik_migrate.convert.roots import (
     UNKNOWN_RECEIVER,
 )
 from kwik_migrate.convert.scoped_sessions import ScopedSessions
-from kwik_migrate.convert.scopes import LOCALS, Entered
+from kwik_migrate.convert.scopes import LOCALS, Assigned, Entered
 from kwik_migrate.convert.scripts import (
     CALLS_COMMAND,
     entry_points,
@@ -346,6 +346,11 @@ class Analysis:
     """
     given_away: dict[str, str]
     """Those of the others that a decorator gives to such code, each with the place, as the end of a sentence too."""
+    right_elsewhere: frozenset[str]
+    """
+    The functions that stay sync and only give back coroutines of a session, which the calls that find them in a table
+    or the like await.
+    """
     of_kept: frozenset[libcst.CSTNode] = field(repr=False, compare=False)
     """
     The calls from tables, objects and registries, and the reads of an attribute, that an entry about a function there
@@ -574,6 +579,7 @@ def analyse(
         out_of_sight=(out_of_sight := outcome.out_of_sight()),
         passed_on=outcome.passed_on(out_of_sight),
         given_away=outcome.given_away(out_of_sight),
+        right_elsewhere=outcome.right_elsewhere,
         of_kept=frozenset(outcome.of_kept),
         giving_to_kept=outcome.giving_to_kept(),
         blocked=(),
@@ -926,8 +932,14 @@ class _Outcome:
                     self._record(blocked, ("kept", site))
 
     def _is_read(self, kept: KeptValue) -> bool:
-        """Tell whether code in the event loop, or what makes an async object for it, reads what a value is put in."""
+        """
+        Tell whether code in the event loop, or what makes an async object for it, reads what a value is put in.
+
+        The session factory of an application is read by the dependency of kwik that gives a route its session.
+        """
         symbols = self.facts.symbols
+        if symbols.is_app_session_factory(kept.target, kept.value.scope):
+            return True
         code = [(info.node.body, info.scope) for info in symbols.function_of.values() if self._runs_async(info)]
         made = [self.facts.uses.factories[site].code for site in sorted(self.rewritten)]
         return any(reads(kept, node, scope, symbols) for node, scope in [*code, *((m.node, m.scope) for m in made)])
@@ -1905,7 +1917,7 @@ class _Outcome:
         unknown = [f"`{_name_of(site, symbols)}`" for site in self.facts.uses.decorators.of(info).unknown]
         return findings.HIDDEN.format(", ".join(unknown)) if unknown else findings.UNPROVEN, findings.AWAIT_HIDDEN
 
-    def _reader(self, elsewhere: Mapping[libcst.CSTNode, Mapping[str, int]] | None = None) -> UntypedReader:
+    def _reader(self, elsewhere: Mapping[libcst.CSTNode, Mapping[str, libcst.Call]] | None = None) -> UntypedReader:
         facts = self.facts
         only_sync = facts.pinned.keys() - facts.on_both_sides
         return UntypedReader(
@@ -2061,7 +2073,7 @@ class _Outcome:
             self._block(use.code, use.target, use.site, detail=detail, fix=fix)
 
     @cached_property
-    def _called_elsewhere(self) -> dict[libcst.CSTNode, dict[str, int]]:
+    def _called_elsewhere(self) -> dict[libcst.CSTNode, dict[str, libcst.Call]]:
         """What calls may run where no edge shows it: the methods that only have the right name count as well."""
         return {**self.unseen.methods_by_name, **self.facts.called_elsewhere}
 
@@ -2185,7 +2197,7 @@ class _Outcome:
 
         Of an object that some code makes with a sync session, it is reported only when another call in sight makes one
         with an async session. It is not of a context that no annotation names, as in ``def install(ctx)`` with a
-        listener on ``ctx.session``.
+        listener on ``ctx.session``, nor of what ``log or Log(session)`` makes when each call in sight gives a ``log``.
         """
         facts, handlers = self.facts, self._handlers
         known = {site for site, _ in self.blocked}
@@ -2223,7 +2235,10 @@ class _Outcome:
         if may_be_inside(func.value, scope, symbols):
             return False
         value = value_behind(func.value, scope, symbols)
-        is_own = any(self._is_own(part, symbols.functions[use.holder]) for part in parts_of(value))
+        # A parameter may get the session of the object when nobody gives another one.
+        bindings = scope.bindings.get(func.value.value, ()) if isinstance(func.value, libcst.Name) else ()
+        values = [value, *(one.value for one in bindings if isinstance(one, Assigned) and one.value is not None)]
+        is_own = any(self._is_own(part, symbols.functions[use.holder]) for one in values for part in parts_of(one))
         if is_own and use.code.node in self.reader.async_uses:
             return True  # other code may make an object of the class with a sync session
         # An earlier run made the engine of a module async: nothing says of a use of it that it still becomes so. The
@@ -2492,6 +2507,10 @@ class _Outcome:
                 continue
             # What a function of the project makes of another one is in the table, and not that one.
             table = None if facts.references.given_to(reference) is not None else reference.table
+            tables, scope = facts.references.tables, facts.symbols.scope_named(reference.holder, reference.module)
+            is_gathered = table is None and tables.is_gathered(reference.call, reference.node, scope)
+            if is_gathered and tables.calls_of(reference.node):
+                table = reference.call
             is_followed = self._place_in_object(reference) if table is None else self._place_in_table(reference, table)
             if is_followed is not None:
                 kept.add(function)
@@ -2644,8 +2663,22 @@ class _Outcome:
     def _with_given_session(self) -> list[str]:
         """The functions that stay sync, use a session that they are given, and that nothing runs in the event loop."""
         facts = self.facts
-        settled = self.converted | facts.asynchronous | self.final.running | facts.in_task.keys() | facts.excluded
+        running = self.final.running - facts.pinned.keys()  # a test may lead to one that stays sync
+        settled = self.converted | facts.asynchronous | running | facts.in_task.keys() | facts.excluded
+        settled |= self.right_elsewhere
         return [*filter(self._is_given, sorted(facts.with_sessions.keys() - settled))]
+
+    @cached_property
+    def right_elsewhere(self) -> frozenset[str]:
+        """The functions that only give back coroutines of a session, to calls without an edge that await them."""
+        found = {name for functions in self._called_elsewhere.values() for name in functions}
+        uses = {name: self.facts.with_sessions[name] for name in sorted(found & self.facts.with_sessions.keys())}
+        others = self.converted | self.facts.asynchronous
+        return frozenset(
+            name
+            for name, own in uses.items()
+            if name not in others and all(self._fate_at(use.code) == "used" for use in own)
+        )
 
     def given_away(self, others: Mapping[str, str]) -> dict[str, str]:
         """Return those that a decorator gives away, without the ``others`` and those that have a sync session."""

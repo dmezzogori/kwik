@@ -12,7 +12,8 @@ may go anywhere, since its class shows what reads it; only a parameter without a
 hides that. An object of which nothing says what it is may be any: what reads ``handler`` of one may have ``load``.
 
 What code puts in a table later counts like what is written in it: ``HANDLERS[key] = load``, also with a parameter in
-the place of the function, as in the decorators that fill one.
+the place of the function, as in the decorators that fill one. What a call gives a parameter with a star, as in
+``Pipeline(load, store)`` for ``def __init__(self, *steps)``, is a table as well.
 """
 
 from __future__ import annotations
@@ -153,6 +154,8 @@ class Tables:
         self._loose: dict[str, Gone | None] = {}
         self._known: dict[str, list[tuple[Gone, set[str | None]]]] = {}
         self._had: dict[Gone | Things, set[libcst.BaseExpression]] = {}
+        self._stars: dict[tuple[libcst.Call, str], libcst.Tuple | libcst.Dict] = {}
+        """What the calls give the parameters with a star, by the kind of these."""
         self._made: dict[str, list[Site[libcst.Call]]] = {}
         for site in graph.code.calls:
             if not site.is_quoted and (cls := self._class_of(site.node, site.scope)) is not None:
@@ -236,7 +239,7 @@ class Tables:
         """Tell whether the body of a class makes a table, which is that of all classes that derive from it."""
         match binding:
             case Assigned(value=value, scope=scope) if scope.kind == "class":
-                return isinstance(value, CONTAINERS) or (isinstance(value, libcst.Call) and self._copies(value, scope))
+                return isinstance(value, CONTAINERS) or (isinstance(value, libcst.Call) and self.copies(value, scope))
         return False
 
     def _binds_table(self, binding: Binding) -> bool:
@@ -772,8 +775,11 @@ class Tables:
         """Return the tables that the calls in sight give a parameter, and the one that it has without them."""
 
         def compute() -> Things:
-            _, param = function.parameters[position]
+            kind, param = function.parameters[position]
             name = param.name.value
+            if kind.startswith("var_"):
+                calls = [(one.call, one.scope) for one in self._callers.get(function, ()) if one.call is not None]
+                return frozenset(Thing(self._gathered(function, call, kind), scope) for call, scope in calls)
             given = [
                 self._read(arg.value, passing.scope)
                 for passing in self._callers.get(function, ())
@@ -785,9 +791,53 @@ class Tables:
 
         return self._solver.solve(("given", function, position), compute)
 
+    def _gathered(self, function: RawFunction, call: libcst.Call, kind: str) -> libcst.Tuple | libcst.Dict:
+        """Return the tuple or dictionary that a call gives a parameter with a star or two."""
+        if (call, kind) not in self._stars:
+            places = [kind for kind, _ in function.parameters if kind.startswith("positional")]
+            named = {param.name.value for kind, param in function.parameters if kind in {"positional", "keyword_only"}}
+            args = [arg for arg in call.args if arg.keyword is None and arg.star != "**"]
+            first = len(places) - self._is_bound(function, call)
+            items = [libcst.StarredElement(arg.value) if arg.star else libcst.Element(arg.value) for arg in args]
+            rest = [item for place, item in enumerate(items) if place >= first or args[place].star]
+            others = [
+                libcst.StarredDictElement(arg.value)
+                if arg.keyword is None
+                else libcst.DictElement(libcst.SimpleString(repr(arg.keyword.value)), arg.value)
+                for arg in call.args
+                if arg.star == "**" or (arg.keyword is not None and arg.keyword.value not in named)
+            ]
+            self._stars[call, kind] = libcst.Tuple(rest) if kind == "var_positional" else libcst.Dict(others)
+        return self._stars[call, kind]
+
+    def is_gathered(self, call: libcst.Call | None, node: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether a function of the project gets an argument among those that a parameter with a star has."""
+        if call is None:
+            return False
+        found = self._run_by(call, scope)
+        if len(found) != 1 or self._symbols.function_of[found[0].scope].decorators:
+            return False
+        is_plain = parameter_of(found[0], call, node, is_bound=self._is_bound(found[0], call)) is not None
+        return not is_plain and self._parameter(found[0], call, node) is not None
+
+    def _run_by(self, call: libcst.Call, scope: Scope) -> Sequence[RawFunction]:
+        """Return the definitions of the function that a call runs, also of the constructor of a class."""
+        constructor = self._symbols.find_method(self._class_of(call, scope) or "", "__init__")
+        return self._symbols.definitions_of(constructor or "") or self._symbols.definitions_behind(call.func, scope)
+
+    def _is_bound(self, function: RawFunction, call: libcst.Call) -> bool:
+        """Tell whether Python fills the first parameter: so it does for the constructor of a class that is called."""
+        is_made = function.node.name.value == "__init__"
+        return function.scope.owner is not None and (is_made or isinstance(call.func, libcst.Attribute))
+
     def _parameter(self, function: RawFunction, call: libcst.Call, node: libcst.BaseExpression) -> str | None:
-        is_bound = function.scope.owner is not None and isinstance(call.func, libcst.Attribute)
-        return parameter_of(function, call, node, is_bound=is_bound)
+        """Return the parameter that gets an argument, also one with a star."""
+        found = parameter_of(function, call, node, is_bound=self._is_bound(function, call))
+        if found is not None:
+            return found
+        stars = [(kind, param.name.value) for kind, param in function.parameters if kind.startswith("var_")]
+        gathered = ((name, self._gathered(function, call, kind)) for kind, name in stars)
+        return next((name for name, table in gathered if any(one.value is node for one in table.elements)), None)
 
     def _parametrized(self, function: RawFunction, position: int) -> Things:
         """Return what ``pytest.mark.parametrize`` gives a parameter of a test, also through its class."""
@@ -834,7 +884,7 @@ class Tables:
             case libcst.Call() if self._fields(thing):
                 return self._each(thing, place)
             case libcst.Call(args=args) if not thing.view:  # what is made of another table, as ``dict(...)`` is
-                named = [arg for arg in args if arg.keyword is not None and self._copies(thing.node, thing.scope)]
+                named = [arg for arg in args if arg.keyword is not None and self.copies(thing.node, thing.scope)]
                 return _all(self._read(arg.value, thing.scope) for arg in named) | _all(
                     self._item(table, place) for arg in args for table in self._tables_in(arg, thing.scope)
                 )
@@ -980,7 +1030,7 @@ class Tables:
         call = thing.node
         if not isinstance(call, libcst.Call):
             return NOTHING
-        if not (self.is_known(call, thing.scope) or self._copies(call, thing.scope)):
+        if not (self.is_known(call, thing.scope) or self.copies(call, thing.scope)):
             return NOTHING
         return _all(self._read(arg.value, thing.scope) for arg in call.args)
 
@@ -988,13 +1038,13 @@ class Tables:
         """Tell whether a call makes an object of a class of the project."""
         return self._class_of(call, scope) is not None
 
-    def _copies(self, call: libcst.Call, scope: Scope) -> bool:
+    def copies(self, call: libcst.Call, scope: Scope) -> bool:
         """Tell whether a call makes a table of what it is given, as ``dict(...)`` does."""
         return self._symbols.resolve(call.func, scope) in names.MAKES_TABLE
 
     def makes_table(self, call: libcst.Call, scope: Scope) -> bool:
         """Tell the same for one that may do it later, as ``field(default_factory=dict)``."""
-        return self._copies(call, scope) or self._symbols.resolve(call.func, scope) == names.DATACLASS_FIELD
+        return self.copies(call, scope) or self._symbols.resolve(call.func, scope) == names.DATACLASS_FIELD
 
     def _has_keys(self, thing: Thing) -> bool:
         """Tell whether a loop over a thing gives the keys of a dictionary, and nothing that is in it."""
@@ -1018,7 +1068,8 @@ class Tables:
         Tell whether it is known what a call does with an argument, or that it only looks at it.
 
         That is so for what an object of the project has as an attribute, for what a test is parametrized with, and for
-        a function of the project that gets a table, has the class of an object as the type of its parameter, or awaits.
+        a function of the project that gets a table, also with a star, has the class of an object as the type of its
+        parameter, or awaits.
         """
         symbols, callee = self._symbols, self._symbols.resolve(without_subscript(call.func), scope) or ""
         is_given_back = arg.value is self._passed_through(call, scope) or (callee in FIRST_ITEM and arg is call.args[0])
@@ -1027,11 +1078,16 @@ class Tables:
             self.is_looked_at(call, scope)
             or call in self._filling
             or is_given_back
-            or (is_written_out and self._copies(call, scope))
+            or (is_written_out and self.copies(call, scope))
+            or self.is_gathered(call, arg.value, scope)
         ):
             return True
         if callee in {PARAMETRIZE, names.PYTEST_PARAM} or self._class_of(call, scope) is not None:
-            return callee in {PARAMETRIZE, names.PYTEST_PARAM} or bool(self._attributes_of(call, arg, scope))
+            made = self._run_by(call, scope)
+            is_table = all(isinstance(thing.node, CONTAINERS) for thing in self._read(arg.value, scope))
+            is_read = is_table and len(made) == 1 and self._parameter(made[0], call, arg.value) is not None
+            is_kept = is_read or bool(self._attributes_of(call, arg, scope))
+            return callee in {PARAMETRIZE, names.PYTEST_PARAM} or is_kept
         found = self._read(arg.value, scope)
         gives_keys = (
             callee in names.SAME_ITEMS.keys() - {"copy.copy"} and bool(found) and all(map(self._has_keys, found))
@@ -1269,13 +1325,14 @@ class _Uses:
             case libcst.Attribute(value=value):
                 self._visit(value, scope, is_known=True)
             case libcst.Call():
-                self._visit_call(node, scope)
+                self._visit_call(node, scope, is_kept=is_known)
             case _:
                 # The items of a table are followed with it, or have left with it, and an index is only looked at.
                 self._visit_all(node, scope, is_known=isinstance(node, (*CONTAINERS, libcst.Subscript)))
 
-    def _visit_call(self, call: libcst.Call, scope: Scope) -> None:
-        func = call.func
+    def _visit_call(self, call: libcst.Call, scope: Scope, *, is_kept: bool) -> None:
+        """Read a call; with ``is_kept``, what it gives is followed, and so are the items of a table that it copies."""
+        func, is_copy = call.func, is_kept and self._tables.copies(call, scope)
         if isinstance(func, libcst.Attribute):
             for thing in self._tables.read(func.value, scope):
                 # A method of an object that is not known may do anything with what the object has.
@@ -1288,7 +1345,7 @@ class _Uses:
                         self._leaves(func.value, scope)
         self._visit(func, scope, is_known=True)
         for arg in call.args:
-            is_known = self._tables.is_followed(call, arg, scope)
+            is_known = is_copy or self._tables.is_followed(call, arg, scope)
             if not is_known:
                 self._leaves(arg.value, scope, with_objects=self._tables.is_open(call, scope), call=call)
             self._visit(arg.value, scope, is_known=is_known)

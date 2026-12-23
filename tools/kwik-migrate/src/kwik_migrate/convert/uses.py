@@ -1049,6 +1049,11 @@ def _in_thread(call: libcst.Call, place: int) -> list[libcst.Arg]:
     return [*found, *([libcst.Arg(kwargs, star="**")] if kwargs is not None else [])]
 
 
+def with_first(call: libcst.Call, *given: libcst.BaseExpression) -> libcst.Call:
+    """Return a call of what is not named there, with something ``given`` before its arguments."""
+    return libcst.Call(ANY, [*map(libcst.Arg, given), *call.args])
+
+
 def direct_offload(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> str | None:
     """
     Return the function that ``call`` runs in a thread when its name is written there, also inside ``partial``.

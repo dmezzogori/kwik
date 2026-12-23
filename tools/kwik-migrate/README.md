@@ -137,6 +137,8 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
      what may be right by now, such as a transaction that goes to such code before it is ended (`CV032`);
    - mocks and patches in the tests that the first report only asked to check (`CV050`), and other functions of a test
      that nothing awaits, which the test shows when it runs;
+   - the calls of a function that you made `async def` and that uses neither a session nor kwik, when all of them only
+     hand on what they get, as `return fetch(code)` in a function that nothing in sight calls: such code may be right;
    - that a coroutine is lost on a way that the tool cannot follow, such as a scheduler of another package
      (`scheduler.add_job(load)`), when the function is in `async_roots`, which says that what calls it awaits it. A
      registry of the application is followed, whether a decorator fills it or a call such as `bus.on("name", load)`: its

@@ -3,7 +3,6 @@
 import importlib.util
 import shutil
 import time
-from functools import reduce
 from pathlib import Path
 from textwrap import indent
 
@@ -29,6 +28,15 @@ from .snippets import (
 )
 
 MORE = LOAD.replace("load", "more")
+
+
+def _before(source: str) -> str:
+    """Return the code of 1.x: ``<def>`` and ``<await>`` are where somebody has to correct it."""
+    return source.replace("<def>", "def").replace("<await>", "")
+
+
+def _after(source: str) -> str:
+    return source.replace("<def>", "async def").replace("<await>", "await ")
 
 
 # -- tables ----------------------------------------------------------------------------------------------------
@@ -1660,6 +1668,65 @@ def test_a_function_in_a_table_and_somewhere_else(tmp_path: Path, other: str) ->
     assert codes(b) == ["CV022", "CV022"]
 
 
+# -- what a function gets with a star --------------------------------------------------------------------------
+
+STEPS = (
+    "class Line:\n    def __init__(self, {}*steps):\n        self.steps = {}\n    <def> run(self, x):\n"
+    "        for step in self.steps:\n            <await>step(x)\n"
+)
+RUN_ALL = "<def> run_all(x, *steps):\n    for step in steps:\n        <await>step(x)\n"
+BUS_OF_NAMES = (
+    "class Bus:\n    def __init__(self, **all):\n        self.all = all\n"
+    "    <def> emit(self, name, x):\n        <await>self.all[name](x)\n"
+)
+WITH_STARS = {
+    "a constructor": (f"{STEPS.format('', 'steps')}LINE = Line(load, more)\n", "LINE.run(x)"),
+    "after another one": (f"{STEPS.format('name, ', 'steps')}LINE = Line('a', load, more)\n", "LINE.run(x)"),
+    "a copy": (f"{STEPS.format('', 'list(steps)')}LINE = Line(load, more)\n", "LINE.run(x)"),
+    "a function": (RUN_ALL, "run_all(x, load, more)"),
+    "a list": (f"{RUN_ALL}ALL = [load, more]\n", "run_all(x, *ALL)"),
+    "one that gives it on": (
+        f"{RUN_ALL}<def> outer(x, *steps):\n    <await>run_all(x, *steps)\n",
+        "outer(x, load, more)",
+    ),
+    "names": (f"{BUS_OF_NAMES}BUS = Bus(a=load, b=more)\n", "BUS.emit('a', x)"),
+    "a dictionary": (f"{BUS_OF_NAMES}ALL = {{'a': load, 'b': more}}\nBUS = Bus(**ALL)\n", "BUS.emit('a', x)"),
+}
+"""Functions that give a table with ``load`` and ``more`` to what calls them, and the call that leads there."""
+
+
+@pytest.mark.parametrize("where", WITH_STARS)
+def test_functions_that_are_given_with_a_star(tmp_path: Path, where: str) -> None:
+    """They are in a table: the call from there has one entry until something awaits it."""
+    source, use = WITH_STARS[where]
+    source = f"{LOAD}{MORE}".replace("()", "(x)") + f"{source}<def> f(x):\n    <await>{use}\n"
+    [entry] = source_analysis(tmp_path / "a", _before(source)).entries
+    assert (entry.code, entry.message.startswith("`app.m.load` and `app.m.more` become coroutines")) == ("CV022", True)
+    assert "calls what is in it without awaiting" in entry.message
+    assert codes(source_analysis(tmp_path / "b", _after(source))) == []
+
+
+@pytest.mark.parametrize("where", WITH_STARS)
+def test_sessions_for_functions_that_are_given_with_a_star(tmp_path: Path, where: str) -> None:
+    """The entry of each function says which call gives it the session, or asks for an annotation first."""
+    source, use = WITH_STARS[where]
+    route = _before(f"{source}{ROUTE}{use.replace('x', 'session')}\n")
+    typed = "def load(x: Session):\n    x.scalar(1)\ndef more(x: Session):\n    x.scalar(2)\n"
+    a = source_analysis(tmp_path / "a", f"{typed}{route}")
+    reasons = [a.out_of_sight[name] for name in ("app.m.load", "app.m.more")]
+    assert all("gives an async session to what may be this function" in reason for reason in reasons)
+    b = source_analysis(tmp_path / "b", f"{typed.replace('x: Session', 'x')}{route}")
+    assert blocked(b) == [("x.scalar(1)", "CV022"), ("x.scalar(2)", "CV022")]
+
+
+def test_what_comes_before_a_star(tmp_path: Path) -> None:
+    """It is no part of it, nor is what has a name."""
+    source = "def go(first, *others, last=None):\n    for one in others:\n        one(1)\n    made({})\n"
+    for use, given in (("first", "load, print"), ("last", "print, print, last=load")):
+        a = source_analysis(tmp_path / use, f"{LOAD}{source.format(use)}go({given})\n")
+        assert codes(a) == ["CV011"]
+
+
 # -- what the framework calls as well --------------------------------------------------------------------------
 
 IN_REGISTRY = "ALL = {}\ndef on(fn):\n    ALL['a'] = fn\n    return fn\n"
@@ -1751,8 +1818,7 @@ def test_a_session_for_what_is_found_by_name(tmp_path: Path, where: str) -> None
     """The function has an edit that says where, and once it is a coroutine the place has an entry until it awaits."""
     source, use = FOUND_BY_NAME[where]
     source += f"@router.get('/')\n<def> route(session: Session, name: str):\n    {use}\n"
-    before, after = (("<def>", "def"), ("<await>", "")), (("<def>", "async def"), ("<await>", "await "))
-    first, right = (reduce(lambda text, one: text.replace(*one), way, source) for way in (before, after))
+    first, right = _before(source), _after(source)
     a = source_analysis(tmp_path / "a", first, jobs=TYPED)
     [reason] = {reason for name, reason in a.out_of_sight.items() if name.endswith(".on_a")}
     assert "gives an async session to what may be this function" in reason

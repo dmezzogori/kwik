@@ -1311,14 +1311,19 @@ AWAITING = {
 """What the functions of ``FOUND_ELSEWHERE`` are when they give the coroutine to what awaits it."""
 
 
+@pytest.mark.parametrize("typed", ["db", "db: AsyncSession"])
 @pytest.mark.parametrize("where", FOUND_ELSEWHERE)
-def test_an_untyped_function_that_gives_its_coroutine_back(tmp_path: Path, where: str) -> None:
+def test_a_function_that_gives_its_coroutine_back(tmp_path: Path, where: str, typed: str) -> None:
     """Whoever finds it elsewhere and awaits what it gives is right: there is nothing to say."""
     source, use = FOUND_ELSEWHERE[where]
+    source = re.sub(r"(def store\(.*?)\bdb\b", rf"\1{typed}", source)
+    source = f"from sqlalchemy.ext.asyncio import AsyncSession\n{source}"
     for before, after in AWAITING.items():
         source = source.replace(before, after)
     head, colon, call = use.format("session").rpartition(": ")
-    assert codes(source_analysis(tmp_path, f"{source}{ASYNC_ROUTE}{head}{colon}await {call}\n")) == []
+    a = source_analysis(tmp_path, f"{source}{ASYNC_ROUTE}{head}{colon}await {call}\n")
+    entries = convert_analysed(a.facts.config.root)[0].entries
+    assert (codes(a), a.out_of_sight, [entry.code for entry in entries]) == ([], {}, [])
 
 
 @pytest.mark.parametrize(
