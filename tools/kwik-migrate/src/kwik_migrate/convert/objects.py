@@ -10,7 +10,8 @@ Only names are followed, and the collections, rows and relationships that lead t
 CRUD classes, whose code is read to see what they load, and any function that makes an object, or gets one that is new,
 and gives it back. Of an object that comes from anywhere else, as a parameter, an attribute or the result of another
 function, only the class is known, when its type says it: what counts then are the relationships of kwik that raise
-unless they are loaded.
+unless they are loaded. So a new object that a dictionary or an attribute holds, as after ``self.shelf = Shelf()``, is
+not found, though it has no relationships until they are loaded.
 """
 
 from __future__ import annotations

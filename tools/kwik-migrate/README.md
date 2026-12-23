@@ -51,11 +51,16 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    empty. Rows that are added by their foreign key afterwards, as `Book(shelf_id=shelf.id)`, are missing in it, also
    after a query with `selectinload`. Load it explicitly there: `session.refresh(shelf, ["books"])`.
 
-   Then commit.
+   `selectin` also reads the collection together with its object, and so before a `FOR UPDATE` that comes later, where
+   the lazy load came after it: the lines of an order that is locked then may be old ones. Read them again once the lock
+   is held, with the same `refresh`.
+
+   Then commit. The tests have queries too, so both directories are named; for a project without `src`, write `.` in
+   their place.
 
    ```bash
-   uvx kwik-migrate prepare lazy-loads src
-   uvx kwik-migrate prepare query src --diff-out query.diff > query.txt
+   uvx kwik-migrate prepare lazy-loads src tests
+   uvx kwik-migrate prepare query src tests --diff-out query.diff > query.txt
    ```
 
    `LZ001` names a relationship without a fix, since the loading that suits it depends on the code that reads it;
@@ -93,6 +98,8 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
      The tool only reads this module. Nothing may import it before step 3, because kwik 1.x has no `kwik.runner`. A
      plain task with its own `with session_scope(...)` is split completely. A bound task (`CV040`) and one whose session
      is made in a helper (`CV042`) are left to you;
+   - annotations. Many `CV022` ask for one and for no setting: "nothing in the function shows that it is an async one".
+     With `db: Session` in the 1.x code the function is converted, and so is what calls it;
    - what can be written in another way in 1.x too: a list comprehension in place of a generator expression (`CV034`;
      ruff's `C419` objects to it until step 3), a type annotation where the tool does not know an object (`CV010`), and
      the entries of the family `prepare`.
@@ -122,6 +129,9 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    `conftest.py` and the modules with helpers, which come after some of the tests in the report, and then the tests
    themselves. The line numbers are those before the conversion: look for the function that the entry names.
 
+   Before all of these comes a module of the application with an engine and a `get_db` of its own, which other entries
+   name as the source of a sync session. Once its session is an async one, step 5 converts much of what gets it.
+
    A test that fails may have only a `review`, as for a mock (`CV050`) or for an object that it reads after
    `session.expire_all()` (`CV037`). This shows them for the tests:
 
@@ -135,7 +145,8 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    `db: AsyncSession`. Of a class in a table, as in `EXPORTERS[kind](session)`, the report says so, but not of one with
    a class method that gets the session, as in `EXPORTERS[kind].run(session)`.
 
-   When you make a function `async def`, await it wherever you see it called: step 5 names the calls that you missed.
+   When you make a function `async def`, write the type of its session too, as in `db: AsyncSession`, which shows step 5
+   what the function awaits. Await it wherever you see it called: step 5 names the calls that you missed.
    When you await what a table or a registry gives, every function in it has to be `async def`. A plain one raises
    `TypeError` when it is awaited there, and only has an entry when its code shows that it gives nothing to await.
    For a context manager that you made async, step 5 writes `async with` where the `with` has
@@ -202,6 +213,8 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    fails, look for its `review` entries first, then at the others of the first report, and start the application, its
    tasks and its scripts once.
 
+   A report without an `edit` is where the tests begin. It does not say that the application works.
+
    Two errors do not name their cause. FastAPI raises a `ResponseValidationError` with `get_attribute_error` when the
    response model of a route reads what is not loaded, and gives the name of the field alone: look for it in the list of
    `prepare lazy-loads`, which also has the properties of a model that read a relationship. When `model_validate` does
@@ -211,6 +224,11 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    so without its relationships, whatever their `lazy` says. The function of the application that reads them is right,
    and the test gives it an object that has them: `await session.refresh(shelf, ["books"])` before the call, or
    `session.expunge(shelf)`, after which the function loads it with a query.
+
+   The new objects of the application have no relationships either. The report names a function that reads one of an
+   object in a variable, and not of one that a dictionary or an attribute holds: after `self.shelf = Shelf()`,
+   `session.add(self.shelf)` and a flush, `self.shelf.books` raises `MissingGreenlet`. Load it there, with
+   `await session.refresh(self.shelf, ["books"])`.
 
    Nor does a report name what a function reads of an object that another one has expired. The usual case is an import
    that goes on after an error: `session.rollback()` in its `except` removes the values of every object that was loaded
