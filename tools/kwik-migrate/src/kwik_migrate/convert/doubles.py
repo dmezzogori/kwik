@@ -5,10 +5,10 @@ The mocks and fakes of the tests, in the place of a session or an object of the 
 mock without a coroutine of that name fails there, and so does an object of a class of the tests with a plain ``flush``.
 A mock is reported once, for the first test that has it, and so is a class whose objects are such fakes:
 
-- where a function or class gets it that awaits one of its methods: also through an attribute that the constructor
-  sets, through the functions that it is passed on to, and through ``partial`` or a call that runs the function in a
-  thread. Two things do not count, since they do not run: a coroutine that the test patches, and a method of another
-  mock in the same call;
+- where a coroutine of kwik gets it as its session or context, or a function or class that awaits one of its methods:
+  also through an attribute that the constructor sets, through the functions that it is passed on to, and through
+  ``partial`` or a call that runs the function in a thread. Two things do not count, since they do not run: a coroutine
+  that the test patches, and a method of another mock in the same call;
 - where it takes the place of an object with coroutines, because a test patches that, assigns it to an attribute of an
   object of the project, or overrides a dependency.
 
@@ -47,6 +47,7 @@ from kwik_migrate.convert.patches import (
     is_exception,
     listed,
 )
+from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.scopes import Assigned, Entered, RawFunction, Received
 from kwik_migrate.convert.sites import Code
 from kwik_migrate.convert.task_shapes import site_of
@@ -177,6 +178,21 @@ class _Doubles:
                     awaited = self._awaited(callee, name, _Run(self._patches.patched_in(site.caller), others))
                     for lacking, fake in self._unfit(calls, sorted(awaited), site):
                         yield self._entry(site, *self._says(name, lacking, fake))
+        yield from self._given_to_kwik(site, call)
+
+    def _given_to_kwik(self, site: Site[libcst.Call], call: libcst.Call) -> Iterator[Entry]:
+        """Yield the same for a coroutine of kwik that a test calls itself: it awaits its session."""
+        symbols = self._symbols
+        found = resolve_call(call, module=site.module, function=site.owner, symbols=symbols, manifest=symbols.manifest)
+        target = found.target if isinstance(found, Resolved) and found.kind == "kwik" else ""
+        if not symbols.manifest.is_coroutine(target) or target in self._patches.patched_in(site.caller):
+            return
+        for name, chain in OF_KWIK.items():
+            value = argument(call, None, name)
+            calls = [] if value is None else [*self._made(value, site.scope)]
+            if any(self._is_double(*one) or self._holds_double(*one) for one in calls):
+                for lacking, fake in self._unfit(calls, [(target, chain)], site):
+                    yield self._entry(site, *self._says(name, lacking, fake))
 
     def _says(self, name: str, lacking: Iterable[Awaited], fake: str) -> tuple[str, str]:
         """Return the message and the fix for an object that is given as ``name``."""

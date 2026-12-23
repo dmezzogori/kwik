@@ -82,7 +82,7 @@ class Annotations:
         self._rewritten = rewritten
         self._always = always
         self._reported = reported - converted - facts.asynchronous - facts.split_tasks
-        self._left = self._reported | facts.excluded | facts.in_task.keys()
+        self._left = self._reported | facts.excluded | facts.in_task.keys() | facts.in_left_test.keys()
 
     def _only_led_to(self) -> set[str]:
         """

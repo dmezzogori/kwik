@@ -201,9 +201,15 @@ class UnresolvedCalls:
         Tell whether something else says what to do, or that nothing is.
 
         The special rewrites speak of a transaction that it ends and of a listener that it is in, and the tests of a
-        request of kwik's client, and of what they put in the place of something else.
+        request of kwik's client, and of what they put in the place of something else. A function of the project that
+        gets a lambda and awaits it needs nothing.
         """
         analysis, site = self._analysis, called.outer
+        around = site.within[-1] if site.within else None
+        if isinstance(around, libcst.Lambda) and around.body is site.node:
+            given = self._facts.references.given_lambda(around)
+            if given is not None and given[0].handling == "awaited":
+                return True
         if site.node in analysis.patches.settled or self._facts.fixtures.is_request(called.func, called.site.scope):
             return True
         return analysis.held_managers.is_end_of_reported(site) or analysis.listeners.replaced.has(site)

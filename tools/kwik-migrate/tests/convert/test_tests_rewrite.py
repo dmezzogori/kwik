@@ -1458,6 +1458,60 @@ def test_a_mock_in_a_call_that_has_an_entry(tmp_path: Path, call: str, codes: st
     assert entries_at(found, "test_a", source) == ({call: codes} if codes else {})
 
 
+GIVEN_DIRECTLY = """
+from unittest.mock import AsyncMock, MagicMock, patch
+import pytest
+from kwik.crud import Context
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.crud import crud_books
+def awaited(): return crud_books.get(entity_id=1, context=None)
+def plain(): return 1
+async def waits(fn): return await fn()
+def calls(fn): return fn()
+@pytest.fixture
+def fake(): return MagicMock()
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        # What takes the place of a coroutine of a session or of the client gives one: nothing is left to do.
+        ("monkeypatch.setattr(session, 'commit', awaited)", None),
+        ("monkeypatch.setattr(session, 'scalar', partial(awaited))", None),
+        ("monkeypatch.setattr(client, 'get', awaited)", None),
+        ("patch.object(session, 'flush', awaited)", None),
+        # A plain method of it is another matter, and so is an object that nobody knows.
+        ("monkeypatch.setattr(session, 'add', awaited)", "CV022"),
+        ("monkeypatch.setattr(unknown, 'commit', awaited)", "CV022"),
+        # A lambda gives its coroutine to what awaits it, or to what does not.
+        ("asyncio.run(waits(lambda: crud_books.get(entity_id=1, context=None)))", None),
+        ("asyncio.run(waits(lambda: awaited()))", None),
+        ("asyncio.run(waits(lambda: client.get('/')))", None),
+        ("calls(lambda: awaited())", "CV030"),
+        ("asyncio.run(waits(lambda: [awaited()]))", "CV030"),
+        # A coroutine of kwik awaits its session, or that of its context.
+        ("crud_books.get(entity_id=1, context=MagicMock())", "CV050"),
+        ("crud_books.get(entity_id=1, context=fake)", "CV050"),
+        ("crud_books.get(entity_id=1, context=Context(session=MagicMock(), user=None))", "CV050"),
+        (
+            "one = MagicMock(); crud_books.get(entity_id=1, context=one); crud_books.get(entity_id=2, context=one)",
+            "CV050",
+        ),
+        ("crud_books.get(entity_id=1, context=Context(session=MagicMock(spec=AsyncSession), user=None))", None),
+        ("with patch('app.crud.crud_books.get'): crud_books.get(entity_id=1, context=MagicMock())", None),
+        ("crud_books.get(entity_id=1, context=admin_context)", None),
+        ("crud_books.get(entity_id=MagicMock(), context=admin_context)", None),
+    ],
+)
+def test_what_a_test_gives_to_known_code(tmp_path: Path, body: str, code: str | None) -> None:
+    """It has one entry where a coroutine is lost or missing, and none where it is awaited."""
+    header = f"import asyncio\nfrom functools import partial\n{GIVEN_DIRECTLY.lstrip()}"
+    test = f"def test_a(session, client, admin_context, monkeypatch, unknown, fake):\n    {body}\n"
+    found = entries_apart(tmp_path, APP, header, [test])
+    assert found == ({} if code is None else {body: code})
+
+
 def test_a_client_in_a_thread_that_the_analysis_knows(tmp_path: Path) -> None:
     """It says what to do, or does it, where the client has a type of its own."""
     lines = [

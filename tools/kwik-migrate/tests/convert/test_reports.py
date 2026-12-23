@@ -1018,9 +1018,12 @@ def test_a_sync_session_for_a_coroutine_of_the_application(tmp_path: Path) -> No
 def test_a_test_that_is_left_is_not_edited(tmp_path: Path) -> None:
     """Whatever becomes of it, its session has to be another one first, also when it is ``async def``."""
     test = (
-        "async def test_a(session):  # CV054\n    total(session)\n    event.listen(session, 'before_flush', made)\n"
+        "async def test_a(session: Session):  # CV054\n    total(session)\n"
+        "    event.listen(session, 'before_flush', made)\n    made(isinstance(session, Session))\n"
+        "    own: Session = session\n    made(own, cast(Session, own))\n"
         "    with session.begin():\n        session.add(Book())\n    await asyncio.to_thread(session.flush)\n"
     )
+    test = f"from typing import cast\n{test}"
     result = converted(tmp_path, [Meeting("", "", TOTAL, test=test)])
     assert places(result)["test_p0"] == announced(modules_of(0, Meeting("", "", test=test))["test_p0"])
     assert tmp_path / "tests/test_p0.py" not in result.sources

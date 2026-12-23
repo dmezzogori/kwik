@@ -989,9 +989,11 @@ class _Outcome:
         is_whole = isinstance(node, libcst.Lambda) and node.body is use.code.node
         given = facts.references.given_lambda(node) if is_whole else None
         is_left = use.holder in {*facts.in_task, *facts.excluded, *facts.split_tasks}
-        if given is None or is_left or use.code.module in facts.test_modules:
+        if given is None or is_left:
             return False
         what, receiver, call = given
+        if what.handling != "awaited" and use.code.module in facts.test_modules:
+            return False  # each lambda of a test has an entry of its own
         if what.handling == "awaited":
             self.run[use.site] = use.target
         elif what.handling == "called" and call is not None:
@@ -2044,6 +2046,8 @@ class _Outcome:
         replaced = facts.references.replaces(reference)
         if replaced:
             return all(self._is_coroutine(name) for name in replaced)
+        if self._is_for_coroutine(reference):
+            return True
         given = facts.references.given_to(reference)
         if given is None:
             return False
@@ -2058,6 +2062,14 @@ class _Outcome:
             site, code = _place_of(reference), "CV022" if is_known else "CV011"
             self._record(Blocked(site, reference.function, reference.holder, code, reason, fix=fix), ("value", site))
         return True
+
+    def _is_for_coroutine(self, reference: ValueReference) -> bool:
+        """Tell whether a test puts a function in the place of a coroutine of an async session, or of a request."""
+        facts, place = self.facts, self.facts.references.place_taken(reference)
+        if not isinstance(place, libcst.Attribute):
+            return False
+        scope = facts.symbols.scope_named(reference.holder, reference.module)
+        return facts.fixtures.is_request(place, scope) or self._coroutine_outside(place, scope) is not None
 
     def _is_coroutine(self, function: str) -> bool:
         """Tell whether a function of the project or of kwik is a coroutine once the project is converted."""
@@ -2169,21 +2181,21 @@ class _Outcome:
             is_bound = (
                 isinstance(given, libcst.Call) and self.facts.symbols.resolve(given.func, code.scope) == names.PARTIAL
             )
-            target = self._coroutine_outside(given.args[0].value if is_bound and given.args else given, code)
+            target = self._coroutine_outside(given.args[0].value if is_bound and given.args else given, code.scope)
             if target is not None:
                 self._place_callback(_at(self.facts, code), target, code.caller, FINALIZER)
 
-    def _coroutine_outside(self, function: libcst.BaseExpression, code: Site[libcst.Call]) -> str | None:
+    def _coroutine_outside(self, function: libcst.BaseExpression, scope: Scope) -> str | None:
         """Return the coroutine of kwik, or of an async session, that an expression names."""
         symbols = self.facts.symbols
-        name = symbols.resolve(function, code.scope) or ""
+        name = symbols.resolve(function, scope) or ""
         if symbols.manifest.is_coroutine(name):
             return name
         if not isinstance(function, libcst.Attribute):
             return None
-        value = symbols.origins.value(function.value, code.scope)
+        value = symbols.origins.value(function.value, scope)
         needs = self.facts.uses.sites_of(value)
-        is_async = needs <= self.rewritten if needs else self._has_async_session(code.owner)
+        is_async = needs <= self.rewritten if needs else self._has_async_session(symbols.function_of.get(scope))
         if value.state != State.ASYNC or not is_async:
             return None
         return awaitable_name(function.attr.value, value.kind, symbols, is_entered=False)
