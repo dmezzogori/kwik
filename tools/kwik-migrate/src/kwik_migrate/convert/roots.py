@@ -199,7 +199,7 @@ def find_roots(symbols: SymbolIndex, config: Config, manifest: Manifest) -> Root
     for info in symbols.function_of.values():
         if config.matches_async_root(info.name):
             found.add(info.name, CONFIGURED)
-        if info.pytest_role is not None and not _is_run_by_unittest(info, bases):
+        if info.pytest_role is not None and not _is_run_by_unittest(info, symbols):
             is_inside = info.module in symbols.test_modules or config.matches_async_root(info.name)
             _add_test(info, found, is_inside=is_inside)
         if info.is_async:
@@ -227,10 +227,19 @@ def find_roots(symbols: SymbolIndex, config: Config, manifest: Manifest) -> Root
     )
 
 
-def _is_run_by_unittest(info: FunctionInfo, bases: _Bases) -> bool:
+def _is_run_by_unittest(info: FunctionInfo, symbols: SymbolIndex) -> bool:
     """Tell whether a class of ``unittest`` runs a test or fixture, also of a base class: it does not await it."""
     is_test = info.pytest_role is not None or info.node.name.value.startswith("test")
-    return is_test and info.class_name is not None and bases.is_unittest(info.class_name)
+    return is_test and info.class_name is not None and is_of_unittest(info.class_name, symbols)
+
+
+def is_of_unittest(cls: str, symbols: SymbolIndex) -> bool:
+    """Tell whether a class of the project, or one that derives from it, is one of ``unittest``, by the names."""
+    return any(
+        base not in symbols.classes and base.endswith(UNITTEST)
+        for name in (cls, *symbols.subclasses(cls))
+        for base in symbols.order_behind(name)
+    )
 
 
 def _is_run_from_outside(info: FunctionInfo, symbols: SymbolIndex, bases: _Bases) -> bool:
@@ -241,8 +250,8 @@ def _is_run_from_outside(info: FunctionInfo, symbols: SymbolIndex, bases: _Bases
     """
     cls = info.class_name
     if cls is None or not bases.has_foreign_base(cls):
-        return _is_run_by_unittest(info, bases)
-    return bases.is_unittest(cls) or not (_is_of_tests(cls, symbols) and info.module in symbols.test_modules)
+        return _is_run_by_unittest(info, symbols)
+    return is_of_unittest(cls, symbols) or not (_is_of_tests(cls, symbols) and info.module in symbols.test_modules)
 
 
 def _find_helpers(symbols: SymbolIndex, graph: CallGraph, bases: _Bases) -> set[str]:
@@ -361,14 +370,6 @@ class _Bases:
                 for position, base in enumerate(info.bases)
             )
         return self._known[cls]
-
-    def is_unittest(self, cls: str) -> bool:
-        """Tell whether a class of the project, or one that derives from it, is one of ``unittest``, by the names."""
-        return any(
-            base not in self._symbols.classes and base.endswith(UNITTEST)
-            for name in (cls, *self._symbols.subclasses(cls))
-            for base in self._symbols.order_behind(name)
-        )
 
     def is_known(self, cls: str) -> bool:
         """Tell whether a class is known well enough to say that it is no router: not so for one of a library."""

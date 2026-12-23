@@ -52,6 +52,7 @@ from kwik_migrate.convert.values import Handed, State
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
+    from kwik_migrate.convert.callables import Thing
     from kwik_migrate.convert.calls import CallEdge, CallGraph, ValueReference
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.given_to_sync import Arrival
@@ -155,6 +156,10 @@ class FixtureCalls:
     def is_request(self, expression: libcst.BaseExpression, scope: Scope) -> bool:  # noqa: ARG002
         """Tell whether an expression in a test is a method of kwik's client that sends a request, for some callers."""
         return False
+
+    def things(self, expression: libcst.BaseExpression, scope: Scope) -> list[Thing]:  # noqa: ARG002
+        """Return everything an expression in a test may stand for, also what a fixture gives."""
+        return []
 
     def without_left(self, graph: CallGraph) -> FixtureCalls:
         """Return the same without what is in the code of the tests that are left, and of the functions in them."""

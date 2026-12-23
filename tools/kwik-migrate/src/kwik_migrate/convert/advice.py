@@ -223,7 +223,8 @@ class Advice:
         if called.runs is None and called.outer.node in self._facts.fixtures.unproven:
             return findings.AWAIT_OF_FIXTURE
         if called.site.module in self._facts.test_modules and self._facts.passes_sync(called.outer.node):
-            return findings.FIX_TEST  # awaiting it is not enough: it needs another session as well
+            # Awaiting it is not enough: it needs another session as well.
+            return findings.fix_test(called.site.caller, self._symbols)
         how = self._how(called)
         is_awaited = how in {AWAIT, self._convert(called.site)} and called.is_written
         # Code that stays sync is left as it is, also when it is ``async def``.
@@ -289,7 +290,7 @@ class Advice:
         if stay.kind == "context":
             return self._of_context(stay.function, is_coroutine=True)
         if facts.is_test_code(function):
-            return findings.FIX_TEST
+            return findings.fix_test(function, self._symbols)
         return findings.THROUGH_BRIDGE if stay.kind == "external" else STAYS_SYNC.format(stay.detail)
 
     # -- what is not known -------------------------------------------------------------------------------------

@@ -257,7 +257,8 @@ class ClientUses:
             if method in names.CLIENT_WITHOUT and self._is_client(holder, site.scope):
                 yield self._without(site.node)
             elif self._clients.method_named(site.node, site.scope):
-                if site.node not in self._patches.settled:
+                place = site_of(site.node, site.module, self._symbols)
+                if site.node not in self._patches.settled and place not in self._analysis.reported:
                     yield Finding("CV011", site.node, NAMED.format(code_of(site.node)), AWAIT_THERE)
             elif method in names.CLIENT_COROUTINES and self._clients.is_client_for_some(holder, site.scope):
                 yield from self._for_some(site, holder)

@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 import pytest
+from kwik_migrate.convert import findings
 
 from .conftest import write_files
 from .test_second_run import run
@@ -26,6 +27,8 @@ SCOPE = (
     "    def _scope():\n        session.flush()  # CV030e CV030e -\n        yield session\n    return _scope\n"
 )
 SCOPES = "from contextlib import asynccontextmanager, contextmanager\n"
+AWAIT_IN_IT = "`await` the call in it"
+RAISED = "`app.services.add_book` becomes a coroutine, and in `tests.test_m.test_a` `pytest.raises`"
 REPLACES = "def test_a(monkeypatch):\n    monkeypatch.setattr(services, 'add_book', {})  # CV051e CV051e -\n"
 
 STEPS: dict[str, tuple[str, str, dict[str, str]]] = {
@@ -166,6 +169,90 @@ STEPS: dict[str, tuple[str, str, dict[str, str]]] = {
         "def test_a(role_factory, make_book):\n    make_book()\n    role_factory()  # - - CV010e\n",
         {"    return make\n": "    async def _make():\n        return 1\n    return _make\n"},
     ),
+    **{
+        f"what a function raises: {function}": (
+            (
+                f"{PLUGIN}from app.shelves import Shelves\n@pytest.fixture\ndef shelves(admin_context):\n"
+                "    return Shelves(admin_context)\n"
+            ),
+            (
+                "from app.main import app\nfrom app.shelves import Shelves\n"
+                f"def test_a(session, client, admin_context, shelves):\n    {function}  # CV022e CV022e -\n"
+            ),
+            {"def test_a": "async def test_a", function: f"with {way}:\n        await {call}"},
+        )
+        for function, way, call in (
+            (
+                "pytest.raises(ValueError, services.add_book, admin_context)",
+                "pytest.raises(ValueError)",
+                "services.add_book(admin_context)",
+            ),
+            (
+                "pytest.raises(ValueError, services.add_book, context=admin_context)",
+                "pytest.raises(ValueError)",
+                "services.add_book(context=admin_context)",
+            ),
+            ("pytest.raises(ValueError, shelves.add, 1)", "pytest.raises(ValueError)", "shelves.add(1)"),
+            (
+                "pytest.raises(ValueError, Shelves(admin_context).add, 1)",
+                "pytest.raises(ValueError)",
+                "Shelves(admin_context).add(1)",
+            ),
+            (
+                "pytest.raises(ValueError, lambda: shelves.add(1))",
+                "pytest.raises(ValueError)",
+                "shelves.add(1)",
+            ),
+            (
+                "pytest.raises(ValueError, functools.partial(services.add_book, admin_context))",
+                "pytest.raises(ValueError)",
+                "services.add_book(admin_context)",
+            ),
+            (
+                "pytest.raises((ValueError, OSError), session.flush)",
+                "pytest.raises((ValueError, OSError))",
+                "session.flush()",
+            ),
+            ("pytest.raises(ValueError, client.get, '/')", "pytest.raises(ValueError)", "client.get('/')"),
+            ("pytest.warns(UserWarning, shelves.add, 1)", "pytest.warns(UserWarning)", "shelves.add(1)"),
+            ("pytest.deprecated_call(shelves.add, 1)", "pytest.deprecated_call()", "shelves.add(1)"),
+        )
+    },
+    "what a method of an object of the class raises": (
+        PLUGIN,
+        (
+            "from app.shelves import Shelves\nclass TestA:\n    @pytest.fixture(autouse=True)\n"
+            "    def setup(self, admin_context):\n        self.shelves = Shelves(admin_context)\n"
+            "    def test_a(self):\n        pytest.raises(ValueError, self.shelves.add, 1)  # CV022e CV022e -\n"
+        ),
+        {
+            "def test_a": "async def test_a",
+            "pytest.raises(ValueError, self.shelves.add, 1)": (
+                "with pytest.raises(ValueError):\n            await self.shelves.add(1)"
+            ),
+        },
+    ),
+    **{
+        f"what a test of `unittest` expects: {method}": (
+            PLUGIN,
+            (
+                "import unittest\nfrom app.shelves import Shelves\nclass TestA(unittest.TestCase):\n"
+                "    @pytest.fixture(autouse=True)\n    def setup(self, admin_context):\n"
+                "        self.shelves = Shelves(admin_context)\n    def test_a(self):\n"
+                f"        self.{method}, self.shelves.add, 1)  # CV054e CV054e -\n"
+            ),
+            {
+                "(unittest.TestCase)": "",
+                "def test_a": "async def test_a",
+                f"self.{method}, self.shelves.add, 1)": f"with {way}:\n            await self.shelves.add(1)",
+            },
+        )
+        for method, way in (
+            ("assertRaises(ValueError", "pytest.raises(ValueError)"),
+            ("assertRaisesRegex(ValueError, 'x'", "pytest.raises(ValueError, match='x')"),
+            ("assertWarns(UserWarning", "pytest.warns(UserWarning)"),
+        )
+    },
     "a dependency that a lambda takes the place of": (
         PLUGIN,
         (
@@ -184,6 +271,11 @@ A comment has the codes of the entries of its line in the first run, in a second
 OTHERS = APP | {
     "src/app/kept.py": "from sqlalchemy.orm import Session\ndef total(s: Session):\n    return s.scalar(1)\n",
     "src/app/scopes.py": SCOPES,
+    "src/app/shelves.py": (
+        "from app.crud import crud_books\nfrom kwik.crud import UserCtx\nclass Shelves:\n"
+        "    def __init__(self, context: UserCtx):\n        self.context = context\n    def add(self, book):\n"
+        "        return crud_books.create(obj_in=book, context=self.context)\n"
+    ),
     "src/app/sessions.py": (
         "from fastapi import APIRouter\nfrom kwik.database import create_engine, create_session\nrouter = APIRouter()\n"
         "engine = create_engine('x')\ndef new_session():\n    return create_session(engine)\ndef once(make):\n"
@@ -294,6 +386,51 @@ EXPORTERS = {'a': load}
 def export(kind, context):
     return EXPORTERS[kind](context)
 """
+
+
+@pytest.mark.parametrize(
+    ("test", "expected"),
+    [
+        (
+            "def test_a(admin_context):\n    pytest.raises((KeyError, OSError), services.add_book, admin_context)\n",
+            (
+                f"{RAISED} calls it without awaiting it",
+                "write `with pytest.raises((KeyError, OSError)):` and `await` the call in it, in an `async def` test",
+            ),
+        ),
+        (
+            (
+                "def test_a(admin_context):\n    services.add_book(admin_context)\n"
+                "    pytest.raises(KeyError, services.add_book, None)\n"
+            ),
+            (
+                f"{RAISED} calls it without awaiting it",
+                "write `with pytest.raises(KeyError):` and `await` the call in it",
+            ),
+        ),
+        (
+            (
+                "import unittest\nclass TestA(unittest.TestCase):\n    def test_a(self):\n"
+                "        self.assertRaisesRegex(KeyError, 'x', services.add_book, None)\n"
+            ),
+            (
+                "`tests.test_m.TestA.test_a` uses `app.services.add_book`: it becomes async, and the test stays sync",
+                f"{findings.FIX_UNITTEST}; and write `with pytest.raises(KeyError, match='x'):` and {AWAIT_IN_IT}",
+            ),
+        ),
+        ("def test_a():\n    pytest.raises(KeyError, int, 'x')\n    pytest.raises(KeyError)\n", None),
+        ("def test_a():\n    pytest.raises(KeyError, lambda: {}['a'])\n", None),
+        ("def own():\n    raise KeyError\ndef test_a():\n    pytest.raises(KeyError, own)\n", None),
+    ],
+)
+def test_what_to_write_for_a_function_that_is_expected_to_raise(
+    tmp_path: Path, test: str, expected: tuple[str, str] | None
+) -> None:
+    """Nothing awaits it in ``pytest.raises(E, function)``, so nothing is raised."""
+    write_files(tmp_path, OTHERS | {CONFTEST: PLUGIN, TEST_FILE: IMPORTS + test})
+    result, _ = run(tmp_path)
+    found = [(one.message, one.fix) for one in result.entries if one.path.name == "test_m.py"]
+    assert found == ([] if expected is None else [expected])
 
 
 def test_what_tests_call_of_the_application_once_somebody_has_corrected_it(tmp_path: Path) -> None:

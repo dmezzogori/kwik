@@ -1720,7 +1720,7 @@ def test_what_to_do_in_code_that_stays_sync(tmp_path: Path) -> None:
     }
     analysis = analyse_(tmp_path / "b", project(tmp_path / "b", files))
     [entry] = report(analysis, analysis.facts.config)
-    assert (entry.fix or "").startswith("if it is, make the test async, with the fixtures of kwik, or test a function")
+    assert (entry.fix or "").startswith("if it is, write it as a plain test function or class")
 
 
 @pytest.mark.parametrize(

@@ -588,7 +588,8 @@ class _Rules:
             verb = "is" if is_async else "becomes"
             message = LEFT_QUERY.format(self._shown(site.module, site.node), site.caller, verb)
             is_kept = site.caller in self._facts.pinned
-            own = findings.FIX_TEST if site.module in self._facts.test_modules else findings.OWN_SYNC
+            is_test = site.module in self._facts.test_modules
+            own = findings.fix_test(site.caller, self._symbols) if is_test else findings.OWN_SYNC
             line, fix = self._line(site.module, site.node.attr), own if is_kept else TRANSLATE
             yield self._entry("CV039", site.module, line, message, fix)
 

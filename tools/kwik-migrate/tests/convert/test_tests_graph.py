@@ -1323,7 +1323,7 @@ AS_CASE = (
             f"{USE}{findings.NO_CONTEXT}",
         ),
         ("def test_a(session, row):\n    count(Context(session=session))\n", findings.THROUGH_ASYNC),
-        (AS_CASE.format("session, row"), findings.FIX_TEST),
+        (AS_CASE.format("session, row"), findings.FIX_UNITTEST),
         # What a coroutine writes may go through the async one, wherever it has its session from.
         ("def test_a(session, make):\n    make()\n    total(session)\n", findings.THROUGH_ASYNC),
     ],
@@ -1562,11 +1562,11 @@ LOGGED = "def logged(f):\n    @functools.wraps(f)\n    def inner(*args):\n      
     ("conftest", "test", "expected"),
     [
         # What calls it from there is not in sight, or does not await it.
-        (MADE, "def test_a(make_book):\n    pytest.raises(ValueError, make_book)\n", [("test_a", "CV011")]),
-        ("", "def test_a(user_factory):\n    pytest.raises(ValueError, user_factory)\n", [("test_a", "CV011")]),
+        (MADE, "def test_a(make_book):\n    pytest.raises(ValueError, make_book)\n", [("test_a", "CV022")]),
+        ("", "def test_a(user_factory):\n    pytest.raises(ValueError, user_factory)\n", [("test_a", "CV022")]),
         (MADE, "def test_a(make_book):\n    for make in (make_book,):\n        make()\n", [("test_a", "CV011")]),
         (MADE, "def test_a(make_book):\n    list(map(make_book, 'ab'))\n", [("test_a", "CV030")]),
-        (MADE, "def test_a(make_book):\n    pytest.raises(ValueError, lambda: make_book())\n", [("test_a", "CV030")]),
+        (MADE, "def test_a(make_book):\n    pytest.raises(ValueError, lambda: make_book())\n", [("test_a", "CV022")]),
         (
             (
                 f"from types import SimpleNamespace\n{MADE}@pytest.fixture\ndef makers(make_book):\n"

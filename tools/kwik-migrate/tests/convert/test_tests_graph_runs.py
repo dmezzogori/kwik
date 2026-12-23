@@ -400,7 +400,7 @@ def test_a_test_of_unittest_next_to_others(tmp_path: Path) -> None:
     }
     fixes = {entry.message.split("`")[1].rpartition(".")[2]: entry.fix for entry in found.project.entries}
     # No ``await`` helps in a method of ``unittest``, also where only ``setup`` shares the session with others.
-    assert fixes["test_kept"] == fixes["test_both"] == findings.FIX_TEST
+    assert fixes["test_kept"] == fixes["test_both"] == findings.FIX_UNITTEST
     assert {entry.code for entry in found.project.entries} == {"CV054"}
 
 

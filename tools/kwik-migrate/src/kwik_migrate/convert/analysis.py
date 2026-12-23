@@ -134,6 +134,7 @@ from kwik_migrate.convert.origins import CONTEXT_SESSION
 from kwik_migrate.convert.out_of_sight import OutOfSight
 from kwik_migrate.convert.own_apps import OwnApps
 from kwik_migrate.convert.patches import Patches
+from kwik_migrate.convert.raised import find_raised
 from kwik_migrate.convert.references import RIGHT, is_stub
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, OWNERS, Resolved, resolve_call
 from kwik_migrate.convert.roots import (
@@ -988,6 +989,7 @@ class _Outcome:
         Without ``with_values``, what is only named there is left out: such a finding is about the function, and not
         about the code that names it.
         """
+        self.place_raised()
         self.place_uses()
         self.place_edges()
         for given in self.facts.uses.handed:
@@ -1593,7 +1595,8 @@ class _Outcome:
         ):
             found, fix, key = "CV022", findings.GIVE_ASYNC_ONE, ("value", site)
             if edge.module in self.facts.test_modules:
-                found, fix, key = "CV054", findings.FIX_TEST, self._test_key(edge.caller)
+                fix = findings.fix_test(edge.caller, self.facts.symbols)
+                found, key = "CV054", self._test_key(edge.caller)
             self._record(Blocked(site, edge.callee, edge.caller, found, findings.NEEDS_ASYNC, fix=fix), key)
 
     def _place_given_sync(self, edge: CallEdge, code: Site[libcst.Call], site: CallSite) -> bool:
@@ -1842,7 +1845,7 @@ class _Outcome:
         others = () if is_apart and is_shared else arrival.others
         awaits = awaits or others != arrival.others
         if (awaits or is_shared) and facts.roots.sync_roots.get(test) == EXTERNAL_OVERRIDE:
-            return findings.FIX_TEST  # no ``await`` helps in it
+            return findings.fix_test(test, facts.symbols)  # no ``await`` helps in it
         if is_shared and not is_apart:
             *steps, last = [*self._sync_steps(test, engines), findings.THROUGH_ASYNC]
         else:
@@ -3168,6 +3171,37 @@ class _Outcome:
     def _becomes_coroutine(self, function: str) -> bool:
         """Tell whether a function that a fixture gives becomes a coroutine function: one of kwik does."""
         return function in self.converted or function not in self.facts.symbols.functions
+
+    def place_raised(self) -> None:
+        """Record the coroutines that a test gives to ``pytest.raises``, or calls in a lambda there."""
+        for raised in find_raised(self.facts.graph.code, self.facts.symbols):
+            code, function = raised.site, raised.function
+            calls = [one for one in self.facts.graph.code.calls if function in one.within]
+            named = [(_at(self.facts, one), one.node.func, one.scope) for one in calls]
+            if not isinstance(function, libcst.Lambda):
+                span = self.facts.symbols.span_of(code.module, function)
+                named = [(CallSite(code.module, *astuple(span)), function, code.scope)]
+            found, reason, key = self._finding(code.owner, code.caller, None, module=code.module)
+            fix = findings.WRITE_WITH.format(raised.instead)
+            if found == "CV022":
+                reason, key = findings.CALLED_BY.format(code_of(code.node.func)), ("value", _at(self.facts, code))
+                fix += "" if self._awaits(code.owner) else findings.IN_ASYNC_TEST
+            else:
+                fix = f"{findings.fix_test(code.caller, self.facts.symbols)}; and {fix}"
+            for site, expression, scope in named:
+                for target in self._coroutines_behind(expression, scope):
+                    self._record(Blocked(site, target, code.caller, found, reason, fix=fix), key)
+
+    def _coroutines_behind(self, expression: libcst.BaseExpression, scope: Scope) -> list[str]:
+        """Return the coroutine functions that an expression in a test may be."""
+        facts = self.facts
+        if (outside := self._coroutine_outside(expression, scope)) is not None:
+            return [outside]
+        if facts.fixtures.is_request(expression, scope) and isinstance(expression, libcst.Attribute):
+            return [f"{names.KWIK_CLIENT}.{expression.attr.value}"]
+        things = facts.fixtures.things(expression, scope)
+        found = [one.name for one in things if one.kind == "function" and self._is_coroutine(one.name)]
+        return found or [one.name.partition(" ")[0] for one in things if one.kind == "fixture"]  # a factory of kwik
 
     def place_finalizers(self) -> None:
         """Record the methods of kwik and of async sessions that pytest calls when a test is over."""
