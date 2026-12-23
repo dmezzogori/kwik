@@ -1397,6 +1397,35 @@ def test_the_calls_of_a_function_whose_decorator_awaits_what_it_gives(
     assert [entry.code for entry in entries_of(tmp_path, source)] == expected
 
 
+IN_THREADS = tuple(
+    f"from fastapi.concurrency import run_in_threadpool\n{WRAPPER.format('async def', f'return await {call}')}"
+    for call in (
+        *("asyncio.to_thread(fn, *args)", "run_in_threadpool(fn, *args)", "asyncio.to_thread(partial(fn, *args))"),
+        "asyncio.get_running_loop().run_in_executor(None, fn, *args)",
+    )
+)
+
+
+@pytest.mark.parametrize("function", ["httpx", "kwik"])
+@pytest.mark.parametrize("before", IN_THREADS)
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        ("def route(code):\n    return fetch(code)\n", ["CV010"]),
+        ("def route(code):\n    x = fetch(code)\n    return x\n", ["CV010"]),
+        ("async def route(code):\n    return fetch(code)\n", ["CV010"]),
+        ("def route(code):\n    return asyncio.run(fetch(code))\n", []),
+    ],
+)
+def test_a_route_that_its_decorator_runs_in_a_thread(
+    tmp_path: Path, function: str, before: str, route: str, expected: list[str]
+) -> None:
+    """The ``await`` there is for the thread, which gives the coroutine back, and so the framework gets it."""
+    fetch = CORRECTED.get(function, f"async def fetch(code):\n    return {AWAITS}\n")
+    source = f"{before}{fetch}@router.get('/')\n@deco\n{route}"
+    assert [entry.code for entry in entries_of(tmp_path, source)] == expected
+
+
 @pytest.mark.parametrize(
     ("before", "expected"),
     [(AWAITS_IT, []), (f"import inspect\n{ASKS}", []), (GIVES_BACK, ["CV010"]), ("deco = made\n", ["CV010"])],
