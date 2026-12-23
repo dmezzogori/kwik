@@ -122,7 +122,8 @@ def _store_problem(candidate: object) -> str | None:
     result is awaited, at the first login. The wrapper that a decorator makes of a coroutine function with
     ``functools.wraps`` counts as one.
 
-    A method that a store only inherits from ``AuthSessionStore`` is missing too: that one does nothing.
+    A method that a store only inherits from ``AuthSessionStore`` is missing too: that one does nothing. One that the
+    object itself has, in place of the inherited one, counts.
     """
     if inspect.isclass(candidate):
         return f"the class {describe_callable(candidate)} itself"
@@ -131,7 +132,7 @@ def _store_problem(candidate: object) -> str | None:
         method
         for method in _STORE_METHODS
         if not callable(getattr(candidate, method, None))
-        or getattr(type(candidate), method, None) is getattr(AuthSessionStore, method)
+        or getattr(getattr(candidate, method), "__func__", None) is getattr(AuthSessionStore, method)
     ]
     if missing:
         return f"{name}, which lacks the store methods {', '.join(missing)}"

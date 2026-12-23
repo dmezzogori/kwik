@@ -7,7 +7,7 @@ import inspect
 import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from functools import wraps
+from functools import partial, wraps
 from typing import TYPE_CHECKING
 
 import pytest
@@ -264,6 +264,14 @@ class _DerivedStore(_OldStore, AuthSessionStore):
     """A store that derives from the protocol, and has `revoke_user` only from there."""
 
 
+class _DelegatingStore(_DerivedStore):
+    """A store that derives from the protocol, and whose instances have the `revoke_user` of another one."""
+
+    def __init__(self) -> None:
+        """Take the method of a store in memory."""
+        self.revoke_user = partial(InMemoryAuthSessionStore().revoke_user)  # type: ignore[method-assign]
+
+
 class _SyncStore(_CompleteStore):
     """A store of which only some methods are coroutine functions."""
 
@@ -322,9 +330,10 @@ async def test_store_for_refuses_a_future(settings: BaseKwikSettings) -> None:
         store_for(app_with_factory(settings, lambda *_: future), _SENTINEL_SESSION)  # type: ignore[arg-type]
 
 
-def test_store_for_accepts_an_object_with_every_store_method(settings: BaseKwikSettings) -> None:
-    """A store needs no base class."""
-    store = _CompleteStore()
+@pytest.mark.parametrize("store_class", [_CompleteStore, _DelegatingStore])
+def test_store_for_accepts_an_object_with_every_store_method(settings: BaseKwikSettings, store_class: type) -> None:
+    """A store needs no base class, and a method may belong to the object alone."""
+    store = store_class()
 
     assert store_for(app_with_factory(settings, lambda *_: store), _SENTINEL_SESSION) is store  # type: ignore[arg-type]
 
