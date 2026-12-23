@@ -57,6 +57,7 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 - A subclass of `ValueError` that kwik answers with "Invalid request" (400), such as a pydantic `ValidationError` in an endpoint, logs a warning with its class, the method and the path. Its message, which may quote data, is not logged.
 - The token for a password reset names its type, `reset`, and `POST /login/reset-password` accepts no other. Reset tokens of 1.18, which name none, work until they expire after 48 hours.
 - `import kwik` no longer imports `kwik.testing`, and with it pytest and Testcontainers. The attribute `kwik.testing` imports it on first use.
+- The command `kwik` finds the application that it is given in the current directory too, as `uvicorn` does. It has the options `--help` and `--version`, and refuses arguments that it does not know.
 - `assert_max_queries` takes a session or an engine. Its first parameter is called `target`; it was `session`.
 - In tests, `admin_user` and `regular_user` are put back to what they were after each test. `user_factory(admin=True)` and `Scenario.with_admin_user` send far fewer statements.
 - Dependencies: `anyio`, `greenlet`, `pytest-asyncio>=1.2` and `httpx2>=2.18` are new, and SQLAlchemy is required with its `asyncio` extra.

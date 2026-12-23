@@ -1,8 +1,7 @@
 """
 Kwik CLI entry point module.
 
-This module provides the command-line interface for the Kwik web framework.
-It supports two modes of operation:
+This module provides the command `kwik`, which starts a server. `kwik --help` prints its usage.
 
 1. Default mode (no arguments):
    - Creates a Kwik application with default settings (BaseKwikSettings)
@@ -10,30 +9,54 @@ It supports two modes of operation:
    - Ideal for quick development and testing
 
 2. Custom application mode (with an argument):
-   - Accepts "<module>:<name>" as the first command-line argument
+   - Accepts "<module>:<name>" as its argument
    - The module must contain a Kwik object of that name, not the FastAPI application in its .app
+   - The module is one of the current directory or of an installed package
    - Useful for running custom applications built with Kwik
 
 Usage Examples:
     # Run with default settings (development server on localhost:8080)
     $ kwik
 
-    # Run an application of an installed package
+    # Run an application of the current directory or of an installed package
     $ kwik myproject.main:kwik_app
 
-    # Run an application of the current directory
-    $ python -m kwik myproject.main:kwik_app
+    # Print the usage, or the version of kwik
+    $ kwik --help
+    $ kwik --version
 
     # The custom module should have structure like:
     # myproject/main.py:
     #   kwik_app = Kwik(settings=BaseKwikSettings(), api_router=api_router)
 """
 
+import argparse
 import sys
+from importlib.metadata import version
+from pathlib import Path
 
 from kwik import Kwik, run
 from kwik.api.api import api_router
 from kwik.settings import BaseKwikSettings
+
+
+def _application_argument() -> str | None:
+    """Return the application named on the command line, if any. Options, and what is unknown, end the process here."""
+    parser = argparse.ArgumentParser(
+        prog="kwik",
+        description="Start a server: uvicorn in development, gunicorn when KWIK_APP_ENV is production.",
+        epilog="The settings come from the environment, such as KWIK_BACKEND_HOST and KWIK_BACKEND_PORT.",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "application",
+        nargs="?",
+        metavar="<module>:<name>",
+        help="the Kwik object to serve, as myproject.main:kwik_app, from the current directory or an installed "
+        "package; without it, an application with kwik's own routes",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {version('kwik')}")
+    return parser.parse_args().application
 
 
 def main() -> None:
@@ -46,16 +69,18 @@ def main() -> None:
       and the standard API router. This is the typical development workflow.
 
     - With an argument: Passes it to the run() function. It has the form "<module>:<name>",
-      where the name is that of a Kwik object in the module.
+      where the name is that of a Kwik object in the module. The module may be one of the current directory.
 
     The run() function will automatically choose the appropriate server (uvicorn for
     development, gunicorn for production) based on the APP_ENV setting.
 
     Raises:
-        SystemExit: If there are issues with the provided module path or application setup.
+        SystemExit: After `--help` and `--version`, for arguments that the command does not know, or if there are
+            issues with the provided module path or application setup.
 
     """
-    if len(sys.argv) == 1:
+    application = _application_argument()
+    if application is None:
         # Default mode: no command-line arguments provided
         # Create default settings with development configuration
         settings = BaseKwikSettings()
@@ -67,7 +92,9 @@ def main() -> None:
     else:
         # Custom application mode: the argument is "<module>:<name>" of a Kwik object
         # The server imports the module and serves the object's 'app' attribute
-        run(sys.argv[1])
+        # The path of an installed script begins with the directory of the script, that of `python -m` with this one
+        sys.path.insert(0, str(Path.cwd()))
+        run(application)
 
 
 if __name__ == "__main__":
