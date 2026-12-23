@@ -727,6 +727,28 @@ def test_an_object_that_only_its_class_gives_an_async_session(
     assert {code for _, code in blocked(a)} == {"CV020"}
 
 
+REPLACED = (
+    "class Log:\n    def flush(self): return 'log'\nclass Repo:\n"
+    "    def __init__(self, session: Session): self.session = session\n    def store(self): return self.session\n"
+    "    def save(self): return self.store().flush()\n"
+)
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        "class Muted:\n    def store(self): return Log()\nclass Quiet(Muted, Repo): ...\n",
+        "class Quiet(Repo):\n    store = lambda self: Log()\n",
+        "class Quiet(Repo):\n    store = Log\n",
+        "class Quiet(Repo):\n    def store(self): return Log()\n",
+    ],
+)
+def test_a_session_that_a_subclass_replaces(tmp_path: Path, place: str) -> None:
+    """The call is not awaited, since some object of the family has no coroutine there, and it is reported."""
+    a = source_analysis(tmp_path, f"{REPLACED}{place}{ROUTE}session.flush()\n    Quiet(session).save()\n")
+    assert ("self.store().flush()" in awaited(a), set(codes(a)) & {"CV021", "CV022"}) == (False, {"CV022"})
+
+
 @pytest.mark.parametrize(
     "init",
     [

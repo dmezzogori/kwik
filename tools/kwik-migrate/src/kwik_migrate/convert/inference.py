@@ -1564,20 +1564,20 @@ class Inference:
         """
         Return the class that all the definitions of a function give, which may be ``Self``.
 
-        For a method without an annotation those that take its place in subclasses count: nothing says that they give
-        the same.
+        For a method without an annotation what each subclass has in its place counts, also by another base or as a
+        variable: nothing says that it gives the same.
         """
 
         def compute() -> str | None:
             definitions, (cls, _, method) = self.definitions_of(name), name.rpartition(".")
             found = [self._annotated_result(raw, markers, is_async=is_async) for raw in definitions]
             if any(raw.node.returns is None and raw.scope.owner is not None for raw in definitions):
-                overriding = [f"{other}.{method}" for other in self.family(cls) if other != cls]
-                found += [
-                    self._declared_result(one, markers, is_async=is_async)
-                    for one in overriding
-                    if one in self._raw_functions
-                ]
+                others = dict.fromkeys(self._method(other, method) for other in self.family(cls) if other != cls)
+                for one in others:
+                    if one in self._raw_functions and one != name:
+                        found.append(self._declared_result(one, markers, is_async=is_async))
+                    elif one != name:
+                        found.append(NOTHING if one == NOTHING else None)
             return join(found)
 
         return self._solve(("result", name, markers, is_async), compute) if self._level != NAMES else None

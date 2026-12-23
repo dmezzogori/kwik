@@ -902,6 +902,42 @@ def test_what_a_context_manager_without_an_annotation_gives(tmp_path: Path, ente
     assert local(project(tmp_path, {"src/app/m.py": source}), "app.m.f", "found") == expected
 
 
+REPLACED = {
+    "result": ("def make(self): return self.store", "found = self.make()"),
+    "itself": ("def make(self): return self", "found = self.make()"),
+    "enter": ("def __enter__(self): return self.store", "with self as found: ..."),
+    "manager": ("@contextmanager\n    def make(self): yield self.store", "with self.make() as found: ..."),
+}
+"""A method of ``Repo`` without an annotation, and what uses it there, which knows no subclass."""
+IN_ITS_PLACE = {
+    "a mixin": "class Muted:\n    {}\nclass Quiet(Muted, Repo): ...\n",
+    "a mixin of a library": "class Quiet(vendor.Muted, Repo): ...\n",
+    "a lambda": "class Quiet(Repo):\n    {} = lambda self: Other()\n",
+    "a class": "class Quiet(Repo):\n    {} = Other\n",
+    "an attribute": "class Quiet(Repo):\n    def __init__(self):\n        self.{} = Other\n",
+    "nothing": "class Quiet(Repo): ...\n",
+}
+"""What a subclass has in the place of that method, by its name or, for a mixin, as a method like it."""
+
+
+@pytest.mark.parametrize("place", IN_ITS_PLACE)
+@pytest.mark.parametrize("form", REPLACED)
+def test_a_method_that_a_subclass_has_from_elsewhere(tmp_path: Path, form: str, place: str) -> None:
+    """What it gives is not known, unless each class of the family has the same method."""
+    method, use = REPLACED[form]
+    name = "__enter__" if form == "enter" else "make"
+    other = method.replace("self.store", "Other()").replace("return self", "return Other()")
+    given = IN_ITS_PLACE[place].format(other if place == "a mixin" else name)
+    source = (
+        "import vendor\nfrom contextlib import contextmanager\nclass Store: ...\nclass Other: ...\n"
+        f"class Repo:\n    def __init__(self, store: Store): self.store = store\n    {method}\n"
+        f"    def f(self):\n        {use}\n        found\n{given}"
+    )
+    own = "app.m.Repo" if form == "itself" else "app.m.Store"
+    found = local(project(tmp_path, {"src/app/m.py": source}), "app.m.Repo.f", "found")
+    assert found == (own if place == "nothing" else None)
+
+
 # -- values ----------------------------------------------------------------------------------------------------
 
 FACTORIES = (
