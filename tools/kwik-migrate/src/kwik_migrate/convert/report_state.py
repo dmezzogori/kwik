@@ -324,8 +324,8 @@ class _Rules:
         """
         Yield ``CV022`` for each function that reads a dependency for a session of kwik by hand, at the first call.
 
-        It gives one to ``next``, a ``for`` or the like, calls a method of it, or enters it by ``contextmanager``. Not
-        seen: a generator that is passed on, or kept in an object.
+        It gives one to ``next``, a ``for``, ``yield from`` or the like, calls a method of it, or enters it by
+        ``contextmanager``. Not seen: a generator that is passed on, or kept in an object.
         """
         said = set[str]()
         for site in self._code.calls:
@@ -358,7 +358,7 @@ class _Rules:
             return node is site.node or (isinstance(node, libcst.Name) and node.value in variables)
 
         loops = m.findall(body, m.For(asynchronous=None) | m.CompFor(asynchronous=None))
-        if any(is_it(loop.iter) for loop in loops):
+        if any(is_it(loop.iter) for loop in loops) or any(is_it(one.item) for one in m.findall(body, m.From())):
             return True
         for call in m.findall(body, m.Call()):
             func = call.func

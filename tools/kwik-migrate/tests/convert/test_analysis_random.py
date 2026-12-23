@@ -207,6 +207,9 @@ LAST = (
     f"try:\n        with session_scope(session={{s}}) as s25:\n            t += s25.execute(1) + fail(t){CAUGHT}1",
     f"try:\n        with work() as s26, session_scope(session=s26) as s27:\n            s27.execute(fail(1)){CAUGHT}2",
     f"try:\n        with create_session(engine) as s28:\n            t += fail(2){CAUGHT}s28.execute(2)",
+    "with Lent({s}) as s41:\n        t += s41.execute(1)",
+    "t += lent(Lent({s}))",
+    "t += Stored({s}).run() + Silent({s}).run()",
 )
 LAST_IN_ASYNC = (
     "t += await asyncio.to_thread(add, {s}, 2, 3)",
@@ -426,6 +429,37 @@ class Audit:
 
 def asked(one, other):
     return 1 if isinstance(one, Session) and type(other) is Engine else 2
+
+class Lent:
+    def __init__(self, session: Session):
+        self.session = session
+    def __enter__(self):
+        return self.session
+    def __exit__(self, *_):
+        return None
+
+def lent(one: Lent):
+    with one as s:
+        return s.execute(1)
+
+class Log:
+    def execute(self, n):
+        return n
+
+class Hushed:
+    def store(self):
+        return Log()
+
+class Stored:
+    def __init__(self, session: Session):
+        self.session = session
+    def store(self):
+        return self.session
+    def run(self):
+        return self.store().execute(1)
+
+class Silent(Hushed, Stored):
+    pass
 
 TABLE = [{f}]
 """
@@ -668,7 +702,7 @@ NAMES += (
     "delegated",
 )
 NAMES += ("audit", "measure", "register", "both", "hidden", "raw_session", "get_db", "loose", "chain", "Loose")
-NAMES += ("clocked", "Db", "Old", "add")
+NAMES += ("clocked", "Db", "Old", "add", "Lent", "lent", "Stored", "Silent")
 NAMES += ("copied", "Dual", "Record", "several", "pair", "held", "given", "saving", "counted", "named")
 NAMES += ("nested", "linked", "Unit")
 NAMES += ("Box", "atick", "echo", "schedule", "begun", "handed")

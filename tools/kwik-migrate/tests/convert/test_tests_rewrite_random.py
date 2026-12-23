@@ -62,6 +62,8 @@ class Entering:
     def __exit__(self, *_): ...
 """
 HELPED = "Api, Base0, Entering, as_user, fake, five, make_mock, read, read_as, read_twice, run_task, through"
+MANAGERS = ("as_user", "through", "Entering", "nullcontext")
+"""What makes a context manager that gives the client it gets."""
 TASKS_IN_A_LOOP = ["(lambda: make(3))()", "make.apply(args=[3]).get()", "max(make(n) for n in range(4))"]
 """What runs a task and has an entry where an event loop runs."""
 
@@ -93,6 +95,7 @@ class _Writer:
         name = "made" if "name" in scope else "client"
         own = f"@pytest.fixture{scope}\ndef {name}(kwik_app):\n{makes}" if makes else ""
         give = self.rng.choice(["return", "yield"])
+        manager, entered = self.rng.choice(["Entering", "nullcontext"]), self.rng.choice(["login()", "logged_in"])
         return (
             f"{own}"
             "@pytest.fixture\ndef other(kwik_app):\n    return TestClient(kwik_app.app)\n"
@@ -101,6 +104,10 @@ class _Writer:
             f"@pytest.fixture\ndef fetch(client):\n    def _fetch(path='/'):\n        return client.get(path)\n"
             f"    {give} _fetch\n"
             "@pytest.fixture\ndef index(client):\n    return client.get('/').json()\n"
+            "@pytest.fixture\ndef login(client):\n    @contextmanager\n    def _login():\n        yield client\n"
+            f"    {give} _login\n"
+            f"@pytest.fixture\ndef logged_in(client):\n    {give} {manager}(client)\n"
+            f"@pytest.fixture\ndef user(login, logged_in):\n    with {entered} as c:\n        yield c\n"
         )
 
     def client(self) -> tuple[str, list[str]]:
@@ -108,6 +115,7 @@ class _Writer:
         if self.happens(0.1):  # another one than kwik's is reported
             return self.rng.choice([("other", ["other"]), ("(client or other)", ["client", "other"])])
         found = [("client", ["client"])] * 3 + [("api.client", ["api"]), ("Api(client).client", ["client"])]
+        found += [("user", ["user"])]
         return self.rng.choice(found)
 
     def response(self) -> tuple[str, list[str]]:
@@ -203,8 +211,9 @@ class _Writer:
             return f"assert {run_by} == 3", []
         if self.happens(0.1):
             (c, needs), name = self.client(), f"c{self.number}"
-            manager = self.rng.choice(["as_user", "through", "Entering", "nullcontext"])
-            return f"with {manager}({c}) as {name}:\n    assert {name}.get('/').status_code == 200", needs
+            given = [(f"{self.rng.choice(MANAGERS)}({c})", needs), ("login()", ["login"]), ("logged_in", ["logged_in"])]
+            manager, needs = self.rng.choice(given)
+            return f"with {manager} as {name}:\n    assert {name}.get('/').status_code == 200", needs
         value, needs = self.response()
         forms = [
             f"assert {value}.json() == 'index'",

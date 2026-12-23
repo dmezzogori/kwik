@@ -836,6 +836,9 @@ def test_attribute_types(tmp_path: Path) -> None:
         ("Varied().make(store)", None),
         ("Varied().itself()", None),
         ("Typed().make(store)", "app.m.Store"),
+        # What ``self`` is bound to again may be another object.
+        ("Linked(store).last()", None),
+        ("Linked(store).own()", "app.m.Linked"),
         ("either()", "app.m.Store"),
         ("one_of(store)", None),
         ("nothing()", None),
@@ -861,6 +864,8 @@ def test_what_a_function_without_an_annotation_gives(tmp_path: Path, value: str,
         "class Variant(Varied):\n    def make(self, store): return Other()\n    def itself(self): return Other()\n"
         "class Typed:\n    def make(self, store) -> Store: ...\n"
         "class Untyped(Typed):\n    def make(self, store): return Other()\n"
+        "class Linked:\n    def __init__(self, store: Store):\n        self.other, self.next = store, self\n"
+        "    def last(self):\n        self = self.other\n        return self\n    def own(self): return self\n"
         f"def f(store: Store):\n    found = {value}\n    found\n"
     )
     assert local(project(tmp_path, {"src/app/m.py": source}), "app.m.f", "found") == expected
@@ -908,6 +913,7 @@ REPLACED = {
     "itself": ("def make(self): return self", "found = self.make()"),
     "enter": ("def __enter__(self): return self.store", "with self as found: ..."),
     "manager": ("@contextmanager\n    def make(self): yield self.store", "with self.make() as found: ..."),
+    "another name": ("def _make(self): return self.store\n    make = _make", "found = self.make()"),
 }
 """A method of ``Repo`` without an annotation, and what uses it there, which knows no subclass."""
 IN_ITS_PLACE = {

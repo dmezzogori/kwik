@@ -71,6 +71,8 @@ def check(tmp_path: Path, source: str, tests: str = "", *, tool: str = TOOL, **f
         "for session in _get_session(given): session.info  # CV022",
         "[session.info for session in _get_session(given)]  # CV022",
         "list(_commit_session(given))  # CV022",
+        "yield from _get_session(given)  # CV022",
+        "generator = _get_session(given)  # CV022\nyield from generator",
         "generator = _get_session(given)  # CV022\nsession = next(generator)\nsession.info",
         "generator: object = _get_session(given)  # CV022\nfor session in generator: ...",
         "generator = _commit_session(given)  # CV022\ngenerator.throw(given)",
@@ -92,7 +94,7 @@ def test_generator_of_kwik_that_is_read_by_hand(tmp_path: Path, body: str) -> No
         "from contextlib import asynccontextmanager, contextmanager\n"
         "from kwik.dependencies import session as session_module\n"
         "from kwik.dependencies.session import _commit_session, _get_session\n"
-        f"async def f(given):\n{indent(body, '    ')}\n"
+        f"{'' if 'yield' in body else 'async '}def f(given):\n{indent(body, '    ')}\n"
     )
     for entry in check(tmp_path, source):
         reason = findings.MANAGED if "contextmanager(" in body else findings.ITERATED

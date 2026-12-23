@@ -21,6 +21,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import (
+    ENTER,
     ENTER_ASYNC,
     FIRST_ITEM,
     argument,
@@ -1314,15 +1315,18 @@ class Origins:
     def _given_by_object(
         self, context: libcst.BaseExpression, scope: Scope, given: Given, *, is_async: bool
     ) -> Value | None:
-        """Return what an object of the project gives that only ``async with`` enters, None for any other."""
+        """Return what ``with`` gives for an object of the project whose class has a method for it, None for others."""
         if (manager := self._symbols.async_manager(context, scope)) is not None:
             return self._value(*manager[:2], given)
-        cls = self._symbols.type_of(context, scope) or ""
-        if cls not in self._symbols.classes or not (is_async or self._symbols.async_entry(cls) is not None):
+        cls = self._symbols.type_of(context, scope)
+        if cls is None or cls not in self._symbols.classes:
+            return None
+        method = ENTER_ASYNC if is_async or self._symbols.async_entry(cls) is not None else ENTER
+        name = self._symbols.find_method(cls, method)
+        if name not in self._symbols.functions or not name.endswith(f".{method}"):
             return None
         instance = self._value(context, scope, given)
-        found = self._called_on(context, ENTER_ASYNC, scope, instance, lambda raw: _with_self(raw, instance))
-        return unite(found) if found else instance
+        return unite(self._called_on(context, method, scope, instance, lambda raw: _with_self(raw, instance)))
 
     def _entered(self, context: libcst.BaseExpression, scope: Scope, given: Given, *, is_async: bool) -> Value:
         """Return what ``target`` is in ``with context as target``, or in ``async with``."""

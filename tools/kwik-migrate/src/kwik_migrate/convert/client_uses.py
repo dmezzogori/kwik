@@ -8,7 +8,8 @@ client is given to something that is not followed, nothing shows that its reques
 sends them as a user needs settings to sign tokens with.
 
 Not seen is a client that leaves a tuple in another way than by an unpacking or a plain index: ``pair[-1]``,
-``pair[i]``, ``pair[:1]``, ``match pair``, ``iter(pair)`` and ``pair + (1,)``.
+``pair[i]``, ``pair[:1]``, ``match pair``, ``iter(pair)`` and ``pair + (1,)``. Nor is one that a fixture gives by a
+lambda, as with ``return lambda name: as_user(client, name)`` and ``with login("ann") as api``.
 """
 
 from __future__ import annotations

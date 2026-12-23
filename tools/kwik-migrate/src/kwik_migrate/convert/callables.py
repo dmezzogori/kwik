@@ -242,19 +242,25 @@ class CallableReader:
         frames: tuple[_Frame, ...],
         seen: set[object],
     ) -> list[Thing]:
-        """Return what ``with context as target`` gives, by the ``method`` that it calls."""
+        """
+        Return what ``with context as target`` gives, by the ``method`` that it calls.
+
+        As anywhere here, what was read before gives nothing more: the same name may be bound twice to the same thing.
+        """
         behind: list[tuple[libcst.BaseExpression | None, Scope]] = []
         match context:
             case libcst.Call() if len(frames) < MAX_FRAMES:
                 return self._entered_call(context, method, scope, frames, seen)
             case libcst.IfExp(body=left, orelse=right):
                 behind = [(left, scope), (right, scope)]
-            case libcst.Name(value=name) if (key := (name, scope, method)) not in seen:
+            case libcst.Name(value=name):
+                if (key := (name, scope, method, frames)) in seen:
+                    return []
                 seen.add(key)
                 _, bindings = self._symbols.possible_bindings(name, scope)
                 behind = [(one.value, one.scope) if isinstance(one, Assigned) else (None, scope) for one in bindings]
         found = [thing for value, at in behind for thing in self._entered(value, method, at, frames, seen)]
-        return found or [UNKNOWN]
+        return found if behind else [UNKNOWN]
 
     def _entered_call(
         self, call: libcst.Call, method: str, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]
@@ -263,7 +269,9 @@ class CallableReader:
         func, found = without_subscript(call.func), list[Thing]()
         if self._symbols.resolve(func, scope) in names.GIVE_THEIR_ARGUMENT and call.args:
             return self._read(call.args[0].value, scope, frames, seen)
-        for callee in self._read(func, scope, frames, seen):
+        # What makes the manager is read apart: another call of the same may be given something else.
+        callees = [*self._callees(func, scope, frames, {*seen})]
+        for callee in callees:
             is_class = callee.kind == "class"
             name = self._symbols.find_method(callee.name, method) if is_class else callee.name
             definitions = self._symbols.definitions_of(name or "", rebound=True)
@@ -273,12 +281,20 @@ class CallableReader:
                 return [UNKNOWN]
             for raw in definitions:
                 inside = frames if is_class else (_Frame(raw, Passing(scope, call), frames), *frames)
-                for value in raw.yielded if raw.is_generator else raw.returned:
+                values = raw.yielded if raw.is_generator else raw.returned
+                found += [] if values else [UNKNOWN]
+                for value in values:
                     if is_class or raw.is_generator:
                         found += self._read(value, raw.scope, inside, seen)
                     else:
                         found += self._entered(value, method, raw.scope, inside, seen)
-        return found or [UNKNOWN]
+        return found if callees else [UNKNOWN]
+
+    def _callees(
+        self, func: libcst.BaseExpression, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]
+    ) -> Iterable[Thing]:
+        """Return what the call that makes a context manager may call."""
+        return self._read(func, scope, frames, seen)
 
     # -- parameters --------------------------------------------------------------------------------------------
 

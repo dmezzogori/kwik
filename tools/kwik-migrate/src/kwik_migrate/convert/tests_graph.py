@@ -490,6 +490,39 @@ class _Reader(CallableReader):
             return [thing for one in given for thing in self._called(one, passing, frames, seen)] or [UNKNOWN]
         return super()._called(callee, passing, frames, seen)
 
+    def _callees(
+        self, func: libcst.BaseExpression, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]
+    ) -> Iterator[Thing]:
+        """Yield what a call may call: what a fixture of the project gives, where that stands for itself."""
+        for thing in super()._callees(func, scope, frames, seen):
+            fixture = self.found[thing.name] if thing.kind == "fixture" else None
+            yield from [thing] if fixture is None or fixture.function is None else self._passed_on_by(fixture.function)
+
+    def _entered(
+        self,
+        context: libcst.BaseExpression | None,
+        method: str,
+        scope: Scope,
+        frames: tuple[_Frame, ...],
+        seen: set[object],
+    ) -> list[Thing]:
+        """Return what ``with`` gives: by the values of a fixture where the name of one is entered."""
+        requested = self._requested(context, scope) if isinstance(context, libcst.Name) else None
+        if requested is None:
+            return super()._entered(context, method, scope, frames, seen)
+        if (key := (*requested, method)) in seen:
+            return []
+        seen.add(key)
+        self.is_through, found = True, list[Thing]()
+        function, position = requested
+        for fixture in self.filling(function, function.parameters[position][1].name.value):
+            if fixture is None or fixture.function is None:
+                return [UNKNOWN]
+            raw = fixture.function
+            for value in raw.yielded if raw.is_generator else raw.returned:
+                found += self._entered(value, method, raw.scope, (), seen)
+        return found
+
     def _given_by(self, fixture: RawFunction, seen: set[object]) -> Iterator[Thing]:
         for value in fixture.yielded if fixture.is_generator else fixture.returned:
             yield from self._read(value, fixture.scope, (), seen)

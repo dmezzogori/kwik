@@ -1589,6 +1589,10 @@ AT_A_MANAGER = {
         ("async with KwikClient(app) as api: api.get('/')", True),
         ("api: KwikClient = unknown(); api.get('/')", True),
         ("given = as_user(client, 'x')\n    with given as api: api.get('/')", True),
+        # The same name for the same client.
+        ("with as_user(client, 'x') as api: pass\n    with as_user(client, 'y') as api: api.get('/')", True),
+        ("with LoggedIn(client) as api: pass\n    with nullcontext(client) as api: api.get('/')", True),
+        ("given = as_user(client, 'x')\n    with given as api: pass\n    with given as api: api.get('/')", True),
         ("with (as_user(client, 'x') if unknown else nullcontext(client)) as api: api.get('/')", True),
         ("with (as_user(client, 'x') if unknown else by_hand()) as api: api.get('/')", False),
         ("with by_hand() as api: api.get('/')", False),
@@ -1696,6 +1700,113 @@ def test_the_lifespan_of_a_client_that_is_made_by_hand(tmp_path: Path, source: s
     """The advice names it where a ``with`` enters the client, also when a helper makes it for that."""
     [entry] = [one for one in converted(tmp_path, test_a=f"{SMALL}{source}").entries if one.code == "CV061"]
     assert ("LifespanTask(app)" in (entry.fix or "")) == has_lifespan
+
+
+GIVE_A_MANAGER = """
+@pytest.fixture
+def login(client):
+    @contextmanager
+    def _login(name):
+        client.headers["Authorization"] = name
+        yield client
+    return _login
+@pytest.fixture
+def login_later(client):
+    @asynccontextmanager
+    async def _login(name): yield client
+    yield _login
+@pytest.fixture
+def through_it(login): return login
+@pytest.fixture
+def calling(client):
+    def _login(name): return as_user(client, name)
+    return _login
+@pytest.fixture
+def class_of(client):
+    class Entering:
+        def __enter__(self): return client
+        def __exit__(self, *_): ...
+    return Entering
+@pytest.fixture
+def logged_in(client):
+    given = as_user(client, "x")
+    return given
+@pytest.fixture
+def entering(client): return LoggedIn(client)
+@pytest.fixture
+def api_of(login):
+    with login("x") as api: yield api
+@pytest.fixture
+def api_in(logged_in):
+    with logged_in as api: yield api
+@pytest.fixture
+def own():
+    @contextmanager
+    def _own():
+        with TestClient(app) as made: yield made
+    return _own
+@pytest.fixture
+def itself(itself): return itself
+@pytest.fixture
+def giving(): return as_user
+def of_any(manager): return manager("x")
+def entered_in(given):
+    made = as_user(given, "x")
+    with made as c: return c
+def fetch(manager):
+    with manager("x") as api: return api.get("/")
+"""
+
+
+ALSO_AT = {
+    "with of_any(login) as api: pass\n    with of_any(own) as api: api.get('/')": {"CV061"},
+    "with giving(client, 'x') as api: pass\n    with giving(request, 'x') as api: api.get('/')": {"CV011", "CV061"},
+    "api = entered_in(client)\n    api = entered_in(request)\n    api.get('/')": {"CV061"},
+}
+"""What stands there when something else than the client of kwik may have the name as well."""
+
+
+@pytest.mark.parametrize(
+    ("line", "is_awaited"),
+    [
+        ("with login('x') as api: api.get('/')", True),
+        ("async with login_later('x') as api: api.get('/')", True),
+        ("with through_it('x') as api: api.get('/')", True),
+        ("with calling('x') as api: api.get('/')", True),
+        ("with class_of() as api: api.get('/')", True),
+        ("with request.getfixturevalue('login')('x') as api: api.get('/')", True),
+        ("given = login('x')\n    with given as api: api.get('/')", True),
+        ("with login('x') as one, as_user(one, 'y') as api: api.get('/')", True),
+        ("with logged_in as api: api.get('/')", True),
+        ("with entering as api: api.get('/')", True),
+        ("with login('x') as api: pass\n    with login('y') as api: api.get('/')", True),
+        ("with entering as api: pass\n    with entering as api: api.get('/')", True),
+        ("with of_any(login) as api: pass\n    with of_any(calling) as api: api.get('/')", True),
+        ("api_of.get('/')", True),
+        ("api_in.get('/')", True),
+        ("with of_any(login) as api: pass\n    with of_any(own) as api: api.get('/')", False),
+        ("with giving(client, 'x') as api: pass\n    with giving(request, 'x') as api: api.get('/')", False),
+        ("api = entered_in(client)\n    api = entered_in(client)\n    api.get('/')", True),
+        ("api = entered_in(client)\n    api = entered_in(request)\n    api.get('/')", False),
+        ("fetch(login)", True),
+        ("with own() as api: api.get('/')", False),
+        ("with itself as api: api.get('/')", False),
+    ],
+)
+def test_a_client_that_the_context_manager_of_a_fixture_gives(
+    tmp_path: Path,
+    line: str,
+    is_awaited: bool,  # noqa: FBT001
+) -> None:
+    """It is the client that the manager gives, whether the fixture is the manager or gives what makes it."""
+    own = "login, login_later, through_it, calling, class_of, logged_in, entering, api_of, api_in, own, itself, giving"
+    header = f"{MANAGERS}{GIVE_A_MANAGER.lstrip()}".lstrip()
+    source = f"{header}async def test_a(client, request, {own}):\n    {line}\n"
+    found = converted(tmp_path, test_a=source)
+    asked = line.rpartition("\n")[2].rpartition(": ")[2].strip()
+    assert (f"await {asked}" in found.files["tests/test_a.py"]) == is_awaited
+    at = entries_at(found, "test_a", source)
+    assert {code for one in line.split("\n") for code in [at.get(one.strip())] if code} == ALSO_AT.get(line, set())
 
 
 @pytest.mark.parametrize(

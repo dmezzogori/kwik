@@ -749,6 +749,51 @@ def test_a_session_that_a_subclass_replaces(tmp_path: Path, place: str) -> None:
     assert ("self.store().flush()" in awaited(a), set(codes(a)) & {"CV021", "CV022"}) == (False, {"CV022"})
 
 
+GIVING = (
+    "class Fake:\n    def scalar(self, x): return x\nclass Unit:\n"
+    "    def __init__(self, session: Session): self.session = session\n    def __enter__(self){}: return self.session\n"
+    "    def __exit__(self, *_): ...\n    def own(self):\n        with self as s: s.scalar(1)\n"
+    "def given(unit: Unit):\n    with unit as s: s.scalar(1)\n"
+    "def inline(session: Session):\n    with Unit(session) as s: s.scalar(1)\n"
+    "def kept(session: Session):\n    unit = Unit(session)\n    with unit as s: s.scalar(1)\n"
+)
+GIVEN = f"{ROUTE}given(Unit(session)), inline(session), kept(session), Unit(session).own()\n"
+
+
+@pytest.mark.parametrize("annotation", ["", " -> Session"])
+def test_a_session_that_an_object_gives_where_it_is_entered(tmp_path: Path, annotation: str) -> None:
+    """The first conversion knows it, as the second does by the class that the first one writes."""
+    a = source_analysis(tmp_path, f"{GIVING.format(annotation)}{GIVEN}")
+    assert names(a) == {"route", "given", "inline", "kept", "Unit.own"}
+    assert awaited(a).count("s.scalar(1)") == len(names(a)) - 1
+    assert codes(a) == []
+
+
+def test_an_object_whose_method_has_another_name_as_well(tmp_path: Path) -> None:
+    """What ``with`` gives is not known then, in the second conversion as in the first."""
+    source = (
+        GIVING.format("")
+        .replace("def __enter__(self)", "def open(self)")
+        .replace("    def __exit__", "    __enter__ = open\n    def __exit__")
+    )
+    a = source_analysis(tmp_path, f"{source}{ROUTE}session.flush()\n    given(Unit(session))\n")
+    assert "s.scalar(1)" not in awaited(a)
+
+
+@pytest.mark.parametrize(
+    ("more", "code"),
+    [
+        ("class Quiet(Unit):\n    def __enter__(self): return Fake()\n", "CV022"),
+        ("def main(): given(Unit(Session(eng)))\n", "CV020"),
+        ("class Opened(Unit):\n    def open(self): return Fake()\n    __enter__ = open\n", "CV022"),
+    ],
+)
+def test_an_object_that_may_give_something_else_where_it_is_entered(tmp_path: Path, more: str, code: str) -> None:
+    """Nothing is awaited then, and there is an entry."""
+    a = source_analysis(tmp_path, f"{GIVING.format('')}{more}{ROUTE}session.flush()\n    given(Unit(session))\n")
+    assert ("s.scalar(1)" in awaited(a), code in codes(a)) == (False, True)
+
+
 @pytest.mark.parametrize(
     "init",
     [

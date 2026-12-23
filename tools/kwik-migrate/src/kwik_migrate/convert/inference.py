@@ -1552,7 +1552,8 @@ class Inference:
         if not name or name not in self._raw_functions or self._variable(name) is not None:
             return NOTHING if name == NOTHING else None
         markers = frozenset() if manager is None else frozenset({manager})
-        found = self._declared_result(name, markers, is_async=is_async or manager == ASYNC_MANAGER)
+        called = func.attr.value if isinstance(func, libcst.Attribute) else None
+        found = self._declared_result(name, markers, is_async=is_async or manager == ASYNC_MANAGER, called=called)
         if found not in SELF_TYPES:
             return found
         if not isinstance(func, libcst.Attribute):
@@ -1562,19 +1563,21 @@ class Inference:
         cls = self._denoted(self._path(func.value, scope) or "")
         return cls if cls in self._raw_classes else None
 
-    def _declared_result(self, name: str, markers: frozenset[str], *, is_async: bool = False) -> str | None:
+    def _declared_result(
+        self, name: str, markers: frozenset[str], *, is_async: bool = False, called: str | None = None
+    ) -> str | None:
         """
         Return the class that all the definitions of a function give, which may be ``Self``.
 
         For a method without an annotation what each subclass has in its place counts, also by another base or as a
-        variable: nothing says that it gives the same.
+        variable: nothing says that it gives the same. It may be ``called`` by another name than its own.
         """
 
         def compute() -> str | None:
-            definitions, (cls, _, method) = self.definitions_of(name), name.rpartition(".")
+            definitions, (cls, _, own) = self.definitions_of(name), name.rpartition(".")
             found = [self._annotated_result(raw, markers, is_async=is_async) for raw in definitions]
             if any(raw.node.returns is None and raw.scope.owner is not None for raw in definitions):
-                others = dict.fromkeys(self._method(other, method) for other in self.family(cls) if other != cls)
+                others = dict.fromkeys(self._method(one, called or own) for one in self.family(cls) if one != cls)
                 for one in others:
                     if one in self._raw_functions and one != name:
                         found.append(self._declared_result(one, markers, is_async=is_async))
@@ -1582,7 +1585,7 @@ class Inference:
                         found.append(NOTHING if one == NOTHING else None)
             return join(found)
 
-        return self._solve(("result", name, markers, is_async), compute) if self._level != NAMES else None
+        return self._solve(("result", name, markers, is_async, called), compute) if self._level != NAMES else None
 
     def _annotated_result(self, raw: RawFunction, markers: frozenset[str], *, is_async: bool) -> str | None:
         """
@@ -1602,7 +1605,8 @@ class Inference:
             return None
         if raw.node.returns is None:
             own = raw.scope.self_name if raw.scope.receiver == "instance" else None
-            is_itself = own is not None and all(m.matches(value, m.Name(own)) for value in raw.returned)
+            is_kept = own is not None and len(raw.scope.bindings.get(own, ())) == 1  # and not bound again
+            is_itself = is_kept and all(m.matches(value, m.Name(str(own))) for value in raw.returned)
             return SELF if is_itself and raw.returned else self._given_type(raw)
         annotation = raw.node.returns.annotation
         return self._yielded(annotation, raw, yielded[0]) if yielded else self._annotated(annotation, raw.outer)
@@ -1684,20 +1688,6 @@ class Inference:
             return node, scope, found[0].name
         return None
 
-    def _given_by_object(self, cls: str) -> str | None:
-        """Return the class of what ``async with`` binds for an object of a class of the project."""
-        name = self._method(cls, ENTER_ASYNC)
-        if not name or name not in self._raw_functions:
-            return name or None
-        found = self._declared_result(name, frozenset(), is_async=True)
-        if found is None:
-            returned = [value for raw in self.definitions_of(name) for value in raw.returned]
-            selves = {raw.scope.self_name for raw in self.definitions_of(name)}
-            if returned and all(isinstance(value, libcst.Name) and value.value in selves for value in returned):
-                return cls
-            found = join([self._given_type(raw) for raw in self.definitions_of(name)] or [None])
-        return cls if found in SELF_TYPES else found
-
     def _entered_type(self, context: libcst.BaseExpression, scope: Scope, *, is_async: bool) -> str | None:
         """Return the class of ``target`` in ``with context as target``."""
         if (manager := self.async_manager(context, scope)) is not None:
@@ -1705,15 +1695,14 @@ class Inference:
         found = self._entered_result(context, scope, is_async=is_async) if isinstance(context, libcst.Call) else None
         if found is None:
             found = self._type(context, scope)
-            is_own = found in self._raw_classes and (is_async or self.async_entry(found) is not None)
-            if is_own and (given := self._given_by_object(found)) is not None:
-                return given
             # These give themselves; what an object of another library gives is not known.
             if found and not any(self.is_subclass(found, one) for one in ENTERED_AS_ITSELF):
-                enter = self._method(found, ENTER_ASYNC if is_async else ENTER)
-                if not enter or enter not in self._raw_functions:
+                is_known = found in self._raw_classes and self.async_entry(found) is not None
+                own = ENTER_ASYNC if is_async or is_known else ENTER
+                enter = self._method(found, own)
+                if not enter or enter not in self._raw_functions or not enter.endswith(f".{own}"):
                     return enter if enter == NOTHING else None
-                given = self._declared_result(enter, frozenset(), is_async=is_async)
+                given = self._declared_result(enter, frozenset(), is_async=own == ENTER_ASYNC)
                 return found if given in SELF_TYPES else given
         return names.ASYNC_SESSION if is_async and found == names.SESSION else found
 
