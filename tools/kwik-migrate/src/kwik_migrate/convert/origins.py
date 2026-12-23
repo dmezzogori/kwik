@@ -24,6 +24,7 @@ from kwik_migrate.convert.inference import FIRST_ITEM, is_annotated, is_declarat
 from kwik_migrate.convert.scopes import Assigned, Defined, Derived, Entered, Imported, Received
 from kwik_migrate.convert.solver import Solver
 from kwik_migrate.convert.values import (
+    ANYTHING,
     ASYNC,
     DICT,
     ITEM,
@@ -44,6 +45,7 @@ from kwik_migrate.convert.values import (
     derive,
     hold,
     item_of,
+    merge,
     pack,
     pack_by_key,
     put_back,
@@ -401,11 +403,12 @@ class Origins:
                 | libcst.DictComp(value=item)
             ):
                 return self._comprehension(expression, item, scope, given)
-            case libcst.Subscript(value=holder, slice=[libcst.SubscriptElement(slice=part)]):
+            case libcst.Subscript(value=holder, slice=[libcst.SubscriptElement(slice=part), *others]):
                 value = self._value(holder, scope, given)
                 if value.item is None or isinstance(part, libcst.Slice):
                     return None if value.item is None else replace(value, cls=None, given=None)
-                return item_of(value, _constant(part.value) if isinstance(part, libcst.Index) else None)
+                is_one = isinstance(part, libcst.Index) and not others  # else a tuple is the key
+                return item_of(value, _constant(part.value) if is_one else None)
             case libcst.BinaryOperation(left=left, right=right):
                 containers = [value for value in self._values((left, right), scope, given) if value.item is not None]
                 return unite(containers) if containers else None
@@ -474,8 +477,10 @@ class Origins:
             definition = self._symbols.lookup(name, scope)
             if definition is not None:
                 return self._definition(definition)
-        # What a call passes to an enclosing function is not known here.
-        given = given if binder in {None, scope} else ()
+        if binder not in {None, scope}:
+            if name in (around := dict(given)):  # a handler gets the variables of the function around it
+                return around[name]
+            given = ()  # what a call passes to an enclosing function is not known here
         key = ("name", binder, scope if name in scope.inner_names else None, name, given)
         added = [] if binder is None else binder.added.get(name, [])
         return self._solve(key, lambda: self._bound(bindings, added, given)) if bindings else PLAIN
@@ -492,9 +497,24 @@ class Origins:
         """Return what is known of a variable, function or class of a module or class."""
         if bindings := self._symbols.variable_bindings(name):
             added = self._symbols.added_to(name)
-            # Any code may give another item to one of its keys.
-            return self._solve(("variable", name), lambda: without_keys(self._bound(bindings, added, ())))
+            return self._solve(("variable", name), lambda: self._table(bindings, added))
         return self._function(name)
+
+    def _table(self, bindings: Iterable[Binding], added: Sequence[Derived]) -> Value:
+        """Return what is known of a variable of a module or class, with what any code adds to it as a container."""
+        found = unite(self._binding(binding, ()) for binding in bindings)
+        if found.item is None or not added:
+            return found
+        found = merge([found, *map(self._put_in, added)])
+        is_mixed = found.item is not None and found.item.kind == UNTOLD
+        return replace(found, item=found.item.of_kind(ANYTHING)) if is_mixed else found
+
+    def _put_in(self, added: Derived) -> Value:
+        """Return a container of what some code adds to another one, by key when the key is written out."""
+        value, key = self._value(added.source, added.scope, ()), _constant(added.key)
+        if isinstance(key, str):
+            return pack_by_key([(key, value)])
+        return value if added.path and value.item is not None else contain([self._taken(added, ())])
 
     def _function(self, name: str) -> Value:
         """Return what is known of a function or class that is a value: a function that gives a session makes them."""

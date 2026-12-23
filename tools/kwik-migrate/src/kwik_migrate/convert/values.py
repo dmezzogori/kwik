@@ -25,6 +25,10 @@ MAX_DEPTH = 3
 
 UNTOLD = ""
 """The kind of a value that may be of several."""
+ANYTHING = "*"
+"""The same for an item of a table that code fills with other things too: nothing is said of what is done with it."""
+UNSETTLED = frozenset({UNTOLD, ANYTHING})
+"""The kinds of a value whose sources do not agree."""
 ITEM = "[...]"
 """Stands for any item of a container in the place of a parameter."""
 TUPLE = "builtins.tuple"
@@ -90,9 +94,10 @@ class Value:
 
     ``conditions`` are the calls that must be rewritten for it to be async, and the functions that are given it.
     ``kind`` is the sync class of SQLAlchemy that a session, engine, connection, transaction or session factory is of,
-    also when no annotation says so: None for any other value, and ``UNTOLD`` when its sources do not agree. ``given``
-    is what the constructor of an object of the class ``cls`` received, by parameter, and None for an object whose
-    construction is not known. ``item`` is what is known of any item of a container, and None for any other value.
+    also when no annotation says so: None for any other value, and one that is ``UNSETTLED`` when its sources do not
+    agree. ``given`` is what the constructor of an object of the class ``cls`` received, by parameter, and None for an
+    object whose construction is not known. ``item`` is what is known of any item of a container, and None for any other
+    value.
     """
 
     state: State
@@ -162,7 +167,7 @@ def unite(values: Iterable[Value]) -> Value:
     is_object = all(value.given is None and value.cls == first.cls for value in known)
     cls = first.cls if is_object or given is not None else None
     kinds = {value.kind for value in known}
-    kind = kinds.pop() if len(kinds) == 1 else UNTOLD
+    kind = kinds.pop() if len(kinds) == 1 else ANYTHING if ANYTHING in kinds else UNTOLD
     items = {value.item for value in known if value.item is not None}
     if items and any(value.item is None for value in known):
         items.add(PLAIN)  # what another object gives is not known
@@ -217,6 +222,19 @@ def _with_places(cls: str, items: Iterable[tuple[int | str, Value]]) -> Value:
     kept = [(place, _shallow(value) if value.depth >= MAX_DEPTH else value) for place, value in items]
     given = tuple((f"[{place!r}]", value) for place, value in kept)
     return replace(contain(value for _, value in kept), cls=cls, given=given)
+
+
+def merge(containers: Iterable[Value]) -> Value:
+    """Return a container with the items of several ones: by key, when all of them that are not empty have them so."""
+    containers = list(containers)
+    whole = replace(unite(containers), cls=None, given=None)
+    filled = [one for one in containers if one.item != NONE]
+    if any(one.cls != DICT for one in filled):
+        return whole
+    found: dict[str, list[Value]] = {}
+    for place, value in (item for one in filled for item in one.given or ()):
+        found.setdefault(place, []).append(value)
+    return replace(whole, cls=DICT, given=tuple((place, unite(values)) for place, values in found.items()))
 
 
 def without_keys(value: Value) -> Value:

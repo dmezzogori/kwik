@@ -95,7 +95,7 @@ from kwik_migrate.convert.sync_sessions import BEGIN, SyncSessions
 from kwik_migrate.convert.tasks import is_task
 from kwik_migrate.convert.untyped import UntypedReader, given_to_wrapper
 from kwik_migrate.convert.uses import CallSite, code_of, direct_offload, given_to
-from kwik_migrate.convert.values import State
+from kwik_migrate.convert.values import SYNC, State
 from kwik_migrate.convert.wrappers import calls_of
 
 if TYPE_CHECKING:
@@ -440,6 +440,8 @@ def _in_order(sites: Mapping[CallSite, str]) -> dict[CallSite, str]:
 ASYNC_ALREADY = frozenset(names.ASYNC_CLASSES.values())
 OF_TESTS = frozenset({"external", "sync"})
 """Why a test stays sync, when it can be corrected there."""
+NAMES_OF_GIVEN = ("conn", "session", "db")
+"""How the name of what an event handler is given begins, when it is a session or a connection."""
 Key = tuple[str, object]
 
 
@@ -901,7 +903,8 @@ class _Outcome:
             fix = findings.AWAIT_IN_WRAPPER
         elif fix is None and found == "CV030" and reason == EVENT_HANDLER and use is not None and use.kind != "kwik":
             detail = findings.OF_HANDLER if use.is_of_session else ""
-            fix = self._use_given(code.caller, findings.USE_GIVEN if use.is_of_session else findings.CALL_SYNC)
+            fix = findings.USE_GIVEN if use.is_of_session else findings.CALL_SYNC
+            fix = self._use_given(code.caller, fix, holder=code.caller)
         self._record(Blocked(site, target, code.caller, found, detail or reason, within=within, fix=fix), key)
 
     def _finding(  # noqa: C901, PLR0911, PLR0912
@@ -1039,8 +1042,15 @@ class _Outcome:
     def _reader(self) -> UntypedReader:
         facts = self.facts
         only_sync = facts.pinned.keys() - facts.on_both_sides
+        handlers = [name for name, reason in facts.sync_only.items() if reason == EVENT_HANDLER]
         return UntypedReader(
-            facts.symbols, facts.graph, facts.uses, self.rewritten, only_sync, reported=self.causes.keys()
+            facts.symbols,
+            facts.graph,
+            facts.uses,
+            self.rewritten,
+            only_sync,
+            reported=self.causes.keys(),
+            handlers=handlers,
         )
 
     def _untyped_starts(self) -> tuple[list[Scope], list[tuple[RawFunction, Given]]]:
@@ -1144,31 +1154,53 @@ class _Outcome:
         self._record(blocked, ("", code.caller) if found else key)
 
     def place_handlers(self, annotations: Annotations) -> None:
-        """Record what event handlers do with an async session that is not the one they are given."""
-        facts, functions, handlers = self.facts, self.facts.symbols.functions, self._handlers
-        known = {site for site, _ in self.blocked}
+        """
+        Record what event handlers do with an async session that is not the one they are given.
 
-        def is_async(names_: Iterable[str]) -> bool:
-            return any(self._has_async_session(functions[name]) for name in names_)
+        Of an object that gets a sync session from some code and an async one from other code, at most the listener has
+        a finding: that its handler uses ``self.session``, and loses what it writes to an async one, is not reported.
+        """
+        facts, handlers = self.facts, self._handlers
+        known = {site for site, _ in self.blocked}
 
         for use in facts.uses.uses:
             is_open = use.holder in handlers and use.is_of_session and use.place == "body" and use.site not in known
             func = use.code.node.func if isinstance(use.code.node, libcst.Call) else None
             used = [func.value] if isinstance(func, libcst.Attribute) else []
             # An earlier run made the engine of a module async: nothing says of a use of it that it still becomes so.
-            is_known = any(facts.symbols.type_of(node, use.code.scope) in ASYNC_ALREADY for node in used)
-            if is_open and (is_known or is_async(use.takes) or self._has_own_async(use.holder, used, annotations)):
+            is_async = any(facts.symbols.type_of(node, use.code.scope) in ASYNC_ALREADY for node in used)
+            is_async = is_async or self._is_any_async(use.takes)
+            if is_open and (is_async or self._has_own_async(use.holder, used, annotations)):
                 self._place_in_handler(use.site, use.target, use.holder)
         for edge in facts.graph.edges:
             is_open = edge.caller in handlers and edge.callee in facts.reaching and not edge.within
             given = [arg.value for arg in edge.node.args] if isinstance(edge.node, libcst.Call) else []
-            is_given = is_open and is_async(facts.uses.taken.get(edge.node, ()))
-            if is_given or (is_open and self._has_own_async(edge.caller, given, annotations)):
+            if is_open and (self._gives_around(edge) or self._has_own_async(edge.caller, given, annotations)):
                 self._place_in_handler(CallSite(edge.module, *astuple(edge.span)), edge.callee, edge.caller)
+
+    def _is_any_async(self, functions: Iterable[str]) -> bool:
+        return any(self._has_async_session(self.facts.symbols.functions[name]) for name in functions)
+
+    def _gives_around(self, edge: CallEdge) -> bool:
+        """Tell whether a call of a function that uses a session gives it an async one of the functions around."""
+        is_used = edge.callee in self.facts.reaching and not edge.within
+        return is_used and self._is_any_async(self.facts.uses.taken.get(edge.node, ()))
+
+    def _is_of_event(self, edge: CallEdge) -> bool:
+        """Tell whether a call is of a method of an object that has what an event handler is given: a sync session."""
+        symbols, info = self.facts.symbols, self.facts.symbols.functions[edge.caller]
+        func = edge.node.func if isinstance(edge.node, libcst.Call) else edge.node
+        given = tuple((one.name, SYNC) for one in info.parameters if one.name != info.scope.self_name)
+        return isinstance(func, libcst.Attribute) and symbols.origins.value_for(func.value, info.scope, given).is_sync
 
     @cached_property
     def _handlers(self) -> dict[str, str]:
-        """The event handlers, and the methods of their own objects that they call, each with the handler."""
+        """
+        The event handlers, and the methods that they call, each with the handler.
+
+        Not those that get a session of the functions around the handler, which the finding at the call covers, nor
+        those of an object that is made with the session which the handler is given.
+        """
         facts, functions = self.facts, self.facts.symbols.functions
         found = {name: name for name, reason in facts.sync_only.items() if reason == EVENT_HANDLER}
         calls: dict[str, list[CallEdge]] = {}
@@ -1176,11 +1208,10 @@ class _Outcome:
             calls.setdefault(edge.caller, []).append(edge)
         pending = list(found)
         for name in pending:  # it grows
-            cls = functions[name].class_name
-            order = [] if cls is None else facts.symbols.mro(cls)
             for edge in calls.get(name, ()):
-                is_own = edge.callee not in found and functions[edge.callee].class_name in order
-                if is_own and edge.callee not in self.converted and edge.callee not in facts.asynchronous:
+                is_method = edge.callee not in found and functions[edge.callee].class_name is not None
+                is_sync = is_method and edge.callee not in self.converted and edge.callee not in facts.asynchronous
+                if is_sync and not self._gives_around(edge) and not self._is_of_event(edge):
                     found[edge.callee] = found[name]
                     pending.append(edge.callee)
         return found
@@ -1198,14 +1229,16 @@ class _Outcome:
         return False
 
     def _place_in_handler(self, site: CallSite, target: str, holder: str) -> None:
-        fix = self._use_given(self._handlers[holder])
+        fix = self._use_given(self._handlers[holder], findings.USE_GIVEN, holder=holder)
         self._record(Blocked(site, target, holder, "CV030", findings.OF_HANDLER, fix=fix), ("", holder))
 
-    def _use_given(self, handler: str, fix: str = findings.USE_GIVEN) -> str:
-        """Return what an event handler has to do instead of using an async session, or a coroutine."""
+    def _use_given(self, handler: str, fix: str, *, holder: str) -> str:
+        """Return what the code of ``holder``, run by an event handler, has to do instead of using an async object."""
         info = self.facts.symbols.functions[handler]
-        given = [one.name for one in info.parameters if one.name != info.scope.self_name]
-        return fix.format(given[0] if given else "session")
+        given = [one.name for one in info.parameters if one.name != info.scope.self_name] or ["session"]
+        # Those of ``after_insert`` are ``mapper, connection, target``.
+        name = next((name for name in given if name.startswith(NAMES_OF_GIVEN)), given[0])
+        return fix.format("the handler" if handler == holder else f"the handler `{handler}`", name)
 
     def place_wrappers(self) -> None:
         """Record what the decorators of converted functions do around the coroutine without awaiting it."""

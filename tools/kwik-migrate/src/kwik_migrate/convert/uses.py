@@ -35,7 +35,7 @@ from kwik_migrate.convert.resolve import (
 from kwik_migrate.convert.scopes import LOCALS, Assigned, Entered, Received
 from kwik_migrate.convert.sites import Site, parts_of
 from kwik_migrate.convert.sync_objects import listened, sync_need
-from kwik_migrate.convert.values import UNTOLD, State
+from kwik_migrate.convert.values import ANYTHING, UNSETTLED, State
 from kwik_migrate.convert.values import Handed as GivenByCallers
 from kwik_migrate.convert.values import Site as FactorySite
 
@@ -536,7 +536,8 @@ class _Finder:
             return
         value = self._symbols.origins.value(target, site.scope)
         cls = CONVERTED_OWNERS.get(value.kind or "", "")
-        if is_mixed(value) or (value.state == State.ASYNC and (cls in names.SYNC_MEMBERS or value.kind == UNTOLD)):
+        is_one = cls in names.SYNC_MEMBERS or value.kind in UNSETTLED
+        if is_mixed(value) or (value.state == State.ASYNC and is_one):
             self._add(site, "await", "listener", cls, values=[value], is_mixed=is_mixed(value))
             self.listeners.append(replace(self.uses.pop(), site=self._at(site, target)))
 
@@ -618,7 +619,7 @@ class _Finder:
         if not any(method is not None and method.awaitable for method in methods):
             return
         value = self._symbols.origins.value(func.value, site.scope)
-        if value.state == State.ASYNC and value.kind not in CONVERTED_OWNERS:
+        if value.state == State.ASYNC and value.kind not in {ANYTHING, *CONVERTED_OWNERS}:
             self._add(site, "await", "session", func.attr.value, values=[value], is_untold=True)
 
     def _read_mixed(self, site: Site[libcst.Call]) -> None:

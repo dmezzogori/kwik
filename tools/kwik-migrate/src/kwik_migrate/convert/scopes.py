@@ -90,11 +90,13 @@ class Derived:
     A name bound to a part of ``source``, or to what it gives: an unpacking, a loop, a pattern.
 
     ``path`` leads there from the source, from item to item: each step is the position of the item, or None for any.
+    ``key`` is the one that code gives it in the container which it is added to.
     """
 
     source: libcst.BaseExpression
     scope: Scope
     path: tuple[int | None, ...] = ()
+    key: libcst.BaseExpression | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -345,9 +347,16 @@ class _Collector(libcst.CSTVisitor):
                 self.function.constructor_calls.append(node)
         match node:
             case libcst.Call(
-                func=libcst.Attribute(value=libcst.Name(value=name), attr=libcst.Name(value=method)), args=[*_, last]
+                func=libcst.Attribute(value=libcst.Name(value=name), attr=libcst.Name(value=method)), args=[first, *_]
             ) if method in ADDING:
-                self.scope.added.setdefault(name, []).append(Derived(last.value, self.scope, ADDING[method]))
+                added = self.scope.added.setdefault(name, [])
+                for arg in node.args if method == "update" else node.args[-1:]:
+                    if arg.keyword is not None:
+                        key = libcst.SimpleString(repr(arg.keyword.value))
+                        added.append(Derived(arg.value, self.scope, (), key))
+                    else:
+                        key = first.value if method == "setdefault" else None
+                        added.append(Derived(arg.value, self.scope, ADDING[method], key))
 
     def visit_Return(self, node: libcst.Return) -> None:
         if self.function is not None and node.value is not None:
@@ -381,7 +390,9 @@ class _Collector(libcst.CSTVisitor):
         elif isinstance(target, libcst.Subscript) and isinstance(target.value, libcst.Name):
             source = binding.value if isinstance(binding, Assigned) else None
             if source is not None:
-                self.scope.added.setdefault(target.value.value, []).append(Derived(source, self.scope))
+                place = target.slice[0].slice
+                key = place.value if isinstance(place, libcst.Index) and len(target.slice) == 1 else None
+                self.scope.added.setdefault(target.value.value, []).append(Derived(source, self.scope, (), key))
 
     def _owner_of(self, receiver: libcst.BaseExpression) -> RawClass | None:
         """Return the class whose instance ``receiver`` is, when it is the ``self`` of an enclosing method."""

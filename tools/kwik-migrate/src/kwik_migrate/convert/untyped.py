@@ -20,7 +20,7 @@ from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, method_of, resolve_call
 from kwik_migrate.convert.sync_objects import SyncNeed, listened, sync_need
 from kwik_migrate.convert.uses import CallSite, call_in_thread, handed_to, is_mixed
-from kwik_migrate.convert.values import ASYNC, LITERAL_NONE, PLAIN, UNPROVEN, Handed, State, pack
+from kwik_migrate.convert.values import ANYTHING, ASYNC, LITERAL_NONE, PLAIN, UNPROVEN, Handed, State, pack
 from kwik_migrate.convert.values import Site as FactorySite
 
 if TYPE_CHECKING:
@@ -40,6 +40,8 @@ BY_PLACE = frozenset({"positional_only", "positional"})
 """The kinds of parameters that an unpacked argument fills."""
 MAX_READINGS = 32
 """How many kinds of values a function is read for."""
+MAX_ROUNDS = 5
+"""How many times what functions give each other is followed around a circle of calls."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -64,8 +66,10 @@ def awaitable_name(method: str, kind: str | None, symbols: SymbolIndex, *, is_en
     """
     Return the name of a method that is awaited, or entered with ``async with``, on an object of ``kind``.
 
-    Without a known kind, it may be that of a session, an engine or a connection.
+    Without a known kind, it may be that of a session, an engine or a connection, unless it may be ``ANYTHING``.
     """
+    if kind == ANYTHING:
+        return None
     owner = CONVERTED_OWNERS.get(kind or "")
     for candidate in CONVERTED_OWNERS.values() if owner is None else (owner,):
         known = method_of(candidate, method, symbols.manifest)
@@ -130,6 +134,7 @@ class UntypedReader:
         pinned: AbstractSet[str],
         *,
         reported: AbstractSet[CallSite] = frozenset(),
+        handlers: Iterable[str] = (),
     ) -> None:
         """
         Follow the calls of ``graph``.
@@ -137,6 +142,7 @@ class UntypedReader:
         An object is async when the factories it comes from are ``rewritten``, unless a closure of a ``pinned``
         function takes it from there. The call of a session factory is none that is rewritten: what it gives is async
         when the session factory is. The calls that are ``reported`` have a finding, which covers what is done with it.
+        SQLAlchemy calls the event ``handlers``: one that is defined in a function sees the variables of it.
         """
         self._symbols = symbols
         self._rewritten = rewritten
@@ -171,6 +177,7 @@ class UntypedReader:
         self._settled = graph.code.awaited
         self._code = graph.code
         self._needs: dict[libcst.Call, SyncNeed | None] = {}
+        self._handlers = tuple(handlers)
         self._factories = {factory.code.node: site for site, factory in uses.factories.items() if site not in rewritten}
         self.stale: set[CallSite] = set()
         """The factories that are not rewritten and make something of an async object, among those in what is read."""
@@ -183,7 +190,7 @@ class UntypedReader:
         """
         found: dict[tuple[CallSite, str, bool], UntypedUse] = {}
         read: dict[RawFunction, set[Given]] = {}
-        pending = [*given, *(passed for scope in starts for _, *passed in self._passed(scope, ()))]
+        pending = [*given, *(reached for scope in starts for reached in self._reached_from(scope, ()))]
         while pending:
             function, values = pending.pop()
             readings = read.setdefault(function, set())
@@ -192,8 +199,25 @@ class UntypedReader:
             readings.add(values)
             for use in self._uses_in(function.scope, values):
                 found.setdefault((use.site, use.target, not use.is_mixed), use)
-            pending += [passed for _, *passed in self._passed(function.scope, values)]
+            pending += self._reached_from(function.scope, values)
         return [found[key] for key in sorted(found)]
+
+    @cached_property
+    def _handlers_in(self) -> dict[Scope, list[RawFunction]]:
+        """The event handlers that are defined in a function, by the scope of that."""
+        found: dict[Scope, list[RawFunction]] = {}
+        for function in (one for name in self._handlers for one in self._symbols.definitions_of(name, rebound=True)):
+            if function.enclosing.kind == "function":
+                found.setdefault(function.enclosing, []).append(function)
+        return found
+
+    def _reached_from(self, scope: Scope, given: Given) -> Iterator[tuple[RawFunction, Given]]:
+        """Yield the functions that code gives async objects to, and the event handlers that see its variables."""
+        yield from ((function, values) for _, function, values in self._passed(scope, given))
+        for handler in self._handlers_in.get(scope, ()):
+            seen = [name for name in scope.bindings if name not in handler.scope.bindings]
+            values = ((name, self._value(libcst.Name(name), scope, given)) for name in seen)
+            yield handler, tuple((name, value) for name, value in values if value != PLAIN)
 
     def _passed(
         self, scope: Scope, given: Given, *, only: AbstractSet[libcst.CSTNode] | None = None
@@ -358,13 +382,17 @@ class UntypedReader:
         """
         Return what the calls in sight give a function, each kind of values once.
 
-        Of functions that call each other in a circle, what one gives on is followed around it once: there may be no
-        end of the values that they make of it.
+        Of functions that call each other in a circle, what one gives on is followed around it until nothing changes,
+        or ``MAX_ROUNDS`` times, or till there are many kinds of values: there may be no end of what they make of it.
         """
         leading = [*self._leading_to(function, set())]
         found: dict[RawFunction, Collection[Given]] = dict.fromkeys(leading, ())
-        for one in leading * 2:
-            found[one] = dict.fromkeys(self._given_by_calls(one, found, starts, roots))
+        for _ in range(MAX_ROUNDS):
+            before = dict(found)
+            for one in leading:
+                found[one] = dict.fromkeys(self._given_by_calls(one, found, starts, roots))
+            if found == before or sum(map(len, found.values())) > MAX_READINGS * len(leading):
+                break
         return found[function]
 
     def _leading_to(self, function: RawFunction, seen: set[RawFunction]) -> Iterator[RawFunction]:

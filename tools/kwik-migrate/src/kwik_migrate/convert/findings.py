@@ -13,6 +13,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.roots import LAMBDA
+from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.symbols import ClassInfo
 from kwik_migrate.convert.uses import CallSite, code_of
 
@@ -118,8 +119,8 @@ ON_CLASS = (
     "on the `sync_session` of each session"
 )
 OF_HANDLER = "it runs in an event handler, which cannot await, and the session is the async one around it"
-CALL_SYNC = "call a sync version of it, and give that what the handler is given, `{}`"
-USE_GIVEN = "use what the handler is given, `{}`: it is, or has, the sync session or connection of the event"
+CALL_SYNC = "call a sync version of it, and give that what {} is given, `{}`"
+USE_GIVEN = "use what {} is given, `{}`: it is, or has, the sync session or connection of the event"
 
 KINDS = {
     "external": "which a library calls",
@@ -161,7 +162,7 @@ UNFIT = "give it another name, or make it a coroutine"
 SPLIT_FACTORY = "make a sync one of its own for the code that stays sync"
 BRIDGE = "run the coroutine through `kwik.bridge`, or keep a sync version of what it needs"
 KEPT_IN_ATTRIBUTE = "`{}` makes a sync object for `{}`, and what code takes out of that is not followed"
-GIVEN_AWAY = "`{}` is given to other code here: only its calls change, so it goes on making sync objects"
+GIVEN_AWAY = "`{}` is a value here, and not called: only its calls change, so it goes on making sync objects"
 IN_ITS_PLACE = "{} `{}` in its place where async code uses what it makes, and await what is done with that"
 HIDING = "`from {} import *` may give another value to {}: what they are below it is not known, and not converted"
 NAME_THEM = "import by name what is used of `{}`, or put each star import that gives its names above the other imports"
@@ -366,9 +367,9 @@ class Findings:
 
     def factories_as_values(self, stays: Callable[[Site[libcst.BaseExpression]], bool]) -> dict[CallSite, Entry]:
         """
-        Return the places where a factory of kwik is an argument or a default, each with its entry.
+        Return the places where a factory of kwik is a value, each with its entry, but for code that ``stays`` sync.
 
-        In code that ``stays`` sync, it may be one.
+        A variable of a module or function that has no other value is followed: its calls are rewritten.
         """
         symbols, code = self._facts.symbols, self._facts.graph.code
         # A default counts for the function, or the class with the field, that has it.
@@ -381,7 +382,9 @@ class Findings:
         found = {}
         for site, _, call in code.named:
             name = symbols.resolve(site.node, site.scope) or ""
-            if name not in names.ASYNC_FACTORIES or (call is None and site.node not in owners):
+            if name not in names.ASYNC_FACTORIES:
+                continue
+            if site.scope.kind != "class" and self._is_of_followed_variable(site, name):
                 continue
             callee = "" if call is None else symbols.resolve(call.func, site.scope) or ""
             is_followed = callee == names.PARTIAL and call is not None and argument(call, 0) is site.node
@@ -392,6 +395,17 @@ class Findings:
                 fix = in_its_place("give", name)
                 found[place] = self._entry("CV011", site.module, place.line, GIVEN_AWAY.format(name), fix)
         return found
+
+    def _is_of_followed_variable(self, site: Site[libcst.BaseExpression], name: str) -> bool:
+        """Tell whether an expression is the whole value of a variable that stands for ``name`` wherever it is read."""
+        found = [
+            variable
+            for scope in (site.scope, *site.scope.redirects.values())
+            for variable, bindings in scope.bindings.items()
+            if any(isinstance(binding, Assigned) and binding.value is site.node for binding in bindings)
+        ]
+        resolved = [self._facts.symbols.resolve(libcst.Name(variable), site.scope) for variable in found]
+        return bool(resolved) and all(one == name for one in resolved)
 
     def unfollowed(self) -> Iterator[Entry]:
         """

@@ -26,7 +26,7 @@ from kwik_migrate.convert.scopes import Assigned
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.type_names import all_type_names
 from kwik_migrate.convert.uses import CallSite, handed_to
-from kwik_migrate.convert.values import PLAIN, UNTOLD, Handed, State, item_of
+from kwik_migrate.convert.values import PLAIN, UNSETTLED, Handed, State, item_of
 
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
@@ -195,7 +195,8 @@ class Annotations:
         origins, symbols = self._facts.symbols.origins, self._facts.symbols
         is_open = holder in self._shared or holder in self._running & self._reported or holder in self._given_outside
         value = origins.value(subject, scope) if is_open else self._variable(subject, scope, holder)
-        is_other = value is None or value.kind not in {None, UNTOLD, cls} or value.state in {State.NONE, State.SYNC}
+        kinds = {None, cls, *UNSETTLED}
+        is_other = value is None or value.kind not in kinds or value.state in {State.NONE, State.SYNC}
         if is_other or (value.kind is None and symbols.type_of(subject, scope) not in names.ANY_OBJECT):
             return False
         is_known = value.state == State.ASYNC and value.kind == cls

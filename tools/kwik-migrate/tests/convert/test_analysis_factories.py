@@ -485,6 +485,14 @@ IN_ENGINES = f"{ROUTE}with create_session(engine_for('a')) as s:\n        return
             "ENGINES = []\ndef engine_for(kind):\n    ENGINES.append(create_engine(2))\n    return ENGINES[0]\n"
             f"{IN_ENGINES}"
         ),
+        f"ENGINES = {{}}\n{ENGINE_FOR.replace('[kind]', '[kind, 1]')}    return ENGINES[kind, 1]\n{IN_ENGINES}",
+        (
+            "ENGINES = []\ndef made_all():\n    yield create_engine(2)\nENGINES.extend(made_all())\n"
+            f"def engine_for(kind):\n    return ENGINES[0]\n{IN_ENGINES}"
+        ),
+        # what else is in the table does not matter
+        f"ENGINES = {{}}\n{ENGINE_FOR}    return ENGINES[kind]\nENGINES['n'] = made()\n{IN_ENGINES}",
+        f"ENGINES = {{}}\n{ENGINE_FOR}    return ENGINES[kind]\nENGINES['b'] = engine_for('b')\n{IN_ENGINES}",
     ],
 )
 def test_the_engines_that_a_module_keeps(tmp_path: Path, source: str) -> None:
@@ -531,6 +539,106 @@ def test_a_table_with_a_sync_engine(tmp_path: Path, added: str, *, is_converted:
     source = f"ENGINES = {{}}\n{ENGINE_FOR}    return ENGINES[kind]\ndef other():\n    {added}\n{IN_ENGINES}"
     a = source_analysis(tmp_path, f"{IMPORTS}{source}")
     assert ("route" in names(a), blocked(a)) == (is_converted, [])
+
+
+FILLED = "TABLE['engine'] = create_engine(2)\nTABLE['cache'] = made()\nTABLE['n'] = None\n"
+WITH_ENGINE = "\n    with create_session(TABLE['engine']) as s:\n        s.commit()\n"
+
+
+@pytest.mark.parametrize(
+    ("filled", "use"),
+    [
+        (f"TABLE = {{}}\n{FILLED}", "TABLE['cache'].scalar(1)"),
+        (f"TABLE = {{}}\n{FILLED}", "TABLE.get('cache').close()"),
+        (f"TABLE = {{'n': 1}}\n{FILLED}", "TABLE['cache'].close()"),
+        ("TABLE = {'engine': create_engine(2), 'cache': made()}\n", "TABLE['cache'].close()"),
+        ("TABLE = {}\nTABLE.update({'engine': create_engine(2), 'cache': made()})\n", "TABLE['cache'].close()"),
+        ("TABLE = {}\nTABLE.update(engine=create_engine(2), cache=made())\n", "TABLE['cache'].close()"),
+        (
+            "TABLE = {}\nTABLE['cache'] = made()\nTABLE.setdefault('engine', create_engine(2))\n",
+            "TABLE['cache'].close()",
+        ),
+        # Of these, it is not known which item a key has.
+        (f"TABLE = {{}}\n{FILLED}", "TABLE[ctx.key].scalar(1)"),
+        (f"TABLE = {{}}\n{FILLED}", "(TABLE[ctx.key] or made()).close()"),
+        (f"TABLE = {{}}\n{FILLED}", "for one in TABLE.values():\n        one.close()"),
+        (f"TABLE = {{}}\ndef put(key):\n    TABLE[key] = made()\n{FILLED}", "TABLE['cache'].scalar(1)"),
+        (f"TABLE = {{}}\n{FILLED}TABLE.update(made())\n", "TABLE['cache'].scalar(1)"),
+        (f"TABLE = {{}}\n{FILLED}def take(one):\n    one.scalar(1)\n", "take(TABLE[ctx.key])"),
+    ],
+)
+def test_a_table_that_holds_other_things_too(tmp_path: Path, filled: str, use: str) -> None:
+    """Its engine becomes async, and nothing is said of an object that may be no session."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{filled}{ROUTE}{use}{WITH_ENGINE}")
+    changed = converted(a)
+    assert "async with create_async_session(TABLE['engine']) as s:\n        await s.commit()" in changed
+    assert "create_async_engine(2)" in changed
+    assert use in changed
+    assert codes(a) == []
+
+
+@pytest.mark.parametrize(
+    ("use", "asked", "found"),
+    [
+        ("isinstance(TABLE[ctx.key], Session)", ["sqlalchemy.orm.Session"], []),
+        ("event.listen(TABLE[ctx.key], 'x', made)", [], ["CV030"]),
+    ],
+)
+def test_what_shows_that_an_item_of_a_table_may_be_a_session(
+    tmp_path: Path, use: str, asked: list[str], found: list[str]
+) -> None:
+    """There is a question or a finding, as for any object that may be one."""
+    a = source_analysis(tmp_path, f"{IMPORTS}TABLE = {{}}\n{FILLED}{ROUTE}{use}{WITH_ENGINE}")
+    assert [*a.class_questions.values()] == asked
+    assert [code for _, code in blocked(a)] == found
+
+
+@pytest.mark.parametrize(
+    "filled",
+    [
+        "STATE['new'] = create_session_factory(engine)",
+        "STATE.setdefault('new', create_session_factory(engine))",
+        "STATE.update({'new': create_session_factory(engine), 'm': 2})",
+        "STATE.update(new=create_session_factory(engine), m=2)",
+        "STATE.update({'m': 2}, new=create_session_factory(engine))",
+    ],
+)
+def test_a_session_factory_beside_other_things(tmp_path: Path, filled: str) -> None:
+    """The sessions that it makes are entered and awaited, as those of one in a variable."""
+    source = f"STATE = {{}}\nasync def start():\n    {filled}\n    STATE['n'] = 1\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}{ROUTE}with STATE['new']() as s:\n        s.commit()\n")
+    changed = converted(a)
+    assert "async with STATE['new']() as s:\n        await s.commit()" in changed
+    assert filled.replace("create_session_factory", "create_async_session_factory") in changed
+    assert codes(a) == []
+
+
+def test_a_table_of_tables(tmp_path: Path) -> None:
+    """The keys of the inner ones are known, whatever that of the outer one is."""
+    source = "STATE = {}\nasync def start(key):\n    STATE[key] = {'new': create_session_factory(engine), 'n': 1}\n"
+    use = "with STATE[ctx.key]['new']() as s:\n        s.commit()\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}{ROUTE}{use}")
+    assert f"async {use.replace('s.commit', 'await s.commit')}" in converted(a)
+    assert codes(a) == []
+
+
+@pytest.mark.parametrize("table", ["{'engine': engine, 'cache': made()}", "(engine, made())"])
+def test_a_table_that_no_code_fills(tmp_path: Path, table: str) -> None:
+    """All that it holds is in sight, so an item that may be a session has its finding."""
+    route = f"{ROUTE}TABLE[ctx.key].scalar(1)\n    create_session(engine).flush()\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}TABLE = {table}\n{route}")
+    assert codes(a) == ["CV022"]
+
+
+def test_a_table_with_engines_of_both_kinds(tmp_path: Path) -> None:
+    """Each key has its own."""
+    source = "TABLE = {}\nTABLE['engine'] = create_engine(2)\nTABLE['old'] = eng\n"
+    script = "def script():\n    with create_session(TABLE['old']) as s:\n        s.commit()\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}{script}{ROUTE}session.flush(){WITH_ENGINE}")
+    changed = converted(a)
+    assert script in changed
+    assert "async with create_async_session(TABLE['engine']) as s:\n        await s.commit()" in changed
+    assert codes(a) == []
 
 
 KEEPS = (
@@ -612,6 +720,10 @@ TAKES = (
     f"class Db:\n    def __init__(self, new: {NEW}):\n        self.new = new\n"
     "    def go(self):\n        with self.new(engine) as s:\n            s.commit()\n"
 )
+OWN_NEW = (
+    "class Db:\n    def __init__(self, new=None):\n        self.new = {}\n"
+    "    def go(self):\n        with self.new(engine) as s:\n            s.commit()\n"
+)
 
 
 @pytest.mark.parametrize(
@@ -625,6 +737,18 @@ TAKES = (
         (f"{TAKES}db = Db(create_session)\n{ROUTE}db.go()\n", "db = "),
         (f"def go(new):\n    new(engine).commit()\n{ROUTE}go(create_session)\n", "    go("),
         (f"{ROUTE}anyio.to_thread.run_sync(create_session, engine)\n", "    anyio."),
+        (f"{OWN_NEW.format('create_session')}{ROUTE}Db().go()\n", "        self.new = "),
+        (f"{OWN_NEW.format('new or create_session')}{ROUTE}Db().go()\n", "        self.new = "),
+        (f"def give():\n    return create_session\n{ROUTE}give()(engine).commit()\n", "    return "),
+        (f"class Db:\n    new = staticmethod(create_session)\n{ROUTE}Db.new(engine).commit()\n", "    new = "),
+        (f"NEW = {{'main': create_session}}\n{ROUTE}NEW['main'](engine).commit()\n", "NEW = "),
+        (f"NEW = {{}}\nNEW['main'] = create_session\n{ROUTE}NEW['main'](engine).commit()\n", "NEW['main'] = "),
+        (f"class Db:\n    new = create_session\n{ROUTE}type(made).new(engine).commit()\n", "    new = "),
+        # variables that are not followed: their calls stay as they are
+        (f"{ROUTE}make = ctx.state or create_session\n    make(engine).commit()\n", "    make = "),
+        (f"{ROUTE}make, n = create_session, 1\n    make(engine).commit()\n", "    make, n = "),
+        (f"{ROUTE}make = made\n    if ctx:\n        make = create_session\n    make(engine)\n", "        make = "),
+        (f"make: {NEW} = create_session\n{ROUTE}make(engine).commit()\n", "make: "),
     ],
 )
 def test_a_factory_that_is_a_value(tmp_path: Path, source: str, line: str) -> None:
@@ -642,6 +766,10 @@ def test_a_factory_that_is_a_value(tmp_path: Path, source: str, line: str) -> No
     [
         f"make = partial(create_session, engine)\n{ROUTE}make().commit()\n    ",
         f"{ROUTE}make = create_session\n    make(engine).commit()\n    ",
+        f"make = create_session\n{ROUTE}make(engine).commit()\n    ",
+        f"make = None\ndef start():\n    global make\n    make = create_session\n{ROUTE}make(engine).commit()\n    ",
+        f"{ROUTE}print(create_session is made, create_session == made)\n    ",
+        f"{OWN_NEW.format('create_session')}class Own(Hook):\n    def fire(self):\n        Db().go()\n{ROUTE}",
         f"{ROUTE}print(callable(create_session), isinstance(create_session, type))\n    ",
         f"{TAKES}class Own(Hook):\n    def fire(self):\n        Db(create_session)\n{ROUTE}",
         f"class Own(Hook):\n    def fire(self, new=create_session):\n        new(eng).commit()\n{ROUTE}",

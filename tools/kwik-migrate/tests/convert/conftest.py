@@ -23,7 +23,7 @@ from kwik_migrate.convert.scopes import Scope
 from kwik_migrate.convert.sites import Site
 from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
 from kwik_migrate.convert.uses import given_to
-from kwik_migrate.convert.values import State, Value
+from kwik_migrate.convert.values import ANYTHING, State, Value
 from kwik_migrate.index import ProjectIndex
 
 from tests.conftest import write
@@ -391,6 +391,8 @@ def _check_origins(a: Analysis, known: set[CallSite], rewritten: set[CallSite]) 
         if site.node in opened and func.attr.value == "connect":
             continue
         value = symbols.origins.value(func.value, site.scope)
+        if value.kind == ANYTHING:  # it may just as well be no session
+            continue
         # Without a known kind, the object may be any of them.
         kinds = [owners[value.kind]] if value.kind in owners else [*owners.values()]
         methods = [method_of(kind, func.attr.value, symbols.manifest) for kind in kinds]

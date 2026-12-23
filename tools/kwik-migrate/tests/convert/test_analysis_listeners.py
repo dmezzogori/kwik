@@ -199,6 +199,15 @@ def test_a_target_in_a_function_that_calls_itself(tmp_path: Path, given: str, *,
     assert (targets(a), blocked(a) == []) == ({"s": "AsyncSession"} if is_certain else {}, is_certain)
 
 
+@pytest.mark.parametrize("last", ["session", "ctx.state"])
+def test_a_target_that_goes_around_a_circle(tmp_path: Path, last: str) -> None:
+    """What comes to it only after several calls of the function by itself counts too."""
+    walk = f"def walk(s, a, b, c):\n    {ON.format('s')}    walk(a, b, c, s)\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{walk}{ROUTE}walk(session, session, session, {last})\n    {GOES}")
+    is_certain = last == "session"
+    assert (targets(a), blocked(a) == []) == ({"s": "AsyncSession"} if is_certain else {}, is_certain)
+
+
 TRACKER = f"class Tracker:\n    def __init__(self, s: Session):\n        {ON.format('s')}"
 
 
@@ -362,8 +371,22 @@ def audit(parameter: str, target: str, handler: str, write: str = "...") -> str:
     )
 
 
+def closure(parameter: str, handler: str, write: str = "self.session.execute(1)") -> str:
+    """Return the same class with a handler that is defined in its constructor."""
+    name = parameter.partition(":")[0]
+    return (
+        f"class Audit:\n    def __init__(self, {parameter}):\n        self.{name} = own = {name}\n"
+        f"        @event.listens_for({'session' if name == 'session' else f'{name}.session'}, 'before_commit')\n"
+        f"        def fire(s):\n            {handler}\n    def write(self):\n        {write}\n"
+    )
+
+
 OWN, OF_CONTEXT = "self.session.execute(1)", "self.ctx.session.execute(1)"
 ADD = "def add(db: Session):\n    db.execute(1)\n"
+LOG = (
+    "class Log:\n    def __init__(self, session: Session):\n        self.session = session\n"
+    f"    def add(self):\n        {OWN}\n"
+)
 
 
 @pytest.mark.parametrize(
@@ -384,6 +407,18 @@ ADD = "def add(db: Session):\n    db.execute(1)\n"
         (audit("ctx: Context", "ctx.session", "self.write()", OF_CONTEXT), "ctx", OF_CONTEXT),
         # another function gets it
         (f"{ADD}{audit('session: Session', 'session', 'add(self.session)')}", "session", "add(self.session)"),
+        # a method of another object uses it
+        (f"{LOG}{audit('log: Log', 'log.session', 'self.log.add()')}", "Log(session)", OWN),
+        (f"{LOG}{audit('log: Log', 'log.session', 'self.write()', 'self.log.add()')}", "Log(session)", OWN),
+        # the handler is defined in the constructor
+        (closure("session", "self.write()"), "session", OWN),
+        (closure("session", "self.session.execute(1)", "pass"), "session", OWN),
+        (closure("session", "session.execute(1)", "pass"), "session", "session.execute(1)"),
+        (closure("session", "own.execute(1)", "pass"), "session", "own.execute(1)"),
+        # with an annotation, the call in it is the place
+        (closure("session: Session", "self.write()"), "session", "self.write()"),
+        (f"{LOG}{closure('log: Log', 'log.add()')}", "Log(session)", "log.add()"),
+        (closure("session: Session", "(lambda: self.write())()"), "session", OWN),
     ],
 )
 def test_a_handler_whose_object_has_the_session(tmp_path: Path, source: str, given: str, call: str) -> None:
@@ -393,6 +428,15 @@ def test_a_handler_whose_object_has_the_session(tmp_path: Path, source: str, giv
     assert (text_at(a, item.site), item.code, item.reason) == (call, "CV030", OF_HANDLER)
     assert item.fix is not None
     assert "`s`" in item.fix
+
+
+def test_the_handler_of_a_method_of_another_object(tmp_path: Path) -> None:
+    """The finding is in the method, so it names the handler that is given the session."""
+    source = f"{LOG}{audit('log: Log', 'log.session', 'self.log.add()')}"
+    a = source_analysis(tmp_path, f"{source}{ROUTE}Audit(Log(session))\n    session.commit()\n")
+    [item] = a.blocked
+    assert item.holder == "app.m.Log.add"
+    assert "the handler `app.m.Audit.fire` is given, `s`" in (item.fix or "")
 
 
 def test_a_handler_that_starts_a_coroutine(tmp_path: Path) -> None:
@@ -405,13 +449,65 @@ def test_a_handler_that_starts_a_coroutine(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("use", "given"),
-    [("s.execute(1)", "session"), ("self.write(s)", "session"), ("self.write(self.session)", "Session(eng)")],
+    [
+        ("s.execute(1)", "session"),
+        ("self.write(s)", "session"),
+        ("self.write(self.session)", "Session(eng)"),
+        ("Log(s).add()", "session"),
+        ("log = Log(s)\n        log.add()", "session"),
+    ],
 )
 def test_a_handler_whose_object_is_right(tmp_path: Path, use: str, given: str) -> None:
-    """It uses the session of the event, also through another method, or its object has a sync one."""
-    source = audit("session", "session", use, "n.execute(1)")
-    a = source_analysis(tmp_path, f"{source}{ROUTE}Audit({given})\n    session.commit()\n")
+    """It uses the session of the event, also through another method or object, or its object has a sync one."""
+    source = f"{LOG}{audit('session', 'session', use, 'n.execute(1)')}"
+    a = source_analysis(tmp_path, f"{source}{ROUTE}Audit({given})\n    Log(session)\n    session.commit()\n")
     assert blocked(a) == []
+
+
+def test_a_method_that_a_handler_uses_with_its_own_session(tmp_path: Path) -> None:
+    """Other code gives it an async one, and its finding is about that code."""
+    log = f"{LOG.replace(': Session', '')}    def go(self):\n        self.add()\n"
+    source = f"{log}{audit('session: Session', 'session', 'Log(s).add()')}"
+    a = source_analysis(tmp_path, f"{source}{ROUTE}Audit(session)\n    Log(session).go()\n    session.commit()\n")
+    [item] = a.blocked
+    assert (text_at(a, item.site), item.code) == (OWN, "CV022")
+
+
+def test_a_handler_whose_parameter_has_the_name_of_the_session_around_it(tmp_path: Path) -> None:
+    """It uses the one that it is given."""
+    source = (
+        "def install(session):\n    @event.listens_for(session, 'x')\n    def fire(session):\n"
+        "        session.execute(1)\n"
+    )
+    assert blocked(source_analysis(tmp_path, f"{source}{ROUTE}install(session)\n    session.commit()\n")) == []
+
+
+@pytest.mark.parametrize(
+    "source", [audit("log", "log.session", "self.log.add()"), closure("log", "log.add()"), closure("log", "own.add()")]
+)
+def test_a_handler_with_another_object_that_has_a_sync_session(tmp_path: Path, source: str) -> None:
+    """What it writes goes where it went before."""
+    a = source_analysis(tmp_path, f"{LOG}{source}{SCRIPT}Audit(Log(Session(eng)))\n{ROUTE}session.commit()\n")
+    assert blocked(a) == []
+
+
+@pytest.mark.parametrize(
+    ("parameters", "given"),
+    [
+        ("mapper, connection, target", "connection"),
+        ("mapper, conn, target", "conn"),
+        ("dbapi_connection, record", "dbapi_connection"),
+        ("flush, session_, instances", "session_"),
+        ("a, b", "a"),
+        ("", "session"),
+    ],
+)
+def test_what_a_handler_is_told_to_use(tmp_path: Path, parameters: str, given: str) -> None:
+    """It is the parameter that is a session or a connection by its name, else the first one."""
+    source = f"{ROUTE}@event.listens_for(session, 'x')\n    def write({parameters}):\n        session.execute(1)\n"
+    a = source_analysis(tmp_path, f"{source}    {GOES}")
+    [item] = a.blocked
+    assert f"`{given}`" in (item.fix or "")
 
 
 def test_a_handler_that_follows_the_finding_for_a_coroutine(tmp_path: Path) -> None:
