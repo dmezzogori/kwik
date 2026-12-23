@@ -193,14 +193,21 @@ class ClientHooks:
     def _of_values(
         self, values: Iterable[libcst.BaseExpression], scope: Scope, params: libcst.Parameters, inside: Collection[str]
     ) -> Gives:
-        """Tell what a function gives that returns one of some values, given its parameters."""
-        own, found = {param.name.value for param in params.params}, set[Gives]()
+        """
+        Tell what a function gives that returns one of some values, given its parameters.
+
+        The request or response is the one that has to be given, and is not the object of the method.
+        """
+        given = {param.name.value for param in params.params if param.default is None} - {scope.self_name}
+        found = set[Gives]()
         for value in values:
             match value:
-                case libcst.Call(func=libcst.Attribute(attr=libcst.Name(value=method)) as func) if _root(func) in own:
-                    found.add("awaitable" if method in ASYNC_METHODS else "plain")
                 case libcst.Call(func=func):
-                    found.add(self._gives(func, scope, inside))
+                    kind = self._gives(func, scope, inside)
+                    if kind == "unknown" and isinstance(func, libcst.Attribute) and _root(func) in given:
+                        is_async = func.attr.value in ASYNC_METHODS
+                        kind = "awaitable" if is_async else "plain" if len(given) == 1 else kind
+                    found.add(kind)
                 case _:
                     found.add("plain" if is_none(value) or m.matches(value, WRITTEN_OUT) else "unknown")
         return _first(found)

@@ -28,6 +28,11 @@ class Signer:
     def __init__(self, name): self.name = name
     def sign(self, request): request.headers["x-name"] = self.name
     async def later(self, request): request.headers["x-name"] = self.name
+    def through(self, request): return self.later(request)
+    def plainly(self, request): return self.sign(request)
+    @classmethod
+    def made(cls, request): return cls("a").later(request)
+def saving(signer, request): return signer.later(request)
 class Signing:
     def __call__(self, request): request.headers["x-name"] = "a"
 @pytest.fixture
@@ -60,6 +65,7 @@ def other(): return TestClient(FastAPI())
             client.event_hooks["request"].append(partial(named, name="a"))
             client.event_hooks["request"].append(signer.sign)
             client.event_hooks["request"].append(Signer("a").sign)
+            client.event_hooks["request"].append(signer.plainly)
             client.event_hooks["request"].append(Signing())
             client.event_hooks["request"].append(lambda request: None)
             client.event_hooks["request"].append(lambda request: sign(request))
@@ -76,6 +82,8 @@ def other(): return TestClient(FastAPI())
             client.event_hooks["request"].append(unsure)
             client.event_hooks["request"].append(lambda request: signed(request))
             client.event_hooks["request"].append(unknown)
+            client.event_hooks["request"].append(partial(saving, Signer("a")))
+            client.event_hooks["request"].append(lambda request, signer=Signer("a"): signer.later(request))
             """,
             "review",
         ),
@@ -84,6 +92,9 @@ def other(): return TestClient(FastAPI())
             client.event_hooks["request"].append(later)
             client.event_hooks["request"] = [later, signer.later]
             client.event_hooks["request"].append(through)
+            client.event_hooks["request"].append(signer.through)
+            client.event_hooks["request"].append(Signer("a").through)
+            client.event_hooks["request"].append(Signer.made)
             client.event_hooks["request"].append(partial(later))
             client.event_hooks["request"].append(lambda request: later(request))
             client.event_hooks["response"].append(lambda response: response.aread())
