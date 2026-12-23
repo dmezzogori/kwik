@@ -2,6 +2,9 @@ name: Newest dependencies
 
 # The lock file hides from the other workflows what a new release of a dependency breaks. The testing plugin and
 # `kwik.bridge` rely on parts of SQLAlchemy that are not public, so such a release would first fail in applications.
+#
+# GitHub disables the schedule of a public repository after 60 days without activity in it, and reports a failure only
+# to the user who last changed the cron line. In a quiet time, look at the workflow, or start it by hand.
 on:
   schedule:
     - cron: '17 4 * * 1'
@@ -14,6 +17,8 @@ jobs:
   test:
     name: Run tests without the lock file
     runs-on: ubuntu-latest
+    # A dependency that makes the suite hang would otherwise run for six hours, the limit of GitHub.
+    timeout-minutes: 30
     steps:
     - name: Checkout code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
