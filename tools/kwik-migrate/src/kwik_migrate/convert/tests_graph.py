@@ -119,8 +119,8 @@ class FixtureGraph(FixtureCalls):
     """What the tests do with kwik's client."""
     task_calls: Mapping[libcst.Call, str] = field(default_factory=dict)
     """The calls in tests that run a task of Celery in its place, each with the coroutine that has its body."""
-    with_runner: frozenset[str] = frozenset()
-    """The tests and fixtures that have to request ``task_runner`` for these calls."""
+    with_runner: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    """The tests and fixtures that have to request ``task_runner``, each with the coroutines that need it."""
     _reader: _Reader = field(kw_only=True, repr=False, compare=False)
 
     @classmethod
@@ -182,6 +182,10 @@ class FixtureGraph(FixtureCalls):
         """Tell whether an expression is the session or engine that an async fixture of kwik gives, for certain."""
         found = self.behind(expression, scope)
         return bool(found) and all(one is not None and one.kwik is not None and one.is_async for one in found)
+
+    def is_request(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether an expression in a test is a method of kwik's client that sends a request, for some callers."""
+        return scope.module in self.clients.code and self.clients.is_request(expression, scope)
 
     def things(self, expression: libcst.BaseExpression, scope: Scope) -> list[Thing]:
         """Return everything an expression may stand for, also what a fixture gives; see ``callables.Thing``."""
@@ -266,6 +270,8 @@ class FixtureGraph(FixtureCalls):
         found = [one for name in names_ for one in self._reader.filling(raw, name)]
         if function in creating or not any(one is not None and one.kwik == ENGINE for one in found):
             return False
+        if function in self.with_runner:
+            return False  # ``task_runner`` is set up with the session, and so with the tables
         behind = [one for name in names_ for one in self._behind(function, name)]
         return not any(
             one.name == SCHEMA

@@ -157,7 +157,7 @@ def convert_files(tmp_path: Path, files: dict[str, str]) -> Project:
     again = convert(tmp_path, config, manifest)
     assert again.sources == {}
     codes = {entry.code for entry in result.entries}
-    is_dropped = not codes.isdisjoint({"CV011", "CV022", "CV030", "CV054"})
+    is_dropped = not codes.isdisjoint({"CV011", "CV022", "CV030", "CV034", "CV051", "CV054"})
     is_joined = any("kwik_schema" in (entry.fix or "") for entry in result.entries)
     more = {"CV010"} if is_dropped else set()
     assert {entry.code for entry in again.entries} <= codes | more | ({"CV083"} if is_joined else set())

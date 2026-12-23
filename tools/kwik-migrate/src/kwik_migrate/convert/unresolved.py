@@ -96,6 +96,9 @@ class UnresolvedCalls:
 
         A variable only holds one that is named somewhere, and the entry is about the calls from there too.
         """
+        self._to_become_async = {item.within for item in analysis.blocked if item.code in {"CV030", "CV034"}}
+        self._to_become_async |= {item.holder for item in analysis.blocked if item.code == "CV054"}
+        """The places of the lambdas and generator expressions, and the tests, with an entry for all that is in them."""
         self._in_loop = analysis.to_async | self._facts.asynchronous | analysis.in_event_loop
         self._fates = Coroutines(analysis)
         self._given_away = given_away(self._facts)
@@ -148,6 +151,8 @@ class UnresolvedCalls:
             if self._hidden.is_behind(called.func, called.site.scope) or self._is_made_by_value(called):
                 continue
             is_already = all(map(self._is_already, targets))
+            if is_already and is_known and self._is_part_of_entry(called.site):
+                continue
             if not self._may_be_right(called, is_already=is_already):
                 yield Found(called, tuple(targets), is_known=is_known, is_already=is_already)
 
@@ -181,9 +186,26 @@ class UnresolvedCalls:
             return True  # where the function that it calls is kept
         return self.place_of(called.outer) in self._offloads or self.place_of(called.site) in self._explained
 
+    def _is_part_of_entry(self, site: Site[libcst.BaseExpression]) -> bool:
+        """
+        Tell whether a call is in something that has to become async for another coroutine, which has an entry.
+
+        The first conversion makes one entry for all of them. Once that is done by hand, the call has its own.
+        """
+        places = (CallSite(site.module, *astuple(self._symbols.span_of(site.module, node))) for node in site.within)
+        is_in_test = site.caller in self._to_become_async and not self._analysis.can_await(site.owner)
+        return is_in_test or not self._to_become_async.isdisjoint(places)
+
     def _is_told(self, called: Called) -> bool:
-        """Tell whether the special rewrites say what to do: with a transaction it ends, or a listener it is in."""
+        """
+        Tell whether something else says what to do, or that nothing is.
+
+        The special rewrites speak of a transaction that it ends and of a listener that it is in, and the tests of a
+        request of kwik's client, and of what they put in the place of something else.
+        """
         analysis, site = self._analysis, called.outer
+        if site.node in analysis.patches.settled or self._facts.fixtures.is_request(called.func, called.site.scope):
+            return True
         return analysis.held_managers.is_end_of_reported(site) or analysis.listeners.replaced.has(site)
 
     def _is_made_by_value(self, called: Called) -> bool:

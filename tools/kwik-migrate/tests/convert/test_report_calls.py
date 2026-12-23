@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from kwik_migrate.convert import callables, findings
-from kwik_migrate.convert.analysis import CallSite, FixtureCalls, analyse
+from kwik_migrate.convert.analysis import CallSite, analyse
 from kwik_migrate.convert.report_calls import report
 from kwik_migrate.report import Entry
 
@@ -2105,7 +2105,7 @@ def test_function_that_the_graph_of_the_fixtures_finds(tmp_path: Path) -> None:
     analysis = analyse_(tmp_path, symbols)
     assert subjects(report(analysis, analysis.facts.config)) == ["fetch"]
     facts, call = analysis.facts, last_call(symbols.functions["tests.test_m.test_a"].node.body)
-    fixtures = FixtureCalls(calls={call: "tests.conftest.plain"})
+    fixtures = replace(facts.fixtures, calls={call: "tests.conftest.plain"})
     analysis = analyse(symbols, facts.roots, facts.config, facts.manifest, fixtures)
     assert report(analysis, analysis.facts.config) == []
 

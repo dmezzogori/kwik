@@ -18,7 +18,6 @@ from .snippets import convert_files
 from .test_tests_graph import of_tests
 from .test_tests_graph_random import node_id, reported_tests, run
 from .test_tests_rewrite_runs import APP, write_libraries
-from .test_tests_rewrite_tasks import IS_SPLIT
 
 SEEDS = 12
 IMPORTS = """
@@ -39,6 +38,9 @@ def read_twice(c): return read(c), read(c)
 def read_as(ident): return ident.get_as(None, "/")
 def run_task(number): return make(number)
 def fake(*_, **__): return 5
+def five(c):
+    c.get("/")
+    return 5
 def make_mock(value): return MagicMock(return_value=value)
 class Api:
     def __init__(self, client): self.client = client
@@ -48,6 +50,9 @@ class Api:
 class Base0:
     def fetch(self, c): return c.request("GET", "/")
 """
+HELPED = "Api, Base0, fake, five, make_mock, read, read_as, read_twice, run_task"
+TASKS_IN_A_LOOP = ["(lambda: make(3))()", "make.apply(args=[3]).get()", "max(make(n) for n in range(4))"]
+"""What runs a task and has an entry where an event loop runs."""
 
 
 class _Writer:
@@ -133,6 +138,10 @@ class _Writer:
         ]
         option = self.rng.choice([*given, *([value] * 3)])
         before = "own = MagicMock(return_value=5)\n" if value == "own" else ""
+        if self.happens(0.15):  # right in the place of a coroutine function, when it gives what ``five`` does
+            given = self.rng.choice(["lambda *_, **__: five(client)", "lambda *_, **__: five(client) + 0"])
+            put = f"monkeypatch.setattr({holder}, {given})\nassert {call} == 5\nmonkeypatch.undo()"
+            return put, ["monkeypatch", "client"]
         if "one" not in path and self.happens(0.15):  # reported, unless the mock says what it returns
             more = self.rng.choice(
                 [
@@ -178,8 +187,8 @@ class _Writer:
             return self.mocked()
         if self.happens(0.15):
             return self.given()
-        if self.happens(0.2) and IS_SPLIT:
-            run_by = self.rng.choice(["make(3)", "make.run(3)", "tasks.make(3)", "run_task(3)"])
+        if self.happens(0.2):
+            run_by = self.rng.choice(["make(3)", "make.run(3)", "tasks.make(3)", "run_task(3)"] * 3 + TASKS_IN_A_LOOP)
             return f"assert {run_by} == 3", []
         value, needs = self.response()
         forms = [
@@ -202,7 +211,7 @@ class _Writer:
 def random_project(seed: int) -> dict[str, str]:
     """Return the files of a project with random tests."""
     writer = _Writer(seed)
-    header = f"{IMPORTS}from tests.helpers import Api, Base0, fake, make_mock, read, read_as, read_twice, run_task\n"
+    header = f"{IMPORTS}from tests.helpers import {HELPED}\n"
     own = "".join(writer.test(f"test_{number}") for number in range(8))
     own += (
         "class TestIn(Base0):\n    client: TestClient\n    @pytest.fixture(autouse=True)\n"

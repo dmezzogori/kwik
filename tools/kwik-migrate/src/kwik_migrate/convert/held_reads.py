@@ -26,7 +26,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.models import DYNAMIC, models_of
-from kwik_migrate.convert.patches import code_of, is_covered
+from kwik_migrate.convert.patches import code_of
 from kwik_migrate.convert.scopes import Assigned, Derived, Received
 from kwik_migrate.convert.tests_graph import graph_of
 from kwik_migrate.convert.uses import CallSite
@@ -107,7 +107,8 @@ class HeldReads:
         """The end of each request that a function sends, by the function."""
         found: dict[str, list[Place]] = {}
         for site in (site for code in self._graph.clients.code.values() for site in code.calls):
-            if site.node in self._sending and _runs_there(site.within) and not is_covered(site.caller, self._analysis):
+            is_there = site.node in self._sending and _runs_there(site.within)
+            if is_there and not self._analysis.is_in_left_test(site.caller):
                 found.setdefault(site.caller, []).append(self._span(site.module, site.node)[1])
         return found
 

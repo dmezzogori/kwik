@@ -137,6 +137,10 @@ class FixtureCalls:
         """Tell whether something else than one test, or one fixture of it, may use the session of kwik in the test."""
         return False
 
+    def is_request(self, expression: libcst.BaseExpression, scope: Scope) -> bool:  # noqa: ARG002
+        """Tell whether an expression in a test is a method of kwik's client that sends a request, for some callers."""
+        return False
+
     def without_left(self, graph: CallGraph) -> FixtureCalls:
         """Return the same without what is in the code of the tests that are left, and of the functions in them."""
 

@@ -244,16 +244,17 @@ class _Report:
 
     def _told(self) -> set[CallSite]:
         """
-        Return the calls of which an entry of the special rewrites says what to do.
+        Return the calls of which something else says what to do, or that are right in a test.
 
-        They end a transaction, make a sync session, or are in the listener of a commit.
+        The special rewrites do of those that end a transaction, make a sync session, or are in the listener of a
+        commit. Of the others, a test puts a lambda with them in the place of something.
         """
         held, made = self._analysis.held_managers, self._analysis.sync_sessions
-        replaced = self._analysis.listeners.replaced
+        replaced, settled = self._analysis.listeners.replaced, self._analysis.patches.settled
         return {
             self._unresolved.place_of(site)
             for site in self._code.calls
-            if site.node in made or replaced.has(site) or held.is_end_of_reported(site)
+            if site.node in made or site.node in settled or replaced.has(site) or held.is_end_of_reported(site)
         }
 
     def _context(self, items: Sequence[Blocked]) -> Entry:

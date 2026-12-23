@@ -1,17 +1,11 @@
-"""
-Tests of the pass over tests for the tasks of Celery that are split: their calls, and the names that a test patches.
+"""Tests of the pass over tests for the tasks of Celery that are split: their calls, and the names that tests patch."""
 
-Without the hook that splits them, in ``convert/celery.py``, each of these tests is a strict expected failure, and the
-random projects of ``test_tests_rewrite_random`` run no task. With it, both turn on by themselves.
-"""
-
-from importlib.util import find_spec
 from pathlib import Path
 from textwrap import dedent
 
 import pytest
 from kwik_migrate.convert.analysis import Analysis
-from kwik_migrate.convert.patches import split_tasks
+from kwik_migrate.convert.celery import split_tasks
 from kwik_migrate.convert.tests_rewrite import with_task_calls
 
 from .conftest import analyse_, check_invariants, convert, write_files
@@ -20,12 +14,6 @@ from .test_tests_graph import of_tests
 from .test_tests_rewrite import APP, CLIENTS, entries_at
 from .test_tests_rewrite_runs import APP as APP_TO_RUN
 from .test_tests_rewrite_runs import check
-
-IS_SPLIT = find_spec("kwik_migrate.convert.celery") is not None
-"""Whether a hook splits the tasks of Celery."""
-pytestmark = pytest.mark.xfail(
-    not IS_SPLIT, reason="no hook splits the tasks of Celery yet", strict=True, raises=AssertionError
-)
 
 TASKS = {
     "src/app/tasks.py": """
@@ -67,9 +55,7 @@ def test_the_tables_of_the_analysis_hold(tmp_path: Path) -> None:
     analysis = analyse_(tmp_path)
     with_tasks = with_task_calls(analysis)
     check_invariants(with_tasks)
-    assert [{task: shape.body for task, shape in split_tasks(one).items()} for one in (analysis, with_tasks)] == [
-        {"app.tasks.make": "_make_body"}
-    ] * 2
+    assert [split_tasks(one) for one in (analysis, with_tasks)] == [{"app.tasks.make": "app.tasks._make_body"}] * 2
     assert {"app.tasks._make_body", "kwik.testing.KwikClient.get"} <= set(with_tasks.await_sites.values())
 
 
@@ -108,6 +94,7 @@ def make_other(number):
             monkeypatch.setattr("app.tasks.make_settings", lambda: None)
             monkeypatch.setattr(tasks, "make_settings", lambda: None)
             patch("app.tasks.config.make_settings")
+            patch("app.tasks.create_session", lambda _: crud_books.get(entity_id=1, context=None))
             """,
             "CV044",
         ),
@@ -135,7 +122,9 @@ def test_patched_names_of_tasks(tmp_path: Path, patches: str, code: str | None) 
     """What only the engine and the session needed is gone once the tasks have a runner."""
     lines = dedent(patches).strip().splitlines()
     tests = "".join(f"def test_{number}(monkeypatch): {line}\n" for number, line in enumerate(lines))
-    source = f"from unittest.mock import mock_open, patch\nfrom app import tasks\n{tests}"
+    source = (
+        f"from unittest.mock import mock_open, patch\nfrom app import tasks\nfrom app.crud import crud_books\n{tests}"
+    )
     files = APP | {
         "src/app/config.py": "def make_settings(): return None\ndef make_own(): return None\n",
         "src/app/files.py": """
@@ -163,7 +152,7 @@ def check(settings): return create_engine(settings).url
     found = of_tests(convert_files(tmp_path, {name: dedent(text).lstrip() for name, text in files.items()}))
     assert "async def _make_body(" in found.files["src/app/tasks.py"]
     at = entries_at(found, "test_a", source)
-    assert at == ({} if code is None else dict.fromkeys(source.splitlines()[2:], code))
+    assert at == ({} if code is None else dict.fromkeys(source.splitlines()[3:], code))
 
 
 def test_a_test_that_patches_several_names_of_tasks(tmp_path: Path) -> None:
@@ -218,6 +207,7 @@ def with_tasks(tmp_path: Path, test: str) -> Project:
     [
         "def test_a():\n    assert (lambda: make(1))()\n",
         "def test_a():\n    assert sum(make(number) for number in range(2))\n",
+        "def test_a():\n    assert make.apply(args=[1]).get()\n",
         "class TestOld(unittest.TestCase):\n    def test_a(self): assert make(1)\n",
         "def run(): return make(1)\nclass TestOld(unittest.TestCase):\n    def setUp(self): run()\n",
         "@pytest.fixture(scope='module')\ndef made(): return make(1)\ndef test_a(made): assert made\n",
@@ -231,19 +221,127 @@ def test_tasks_that_run_without_a_loop(tmp_path: Path, test: str) -> None:
     assert found.codes == []
 
 
+LOOPS = """
+import pytest
+from app.tasks import make
+def helper(): return (lambda: make(4))()
+def test_a(engine):
+    make(1)
+    (lambda: make(2))()
+    helper()
+    sum(make(number) for number in range(2))
+    make.apply(args=[5])
+@pytest.fixture(scope="module")
+def made(engine):
+    engine.dispose()
+    return make(3)
+def run(): return make(6), make.run(7)
+@pytest.fixture(scope="module")
+def run_twice(engine):
+    engine.dispose()
+    return run(), make(8)
+@pytest.fixture
+def prepared(engine): engine.dispose()
+def test_b(prepared): make(9)
+"""
+"""Tasks where an event loop runs for another reason, or only because of them."""
+
+
 def test_a_task_where_a_loop_runs_for_another_reason(tmp_path: Path) -> None:
-    """What stays in a function that becomes async would start a loop inside another one."""
+    """
+    What stays in a function that becomes async would start a loop inside another one.
+
+    In a second run the task is split already, and the same is said of each place.
+    """
+    test = LOOPS.lstrip()
+    found = with_tasks(tmp_path, test)
+    out = found.files["tests/test_a.py"]
+    assert "async def test_a(engine, task_runner):\n    await _make_body(1)\n" in out
+    assert "    return await _make_body(3)\n" in out
+    assert "async def run(): return await _make_body(6), await _make_body(7)\n" in out
+    assert "async def test_b(prepared, task_runner): await _make_body(9)\n" in out
+    again = of_tests(convert_files(tmp_path / "again", found.files))
+    for project, source in ((found, test), (again, out)):
+        at = entries_at(project, "test_a", source).items()
+        assert {(line.replace("async ", "").replace("await ", ""), code) for line, code in at} == {
+            ("def helper(): return (lambda: make(4))()", "CV042"),
+            ("(lambda: make(2))()", "CV042"),
+            ("sum(make(number) for number in range(2))", "CV042"),
+            ("make.apply(args=[5])", "CV042"),
+            ("def made(engine):", "CV042"),
+            ("def run_twice(engine):", "CV042"),
+            # ``task_runner`` has the tables created for the others.
+            ("def prepared(engine): engine.dispose()", "CV083"),
+        }
+    where = ("make the lambda an `async def` function", "use a list comprehension")
+    for how in where:
+        assert any(f"in a test with the fixture `task_runner`: {how}" in (entry.fix or "") for entry in found.entries)
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        # What takes the place of a coroutine function is called by async code, whatever the test is.
+        ("monkeypatch.setattr(services, 'add_book', lambda _: make(1))", "CV042"),
+        ("services.add_book = lambda _: make(1)", "CV042"),
+        ("monkeypatch.setattr(services, 'one', lambda: make(1))", None),
+        ("session.flush(); event.listen(session, 'after_commit', lambda _: make(1))", "CV072"),
+        ("Holder()", None),
+        ("session.flush(); Holder()", "CV042"),
+    ],
+)
+def test_a_task_in_what_is_called_elsewhere(tmp_path: Path, body: str, code: str | None) -> None:
+    """The entry is the one that says what takes the place of the task there."""
     test = (
-        "import pytest\nfrom app.tasks import make\ndef helper(): return (lambda: make(4))()\n"
-        "def test_a():\n    make(1)\n    (lambda: make(2))()\n    helper()\n"
-        "@pytest.fixture(scope='module')\ndef made(engine):\n    engine.dispose()\n    return make(3)\n"
+        "from sqlalchemy import event\nfrom app import services\nfrom app.tasks import make\n"
+        "class Holder:\n    def __init__(self):\n        self.one = make(1)\n"
+        f"def test_a(monkeypatch, session):\n    {body}\n"
     )
     found = with_tasks(tmp_path, test)
-    assert "async def test_a(task_runner):\n    await _make_body(1)\n" in found.files["tests/test_a.py"]
-    assert "    return await _make_body(3)\n" in found.files["tests/test_a.py"]
-    assert found.codes == ["CV042"]
-    calls = [item.site.line for item in with_task_calls(analyse_tasks(tmp_path / "again", test)).blocked]
-    assert calls == [number for number, line in enumerate(test.splitlines(), start=1) if "lambda" in line]
+    at = "self.one = make(1)" if "Holder" in body else body
+    assert entries_at(found, "test_a", test) == ({} if code is None else {at: code})
+    again = of_tests(convert_files(tmp_path / "again", found.files))
+    assert again.codes == found.codes
+
+
+def test_a_task_in_a_test_that_was_corrected(tmp_path: Path) -> None:
+    """It was left as a whole, and once it is async the task starts a loop inside another one."""
+    kept = "def total(session): return session.scalar(1)\n"
+    test = "from app.kept import total\nfrom app.tasks import make\n{}def test_a(session):\n    {}\n    make(1)\n"
+    files = {name: dedent(text).lstrip() for name, text in (APP | TASKS).items()} | {"src/app/kept.py": kept}
+    files["pyproject.toml"] = f'{files["pyproject.toml"]}keep_sync = ["app.kept"]\n'
+    before = of_tests(convert_files(tmp_path, files | {"tests/test_a.py": test.format("", "total(session)")}))
+    assert before.codes == ["CV054"]
+    corrected = test.format("async ", "await session.run_sync(total)")
+    after = of_tests(convert_files(tmp_path / "again", before.files | {"tests/test_a.py": corrected}))
+    assert entries_at(after, "test_a", corrected) == {"make(1)": "CV042"}
+
+
+@pytest.mark.parametrize(
+    ("task", "is_body"),
+    [
+        ("def go(number, *others, by, **more): return runner.run(load, number, *others, by=by, **more)", True),
+        ('def go():\n    """Go."""\n    from app.runner import runner\n    return runner.run(load)', True),
+        ("def go(number): return runner.run(load, number + 1)", False),
+        ("def go(number): return runner.run(load)", False),
+        ("def go(number):\n    number = 2\n    return runner.run(load, number)", False),
+        ("def go(): return runner.run(load())", False),
+        ("def go(): return runner.script(load)", False),
+        ("def go(): return runner.run(plain)", False),
+        ("def go(): return [runner.run(load)]", False),
+        ('def go(): """Go."""', False),
+    ],
+)
+def test_the_body_of_a_task_that_was_split_before(tmp_path: Path, task: str, is_body: bool) -> None:  # noqa: FBT001
+    """A task that does more than to run a coroutine function with its own arguments is another one."""
+    source = (
+        "from celery import Celery\nfrom app.runner import runner\nqueue = Celery('app')\n"
+        f"async def load(*_, **__): ...\ndef plain(*_): ...\n@queue.task\n{task}\n"
+    )
+    test = "from app.jobs import go\nasync def test_a(task_runner):\n    go()\n"
+    files = {name: dedent(text).lstrip() for name, text in (APP | TASKS).items()}
+    found = of_tests(convert_files(tmp_path, files | {"src/app/jobs.py": source, "tests/test_a.py": test}))
+    assert entries_at(found, "test_a", test) == ({"go()": "CV042"} if is_body else {})
 
 
 def test_a_helper_that_runs_a_task_with_and_without_a_loop(tmp_path: Path) -> None:

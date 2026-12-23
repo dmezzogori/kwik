@@ -20,15 +20,15 @@ from libcst.metadata import ParentNodeProvider
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
-from kwik_migrate.convert.patches import code_of, is_covered, is_inside, site_of
+from kwik_migrate.convert.patches import code_of, is_inside
 from kwik_migrate.convert.sites import Code
 from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.task_shapes import site_of
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from kwik_migrate.convert.analysis import Analysis
-    from kwik_migrate.convert.patches import Patches
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.tests_graph import FixtureGraph
@@ -100,10 +100,10 @@ _Leaving = tuple["Site[libcst.BaseExpression]", str]
 class ClientUses:
     """Reads what the tests of a converted project do with clients."""
 
-    def __init__(self, analysis: Analysis, graph: FixtureGraph, patches: Patches) -> None:
-        """Read the tests of ``analysis``; what ``patches`` knows as a patch is left to it."""
+    def __init__(self, analysis: Analysis, graph: FixtureGraph) -> None:
+        """Read the tests of ``analysis``; what is a patch is left to ``Patches``."""
         self._analysis, self._symbols = analysis, analysis.facts.symbols
-        self._graph, self._patches = graph, patches
+        self._graph, self._patches = graph, analysis.patches
         self._clients = graph.clients
         self._awaited = analysis.facts.graph.code.awaited
         self.made_by_hand = {
@@ -120,23 +120,31 @@ class ClientUses:
     def read(self, module: str, code: Code) -> Iterator[Finding]:
         """Yield the findings of a module of the tests, whose code is ``code``."""
         yield from self._made(code)
-        code = self._without_covered(code)
+        code, analysis, symbols = self._without_covered(code), self._analysis, self._symbols
         threads = [site for site in code.calls if site.node in self._clients.threads]
         inside = m.Name() | m.Attribute() | m.Call()
-        in_threads = {node for site in threads for node in m.findall(site.node, inside)}
-        yield from (Finding("CV061", site.node, IN_THREADS, CONCURRENTLY) for site in threads)
+        listening = analysis.listeners.replaced.calls
+        told = {node for one in (*listening, *(site.node for site in threads)) for node in m.findall(one, inside)}
+        # The analysis rewrites the thread of what it knows by itself, or reports it.
+        known = analysis.reported | analysis.offload_sites.keys()
+        for site in threads:
+            if site_of(site.node, module, symbols) not in known:
+                yield Finding("CV061", site.node, IN_THREADS, CONCURRENTLY)
         yield from self._entered(code)
+        said = set[tuple[int, str]]()
         for finding in (*self._called(code), *self._read(code), *self._given(code)):
-            place = site_of(finding.node, module, self._symbols)
-            is_reported = any(is_inside(place, one) for one in self._registered)
-            if finding.node not in in_threads and not is_reported:
+            place = site_of(finding.node, module, symbols)
+            is_told = finding.node in told or any(is_inside(place, one) for one in self._registered)
+            if not is_told and (place.line, finding.message) not in said:
+                said.add((place.line, finding.message))
                 yield finding
 
     def _without_covered(self, code: Code) -> Code:
-        """Return the code without that of the tests whose finding is about all that they do with kwik's client."""
+        """Return the code without that of the tests and listeners whose finding comes before what they do with it."""
+        analysis = self._analysis
 
-        def is_open(site: Site[libcst.CSTNode]) -> bool:
-            return not is_covered(site.caller, self._analysis)
+        def is_open(site: Site[libcst.BaseExpression]) -> bool:
+            return not (analysis.is_in_left_test(site.caller) or analysis.listeners.replaced.has(site))
 
         return Code(
             calls=[site for site in code.calls if is_open(site)],
@@ -185,7 +193,9 @@ class ClientUses:
             elif isinstance(func, libcst.Attribute) and func.attr.value in names.CLIENT_WITHOUT:
                 if self._is_client(func.value, site.scope):
                     yield self._without(func)
-            elif outer.get(call) not in self._clients.requests and self._clients.method_named(call, site.scope):
+            elif call in self._patches.settled or outer.get(call) in self._clients.requests:
+                continue
+            elif self._clients.method_named(call, site.scope):
                 yield Finding("CV011", call, BY_NAME, AWAIT_CALL)
 
     def _for_some(self, site: Site[libcst.BaseExpression], client: libcst.BaseExpression) -> Iterator[Finding]:
@@ -207,7 +217,8 @@ class ClientUses:
             if method in names.CLIENT_WITHOUT and self._is_client(holder, site.scope):
                 yield self._without(site.node)
             elif self._clients.method_named(site.node, site.scope):
-                yield Finding("CV011", site.node, NAMED.format(code_of(site.node)), AWAIT_THERE)
+                if site.node not in self._patches.settled:
+                    yield Finding("CV011", site.node, NAMED.format(code_of(site.node)), AWAIT_THERE)
             elif method in names.CLIENT_COROUTINES and self._clients.is_client_for_some(holder, site.scope):
                 yield from self._for_some(site, holder)
 

@@ -19,23 +19,25 @@ What replaces a function that stays sync, or something of another library, needs
 from __future__ import annotations
 
 import builtins
-from dataclasses import astuple, dataclass, replace
+from dataclasses import dataclass, replace
 from enum import Enum
 from functools import cached_property
 from keyword import iskeyword
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 import libcst
 import libcst.matchers as m
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import Thing
+from kwik_migrate.convert.celery import bodies_of_tasks
 from kwik_migrate.convert.clients import Finding
 from kwik_migrate.convert.inference import argument, is_none
-from kwik_migrate.convert.mentions import NameReader
 from kwik_migrate.convert.resolve import Resolved, resolve_call
-from kwik_migrate.convert.scopes import LOCALS, Assigned, Imported, Received, parameters_of
-from kwik_migrate.convert.uses import CallSite
+from kwik_migrate.convert.scopes import Assigned, Imported, Received, parameters_of
+from kwik_migrate.convert.sites import Code
+from kwik_migrate.convert.task_shapes import names_in, site_of
+from kwik_migrate.convert.tests_graph import graph_of
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -43,9 +45,10 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.roots import Unfollowed
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
-    from kwik_migrate.convert.sites import Code, Site
+    from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
-    from kwik_migrate.convert.tests_graph import FixtureGraph
+    from kwik_migrate.convert.task_shapes import Plain
+    from kwik_migrate.convert.uses import CallSite
 
 Form = Literal["path", "object", "multiple", "setattr"]
 MODULES = ("unittest.mock", "mock")
@@ -71,7 +74,6 @@ DEFAULTS = frozenset(f"{module}.DEFAULT" for module in MODULES)
 """What stands for the mock that ``patch`` makes itself."""
 ASYNC_MOCK = "unittest.mock.AsyncMock"
 SPECS = ("autospec", "spec", "spec_set")
-SIDE_EFFECT = "side_effect"
 CALLED_ON_CLASS = frozenset({"builtins.classmethod", "builtins.staticmethod"})
 OVERRIDES = "dependency_overrides"
 SETTERS = frozenset({"setitem", "setdefault"})
@@ -173,20 +175,11 @@ class _Unfit(NamedTuple):
     fix: str
 
 
-class Shape(Protocol):
-    """What is known of a task that is split: see ``tasks.SHAPES``."""
-
-    body: str
-    """The name of the coroutine function that its body moves to, in the same module."""
-    scope: CallSite
-    """The call that enters its session, whose place the transaction of the runner takes."""
-    dropped: tuple[CallSite, ...]
-    """The statements that make its engine and session and close them: the runner does that."""
-
-
 class _Other(Enum):
     SETTLED = "settled"
     """Something that the conversion does not change, or that is not of the project."""
+    ALREADY = "already"
+    """A coroutine function of the project, which was one before this conversion."""
     OF_TASK = "of a task"
     """A name that only the engines and sessions of the tasks in its module needed, which the runner makes in 2.0."""
 
@@ -198,12 +191,13 @@ SETTLED = _Other.SETTLED
 class Patches:
     """Reads the patches in the tests of a converted project."""
 
-    def __init__(self, analysis: Analysis, graph: FixtureGraph) -> None:
-        """Read the tests of ``analysis``, whose fixtures are ``graph``."""
-        self._analysis, self._graph = analysis, graph
+    def __init__(self, analysis: Analysis) -> None:
+        """Read all modules of the tests of ``analysis``."""
+        self._analysis, self._graph = analysis, graph_of(analysis)
         self._symbols, self._manifest = analysis.facts.symbols, analysis.facts.symbols.manifest
         self._packages = {name.partition(".")[0] for name in self._symbols.module_scopes}
-        self.findings: list[Finding] = []
+        self.findings: dict[str, list[Finding]] = {}
+        """What is reported here, by the module that it is in."""
         self.plain_mocks: dict[libcst.CSTNode, Scope] = {}
         """The names ``Mock`` and ``MagicMock`` that become ``AsyncMock``, each with its scope."""
         self.without_callable: set[libcst.CSTNode] = set()
@@ -219,15 +213,30 @@ class Patches:
         The last one tells whether these are of the objects of a class: then what a call of a mock in its place gives
         needs them, and not the mock.
         """
-        self.followed = {one.call for one in graph.passed_on if self.is_coroutine(one.function)}
+        self.followed = {one.call for one in self._graph.passed_on if self.is_coroutine(one.function)}
         """What gets a function of a fixture that gives a coroutine: the analysis finds its calls, or reports it."""
         self._patched: dict[str, dict[str, libcst.CSTNode]] = {}
         """The coroutines that something takes the place of, by the function, class or module that says so."""
         self._patched_in: dict[str, dict[str, libcst.CSTNode]] = {}
+        self.settled: set[libcst.CSTNode] = set()
+        """
+        The calls and functions of which there is nothing more to say, in what takes the place of something.
+
+        What calls a coroutine function awaits what the one in its place gives. Otherwise the patch has an entry.
+        """
+        self.in_loop: set[libcst.CSTNode] = set()
+        """The calls of tasks in a lambda that takes the place of a coroutine function."""
+        self._in_lambdas = {item.site for item in analysis.blocked if item.within is not None}
+        """The places in lambdas and generator expressions where the analysis has a coroutine that nothing awaits."""
         self._injecting: set[libcst.CSTNode] = set()
         """The calls of ``patch`` that give a mock to the function that they decorate."""
+        for module in self._graph.clients.code:
+            self._read(module)
 
-    def read(self, module: str) -> None:
+    def _find(self, site: Site[libcst.CSTNode], finding: Finding) -> None:
+        self.findings.setdefault(site.module, []).append(finding)
+
+    def _read(self, module: str) -> None:
         """Read the patches of a module of the tests, and fill the tables."""
         code = self._graph.clients.code[module]
         in_tasks: dict[str, list[_Replaced]] = {}
@@ -245,12 +254,13 @@ class Patches:
             if isinstance(what, _Unfit | _Other) and _may_be_missing(one.call):
                 continue
             if what is _Other.OF_TASK:
+                self._settle_in(one)
                 in_tasks.setdefault(holder, []).append(one)
             else:
                 self._decide(one, what)
         for holder, ones in in_tasks.items():
             message = OF_TASK.format(holder, listed([one.text for one in ones]))
-            self.findings.append(Finding("CV044", ones[0].site.node, message, TAKE_RUNNER))
+            self._find(ones[0].site, Finding("CV044", ones[0].site.node, message, TAKE_RUNNER))
         for site, dependency, value in overrides_in(code, self._symbols):
             coroutines = self._coroutines_given_by(dependency, site.scope)
             given = given_by_override(value, site.scope, self._symbols)
@@ -266,7 +276,7 @@ class Patches:
         """
         Return the coroutines that do not run in a test, each with what makes the thing in its place.
 
-        The test patches them, or what is around it or a fixture does: all modules have to be read before.
+        The test patches them, or what is around it or a fixture does.
         """
         if function not in self._patched_in:
             info = self._symbols.functions.get(function)
@@ -350,7 +360,7 @@ class Patches:
         if form == "multiple":
             name = self._text(target, scope) or self._symbols.resolve(target, scope) or code_of(target)
             if name.partition(".")[0] in {*self._packages, KWIK}:
-                self.findings.append(Finding("CV050", call, SEVERAL.format(name), CHECK_EACH))
+                self._find(site, Finding("CV050", call, SEVERAL.format(name), CHECK_EACH))
         elif form == "path":
             yield self._at_path(site, self._text(target, scope), target, argument(call, 1, "new"))
         elif form == "setattr" and len(call.args) - _has_keyword(call, "raising") == 2:  # noqa: PLR2004
@@ -367,7 +377,8 @@ class Patches:
                 one = _Replaced(site, code_of(target), target, site.scope, None, site.node, None)
                 # What an object of the tests holds is not in the place of anything.
                 is_own = self._is_of_tests(target.value, site.scope)
-                if isinstance(self._what(one), _Coroutine if is_own else _Coroutine | _Holder):
+                what = self._what(one)
+                if what is _Other.ALREADY or isinstance(what, _Coroutine if is_own else _Coroutine | _Holder):
                     yield one
 
     def _is_of_tests(self, node: libcst.BaseExpression | None, scope: Scope) -> bool | None:
@@ -390,7 +401,7 @@ class Patches:
             attribute = libcst.Attribute(target, libcst.Name(text))
             yield _Replaced(site, f"{holder}.{text}", attribute, scope, None, value, site.node)
         elif not isinstance(target, libcst.Name | libcst.Attribute) or (
-            self._what(_Replaced(site, holder, target, scope, None, None, None)) is not SETTLED
+            self._what(_Replaced(site, holder, target, scope, None, None, None)) not in (SETTLED, _Other.ALREADY)
         ):
             yield _Replaced(site, f"{holder}, {code_of(name)}", None, scope, None, value, site.node)
 
@@ -480,6 +491,8 @@ class Patches:
         if isinstance(target, libcst.Attribute) and self._graph.clients.is_client(target.value, scope):
             method = target.attr.value
             return _Coroutine(f"{self._graph.clients.cls}.{method}") if method in names.CLIENT_COROUTINES else SETTLED
+        if self._graph.is_request(target, scope):  # of what is one for some callers, which has an entry
+            return _Coroutine(code_of(target))
         if (method := self._of_session(target, scope)) is not None:
             return _Coroutine(method)
         name = symbols.resolve(target, scope)
@@ -507,7 +520,7 @@ class Patches:
                 method = symbols.find_method(cls, target.attr.value)
                 return SETTLED if method is None else self._named(method, one) or SETTLED
             is_path = one.path is not None and isinstance(holder, libcst.Name | libcst.Attribute)
-            if is_path and self._what(replace(one, target=holder)) is SETTLED:
+            if is_path and self._what(replace(one, target=holder)) in (SETTLED, _Other.ALREADY):
                 return SETTLED
         return None if name is None or name.partition(".")[0] in {*self._packages, KWIK} else SETTLED
 
@@ -522,7 +535,7 @@ class Patches:
         symbols = self._symbols
         if name in symbols.functions and not symbols.variable_bindings(name):
             if name not in self._analysis.to_async:
-                return SETTLED
+                return _Other.ALREADY if self.is_coroutine(name) else SETTLED
             info = symbols.functions[name]
             if info.is_generator:
                 return _Unfit(GENERATOR.format(one.text), MAKE_GENERATOR)
@@ -573,9 +586,10 @@ class Patches:
     # -- the tasks of a module ---------------------------------------------------------------------------------
 
     @cached_property
-    def _split(self) -> list[tuple[FunctionInfo, Shape]]:
+    def _split(self) -> list[tuple[FunctionInfo, Plain]]:
         """The tasks that are split, each with its shape."""
-        return [(self._symbols.functions[name], shape) for name, shape in split_tasks(self._analysis).items()]
+        functions, tasks = self._symbols.functions, self._analysis.tasks.items()
+        return [(functions[name], task.shape) for name, task in tasks if task.shape is not None]
 
     @cached_property
     def _with_split_tasks(self) -> set[str]:
@@ -602,10 +616,10 @@ class Patches:
         for info, shape in self._split:
             for part in m.findall(info.node.body, m.SimpleStatementLine() | m.Call()):
                 if site_of(part, info.module, symbols) in {shape.scope, *shape.dropped}:
-                    spent.setdefault(info.module, set()).update(_names_in(part))
+                    spent.setdefault(info.module, set()).update(names_in(part))
         for module, nodes in spent.items():
             bindings = symbols.module_scopes[module].bindings
-            left = {one.value for one in _names_in(symbols.index.modules[module].wrapper.module) if one not in nodes}
+            left = {one.value for one in names_in(symbols.index.modules[module].wrapper.module) if one not in nodes}
             for one in {one.value for one in nodes} - left:
                 if all(isinstance(it, Imported) for it in bindings.get(one, [None])):
                     found.add(f"{module}.{one}")
@@ -652,6 +666,9 @@ class Patches:
     # -- what takes its place ----------------------------------------------------------------------------------
 
     def _decide(self, one: _Replaced, what: _What) -> None:
+        is_coroutine = isinstance(what, _Coroutine) or what is _Other.ALREADY
+        if is_coroutine and (self._is_right(one) or self._has_entry_inside(one)):
+            return
         match what:
             case _Coroutine(is_hidden=is_hidden):
                 self._decide_coroutine(one, is_hidden=is_hidden)
@@ -662,7 +679,7 @@ class Patches:
 
     def _report(self, code: str, one: _Replaced, message: str, fix: str) -> None:
         if one.call is None or one.call not in self.followed:
-            self.findings.append(Finding(code, one.site.node, message, fix))
+            self._find(one.site, Finding(code, one.site.node, message, fix))
 
     def _option(self, one: _Replaced, name: str) -> libcst.BaseExpression | None:
         """Return an option of ``patch``, None when it is not given or has no effect."""
@@ -685,6 +702,7 @@ class Patches:
                 if self._becomes_async(one, made and made.func) and made is not None:
                     self.async_mocks[made] = (one.site, one.text)
             case "lambda":
+                self._settle_in(one)
                 fix = GIVE_METHOD if is_on_class else GIVE_LAMBDA
                 self._report("CV051", one, NO_COROUTINE.format(one.text, "a lambda"), fix)
             case "function":
@@ -694,6 +712,67 @@ class Patches:
             case "unknown":
                 self._report("CV050", one, NOT_SHOWN.format(one.text), CHECK_VALUE)
 
+    def _is_right(self, one: _Replaced) -> bool:
+        """
+        Tell whether what takes the place of a coroutine function gives a coroutine, without being one of the project.
+
+        That is a request of the client, a ``partial``, or a lambda that uses one coroutine, which it gives.
+        """
+        value, scope, given = one.value, one.site.scope, set[libcst.CSTNode]()
+        if isinstance(value, libcst.Lambda):
+            given = {value.body} if [value.body] == self._coroutines_used_in(value, scope) else set()
+        elif value is not None:
+            function = value
+            while isinstance(function, libcst.Call) and self._symbols.resolve(function.func, scope) == names.PARTIAL:
+                function = argument(function, 0, "func") or NOTHING
+            given = {value, function} if self._is_coroutine_at(function, one.site) else set()
+        self.settled |= given
+        return bool(given)
+
+    def _settle_in(self, one: _Replaced) -> None:
+        """Note what a lambda calls that has to go, or to be something else, whatever it calls."""
+        self.settled |= {site.node for site in self._calls_in(one.value, one.site.scope)}
+
+    def _has_entry_inside(self, one: _Replaced) -> bool:
+        """
+        Tell whether a lambda in the place of a coroutine function has an entry for what it calls.
+
+        It has to be an ``async def`` for that, which is right here as well. A task that it runs starts an event loop
+        where one runs already, whatever test it is in.
+        """
+        scope, bodies = one.site.scope, self._bodies
+        calls = self._calls_in(one.value, scope)
+        self.in_loop |= {site.node for site in calls if self._symbols.resolve(site.node.func, scope) in bodies}
+        return any(site.node in self.in_loop for site in calls) or bool(self._coroutines_used_in(one.value, scope))
+
+    def _coroutines_used_in(self, value: libcst.BaseExpression | None, scope: Scope) -> list[libcst.CSTNode]:
+        """Return the calls in a lambda that give a coroutine in 2.0."""
+        return [
+            site.node
+            for site in self._calls_in(value, scope)
+            if self._is_coroutine_at(site.node.func, site)
+            or site_of(site.node, site.module, self._symbols) in self._in_lambdas
+        ]
+
+    def _calls_in(self, value: libcst.BaseExpression | None, scope: Scope) -> list[Site[libcst.Call]]:
+        """Return the calls in a lambda, which a variable may have; none for anything else."""
+        if isinstance(value, libcst.Name):
+            _, bindings = self._symbols.possible_bindings(value.value, scope)
+            value = bindings[0].value if len(bindings) == 1 and isinstance(bindings[0], Assigned) else None
+        code = self._graph.clients.code[scope.module] if isinstance(value, libcst.Lambda) else Code()
+        return [site for site in code.calls if any(node is value for node in site.within)]
+
+    def _is_coroutine_at(self, node: libcst.BaseExpression, site: Site[libcst.BaseExpression]) -> bool:
+        """Tell whether an expression in a test is a coroutine function in 2.0, or was one before."""
+        what = self._stands_for(node, site)
+        is_one = isinstance(what, _Coroutine) or what is _Other.ALREADY
+        return is_one or self._graph.is_request(node, site.scope)
+
+    @cached_property
+    def _bodies(self) -> dict[str, str]:
+        """The tasks that are split, each with its body."""
+        return bodies_of_tasks(self._analysis)
+
     def _becomes_async(self, one: _Replaced, name: libcst.CSTNode | None) -> bool:
         """
         Make a plain mock an ``AsyncMock``, by the name of its class where a test makes it, or report it.
@@ -702,8 +781,8 @@ class Patches:
         was no coroutine before. A test that is left without one keeps it.
         """
         holder = self._holder(one.site)
-        has_finding = is_covered(holder, self._analysis)
-        if is_left(holder, self._analysis) and not has_finding:
+        has_finding = self._analysis.is_in_left_test(holder)
+        if holder in self._analysis.facts.in_left_test and not has_finding:
             return False
         if name is None or has_finding:
             self._report("CV051", one, NO_COROUTINE.format(one.text, "a plain mock"), GIVE_MOCK)
@@ -759,7 +838,7 @@ class Patches:
 
     def _raises(self, one: _Replaced) -> bool:
         """Tell whether a call of the mock that ``patch`` makes raises an exception."""
-        effect = self._option(one, SIDE_EFFECT)
+        effect = self._option(one, names.SIDE_EFFECT)
         return effect is not None and is_exception(effect, one.site.scope, self._symbols)
 
     def kind_of(self, value: libcst.BaseExpression | None, scope: Scope) -> _Kind:
@@ -893,28 +972,6 @@ def is_session_dependency(node: libcst.BaseExpression, scope: Scope, symbols: Sy
     return symbols.canonical(symbols.resolve(node, scope) or "") == names.GET_SESSION
 
 
-class _Names(NameReader):
-    def __init__(self) -> None:
-        super().__init__()
-        self.found: set[libcst.Name] = set()
-
-    def read(self, node: libcst.Name | libcst.Attribute) -> None:
-        if isinstance(node, libcst.Name):
-            self.found.add(node)
-
-
-def _names_in(node: libcst.CSTNode) -> set[libcst.Name]:
-    """Return the names that some code reads or assigns."""
-    names_ = _Names()
-    node.visit(names_)
-    return names_.found
-
-
-def site_of(node: libcst.CSTNode, module: str, symbols: SymbolIndex) -> CallSite:
-    """Return the place of a node of an indexed module."""
-    return CallSite(module, *astuple(symbols.span_of(module, node)))
-
-
 def reported_calls(analysis: Analysis) -> set[CallSite]:
     """Return the calls that the analysis reports: what else is wrong there follows from that."""
     return {item.site for item in analysis.blocked if item.code is not None and item.cause is None}
@@ -926,31 +983,6 @@ def is_inside(place: CallSite, one: Unfollowed) -> bool:
     span = one.span
     is_there = (span.line, span.column) <= start and end <= (span.end_line, span.end_column)
     return place.module == one.module and is_there
-
-
-def split_tasks(analysis: Analysis) -> dict[str, Shape]:
-    """Return the tasks that are split, by their full names, each with its shape."""
-    tasks = analysis.tasks.items()
-    return {name: cast("Shape", task.shape) for name, task in tasks if task.state == "split"}
-
-
-def is_left(function: str, analysis: Analysis) -> bool:
-    """Tell whether a function is a test that is not changed because of the sync code that it uses, or is in one."""
-    return is_covered(function, analysis) or analysis.facts.left_with(function) in analysis.facts.left
-
-
-def is_covered(function: str, analysis: Analysis) -> bool:
-    """
-    Tell whether the finding of a test for what it does with sync code is about a function: the test, or one in it.
-
-    To await what else the test does is a part of the edit that it asks for. A test that is left without a finding has
-    a sync session of its own, and may still do what does not work with an async client.
-    """
-    while function:
-        if function in analysis.sync_tests:
-            return True
-        function = function.rpartition(f".{LOCALS}.")[0]
-    return False
 
 
 def _is_true(node: libcst.BaseExpression | None) -> bool:

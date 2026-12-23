@@ -20,8 +20,8 @@ import libcst.matchers as m
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import Thing
-from kwik_migrate.convert.import_edits import names_taken
 from kwik_migrate.convert.inference import argument
+from kwik_migrate.convert.mentions import names_taken
 from kwik_migrate.convert.sites import Code, Site
 
 if TYPE_CHECKING:
@@ -257,11 +257,17 @@ class Clients:
     def _request(self, site: Site[libcst.Call]) -> str | None:
         """Return the coroutine that a call of a client gives, and note a call of what is one for some callers only."""
         target = self.method_named(site.node.func, site.scope)
-        if target is None and (looked_up := self._looked_up(site.node.func, site.scope)) is not None:
-            holder, method = looked_up
-            if method in names.CLIENT_COROUTINES and any(self._are_clients(holder, site.scope)):
-                self.mixed.add(site.node)
+        if target is None and self._is_request_for_some(site.node.func, site.scope):
+            self.mixed.add(site.node)
         return target
+
+    def is_request(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether an expression names a method that sends a request, of what is a client for some callers."""
+        return self.method_named(expression, scope) is not None or self._is_request_for_some(expression, scope)
+
+    def _is_request_for_some(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
+        holder, method = self._looked_up(expression, scope) or (None, None)
+        return holder is not None and method in names.CLIENT_COROUTINES and self.is_client_for_some(holder, scope)
 
     def method_named(self, expression: libcst.BaseExpression, scope: Scope) -> str | None:
         """
@@ -317,9 +323,11 @@ class Clients:
     def _names_client(self, site: Site[libcst.Call]) -> bool:
         """Tell whether a client, or a method of it, is given to a thread."""
         return any(
-            isinstance(node, libcst.Name) and not self._all.is_bound(node) and self.is_any_client(node, site.scope)
+            isinstance(node, libcst.Name | libcst.Attribute)
+            and not self._all.is_bound(node)
+            and self.is_any_client(node, site.scope)
             for arg in site.node.args
-            for node in m.findall(arg.value, m.Name())
+            for node in m.findall(arg.value, m.Name() | m.Attribute())
         )
 
 

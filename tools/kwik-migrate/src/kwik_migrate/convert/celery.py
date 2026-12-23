@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.calls import CallEdge
     from kwik_migrate.convert.config import Config
-    from kwik_migrate.convert.symbols import FunctionInfo
+    from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
     from kwik_migrate.convert.task_shapes import Plain
     from kwik_migrate.convert.transform import ModuleContext
     from kwik_migrate.index import ModuleInfo
@@ -53,6 +53,9 @@ MAKES_EAGER = (
     | m.DictElement(key=SAYS_EAGER)
 )
 """What gives a value to the option that makes tasks run where they are sent."""
+IMPORTS = m.SimpleStatementLine([m.Import() | m.ImportFrom()])
+RUNS_BODY = m.SimpleStatementLine([m.Return(m.Call(args=[m.Arg(m.Name() | m.Attribute(), star=""), m.ZeroOrMore()]))])
+"""The statements of a task that was split before, besides its docstring: it may have to import the runner itself."""
 
 CALLED = "`{}` is a task whose runner starts an event loop, and it is called where one runs already, in {}"
 SEND = "send it with `.delay(...)`, or await what it does with the session of the caller"
@@ -82,6 +85,33 @@ def split_tasks(analysis: Analysis) -> dict[str, str]:
         for name, task in analysis.tasks.items()
         if task.shape is not None
     }
+
+
+def bodies_of_tasks(analysis: Analysis) -> dict[str, str]:
+    """Return the tasks that are split, now or before, each with the coroutine function that has its body."""
+    functions = analysis.facts.symbols.functions
+    before = {
+        name: _body_run_by(functions[name], analysis.facts.symbols)
+        for name, task in analysis.tasks.items()
+        if task.shape is None and task.starts_loop
+    }
+    return split_tasks(analysis) | {name: body for name, body in before.items() if body is not None}
+
+
+def _body_run_by(task: FunctionInfo, symbols: SymbolIndex) -> str | None:
+    """Return the coroutine function that a task runs with its own arguments, when it does nothing else."""
+    block = task.node.body
+    statements = block.body if isinstance(block, libcst.IndentedBlock) else [libcst.SimpleStatementLine(block.body)]
+    *others, last = statements[int(task.node.get_docstring() is not None) :] or [None]
+    if not all(m.matches(one, IMPORTS) for one in others) or not m.matches(last, RUNS_BODY):
+        return None
+    call = cast("libcst.Call", cast("libcst.Return", cast("libcst.SimpleStatementLine", last).body[0]).value)
+    body, *given = call.args
+    name = symbols.resolve(body.value, task.scope) or ""
+    is_run = symbols.resolve(call.func, task.scope) == f"{names.ASYNC_RUNNER}.run"
+    is_body = is_run and name in symbols.functions and symbols.functions[name].is_async
+    own = [libcst.Module([]).code_for_node(arg.with_changes(comma=libcst.MaybeSentinel.DEFAULT)) for arg in given]
+    return name if is_body and [one.strip() for one in own] == [*_passed(task.node.params)] else None
 
 
 class CeleryTasks(Hook):

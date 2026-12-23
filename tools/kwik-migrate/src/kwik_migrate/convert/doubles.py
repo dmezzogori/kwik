@@ -33,6 +33,7 @@ import libcst
 import libcst.matchers as m
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.called import find_called
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.held_reads import as_assigned
 from kwik_migrate.convert.inference import argument, without_subscript
@@ -42,16 +43,12 @@ from kwik_migrate.convert.patches import (
     MANY,
     MOCKS,
     PLAIN_MOCKS,
-    SIDE_EFFECT,
-    Patches,
-    is_covered,
     is_exception,
-    is_left,
     listed,
-    site_of,
 )
 from kwik_migrate.convert.scopes import Assigned, Entered, RawFunction, Received
 from kwik_migrate.convert.sites import Code
+from kwik_migrate.convert.task_shapes import site_of
 from kwik_migrate.convert.tests_graph import graph_of
 
 if TYPE_CHECKING:
@@ -61,7 +58,6 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.scopes import Binding, Scope
     from kwik_migrate.convert.sites import Site
-    from kwik_migrate.convert.tests_graph import FixtureGraph
     from kwik_migrate.report import Entry
 
 GIVEN_MOCK = "in 2.0 {0}, and the mock that is given here as `{1}` has no coroutine for that"
@@ -102,7 +98,7 @@ OF_KWIK = {"context": ("session", ANY), "session": (ANY,)}
 """What the coroutines of kwik await of their arguments."""
 CONTEXT_FIELDS = ("session", "user")
 RETURNED = "return_value"
-OF_MOCKS = frozenset({RETURNED, SIDE_EFFECT, "called", "call_count", "call_args", "call_args_list"})
+OF_MOCKS = frozenset({RETURNED, names.SIDE_EFFECT, "called", "call_count", "call_args", "call_args_list"})
 ASSERTS, MAGIC = "assert_", "__"
 """How the methods start that a mock has of its own, and those that an ``AsyncMock`` has as plain ones."""
 MAX_CALLS = 6
@@ -130,18 +126,14 @@ class _Run:
 
 def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
     """Return an entry for each such object in the tests of a project."""
-    graph = graph_of(analysis)
-    patches = Patches(analysis, graph)
-    for module in graph.clients.code:
-        patches.read(module)
-    return [*_Doubles(analysis, graph, patches).read()]
+    return [*_Doubles(analysis).read()]
 
 
 class _Doubles:
     """Finds these objects in the tests of a converted project."""
 
-    def __init__(self, analysis: Analysis, graph: FixtureGraph, patches: Patches) -> None:
-        self._analysis, self._graph, self._patches = analysis, graph, patches
+    def __init__(self, analysis: Analysis) -> None:
+        self._analysis, self._graph, self._patches = analysis, graph_of(analysis), analysis.patches
         self._symbols = analysis.facts.symbols
         self._calls: dict[RawFunction, list[tuple[libcst.Call, str, set[str]]]] = {}
         self._reported: set[libcst.Call | str] = set()
@@ -153,8 +145,10 @@ class _Doubles:
             for site in code.calls:
                 # Where the test or the call has a finding, the mock has its own: once that is settled, what is called
                 # is no new coroutine any more, and nothing is said of the mock.
-                if is_covered(site.caller, self._analysis) or not is_left(site.caller, self._analysis):
-                    yield from self._given_to(site)
+                if self._analysis.is_in_left_test(site.caller) or site.caller not in self._analysis.facts.in_left_test:
+                    yield from self._given_to(site, site.node)
+                    started = [one.call for one in find_called([site], self._symbols) if one.runs is not None]
+                    yield from (entry for call in started for entry in self._given_to(site, call))
             for node, site in (*((one.node, one) for one in code.reads), *((one.node.func, one) for one in code.calls)):
                 for holder, path, at in self._parts_of(node, site):
                     yield from self._on_result(self._mocks(holder, at) if _is_of_result(path) else (), site)
@@ -170,10 +164,10 @@ class _Doubles:
 
     # -- where they are ----------------------------------------------------------------------------------------
 
-    def _given_to(self, site: Site[libcst.Call]) -> Iterator[Entry]:
-        """Yield the entries for what a call gives to code of the project."""
-        for callee in self._callees(site.node, site.scope):
-            given = self._given(site.node, callee)
+    def _given_to(self, site: Site[libcst.Call], call: libcst.Call) -> Iterator[Entry]:
+        """Yield the entries for what a call gives to code of the project: ``site``, or what that runs in a thread."""
+        for callee in self._callees(call, site.scope):
+            given = self._given(call, callee)
             made = {name: [*self._made(value, site.scope)] for name, value in given.items()}
             doubles = {name for name, calls in made.items() if any(self._is_double(*call) for call in calls)}
             for name, calls in made.items():
@@ -526,7 +520,7 @@ class _Doubles:
         for path, value, evaluated in self._set_on(call, scope, site):
             above, place = path[:-1], len(path) - 1
             is_called = above == chain[:place] and chain[place : place + 1] in {(), (RETURNED,)}
-            if is_called and path[-1] == SIDE_EFFECT and is_exception(value, evaluated, self._symbols):
+            if is_called and path[-1] == names.SIDE_EFFECT and is_exception(value, evaluated, self._symbols):
                 return True
             rest = chain[len(path) :]
             if len(path) <= len(chain) and all(one in {name, ANY} for name, one in zip(path, chain, strict=False)):
@@ -546,7 +540,7 @@ class _Doubles:
                 found = [path for holder, path in parts if any(one is call for one, _ in self._mocks(holder, stored))]
                 for path in found:
                     # A mock stands for each of its attributes, but ``x.y.return_value`` is what ``y`` returns.
-                    if path[0] not in {RETURNED, SIDE_EFFECT} or path is found[-1]:
+                    if path[0] not in {RETURNED, names.SIDE_EFFECT} or path is found[-1]:
                         yield path, stored.node, stored.scope
 
     def _is_async(self, spec: libcst.BaseExpression, scope: Scope, chain: Path) -> bool:

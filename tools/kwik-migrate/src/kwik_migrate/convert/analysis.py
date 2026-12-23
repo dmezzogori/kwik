@@ -112,6 +112,7 @@ from kwik_migrate.convert.hidden_names import HiddenNames
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.listeners import Listeners
 from kwik_migrate.convert.out_of_sight import OutOfSight
+from kwik_migrate.convert.patches import Patches
 from kwik_migrate.convert.references import RIGHT
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.roots import ALREADY_ASYNC, CONFIGURED, EXTERNAL_OVERRIDE, FIXTURE, SEED, TEST
@@ -325,6 +326,11 @@ class Analysis:
     def held_managers(self) -> HeldManagers:
         """The async context managers that no ``with`` enters where they are made, and which of them have an entry."""
         return HeldManagers(self)
+
+    @cached_property
+    def patches(self) -> Patches:
+        """What the tests put in the place of something else: all their modules are read for it, and so once for all."""
+        return Patches(self)
 
     @cached_property
     def reported(self) -> frozenset[CallSite]:

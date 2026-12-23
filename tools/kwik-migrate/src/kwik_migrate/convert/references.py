@@ -95,9 +95,9 @@ class References:
         Return the functions of the project or of kwik that a test puts a function in the place of.
 
         That is what ``monkeypatch.setattr(target, "name", function)`` and ``patch.object(target, "name", function)``
-        do, also with the function as the ``side_effect`` of a mock.
+        do, also with the function in ``partial``, or as the ``side_effect`` of a mock.
         """
-        call, scope = reference.call, self._scope(reference)
+        call, scope = reference.receiver, self._scope(reference)
         if call is not None and not self._is_replacing(call, scope):  # it may be a mock with the function
             is_effect = _keyword(call, reference.node) == names.SIDE_EFFECT
             call = self._graph.code.receivers.get(call) if is_effect else None

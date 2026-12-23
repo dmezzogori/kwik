@@ -161,6 +161,7 @@ APP = {
         async def already(): return 1
         async def current(): return create_session(create_engine(None)).scalar(1)
         def hashed(): return get_password_hash("x")
+        def hashed_later(): return crud_books.get(entity_id=1, context=None)
         def get_book(session: Session): yield session.scalar(1)
         router = APIRouter()
         @router.get("/")
@@ -206,6 +207,7 @@ def entries_apart(tmp_path: Path, files: dict[str, str], header: str, tests: lis
 
 
 PATCHES = """
+import functools
 import json
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, Mock, create_autospec, patch
@@ -310,14 +312,35 @@ async def give_async(): return 1
             patch("app.services.Gateway", side_effect=ValueError)
             patch("app.services.Gateway", MagicMock(side_effect=ValueError("a")))
             four = MagicMock(); four.side_effect = ValueError; monkeypatch.setattr(services, "Gateway", four)
+            monkeypatch.setattr(services, "add_book", lambda context: crud_users.get(entity_id=1, context=context))
+            patch("app.services.add_book", lambda context: services.gateway.send(context))
+            services.add_book = lambda context: crud_users.get(entity_id=1, context=context)
+            services.already = lambda: services.hashed_later()
+            patch.object(Gateway, "send", lambda self, context: services.add_book(context))
+            monkeypatch.setattr(services, "add_book", client.post)
+            monkeypatch.setattr(services, "add_book", functools.partial(client.get, "/"))
+            patch("app.services.add_book", functools.partial(services.hashed_later))
+            services.add_book = getattr(client, "get")
+            monkeypatch.setattr(client, "get", client.post)
+            monkeypatch.setattr(session, "commit", session.flush)
             """,
             None,
+        ),
+        # What it uses in another way has to be awaited: one that is ``async def`` is right in both places.
+        (
+            """
+            monkeypatch.setattr(services, "add_book", lambda context: crud_users.get(entity_id=1, context=context).id)
+            services.add_book = lambda context: [crud_users.get(entity_id=1, context=context)]
+            patch("app.services.add_book", lambda context: crud_users.get(entity_id=services.already(), context=1))
+            """,
+            "CV030",
         ),
         # What does not.
         (
             """
             monkeypatch.setattr(services, "add_book", lambda _: 1)
-            monkeypatch.setattr(services, "add_book", lambda context: crud_users.get(entity_id=1, context=context))
+            monkeypatch.setattr(services, "add_book", lambda context: unknown.load(context))
+            monkeypatch.setattr(session, "commit", lambda: None)
             monkeypatch.setattr("app.services.add_book", give)
             monkeypatch.setattr(target=services, name="add_book", value=give, raising=False)
             patch.object(services, "add_book", new=give)
@@ -397,7 +420,8 @@ def test_patches(tmp_path: Path, patches: str, code: str | None) -> None:
     """Each is reported once when what takes the place of something does not do what it has to, or may not."""
     lines = dedent(patches).strip().splitlines()
     body = "".join(f"    {line}\n" for line in lines)
-    source = f"{PATCHES.lstrip()}def test_a(monkeypatch, mocker, unknown, factory, other: MockerFixture):\n{body}"
+    names = "monkeypatch, mocker, client, session, unknown, factory, other: MockerFixture"
+    source = f"{PATCHES.lstrip()}def test_a({names}):\n{body}"
     found = converted(tmp_path, test_a=source)
     assert entries_at(found, "test_a", source) == ({} if code is None else dict.fromkeys(lines, code))
     assert found.files["tests/test_a.py"].endswith(body)
@@ -1318,6 +1342,7 @@ def both(client): return client, 1
             first, *rest = client, 1
             tail = *STATE, client
             for one in (client, other): one.get("/")
+            for one in (client, client): one.get("/")
             wrap((client, 1))
             def each(): yield client, 1
             wrap(both)
@@ -1358,6 +1383,50 @@ def test_uses_of_the_client(tmp_path: Path, uses: str, code: str | None) -> None
         # Each request is awaited, but for those of the two sync clients, and what only builds one.
         others = ("other.get", "mine.get", "build_request")
         assert found.files["tests/test_a.py"].count("await ") == uses.count('"/")') - len(others)
+
+
+@pytest.mark.parametrize(
+    ("call", "codes"),
+    [
+        ("wrap(lambda: services.add_book(MagicMock()))", "CV030 CV050"),
+        ("any(services.add_book(MagicMock()) for _ in 'ab')", "CV034 CV050"),
+        ("functools.partial(services.add_book, MagicMock())()", "CV022 CV050"),
+        ("await asyncio.to_thread(services.add_book, MagicMock())", "CV050"),
+        ("await asyncio.to_thread(services.add_book, context=MagicMock())", "CV050"),
+        ("await asyncio.to_thread(services.one)", ""),
+        ("monkeypatch.setattr(services, 'load', lambda _: services.add_book(MagicMock()))", "CV050"),
+        ("event.listen(session, 'after_commit', lambda _: services.add_book(MagicMock()))", "CV050 CV072"),
+    ],
+)
+def test_a_mock_in_a_call_that_has_an_entry(tmp_path: Path, call: str, codes: str) -> None:
+    """The mock has its own as well: once the call is corrected, nothing shows that it needs a coroutine."""
+    source = (
+        "import asyncio\nimport functools\nfrom unittest.mock import MagicMock\nfrom sqlalchemy import event\n"
+        f"from vendor import wrap\nfrom app import services\nasync def test_a(session, monkeypatch):\n    {call}\n"
+    )
+    found = converted(tmp_path, test_a=source)
+    assert entries_at(found, "test_a", source) == ({call: codes} if codes else {})
+
+
+def test_a_client_in_a_thread_that_the_analysis_knows(tmp_path: Path) -> None:
+    """It says what to do, or does it, where the client has a type of its own."""
+    lines = [
+        "asyncio.to_thread(identity.token_for, None)",
+        "asyncio.to_thread(self.identity.token_for, None)",
+        "Thread(target=self.identity.token_for).start()",
+        "await asyncio.to_thread(identity.token_for, None)",
+    ]
+    source = (
+        "import asyncio\nfrom threading import Thread\nimport pytest\n"
+        "from kwik.testing import IdentityAwareTestClient\n"
+        "class TestIn:\n    @pytest.fixture(autouse=True)\n    def setup(self, client):\n"
+        "        self.identity = IdentityAwareTestClient(client)\n"
+        f"    async def test_a(self, identity: IdentityAwareTestClient):\n{indent('\n'.join(lines), ' ' * 8)}\n"
+    )
+    found = converted(tmp_path, test_a=source)
+    # A function has one entry for all threads that the analysis reports.
+    assert entries_at(found, "test_a", source) == {lines[0]: "CV022", lines[2]: "CV061"}
+    assert f"{' ' * 8}await identity.token_for(None)\n" in found.files["tests/test_a.py"]
 
 
 @pytest.mark.parametrize(
@@ -1984,7 +2053,7 @@ def test_reads_after_a_request_of_a_fixture(
         ("session.expire(one)\none.title", "CV037"),
         ("client.get('/')\nsession.expire(one)\none.title", "CV037"),
         ("session.expire(one)\none.title; client.get('/')", "CV037"),
-        ("session.expire(one)\nlater = lambda: client.get('/')\none.title", "CV037"),
+        ("session.expire(one)\nmake(lambda: client.get('/'))\none.title", "CV037"),
         # What a request does not load again.
         ("session.expire(one)\nclient.get('/')\none.pages", "CV053"),
         ("session.expire(given)\nclient.get('/')\ngiven.pages", "CV037"),
@@ -1994,11 +2063,12 @@ def test_reads_of_what_was_expired_before_a_request(tmp_path: Path, lines: str, 
     """The client reads the columns again of what the session holds."""
     source = (
         "from app.crud import crud_books\nfrom app.models import Book\ndef send(c): return c.get('/')\n"
-        "def test_a(client, session, admin_context, given: Book):\n"
+        "def test_a(client, session, admin_context, given: Book, make):\n"
         f"    one = {CREATED}\n{indent(lines, '    ')}\n"
     )
     found = converted(tmp_path, test_a=source)
-    assert entries_at(found, "test_a", source) == ({} if code is None else {lines.splitlines()[-1]: code})
+    in_lambda = {line: "CV030" for line in lines.splitlines() if "lambda" in line}
+    assert entries_at(found, "test_a", source) == in_lambda | ({} if code is None else {lines.splitlines()[-1]: code})
 
 
 def test_how_to_load_what_a_request_unloads(tmp_path: Path) -> None:
@@ -2066,7 +2136,8 @@ def test_reads_after_a_request_of_a_helper(tmp_path: Path, before: str, code: st
         f"    {before}\n    assert one.pages\n"
     )
     found = converted(tmp_path, test_a=source)
-    assert entries_at(found, "test_a", source) == {"assert one.pages": code}
+    in_lambda = {before: "CV030"} if "lambda" in before else {}
+    assert entries_at(found, "test_a", source) == in_lambda | {"assert one.pages": code}
 
 
 def test_client_fixtures_at_several_levels(tmp_path: Path) -> None:

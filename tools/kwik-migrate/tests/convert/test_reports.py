@@ -63,6 +63,12 @@ BOUND = (
     "    with session_scope(session=create_session(engine), commit=True) as db:\n        "
 )
 """A task of Celery that cannot be split."""
+CLIENT = (
+    "from kwik.testing import IdentityAwareTestClient\ndef test_a(client, session, x):\n"
+    "    who = IdentityAwareTestClient(client)\n    "
+)
+PLACE = "import MODULE as target\ndef test_a(monkeypatch, client, x):\n    monkeypatch.setattr(target, 'load', "
+"""A test with a client that has a type, and one that puts something in the place of a coroutine function."""
 OWN_CONTEXT = "of_context(Context(create_session(create_engine(1)), None))"
 
 
@@ -711,6 +717,31 @@ MEETINGS = [
         test=f"{FACTORY}def test_a(make):\n    go(make)  # CV011\n",
         is_lost=True,
     ),
+    # -- the clients, mocks and patches of tests
+    # A lambda in the place of a coroutine function: right when it gives a coroutine, or it has to be another one.
+    Meeting("CV030", LOAD, test=f"{PLACE}lambda: {KWIK})\n"),
+    Meeting("CV051", LOAD, test=f"{PLACE}lambda: [{KWIK}])  # CV030\n"),
+    Meeting("CV010", LOAD, test=f"{PLACE}lambda: x.load())  # CV051\n"),
+    # So is a request of the client, or a ``partial``.
+    Meeting("CV050", LOAD, test=f"{PLACE}client.get)\n"),
+    Meeting("CV010", LOAD, test=f"{PLACE}partial(crud_users.get, entity_id=1, context=None))\n"),
+    # The requests of a client whose class shows what they are.
+    Meeting("CV010", "", test=f"{CLIENT}partial(who.token_for, None)  # CV011\n"),
+    Meeting("CV010", "", test=f"{CLIENT}threading.Thread(target=who.token_for).start()  # CV061\n"),
+    Meeting("CV061", "", test=f"{CLIENT}asyncio.to_thread(who.token_for, None)  # CV022\n"),
+    # What the listener of a commit does with the client comes after the listener.
+    Meeting("CV061", "", test=f"{CLIENT}event.listen(session, 'after_commit', client.close)  # CV072\n"),
+    Meeting("CV061", "", test=f"{CLIENT}event.listen(session, 'after_commit', lambda _: client.close())  # CV072\n"),
+    # Two coroutines in one lambda, or in a test that stays sync, of which one was a coroutine before a second run.
+    Meeting("CV010", LOAD, test=f"{CLIENT}made(lambda: client.get(load()))  # CV030\n"),
+    Meeting(
+        "CV010",
+        LOAD,
+        test=(
+            "import unittest\nclass TestOld(unittest.TestCase):\n    def test_a(self):\n"
+            "        crud_users.get(entity_id=load(), context=None)  # CV054\n"
+        ),
+    ),
 ]
 ALONE = (
     f"{REPO}{LOAD}{ROUTE}made(session.get(Book, 1).shelf)  # CV045\n"
@@ -734,10 +765,13 @@ ALONE_IN_TESTS = (
     f"{FIXTURE}role_factory():  # CV081\n    return made\n{FIXTURE}regular_user():  # CV082\n    return 1\n"
     "def test_b(sync_session):  # CV027\n    Context(sync_session, None)\n"
     "def test_c(engine):  # CV083\n    create_session(engine).scalar(select(Book))\n"
+    "def test_d(client, monkeypatch):\n    client.close()  # CV061\n"
+    "    monkeypatch.setattr(alone, 'load', made)  # CV050\n"
+    "    monkeypatch.setattr(alone, 'load', lambda: 1)  # CV051\n"
 )
 """The same in tests."""
-OF_TESTS = "import pytest\nfrom sqlalchemy import select\n"
-TESTS_ALONE = f"{IMPORTS}{OF_TESTS}from app.alone import load\n{ALONE_IN_TESTS}"
+OF_TESTS = "import threading\nimport pytest\nfrom sqlalchemy import select\n"
+TESTS_ALONE = f"{IMPORTS}{OF_TESTS}from app import alone\nfrom app.alone import load\n{ALONE_IN_TESTS}"
 
 
 def modules_of(number: int, one: Meeting) -> dict[str, str]:

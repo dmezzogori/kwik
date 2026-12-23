@@ -238,8 +238,8 @@ class _Reader:
         # The scope has rolled back before.
         closing += [line for line in self._raising if _calls_alone(line) in {(one, "rollback") for one in variables}]
         dropped = [line for line in (settings.line, engine.line, session.line, *closing) if line is not None]
-        allowed = _names_in(*dropped, item)
-        allowed |= {node: None for node in _names_in(statement.body, *later) if node.value == name}
+        allowed = names_in(*dropped, item)
+        allowed |= {node: None for node in names_in(statement.body, *later) if node.value == name}
         self._check_names({engine.name: ENGINE_USED} | dict.fromkeys(variables, SESSION_USED), name, allowed)
         self._check_functions({one for one in (engine.name, *variables) if one is not None})
         return Plain(
@@ -352,7 +352,7 @@ class _Reader:
         made = self._assigned_before(value.value)
         if made is None or len(bindings) > 1:
             return _Made(None)
-        others = _names_in(self._info.node.body).keys() - _names_in(made.line).keys() - {value}
+        others = names_in(self._info.node.body).keys() - names_in(made.line).keys() - {value}
         uses = [node for node in others if node.value == made.name]
         if not all(self._is_read(node) for node in uses if self._at(node) < self._at(scope)):
             return _Made(None)
@@ -382,7 +382,7 @@ class _Reader:
         self, reasons: Mapping[str | None, str], session: str | None, allowed: Collection[libcst.Name]
     ) -> None:
         """Refuse a task that has a name of ``reasons`` where it is not ``allowed``, or binds ``session`` again."""
-        for node in _names_in(self._info.node.body):
+        for node in names_in(self._info.node.body):
             if node.value in reasons and node not in allowed:
                 self._fail(node, reasons[node.value])
         for binding in self._info.scope.bindings.get(session or "", ()):
@@ -413,7 +413,7 @@ class _Reader:
     def _has_session(self, own: Collection[str], scope: Scope, *nodes: libcst.CSTNode) -> bool:
         """Tell whether some code of the task has a name of ``own`` in it, or an object made with its session."""
         read = self._symbols.origins.value
-        return any(node.value in own or self._is_made_here(read(node, scope)) for node in _names_in(*nodes))
+        return any(node.value in own or self._is_made_here(read(node, scope)) for node in names_in(*nodes))
 
     def _is_made_here(self, value: Value) -> bool:
         """Tell whether a value depends on the session of the task."""
@@ -536,8 +536,8 @@ def _mentions_in(*nodes: libcst.CSTNode) -> dict[libcst.Name | libcst.Attribute,
     return names_.found
 
 
-def _names_in(*nodes: libcst.CSTNode) -> dict[libcst.Name, None]:
-    """Return the plain ones."""
+def names_in(*nodes: libcst.CSTNode) -> dict[libcst.Name, None]:
+    """Return the plain names that some code reads or assigns, in the order of the source."""
     return {node: None for node in _mentions_in(*nodes) if isinstance(node, libcst.Name)}
 
 

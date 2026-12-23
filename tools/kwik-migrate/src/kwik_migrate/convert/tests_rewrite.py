@@ -22,24 +22,24 @@ from typing import TYPE_CHECKING, cast
 import libcst
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.advice import AWAIT_ELSEWHERE, FIXES
 from kwik_migrate.convert.analysis import analyse
+from kwik_migrate.convert.celery import bodies_of_tasks, split_tasks
 from kwik_migrate.convert.client_uses import ClientUses
 from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
+from kwik_migrate.convert.findings import PLACES
 from kwik_migrate.convert.patches import (
     ASYNC_MOCK,
-    Patches,
     given_by_override,
-    is_left,
     is_plain_override,
     is_session_dependency,
     listed,
     overrides_in,
     reported_calls,
-    site_of,
-    split_tasks,
 )
 from kwik_migrate.convert.scopes import GET_FIXTURE, LOCALS, Assigned
 from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
+from kwik_migrate.convert.task_shapes import site_of
 from kwik_migrate.convert.tests_graph import FixtureGraph
 from kwik_migrate.convert.transform import Hook
 from kwik_migrate.convert.type_names import type_names
@@ -71,7 +71,7 @@ RESPONSE = "`{}` annotates a response of kwik's client, which is an `{}` in 2.0"
 RENAME = "name `{}`"
 RUNS_TASK = "`{}` starts an event loop with its runner, and is run here where one runs already"
 AWAIT_BODY = "`await {}(...)` in its place, in a test with the fixture `task_runner`"
-WITHOUT_RUNNER = "`{}` awaits `{}`, which needs the fixture `task_runner` outside a worker"
+WITHOUT_RUNNER = "`{}` leads to {}, which needs the fixture `task_runner` outside a worker"
 FOR_EACH_TEST = "make it a fixture for each test, without a wider `scope`, and request `task_runner` in it"
 
 
@@ -107,39 +107,44 @@ def with_task_calls(analysis: Analysis) -> Analysis:
     Return the analysis with the calls in tests that run a task which is split: they await its body.
 
     Which tasks are split is known only once the project is analysed, so it is analysed again when tests call one. A
-    call that nothing can await stays, since the runner starts there as before, unless a loop runs there in the end.
+    call that nothing can await stays, since the runner starts there as before, unless a loop runs there in the end. One
+    in a lambda, a property or the like stays in any case, and so does that of a task that was split before: where a
+    loop runs, these are reported.
     """
-    facts, bodies = analysis.facts, _bodies_of_tasks(analysis)
+    facts, bodies = analysis.facts, bodies_of_tasks(analysis)
     graph = facts.fixtures
     if not bodies or not isinstance(graph, FixtureGraph):
         return analysis
-    sites = [site for code in graph.clients.code.values() for site in code.calls]
-    called = {site: bodies[task] for site in sites if (task := _task_called(site, analysis, RUN)) in bodies}
+    sites, split = [site for code in graph.clients.code.values() for site in code.calls], split_tasks(analysis)
+    called = {site: task for site in sites if (task := _task_called(site, analysis, RUN)) in split}
+    called = {site: task for site, task in called.items() if _why_not_there(site, analysis) is None}
     left = {site for site in called if _has_no_loop(site, analysis)}
     running, tests = _in_loop(analysis), _tests_behind({site.caller for site in called.keys() - left}, analysis)
     calls = {
-        site.node: body
-        for site, body in called.items()
+        site: task
+        for site, task in called.items()
         if site not in left or site.caller in running or tests & _tests_behind({site.caller}, analysis)
     }
-    if not calls:
+    with_runner: dict[str, set[str]] = {}
+    for site in sites:
+        body = bodies[calls[site]] if site in calls else facts.symbols.resolve(site.node.func, site.scope) or ""
+        # ``unittest`` does not fill the parameters of its tests.
+        behind = _tests_behind({site.caller}, analysis) - facts.kept.keys() if body in bodies.values() else ()
+        for one in behind:
+            # A body that is awaited already comes from an earlier run: that one has made the tests request the fixture.
+            if site in calls or _outlives_a_test(one, facts.symbols):
+                with_runner.setdefault(one, set()).add(body)
+    if not with_runner and not calls:
         return analysis
-    callers = {site.caller for site in called if site.node in calls}
     graph = replace(
         graph,
-        calls={**graph.calls, **calls},
-        unproven={call: targets for call, targets in graph.unproven.items() if call not in calls},
-        task_calls=calls,
-        # ``unittest`` does not fill the parameters of its tests.
-        with_runner=frozenset(_tests_behind(callers, analysis) - facts.kept.keys()),
+        calls={**graph.calls, **{site.node: bodies[task] for site, task in calls.items()}},
+        # The task is what the source calls there, and has the code that the body gets.
+        unproven={**graph.unproven, **{site.node: (task,) for site, task in calls.items()}},
+        task_calls={site.node: bodies[task] for site, task in calls.items()},
+        with_runner={name: tuple(sorted(found)) for name, found in with_runner.items()},
     )
     return analyse(facts.symbols, facts.roots, facts.config, facts.manifest, graph)
-
-
-def _bodies_of_tasks(analysis: Analysis) -> dict[str, str]:
-    """Return the tasks that are split, each with the coroutine function that has its body, by their full names."""
-    functions = analysis.facts.symbols.functions
-    return {name: f"{functions[name].module}.{shape.body}" for name, shape in split_tasks(analysis).items()}
 
 
 def _in_loop(analysis: Analysis) -> frozenset[str]:
@@ -151,14 +156,20 @@ def _has_no_loop(site: Site[libcst.Call], analysis: Analysis) -> bool:
     """
     Tell whether nothing awaits a call, and no event loop runs there unless something else needs one.
 
-    That is so in a lambda, in a test that ``unittest`` runs, and in a fixture that lives longer than a test.
+    That is so in a test that ``unittest`` runs, and in a fixture that lives longer than a test.
     """
-    if any(isinstance(one, libcst.Lambda | libcst.GeneratorExp) for one in site.within):
-        return True
     if site.caller in analysis.facts.kept or site.caller in analysis.pinned:
         return True
     kept, behind = analysis.facts.kept, _tests_behind({site.caller}, analysis)
     return bool(behind) and all(one in kept or _outlives_a_test(one, analysis.facts.symbols) for one in behind)
+
+
+def _why_not_there(site: Site[libcst.Call], analysis: Analysis) -> str | None:
+    """Return why a call is in a place that cannot await: a lambda, a generator expression, or a special function."""
+    for one in reversed(site.within):
+        if isinstance(one, libcst.Lambda | libcst.GeneratorExp):
+            return PLACES["lambda" if isinstance(one, libcst.Lambda) else "generator"]
+    return analysis.sync_only.get(site.caller)
 
 
 def _outlives_a_test(function: str, symbols: SymbolIndex) -> bool:
@@ -214,6 +225,8 @@ class CallsInTests(Hook):
         """The calls of ``patch`` that have to be told what to make."""
         self._made_by_hand: Container[str] = ()
         """The functions of the fixtures in the place of ``client``, which have a finding themselves."""
+        self._left = context.analysis.facts.in_left_test
+        """The tests that are left as they are because of sync code, with the functions in them."""
         graph = context.analysis.facts.fixtures
         self._code: Code | None = None
         if isinstance(graph, FixtureGraph) and context.module.name in graph.clients.code:
@@ -225,17 +238,16 @@ class CallsInTests(Hook):
         if self._code is None:
             return
         analysis = self.context.analysis
-        patches = Patches(analysis, self._graph)
-        patches.read(self.context.module.name)
+        module, patches = self.context.module.name, analysis.patches
         for mock, scope in patches.plain_mocks.items():
             if patches.is_of_mocker(mock, scope):
                 self._attributes.add(mock)
             else:
                 self._names[mock] = (ASYNC_MOCK, scope)
         self._patches = patches.without_callable
-        uses = ClientUses(analysis, self._graph, patches)
+        uses = ClientUses(analysis, self._graph)
         self._made_by_hand = uses.made_by_hand
-        found = [*patches.findings, *uses.read(self.context.module.name, self._code), *self._run_in_loop(self._code)]
+        found = [*patches.findings.get(module, ()), *uses.read(module, self._code), *self._run_in_loop(self._code)]
         found += [
             Finding("CV055", site.node, OWN_SESSION, REMOVE_IT)
             for site, dependency, _ in overrides_in(self._code, self.context.symbols)
@@ -250,19 +262,31 @@ class CallsInTests(Hook):
     def _run_in_loop(self, code: Code) -> Iterator[Finding]:
         """Yield the calls that fail where an event loop runs: they set up an async fixture, or start a runner."""
         analysis = self.context.analysis
-        bodies = _bodies_of_tasks(analysis)
+        bodies = bodies_of_tasks(analysis)
         running, reported = _in_loop(analysis), reported_calls(analysis)
         for site in code.calls:
             func = site.node.func
-            if site.caller not in running or not isinstance(func, libcst.Attribute):
+            is_in_loop = site.caller in running or site.node in analysis.patches.in_loop
+            if not is_in_loop or analysis.listeners.replaced.has(site):
                 continue
-            if func.attr.value == GET_FIXTURE:
+            if (task := _task_called(site, analysis, RUN)) in bodies and site.node not in self._graph.task_calls:
+                yield from self._of_task(site, task, bodies[task])
+            elif not isinstance(func, libcst.Attribute):
+                continue
+            elif func.attr.value == GET_FIXTURE:
                 # What the fixture gives may have a finding there: it is not known which function that is.
                 if self.context.at(site.node) not in reported and (missing := self._missing(site)):
                     yield Finding("CV052", site.node, IN_LOOP.format(listed(missing)), REQUEST_IT)
             elif func.attr.value == APPLY and (task := _task_called(site, analysis, APPLY)) in bodies:
-                message, fix = RUNS_TASK.format(task), AWAIT_BODY.format(bodies[task].rpartition(".")[2])
-                yield Finding("CV042", site.node, message, fix)
+                yield from self._of_task(site, task, bodies[task])
+
+    def _of_task(self, site: Site[libcst.Call], task: str, body: str) -> Iterator[Finding]:
+        """Yield what to do about a task that is run where an event loop runs, and whose call stays."""
+        if self.context.analysis.is_in_left_test(site.caller):
+            return
+        fix, reason = AWAIT_BODY.format(body.rpartition(".")[2]), _why_not_there(site, self.context.analysis)
+        fix = fix if reason is None else f"{fix}: {FIXES.get(reason, AWAIT_ELSEWHERE)}"
+        yield Finding("CV042", site.node, RUNS_TASK.format(task), fix)
 
     def _missing(self, site: Site[libcst.Call]) -> list[str]:
         """Return the fixtures for which ``getfixturevalue`` has to await something, in some test that leads there."""
@@ -283,7 +307,7 @@ class CallsInTests(Hook):
             return
         symbols = self.context.symbols
         info = cast("FunctionInfo", symbols.owners[node])
-        raw, stays = symbols.raw_functions[info.scope], is_left(info.name, self.context.analysis)
+        raw, stays = symbols.raw_functions[info.scope], info.name in self._left
         for _, param in raw.parameters:
             if param.annotation is not None:
                 values = [(param.name, raw.scope)]
@@ -302,7 +326,7 @@ class CallsInTests(Hook):
             bindings = [binding for binding, _ in self.context.symbols.attribute_bindings(owner.name, target.value)]
             assigned = [binding for binding in bindings if isinstance(binding, Assigned)]
             values = [(binding.value, binding.scope) for binding in assigned if binding.value is not None]
-        stays = owner is not None and is_left(owner.name, self.context.analysis)
+        stays = owner is not None and owner.name in self._left
         self._read_annotation(node.annotation.annotation, scope, values, stays=stays)
 
     def _read_annotation(
@@ -380,15 +404,13 @@ class CallsInTests(Hook):
         info = cast("FunctionInfo", self.context.symbols.owners[original])
         if info.name in self._graph.clients.removed:
             return libcst.RemoveFromParent()
-        if info.name not in self._graph.with_runner or is_left(info.name, self.context.analysis):
+        if info.name not in self._graph.with_runner or info.name in self._left or self._requests_runner(info.name):
             return updated
         if _outlives_a_test(info.name, self.context.symbols):
-            bodies = {self._graph.task_calls.get(site.node) for site in self._code.calls if site.caller == info.name}
-            for body in sorted(name for name in bodies if name is not None):
-                self.context.report("CV042", original, WITHOUT_RUNNER.format(info.name, body), FOR_EACH_TEST)
-        elif not self._requests_runner(info.name):
-            return updated.with_changes(params=_with_parameter(updated.params, names.TASK_RUNNER))
-        return updated
+            message = WITHOUT_RUNNER.format(info.name, listed(self._graph.with_runner[info.name]))
+            self.context.report("CV042", original, message, FOR_EACH_TEST)
+            return updated
+        return updated.with_changes(params=_with_parameter(updated.params, names.TASK_RUNNER))
 
     def _requests_runner(self, function: str) -> bool:
         """Tell whether a test or fixture requests ``task_runner`` already, or a fixture that it leads to does."""
