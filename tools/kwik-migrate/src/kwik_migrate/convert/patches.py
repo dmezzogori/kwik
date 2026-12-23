@@ -71,6 +71,8 @@ DEFAULTS = frozenset(f"{module}.DEFAULT" for module in MODULES)
 """What stands for the mock that ``patch`` makes itself."""
 ASYNC_MOCK = "unittest.mock.AsyncMock"
 SPECS = ("autospec", "spec", "spec_set")
+SIDE_EFFECT = "side_effect"
+CALLED_ON_CLASS = frozenset({"builtins.classmethod", "builtins.staticmethod"})
 OVERRIDES = "dependency_overrides"
 SETTERS = frozenset({"setitem", "setdefault"})
 """The methods that put one item in a dictionary: of ``monkeypatch``, and of the dictionary."""
@@ -214,7 +216,8 @@ class Patches:
         """
         What a test puts in the place of an object, class or module: where, of what, with which coroutines.
 
-        The last one tells whether that is a class: then what a call of a mock in its place gives needs them.
+        The last one tells whether these are of the objects of a class: then what a call of a mock in its place gives
+        needs them, and not the mock.
         """
         self.followed = {one.call for one in graph.passed_on if self.is_coroutine(one.function)}
         """What gets a function of a fixture that gives a coroutine: the analysis finds its calls, or reports it."""
@@ -727,7 +730,7 @@ class Patches:
 
     def _decide_holder(self, one: _Replaced, coroutines: list[str], *, is_class: bool) -> None:
         kind = self.kind_of(one.value, one.site.scope)
-        given = None
+        own, given = [name for name in coroutines if self._is_of_class(one, name)] if is_class else [], None
         if is_class and kind == "mock" and isinstance(one.value, libcst.Call):
             given = argument(one.value, None, "return_value")
         elif is_class and kind == "default" and not (self._option(one, "spec") or self._option(one, "spec_set")):
@@ -736,13 +739,28 @@ class Patches:
         if given is not None:
             # A call of the class gives that, whatever the mock in its place is.
             self._decide_holder(replace(one, text=f"{one.text}()", value=given), coroutines, is_class=False)
+        elif kind == "default" and is_class and not own and self._raises(one):
+            pass  # what the class makes is not used then
         elif kind == "default":
             made = self._option(one, "new_callable") or NOTHING
             is_async = self._symbols.resolve(made, one.site.scope) == ASYNC_MOCK
             if not is_async and all(self._option(one, name) is None for name in SPECS):
                 self._report("CV050", one, WITHOUT_SPEC.format(one.text, listed(coroutines)), WITH_SPEC)
         elif one.value is not None and kind not in {"async", "value"}:
-            self.objects.append((one.site, one.text, coroutines, one.value, is_class))
+            of_objects = [name for name in coroutines if name not in own]
+            notes = [(of_objects, is_class), (own, False)]
+            self.objects += [(one.site, one.text, found, one.value, is_made) for found, is_made in notes if found]
+
+    def _is_of_class(self, one: _Replaced, name: str) -> bool:
+        """Tell whether a function of the class that is replaced is called on the class: a static or class method."""
+        cls = None if one.target is None else self._symbols.resolve(one.target, one.scope)
+        info = self._symbols.functions.get(self._symbols.find_method(cls or "", name) or "")
+        return info is not None and not CALLED_ON_CLASS.isdisjoint(info.decorators)
+
+    def _raises(self, one: _Replaced) -> bool:
+        """Tell whether a call of the mock that ``patch`` makes raises an exception."""
+        effect = self._option(one, SIDE_EFFECT)
+        return effect is not None and is_exception(effect, one.site.scope, self._symbols)
 
     def kind_of(self, value: libcst.BaseExpression | None, scope: Scope) -> _Kind:
         """Return what kind of thing takes the place of something, which is ``value`` in ``scope``."""
@@ -827,13 +845,47 @@ def is_plain_override(
     """
     Tell whether an override is a lambda that only names an object, and nothing is left to say of that.
 
-    ``Patches`` looks at it for the class that the dependency gives, but not where that is unknown, or a session.
+    ``Patches`` looks at it for the methods of the class that the dependency gives. It does not where that is unknown,
+    or a session, or only holds one for the code that gets it.
     """
     if not isinstance(value, libcst.Lambda) or given_by_override(value, scope, symbols) is None:
         return False
     types = _types_given_by(dependency, scope, symbols)
+    return bool(types) and not any(cls is None or _is_async(cls, symbols) or _only_holds(cls, symbols) for cls in types)
+
+
+def _is_async(cls: str, symbols: SymbolIndex) -> bool:
+    """Tell whether a class is that of a session, an engine or a connection, or of a context with one."""
     bases = (names.CONTEXT, *names.ASYNC_CLASSES, *names.ASYNC_CLASSES.values())
-    return bool(types) and not any(cls is None or any(symbols.is_subclass(cls, one) for one in bases) for cls in types)
+    return any(symbols.is_subclass(cls, one) for one in bases)
+
+
+def _only_holds(cls: str, symbols: SymbolIndex) -> bool:
+    """
+    Tell whether a class has no methods, but something for others to use: a session or an object of the project.
+
+    An attribute whose class is not known may be one.
+    """
+    own = (f"{one}.{name}" for one in symbols.mro(cls) for name in symbols.defined_names(cls) if name[:1] != "_")
+    if any(name in symbols.functions for name in own):
+        return False
+    fields = (*symbols.declared_fields(cls), *symbols.written_attributes(cls))
+    held = {symbols.attribute_type(cls, name) for name in fields}
+    return any(one is None or one in symbols.classes or _is_async(one, symbols) for one in held)
+
+
+def is_exception(value: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> bool:
+    """Tell whether a ``side_effect`` is an exception, by its name: then a call gives nothing that is awaited."""
+    name = symbols.resolve(value.func if isinstance(value, libcst.Call) else value, scope) or ""
+    return any(map(_is_exception, symbols.order_behind(name)))
+
+
+def _is_exception(cls: str) -> bool:
+    """Tell whether a class is an exception, by its full name: a built-in one, or what a library names like one."""
+    module, _, name = cls.rpartition(".")
+    built_in = getattr(builtins, name, None) if module == "builtins" else None
+    is_named = name.endswith(("Error", "Exception")) or not {"exc", "exceptions"}.isdisjoint(module.split("."))
+    return issubclass(built_in, BaseException) if isinstance(built_in, type) else is_named and name[:1].isupper()
 
 
 def is_session_dependency(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> bool:

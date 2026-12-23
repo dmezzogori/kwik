@@ -18,12 +18,12 @@ one too: a test that sets a method of the result of a mock that becomes one, als
 well. The magic methods of an ``AsyncMock`` are plain ones.
 
 Not seen are what ``configure_mock`` sets, a fake whose plain ``begin()`` the code enters with ``async with``, and an
-object that is neither a mock nor of a class of the tests, as ``SimpleNamespace(commit=lambda: None)``.
+object that is neither a mock nor of a class of the tests, as ``SimpleNamespace(commit=lambda: None)``. Nor is a mock
+that a function gives in the place of a dependency of the application for a session of its own.
 """
 
 from __future__ import annotations
 
-import builtins
 from dataclasses import dataclass, replace
 from functools import cached_property
 from itertools import takewhile
@@ -34,6 +34,7 @@ import libcst.matchers as m
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
+from kwik_migrate.convert.held_reads import as_assigned
 from kwik_migrate.convert.inference import argument, without_subscript
 from kwik_migrate.convert.patches import (
     AUTOSPECS,
@@ -41,8 +42,10 @@ from kwik_migrate.convert.patches import (
     MANY,
     MOCKS,
     PLAIN_MOCKS,
+    SIDE_EFFECT,
     Patches,
     is_covered,
+    is_exception,
     is_left,
     listed,
     site_of,
@@ -99,7 +102,6 @@ OF_KWIK = {"context": ("session", ANY), "session": (ANY,)}
 """What the coroutines of kwik await of their arguments."""
 CONTEXT_FIELDS = ("session", "user")
 RETURNED = "return_value"
-SIDE_EFFECT = "side_effect"
 OF_MOCKS = frozenset({RETURNED, SIDE_EFFECT, "called", "call_count", "call_args", "call_args_list"})
 ASSERTS, MAGIC = "assert_", "__"
 """How the methods start that a mock has of its own, and those that an ``AsyncMock`` has as plain ones."""
@@ -438,9 +440,10 @@ class _Doubles:
         symbols = self._symbols
         bindings: list[Binding] = []
         if isinstance(node, libcst.Name):
-            bindings += self._last(node, scope, symbols.possible_bindings(node.value, scope)[1])
+            found = [*map(as_assigned, symbols.possible_bindings(node.value, scope)[1])]
+            bindings += self._last(node, scope, found)
         elif (holder := symbols.type_of(node.value, scope)) is not None:
-            bindings += (one for one, _ in symbols.attribute_bindings(holder, node.attr.value))
+            bindings += (as_assigned(one) for one, _ in symbols.attribute_bindings(holder, node.attr.value))
         for one in bindings:
             match one:
                 case Assigned(value=value, scope=at) | Entered(context=value, scope=at) if value is not None:
@@ -521,7 +524,9 @@ class _Doubles:
     def _is_set(self, call: libcst.Call, scope: Scope, chain: Path, site: Site[libcst.BaseExpression]) -> bool:
         """Tell whether a test gives an object a coroutine for a method, or something that has it, or makes it raise."""
         for path, value, evaluated in self._set_on(call, scope, site):
-            if path == (*chain, SIDE_EFFECT) and self._raises(value, evaluated):
+            above, place = path[:-1], len(path) - 1
+            is_called = above == chain[:place] and chain[place : place + 1] in {(), (RETURNED,)}
+            if is_called and path[-1] == SIDE_EFFECT and is_exception(value, evaluated, self._symbols):
                 return True
             rest = chain[len(path) :]
             if len(path) <= len(chain) and all(one in {name, ANY} for name, one in zip(path, chain, strict=False)):
@@ -529,11 +534,6 @@ class _Doubles:
                 if is_kept if rest else self._patches.kind_of(value, evaluated) == "async":
                     return True
         return False
-
-    def _raises(self, value: libcst.BaseExpression, scope: Scope) -> bool:
-        """Tell whether a ``side_effect`` is an exception, by its name: then a call gives nothing that is awaited."""
-        name = self._symbols.resolve(value.func if isinstance(value, libcst.Call) else value, scope) or ""
-        return any(map(_is_exception, self._symbols.order_behind(name)))
 
     def _set_on(
         self, call: libcst.Call, scope: Scope, site: Site[libcst.BaseExpression]
@@ -546,7 +546,7 @@ class _Doubles:
                 found = [path for holder, path in parts if any(one is call for one, _ in self._mocks(holder, stored))]
                 for path in found:
                     # A mock stands for each of its attributes, but ``x.y.return_value`` is what ``y`` returns.
-                    if path[0] != RETURNED or path is found[-1]:
+                    if path[0] not in {RETURNED, SIDE_EFFECT} or path is found[-1]:
                         yield path, stored.node, stored.scope
 
     def _is_async(self, spec: libcst.BaseExpression, scope: Scope, chain: Path) -> bool:
@@ -601,14 +601,6 @@ def _is_of_result(path: Path) -> bool:
     """
     path = (*takewhile(lambda one: not one.startswith(MAGIC), path),)
     return len(path) > 1 and path[0] == RETURNED and (path[-1] in OF_MOCKS or path[-1].startswith(ASSERTS))
-
-
-def _is_exception(cls: str) -> bool:
-    """Tell whether a class is an exception, by its full name: a built-in one, or what a library names like one."""
-    module, _, name = cls.rpartition(".")
-    built_in = getattr(builtins, name, None) if module == "builtins" else None
-    is_named = name.endswith(("Error", "Exception")) or not {"exc", "exceptions"}.isdisjoint(module.split("."))
-    return issubclass(built_in, BaseException) if isinstance(built_in, type) else is_named and name[:1].isupper()
 
 
 def _dotted(node: libcst.BaseExpression) -> Path:

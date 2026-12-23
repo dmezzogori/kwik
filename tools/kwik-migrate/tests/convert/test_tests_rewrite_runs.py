@@ -948,6 +948,10 @@ def test_objects_that_are_given(tmp_path: Path) -> None:
                 def total(ctx: Context): return ctx.session.scalar(1)
                 def add(ctx): return crud_books.create(obj_in=Book(), context=ctx)
                 def announce(): return Mailer().send(None)
+                class Stock:
+                    @staticmethod
+                    def count(session: Session): return session.scalar(1)
+                def in_stock(): return Stock.count(None)
             """,
             "tests/test_a.py": """
                 from unittest.mock import AsyncMock, MagicMock, Mock, create_autospec, patch
@@ -957,7 +961,7 @@ def test_objects_that_are_given(tmp_path: Path) -> None:
                 from app.api import get_mailer
                 from app.crud import crud_books
                 from app.services import Mailer, Sender, count
-                from app.shelves import Repo, Service, add, announce, report, total
+                from app.shelves import Repo, Service, Stock, add, announce, in_stock, report, total
                 class FakeMailer:
                     def send(self, context): return 4
                 class OtherMailer:
@@ -1040,6 +1044,21 @@ def test_objects_that_are_given(tmp_path: Path) -> None:
                     made = MagicMock(return_value=MagicMock(spec=Mailer, **{"send.return_value": 17}))
                     monkeypatch.setattr("app.shelves.Mailer", made)
                     assert announce() == 17
+                def test_static_method(monkeypatch):
+                    stock = MagicMock()
+                    stock.count.return_value = 18
+                    monkeypatch.setattr("app.shelves.Stock", stock)
+                    assert in_stock() == 18
+                def test_right_static_method(monkeypatch):
+                    monkeypatch.setattr("app.shelves.Stock", MagicMock(spec=Stock, **{"count.return_value": 19}))
+                    assert in_stock() == 19
+                def test_class_that_raises(monkeypatch):
+                    monkeypatch.setattr("app.shelves.Mailer", MagicMock(side_effect=ValueError))
+                    with pytest.raises(ValueError): announce()
+                def test_mock_in_a_tuple():
+                    other, one = 1, Mock()
+                    one.count.return_value = 20
+                    assert report(one, None) == 20
                 def test_result_of_a_class():
                     with patch("app.shelves.Mailer") as made:
                         made.return_value = given = Mock()
@@ -1066,7 +1085,7 @@ def test_objects_that_are_given(tmp_path: Path) -> None:
                 *("test_mock_of_a_session", "test_result_of_a_method", "test_result_of_an_object"),
                 *("test_object_of_a_class", "test_mock_of_a_class", "test_assigned"),
                 *("test_mock_that_gives_a_mock", "test_result_of_a_class"),
-                *("test_class_in_a_variable", "test_class_with_a_spec"),
+                *("test_class_in_a_variable", "test_class_with_a_spec", "test_static_method", "test_mock_in_a_tuple"),
             ],
             "CV050",
         )
@@ -1100,6 +1119,8 @@ def test_objects_that_are_given(tmp_path: Path) -> None:
             "    made.return_value.send.return_value = 15": (
                 "    made.return_value = MagicMock(spec=Mailer)\n    made.return_value.send.return_value = 15"
             ),
+            "stock = MagicMock()": "stock = MagicMock(spec=Stock)",
+            "other, one = 1, Mock()": "other, one = 1, Mock(spec=Repo)",
             "of_class = MagicMock(spec=Mailer)": "of_class = MagicMock(return_value=MagicMock(spec=Mailer))",
         },
         "CV050",  # nothing shows that `test_unused` calls no method that awaits
@@ -1291,12 +1312,26 @@ def test_objects_that_the_session_holds(tmp_path: Path) -> None:
                     def test_kept(self):
                         self.client.get("/")
                         assert self.book.pages == []
+                class TestAfterSetup:
+                    @pytest.fixture(autouse=True)
+                    def setup(self, client, book, session):
+                        self.book, self.session = book, session
+                        self.response = client.get("/")
+                    def test_response_of_setup(self): assert self.response.json() == "index"
+                    def test_after_setup(self):
+                        assert self.book.pages == []
+                @pytest.fixture
+                def pair(book): return book, 1
+                def test_pair(client, pair, session):
+                    first, _ = pair
+                    client.get("/")
+                    assert first.pages == []
             """
         },
         dict.fromkeys(
             [
                 *("test_fixture", "test_deferred", "test_added", "test_made", "test_as_a_user"),
-                *("test_through_a_helper", "test_unpacked", "test_kept"),
+                *("test_through_a_helper", "test_unpacked", "test_kept", "test_after_setup", "test_pair"),
             ],
             "CV053",
         ),
@@ -1324,6 +1359,7 @@ def test_objects_that_the_session_holds(tmp_path: Path) -> None:
             "test_made(client, make_book)": "test_made(client, make_book, session)",
             "test_through_a_helper(client, book)": "test_through_a_helper(client, book, session)",
             "    await send(client)\n": '    await send(client)\n    await session.refresh(book, ["pages"])\n',
+            "    assert first.pages": '    await session.refresh(first, ["pages"])\n    assert first.pages',
             "    assert one.id == 2 and": '    await session.refresh(other, ["pages"])\n    assert one.id == 2 and',
             "        assert self.book": (
                 '        await self.session.refresh(self.book, ["pages"])\n        assert self.book'
@@ -1415,6 +1451,7 @@ def test_a_client_that_a_subclass_sets(tmp_path: Path) -> None:
                     client: TestClient
                     def fetch(self, path="/"): return self.client.get(path).json()
                 class Mixin:
+                    client = None
                     def send(self): return self.client.post("/").json()
                 class Users:
                     def read(self): return self.identity.get_as(None, "/").json()

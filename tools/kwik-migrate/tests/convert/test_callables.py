@@ -60,10 +60,10 @@ class TestOther(Base):
 """
 
 
-@pytest.mark.parametrize("declared", ["", "    send: Callable\n"])
+@pytest.mark.parametrize("declared", ["", "    send: Callable\n", "    send = None\n", "    send: Callable = None\n"])
 @pytest.mark.parametrize(("given", "is_known"), [("load", True), ("other", False)])
 def test_an_attribute_that_a_subclass_sets(tmp_path: Path, declared: str, given: str, is_known: bool) -> None:  # noqa: FBT001
-    """A class that gives it no value has what any class that derives from it does."""
+    """A class that gives it no value, or None, has what any class that derives from it does."""
     files = {"tests/conftest.py": 'pytest_plugins = ("kwik.testing.fixtures",)\n'}
     source = TEST.partition("{}")[0] + OF_BASE.format(declared, given)
     out = convert_files(tmp_path, files | {"tests/test_a.py": source}).files["tests/test_a.py"]

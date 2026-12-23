@@ -307,6 +307,9 @@ async def give_async(): return 1
             one = MagicMock(return_value=MagicMock(spec=Gateway)); monkeypatch.setattr(services, "Gateway", one)
             two = MagicMock(); two.return_value = Other(); monkeypatch.setattr(services, "Gateway", two)
             three = MagicMock(); three.return_value.send = AsyncMock(); patch("app.services.Gateway", three)
+            patch("app.services.Gateway", side_effect=ValueError)
+            patch("app.services.Gateway", MagicMock(side_effect=ValueError("a")))
+            four = MagicMock(); four.side_effect = ValueError; monkeypatch.setattr(services, "Gateway", four)
             """,
             None,
         ),
@@ -351,6 +354,12 @@ async def give_async(): return 1
             two = MagicMock(); two.return_value.send.return_value = 1; patch("app.services.Gateway", two)
             three = Mock(spec=Gateway); three.return_value.send.return_value = 1; patch("app.services.Gateway", three)
             four = MagicMock(); four.return_value = Worse(); monkeypatch.setattr(services, "Gateway", four)
+            patch("app.services.Gateway", side_effect=[1])
+            patch("app.services.gateway", side_effect=ValueError)
+            patch("app.services.Gateway", MagicMock(side_effect=give))
+            five = patch("app.services.Gateway").start(); five.side_effect = ValueError
+            six = Mock(); six.return_value.name.side_effect = ValueError; patch("app.services.Gateway", six)
+            seven = Mock(); seven.name.side_effect = ValueError; patch("app.services.Gateway", seven)
             """,
             "CV050",
         ),
@@ -430,6 +439,45 @@ def test_a_fake_for_a_method_of_a_class(tmp_path: Path) -> None:
     fixes = [entry.fix or "" for entry in converted(tmp_path, test_a=source).entries]
     assert ["`AsyncMock" in fix for fix in fixes] == [False, False, True]
     assert ["`async def` in its place" in fix for fix in fixes] == [True, True, False]
+
+
+STOCK = """
+from app.crud import crud_books
+class Table:
+    @staticmethod
+    def count(context): return crud_books.get(entity_id=1, context=context)
+class Stock(Table):
+    @classmethod
+    def load(cls, context): return crud_books.get(entity_id=2, context=context)
+    def send(self, context): return crud_books.get(entity_id=3, context=context)
+"""
+
+
+@pytest.mark.parametrize(
+    ("patches", "fix"),
+    [
+        ("one = MagicMock(); monkeypatch.setattr(stock, 'Table', one)", "give the mock the class"),
+        ("monkeypatch.setattr(stock, 'Table', MagicMock())", "give the mock the class"),
+        ("monkeypatch.setattr(stock, 'Table', MagicMock(side_effect=ValueError))", "give the mock the class"),
+        ("patch('app.stock.Table', side_effect=ValueError)", "pass `spec=True`"),
+        ("monkeypatch.setattr(stock, 'Table', MagicMock(spec=stock.Table))", None),
+        ("one = MagicMock(); one.count = AsyncMock(); monkeypatch.setattr(stock, 'Table', one)", None),
+        # The objects of the other one have a coroutine too.
+        ("monkeypatch.setattr(stock, 'Stock', MagicMock())", "set its `return_value`"),
+        ("monkeypatch.setattr(stock, 'Stock', MagicMock(spec=stock.Stock))", "set its `return_value`"),
+        ("one = MagicMock(); one.return_value.send = AsyncMock(); patch('app.stock.Stock', one)", "give the mock the"),
+    ],
+)
+def test_the_static_methods_of_a_patched_class(tmp_path: Path, patches: str, fix: str | None) -> None:
+    """They are called on the class, so its mock has to have them itself, and gets them from its ``spec``."""
+    source = (
+        "from unittest.mock import AsyncMock, MagicMock, patch\nfrom app import stock\n"
+        f"def test_a(monkeypatch):\n    {patches}\n"
+    )
+    files = {name: dedent(text).lstrip() for name, text in (APP | {"src/app/stock.py": STOCK}).items()}
+    found = of_tests(convert_files(tmp_path, files | {"tests/test_a.py": source}))
+    assert entries_at(found, "test_a", source) == ({} if fix is None else {patches: "CV050"})
+    assert all((entry.fix or "").startswith(fix or "") for entry in found.entries)
 
 
 OF_A_RESULT = "set `shelf.first.return_value = MagicMock()` first"
@@ -691,6 +739,10 @@ def right():
             shelves.shared = Mock()
             shelf.repo = Repo(); report(Repo(), Mock())
             made.count.side_effect = [1, ValueError]; report(made, session)
+            number, one = 1, Mock(); report(one, session)
+            (one, number), last = (Mock(), 1), Mock(spec=Repo); report(one, session)
+            one, number = Mock(spec=Repo), 1; one, number = Mock(), 1; report(one, session)
+            one, number = Mock(), 1; shelf.repo = one
             made.count.side_effect = give; report(made, session)
             made.count.side_effect = handle; report(made, session)
             made.flush.side_effect = ValueError; Service(made)
@@ -741,6 +793,8 @@ def right():
             shelf.number = MagicMock()
             Mine().repo = Fake()
             made.count.side_effect = ValueError; report(made, session)
+            number, one = Mock(), Mock(spec=Repo); report(one, session)
+            one, number = Mock(), 1; one, number = Mock(spec=Repo), 1; report(one, session)
             made.count.side_effect = NoResultFound("a"); report(made, session)
             made.count.side_effect = Missing; report(made, session)
             made.count.side_effect = SendError("a"); report(made, session)
@@ -858,6 +912,7 @@ def test_what_awaits_an_object(tmp_path: Path) -> None:
 
 
 OVERRIDDEN = """
+from dataclasses import dataclass
 from typing import Annotated
 from fastapi import APIRouter, Depends
 from kwik.crud import Context
@@ -875,6 +930,26 @@ def get_number() -> int: return 1
 def get_reader(): return create_session(create_engine(None))
 def get_context() -> Context: ...
 def get_other(name): return name
+class Desk:
+    def __init__(self, context: Context): self.context, self._name = context, "desk"
+class Front:
+    def __init__(self): self.by: Notifier = Notifier()
+@dataclass
+class Till:
+    context: Context
+class Clerk:
+    def __init__(self, context: Context): self.context = context
+    def name(self): return "clerk"
+class Assistant(Clerk): ...
+@dataclass
+class Options:
+    limit: int = 1
+def get_desk() -> Desk: ...
+def get_till() -> Till: ...
+def get_front() -> Front: ...
+def get_clerk() -> Clerk: ...
+def get_assistant() -> Assistant: ...
+def get_options() -> Options: ...
 @router.get("/")
 def index(session: Session, by: Annotated[Notifier, Depends(get_notifier)], repo: Annotated[Repo, Depends(get_repo)]):
     return by.send(session), repo.count(session)
@@ -883,6 +958,7 @@ OVERRIDING = """
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from app.api import Notifier, get_context, get_notifier, get_number, get_other, get_reader, get_repo
+from app.api import get_assistant, get_clerk, get_desk, get_front, get_options, get_till
 from fastapi import FastAPI
 class Fake:
     def send(self, session): return 1
@@ -893,7 +969,7 @@ class Right:
 class Named:
     def name(self): return "named"
 class Holder:
-    def __init__(self): self.by = MagicMock(); self.other = Right()
+    def __init__(self): self.by, self.other = MagicMock(), Right()
 app = FastAPI()
 def fake(): return Fake()
 def right(): return Right()
@@ -944,6 +1020,9 @@ def yields():
             app.dependency_overrides[get_notifier] = lambda: holder.other
             app.dependency_overrides[get_number] = lambda: given
             app.dependency_overrides[get_notifier] = lambda: None
+            app.dependency_overrides[get_clerk] = lambda: given
+            app.dependency_overrides[get_assistant] = lambda: given
+            app.dependency_overrides[get_options] = lambda: given
             app.dependency_overrides.update({get_notifier: lambda: ready, get_repo: right})
             """,
             None,
@@ -957,6 +1036,9 @@ def yields():
             app.dependency_overrides[get_reader] = lambda: given
             app.dependency_overrides[get_context] = lambda: given
             app.dependency_overrides[unknown] = lambda: given
+            app.dependency_overrides[get_desk] = lambda: given
+            app.dependency_overrides[get_front] = lambda: given
+            app.dependency_overrides[get_till] = lambda: given
             app.dependency_overrides[get_other] = lambda: given
             app.dependency_overrides.update({get_notifier: lambda: ready, get_reader: lambda: given})
             app.dependency_overrides.update({get_notifier: lambda: ready, get_repo: lambda: Fake()})
@@ -1762,7 +1844,35 @@ def test_reads_after_a_request(tmp_path: Path, made: str, read: str, is_reported
     assert entries_at(found, "test_a", source) == ({read: "CV053"} if is_reported else {})
 
 
+def test_a_tuple_of_different_fixtures(tmp_path: Path) -> None:
+    """Nothing is said of an object where one of the fixtures that may give it is not known."""
+    base = """
+        import pytest
+        class Base:
+            @pytest.fixture(autouse=True)
+            def setup(self, client, pair):
+                self.client = client
+                self.one, _ = pair
+    """
+    test = """
+        import pytest
+        from app.crud import crud_books
+        from tests.base import Base
+        @pytest.fixture
+        def pair(admin_context): return crud_books.create(obj_in=1, context=admin_context), 1
+        class TestIn(Base):
+            def test_a(self):
+                self.client.get("/")
+                assert self.one.pages
+    """
+    other = "from tests.base import Base\nclass TestOther(Base):\n    def test_b(self): assert self.one\n"
+    assert "CV053" in converted(tmp_path / "one", base=base, test_a=test).codes
+    assert "CV053" not in converted(tmp_path / "two", base=base, test_a=test, test_b=other).codes
+
+
 CREATED = "crud_books.create(obj_in=1, context=admin_context)"
+REFRESH = "session.refresh(self.one, ['pages'])"
+GIVES = "\n        def give(): yield 1\n        "
 
 
 @pytest.mark.parametrize(
@@ -1777,6 +1887,13 @@ CREATED = "crud_books.create(obj_in=1, context=admin_context)"
         ("...", "_, one, _ = *(1, regular_user), user_factory()", "one.roles", False),
         ("...", "one = user_factory(); one, _ = regular_user, 1", "one.roles", False),
         ("...", "...", "role, user = role_factory(), user_factory(); user.roles", False),
+        # A fixture gives the tuple.
+        ("...", "one, _ = pair", "one.pages", True),
+        ("...", "_, (_, one) = nested", "one.pages", True),
+        ("...", "_, one = pair", "one.pages", False),
+        ("...", "...", "one, _ = pair; one.pages", True),
+        ("...", "one, _ = pair", "one = regular_user; one.pages", False),
+        ("self.one, self.number = pair", "...", "self.one.pages", True),
         # An attribute that another function sets.
         (f"self.one = {CREATED}", "...", "self.one.pages", True),
         (f"self.one, self.other = {CREATED}, 1", "...", "self.one.pages", True),
@@ -1806,12 +1923,57 @@ def test_reads_after_a_request_of_what_is_kept(
     source = (
         "import pytest\nfrom app.crud import crud_books\nfrom app.models import Book\n"
         "class Base:\n    one: Book\n    @pytest.fixture(autouse=True)\n"
-        f"    def setup(self, {fixtures}): {setup}\n"
-        f"class TestIn(Base):\n    def test_a(self, {fixtures}, one):\n"
+        f"    def setup(self, {fixtures}, pair): {setup}\n"
+        f"@pytest.fixture\ndef pair(admin_context):\n    made = {CREATED}\n    yield made, 1\n"
+        f"@pytest.fixture\ndef nested(admin_context): return 1, (2, {CREATED})\n"
+        f"class TestIn(Base):\n    def test_a(self, {fixtures}, one, pair, nested):\n"
         f"        {before}\n        client.get('/')\n        {read}\n"
     )
     found = converted(tmp_path, test_a=source)
     assert entries_at(found, "test_a", source) == ({read: "CV053"} if is_reported else {})
+
+
+@pytest.mark.parametrize(
+    ("setup", "needs", "read", "is_reported"),
+    [
+        (f"self.one = {CREATED}; client.get('/')", "session", "self.one.pages", True),
+        (f"self.one = {CREATED}; self.response = client.get('/')", "session", "self.one.title", False),
+        ("self.one = book; client.get('/')", "session", "self.one.pages", True),
+        ("self.one, self.number = pair; client.get('/')", "session", "self.one.pages", True),
+        (f"client.get('/'); self.one = {CREATED}", "session", "self.one.pages", False),
+        (f"self.one = {CREATED}; yield; client.get('/')", "session", "self.one.pages", False),
+        (f"{GIVES}self.one = {CREATED}; client.get('/'); yield", "session", "self.one.pages", True),
+        (f"self.one = {CREATED}; client.get('/')", "session", f"{REFRESH}; self.one.pages", False),
+        (f"self.one = {CREATED}; client.get('/')", "session", f"self.one = {CREATED}; self.one.title", False),
+        # Another fixture sends the request, for an object that both get.
+        ("...", "book, sent", "book.pages", True),
+        ("...", "pair, sent_pair", "one, _ = pair; one.pages", True),
+        ("...", "book", "book.pages", False),
+        ("...", "book, sent_pair", "book.pages", False),
+        ("...", "book, sent", "book = Book(title='a'); book.pages", False),
+    ],
+)
+def test_reads_after_a_request_of_a_fixture(
+    tmp_path: Path,
+    setup: str,
+    needs: str,
+    read: str,
+    is_reported: bool,  # noqa: FBT001
+) -> None:
+    """What a fixture of the test sends unloads the objects that are there then."""
+    source = (
+        "import pytest\nfrom app.crud import crud_books\nfrom app.models import Book\n"
+        f"PAGES = Book.pages\n@pytest.fixture\ndef book(admin_context): return {CREATED}\n"
+        f"@pytest.fixture\ndef pair(admin_context): return {CREATED}, 1\n"
+        "@pytest.fixture\ndef sent(client, book): return client.get('/')\n"
+        "@pytest.fixture\ndef sent_pair(client, pair): return client.get('/')\n"
+        "class TestIn:\n    @pytest.fixture(autouse=True)\n"
+        f"    def setup(self, client, session, admin_context{', book, pair' if 'client' in setup else ''}): {setup}\n"
+        f"    def test_a(self, {needs}, admin_context):\n        {read}\n"
+    )
+    found = converted(tmp_path, test_a=source)
+    codes = {code for code in entries_at(found, "test_a", source).values() if code == "CV053"}
+    assert codes == ({"CV053"} if is_reported else set())
 
 
 @pytest.mark.parametrize(

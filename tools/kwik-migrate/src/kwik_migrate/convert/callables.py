@@ -179,14 +179,22 @@ class CallableReader:
             return [thing]
         if not bindings and isinstance(expression, libcst.Name):
             _, bindings = self._symbols.possible_bindings(expression.value, scope)
-        elif not bindings and (holder := self._type(expression.value, scope)):
-            bindings = self._attribute(holder, expression.attr.value)
-            # What is a base of other classes may use what only these set.
-            family = () if bindings else self._symbols.family(holder)
-            bindings = bindings or [one for cls in family for one in self._attribute(cls, expression.attr.value)]
+        elif isinstance(expression, libcst.Attribute) and not any(map(_gives, bindings)):
+            bindings = self._of_family(expression, scope) or bindings
         if bindings and not all(isinstance(binding, Imported) for binding in bindings):
             return [thing for binding in bindings for thing in self._bound(binding, frames, seen)]
         return [Thing("outside", name) if name and self.is_outside(name) else UNKNOWN]
+
+    def _of_family(self, expression: libcst.Attribute, scope: Scope) -> list[Binding]:
+        """
+        Return what may give an attribute of an object of a known class its value.
+
+        What is a base of other classes may use what only these set: it has no value for that, or None.
+        """
+        cls, name = self._type(expression.value, scope), expression.attr.value
+        own = [] if cls is None else self._attribute(cls, name)
+        family = () if cls is None or any(map(_gives, own)) else self._symbols.family(cls)
+        return [one for other in family for one in self._attribute(other, name)] or own
 
     def _attribute(self, cls: str, name: str) -> list[Binding]:
         """Return what may give an attribute of the objects of a class its value."""
@@ -356,3 +364,8 @@ class LimitedReader(CallableReader):
     ) -> list[Thing]:
         """Return what one expression may stand for, within the limits."""
         return super()._read(expression, scope, frames, seen)
+
+
+def _gives(binding: Binding) -> bool:
+    """Tell whether a binding gives something else than None."""
+    return not isinstance(binding, Assigned) or not is_none(binding.value)
