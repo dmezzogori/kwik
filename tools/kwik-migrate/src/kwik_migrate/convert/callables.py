@@ -14,7 +14,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import PROPERTIES, TYPING, is_declaration, is_none, without_subscript
-from kwik_migrate.convert.scopes import Assigned, Defined, Imported, Received
+from kwik_migrate.convert.scopes import Assigned, Defined, Entered, Imported, Received
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -228,8 +228,57 @@ class CallableReader:
                 return [Thing("outside", f"{path}.{name}")]
             case Received(function=function, position=position):
                 return self._parameter(function, position, frames, seen)
+            case Entered(context=context, scope=scope, is_async=is_async):
+                method = "__aenter__" if is_async else "__enter__"
+                return self._entered(context, method, scope, frames, seen)
             case _:
                 return [UNKNOWN]
+
+    def _entered(
+        self,
+        context: libcst.BaseExpression | None,
+        method: str,
+        scope: Scope,
+        frames: tuple[_Frame, ...],
+        seen: set[object],
+    ) -> list[Thing]:
+        """Return what ``with context as target`` gives, by the ``method`` that it calls."""
+        behind: list[tuple[libcst.BaseExpression | None, Scope]] = []
+        match context:
+            case libcst.Call() if len(frames) < MAX_FRAMES:
+                return self._entered_call(context, method, scope, frames, seen)
+            case libcst.IfExp(body=left, orelse=right):
+                behind = [(left, scope), (right, scope)]
+            case libcst.Name(value=name) if (key := (name, scope, method)) not in seen:
+                seen.add(key)
+                _, bindings = self._symbols.possible_bindings(name, scope)
+                behind = [(one.value, one.scope) if isinstance(one, Assigned) else (None, scope) for one in bindings]
+        found = [thing for value, at in behind for thing in self._entered(value, method, at, frames, seen)]
+        return found or [UNKNOWN]
+
+    def _entered_call(
+        self, call: libcst.Call, method: str, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]
+    ) -> list[Thing]:
+        """Return the same for a call: what a function yields, or what the ``method`` of an object returns."""
+        func, found = without_subscript(call.func), list[Thing]()
+        if self._symbols.resolve(func, scope) in names.GIVE_THEIR_ARGUMENT and call.args:
+            return self._read(call.args[0].value, scope, frames, seen)
+        for callee in self._read(func, scope, frames, seen):
+            is_class = callee.kind == "class"
+            name = self._symbols.find_method(callee.name, method) if is_class else callee.name
+            definitions = self._symbols.definitions_of(name or "", rebound=True)
+            if callee == Thing("outside", names.KWIK_CLIENT):
+                found.append(Thing("made", callee.name))  # it gives itself
+            elif callee.kind not in {"class", "function"} or not definitions:
+                return [UNKNOWN]
+            for raw in definitions:
+                inside = frames if is_class else (_Frame(raw, Passing(scope, call), frames), *frames)
+                for value in raw.yielded if raw.is_generator else raw.returned:
+                    if is_class or raw.is_generator:
+                        found += self._read(value, raw.scope, inside, seen)
+                    else:
+                        found += self._entered(value, method, raw.scope, inside, seen)
+        return found or [UNKNOWN]
 
     # -- parameters --------------------------------------------------------------------------------------------
 

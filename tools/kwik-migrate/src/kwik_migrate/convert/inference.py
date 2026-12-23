@@ -75,6 +75,7 @@ NEVER_ENTERED = WITHOUT_MEMBERS | {
 ENTER, ENTER_ASYNC = "__enter__", "__aenter__"
 
 PROTOCOLS = frozenset(f"{module}.Protocol" for module in TYPING)
+SELF = "typing.Self"
 SELF_TYPES = frozenset(f"{module}.Self" for module in TYPING)
 OVERLOADS = frozenset(f"{module}.overload" for module in TYPING)
 MARKS = "pytest.mark."
@@ -123,6 +124,11 @@ factory.
 """
 
 MANAGER, ASYNC_MANAGER = YIELDED_TYPES
+ENTERED_AS_ITSELF = (
+    *(names.SESSION, names.ASYNC_SESSION, names.CONNECTION, names.ASYNC_CONNECTION),
+    names.KWIK_CLIENT,
+)
+"""The classes outside the project whose objects ``with`` or ``async with`` gives as they are."""
 
 LOCAL = "<local>"
 """Starts the name a local variable has while definitions are solved; the public methods return None for it."""
@@ -1564,18 +1570,25 @@ class Inference:
         return self._solve(("result", name, markers, is_async), compute) if self._level != NAMES else None
 
     def _annotated_result(self, raw: RawFunction, markers: frozenset[str], *, is_async: bool) -> str | None:
-        """Return the class in the return annotation of a function decorated with one of ``markers``, or with none."""
+        """
+        Return the class in the return annotation of a function decorated with one of ``markers``, or with none.
+
+        Without an annotation it is that of the values which the function gives, and ``Self`` where that is ``self``.
+        """
         decorators = {name for name in self._decorated(raw) if not self._is_transparent(name)}
         yielded = [YIELDED_TYPES[name] for name in decorators if name in YIELDED_TYPES]
         if (
-            raw.node.returns is None
-            or len(decorators) != min(len(markers), 1)
+            len(decorators) != min(len(markers), 1)
             or not decorators <= markers
             or raw.is_generator != bool(yielded)
             or (raw.node.asynchronous is not None) != is_async
             or self._is_protocol_method(raw, markers)
         ):
             return None
+        if raw.node.returns is None:
+            own = raw.scope.self_name if raw.scope.receiver == "instance" else None
+            is_itself = own is not None and all(m.matches(value, m.Name(own)) for value in raw.returned)
+            return SELF if is_itself and raw.returned else self._given_type(raw)
         annotation = raw.node.returns.annotation
         return self._yielded(annotation, raw, yielded[0]) if yielded else self._annotated(annotation, raw.outer)
 
@@ -1679,10 +1692,13 @@ class Inference:
             found = self._type(context, scope)
             if found and found in self._raw_classes and (is_async or self.async_entry(found) is not None):
                 return self._given_by_object(found)
-            # A session or connection gives itself; what any other object gives is not known.
-            sessions = (names.SESSION, names.ASYNC_SESSION, names.CONNECTION, names.ASYNC_CONNECTION)
-            if found and not any(self.is_subclass(found, session) for session in sessions):
-                return None
+            # These give themselves; what an object of another library gives is not known.
+            if found and not any(self.is_subclass(found, one) for one in ENTERED_AS_ITSELF):
+                enter = self._method(found, ENTER)
+                if not enter or enter not in self._raw_functions:
+                    return enter if enter == NOTHING else None
+                given = self._declared_result(enter, frozenset())
+                return found if given in SELF_TYPES else given
         return names.ASYNC_SESSION if is_async and found == names.SESSION else found
 
     def _entered_result(self, context: libcst.Call, scope: Scope, *, is_async: bool) -> str | None:

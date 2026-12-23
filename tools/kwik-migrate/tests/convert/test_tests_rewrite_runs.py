@@ -515,9 +515,9 @@ def test_clients_that_need_an_edit(tmp_path: Path) -> None:
 """: """    async def fetch(): found.append((await client.get("/")).json())
     for _ in range(2): await fetch()
 """,
-            """def test_entered(client):
+            """async def test_entered(client):
     with client as c:
-        assert c.get("/").json()""": """async def test_entered(client):
+        assert (await c.get("/")).json()""": """async def test_entered(client):
     if c := client:
         assert (await c.get("/")).json()""",
             """def test_named(client):

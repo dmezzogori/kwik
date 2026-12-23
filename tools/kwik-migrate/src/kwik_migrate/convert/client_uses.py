@@ -313,8 +313,8 @@ class ClientUses:
 
         The code of the application is not read for clients.
         """
-        symbols = self._symbols
-        if self._patches.is_patch(call, scope) or (symbols.resolve(call.func, scope) or "").startswith(FOLLOWED):
+        symbols, name = self._symbols, self._symbols.resolve(call.func, scope) or ""
+        if self._patches.is_patch(call, scope) or name.startswith(FOLLOWED) or name in names.GIVE_THEIR_ARGUMENT:
             return True
         functions = {info.name for info in symbols.functions_behind(call.func, scope)}
         if not functions:

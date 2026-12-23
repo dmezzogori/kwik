@@ -816,8 +816,7 @@ LEFT = {
                 "class Report(vendor.Report): ...\nclass Sales(Report): ...\nclass Mixed(vendor.Mixin, Loader): ...\n"
                 "class Own(vendor.Report):\n    session: Session\n    def __init__(self, session: Session):\n"
                 "        self.session = session\nclass Late(Loader, vendor.Mixin): ...\n"
-                "class Box: ...\nclass Unit(Loader):\n    def __enter__(self):\n        return self\n"
-                "    def __exit__(self, *args): ...\n"
+                "class Box: ...\n"
                 f"@queue.task\ndef t(x):\n{PLAIN_BODY}        ctx = Context(session=db, user=None)\n"
                 f"        loader = Loader(db)\n{indent(use, ' ' * 8)}\n"
             ),
@@ -873,7 +872,6 @@ LEFT = {
             "Own(db).run()",
             "own = Own(db)\nown.run(1)",
             "Late(db).run()",
-            "with Unit(db) as unit:\n    unit.load(1)",
             "box = Box()\nbox.session = db",
             "own = Own(1)\nown.session = db",
             "loader['session'] = db",
@@ -1861,6 +1859,12 @@ CALLS = {
         "        Report(db)\n        Sales(db)\n        Sales(1).run()\n        Mixed(db)\n        Shelf[int](db)\n"
         "class Hook:\n    def __init__(self, session: Session):\n        self.session = session\n"
         "    def __call__(self, n): ...\n"
+    ),
+    "an object with the session that a context manager gives": (
+        "from sqlalchemy.orm import Session\nclass Unit:\n    def __init__(self, session: Session):\n"
+        "        self.session = session\n    def __enter__(self):\n        return self\n"
+        "    def __exit__(self, *args): ...\n    def load(self, n):\n        return self.session.get(int, n)\n"
+        f"{TASK}        with Unit(db) as unit:\n            unit.load(1)\n"
     ),
     "methods of the session that are not awaited, and data of it": (
         f"from kwik.crud import Context\n{TASK}        ctx = Context(session=db, user=None)\n        add = db.add\n"

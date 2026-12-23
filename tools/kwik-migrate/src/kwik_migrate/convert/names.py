@@ -337,6 +337,8 @@ CLIENT = "client"
 """The fixture of kwik that gives its client."""
 KWIK_APP = "kwik_app"
 """The fixture of kwik with the application that this client sends its requests to."""
+KWIK_CLIENT = "kwik.testing.KwikClient"
+"""The class of that client, which ``async with`` enters as itself."""
 IDENTITY_CLIENT = "kwik.testing.client.IdentityAwareTestClient"
 MOCK_MODULES = ("unittest.mock", "mock")
 CLIENT_COROUTINES = frozenset(

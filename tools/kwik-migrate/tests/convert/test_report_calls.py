@@ -2003,6 +2003,14 @@ def test_method_of_what_may_be_a_session(tmp_path: Path) -> None:
         ("x().commit()", []),
         ("x()[0].commit()", []),
         ("(x or None).commit()", []),
+        # What is made there has the name of a session, or gives one under such a name.
+        ("x().session.commit()", ["x().session.commit"]),
+        ("x(1).y().db.flush()", ["x(1).y().db.flush"]),
+        ("x()['db'].commit()", ["x()['db'].commit"]),
+        ("x.current_session().commit()", ["x.current_session().commit"]),
+        ("(x or None).session.commit()", ["(x or None).session.commit"]),
+        ("x().a.commit()", []),
+        ("x.session().a.commit()", []),
         # What a session gives is no session.
         ("y = x.execute(1)\n    y.scalars(1)", ["x.execute"]),
         ("y = x.scalars(1)\n    for z in y:\n        z.commit()", ["x.scalars"]),

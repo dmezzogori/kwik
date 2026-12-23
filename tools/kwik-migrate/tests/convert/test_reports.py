@@ -632,7 +632,7 @@ MEETINGS = [
             f"{SHARED_BY}def made_of(e):\n    return create_session(e)  # CV020\n"
             "async def f():\n    with made_of(shared) as s:\n        s.scalar(1)\n"
         ),
-        kept="def main():\n    with made_of(eng) as s:\n        s.scalar(1)\n",
+        kept="def main():  # CV021\n    with made_of(eng) as s:\n        s.scalar(1)\n",
     ),
     # -- beside a function that is a value: its entry is about what calls it from where it is kept
     Meeting("CV010", f"{REGISTRY}{KEPT}{ROUTE}fetch = HANDLERS['a']\n    fetch(ctx)\n"),

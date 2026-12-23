@@ -2,10 +2,10 @@
 The clients of the tests: which expression is kwik's, what sends its requests, and which fixtures only make one by hand.
 
 In 2.0 the fixture ``client`` gives an async client. An expression is that client when every value it may have comes
-from the fixture, never because of its name (``Clients.is_client``); ``client.sibling(...)`` is another one. A fixture
-of the project called ``client`` is ``removed``, so that the tests get kwik's, when all it does is to make for each test
-a ``TestClient`` of the application of the fixture ``kwik_app``. One with another name stays: a test may have both, each
-with its own headers and cookies.
+from the fixture, or when it is annotated as one, never because of its name (``Clients.is_client``);
+``client.sibling(...)`` is another one. A fixture of the project called ``client`` is ``removed``, so that the tests get
+kwik's, when all it does is to make for each test a ``TestClient`` of the application of the fixture ``kwik_app``. One
+with another name stays: a test may have both, each with its own headers and cookies.
 
 The ``requests`` are the calls that give a coroutine; the analysis treats them like the calls of any coroutine of kwik.
 Those that run in a thread are none of them: the client has to stay in the event loop, so the test is reported.
@@ -106,7 +106,7 @@ class Clients:
     def is_client(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether an expression is kwik's client, whatever the callers of the function around it are."""
         found = self._are_clients(expression, scope)
-        return bool(found) and all(found)
+        return (bool(found) and all(found)) or self._symbols.type_of(expression, scope) == self.cls
 
     def is_client_for_some(self, expression: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether an expression is kwik's client for some callers of the function around it at least."""

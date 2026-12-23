@@ -822,6 +822,75 @@ def test_attribute_types(tmp_path: Path) -> None:
     assert s.type_of(expression("self.given"), s.functions["app.m.Svc.close"].scope) == "app.auth.Store"
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("give(store)", "app.m.Store"),
+        ("give(None or store)", "app.m.Store"),
+        ("made()", "app.m.Store"),
+        ("made().itself()", "app.m.Store"),
+        ("Shop().itself()", "app.m.Shop"),
+        ("through(store)", "app.m.Store"),
+        ("either()", "app.m.Store"),
+        ("one_of(store)", None),
+        ("nothing()", None),
+        ("items(store)", None),
+        ("vendored()", None),
+        ("later()", None),
+        ("circle(store)", None),
+    ],
+)
+def test_what_a_function_without_an_annotation_gives(tmp_path: Path, value: str, expected: str | None) -> None:
+    """It is the class that all it returns have, which an annotation would name."""
+    source = (
+        "from vendor import make, wrap\nclass Store:\n    def itself(self): return self\nclass Other: ...\n"
+        "def give(store: Store): return store\ndef made(): return Store()\n"
+        "def through(store: Store): return give(store)\nclass Shop(Store): ...\n"
+        "def either(x=None):\n    if x: return None\n    return Store()\n"
+        "def one_of(store: Store):\n    if store: return store\n    return Other()\ndef nothing(): ...\n"
+        "def items(store: Store): yield store\n@wrap\ndef vendored(): return Store()\n"
+        "async def later(): return Store()\ndef circle(x): return circle(x)\n"
+        f"def f(store: Store):\n    found = {value}\n    found\n"
+    )
+    assert local(project(tmp_path, {"src/app/m.py": source}), "app.m.f", "found") == expected
+
+
+@pytest.mark.parametrize(
+    ("entered", "expected"),
+    [
+        ("with lent(store) as found: ...", "app.m.Store"),
+        ("async with lent_later(store) as found: ...", "app.m.Store"),
+        ("with Itself() as found: ...", "app.m.Itself"),
+        ("with Declared() as found: ...", "app.m.Declared"),
+        ("with Below() as found: ...", "app.m.Below"),
+        ("with Holds(store) as found: ...", "app.m.Store"),
+        ("async with Later() as found: ...", "app.m.Later"),
+        ("async with KwikClient(1) as found: ...", "kwik.testing.KwikClient"),
+        ("with lent_later(store) as found: ...", None),
+        ("with Later() as found: ...", None),
+        ("with Gives() as found: ...", None),
+        ("with Hook() as found: ...", None),
+        ("with store as found: ...", None),
+    ],
+)
+def test_what_a_context_manager_without_an_annotation_gives(tmp_path: Path, entered: str, expected: str | None) -> None:
+    """It is what the function yields, or what the method of the object returns, which may be the object itself."""
+    source = (
+        "from contextlib import asynccontextmanager, contextmanager\nfrom typing import Self\n"
+        "from kwik.testing import KwikClient\nfrom vendor import Hook, make\n"
+        "class Store: ...\n@contextmanager\ndef lent(store: Store): yield store\n"
+        "@asynccontextmanager\nasync def lent_later(store: Store): yield store\n"
+        "class Itself:\n    def __enter__(self): return self\n"
+        "class Declared:\n    def __enter__(self) -> Self: ...\nclass Below(Itself): ...\n"
+        "class Holds:\n    def __init__(self, store: Store): self.store = store\n"
+        "    def __enter__(self): return self.store\n"
+        "class Later:\n    async def __aenter__(self): return self\n"
+        "class Gives:\n    def __enter__(self): return make()\n"
+        f"async def f(store: Store):\n    {entered}\n    found\n"
+    )
+    assert local(project(tmp_path, {"src/app/m.py": source}), "app.m.f", "found") == expected
+
+
 # -- values ----------------------------------------------------------------------------------------------------
 
 FACTORIES = (

@@ -22,6 +22,7 @@ from .test_tests_rewrite_runs import APP, write_libraries
 SEEDS = 12
 IMPORTS = """
 import functools
+from contextlib import contextmanager, nullcontext
 from unittest.mock import DEFAULT, MagicMock, Mock, patch
 import pytest
 from fastapi.testclient import TestClient
@@ -49,8 +50,18 @@ class Api:
     def index(self): return "/"
 class Base0:
     def fetch(self, c): return c.request("GET", "/")
+@contextmanager
+def as_user(c):
+    c.headers["X-Name"] = "user"
+    yield c
+    c.headers.clear()
+def through(c): return as_user(c)
+class Entering:
+    def __init__(self, c): self.c = c
+    def __enter__(self): return self.c
+    def __exit__(self, *_): ...
 """
-HELPED = "Api, Base0, fake, five, make_mock, read, read_as, read_twice, run_task"
+HELPED = "Api, Base0, Entering, as_user, fake, five, make_mock, read, read_as, read_twice, run_task, through"
 TASKS_IN_A_LOOP = ["(lambda: make(3))()", "make.apply(args=[3]).get()", "max(make(n) for n in range(4))"]
 """What runs a task and has an entry where an event loop runs."""
 
@@ -190,6 +201,10 @@ class _Writer:
         if self.happens(0.2):
             run_by = self.rng.choice(["make(3)", "make.run(3)", "tasks.make(3)", "run_task(3)"] * 3 + TASKS_IN_A_LOOP)
             return f"assert {run_by} == 3", []
+        if self.happens(0.1):
+            (c, needs), name = self.client(), f"c{self.number}"
+            manager = self.rng.choice(["as_user", "through", "Entering", "nullcontext"])
+            return f"with {manager}({c}) as {name}:\n    assert {name}.get('/').status_code == 200", needs
         value, needs = self.response()
         forms = [
             f"assert {value}.json() == 'index'",

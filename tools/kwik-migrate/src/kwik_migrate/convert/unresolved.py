@@ -459,7 +459,9 @@ class UnresolvedCalls:
     def _session_methods(self, called: Called) -> list[str]:
         """Return the method of a session that a call may be, in code that the event loop runs."""
         site, func, method = called.site, called.func, called.method
-        if not isinstance(func, libcst.Attribute) or not _is_chain(func.value):
+        if not isinstance(func, libcst.Attribute):
+            return []
+        if not _is_chain(func.value) and not _plain(_name_called(func.value)).endswith(SESSION_NAMES):
             return []
         if not self.reader.is_call_of_session(called.call, method, site.scope) or not self._may_be_async(called):
             return []
@@ -544,6 +546,11 @@ def _last_name(node: libcst.BaseExpression) -> str:
         case libcst.Subscript(slice=[libcst.SubscriptElement(slice=libcst.Index(value=libcst.SimpleString() as key))]):
             return str(key.evaluated_value)
     return ""
+
+
+def _name_called(node: libcst.BaseExpression) -> str:
+    """Return the last name of an object, or of the function whose call gives it."""
+    return _last_name(node.func if isinstance(node, libcst.Call) else node)
 
 
 def _is_like_store(call: libcst.Call, func: libcst.Name | libcst.Attribute) -> bool:

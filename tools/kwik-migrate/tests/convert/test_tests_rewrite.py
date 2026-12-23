@@ -1435,6 +1435,96 @@ def test_a_client_that_the_application_gets(tmp_path: Path, given: str, code: st
     assert entries_at(found, "test_a", source) == ({} if code is None else {given: code})
 
 
+MANAGERS = """
+import pytest
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from kwik.testing import KwikClient
+from kwik.testing.fixtures import bind_app_sessions
+app = FastAPI()
+@contextmanager
+def as_user(client, token):
+    client.headers["Authorization"] = token
+    yield client
+@asynccontextmanager
+async def as_other(client, token):
+    client.headers["Authorization"] = token
+    yield client
+@contextmanager
+def chosen(client, other):
+    if other: yield client
+    else: yield client.sibling()
+def through(client): return as_user(client, "x")
+class LoggedIn:
+    def __init__(self, client): self.client = client
+    def __enter__(self): return self.client
+    def __exit__(self, *_): ...
+class Holding:
+    def __init__(self, client): self.client = client
+    async def __aenter__(self): return self
+    async def __aexit__(self, *_): ...
+@asynccontextmanager
+async def client_for(app, session):
+    async with bind_app_sessions(app, session):
+        yield KwikClient(app)
+@asynccontextmanager
+async def entered(app, session):
+    async with bind_app_sessions(app, session), KwikClient(app) as made:
+        yield made
+@contextmanager
+def by_hand():
+    with TestClient(app) as made: yield made
+async def ask(api: KwikClient): api.get("/a")
+@pytest.fixture
+def user(client):
+    with as_user(client, "x") as api: yield api
+"""
+
+
+AT_A_MANAGER = {
+    "with unknown(client) as api: api.get('/')": "CV011",
+    "with (as_user(client, 'x') if unknown else by_hand()) as api: api.get('/')": "CV061",
+}
+"""What stands at a context manager whose client is not known to be that of kwik."""
+
+
+@pytest.mark.parametrize(
+    ("line", "is_awaited"),
+    [
+        ("with as_user(client, 'x') as api: api.get('/')", True),
+        ("async with as_other(client, 'x') as api: api.get('/')", True),
+        ("with chosen(client, 1) as api: api.get('/')", True),
+        ("with through(client) as api: api.get('/')", True),
+        ("with LoggedIn(client) as api: api.get('/')", True),
+        ("async with Holding(client) as api: api.client.get('/')", True),
+        ("with nullcontext(client) as api: api.get('/')", True),
+        ("with as_user(client, 'x') as one, as_user(one, 'y') as api: api.get('/')", True),
+        ("user.get('/')", True),
+        # What stands there once the entry of a client that is made by hand is followed.
+        ("async with client_for(app, session) as api: api.get('/')", True),
+        ("async with entered(app, session) as api: api.get('/')", True),
+        ("async with KwikClient(app) as api: api.get('/')", True),
+        ("api: KwikClient = unknown(); api.get('/')", True),
+        ("given = as_user(client, 'x')\n    with given as api: api.get('/')", True),
+        ("with (as_user(client, 'x') if unknown else nullcontext(client)) as api: api.get('/')", True),
+        ("with (as_user(client, 'x') if unknown else by_hand()) as api: api.get('/')", False),
+        ("with by_hand() as api: api.get('/')", False),
+        ("with unknown(client) as api: api.get('/')", False),
+    ],
+)
+def test_a_client_that_a_context_manager_gives(tmp_path: Path, line: str, is_awaited: bool) -> None:  # noqa: FBT001
+    """Its requests are awaited like those of the client that the manager gets."""
+    source = f"{MANAGERS.lstrip()}async def test_a(client, session, user, unknown):\n    {line}\n"
+    found = converted(tmp_path, test_a=source)
+    out, asked = found.files["tests/test_a.py"], line.rpartition(" ")[2]
+    assert (f"await {asked}" in out) == is_awaited
+    assert 'async def ask(api: KwikClient): await api.get("/a")' in out
+    at = entries_at(found, "test_a", source)
+    assert at.pop("with TestClient(app) as made: yield made") == "CV061"
+    assert at == ({line: AT_A_MANAGER[line]} if line in AT_A_MANAGER else {})
+
+
 @pytest.mark.parametrize(
     ("call", "codes"),
     [
