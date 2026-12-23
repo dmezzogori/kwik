@@ -1120,7 +1120,11 @@ class _Outcome:
     # -- listeners ---------------------------------------------------------------------------------------------
 
     def place_listeners(self) -> None:
-        """Decide for each listener on what may be an async object whether it belongs on the sync one inside."""
+        """
+        Decide for each listener on what may be an async object whether it belongs on the sync one inside.
+
+        Not seen: that a property puts one on the session of its object, which some code makes with a sync one.
+        """
         shared = self.facts.pinned.keys() & self.async_labels.keys()
         # A test that gives one of them a sync object does not keep the function sync.
         given_sync = {edge.callee for edge in self.facts.graph.edges if edge.node in self.facts.uses.sync_calls}

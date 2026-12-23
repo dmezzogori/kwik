@@ -503,8 +503,9 @@ class Facts:
         edges = [edge for edge in self.graph.edges if edge.caller != edge.callee]
         used = {edge.callee for edge in edges if edge.module not in self.test_modules}
         used |= {ref.function for ref in self.graph.references if ref.module not in self.test_modules}
-        used -= {edge.callee for edge in edges if edge.module in self.test_modules and self._gives_async(edge)}
         own = {name for name in used if not self.is_test_code(name) and self._makes_its_own(name)}
+        in_test_modules = (edge for edge in edges if edge.callee in own and edge.module in self.test_modules)
+        own -= {edge.callee for edge in in_test_modules if self._gives_async(edge)}
         if not own:
             return leads
         in_tests = {name for name in self.symbols.functions if self.is_test_code(name)}

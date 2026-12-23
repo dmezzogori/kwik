@@ -193,7 +193,7 @@ class Annotations:
         sync code calls it too, with an object of its own, or when it has to be written by hand.
         """
         origins, symbols = self._facts.symbols.origins, self._facts.symbols
-        is_open = holder in self._shared or holder in self._running & self._reported or holder in self._given_outside
+        is_open = holder in self._shared or holder in self._running & self._reported or self._is_given_outside(holder)
         value = origins.value(subject, scope) if is_open else self._variable(subject, scope, holder)
         kinds = {None, cls, *UNSETTLED}
         is_other = value is None or value.kind not in kinds or value.state in {State.NONE, State.SYNC}
@@ -204,26 +204,24 @@ class Annotations:
             return self._is_async(value, holder)
         return None if self._has_something_async else False
 
-    @cached_property
-    def _given_outside(self) -> set[str]:
+    def _is_given_outside(self, function: str) -> bool:
         """
-        The functions outside the event loop that a call gives an object which is async for all code, such as an engine.
+        Tell whether a call gives a function outside the event loop an object that is async for all code, as an engine.
 
         What the function around the call is given itself is not known to be one. Code of the sync side that shares an
         engine gets one of its own, as its finding says.
         """
         facts, value = self._facts, self._facts.symbols.origins.value
-        given = {
-            edge.callee
+        if function in self._running:
+            return False
+        return any(
+            facts.uses.sites_of(one) <= self._rewritten and not any(isinstance(c, Handed) for c in one.conditions)
             for edge in facts.edges
-            if isinstance(edge.node, libcst.Call)
-            and edge.caller not in facts.shares
-            and edge.caller not in facts.in_task
+            if edge.callee == function and isinstance(edge.node, libcst.Call)
+            if edge.caller not in facts.shares and edge.caller not in facts.in_task
             for arg in edge.node.args
             if (one := value(arg.value, facts.symbols.scope_named(edge.caller, edge.module))).state == State.ASYNC
-            if facts.uses.sites_of(one) <= self._rewritten and not any(isinstance(c, Handed) for c in one.conditions)
-        }
-        return given - self._running
+        )
 
     @cached_property
     def _has_something_async(self) -> bool:
