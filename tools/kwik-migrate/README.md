@@ -206,6 +206,10 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
      registry of the application is followed, whether a decorator fills it or a call such as `bus.on("name", load)`: its
      entry stays until the code that calls its functions awaits them, and then those that call that code have one.
 
+   No report names a mock that a test gives to a function which you made `async def` yourself. The test fails with a
+   `TypeError` at the `await`: what the function awaits has to be an `AsyncMock`, as in
+   `session.scalar = AsyncMock(return_value=3)`.
+
    It may ask one thing that the first report did not: a function that was `async def` in 1.x already, and that a
    library gets, as in `Scheduler(on_tick=count_books)`, has a `CV011` now, since the tool cannot tell it from those
    that it converted. When the library awaits it, there is nothing to do; with the function in `async_roots`, the entry
