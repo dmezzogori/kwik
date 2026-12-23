@@ -157,3 +157,51 @@ def test_the_params_of_a_fixture(tmp_path: Path, params: str, code: str | None) 
     )
     found = entry_of(tmp_path, f"{fixture}def test_a(user, admin_context):\n")
     assert (found and found[0]) == code
+
+
+GIVES = {
+    "a constant": "def test_a(request):\n    asked = request.getfixturevalue(MAKER)\n",
+    "a local variable": "def test_a(request):\n    name = 'make_book'\n    asked = request.getfixturevalue(name)\n",
+    "a mark": (
+        "@pytest.mark.parametrize('name', ['make_book'])\ndef test_a(request, name):\n"
+        "    asked = request.getfixturevalue(name)\n"
+    ),
+    "a loop": (
+        "def test_a(request):\n    for name in ['make_book', MAKER]:\n"
+        "        asked = request.getfixturevalue(name)\n    "
+    ),
+}
+
+
+@pytest.mark.parametrize("way", GIVES)
+def test_a_name_in_sight_is_read_as_a_literal_one(tmp_path: Path, way: str) -> None:
+    """What the fixture gives is awaited where code in sight calls it, and only its setup is left to do."""
+    source = f"{IMPORTS}MAKER = 'make_book'\n{GIVES[way]}    assert asked().id\n"
+    found = of_tests(convert_files(tmp_path, APP | {"tests/conftest.py": CONFTEST, "tests/test_m.py": source}))
+    assert "    assert (await asked()).id\n" in found.files["tests/test_m.py"]
+    assert [entry.code for entry in found.entries] == ["CV052"]
+
+
+def test_the_client_by_a_name_in_sight(tmp_path: Path) -> None:
+    """Its requests are awaited."""
+    source = f"{IMPORTS}CLIENT = 'client'\ndef test_a(request):\n    request.getfixturevalue(CLIENT).get('/')\n"
+    found = of_tests(convert_files(tmp_path, APP | {"tests/test_m.py": source}))
+    assert "    await request.getfixturevalue(CLIENT).get('/')\n" in found.files["tests/test_m.py"]
+    assert [entry.code for entry in found.entries] == ["CV052"]
+
+
+@pytest.mark.parametrize(
+    ("inner", "code"),
+    [
+        ("def ask(name):\n        return request.getfixturevalue(name)()\n    assert ask(made())", "CV011"),
+        ("ask = lambda name: request.getfixturevalue(name)()\n    assert ask(made())", "CV011"),
+        ("def ask():\n        return request.getfixturevalue(name)()\n    assert ask()", "CV052"),
+    ],
+)
+def test_a_name_that_an_inner_function_has_too(tmp_path: Path, inner: str, code: str) -> None:
+    """The values of the mark are those of its own parameter only."""
+    test = f"@pytest.mark.parametrize('name', ['make_book'])\ndef test_a(request, name):\n    {inner}\n"
+    source = f"from app.elsewhere import made\n{IMPORTS}{test}"
+    found = of_tests(convert_files(tmp_path, APP | {"tests/conftest.py": CONFTEST, "tests/test_m.py": source}))
+    assert [entry.code for entry in found.entries] == [code]
+    assert ("await request" in found.files["tests/test_m.py"]) == (code == "CV052")

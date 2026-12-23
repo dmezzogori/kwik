@@ -125,7 +125,10 @@ class FixtureCalls:
     called_there: Mapping[libcst.CSTNode, tuple[libcst.Call, ...]] = field(default_factory=dict)
     """For what is given to a mock as one of its attributes, the calls of that: nothing is left when all await."""
     unnamed: Mapping[libcst.Call, tuple[str, ...]] = field(default_factory=dict)
-    """The calls of ``getfixturevalue`` whose name is not literal, with the functions that the fixture may give."""
+    """
+    The calls of ``getfixturevalue`` whose name is not literal, with the functions that the fixture may give. One whose
+    function code in sight calls is not among them: it is read as if the name were literal.
+    """
     for_client: frozenset[libcst.CSTNode] = frozenset()
     """The functions that kwik's client gets: it awaits its hooks, and an entry says that it has no portal in 2.0."""
     replacing: frozenset[str] = frozenset()

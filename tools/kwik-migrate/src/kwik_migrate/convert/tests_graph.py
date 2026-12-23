@@ -388,6 +388,8 @@ class _Reader(CallableReader):
         """The fixtures met so far, by the name of the thing that stands for each."""
         self.is_through = False
         """Whether what was read last goes through a fixture."""
+        self.asked: set[libcst.Call] = set()
+        """The calls of ``getfixturevalue`` that give what was read last, those with a name that is not literal."""
         self.made: set[libcst.Call] = set()
         """The calls of libraries that make what was read last."""
         self.known: dict[libcst.Call, str] = {}
@@ -450,7 +452,7 @@ class _Reader(CallableReader):
 
     def things(self, expression: libcst.BaseExpression, scope: Scope) -> list[Thing]:
         """Return everything an expression may stand for, and tell in ``is_through`` whether a fixture gives it."""
-        self.is_through = False
+        self.is_through, self.asked = False, set()
         return self.read(expression, scope)
 
     def given_by(self, fixture: RawFunction) -> list[Thing]:
@@ -687,15 +689,24 @@ class _Reader(CallableReader):
             return [UNKNOWN if given is None else MARKER]
         # A function may give back what a fixture gave it, or a marker.
         self._untyped = call if self._stops or self._markers is not None else None
-        match call:
-            case libcst.Call(
-                func=libcst.Attribute(attr=libcst.Name(value=method)),
-                args=[libcst.Arg(value=libcst.SimpleString() as name)],
-            ) if method == GET_FIXTURE:
-                function = self._test_around(scope)
-                requested = [] if function is None else self.filling(function, str(name.evaluated_value))
-                return [thing for fixture in requested for thing in self._value_of(fixture, seen)] or [UNKNOWN]
+        if isinstance(call.func, libcst.Attribute) and call.func.attr.value == GET_FIXTURE:
+            function = self._test_around(scope)
+            requested = () if function is None else self._asked_with(call, scope, function)
+            return [thing for fixture in requested for thing in self._value_of(fixture, seen)] or [UNKNOWN]
         return super()._result(call, scope, frames, seen)
+
+    def _asked_with(self, call: libcst.Call, scope: Scope, function: RawFunction) -> list[FixtureAt | None]:
+        """Return the fixtures that ``getfixturevalue`` gives in a test or fixture, none when no name is in sight."""
+        name, symbols = argument(call, 0, "argname"), self.symbols
+        if isinstance(name, libcst.Name):
+            # That of a function or lambda inside the test is another one, whose values are not looked for.
+            inner = name.value in scope.inner_names and name.value not in scope.inner_bindings
+            binder, _ = symbols.possible_bindings(name.value, scope)
+            if inner or binder is not symbols.possible_bindings(name.value, function.scope)[0]:
+                return []
+        if not isinstance(name, libcst.SimpleString):
+            self.asked.add(call)
+        return [one for asked in symbols.names_asked(function, call) or () for one in self.filling(function, asked)]
 
     def _test_around(self, scope: Scope | None) -> RawFunction | None:
         """Return the test or fixture whose code a scope is part of."""
@@ -795,6 +806,8 @@ class _Builder:
         self._alike: dict[str, set[str]] = {}
         self._coroutines: set[str] = set()
         self._named: set[libcst.Call] = set()
+        self._followed: set[libcst.Call] = set()
+        """The calls of ``getfixturevalue`` with a name in sight that give a function which code in sight calls."""
         self._of_markers: list[tuple[libcst.Call, list[tuple[libcst.BaseExpression, Scope]]]] = []
         """The calls of ``marker.dependency`` of which nothing says so far what the marker is, each with the marker."""
 
@@ -906,6 +919,7 @@ class _Builder:
             markers = [*self._markers_behind(site.node.func, site.scope)]
             self._of_markers += [(site.node, markers)] if markers else []
             return
+        self._followed |= self._reader.asked
         is_known = all(self._function(thing) or self._coroutine_of_kwik(thing) for thing in things)
         is_known = is_known and all(map(self._is_transparent, functions))
         if is_known and of_kwik and all(map(self._may_be_coroutine, functions)):
@@ -1093,12 +1107,17 @@ class _Builder:
                 yield f"{holder}.{name.evaluated_value}", self._reader.made_behind(new, site.scope)
 
     def _unnamed(self) -> dict[libcst.Call, tuple[str, ...]]:
-        """Return the calls of ``getfixturevalue`` whose name is not literal, with the functions that these may give."""
+        """
+        Return the calls of ``getfixturevalue`` whose name is not literal, with the functions that these may give.
+
+        One that gives a function which code in sight calls is left out: that call is read as any other.
+        """
         symbols, found = self._symbols, {}
         for scope, raw in symbols.raw_functions.items():
             for call in raw.asked if scope.module in self._modules else ():
                 # The outer function comes first: it is the one that a mark gives the name to.
-                if call in found or isinstance(argument(call, 0, "argname"), libcst.SimpleString):
+                is_followed = call in self._followed or isinstance(argument(call, 0, "argname"), libcst.SimpleString)
+                if call in found or is_followed:
                     continue
                 named = symbols.names_asked(raw, call)
                 if named is None:

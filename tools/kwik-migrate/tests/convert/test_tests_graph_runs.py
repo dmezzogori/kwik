@@ -250,7 +250,7 @@ ON_CLASS = (
 )
 BY_NAME = (
     "@pytest.mark.parametrize('name', ['make', 'other'])\ndef test_by_name(request, name):\n"
-    "    assert request.getfixturevalue(name)().id > 0\n"
+    "    made = SimpleNamespace(make=request.getfixturevalue(name))\n    assert made.make().id > 0\n"
 )
 
 

@@ -2408,7 +2408,7 @@ def test_a_fixture_that_takes_the_place_of_the_one_it_requests(tmp_path: Path) -
 
 
 def test_fixtures_that_a_mark_names(tmp_path: Path) -> None:
-    """One that gives a function has the finding for that, and no second one."""
+    """One that gives a function is read as with a literal name: its call is awaited, and nothing is left to do."""
     source = """
         import pytest
         from app.services import add_book
@@ -2422,7 +2422,8 @@ def test_fixtures_that_a_mark_names(tmp_path: Path) -> None:
             assert request.getfixturevalue(name)()
     """
     found = converted(tmp_path, test_a=source)
-    assert entries_at(found, "test_a", source) == {"assert request.getfixturevalue(name)()": "CV011"}
+    assert entries_at(found, "test_a", source) == {}
+    assert "assert await request.getfixturevalue(name)()" in found.files["tests/test_a.py"]
 
 
 OWN_SESSION_IN_OVERRIDE = """def give():
