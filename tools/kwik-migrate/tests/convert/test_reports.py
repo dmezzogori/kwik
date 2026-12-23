@@ -331,6 +331,33 @@ MEETINGS = [
             f"        t.commit()\n    {KWIK}\n"
         ),
     ),
+    # The lambda of a listener that is replaced goes with it, also where no type says what the session is.
+    Meeting(
+        "CV022",
+        (
+            f"{ROUTE}{KWIK}\n    go(session)\n"
+            "def go(s):\n    event.listen(s, 'after_commit', lambda q: made(s.scalar(1)))  # CV072\n"
+        ),
+    ),
+    Meeting(
+        "CV072",
+        (
+            f"{ROUTE}{KWIK}\n    go(session)\n"
+            "def go(s):\n    event.listen(s, 'before_flush', lambda *q: made(s.scalar(1)))  # CV011\n"
+        ),
+    ),
+    # In a test that is left, what threads, containers and transactions do with its session is as it was.
+    Meeting(
+        "CV030",
+        "",
+        kept="def old(s: Session):  # CV021\n    s.scalar(1)\n",
+        test=(
+            "def test_left(session):  # CV054\n    old(session)\n    made(list(map(session.scalar, 'ab')))\n"
+            "    threading.Thread(target=session.commit).start()\n    t = session.begin_nested()\n    t.commit()\n"
+            "    c = session.connection()\n    c.scalar(1)\n    made([session.begin()])\n"
+            "    asyncio.run(asyncio.to_thread(session.scalar, 1))\n    do = partial(session.scalar, 1)\n    do()\n"
+        ),
+    ),
     # A listener that is replaced, and the transaction that it ends, which is begun outside.
     Meeting(
         "CV010",

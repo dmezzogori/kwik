@@ -128,7 +128,7 @@ from kwik_migrate.convert.given_to_sync import SyncCodeReader, context_session
 from kwik_migrate.convert.held_managers import HeldManagers
 from kwik_migrate.convert.hidden_names import HiddenNames
 from kwik_migrate.convert.kept_objects import is_followed, kept_values, reads
-from kwik_migrate.convert.listeners import Listeners
+from kwik_migrate.convert.listeners import COMMIT, Listeners
 from kwik_migrate.convert.loops import KEPT_RUNNER, THREADSAFE, TO_SYNC, in_its_place
 from kwik_migrate.convert.origins import CONTEXT_SESSION
 from kwik_migrate.convert.out_of_sight import OutOfSight
@@ -2012,8 +2012,11 @@ class _Outcome:
         self._place_untyped_uses(uses, only_async=only_async)
 
     def _place_untyped_uses(self, uses: Iterable[UntypedUse], *, only_async: AbstractSet[str]) -> None:
-        """Record these uses; the functions ``only_async`` always get something async."""
+        """Record these uses, but for what is no listener any more; ``only_async`` always get something async."""
+        gone = self._listeners_of_commits()
         for use in uses:
+            if not gone.isdisjoint(use.code.within):
+                continue
             if use.need is None and self._handler_of(use.code.caller) is not None:
                 self._place_in_handler(use.site, use.target, use.code.caller)
                 continue
@@ -2036,6 +2039,18 @@ class _Outcome:
             is_mixed = use.is_mixed or (code == "CV022" and use.code.caller in self.facts.pinned.keys() - only_async)
             detail, fix = (findings.MIXED, findings.SEPARATE) if is_mixed else (findings.UNTYPED, fix)
             self._block(use.code, use.target, use.site, detail=detail, fix=fix)
+
+    def _listeners_of_commits(self) -> set[libcst.CSTNode]:
+        """Return the lambdas that listen for a commit on an async object: ``after_commit`` of kwik replaces them."""
+        found: set[libcst.CSTNode] = set()
+        for site in self.facts.graph.code.calls if self.listened else ():
+            match site.node.args:
+                case [target, libcst.Arg(value=libcst.SimpleString() as event), handler, *_]:
+                    name = self.facts.symbols.resolve(site.node.func, site.scope)
+                    place = _at(self.facts, replace(site, node=target.value, anchor=target.value))
+                    if name == names.EVENT_LISTEN and event.evaluated_value in COMMIT and place in self.listened:
+                        found.add(handler.value)
+        return found
 
     def _is_opened_later(self, code: Site[libcst.CSTNode]) -> bool:
         """Tell whether other code opens a connection with ``async with``, which is right without an ``await``."""
