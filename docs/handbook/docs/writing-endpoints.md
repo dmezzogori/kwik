@@ -489,10 +489,11 @@ from myapp.projects import projects_router
 
 api_router.include_router(projects_router)
 
-app = Kwik(settings=BaseKwikSettings(), api_router=api_router).app
+kwik_app = Kwik(settings=BaseKwikSettings(), api_router=api_router)
+app = kwik_app.app
 ```
 
-That’s it — you now have a fully authenticated, permission‑aware, typed endpoint that plays nicely with Kwik’s patterns. `uvicorn myapp.main:app --reload` starts it.
+That’s it — you now have a fully authenticated, permission‑aware, typed endpoint that plays nicely with Kwik’s patterns. `uvicorn myapp.main:app --reload` starts it, and so does `kwik myapp.main:kwik_app`.
 
 The tables, the permissions and a first user come from a script like `first_run.py` on the [home page](index.md). It imports `myapp.main`, so that the models are known, and creates the names in `ProjectPermissions`.
 

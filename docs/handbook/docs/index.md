@@ -154,7 +154,8 @@ async def delete_customer(customer_id: int, context: UserContext):
 # 6. Register the router with your Kwik app
 # Include your router into the main API router, then build the Kwik app
 api_router.include_router(customers_router)
-app = Kwik(settings=BaseKwikSettings(), api_router=api_router).app
+kwik_app = Kwik(settings=BaseKwikSettings(), api_router=api_router)
+app = kwik_app.app
 ```
 
 The example leaves out what is in the database: the tables, and a user whose role holds the four permissions. This script makes both, once:
@@ -204,6 +205,8 @@ $ curl -d "username=ada@example.com" -d "password=correct horse battery" http://
 ```
 
 The last command returns the bearer token for the endpoints; `http://localhost:8080/docs` lists them. The paths of the example end in a slash; `/api/v1/customers` without it is a 404. An application in production creates its tables with migrations.
+
+In place of `uvicorn`, `kwik main:kwik_app` starts the server too, on port 8080 unless `KWIK_BACKEND_PORT` names another: it takes the `Kwik` object, and `uvicorn` takes its `.app`.
 
 ### Key Features Explained
 

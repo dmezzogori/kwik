@@ -62,7 +62,8 @@ Pass a store to `Kwik`. The methods of a store are coroutines, see [the store co
 ```python
 from kwik import Kwik
 
-app = Kwik(settings=settings, api_router=api_router, auth_session_store=MyStore()).app
+kwik_app = Kwik(settings=settings, api_router=api_router, auth_session_store=MyStore())
+app = kwik_app.app
 ```
 
 If the store needs the request's database session, pass a function that makes one for each request instead:
@@ -77,7 +78,8 @@ def make_store(request: HTTPConnection | None, session: AsyncSession, settings: 
     return SqlStore(session)
 
 
-app = Kwik(settings=settings, api_router=api_router, auth_session_store_factory=make_store).app
+kwik_app = Kwik(settings=settings, api_router=api_router, auth_session_store_factory=make_store)
+app = kwik_app.app
 ```
 
 The factory gets the request or the WebSocket, its database session and the settings. It is a plain function, not `async def` and not a generator, and always returns a store. `Kwik` takes a store or a factory, not both. It refuses a store that lacks a method or has one that is not a coroutine function: when it is constructed or, for the store of a factory, at the first request that needs it.
