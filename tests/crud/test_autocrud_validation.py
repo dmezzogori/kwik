@@ -12,7 +12,6 @@ from sqlalchemy.orm import DeclarativeBase
 
 import kwik.crud
 from kwik.crud import Context
-from kwik.crud import autocrud as autocrud_module
 from kwik.crud.autocrud import AutoCRUD, sort_query
 from kwik.crud.context import NoUserCtx, UserCtx
 from kwik.models import Base
@@ -182,10 +181,6 @@ class TestAutoCRUDValidation:
         """Test sort_query is part of the public kwik.crud API."""
         assert kwik.crud.sort_query is sort_query
         assert "sort_query" in kwik.crud.__all__
-
-    def test_private_sort_query_alias_is_removed(self) -> None:
-        """The deprecated `_sort_query` alias is gone; `sort_query` replaces it."""
-        assert not hasattr(autocrud_module, "_sort_query")
 
     async def test_get_multi_invalid_filter_field(self, no_user_context: NoUserCtx) -> None:
         """Test get_multi with invalid filter field."""

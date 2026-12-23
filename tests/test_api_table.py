@@ -27,11 +27,12 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 import kwik.dependencies
 from kwik.api import build_api_router
-from kwik.auth import AuthSessionStore, open_session
+from kwik.auth import AuthSessionStore
 from kwik.crud.autocrud import AutoCRUD
 from kwik.crud.permissions import CRUDPermission
 from kwik.crud.roles import CRUDRole
 from kwik.crud.users import _CRUDUsers
+from kwik.dependencies import has_permission
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -86,8 +87,14 @@ KIND_CHECKS: dict[str, Callable[[object], bool]] = {
     "instance": lambda obj: not (inspect.isclass(obj) or inspect.isfunction(obj) or inspect.ismodule(obj)),
     "attribute": lambda _obj: True,
 }
-# The 1.x modules whose kept names 2.0 has only in the package. A path below one is the alias of a row, never its name.
+# The 1.x modules that have no name in 2.0, only an error that says what to use instead. A name that stays is in the
+# package: its path below one of these modules is an alias of its row, which 2.0 no longer has, and never its name.
 DELETED_MODULES = ("kwik.testing.fixtures.worker_client",)
+# What the error for a removed name says, which is an `ImportError`; tests/test_removed_names.py checks all of it.
+REMOVED_IN_2_0 = "was removed in kwik 2.0"
+APP_STATE = "app.state."
+# The part of a path that says that the name is local to a function.
+LOCALS = ".<locals>."
 APP_STATE_PATTERN = re.compile(r"\bapp\.state\.([A-Za-z_]\w*)\s*=")
 RENDERED_KWIK_PATH = re.compile(r"`(kwik(?:\.\w+)+)`")
 
@@ -165,11 +172,6 @@ def row_name(call: object) -> str | None:
     return None
 
 
-def is_listed_base(base: type) -> bool:
-    """Return whether a base class appears in a row's `bases`: not `object` and not a `typing` construct."""
-    return base is not object and base.__module__ != "typing"
-
-
 def resolve_defined(name: str) -> object:
     """
     Resolve a name in its defining module: the longest importable prefix, then attributes.
@@ -209,35 +211,25 @@ def underlying(obj: object) -> object:
     return getattr(obj, "__func__", obj)
 
 
-def tree_is_swapped() -> bool:
-    """Return whether this is the 2.0 tree: kwik's own auth service is asynchronous."""
-    return inspect.iscoroutinefunction(open_session)
-
-
-def expected_presence(symbol: dict[str, Any], *, swapped: bool) -> bool | None:
+def is_importable(name: str) -> bool:
     """
-    Return whether the tree must have the name a row gives: True, False, or None when the row is not checked.
+    Return whether the name of a row is a path that an import can reach.
 
-    Names that were removed exist until the tree is swapped and are gone after it. New names are not checked: the
-    rows of internals that only some later code defines would fail here. `app.state` slots and closures are not
-    importable.
+    Two kinds are not: an attribute of `app.state` is set on each application, and a closure is made by each call of
+    the function around it.
     """
-    name = symbol["name"]
-    if name.startswith("app.state.") or "<locals>" in name or symbol["fate"] == "new":
-        return None
-    return not (symbol["fate"] == "removed" and swapped)
-
-
-def missing(name: str) -> object:
-    """Stand in for `resolve_defined` in a tree that lacks the name."""
-    raise AttributeError(name)
+    return not name.startswith(APP_STATE) and LOCALS not in name
 
 
 def resolves(name: str) -> bool:
-    """Return whether a defined name exists in the tree."""
+    """Return whether 2.0 has a name. An import that fails for another reason than the removal of it is an error."""
     try:
         resolve_defined(name)
     except (LookupError, AttributeError):
+        return False
+    except ImportError as error:
+        if REMOVED_IN_2_0 not in str(error):
+            raise
         return False
     return True
 
@@ -349,90 +341,88 @@ def test_fixture_rows_match_fixture_symbols() -> None:
         assert symbol["name"].rsplit(".", 1)[1] in fixture_names, symbol["name"]
 
 
+def is_async_generator(obj: object) -> bool:
+    """Return whether an object is an async generator function, also behind a decorator that makes a context manager."""
+    return inspect.isasyncgenfunction(inspect.unwrap(underlying(obj)))  # type: ignore[arg-type]
+
+
 def test_generators_are_not_coroutines() -> None:
-    """A generator function becomes an async generator, which no caller awaits, so its row is not a coroutine."""
-    for symbol in load_table()["symbol"]:
-        if expected_presence(symbol, swapped=tree_is_swapped()) and inspect.isgeneratorfunction(
-            resolve_defined(symbol["name"])
-        ):
-            assert symbol["fate"] != "coroutine", symbol["name"]
+    """No caller awaits an async generator, so the row of one is not a coroutine."""
+    generators = [
+        symbol
+        for symbol in load_table()["symbol"]
+        if symbol["kind"] in {"function", "method"}
+        and symbol["fate"] != "removed"
+        and is_importable(symbol["name"])
+        and is_async_generator(resolve_defined(symbol["name"]))
+    ]
+    assert generators
+    for symbol in generators:
+        assert symbol["fate"] != "coroutine", symbol["name"]
 
 
-def check_row(symbol: dict[str, Any], *, swapped: bool) -> None:
-    """Check a row against the package: present and as described, absent, or left alone, as the tree requires."""
+def check_removed_row(symbol: dict[str, Any]) -> None:
+    """Check that 2.0 has the name of a removed row at none of its paths."""
+    for path in (symbol["name"], *symbol["aliases"]):
+        assert not resolves(path), f"{path} still exists"
+
+
+def check_kept_row(symbol: dict[str, Any]) -> None:
+    """Check that 2.0 has what a row names, new names included, at each of its paths and as the row describes it."""
     name = symbol["name"]
-    presence = expected_presence(symbol, swapped=swapped)
-    if presence is None:
-        return
-    if not presence:
-        assert not resolves(name), f"{name} still exists"
-        return
     obj = resolve_defined(name)
     for alias in symbol["aliases"]:
-        if swapped and in_deleted_module(alias):
+        if in_deleted_module(alias):
             assert not resolves(alias), f"{alias} still exists"
         else:
             assert underlying(resolve_public(alias)) is underlying(obj), alias
-    if symbol["replacement"]:
-        resolve_public(symbol["replacement"])
     if symbol["instance_of"]:
         assert isinstance(obj, resolve_public(symbol["instance_of"])), name
     if symbol["kind"] == "class":
         assert inspect.isclass(obj), name
-        live_bases = {f"{base.__module__}.{base.__qualname__}" for base in obj.__bases__ if is_listed_base(base)}
         # 2.0 may add bases; the ones the row lists stay.
-        assert set(symbol["bases"]) <= live_bases if swapped else set(symbol["bases"]) == live_bases, name
+        assert set(symbol["bases"]) <= {f"{base.__module__}.{base.__qualname__}" for base in obj.__bases__}, name
     assert KIND_CHECKS[symbol["kind"]](obj), name
+    if symbol["context_manager"]:
+        assert is_async_generator(obj), name
+    elif symbol["fate"] == "coroutine":
+        assert inspect.iscoroutinefunction(underlying(obj)), name
 
 
-def test_rows_resolve_against_the_package() -> None:
-    """Every row names what the tree has: kept names resolve as described, removed names are gone once swapped."""
-    swapped = tree_is_swapped()
+def test_rows_resolve_against_2_0() -> None:
+    """Every row that is not removed names what 2.0 has, as described, and every removed one what it has not."""
     for symbol in load_table()["symbol"]:
-        check_row(symbol, swapped=swapped)
+        if symbol["replacement"]:
+            resolve_public(symbol["replacement"])
+        if symbol["fate"] == "removed":
+            check_removed_row(symbol)
+        elif is_importable(symbol["name"]):
+            check_kept_row(symbol)
 
 
-@pytest.mark.parametrize(
-    ("fate", "swapped", "expected"),
-    [
-        ("unchanged", False, True),
-        ("unchanged", True, True),
-        ("removed", False, True),
-        ("removed", True, False),
-        ("new", False, None),
-        ("new", True, None),
-    ],
-)
-def test_expected_presence(fate: str, swapped: bool, expected: bool | None) -> None:  # noqa: FBT001
-    """A removed name exists until the tree is swapped; a new name is not checked."""
-    symbol = {"name": "kwik.example.name", "fate": fate}
-    assert expected_presence(symbol, swapped=swapped) is expected
+def test_a_removed_row_whose_name_exists_is_found() -> None:
+    """The check of a removed row fails for a name that 2.0 has, by its first path or by an alias."""
+    gone, there = "kwik.crud.autocrud._sort_query", "kwik.crud.autocrud.sort_query"
+
+    check_removed_row({"name": gone, "aliases": []})
+    for symbol in ({"name": there, "aliases": []}, {"name": gone, "aliases": [there]}):
+        with pytest.raises(AssertionError, match=f"{there} still exists"):
+            check_removed_row(symbol)
 
 
-def test_removed_rows_are_checked_as_absent_in_a_swapped_tree(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With the tree detected as swapped, a removed row passes only when its name no longer resolves."""
-    removed = [symbol for symbol in load_table()["symbol"] if symbol["fate"] == "removed"]
-    assert removed
-    monkeypatch.setattr(sys.modules[__name__], "tree_is_swapped", lambda: True)
-    assert tree_is_swapped()
-    # The names are really there only until the swap.
-    monkeypatch.setattr(sys.modules[__name__], "resolve_defined", lambda _name: object())
-    for symbol in removed:
-        with pytest.raises(AssertionError, match="still exists"):
-            check_row(symbol, swapped=tree_is_swapped())
-    monkeypatch.setattr(sys.modules[__name__], "resolve_defined", missing)
-    for symbol in removed:
-        check_row(symbol, swapped=tree_is_swapped())
+def test_names_that_cannot_be_imported() -> None:
+    """The rows that `is_importable` leaves out are those of `app.state` and one closure, which is a coroutine."""
+    left_out = [symbol for symbol in load_table()["symbol"] if not is_importable(symbol["name"])]
+    (closure,) = [symbol for symbol in left_out if not symbol["name"].startswith(APP_STATE)]
+
+    check = has_permission("users:read").dependency
+    assert row_name(check) == closure["name"]
+    assert closure["fate"] == "coroutine"
+    assert inspect.iscoroutinefunction(check)
 
 
-def test_kept_rows_resolve_without_the_modules_2_0_deletes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A name that stays is named by a path that stays; its path in a deleted module is an alias, gone once swapped."""
-    resolve = resolve_defined
-
-    def resolve_without_deleted_modules(name: str) -> object:
-        return missing(name) if in_deleted_module(name) else resolve(name)
-
-    monkeypatch.setattr(sys.modules[__name__], "resolve_defined", resolve_without_deleted_modules)
+def test_names_that_stay_are_not_named_by_a_deleted_module() -> None:
+    """A name that stays is named by a path that stays; its path in a deleted module is an alias."""
     kept = [
         symbol
         for symbol in load_table()["symbol"]
@@ -440,7 +430,7 @@ def test_kept_rows_resolve_without_the_modules_2_0_deletes(monkeypatch: pytest.M
     ]
     assert kept
     for symbol in kept:
-        check_row(symbol, swapped=True)
+        assert not in_deleted_module(symbol["name"]), symbol["name"]
 
 
 def test_resolve_defined_reports_only_its_own_missing_modules(monkeypatch: pytest.MonkeyPatch) -> None:

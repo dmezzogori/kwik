@@ -14,6 +14,8 @@ from pydantic import BaseModel
 from sqlalchemy import func, inspect, literal, select
 from sqlalchemy.exc import NoResultFound
 
+from kwik._removed_names import removed_names
+
 # The query helpers live in a module of their own; they stay importable from here.
 from kwik.crud._query import (  # noqa: F401
     _SENSITIVE_COLUMN_NAME_PARTS,
@@ -37,6 +39,9 @@ if TYPE_CHECKING:
     from kwik.dependencies.sorting_query import ParsedSortingQuery
 
 __all__ = ["AutoCRUD", "NoDatabaseConnectionError", "sort_query"]
+
+if not TYPE_CHECKING:
+    __getattr__ = removed_names(__name__, {"_sort_query": "kwik.crud.sort_query"})
 
 
 class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, UpdateSchemaType: BaseModel, PkType]:

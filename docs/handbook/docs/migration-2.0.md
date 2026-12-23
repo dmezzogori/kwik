@@ -22,6 +22,22 @@ asyncio_default_fixture_loop_scope = "session"
 
 It also refuses `-p no:warnings` and `-p no:unraisableexception`, with which a test that forgets an `await` would pass.
 
+## Removed names
+
+These names are gone:
+
+| Removed | Use instead |
+|---|---|
+| `kwik.crud.autocrud._sort_query` | `kwik.crud.sort_query` |
+| `kwik.testing.fixtures.worker_client`, the module | The package `kwik.testing.fixtures`, which has the fixtures `auth_store`, `client`, `kwik_allowed_thread_prefixes` and `kwik_app`, and `DEFAULT_ALLOWED_THREAD_PREFIXES`. |
+| `WorkerClient` and `WorkerClientRegistry` of that module, and its fixture `_kwik_worker_clients` | The fixture `client`, which starts the application once per worker and checks what each test leaves running. |
+| `IdentityAwareTestClient._get_auth_token` | `IdentityAwareTestClient.token_for`, which is awaited. |
+
+An import of one of them from its 1.x module, or from `kwik.testing.fixtures` where 1.x had it there too, raises an
+`ImportError` that names the replacement, if there is one, and links to this section. `hasattr(module, name)` raises the
+same error for these names instead of returning `False`. `_get_auth_token` is a method, so a call of it raises Python's
+own `AttributeError`.
+
 ## How to read the table
 
 The **2.0** column gives the fate of a name:

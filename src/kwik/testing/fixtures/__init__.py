@@ -74,6 +74,9 @@ Three rules concern the time while a request of `client` runs:
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+from kwik._removed_names import removed_names
 from kwik.testing.fixtures.app_client import (
     DEFAULT_ALLOWED_THREAD_PREFIXES,
     _kwik_lifespans,  # noqa: F401
@@ -133,3 +136,6 @@ __all__ = [
     "task_runner",
     "user_factory",
 ]
+
+if not TYPE_CHECKING:
+    __getattr__ = removed_names(__name__, dict.fromkeys(("WorkerClient", "_kwik_worker_clients")))
