@@ -302,7 +302,7 @@ def in_its_place(verb: str, factory: str) -> str:
     """Return what to do about a factory of kwik that is not rewritten: ``call`` or ``give`` its async counterpart."""
     text = IN_ITS_PLACE.format(verb, names.ASYNC_FACTORIES[factory])
     makes_session = names.FACTORY_RESULTS.get(factory, names.ENGINE) != names.ENGINE
-    return f"{text}; it needs an async engine" if makes_session else text
+    return f"{text}; it needs an async engine" if makes_session else f"{text}, and listen on its `sync_engine`"
 
 
 def made_at_once(factory: str) -> str | None:

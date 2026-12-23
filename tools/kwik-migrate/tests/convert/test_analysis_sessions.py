@@ -21,6 +21,7 @@ from .snippets import (
     copy_converted,
     names,
     source_analysis,
+    text_at,
 )
 
 ENGINES = (
@@ -1344,6 +1345,25 @@ def test_what_is_done_with_a_coroutine_from_a_table(tmp_path: Path, use: str, ex
     source += "def run(name, db):\n    return ALL[name](db)\n" if "run(" in use else ""
     use = use.format("ALL['a'](session)")
     assert codes(source_analysis(tmp_path, f"{source}{ASYNC_ROUTE}{use}\n")) == expected
+
+
+@pytest.mark.parametrize("typed", ["db", "db: Session"])
+@pytest.mark.parametrize("where", ["a table", "a registry", "a parameter", "a bus", "a loop", "a name in the module"])
+def test_what_else_a_function_does_that_code_finds_elsewhere(tmp_path: Path, where: str, typed: str) -> None:
+    """A listener on an async session raises, and the question for its class has another answer then."""
+    source, use = FOUND_ELSEWHERE[where]
+    route = f"{ROUTE}{use.format('session')}\n    session.commit()\n"
+    source = source.replace("def store(db", f"def store({typed}")
+    listening = source.replace("db.scalar(1)", "event.listen(db, 'after_flush', print)")
+    a = source_analysis(tmp_path / "a", f"{listening}{route}")
+    assert blocked(a) == [("event.listen(db, 'after_flush', print)", "CV030")]
+    assert "getattr(db, 'sync_session', db)" in (a.blocked[0].fix or "")
+    b = source_analysis(tmp_path / "b", f"{source.replace('db.scalar(1)', 'made(isinstance(db, Session))')}{route}")
+    assert [text_at(b, site) for site in b.class_questions] == ["Session"]
+    # Of a function that only sync code finds there is nothing to say.
+    route = f"{ROUTE}session.commit()\ndef script():\n    {use.format('Session(eng)')}\n"
+    c = source_analysis(tmp_path / "c", f"{listening}{route}def kind({typed}):\n    isinstance(db, Session)\n")
+    assert (blocked(c), c.class_questions) == ([], {})
 
 
 @pytest.mark.parametrize("given", ["session, 1", "1, session"])

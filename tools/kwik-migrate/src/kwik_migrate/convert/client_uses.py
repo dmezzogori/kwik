@@ -240,7 +240,8 @@ class ClientUses:
         """Yield the names that a container gets, or that something gets which is not followed."""
         for site, use, call in code.named:
             where = None
-            if use == "item" and not self._is_taken_apart(site):
+            # Few items are clients, and it takes long to ask where an item goes.
+            if use == "item" and self._may_be_client(site) and not self._is_taken_apart(site):
                 where = IN_CONTAINER
             elif use == "value" and site.within:
                 where = IN_LAMBDA
@@ -248,6 +249,10 @@ class ClientUses:
                 where = TO_CALL.format(code_of(call.func))
             if where is not None:
                 yield site, where
+
+    def _may_be_client(self, site: Site[libcst.BaseExpression]) -> bool:
+        clients, node, scope = self._clients, site.node, site.scope
+        return clients.has_client(node, scope) or clients.is_client_for_some(node, scope)
 
     @staticmethod
     def _unpacked(code: Code) -> Iterator[_Leaving]:

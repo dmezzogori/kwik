@@ -298,7 +298,10 @@ class UnresolvedCalls:
     def _may_be_right(self, called: Called, *, is_already: bool) -> bool:
         """Tell whether other code awaits the coroutine of a call, or may, when it is given to ``partial``."""
         if called.runs == "later":
-            return is_already and self._fates.may_be_used(called.outer)
+            # A table may have it, and then what calls it from there decides.
+            kept = self._facts.references.tables.calls_of(called.site.node)
+            is_awaited = bool(kept) and all(self._fates.is_used(one.node, one.module, one.caller) for one in kept)
+            return is_awaited or (is_already and self._fates.may_be_used(called.outer))
         outer = called.outer
         gives_it = is_already if called.runs is None else called.runs == "items"
         if called.runs == "items" and self._symbols.resolve(outer.node.func, outer.scope) == "builtins.sorted":

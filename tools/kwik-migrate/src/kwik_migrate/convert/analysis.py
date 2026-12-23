@@ -2145,6 +2145,7 @@ class _Outcome:
         Not seen: that a property puts one on the session of its object, which some code makes with a sync one.
         """
         shared = self.facts.pinned.keys() & self.async_labels.keys()
+        elsewhere = self.reader.elsewhere - self.final.running
         # A test that gives one of them a sync object does not keep the function sync.
         given_sync = {edge.callee for edge in self.facts.graph.edges if edge.node in self.facts.uses.sync_calls}
         given_sync |= self.facts.reached_with_sync
@@ -2158,7 +2159,8 @@ class _Outcome:
                 continue  # it gets an object of its own, as the finding for what it shares, or for the test, says
             if is_async and not use.is_mixed and use.target and (use.needs or use.holder not in given_sync):
                 self.listened[use.site] = use.target
-            elif is_async or (use.holder in shared and not use.needs):  # code that stays sync gives it another one
+            elif is_async or (use.holder in (shared | elsewhere) and not use.needs):
+                # Code that stays sync may give it another one, and it is not known what else finds it in a table.
                 self._place_listener(use.code, use.target)
 
     def _stays(self, code: Site[libcst.CSTNode]) -> bool:
@@ -3551,6 +3553,7 @@ class _Outcome:
             rewritten=self.rewritten,
             reported=self._to_edit() | self._to_edit_before(),
             always=self.always,
+            elsewhere=self.reader.elsewhere - running,
         )
 
     def place_models(self, annotations: Annotations) -> None:

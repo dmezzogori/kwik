@@ -839,6 +839,33 @@ def test_async_engine_beside_a_session_on_a_sync_one(tmp_path: Path, use: str) -
     assert found["kept"].fix == "its session needs no change while it stays sync"
 
 
+SCRIPT = "def main():\n    with create_session(eng) as session:\n        {}\nif __name__ == '__main__':\n    main()\n"
+MANAGER = (
+    "@contextmanager\ndef scope():\n    with create_session(engine) as session:\n        yield session\n"
+    f"engine = create_engine(1)\n{GET}def route():\n    with scope() as session:\n        return session.scalar(1)\n"
+)
+MAIN = "def main():  # CV021\n    with create_session(eng) as session:\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"def store(session: Session):\n    {KWIK}\nALL = {{'a': store}}\n{SCRIPT.format("ALL['a'](session)")}",
+        f"def store(session: Session):\n    {KWIK}\n{SCRIPT.format('for one in (store,):\n            one(session)')}",
+        f"{MANAGER}def main():\n    with scope() as session:\n        session.scalar(1)\n",
+        # Nothing asks for a change of these.
+        (
+            "def store(session: Session):  # CV021\n    session.scalar(1)\nALL = {'a': store}\n"
+            f"{MAIN}        ALL['a'](session)\n"
+        ),
+        f"{MANAGER}{MAIN}        session.scalar(1)\n",
+    ],
+)
+def test_a_function_that_the_entry_of_something_else_asks_to_change(tmp_path: Path, source: str) -> None:
+    """It says to await there, so there is no other one that says that the session needs no change."""
+    check(tmp_path, source)
+
+
 # -- relationships that load lazily ----------------------------------------------------------------------------
 
 MODELS = (

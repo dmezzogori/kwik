@@ -522,6 +522,8 @@ class _Rules:
             is_told = reason == ONLY_TASKS and info.name in self._from_left_tasks
             if (is_told or info.name in self._facts.of_left_tasks) and not is_async:
                 continue
+            if fix.endswith(NOTHING_TO_DO) and info.name in self._asked_to_change and not uses[-1].is_refused:
+                continue
             is_sure = info.name in self._analysis.out_of_sight or fix == findings.IN_STORE
             code, says = "CV021", f"uses a session, as in `{uses[0].text}`"
             if any(use.is_refused for use in uses):
@@ -579,6 +581,21 @@ class _Rules:
             info = site.owner
             if site.node in nodes and isinstance(info, FunctionInfo) and info not in found:
                 found[info] = [_Use(site, self._shown(site.module, site.node.func), is_own=False, shared=frozenset())]
+        return found
+
+    @cached_property
+    def _asked_to_change(self) -> set[str]:
+        """
+        The functions that the entry of something else asks to change, whatever their session is.
+
+        They call a coroutine from a table or an object, or enter a context manager that has to become an async one.
+        """
+        analysis, symbols = self._analysis, self._symbols
+        managers = {item.holder for item in analysis.blocked if item.reason == findings.MANAGES and item.cause is None}
+        found = {site.caller for site in self._code.calls if site.node in analysis.of_kept}
+        for site in self._code.entered if managers else ():
+            called = symbols.functions_behind(site.node.func, site.scope) if isinstance(site.node, libcst.Call) else ()
+            found |= {site.caller for info in called if info.name in managers}
         return found
 
     @cached_property

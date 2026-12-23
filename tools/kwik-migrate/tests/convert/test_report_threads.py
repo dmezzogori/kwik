@@ -588,4 +588,5 @@ def test_a_value_per_thread_of_another_module(tmp_path: Path) -> None:
     assert (entry.code, entry.severity, entry.path.name, entry.line) == ("CV074", "edit", "state.py", 13)
     assert "`app.m.later` and `app.m.read` use it in the event loop" in entry.message
     assert 'current_user_id = ContextVar("current_user_id", default=None)' in (entry.fix or "")
+    assert "; set it in an `async def` function: what a `def` dependency sets is lost; " in (entry.fix or "")
     assert (entry.fix or "").endswith("; for what requests may share, such as a client, a plain variable is enough")

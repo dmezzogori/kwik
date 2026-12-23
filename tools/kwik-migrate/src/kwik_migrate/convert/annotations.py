@@ -66,6 +66,7 @@ class Annotations:
         rewritten: AbstractSet[CallSite],
         reported: AbstractSet[str],
         always: AbstractSet[tuple[str, str]],
+        elsewhere: AbstractSet[str] = frozenset(),
     ) -> None:
         """
         Take what the conversion does.
@@ -73,14 +74,15 @@ class Annotations:
         ``running`` has the functions that run in the event loop, ``rewritten`` the factories that become async, and
         ``reported`` the functions, classes and modules whose own code a finding asks to change, also one of the run
         that converted the project. ``always`` has the parameters, each with its function, that every call in sight
-        gives an async object, although the function does nothing with it that would say so.
+        gives an async object, although the function does nothing with it that would say so. The functions ``elsewhere``
+        get one from a call that finds them in a table or the like.
         """
         self._facts = facts
         self._running = running - (facts.pinned.keys() - self._only_led_to())
         self._shared = running - self._running
         """The functions that both sides lead to."""
         self._rewritten = rewritten
-        self._always = always
+        self._always, self._elsewhere = always, elsewhere
         self._reported = reported - converted - facts.asynchronous - facts.split_tasks
         self._left = self._reported | facts.excluded | facts.in_task.keys() | facts.in_left_test.keys()
 
@@ -196,7 +198,8 @@ class Annotations:
         if subject is None:
             return None if self._has_something_async else False
         origins, symbols = self._facts.symbols.origins, self._facts.symbols
-        is_open = holder in self._shared or holder in self._running & self._reported or self._is_given_outside(holder)
+        is_open = holder in self._shared or holder in self._running & self._reported or holder in self._elsewhere
+        is_open = is_open or self._is_given_outside(holder)
         value = origins.value(subject, scope) if is_open else self._variable(subject, scope, holder)
         kinds = {None, cls, *UNSETTLED}
         is_other = value is None or value.kind not in kinds or value.state in {State.NONE, State.SYNC}

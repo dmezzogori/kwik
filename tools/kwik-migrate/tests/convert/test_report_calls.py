@@ -727,6 +727,23 @@ def test_functions_that_are_async_already_and_given(tmp_path: Path, body: str, e
 
 
 @pytest.mark.parametrize(
+    "use",
+    [
+        "await JOBS['a']()",
+        "await asyncio.gather(*(job() for job in JOBS.values()))",
+        # The table has the entry.
+        *("JOBS['a']()", "await JOBS['a']()\n    print(JOBS['b']())", "return JOBS"),
+    ],
+)
+@pytest.mark.parametrize("words", ["def return", "async def return await"])
+def test_a_partial_that_a_table_has(tmp_path: Path, words: str, use: str) -> None:
+    """What calls it from there decides, in the run that makes the function a coroutine and after it."""
+    start, end = words.split(" return")
+    source = f"{start} get(key):\n    return{end} {KWIK}\nJOBS = {{'a': partial(get, 1), 'b': partial(get, key=2)}}\n"
+    assert entries_of(tmp_path, f"{source}async def f():\n    {use}\n") == []
+
+
+@pytest.mark.parametrize(
     ("body", "expected"),
     [
         ("await asyncio.to_thread(Shelf().fetch, 1)", []),
@@ -1409,7 +1426,7 @@ def test_ways_to_be_corrected(tmp_path: Path, body: str, *, counts: bool) -> Non
         "from kwik.concurrency import run_blocking\n"
         "from kwik.database import async_session_scope, create_async_session\n"
         f"async def load(key):\n    return {AWAITS}\nasync def rows(key):\n    yield {AWAITS}\n"
-        f"async def go(x, ctx: Context):\n    {body}\ndef f(y):\n    made(go(y, y))\n"
+        f"async def go(x, ctx: Context):\n    {body}\ndef f(y):\n    made(go(y, None))\n"
     )
     assert ("go" in subjects(entries_of(tmp_path, source))) == counts
 

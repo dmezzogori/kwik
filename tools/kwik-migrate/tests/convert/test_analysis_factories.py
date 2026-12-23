@@ -849,6 +849,7 @@ def test_an_engine_that_a_function_keeps(tmp_path: Path, source: str, kept: str)
     [entry] = a.entries
     assert f"`{kept}`" in entry.message
     assert "call `kwik.database.create_async_engine`" in entry.fix
+    assert entry.fix.endswith(", and listen on its `sync_engine`")
 
 
 STARTS = "async def start(app, state, registry):\n    {}\n"

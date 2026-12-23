@@ -175,6 +175,7 @@ class UntypedReader:
             self._entered.setdefault(item.scope, []).append(item)
         self._known = {(use.code.node, use.form) for use in (*uses.uses, *uses.listeners)}
         self._named = {reference.function for reference in graph.references if reference not in handed}
+        self._named |= {name for found in elsewhere.values() for name in found}
         self._settled = graph.code.awaited
         self._code = graph.code
         self._needs: dict[libcst.Call, SyncNeed | None] = {}

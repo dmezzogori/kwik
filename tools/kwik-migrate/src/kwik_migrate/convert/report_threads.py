@@ -22,7 +22,8 @@ anything for a lock whose block awaits nothing: no other request runs meanwhile.
 **What is not seen**, and so not reported:
 
 - a lock that one function acquires and another one releases, such as the start and the end of a request in a
-  middleware, but for the methods that ``with`` calls; and one under an object that nothing shows to be a lock;
+  middleware, or a method that ``__enter__`` calls, but for the methods that ``with`` calls themselves; and one under an
+  object that nothing shows to be a lock;
 - an ``Event``, a ``Barrier`` or a ``Queue`` whose ``wait()``, ``get()`` or ``join()`` stops the event loop, and the
   locks of ``multiprocessing``, of a library or of a file;
 - a value per thread that another object has by then (``local = self._local``), or that a function is given, and one
@@ -119,7 +120,8 @@ IN_THREAD = (
 )
 MAKE_VARIABLE = (
     "keep {} in a `contextvars.ContextVar`, which has one for each request, at the level of a module{}, and use its "
-    "`set(...)` and `get()`; for what requests may share, such as a client, a plain variable is enough"
+    "`set(...)` and `get()`; set it in an `async def` function: what a `def` dependency sets is lost; for what "
+    "requests may share, such as a client, a plain variable is enough"
 )
 AS_IN = ', as in `{0} = ContextVar("{0}", default=None)`'
 
