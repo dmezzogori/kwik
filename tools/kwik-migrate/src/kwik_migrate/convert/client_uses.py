@@ -20,6 +20,7 @@ from libcst.metadata import ParentNodeProvider
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
+from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.patches import code_of, is_inside
 from kwik_migrate.convert.sites import Code
 from kwik_migrate.convert.symbols import FunctionInfo
@@ -50,6 +51,13 @@ OF_OTHER = (
 WITH_LIFESPAN = (
     ". The `with` also ran the lifespan of the application: `kwik.testing.lifespan.LifespanTask(app)` does, with "
     "`await` of its `start()` before that block and of its `stop()` after it"
+)
+WITHOUT_SETTINGS = (
+    "this client gets no settings to sign the tokens of a user with: in 1.x it could log in with a password then, and "
+    "in 2.0 it raises at the first request"
+)
+GIVE_SETTINGS = (
+    "pass `settings`, as the fixture of that name, or wrap a client of a `Kwik` application whose lifespan runs"
 )
 IN_PLACE = "`{}` takes the place of kwik's fixture `client`, and makes a client by hand, which stays a sync one"
 TAKE_KWIKS = (
@@ -119,7 +127,7 @@ class ClientUses:
 
     def read(self, module: str, code: Code) -> Iterator[Finding]:
         """Yield the findings of a module of the tests, whose code is ``code``."""
-        yield from self._made(code)
+        yield from (*self._made(code), *self._without_settings(code))
         code, analysis, symbols = self._without_covered(code), self._analysis, self._symbols
         threads = [site for site in code.calls if site.node in self._clients.threads]
         inside = m.Name() | m.Attribute() | m.Call()
@@ -174,6 +182,23 @@ class ClientUses:
                 yield Finding("CV061", site.node, BY_HAND, OF_TESTED)
             else:
                 yield Finding("CV061", site.node, BY_HAND, OF_OTHER.format(WITH_LIFESPAN * (site.node in entered)))
+
+    def _without_settings(self, code: Code) -> Iterator[Finding]:
+        """Yield the clients that send requests as a user, and get no settings to sign its tokens with."""
+        symbols, started = self._symbols, {site.node for site in code.entered}
+        made_here = {
+            site.node for site in code.calls if symbols.resolve(site.node.func, site.scope) in names.TEST_CLIENTS
+        }
+        for site in code.calls:
+            call, cls = site.node, symbols.canonical(symbols.resolve(site.node.func, site.scope) or "")
+            wrapped, settings = argument(call, 0, "client"), argument(call, 1, "settings")
+            is_given = any(arg.star for arg in call.args) or not (settings is None or is_none(settings))
+            if wrapped is None or is_given or not symbols.is_subclass(cls, names.IDENTITY_CLIENT):
+                continue
+            is_told = isinstance(wrapped, libcst.Call) and wrapped in made_here  # the entry of that client is there
+            is_own = symbols.find_method(cls, "__init__") in symbols.functions
+            if not is_told and not is_own and not self._clients.has_settings(wrapped, site.scope, started):
+                yield Finding("CV023", call, WITHOUT_SETTINGS, GIVE_SETTINGS)
 
     def _entered(self, code: Code) -> Iterator[Finding]:
         for site in code.entered:

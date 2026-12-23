@@ -5,10 +5,10 @@ The mocks and fakes of the tests, in the place of a session or an object of the 
 mock without a coroutine of that name fails there, and so does an object of a class of the tests with a plain ``flush``.
 A mock is reported once, for the first test that has it, and so is a class whose objects are such fakes:
 
-- where a coroutine of kwik gets it as its session or context, or a function or class that awaits one of its methods:
-  also through an attribute that the constructor sets, through the functions that it is passed on to, and through
-  ``partial`` or a call that runs the function in a thread. Two things do not count, since they do not run: a coroutine
-  that the test patches, and a method of another mock in the same call;
+- where a coroutine of kwik gets it as its session or context, an application as its ``seed_db``, or a function or class
+  that awaits one of its methods: also through an attribute that the constructor sets, through the functions
+  that it is passed on to, and through ``partial`` or a call that runs the function in a thread. Two things do not
+  count, since they do not run: a coroutine that the test patches, and a method of another mock in the same call;
 - where it takes the place of an object with coroutines, because a test patches that, assigns it to an attribute of an
   object of the project, or overrides a dependency.
 
@@ -69,6 +69,10 @@ METHODS = "methods of `{}`"
 MOCK_IN_PLACE = "`{0}` has coroutines in 2.0, and the mock in its place has none for {1}"
 FAKE_IN_PLACE = "`{0}` has coroutines in 2.0, and the `{2}` in its place has a plain function for {1}"
 UNKNOWN = "`{}` has coroutines in 2.0 ({}), and nothing shows what takes its place"
+SEED_GIVEN = (
+    "in 2.0 `Kwik` awaits its `seed_db`, and raises a `TypeError` for the mock that is given here: it is no coroutine "
+    "function"
+)
 RESULT = (
     "`{}` is a coroutine function in 2.0, and its mock an `AsyncMock`. What that returns is one too, so a method that "
     "the test sets on it gives a coroutine"
@@ -93,6 +97,7 @@ GIVE_FIXTURE = (
 )
 MAKE_ASYNC = "make it an `async def`, and so each other one that is a coroutine of what the class takes the place of"
 CHECK_OBJECT = "make sure that a call of these gives a coroutine there too"
+GIVE_ASYNC_MOCK = "give it an `AsyncMock`"
 GIVE_RESULT = "give the mock `return_value=MagicMock()` first, unless the code awaits that method in 2.0 too"
 ANY = "*"
 """Stands for the methods of a session that a coroutine of kwik awaits."""
@@ -181,8 +186,13 @@ class _Doubles:
         yield from self._given_to_kwik(site, call)
 
     def _given_to_kwik(self, site: Site[libcst.Call], call: libcst.Call) -> Iterator[Entry]:
-        """Yield the same for a coroutine of kwik that a test calls itself: it awaits its session."""
-        symbols = self._symbols
+        """Yield the same for a coroutine of kwik that a test calls itself, or for the seed of an application."""
+        symbols, seed = self._symbols, argument(call, None, "seed_db")
+        if seed is not None and symbols.is_subclass(symbols.resolve(call.func, site.scope) or "", names.KWIK):
+            for made, scope in self._made(seed, site.scope):
+                if self._patches.class_of_mock(made, scope) in PLAIN_MOCKS and made not in self._reported:
+                    self._reported.add(made)
+                    yield self._entry(site, SEED_GIVEN, GIVE_ASYNC_MOCK)
         found = resolve_call(call, module=site.module, function=site.owner, symbols=symbols, manifest=symbols.manifest)
         target = found.target if isinstance(found, Resolved) and found.kind == "kwik" else ""
         if not symbols.manifest.is_coroutine(target) or target in self._patches.patched_in(site.caller):

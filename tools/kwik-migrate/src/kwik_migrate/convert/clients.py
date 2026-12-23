@@ -25,7 +25,7 @@ from kwik_migrate.convert.mentions import names_taken
 from kwik_migrate.convert.sites import Code, Site
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Container, Iterable, Mapping, Sequence
 
     from kwik_migrate.convert.inference import FixtureAt
     from kwik_migrate.convert.scopes import RawFunction, Scope
@@ -128,6 +128,19 @@ class Clients:
                 return True
             pending += self._reader.parts_behind(part, at)
         return False
+
+    def has_settings(
+        self, expression: libcst.BaseExpression, scope: Scope, started: Container[libcst.BaseExpression]
+    ) -> bool:
+        """
+        Tell whether the application of a client has the settings of kwik, for what sends requests as a user.
+
+        That of kwik's client has, and so may one that is ``started`` by a ``with``: that runs the lifespan.
+        """
+        if self.is_client(expression, scope) or self.is_client_for_some(expression, scope):
+            return True
+        made = self._reader.made_behind(expression, scope)
+        return any(one in started or self.is_for_tested_app(one, scope) for one in made)
 
     def _classes_as_a_user(self, expression: libcst.BaseExpression, scope: Scope) -> set[str]:
         """Return the classes of an expression that is an ``IdentityAwareTestClient``, none for any other."""

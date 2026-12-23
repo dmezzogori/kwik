@@ -44,7 +44,7 @@ SCHEMAS: dict[str, dict[str, type]] = {
     "fixture": {"name": str, "scope": str, "async": bool, "type": str, "fate": str, "note": str},
     "asyncsession": {"owner": str, "method": str, "awaitable": bool, "context_manager": bool, "hand": bool},
 }
-OPTIONAL_KEYS: dict[str, dict[str, type]] = {"symbol": {"optional_params": list}}
+OPTIONAL_KEYS: dict[str, dict[str, type]] = {"symbol": {"optional_params": list}, "fixture": {"loads": list}}
 """The keys that a row may leave out."""
 TYPE_NAMES = {str: "a string", bool: "a boolean", list: "a list of strings"}
 
@@ -89,6 +89,8 @@ class FixtureSpec:
     fate: str
     use: FixtureUse
     value_type: str
+    loads: tuple[str, ...] | None = None
+    """The relationships that are loaded with what a factory gives, by the path to each; None for any other fixture."""
 
 
 @dataclass(frozen=True)
@@ -254,8 +256,9 @@ class Manifest:
             _check_choice(row["scope"], SCOPES, "scope", where)
             _check_choice(row["fate"], FATES, "fate", where)
             use, value_type = _fixture_use(row["type"], where)
+            loads = tuple(row["loads"]) if "loads" in row else None
             spec = FixtureSpec(
-                row["name"], row["scope"], row["async"], row["type"], row["fate"], use=use, value_type=value_type
+                row["name"], row["scope"], row["async"], row["type"], row["fate"], use, value_type, loads
             )
             _add(fixtures, spec.name, spec, where)
 

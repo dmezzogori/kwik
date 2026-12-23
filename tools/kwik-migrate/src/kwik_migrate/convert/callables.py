@@ -267,8 +267,8 @@ class CallableReader:
             is_class = callee.kind == "class"
             name = self._symbols.find_method(callee.name, method) if is_class else callee.name
             definitions = self._symbols.definitions_of(name or "", rebound=True)
-            if callee == Thing("outside", names.KWIK_CLIENT):
-                found.append(Thing("made", callee.name))  # it gives itself
+            if callee.kind == "outside" and callee.name in names.CLIENTS:
+                found += self._called(callee, Passing(scope, call), frames, seen)  # it gives itself
             elif callee.kind not in {"class", "function"} or not definitions:
                 return [UNKNOWN]
             for raw in definitions:

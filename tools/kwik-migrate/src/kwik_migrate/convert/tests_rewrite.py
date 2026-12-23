@@ -28,8 +28,10 @@ from kwik_migrate.convert.celery import bodies_of_tasks, split_tasks
 from kwik_migrate.convert.client_uses import ClientUses
 from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
 from kwik_migrate.convert.findings import PLACES
+from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.patches import (
     ASYNC_MOCK,
+    PLAIN_MOCKS,
     given_by_override,
     is_session_dependency,
     listed,
@@ -76,9 +78,10 @@ FOR_EACH_TEST = "make it a fixture for each test, without a wider `scope`, and r
 
 def without_settled_overrides(roots: Roots, graph: FixtureGraph, symbols: SymbolIndex) -> Roots:
     """
-    Return the roots without the overrides in tests that are not followed and need not be.
+    Return the roots without the registrations in tests that are not followed and need not be.
 
-    For what takes the place of ``_get_session``, the finding that is made here says to remove it, whatever it runs.
+    For what takes the place of ``_get_session``, the finding that is made here says to remove it, whatever it runs. For
+    a mock that seeds the database, that of ``doubles`` says what to give.
     """
     settled, open_ = set[CallSite](), set[CallSite]()
     """The places that put such items in the dictionary, and those that put in others which are not followed."""
@@ -89,6 +92,11 @@ def without_settled_overrides(roots: Roots, graph: FixtureGraph, symbols: Symbol
                 settled.add(place)
             elif not isinstance(value, libcst.Lambda) and given_by_override(value, scope, symbols) is None:
                 open_.add(place)
+        for site in code.calls:
+            seed = argument(site.node, None, "seed_db")
+            things = [] if seed is None else graph.things(seed, site.scope)
+            if things and all(one.kind == "made" and one.name in PLAIN_MOCKS for one in things):
+                settled.add(site_of(site.anchor, module, symbols))
 
     def is_settled(one: Unfollowed) -> bool:
         return CallSite(one.module, *astuple(one.span)) in settled - open_

@@ -463,7 +463,9 @@ class _Reader(CallableReader):
     def made_behind(self, expression: libcst.BaseExpression, scope: Scope) -> set[libcst.Call]:
         """Return the calls of libraries that make the object an expression may be, whatever its annotation says."""
         self.made = set()
+        known, self._passing_on = self._passing_on, {}  # a fixture that was read before would tell nothing
         self.fixtures_behind(expression, scope)
+        self._passing_on = known
         return self.made
 
     def takes(self, function: RawFunction, passing: Passing, arg: libcst.Arg) -> bool:

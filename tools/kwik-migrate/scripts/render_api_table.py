@@ -81,12 +81,21 @@ def render_protocols(table: dict[str, Any]) -> list[str]:
     return lines
 
 
+def fixture_notes(fixture: dict[str, Any]) -> str:
+    """Return the note of a fixture row, with what 2.0 loads with the object that a factory gives."""
+    note = cell(fixture["note"])
+    if "loads" not in fixture:
+        return note
+    loaded = code_list(fixture["loads"])
+    return f"{note}. Relationships loaded with the object: {loaded}" if loaded else f"{note}. No relationship is loaded"
+
+
 def render_fixtures(table: dict[str, Any]) -> list[str]:
     """Render the fixture rows."""
     lines = ["### Fixtures", "", "| Fixture | Scope | Async | Value | 2.0 | Notes |", "|---|---|---|---|---|---|"]
     lines.extend(
         f"| `{fixture['name']}` | {fixture['scope']} | {'yes' if fixture['async'] else 'no'} | "
-        f"`{cell(fixture['type'])}` | {fixture['fate']} | {cell(fixture['note'])} |"
+        f"`{cell(fixture['type'])}` | {fixture['fate']} | {fixture_notes(fixture)} |"
         for fixture in sorted(table["fixture"], key=lambda row: row["name"])
     )
     return lines

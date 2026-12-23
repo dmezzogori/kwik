@@ -364,17 +364,17 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik_app` | session | no | `kwik.applications.kwik.Kwik` | unchanged | Builds the application; its lifespan starts the first time client uses it |
 | `kwik_schema` | session | yes | `None` | new | Creates the tables on engine and drops them at the end; override to skip or change it |
 | `no_user_context` | function | no | `kwik.crud.context.Context` | unchanged | Context over the test's AsyncSession |
-| `permission_factory` | function | no | `collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.Permission]]` | retyped | The factory is an async callable |
+| `permission_factory` | function | no | `collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.Permission]]` | retyped | The factory is an async callable. No relationship is loaded |
 | `postgres` | session | no | `testcontainers.postgres.PostgresContainer` | unchanged | PostgreSQL container on its own database |
 | `regular_user` | session | yes | `kwik.models.user.User` | unchanged | Seeded once; detached, with its roles and permissions loaded, and put back to that after each test |
-| `role_factory` | function | no | `collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.Role]]` | retyped | The factory is an async callable |
+| `role_factory` | function | no | `collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.Role]]` | retyped | The factory is an async callable. Relationships loaded with the object: `permissions` |
 | `session` | function | yes | `kwik.database.KwikAsyncSession` | retyped | Rolled back after the test; the application gets its own sessions on the same connection |
 | `settings` | session | no | `kwik.settings.BaseKwikSettings` | unchanged | Settings for the test container |
 | `sibling_session` | function | no | `contextlib.AbstractAsyncContextManager[kwik.database.KwikAsyncSession]` | new | A second session on the test's connection |
 | `sync_engine` | session | no | `sqlalchemy.engine.Engine` | new | Sync engine for code that stays sync |
 | `sync_session` | function | no | `sqlalchemy.orm.Session` | new | Sync session on its own rolled-back connection |
 | `task_runner` | function | no | `None` | new | Puts the transactions of every AsyncRunner on the test's connection |
-| `user_factory` | function | no | `collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.User]]` | retyped | The factory is an async callable |
+| `user_factory` | function | no | `collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.user.User]]` | retyped | The factory is an async callable. Relationships loaded with the object: `roles`, `roles.permissions` |
 
 ### Methods of `AsyncSession`, `AsyncEngine` and `AsyncConnection`
 

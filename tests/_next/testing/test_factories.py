@@ -5,13 +5,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, select
 
 from kwik._next.testing import assert_max_queries
 from kwik._security_core import check_password
 from kwik.core.enum import Permissions
 from kwik.models import Role, RolePermission, User, UserRole
 from kwik.schemas import RoleProfile
+from tests.test_api_table import load_table
 
 if TYPE_CHECKING:
     from kwik._next.crud import UserCtx
@@ -239,3 +240,28 @@ class TestPermissionFactory:
 
         assert _permission.name == "custom:action"
         assert _permission.creator_user_id == admin_context.user.id
+
+
+def loaded_relationships(instance: object, seen: frozenset[object] = frozenset()) -> set[str]:
+    """Return the relationships loaded with an object, and with what these give: each by the path to it."""
+    state, found = inspect(instance), set[str]()
+    for name in {*state.mapper.relationships.keys()} - state.unloaded:
+        value = getattr(instance, name)
+        found.add(name)
+        for one in value if isinstance(value, list) else [value]:
+            if one is not None and one not in seen:
+                found |= {f"{name}.{path}" for path in loaded_relationships(one, seen | {instance})}
+    return found
+
+
+async def test_api_table_names_what_the_factories_load(
+    user_factory: UserFactory, role_factory: RoleFactory, permission_factory: PermissionFactory
+) -> None:
+    """The migration tool reports a read of any other relationship, which raises."""
+    made = {
+        "user_factory": await user_factory(admin=True),
+        "role_factory": await role_factory(permissions=["test_loaded"]),
+        "permission_factory": await permission_factory(name="test_given"),
+    }
+    said = {row["name"]: set(row["loads"]) for row in load_table()["fixture"] if "loads" in row}
+    assert {name: loaded_relationships(one) for name, one in made.items()} == said

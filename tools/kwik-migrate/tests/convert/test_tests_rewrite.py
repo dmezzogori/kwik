@@ -1549,11 +1549,13 @@ def test_a_mock_in_a_call_that_has_an_entry(tmp_path: Path, call: str, codes: st
 
 
 GIVEN_DIRECTLY = """
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import pytest
+from kwik import Kwik
 from kwik.crud import Context
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.crud import crud_books
+class Own(Kwik): ...
 def awaited(): return crud_books.get(entity_id=1, context=None)
 def plain(): return 1
 async def waits(fn): return await fn()
@@ -1596,6 +1598,14 @@ def fake(): return MagicMock()
         ("with patch('app.crud.crud_books.get'): crud_books.get(entity_id=1, context=MagicMock())", None),
         ("crud_books.get(entity_id=1, context=admin_context)", None),
         ("crud_books.get(entity_id=MagicMock(), context=admin_context)", None),
+        # An application awaits its seed, and refuses what is no coroutine function, whatever a call of it does.
+        ("Kwik(settings=None, seed_db=MagicMock())", "CV050"),
+        ("Kwik(settings=None, seed_db=MagicMock(side_effect=ValueError))", "CV050"),
+        ("Kwik(settings=None, seed_db=fake)", "CV050"),
+        ("one = Mock(); app = Own(settings=None, seed_db=one)", "CV050"),
+        ("Kwik(settings=None, seed_db=AsyncMock())", None),
+        ("Kwik(settings=MagicMock(), seed_db=None)", None),
+        ("def seed(session, settings): session.add(1)\n    Kwik(settings=None, seed_db=seed)", None),
     ],
 )
 def test_what_a_test_gives_to_known_code(tmp_path: Path, body: str, code: str | None) -> None:
@@ -1604,6 +1614,66 @@ def test_what_a_test_gives_to_known_code(tmp_path: Path, body: str, code: str | 
     test = f"def test_a(session, client, admin_context, monkeypatch, unknown, fake):\n    {body}\n"
     found = entries_apart(tmp_path, APP, header, [test])
     assert found == ({} if code is None else {body: code})
+
+
+def test_a_seed_that_is_a_mock(tmp_path: Path) -> None:
+    """The entry says what the application does, and what to give it."""
+    source = (
+        "from unittest.mock import Mock\nfrom kwik import Kwik\ndef test_a():\n    seed = Mock()\n"
+        "    Kwik(settings=None, seed_db=seed)\n    Kwik(settings=None, seed_db=seed)\n"
+    )
+    [entry] = converted(tmp_path, test_a=source).entries
+    assert (entry.code, entry.line) == ("CV050", 5)
+    assert entry.message == (
+        "in 2.0 `Kwik` awaits its `seed_db`, and raises a `TypeError` for the mock that is given here: it is no "
+        "coroutine function"
+    )
+    assert entry.fix == "give it an `AsyncMock`"
+
+
+@pytest.mark.parametrize(
+    ("made", "code"),
+    [
+        ("IdentityAwareTestClient(TestClient(app))", "CV061"),
+        ("IdentityAwareTestClient(Mock(spec=TestClient))", "CV023"),
+        ("IdentityAwareTestClient(client=mine, settings=None)", "CV023"),
+        ("IdentityAwareTestClient(mine, None)", "CV023"),
+        ("IdentityAwareTestClient(unknown)", "CV023"),
+        ("Own(mine)", "CV023"),
+        ("IdentityAwareTestClient(mine, settings)", None),
+        ("IdentityAwareTestClient(mine, settings=settings)", None),
+        ("IdentityAwareTestClient(mine, **unknown)", None),
+        ("IdentityAwareTestClient(client)", None),
+        ("IdentityAwareTestClient(client.sibling())", None),
+        ("IdentityAwareTestClient(KwikClient(app))", None),
+        # The lifespan of the application has given it settings.
+        ("IdentityAwareTestClient(started)", None),
+        ("Other(mine)", None),
+    ],
+)
+def test_an_identity_client_without_settings(tmp_path: Path, made: str, code: str | None) -> None:
+    """In 1.x it could log in with the form for that; in 2.0 it raises at the first request."""
+    header = """
+        from unittest.mock import Mock
+        import pytest
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from kwik.testing import IdentityAwareTestClient, KwikClient
+        app = FastAPI()
+        class Own(IdentityAwareTestClient): ...
+        class Other(IdentityAwareTestClient):
+            def __init__(self, client): super().__init__(client, make_settings())
+        @pytest.fixture
+        def mine(): return TestClient(app)
+        @pytest.fixture
+        def started():
+            with TestClient(app) as made: yield made
+    """
+    source = f"{dedent(header).lstrip()}def test_a(client, mine, started, unknown, settings):\n    {made}\n"
+    found = converted(tmp_path, test_a=source)
+    at = entries_at(found, "test_a", source)
+    assert [at.pop(line) for line in ("def mine(): return TestClient(app)", "with TestClient(app) as made: yield made")]
+    assert at == ({} if code is None else {made: code})
 
 
 def test_a_client_in_a_thread_that_the_analysis_knows(tmp_path: Path) -> None:

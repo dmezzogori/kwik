@@ -11,6 +11,7 @@ from pathlib import Path
 from textwrap import indent
 
 import pytest
+from kwik_migrate.convert import findings, report_state
 from kwik_migrate.convert.analysis import Analysis
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
@@ -58,6 +59,45 @@ def check(tmp_path: Path, source: str, tests: str = "", *, tool: str = TOOL, **f
     ]
     assert [(entry.path, entry.line, entry.code) for entry in entries] == expected
     return entries
+
+
+# -- the generators of kwik ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "session = next(_get_session(given))  # CV022",
+        "for session in _get_session(given): session.info  # CV022",
+        "[session.info for session in _get_session(given)]  # CV022",
+        "list(_commit_session(given))  # CV022",
+        "generator = _get_session(given)  # CV022\nsession = next(generator)\nsession.info",
+        "generator: object = _get_session(given)  # CV022\nfor session in generator: ...",
+        "generator = _commit_session(given)  # CV022\ngenerator.throw(given)",
+        "with contextmanager(_get_session)(given) as session: ...  # CV022",
+        "with contextmanager(session_module._get_session)(given) as session: ...  # CV022",
+        # Once in a function.
+        "next(_get_session(given))  # CV022\nnext(_get_session(given))",
+        # As 2.0 has it, and what is no call.
+        "async for session in _get_session(given): ...",
+        "generator = _get_session(given)\nsession = await anext(generator)\nawait generator.aclose()",
+        "async with asynccontextmanager(_get_session)(given) as session: ...",
+        "return Depends(_get_session), Depends(_commit_session), [_get_session]",
+        "return _get_session(given)",
+    ],
+)
+def test_generator_of_kwik_that_is_read_by_hand(tmp_path: Path, body: str) -> None:
+    """The dependencies for a session are async generators in 2.0, which ``next`` and ``for`` cannot read."""
+    source = (
+        "from contextlib import asynccontextmanager, contextmanager\n"
+        "from kwik.dependencies import session as session_module\n"
+        "from kwik.dependencies.session import _commit_session, _get_session\n"
+        f"async def f(given):\n{indent(body, '    ')}\n"
+    )
+    for entry in check(tmp_path, source):
+        reason = findings.MANAGED if "contextmanager(" in body else findings.ITERATED
+        assert entry.message.startswith("`app.m.f` uses `kwik.dependencies.session._")
+        assert (entry.message.partition(": ")[2], entry.fix) == (reason, report_state.READ_ASYNC.format("f"))
 
 
 # -- the session factory of the application --------------------------------------------------------------------
@@ -190,7 +230,38 @@ def test_message_on_a_removed_name(tmp_path: Path) -> None:
     assert gone.message == (
         "`kwik.testing.fixtures.WorkerClient` is removed in 2.0: Replaced by the checks the client fixture runs"
     )
-    assert gone.fix == "remove it, with what uses it"
+    assert gone.fix == report_state.OWN_CLIENT
+
+
+REQUESTS = """import pytest
+pytest_plugins = ("kwik.testing.fixtures",)
+@pytest.fixture
+def other_client(session, _kwik_worker_clients):  # CV080
+    with _kwik_worker_clients.worker_client(made).bind(session) as test_client: yield test_client
+@pytest.fixture
+def through(other_client): return other_client
+def test_two(
+    session,
+    _kwik_worker_clients,  # CV080
+): ...
+@pytest.mark.usefixtures("_kwik_worker_clients")
+def test_three(): ...  # CV080
+def test_four(through, _sort_query): ...
+class TestOwn:
+    @pytest.fixture
+    def _kwik_worker_clients(self): ...
+    def test_five(self, _kwik_worker_clients): ...
+def helper(_kwik_worker_clients): ...
+"""
+
+
+def test_removed_fixture_that_a_test_requests(tmp_path: Path) -> None:
+    """Nothing is imported for it: the entry stands where it is requested, and names what 2.0 has for it."""
+    entry, *_ = check(tmp_path, "", REQUESTS)
+    assert entry.message == "`_kwik_worker_clients` is removed in 2.0: Internal; removed with WorkerClient"
+    assert entry.fix == report_state.OWN_CLIENT
+    for name in ("LifespanTask(app)", "bind_app_sessions(app, session)", "KwikClient(app)"):
+        assert name in entry.fix
 
 
 def test_removed_names_of_an_overlay(tmp_path: Path) -> None:
@@ -2225,6 +2296,28 @@ def test_relationships_of_kwik_in_a_test(tmp_path: Path) -> None:
     check(tmp_path, LOAD, KWIK_MODELS + tests)
 
 
+def test_relationships_of_what_the_factories_of_kwik_give(tmp_path: Path) -> None:
+    """They load some of them, which the API table names; a factory of the project with such a name is another one."""
+    tests = (
+        "import pytest\npytest_plugins = ('kwik.testing.fixtures',)\n"
+        "def test_one(role_factory, user_factory, permission_factory, admin_context):\n"
+        "    role = role_factory(name='a')\n    assert role.users == []  # CV045\n"
+        "    assert role.permissions == [] and role.user_count == 0\n    assert role.permissions[0].roles  # CV045\n"
+        "    user = user_factory()\n    assert user.roles == [] and user.permissions == []\n"
+        "    assert user.roles[0].user_count == 1 and user.roles[0].users  # CV045\n"
+        "    assert permission_factory(name='a').roles  # CV045\n"
+        "    other = role_factory()\n    admin_context.session.refresh(other, ['users'])\n"
+        "    assert other.users == []\n"
+        "async def test_two(role_factory):\n    role = await role_factory()\n    assert role.users == []  # CV045\n"
+        "class TestOwn:\n    @pytest.fixture\n    def role_factory(self): return made\n"
+        "    def test_three(self, session, role_factory):\n        session.flush()\n"
+        "        assert role_factory().users == []\n"
+        "def helper(role_factory): return role_factory().users\n"
+    )
+    entries = check(tmp_path, LOAD, KWIK_MODELS + tests)
+    assert entries[0].fix == 'load it before, by its name: `await admin_context.session.refresh(role, ["users"])`'
+
+
 def test_relationships_of_kwik_in_kwik_itself(tmp_path: Path) -> None:
     """Its own definitions count there."""
     models = (
@@ -2604,6 +2697,85 @@ def test_attribute_read_after_flush(tmp_path: Path, body: str) -> None:
 def test_attribute_read_after_expire(tmp_path: Path, body: str) -> None:
     """After an expiration, every attribute that it may concern is reported, until something loads it."""
     check_body(tmp_path, body)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "session.expire(given, ['shelf'])  # CV037",
+        "session.expire(given, attribute_names=['title', 'shelf', 'labels'])  # CV037",
+        "book = session.get(Book, 1)\nsession.expire(book, ['shelf'])  # CV037\nreturn book",
+        "if flag:\n    session.expire(given, ['labels'])  # CV037",
+        # The read has it.
+        "book = session.get(Book, 1)\nsession.expire(book, ['labels'])\nreturn book.labels  # CV037",
+        # No relationship, not known which, or there again.
+        "session.expire(given, ['title'])",
+        "session.expire(given)",
+        "session.expire(given, stmt)",
+        "session.expire(stmt, ['shelf'])",
+        "session.expire(given, ['shelf'])\nsession.refresh(given, ['shelf', 'title'])",
+        "session.expire(given, ['shelf'])\nsession.refresh(given)",
+        "session.expire(given, ['shelf'])\ngiven.shelf = stmt",
+        # Another one is, or it was before.
+        "session.expire(given, ['shelf'])  # CV037\nsession.refresh(given, ['labels'])\nsession.refresh(stmt)",
+        "session.refresh(given, ['shelf'])\nsession.expire(given, ['shelf'])  # CV037",
+    ],
+)
+def test_relationship_that_a_function_expires_for_others(tmp_path: Path, body: str) -> None:
+    """Who reads it later cannot load it: the entry stands where it is expired, unless this function has a read."""
+    source = f"{OBJECTS}{ROUTE.replace('given', 'given: Book')}{indent(body, '    ').strip()}\n"
+    check(tmp_path, source, models=MODELS, crud=CRUD)
+
+
+def test_message_on_a_relationship_that_a_function_expires(tmp_path: Path) -> None:
+    """It says what to do in the place of it."""
+    source = "def forget(session: Session, book: Book):\n    session.expire(book, ['shelf', 'other'])  # CV037\n"
+    route = f"{GET}def route(session: Session, book: Book):\n    forget(session, book)\n    session.flush()\n"
+    [entry] = check(tmp_path, f"{OBJECTS}{source}{route}", models=MODELS, crud=CRUD)
+    assert entry.message == (
+        "`session.expire(book, ['shelf', 'other'])` removes `Book.shelf` and `Book.other`, and nothing here loads that "
+        "again: an async session cannot load it where it is read later"
+    )
+    assert entry.fix == "load it again here, with `await session.refresh(book, ['shelf', 'other'])` in its place"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "book = session.get(Book, 1)\nif hasattr(book, given):  # CV038\n    setattr(book, given, 1)",
+        "book = session.get(Book, 1)\nreturn {name: getattr(book, name) for name in given}  # CV038",
+        "book = session.get(Book, 1)\nreturn [name for name in given if getattr(book, name, None)]  # CV038",
+        "return hasattr(ctx.user, given)  # CV038",
+        "return hasattr(session.get(User, 1), given)  # CV038",
+        # The same is said once of an object.
+        "book = session.get(Book, 1)\nif hasattr(book, given):  # CV038\n    return getattr(book, given)",
+        # The name is written out, everything is there, or nothing is known of the object.
+        "book = session.get(Book, 1)\nreturn hasattr(book, 'title')",
+        "book = session.get(Book, 1)\nreturn hasattr(type(book), given), hasattr(Book, given)",
+        (
+            "book = session.get(Book, 1, options=[selectinload(Book.shelf), selectinload(Book.other)])\n"
+            "return hasattr(book, given)"
+        ),
+        "return hasattr(session.scalar(stmt), given), hasattr(given, stmt)",
+        "book = Book(title='x')\nreturn hasattr(book, given)",
+        "return getattr(session.get(Node, 1), 'key'), hasattr(session, given)",
+        "book = session.get(Book, 1)\nreturn {one.name: getattr(book, one.name) for one in Book.__table__.columns}",
+    ],
+)
+def test_attribute_whose_name_is_not_written_out(tmp_path: Path, body: str) -> None:
+    """It may be a relationship that is not loaded, for which ``hasattr`` raises as well."""
+    check_body(tmp_path, body, before=KWIK_MODELS)
+
+
+def test_message_on_an_attribute_whose_name_is_not_written_out(tmp_path: Path) -> None:
+    """It names what may be read, and says to ask the class."""
+    [entry] = check_body(tmp_path, "book = session.get(Book, 1)\nif hasattr(book, given): ...  # CV038\n")
+    assert (entry.code, entry.severity) == ("CV038", "review")
+    assert entry.message == (
+        "`hasattr(book, given)` raises when the name is that of a relationship which is not loaded: `Book.other` "
+        "and `Book.shelf`"
+    )
+    assert entry.fix == "ask the class, `hasattr(type(book), given)`, and load what is read"
 
 
 # -- the definitions of models ---------------------------------------------------------------------------------

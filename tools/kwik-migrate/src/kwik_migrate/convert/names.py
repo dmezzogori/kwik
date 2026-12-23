@@ -338,7 +338,9 @@ CLIENT = "client"
 KWIK_APP = "kwik_app"
 """The fixture of kwik with the application that this client sends its requests to."""
 KWIK_CLIENT = "kwik.testing.KwikClient"
-"""The class of that client, which ``async with`` enters as itself."""
+"""The class of that client."""
+CLIENTS = TEST_CLIENTS | {KWIK_CLIENT}
+"""The clients that ``with`` or ``async with`` gives as they are."""
 IDENTITY_CLIENT = "kwik.testing.client.IdentityAwareTestClient"
 MOCK_MODULES = ("unittest.mock", "mock")
 CLIENT_COROUTINES = frozenset(
@@ -355,6 +357,8 @@ KWIK_LOGGING = "kwik.logging"
 """The module of kwik's logger, which is the same in 2.0 and has no row in the table."""
 GET_SESSION = "kwik.dependencies.session._get_session"
 """The dependency that gives a request its session."""
+SESSION_GENERATORS = frozenset({GET_SESSION, "kwik.dependencies.session._commit_session"})
+"""The dependencies of kwik that are generators: async ones in 2.0."""
 
 SYNC_FIXTURES = frozenset({"sync_session", "sync_engine"})
 """The fixtures of kwik that stay sync in 2.0."""

@@ -14,7 +14,7 @@ from functools import partial, reduce
 from typing import TYPE_CHECKING
 
 import libcst
-from libcst.matchers import Name, findall
+from libcst.matchers import Attribute, Name, findall, matches
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import _string, _strings, argument, is_none
@@ -47,10 +47,11 @@ from kwik_migrate.convert.loaded import (
     without_entities,
 )
 from kwik_migrate.convert.models import MODEL, SELECT_OPTIONS, SQLALCHEMY
+from kwik_migrate.convert.scopes import Received
 from kwik_migrate.convert.session_calls import shown
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from kwik_migrate.convert.loaded import Step, Value, Values
     from kwik_migrate.convert.objects import ObjectReader
@@ -136,6 +137,8 @@ class CallReader(ABC):
         self._runs_in_loop = function is not None and reader.sessions.runs_in_loop(function.name)
         self._state: State | None = State()
         """None where the function does not get."""
+        self._expired: dict[tuple[str, str], tuple[libcst.Call, str]] = {}
+        """The relationships that were expired by their names, by that of the object: the call, and its class."""
 
     @property
     def state(self) -> State:
@@ -151,6 +154,9 @@ class CallReader(ABC):
 
     @abstractmethod
     def _lambda(self, node: libcst.Lambda, first: Values = NOTHING) -> Values: ...
+
+    @abstractmethod
+    def _read_by_name(self, node: libcst.Call, objects: Sequence[Entity]) -> None: ...
 
     @abstractmethod
     def _write(self, holder: libcst.Name, attribute: str | None, value: libcst.BaseExpression | None) -> None: ...
@@ -190,6 +196,8 @@ class CallReader(ABC):
             return self._builtin(node, name.removeprefix("builtins."))
         is_run_sync = isinstance(func, libcst.Attribute) and func.attr.value == names.RUN_SYNC
         given = self._arguments(node, skip_lambdas=is_run_sync)
+        if isinstance(func, libcst.Name) and (made := self._made_by_factory(node, func.value)):
+            return made
         if name in self._symbols.functions:
             return without_entities(self._reader.given_by(name, self._depth)) or self._passed_on(given)
         if name.startswith(SQLALCHEMY):
@@ -199,6 +207,25 @@ class CallReader(ABC):
             if isinstance(one, Model) and (one.cls is None or self._models.is_mapped(one.cls)):
                 return frozenset({self._made(node, one.cls)})
         return self._passed_on(given)
+
+    def _made_by_factory(self, node: libcst.Call, name: str) -> Values:
+        """Return the object that a call gives when a test requests a factory of kwik under the name that is called."""
+        spec, (_, bindings) = (
+            self._symbols.manifest.fixtures.get(name),
+            self._symbols.possible_bindings(name, self._scope),
+        )
+        if spec is None or spec.loads is None or not self._runs_in_loop:
+            return NOTHING
+        match bindings:
+            case [Received(function=function)] if name in self._symbols.fixture_parameters(function):
+                if self._symbols.fixtures_filling(function, name):
+                    return NOTHING  # one of the project
+                loads = Loads(frozenset(tuple((None, step) for step in path.split(".")) for path in spec.loads))
+                [one] = entities(self._objects(frozenset({Model(spec.value_type)}), loads, node, None))
+                # The CRUD classes that make it load the deferred columns as well.
+                deferred = {f"{path}{column}" for path in ("", "roles.") for _, column in names.KWIK_DEFERRED}
+                return frozenset({replace(one, held=one.held | deferred)})
+        return NOTHING
 
     def _made(self, node: libcst.Call, cls: str | None) -> Entity:
         """Return the object that the call of a model makes."""
@@ -373,6 +400,7 @@ class CallReader(ABC):
                     state.values[other] = united(before | load(values, keys, names))
         if not name:
             return
+        self._note_expired(node, name, names, is_all=attributes is None or names is None, is_refresh=is_refresh)
         # Names that are not in sight may be those of relationships.
         loads = Loads(is_open=attributes is not None)
 
@@ -389,6 +417,20 @@ class CallReader(ABC):
             state.change(other, changed)
             track = state.tracks.get(other, Track())
             state.tracks[other] = track.refresh(names) if is_refresh else track.expire(names, cause)
+
+    def _note_expired(
+        self, node: libcst.Call, name: str, attributes: list[str] | None, *, is_all: bool, is_refresh: bool
+    ) -> None:
+        """Note the relationships that ``expire(name, attributes)`` removes, and those that ``refresh`` loads again."""
+        if is_refresh:
+            loaded = {(name, attribute) for attribute in attributes or ()}
+            left = self._expired.items()
+            self._expired = {one: how for one, how in left if one not in loaded and not (is_all and one[0] == name)}
+            return
+        for attribute in attributes or ():
+            for cls in self._classes_under(name):
+                if cls is not None and self._models.target(cls, attribute) is not None:
+                    self._expired[name, attribute] = node, cls
 
     def _add(self, node: libcst.Call) -> None:
         given, state = argument(node, 0, "instance", "instances"), self.state
@@ -596,6 +638,10 @@ class CallReader(ABC):
         if name == "setattr" and node.args and isinstance(node.args[0].value, libcst.Name):
             named, value = argument(node, 1), argument(node, 2)
             self._write(node.args[0].value, None if named is None else _string(named), value)
+        # What has a ``name`` is a column, or a member of an enumeration.
+        is_open = name in {"hasattr", "getattr"} and not matches(argument(node, 1), Attribute(attr=Name("name")))
+        if is_open and _string(argument(node, 1)) is None:
+            self._read_by_name(node, entities(first))
         return NOTHING
 
 

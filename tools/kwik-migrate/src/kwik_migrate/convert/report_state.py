@@ -12,6 +12,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 import libcst
+import libcst.matchers as m
 from libcst.helpers import get_absolute_module_from_package_for_import, get_full_name_for_node
 from libcst.metadata import ExpressionContext, ExpressionContextProvider
 
@@ -24,13 +25,14 @@ from kwik_migrate.convert.held_reads import GET_PERMISSIONS, HeldReads
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.loading import dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE
-from kwik_migrate.convert.objects import WITH_QUERY, LazyRead, ObjectReader, StaleRead
+from kwik_migrate.convert.objects import WITH_QUERY, Expiration, LazyRead, NameRead, ObjectReader, StaleRead
 from kwik_migrate.convert.resolve import method_of
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, OUTSIDE_TESTS
-from kwik_migrate.convert.scopes import Assigned
+from kwik_migrate.convert.scopes import Assigned, bound_names
 from kwik_migrate.convert.session_calls import ASYNC_SESSION, SessionCalls, is_inside, shown
 from kwik_migrate.convert.symbols import FunctionInfo
-from kwik_migrate.convert.uses import CallSite
+from kwik_migrate.convert.tests_graph import FixtureGraph
+from kwik_migrate.convert.uses import CallSite, code_of
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
@@ -40,12 +42,15 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.loaded import Entity
     from kwik_migrate.convert.manifest import SessionMethod, Symbol
+    from kwik_migrate.convert.objects import Found
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.session_calls import SessionCall
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.report import Entry
 
 QUERY = "query"
+FIXTURES = "kwik.testing.fixtures"
+"""The module whose names are those of all fixtures of kwik."""
 BEGIN = "begin"
 OWN_FINDINGS = frozenset({"CV020", "CV022", "CV030", "CV031", "CV034", "CV054"})
 """The codes of what the analysis finds in a function: such a function has its finding."""
@@ -73,6 +78,25 @@ SPLIT_THERE = "write an `async def` version of it for that call, and await it th
 OF_SQLALCHEMY = {EVENT_HANDLER: names.EVENT_LISTEN, RUN_SYNC: names.RUN_SYNC}
 """What gives a function the sync session inside an async one, by the reason that keeps it sync."""
 REMOVE = "remove it, with what uses it"
+WORKER_CLIENTS = "kwik.testing.fixtures.worker_client."
+"""How the names start of what gave a test the client of a second application."""
+OWN_CLIENT = (
+    "for a client of another application than that of `kwik_app`, make a fixture that starts it with "
+    "`LifespanTask(app)` of `kwik.testing.lifespan`, and gives a `KwikClient(app)` of `kwik.testing` inside "
+    "`async with bind_app_sessions(app, session):` of `kwik.testing.fixtures`; for any other use, remove it"
+)
+READS_BY_HAND = "`{}` uses `{}` without awaiting: {}"
+READ_ASYNC = (
+    "make `{}` an `async def` function, and read it with `async for` or `await anext(...)`, or enter it with "
+    "`asynccontextmanager`; outside a request, `kwik.runner.AsyncRunner` gives a session"
+)
+SYNC_READERS = frozenset(
+    f"builtins.{name}"
+    for name in ("enumerate", "filter", "iter", "list", "map", "next", "set", "sorted", "tuple", "zip")
+)
+"""The functions that read a generator, and cannot read an async one."""
+OF_GENERATORS = frozenset({"__next__", "close", "send", "throw"})
+"""The methods that a generator has, and an async one has not."""
 
 LAZY = "loads lazily, which an async session cannot do"
 HOW_LOADED = {
@@ -99,6 +123,13 @@ LOAD_EACH = "load the roles before, and then what each has: `{}`, and for each `
 CHECK_LOADED = "check that what loads the object loads `{}` with it"
 QUERY_APART = "read the related objects with a `select(...)` of their own"
 
+LEFT_EXPIRED = (
+    "`{}` removes {}, and nothing here loads that again: an async session cannot load it where it is read later"
+)
+REFRESH_HERE = "load it again here, with `await {}` in its place"
+BY_NAME = "`{}` raises when the name is that of a relationship which is not loaded: {}"
+ASK_CLASS = "ask the class, `hasattr(type({}), {})`, and load what is read"
+
 STALE = "`{}` is read after `{}` on line {}, which may {}: an async session cannot load it on access"
 EXPIRED = "have removed its value"
 FLUSHED = "leave the value that the database made there"
@@ -118,6 +149,8 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:
             *rules.object_reads(),
             *rules.queries(),
             *rules.removed_names(),
+            *rules.removed_fixtures(),
+            *rules.generators_of_kwik(),
             *rules.kept_functions(),
         ]
     )
@@ -247,8 +280,8 @@ class _Rules:
         the project counts as its own, also in kwik itself. An import from a module of the project that has the name
         from kwik is not reported again: the import in that module is.
 
-        Not seen: a name that ``import *`` brings in, one in a string (a quoted annotation, ``importlib``, the target
-        of a patch), and a removed fixture that a test only requests by its name.
+        Not seen: a name that ``import *`` brings in, and one in a string, as a quoted annotation, ``importlib`` or the
+        target of a patch have.
         """
         removed = {name: symbol for name, symbol in self._symbols.manifest.symbols.items() if symbol.fate == "removed"}
         removed = {name: symbol for name, symbol in removed.items() if not self._is_own(name)}
@@ -269,13 +302,79 @@ class _Rules:
             for node, name in finder.found:
                 yield self._removed(module.name, node, name, removed[name])
 
+    def removed_fixtures(self) -> Iterator[Entry]:
+        """
+        Yield ``CV080`` for each test and fixture that requests a fixture which 2.0 removes, unless the project has one.
+
+        It stands at the parameter, or at the function when a mark names the fixture. Not seen: ``getfixturevalue``.
+        """
+        graph, symbols = self._facts.fixtures, self._symbols
+        removed = {name for name, fixture in symbols.manifest.fixtures.items() if fixture.fate == "removed"}
+        for name, info in symbols.functions.items() if isinstance(graph, FixtureGraph) else ():
+            raw = symbols.raw_functions[info.scope]
+            if symbols.is_run_by_pytest(raw):
+                parameters = {param.name.value: param for _, param in raw.parameters}
+                for fixture in removed.intersection(graph.requests(name)):
+                    if any(one is not None and one.kwik == fixture for one in graph.filling(name, fixture)):
+                        symbol = symbols.manifest.symbols[f"{FIXTURES}.{fixture}"]
+                        node = parameters.get(fixture, info.node.name)
+                        yield self._removed(info.module, node, fixture, symbol)
+
+    def generators_of_kwik(self) -> Iterator[Entry]:
+        """
+        Yield ``CV022`` for each function that reads a dependency for a session of kwik by hand, at the first call.
+
+        It gives one to ``next``, a ``for`` or the like, calls a method of it, or enters it by ``contextmanager``. Not
+        seen: a generator that is passed on, or kept in an object.
+        """
+        said = set[str]()
+        for site in self._code.calls:
+            func, scope = site.node.func, site.scope
+            given = argument(site.node, 0, "func") if self._name(func, scope) == names.CONTEXT_MANAGER else None
+            name = self._name(func if given is None else given, scope)
+            is_one = name in names.SESSION_GENERATORS and not self._is_own(name)
+            if not is_one or site.caller in said or is_inside(site.caller, self._analysis.excluded):
+                continue
+            if given is not None or self._is_read_by_hand(site):
+                said.add(site.caller)
+                reason = findings.ITERATED if given is None else findings.MANAGED
+                message, last = READS_BY_HAND.format(site.caller, name, reason), site.caller.rpartition(".")[2]
+                line = self._line(site.module, site.node)
+                yield self._entry("CV022", site.module, line, message, READ_ASYNC.format(last))
+
+    def _name(self, node: libcst.BaseExpression, scope: Scope) -> str:
+        return self._symbols.canonical(self._symbols.resolve(node, scope) or "")
+
+    def _is_read_by_hand(self, site: Site[libcst.Call]) -> bool:
+        """Tell whether the generator that a call makes is read as a sync one, there or through a variable."""
+        body = self._symbols.index.modules[site.module].wrapper.module
+        body = site.owner.node.body if isinstance(site.owner, FunctionInfo) else body
+        made = m.MatchIfTrue(lambda value: value is site.node)
+        found = m.findall(body, m.Assign(value=made) | m.AnnAssign(value=made))
+        targets = [one.targets[0].target if isinstance(one, libcst.Assign) else one.target for one in found]
+        variables = {name.value for target in targets for name in bound_names(target)}
+
+        def is_it(node: libcst.CSTNode | None) -> bool:
+            return node is site.node or (isinstance(node, libcst.Name) and node.value in variables)
+
+        loops = m.findall(body, m.For(asynchronous=None) | m.CompFor(asynchronous=None))
+        if any(is_it(loop.iter) for loop in loops):
+            return True
+        for call in m.findall(body, m.Call()):
+            func = call.func
+            if self._symbols.resolve(func, site.scope) in SYNC_READERS and any(is_it(arg.value) for arg in call.args):
+                return True
+            if isinstance(func, libcst.Attribute) and func.attr.value in OF_GENERATORS and is_it(func.value):
+                return True
+        return False
+
     def _is_own(self, name: str) -> bool:
         """Tell whether a dotted name is one of a module of the project."""
         parts = name.split(".")
         return any(".".join(parts[:count]) in self._symbols.module_scopes for count in range(1, len(parts) + 1))
 
     def _removed(self, module: str, node: libcst.CSTNode, name: str, symbol: Symbol) -> Entry:
-        message, fix = f"`{name}` is removed in 2.0", REMOVE
+        message, fix = f"`{name}` is removed in 2.0", OWN_CLIENT if symbol.name.startswith(WORKER_CLIENTS) else REMOVE
         if symbol.replacement:
             message, fix = f"{message}: `{symbol.replacement}` replaces it", f"use `{symbol.replacement}`"
         elif symbol.note:
@@ -293,7 +392,9 @@ class _Rules:
         ``Computed``), and on any flush for a ``column_property`` and for an attribute that was assigned SQL. An insert
         gives the other values back. When the class is not known, it is an attribute with the name of such a one of some
         model. After ``expire(x)`` or ``expire_all()``, it is any attribute that nothing loaded again, the primary key
-        and relationships included. In a test, a request of kwik's client loads the columns again.
+        and relationships included. In a test, a request of kwik's client loads the columns again. A relationship that
+        ``expire(x, ["shelf"])`` names has its entry there when the function neither reads it nor loads it again: who
+        reads it later cannot do it.
 
         ``CV045`` is for a relationship that the object was not loaded with, and ``CV038`` for one where that is not
         proven: the class of the object, or its options, are not in sight, or it is loaded on another path. An object is
@@ -304,7 +405,11 @@ class _Rules:
         The relationships of the models of kwik that are ``lazy="raise"`` in 2.0 count on any object whose class is
         certain, with a sync session too; ``User.permissions`` reads two of them. Kwik loads none with the user of a
         context, so this is a ``CV045`` when the function is given the context, and a ``CV038`` for any other object
-        that comes from elsewhere. Tests are given objects by the fixtures of kwik, with everything loaded.
+        that comes from elsewhere. Tests are given objects by the fixtures of kwik, with everything loaded, and what a
+        factory of kwik makes in a test has the relationships that the API table names.
+
+        A ``CV038`` also stands at ``hasattr(x, name)`` and ``getattr(x, name)`` whose name is not written out, when the
+        class of ``x`` is known and has such a relationship: the name may be that one, and then both raise.
 
         A ``CV045`` can stand at a read that works: where the session has the related object already, after
         ``awaitable_attrs``, and where another function, a comprehension or a lambda loaded the relationship. So can a
@@ -329,7 +434,8 @@ class _Rules:
         ``first, *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and ``+`` give, what is more than four
         relationships away, and a variable that may hold very many different values. The defaults, decorators and base
         classes of functions and classes inside the function, or what these read. What ``.query(...)`` gives has a code
-        of its own.
+        of its own. What a fixture or a helper of the tests makes with a factory of kwik, and what a function expires by
+        names that are not written out.
         """
         reader, held = ObjectReader(self._sessions), HeldReads(self._analysis)
         # To load the attribute after the request, as the entry for that says, does for whatever else is wrong there.
@@ -339,13 +445,22 @@ class _Rules:
                 continue
             is_test, is_async = info.module in self._facts.test_modules, self._sessions.runs_in_loop(info.name)
             for read in reader.read(info):
-                if read.node in unloaded:
-                    continue
-                if isinstance(read, StaleRead):
-                    if not held.is_loaded_again(info, read.cause.call, read.node):
-                        yield self._stale_entry(info, read)
-                elif not is_test or read.missing[0].stage != "given":
-                    yield self._lazy_entry(info, read, is_async=is_async)
+                if read.node not in unloaded:
+                    yield from self._of_read(info, read, held, is_test=is_test, is_async=is_async)
+
+    def _of_read(
+        self, info: FunctionInfo, read: Found, held: HeldReads, *, is_test: bool, is_async: bool
+    ) -> Iterator[Entry]:
+        """Yield the entry for what a function reads or leaves without a value."""
+        match read:
+            case StaleRead() if not held.is_loaded_again(info, read.cause.call, read.node):
+                yield self._stale_entry(info, read)
+            case Expiration() if info.pytest_role is None:
+                yield self._expired_entry(info, read)
+            case NameRead() if not is_test or not read.is_given:
+                yield self._by_name_entry(info, read)
+            case LazyRead() if not is_test or read.missing[0].stage != "given":
+                yield self._lazy_entry(info, read, is_async=is_async)
 
     def _stale_entry(self, info: FunctionInfo, read: StaleRead) -> Entry:
         module, name = info.module, dotted(read.node.value)
@@ -355,6 +470,18 @@ class _Rules:
         session = self._one_session(info, self._sessions_named_in(info, read.cause.call))
         call = REFRESH.format(session, name or "...", read.node.attr.value)
         return self._entry("CV037", module, line, message, fix.format(f"await {call}"))
+
+    def _by_name_entry(self, info: FunctionInfo, read: NameRead) -> Entry:
+        module, (one, name) = info.module, (arg.value for arg in read.node.args[:2])
+        message = BY_NAME.format(self._shown(module, read.node), findings.quoted(read.relationships))
+        fix = ASK_CLASS.format(self._shown(module, one), self._shown(module, name))
+        return self._entry("CV038", module, self._line(module, read.node), message, fix)
+
+    def _expired_entry(self, info: FunctionInfo, read: Expiration) -> Entry:
+        module, func = info.module, libcst.ensure_type(read.node.func, libcst.Attribute)
+        message = LEFT_EXPIRED.format(self._shown(module, read.node), findings.quoted(read.relationships))
+        again = read.node.with_changes(func=func.with_changes(attr=libcst.Name("refresh")))
+        return self._entry("CV037", module, self._line(module, read.node), message, REFRESH_HERE.format(code_of(again)))
 
     def _lazy_entry(self, info: FunctionInfo, read: LazyRead, *, is_async: bool) -> Entry:
         module, text, attribute = info.module, self._shown(info.module, read.node), read.node.attr.value

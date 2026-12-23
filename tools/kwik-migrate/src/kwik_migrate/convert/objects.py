@@ -102,6 +102,26 @@ class StaleRead:
     cause: Cause
 
 
+@dataclass(frozen=True)
+class NameRead:
+    """A call of ``hasattr`` or ``getattr`` with a name that is not written out: one of ``relationships`` raises."""
+
+    node: libcst.Call = field(compare=False)
+    relationships: tuple[str, ...]
+    is_given: bool
+
+
+@dataclass(frozen=True)
+class Expiration:
+    """A call of ``expire`` for ``relationships`` that nothing after it in the function loads again, or reads."""
+
+    node: libcst.Call = field(compare=False)
+    relationships: tuple[str, ...]
+
+
+Found = LazyRead | StaleRead | NameRead | Expiration
+
+
 class ObjectReader:
     """Reads the functions of a project."""
 
@@ -113,11 +133,11 @@ class ObjectReader:
         self._gives: dict[tuple[str, int, str | None], Values] = {}
         self._constants: dict[tuple[str, int], Values] = {}
 
-    def read(self, info: FunctionInfo) -> list[LazyRead | StaleRead]:
+    def read(self, info: FunctionInfo) -> list[Found]:
         """Return the reads of a function that need a query, in the order in which they are found."""
         walker = _Walker(self, info.scope, 0)
         walker.run_function(info.node)
-        return list(walker.found.values())
+        return [*walker.found.values(), *walker.left_expired()]
 
     def is_related(self, one: str, other: str) -> bool:
         """Tell whether an object may be of both classes."""
@@ -157,11 +177,22 @@ class _Walker(CallReader):
 
     def __init__(self, reader: ObjectReader, scope: Scope, depth: int, receiver: str | None = None) -> None:
         super().__init__(reader, scope, depth, receiver)
-        self.found: dict[libcst.CSTNode, LazyRead | StaleRead] = {}
+        self.found: dict[libcst.CSTNode, Found] = {}
         """What is found at each attribute; a loop is read several times, and the last time knows most."""
         self.returned: Values = NOTHING
         self._breaks: list[list[State | None]] = []
         self._continues: list[list[State | None]] = []
+
+    def left_expired(self) -> list[Expiration]:
+        """Return the calls that expire relationships by their names, which are left like that for other code."""
+        told = {one.cause.call for one in self.found.values() if isinstance(one, StaleRead)}
+        read = {one.relationship for one in self.found.values() if isinstance(one, LazyRead)}  # under another name
+        found: dict[libcst.Call, list[str]] = {}
+        for (_, name), (call, cls) in self._expired.items():
+            relationship = f"{_last(cls)}.{name}"
+            if call not in told and relationship not in read:
+                found.setdefault(call, []).append(relationship)
+        return [Expiration(call, tuple(related)) for call, related in found.items()]
 
     # -- statements --------------------------------------------------------------------------------------------
 
@@ -392,6 +423,7 @@ class _Walker(CallReader):
         if attribute is None:
             state.tracks[name] = replace(track, is_changed=True)
             return
+        self._expired.pop((name, attribute), None)
         state.tracks[name] = track.write(attribute, is_sql=self._models.is_sql(value, self._scope))
         self._hold(name, attribute)
         if value is not None:
@@ -607,6 +639,19 @@ class _Walker(CallReader):
         if found is not None:
             self.found[node] = found
             state.noted |= {(keys, attribute)}
+
+    def _read_by_name(self, node: libcst.Call, objects: Sequence[Entity]) -> None:
+        """Note, once for an object, that a name which is not written out may be that of a relationship it lacks."""
+        keys, lacking = frozenset(one.key for one in objects), set[str]()
+        for one in objects:
+            for name in self._models.lazy_names if one.cls is not None and one.stage != "new" else ():
+                lack = self._lacking(one, name)
+                if lack is not None and lack[2] != DYNAMIC:
+                    lacking.add(f"{_last(one.cls)}.{name}")
+        if lacking and (keys, "") not in self.state.noted:
+            self.state.noted |= {(keys, "")}
+            is_given = all(one.stage == "given" for one in objects)
+            self.found[node] = NameRead(node, tuple(sorted(lacking)), is_given=is_given)
 
     def _stale(self, node: libcst.Attribute, name: str, objects: Sequence[Entity]) -> Cause | None:
         """Return the flush or expiration that removed the value of an attribute."""
