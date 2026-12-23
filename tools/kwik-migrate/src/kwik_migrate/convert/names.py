@@ -379,6 +379,10 @@ KWIK_REQUESTS = {
     "admin_context": ("session", "admin_user"),
     "admin_user": ("settings", "engine", "kwik_schema"),
     "client": ("kwik_app", "session", "kwik_allowed_thread_prefixes"),
+    "concurrent_client": (
+        *("kwik_app", "settings", "engine", "kwik_schema", "admin_user", "regular_user"),
+        *("engine_registry", "kwik_allowed_thread_prefixes"),
+    ),
     "engine": ("settings", "engine_registry"),
     "kwik_app": ("settings", "auth_store"),
     "kwik_schema": ("engine",),
