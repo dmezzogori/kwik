@@ -238,7 +238,7 @@ async def test_more_requests_at_once_than_connections_all_succeed(
     assert pool.checkedout() == 0
 
 
-async def test_refreshes_of_one_token_at_the_same_time_return_the_same_pair(
+async def test_refreshes_of_one_token_at_the_same_time_return_the_same_successor(
     concurrent_client: KwikClient, settings: BaseKwikSettings, admin_user: User
 ) -> None:
     """Both requests read the session before either rotates it; the one that loses gets what the winner installed."""
@@ -256,11 +256,12 @@ async def test_refreshes_of_one_token_at_the_same_time_return_the_same_pair(
 
     assert [response.status_code for response in responses] == [HTTPStatus.OK] * CONCURRENT_REFRESHES
     first, second = (response.json() for response in responses)
-    assert first == second
-    assert first["refresh_token"] != issued.refresh_token
+    assert first["refresh_token"] == second["refresh_token"] != issued.refresh_token
     state.readers = None
-    accepted = await concurrent_client.get(HOLD_PATH, headers={"Authorization": f"Bearer {first['access_token']}"})
-    assert accepted.status_code == HTTPStatus.OK
+    # The access tokens may differ: each expires a number of minutes after its own answer.
+    for pair in (first, second):
+        accepted = await concurrent_client.get(HOLD_PATH, headers={"Authorization": f"Bearer {pair['access_token']}"})
+        assert accepted.status_code == HTTPStatus.OK
 
 
 async def test_an_independent_commit_survives_the_failure_of_the_request(
