@@ -25,6 +25,7 @@ from kwik_migrate.convert.decorators import Decorators
 from kwik_migrate.convert.families import is_store_session
 from kwik_migrate.convert.held import Held
 from kwik_migrate.convert.inference import without_subscript
+from kwik_migrate.convert.loaded_modules import ModuleReader, is_read_with_async_for, through_run_sync
 from kwik_migrate.convert.loops import CALL_FUNCTIONS, FOR_THE_LOOP, started_loop
 from kwik_migrate.convert.resolve import (
     CONVERTED_OWNERS,
@@ -104,7 +105,8 @@ class Use:
     ``kwik`` always. One of a ``session`` does when its session is async: each factory in ``needs`` is then rewritten.
     ``passes`` has the factories of the sessions that are given to a coroutine. A ``loop`` is a call as ``asyncio.run``,
     which fails where an event loop runs already, and has to be an ``await`` there. A ``consumer`` needs a sync engine,
-    connection or session: the use fails when the one it is given is async. So does a ``maker``, which makes a sync
+    connection or session: the use fails when the one it is given is async. With a ``fix``, it is a function of a module
+    that the code loads itself, of which nothing is known. So does a ``maker``, which makes a sync
     session, or a factory of them, of whatever it is given. What is ``started`` is a connection that ``with`` enters
     and that ``async with`` cannot, since it is started already when it is async. A ``listener`` is put on an object
     that may be async, at ``site``: the ``target`` is its async class, and empty when it may be one or another.
@@ -326,6 +328,7 @@ class _Finder:
         self.held = Held(symbols, graph)
         self.handed: list[Handed] = []
         self.decorators = Decorators(symbols, graph.code)
+        self._modules = ModuleReader(symbols, graph.code)
         self._symbols = symbols
         self._graph = graph
         self._code = graph.code
@@ -689,9 +692,28 @@ class _Finder:
             # A lambda in ``run_sync`` gets the sync connection, whatever a variable of its name is.
             given = [one for one in need.given if not self._code.is_bound(one)]
             self._add_consumer(site, need.kind, need.target, given)
+        elif site.node not in self._code.awaited and site.node not in self.held.runners:
+            self._read_loaded(site)
+
+    def _read_loaded(self, site: Site[libcst.Call]) -> None:
+        """Add the call of a function of a module that the code loads itself, when it gets an async object."""
+        given = [arg.value for arg in site.node.args if not arg.star and not self._code.is_bound(arg.value)]
+        found = [one for one in given if self._symbols.origins.value(one, site.scope).state == State.ASYNC]
+        if not found or (site.owner is not None and is_read_with_async_for(site.node, site.owner.node)):
+            return
+        if self._modules.is_loaded(site.node.func, site.scope):
+            func = without_subscript(site.node.func)
+            target = func.attr.value if isinstance(func, libcst.Attribute) else code_of(func)
+            self._add_consumer(site, "consumer", target, found, fix=through_run_sync(site.node, found[0]))
 
     def _add_consumer(
-        self, site: Site[libcst.Call], kind: Target, target: str, given: Iterable[libcst.BaseExpression]
+        self,
+        site: Site[libcst.Call],
+        kind: Target,
+        target: str,
+        given: Iterable[libcst.BaseExpression],
+        *,
+        fix: str | None = None,
     ) -> None:
         """Add a call that needs a sync object, when one of those it is ``given`` is async, or becomes it."""
         given = (node for node in given if not self._code.is_bound(node))
@@ -699,7 +721,8 @@ class _Finder:
         found = [node for node, value in values.items() if value.state == State.ASYNC]
         if found:
             is_today = any(self._symbols.origins.is_async_today(node, site.scope) for node in found)
-            self._add(site, "await", kind, target, values=[values[node] for node in found], is_today=is_today)
+            passed = [values[node] for node in found]
+            self._add(site, "await", kind, target, values=passed, is_today=is_today, fix=fix)
 
     def _decorated(self, site: Site[libcst.Call]) -> FunctionInfo | None:
         """Return the function a call leads to when only its decorators, which give its coroutine, hide it."""

@@ -129,6 +129,7 @@ from kwik_migrate.convert.held_managers import HeldManagers
 from kwik_migrate.convert.hidden_names import HiddenNames
 from kwik_migrate.convert.kept_objects import is_followed, kept_values, reads
 from kwik_migrate.convert.listeners import COMMIT, Listeners
+from kwik_migrate.convert.loaded_modules import through_run_sync
 from kwik_migrate.convert.loops import KEPT_RUNNER, THREADSAFE, TO_SYNC, in_its_place
 from kwik_migrate.convert.origins import CONTEXT_SESSION
 from kwik_migrate.convert.out_of_sight import OutOfSight
@@ -1173,7 +1174,7 @@ class _Outcome:
         elif use.kind == "started":
             self._place_started(use)
         elif use.kind in {"consumer", "maker"}:
-            self._place_need(use.code, use.site, use.target, use.kind, is_today=use.is_today)
+            self._place_need(use.code, use.site, use.target, use.kind, is_today=use.is_today, instead=use.fix)
         elif facts.is_sync_test_call(use):
             blocked = Blocked(use.site, use.target, use.holder, "CV054", findings.GIVEN_SYNC)
             self._record(blocked, self._test_key(use.holder))
@@ -1194,18 +1195,32 @@ class _Outcome:
             return False
         return True
 
-    def _place_need(
-        self, code: Site[libcst.CSTNode], site: CallSite, target: str, kind: str, *, is_today: bool = False
+    def _place_need(  # noqa: PLR0913
+        self,
+        code: Site[libcst.CSTNode],
+        site: CallSite,
+        target: str,
+        kind: str,
+        *,
+        is_today: bool = False,
+        instead: str | None = None,
     ) -> None:
-        """Record a call that needs a sync object, and gets an async one, which it is already with ``is_today``."""
+        """
+        Record a call that needs a sync object, and gets an async one, which it is already with ``is_today``.
+
+        One with a call to write ``instead`` is of a function out of a module that the code loads itself.
+        """
         if kind == "consumer" and self._handler_of(code.caller) is not None:
             self._place_in_handler(site, target, code.caller)  # it cannot await ``run_sync``
             return
         # An ``await`` would not help, so it does not matter whether one can stand there.
         found, reason, key = self._finding(code.owner, code.caller, None, module=code.module, is_today=is_today)
         if found in {"CV022", "CV030"}:
-            found, reason, key = "CV030", findings.NEEDS_SYNC, ("", code.caller)
+            found, reason = "CV030", findings.NEEDS_SYNC if instead is None else findings.LOADED
+            key = ("", code.caller)
         fix = findings.GIVE_SYNC if kind == "consumer" else findings.MAKE_ASYNC
+        if instead is not None:
+            fix = findings.GIVE_SYNC_ONE.format(instead)
         if is_today and code.caller in self.facts.on_kept_side:
             fix = findings.OWN_SYNC
         self._record(Blocked(site, target, code.caller, found, reason, fix=fix), key)
@@ -2753,8 +2768,12 @@ class _Outcome:
             is_told = (function, parameter) in self.called_there or site.node in self.of_kept
             if site.caller in self.facts.of_left_tasks or is_told:
                 continue
-            place, reason = _at(self.facts, site), findings.CALLS_WITH_ASYNC.format(parameter)
-            blocked = Blocked(place, parameter, site.caller, "CV011", reason, fix=findings.MAKE_IT_ASYNC)
+            place, fix = _at(self.facts, site), findings.MAKE_IT_ASYNC
+            what = "session" if self.unseen.gives_async(site) else "connection"
+            if (connection := self.unseen.connection_given(site)) is not None:
+                fix = findings.OR_SYNC_CONNECTION.format(fix, through_run_sync(site.node, connection))
+            reason = findings.CALLS_WITH_ASYNC.format(what, parameter)
+            blocked = Blocked(place, parameter, site.caller, "CV011", reason, fix=fix)
             self._record(blocked, ("parameter", place))
 
     def out_of_sight(self) -> dict[str, str]:

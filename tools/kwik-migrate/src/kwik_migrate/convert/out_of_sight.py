@@ -104,17 +104,22 @@ class OutOfSight:
             self._given[call] = is_made or any(self._is_given(arg.value, site, set()) for arg in call.args)
         return self._given[call]
 
+    def connection_given(self, site: Site[libcst.Call]) -> libcst.BaseExpression | None:
+        """Return the async connection that a call passes, None when it passes none, and for one with a session."""
+        given = [arg.value for arg in site.node.args if self._is_async(arg.value, site, names.CONNECTION)]
+        return given[0] if given and not self.gives_async(site) else None
+
     def _is_given(self, node: libcst.BaseExpression, site: Site[libcst.Call], seen: set[object]) -> bool:
         """Tell the same for one argument; ``seen`` has the parameters that are being asked for already."""
         given = self._given_by_callers(node, site.scope, seen)
         return self._is_async(node, site) or any(self._is_given(*one, seen) for one in given)
 
-    def _is_async(self, node: libcst.BaseExpression, site: Site[libcst.Call]) -> bool:
+    def _is_async(self, node: libcst.BaseExpression, site: Site[libcst.Call], kind: str = names.SESSION) -> bool:
         """Tell whether an expression is an async session or has one, by what is known of it in its function."""
         origins, type_ = self._symbols.origins, self._symbols.type_of(node, site.scope)
         for _, value in origins.sessions_in(origins.value(node, site.scope), type_):
             factories = self._facts.uses.sites_of(value)
-            if value.state != State.ASYNC or value.kind != names.SESSION:
+            if value.state != State.ASYNC or value.kind != kind:
                 continue
             around = handed_to(value, site.caller)
             is_given = not factories and around.isdisjoint(self._facts.pinned)
@@ -541,7 +546,7 @@ class OutOfSight:
 
     def parameters(self) -> Iterator[tuple[Site[libcst.Call], str, str]]:
         """
-        Yield the calls of parameters that give an async session away and do not await it.
+        Yield the calls of parameters that give an async session or connection away and do not await it.
 
         Each comes with the parameter, and with the function that has it: the one around the call or one around that.
 
@@ -553,7 +558,9 @@ class OutOfSight:
             func = site.node.func
             if site.node in settled or not isinstance(func, libcst.Name) or not self._is_callable(func, site.scope):
                 continue
-            if site.caller in self.asking or not self._runs_async(site.owner) or not self.gives_async(site):
+            if site.caller in self.asking or not self._runs_async(site.owner):
+                continue
+            if not self.gives_async(site) and self.connection_given(site) is None:
                 continue
             if {thing.kind for thing in self._reader.read(func, site.scope)} - {"function", "class"}:
                 _, [binding, *_] = self._symbols.possible_bindings(func.value, site.scope)

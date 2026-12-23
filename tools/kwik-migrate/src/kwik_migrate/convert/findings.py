@@ -59,6 +59,7 @@ FAKED = "it becomes a coroutine, and the method in its place stays sync"
 SHARED = "it is on the side of code that stays sync, and async code uses the same engine or session factory"
 ON_KEPT_SIDE = "it is on the side of code that stays sync, and gets an async engine, connection or session"
 NEEDS_SYNC = "it needs a sync engine, connection or session, and gets an async one"
+LOADED = "it is from a module that the code loads itself, which stays as it is, and it gets an async one"
 MIXED = "the object is a sync one from one of its sources, and an async one from another"
 STARTED = (
     "an async connection that a coroutine gives is started already, so neither `with` nor `async with` can enter it"
@@ -218,8 +219,9 @@ EVERY_OTHER = (
 AWAIT_LOST = "leave it if it is awaited or run from there, and await the call if its result is needed"
 MAY_BE_GIVEN = "`{}` gives an async session to what may be this function, or may call it, in line {}{}"
 GIVEN_BY_DECORATOR = "a decorator gives it to other code in line {}{}, which may call it with an async session"
-CALLS_WITH_ASYNC = "gives an async session to its parameter `{}`, and does not await it"
+CALLS_WITH_ASYNC = "gives an async {} to its parameter `{}`, and does not await it"
 MAKE_IT_ASYNC = "make what is given there `async def`, and await the call"
+OR_SYNC_CONNECTION = "{}, or give it the sync connection, as with `{}`"
 REGISTERED = "a decorator keeps {1}, or gives {1} to other code, in `{0}`: what calls {1} from there must await {1}"
 TAKEN_ELSEWHERE = {
     "called": "; `{}` calls what is kept there without awaiting, in line {}",
@@ -279,6 +281,7 @@ AWAIT_IN_TEST = "await it in the test, or give what calls it a function that sta
 FAKE_ASYNC = "make it a coroutine as well: a method that is awaited, without a base that calls it"
 AFTER_YIELD = "move the clean-up after a `yield` in the fixture, where it can be awaited"
 GIVE_ASYNC_ONE = "give it one that `kwik.database` or `sqlalchemy.ext.asyncio` makes"
+GIVE_SYNC_ONE = "give it the sync one, as with `{}`, or make it `async def` and await the call"
 GIVE_SYNC = "call it through `run_sync`: `await connection.run_sync(...)`, or `await session.run_sync(...)`"
 MAKE_ASYNC = (
     "make it with `async_sessionmaker` or `kwik.database.create_async_session_factory`, or give it a sync engine"
