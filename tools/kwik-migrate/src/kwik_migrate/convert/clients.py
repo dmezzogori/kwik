@@ -26,7 +26,7 @@ from kwik_migrate.convert.scopes import Assigned, Received
 from kwik_migrate.convert.sites import Code, Site
 
 if TYPE_CHECKING:
-    from collections.abc import Container, Iterable, Mapping, Sequence
+    from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
 
     from kwik_migrate.convert.inference import FixtureAt
     from kwik_migrate.convert.scopes import RawFunction, Scope
@@ -93,6 +93,8 @@ class Clients:
         """The requests of what is kwik's client for some callers of a function, and something else for others."""
         self.threads: set[libcst.Call] = set()
         """The calls that start a thread, or give work to one, which sends requests of kwik's client."""
+        self.for_portal = frozenset[libcst.CSTNode]()
+        """The functions that the portal of kwik's client gets, with the calls in a lambda: the portal has the entry."""
         self.removed: set[str] = set()
         """The functions of the fixtures in the place of ``client`` that kwik's own replaces."""
         self._find_plain(replacing or ())
@@ -104,6 +106,16 @@ class Clients:
         """The calls that send a request and give its response, those that are known without the fixtures included."""
         self.responses |= {site.node for site in calls if self._is_as_a_user(site)}
         reader.known |= dict.fromkeys(self.responses, names.RESPONSE)
+        self.for_portal = frozenset(node for site in calls for node in self._given_to_portal(site))
+
+    def _given_to_portal(self, site: Site[libcst.Call]) -> Iterator[libcst.CSTNode]:
+        """Yield what names or calls something in the first argument of ``client.portal.call(function)``."""
+        match site.node:
+            case libcst.Call(
+                func=libcst.Attribute(value=libcst.Attribute(value=client, attr=libcst.Name(value="portal"))),
+                args=[given, *_],
+            ) if self.is_client(client, site.scope):
+                yield from m.findall(given.value, m.Name() | m.Attribute() | m.Call())
 
     # -- what is kwik's client ---------------------------------------------------------------------------------
 

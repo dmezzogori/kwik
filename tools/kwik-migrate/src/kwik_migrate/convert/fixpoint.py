@@ -125,6 +125,8 @@ class FixtureCalls:
     """For what is given to a mock as one of its attributes, the calls of that: nothing is left when all await."""
     unnamed: Mapping[libcst.Call, tuple[str, ...]] = field(default_factory=dict)
     """The calls of ``getfixturevalue`` whose name is not literal, with the functions that the fixture may give."""
+    for_portal: frozenset[libcst.CSTNode] = frozenset()
+    """The functions that the portal of kwik's client gets: there is none in 2.0, and what uses it has the entry."""
     replacing: frozenset[str] = frozenset()
     """The functions of fixtures in the place of one of kwik that gives something async, which kwik's own then use."""
     overriding: frozenset[str] = frozenset()

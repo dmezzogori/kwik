@@ -2636,7 +2636,7 @@ class _Outcome:
             is_coroutine = function in self.coroutines or (is_in_task and function in facts.asynchronous)
             if not is_coroutine or (reference.receiver, function) in in_threads:
                 continue
-            if self._is_looked_at(reference):
+            if self._is_looked_at(reference) or reference.node in facts.fixtures.for_portal:
                 continue
             if self._is_given_by_fixture(reference) or self._place_passed(reference):
                 continue

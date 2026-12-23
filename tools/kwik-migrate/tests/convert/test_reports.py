@@ -1267,6 +1267,18 @@ MEETINGS = [
     # What a table gives when it has no such item is called where the items are.
     Meeting("CV022", f"{LOAD}{MANY}T = {{'a': many}}  # CV022\n{ROUTE}if T.get(1, load)():\n        return 1\n"),
     Meeting("CV011", f"{LOAD}{ROUTE}if {{'a': made}}.get(1, load)():  # CV022\n        return 1\n"),
+    # What the portal of the client gets: the entry of the client says to await it.
+    Meeting("CV022", LOAD, test="def test_a(client):\n    client.portal.call(load)  # CV061\n"),
+    Meeting(
+        "CV011",
+        f"{LOAD}{ROUTE}load()\n",
+        test="def test_a(client):\n    client.portal.start_task_soon(partial(load))  # CV061\n",
+    ),
+    Meeting(
+        "CV030",
+        LOAD,
+        test="def test_a(client):\n    with made():\n        client.portal.call(lambda: load())  # CV061\n",
+    ),
 ]
 ALONE = (
     f"{REPO}{LOAD}{ROUTE}made(session.get(Book, 1).shelf)  # CV045\n"

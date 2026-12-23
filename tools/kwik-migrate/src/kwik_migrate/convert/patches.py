@@ -241,11 +241,12 @@ class Patches:
         self._patched: dict[str, dict[str, libcst.CSTNode]] = {}
         """The coroutines that something takes the place of, by the function, class or module that says so."""
         self._patched_in: dict[str, dict[str, libcst.CSTNode]] = {}
-        self.settled: set[libcst.CSTNode] = set()
+        self.settled: set[libcst.CSTNode] = {*self._graph.clients.for_portal}
         """
         The calls and functions of which there is nothing more to say, in what takes the place of something.
 
-        What calls a coroutine function awaits what the one in its place gives. Otherwise the patch has an entry.
+        What calls a coroutine function awaits what the one in its place gives. Otherwise the patch has an entry, and so
+        has the portal of a client for what it gets.
         """
         self.in_loop: set[libcst.CSTNode] = set()
         """The calls of tasks in a lambda that takes the place of a coroutine function."""
