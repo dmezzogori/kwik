@@ -31,6 +31,8 @@ from kwik_migrate.convert.findings import PLACES
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.patches import (
     ASYNC_MOCK,
+    GIVE_SAME_KIND,
+    GIVEN_TO_SYNC,
     PLAIN_MOCKS,
     given_by_override,
     is_session_dependency,
@@ -302,6 +304,11 @@ class CallsInTests(Hook):
             if is_session_dependency(dependency, site.scope, self.context.symbols)
             if site.caller not in self._made_by_hand
             if site.node in own.left_in_client or not own.is_right(value, site.scope)
+        ]
+        found += [
+            Finding("CV055", site.node, GIVEN_TO_SYNC.format(name), GIVE_SAME_KIND.format(name))
+            for site, name in own.given_to_sync.values()
+            if site.module == module and site.caller not in self._left
         ]
         for finding in found:
             self.context.report(*finding)

@@ -37,6 +37,7 @@ from kwik_migrate.convert.objects import (
     StaleObject,
     StaleRead,
 )
+from kwik_migrate.convert.patches import GIVE_SYNC_THERE
 from kwik_migrate.convert.resolve import Resolved, method_of, resolve_call
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, OUTSIDE_TESTS
 from kwik_migrate.convert.scopes import Assigned, bound_names
@@ -86,7 +87,7 @@ ASYNC_FOR_CONTEXT = (
     "async engine"
 )
 NOTHING_TO_DO = "its session needs no change while it stays sync"
-AS_SOURCE = "`{}` needs an async one of it"
+AS_SOURCE, REPLACED = "`{}` needs an async one of it", "`{}` gives an async one in its place"
 """What is said of a function whose sync session another entry is about."""
 MAKE_SOURCE_ASYNC = f"make its session an async one, {findings.AT_THE_SOURCE}; or {{}}"
 GIVE_ANOTHER = "give `{}` a session of another function"
@@ -862,8 +863,10 @@ class _Rules:
     @cached_property
     def _sources(self) -> dict[str, tuple[str, str]]:
         """The functions whose sync session has to be an async one: why, and what to do in another place."""
+        given = {name: site.caller for site, name in reversed(self._analysis.own_apps.given_to_sync.values())}
+        found = {name: (REPLACED.format(test), f"in the test, {GIVE_SYNC_THERE}") for name, test in given.items()}
         needing = [(source, name) for name, (_, sources) in reversed(self._refused.items()) for source in sources]
-        return {source: (AS_SOURCE.format(name), GIVE_ANOTHER.format(name)) for source, name in needing}
+        return found | {source: (AS_SOURCE.format(name), GIVE_ANOTHER.format(name)) for source, name in needing}
 
     def refused_contexts(self) -> Iterator[Entry]:
         """Yield ``CV027`` for each coroutine function that makes a ``Context`` with a sync session, at the call."""

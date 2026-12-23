@@ -189,6 +189,12 @@ def converted(tmp_path: Path, **tests: str) -> Project:
     return of_tests(convert_files(tmp_path, {name: dedent(text).lstrip() for name, text in files.items()}))
 
 
+def converted_with(tmp_path: Path, files: dict[str, str], test: str) -> Project:
+    """Convert the application with more of its modules, and one of tests; the entries are those of all of them."""
+    files = APP | files | {"tests/test_a.py": test}
+    return convert_files(tmp_path, {name: dedent(text).lstrip() for name, text in files.items()})
+
+
 def entries_at(found: Project, name: str, source: str) -> dict[str, str]:
     """Return the entries of a module of the tests: each line of its source that has one, with the codes."""
     lines, at = dedent(source).lstrip().splitlines(), {}
@@ -2492,6 +2498,89 @@ def test_overrides_of_the_session(tmp_path: Path, override: str, is_reported: bo
     entries = [one for one in converted(tmp_path, test_a=source).entries if one.code == "CV055"]
     line = override.splitlines()[-1].strip()
     assert [source.splitlines()[one.line - 1].strip() for one in entries] == [line] * is_reported
+
+
+OWN_DATABASE = """
+from contextlib import contextmanager
+from fastapi import APIRouter, Depends
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+engine = create_engine("x")
+Own = sessionmaker(engine)
+def get_db():
+    db = Own()
+    try:
+        yield db
+    finally:
+        db.close()
+def get_other():
+    with Session(engine) as db:
+        yield db
+def get_limit(): return 3
+router = APIRouter()
+@router.get("/")
+def titles(db=Depends(get_db), other=Depends(get_other), limit=Depends(get_limit)):
+    return db.scalar("1"), other.scalar("1"), limit
+"""
+OWN_TEST = """
+from unittest.mock import AsyncMock, MagicMock, patch
+import pytest
+from app import own
+from app.own import get_db, get_limit, get_other
+from fastapi import FastAPI
+from sqlalchemy.orm import Session
+app = FastAPI()
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "name"),
+    [
+        ("app.dependency_overrides[get_db] = lambda: session", "get_db"),
+        ("app.dependency_overrides[own.get_other] = lambda: session", "get_other"),
+        ("monkeypatch.setitem(app.dependency_overrides, get_db, lambda: session)", "get_db"),
+        ("app.dependency_overrides.update({get_db: lambda: session})", "get_db"),
+        ("def give(): yield session\n    app.dependency_overrides[get_db] = give", "get_db"),
+        ("monkeypatch.setattr(own, 'Own', lambda: session)", "Own"),
+        ("monkeypatch.setattr('app.own.Own', lambda: session)", "Own"),
+        ("with patch.object(own, 'Own', lambda: session): ...", "Own"),
+        ("own.Own = lambda: session", "Own"),
+        # a sync session, what is no session, and what stands for one
+        ("app.dependency_overrides[get_db] = lambda: sync_session", None),
+        ("app.dependency_overrides[get_db] = lambda: Session(bind=1)", None),
+        ("app.dependency_overrides[get_db] = lambda: MagicMock()", None),
+        ("app.dependency_overrides[get_limit] = lambda: 4", None),
+        ("monkeypatch.setattr(own, 'Own', lambda: sync_session)", None),
+        ("monkeypatch.setattr(own, 'engine', session)", None),
+    ],
+)
+def test_an_async_session_in_the_place_of_a_sync_one(tmp_path: Path, body: str, name: str | None) -> None:
+    """Code that stays sync gets it, and awaits nothing: the entry says so where the test gives it."""
+    source = f"{OWN_TEST.lstrip()}def test_a(session, sync_session, monkeypatch):\n    {body}\n"
+    found = converted_with(tmp_path, {"src/app/own.py": OWN_DATABASE}, source)
+    line = body.splitlines()[-1].strip()
+    given = [one for one in found.entries if one.code == "CV055"]
+    assert [source.splitlines()[one.line - 1].strip() for one in given] == [line] * (name is not None)
+    assert all(f"`app.own.{name}`" in one.message and "`sync_session`" in (one.fix or "") for one in given)
+    # The function itself is the one to correct: that its session needs no change is not said.
+    [own] = [one for one in found.entries if one.code == "CV021" and "`app.own.get_db`" in one.message]
+    is_source = name == "get_db"
+    assert (own.severity == "edit", "`tests.test_a.test_a` gives" in own.message) == (is_source, is_source)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("sessionmaker(engine)", "async_sessionmaker(create_async_engine('x'))"),  # converted with what gets it
+        ("def get_db():\n    db = Own()", "async def get_db():\n    db = AsyncSession(engine)"),
+    ],
+)
+def test_an_async_session_in_the_place_of_an_async_one(tmp_path: Path, old: str, new: str) -> None:
+    """It is right."""
+    own = "from sqlalchemy.ext.asyncio import *\n" + OWN_DATABASE.lstrip().replace(old, new)
+    source = f"{OWN_TEST.lstrip()}def test_a(session):\n    app.dependency_overrides[get_db] = lambda: session\n"
+    found = converted_with(tmp_path, {"src/app/own.py": own}, source)
+    assert not [one for one in found.entries if one.code == "CV055"]
 
 
 SAME = """

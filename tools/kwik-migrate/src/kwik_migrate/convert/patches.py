@@ -33,6 +33,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import Thing
 from kwik_migrate.convert.celery import bodies_of_tasks
 from kwik_migrate.convert.clients import Finding
+from kwik_migrate.convert.findings import AT_THE_SOURCE
 from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.scopes import Assigned, Imported, Received, parameters_of
@@ -40,6 +41,7 @@ from kwik_migrate.convert.sites import Code
 from kwik_migrate.convert.sync_objects import value_behind
 from kwik_migrate.convert.task_shapes import names_in, site_of
 from kwik_migrate.convert.tests_graph import graph_of
+from kwik_migrate.convert.values import State
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -144,6 +146,12 @@ WITH_SPEC = (
 )
 MAKE_GENERATOR = "put an `async def` with a `yield` in its place"
 MAKE_IT_GENERATOR = "make it an `async def` with the same `yield`"
+GIVEN_TO_SYNC = "`{}` stays sync, and what gets its session has an `AsyncSession` here, which it does not await"
+GIVE_SYNC_THERE = (
+    "give the fixture `sync_session` in its place, and use that in the test too: it has a connection of its own, which "
+    "does not see what `session` does"
+)
+GIVE_SAME_KIND = f"make the session of `{{}}` an async one, {AT_THE_SOURCE}; or {GIVE_SYNC_THERE}"
 CHECK_EACH = "make sure that each coroutine among them gets an `AsyncMock` or an `async def`"
 
 
@@ -283,6 +291,10 @@ class Patches:
             if isinstance(what, _Holder) and self._is_of_tests(one.value, one.site.scope) is not False:
                 replaced += what.coroutines.values()
             self._patched.setdefault(holder, {}).update(dict.fromkeys(replaced, made))
+            if (name := self._sync_factory(one)) is not None:
+                self._find(
+                    one.site, Finding("CV055", one.site.node, GIVEN_TO_SYNC.format(name), GIVE_SAME_KIND.format(name))
+                )
             if isinstance(what, _Unfit | _Other) and _may_be_missing(one.call):
                 continue
             if what is _Other.OF_TASK:
@@ -294,6 +306,15 @@ class Patches:
             message = OF_TASK.format(holder, listed([one.text for one in ones]))
             self._find(ones[0].site, Finding("CV044", ones[0].site.node, message, TAKE_RUNNER))
         self._read_overrides(code)
+
+    def _sync_factory(self, one: _Replaced) -> str | None:
+        """Return the factory of sync sessions of the project in whose place a test puts what gives async ones."""
+        if one.target is None or one.value is None:
+            return None
+        value = self._symbols.origins.value(one.target, one.scope)
+        is_one = value.kind == names.SESSIONMAKER and value.state == State.SYNC
+        is_async = is_one and self._analysis.own_apps.is_right(one.value, one.site.scope)
+        return self._symbols.resolve(one.target, one.scope) if is_async else None
 
     def _read_overrides(self, code: Code) -> None:
         """Note what a module puts in the place of what a dependency gives, when that has coroutines."""
@@ -415,7 +436,8 @@ class Patches:
                 # What an object of the tests holds is not in the place of anything.
                 is_own = self._is_of_tests(target.value, site.scope)
                 what = self._what(one)
-                if what is _Other.ALREADY or isinstance(what, _Coroutine if is_own else _Coroutine | _Holder):
+                is_one = what is _Other.ALREADY or isinstance(what, _Coroutine if is_own else _Coroutine | _Holder)
+                if is_one or self._sync_factory(one) is not None:
                     yield one
 
     def _is_of_tests(self, node: libcst.BaseExpression | None, scope: Scope) -> bool | None:

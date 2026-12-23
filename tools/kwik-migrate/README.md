@@ -423,7 +423,7 @@ Of `convert`; each entry says what it found and, where it can, what to do about 
 | `CV052` | edit | test | per call | `getfixturevalue` of a fixture that became async |
 | `CV053` | review | test | per read | relationship/deferred read on a held object after a request |
 | `CV054` | edit | test | per test | test of keep-sync code requests an async session |
-| `CV055` | edit | test | per site | `dependency_overrides[_get_session]` |
+| `CV055` | edit | test | per site | async session in the place of a sync one; `dependency_overrides[_get_session]` |
 | `CV056` | review | test | per annotation | `httpx.Response` annotation on client results |
 | `CV061` | edit | test | per site | hand-built `TestClient` not converted |
 | `CV070` | edit | blocking | per call | blocking call reachable from async code |

@@ -6,6 +6,9 @@ their own, in the event loop of the client. That is not so when they share the s
 overrides the dependency for it or the test has one, when the test sets the session factory of the application, or when
 an ``IdentityAwareTestClient`` awaits them (``OwnApps.may_stay``).
 
+A dependency of the project that makes a sync session, and stays sync, gives code that awaits nothing its session: an
+override with an async one is wrong (``OwnApps.given_to_sync``).
+
 An override is right when all it gives is an async session once the project is converted, or a mock with the class of
 one as its ``spec`` (``OwnApps.is_right``). On the application of kwik's client none may be left when the test ends
 (``OwnApps.left_in_client``).
@@ -30,6 +33,7 @@ from kwik_migrate.convert.scopes import parameters_of
 from kwik_migrate.convert.sites import Code
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.tests_graph import graph_of
+from kwik_migrate.convert.values import State
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -95,6 +99,22 @@ class OwnApps:
         if site is None or spec is None or self._symbols.resolve(call.func, site.scope) not in MOCKS:
             return False
         return self._symbols.is_subclass(self._symbols.resolve(spec, site.scope) or "", names.ASYNC_SESSION)
+
+    @cached_property
+    def given_to_sync(self) -> dict[libcst.CSTNode, tuple[Site[Any], str]]:
+        """What gives an async session in the place of a dependency with a sync one: where it is, and its name."""
+        symbols, converted = self._symbols, self._analysis.to_async
+        found: dict[libcst.CSTNode, tuple[Site[Any], str]] = {}
+        for site, dependency, value in (one for code in self._code for one in overrides_in(code, symbols)):
+            name = symbols.resolve(dependency, site.scope) or ""
+            raws = [
+                raw for raw in symbols.definitions_of(name) if raw.node.asynchronous is None and name not in converted
+            ]
+            given = [symbols.origins.value(one, raw.scope) for raw in raws for one in (*raw.yielded, *raw.returned)]
+            is_sync = bool(given) and all(one.state == State.SYNC and one.kind == names.SESSION for one in given)
+            if is_sync and self.is_right(value, site.scope):
+                found[site.node] = site, name
+        return found
 
     def gives_mock(self, value: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether it is a mock, with which a test sees what the application does with its session."""
