@@ -8,12 +8,13 @@ before is right as it is, since the caller awaits at once: the order stays.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.arguments import argument, run_elsewhere
+from kwik_migrate.convert.arguments import argument, call_in_started_thread, run_elsewhere
 from kwik_migrate.convert.loops import KEPT_RUNNER, RUNNER_RUN, started_loop
 
 if TYPE_CHECKING:
@@ -117,6 +118,18 @@ def in_threads(wrapper: RawFunction, function: str, symbols: SymbolIndex) -> dic
             given = argument(call.func, 0, "func")
             made[call] = None if given is None else libcst.Call(given, call.args)
     return {call: one for call, one in made.items() if one is not None and calls_function(one.func, function)}
+
+
+def gives_to_thread(wrapper: RawFunction, function: str, symbols: SymbolIndex) -> bool:
+    """Tell whether a wrapper has a thread or a pool call ``function``, where nothing awaits a coroutine."""
+    code = _Calls(function)
+    wrapper.node.body.visit(code)
+    for call in code.others:
+        resolve = partial(symbols.resolve, scope=wrapper.scope)
+        made = run_elsewhere(call, resolve) or call_in_started_thread(call, resolve)
+        if made is not None and calls_function(made.func, function):
+            return True
+    return False
 
 
 def doings(wrapper: RawFunction, function: str, *, of_generator: bool = False) -> tuple[str, ...]:

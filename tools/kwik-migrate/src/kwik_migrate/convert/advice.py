@@ -28,6 +28,7 @@ from kwik_migrate.convert.uses import CallSite, call_in_thread
 if TYPE_CHECKING:
     from kwik_migrate.convert.analysis import Analysis, Blocked
     from kwik_migrate.convert.called import Called
+    from kwik_migrate.convert.fixpoint import Facts
     from kwik_migrate.convert.receivers import ReceiverReader
     from kwik_migrate.convert.scopes import Binding
     from kwik_migrate.convert.sites import Site
@@ -107,6 +108,18 @@ def shown(symbols: SymbolIndex, module: str, node: libcst.BaseExpression) -> str
     return f"(...).{node.attr.value}" if isinstance(node, libcst.Attribute) else "(...)"
 
 
+def of_thread(function: str, facts: Facts, *, must_go: bool) -> str | None:
+    """
+    Return what to do about a function that runs in a thread, with an async engine or a coroutine.
+
+    One that ``must_go`` works in no thread. It is None for one that can be no coroutine function either.
+    """
+    if facts.sync_only.get(function, contexts.CALLBACK) != contexts.CALLBACK:
+        return None if must_go else LEAVE_IN_THREAD  # ``__init__`` or a property
+    text = IN_PLACE_OF_THREAD.format(function.rpartition(".")[2])
+    return text if must_go else f"{text}; or {LEAVE_IN_THREAD}"
+
+
 class Advice:
     """Says what to do about the coroutines of an analysis."""
 
@@ -158,12 +171,9 @@ class Advice:
         ``is_coroutine`` is for the call of a coroutine function, which is more than what a sync session does as well.
         """
         if function in self._analysis.reach.in_threads:
-            must_go = is_coroutine or self._cannot_stay(function)
-            text = IN_PLACE_OF_THREAD.format(function.rpartition(".")[2])
-            if self._facts.sync_only.get(function, contexts.CALLBACK) == contexts.CALLBACK:
-                return text if must_go else f"{text}; or {LEAVE_IN_THREAD}"
-            if not must_go:
-                return LEAVE_IN_THREAD  # ``__init__`` or a property is no coroutine, whatever runs it
+            fix = of_thread(function, self._facts, must_go=is_coroutine or self._cannot_stay(function))
+            if fix is not None:
+                return fix
         info = self._symbols.functions.get(function)
         if info is not None and names.CONTEXT_MANAGER in info.decorators:
             return MANAGER

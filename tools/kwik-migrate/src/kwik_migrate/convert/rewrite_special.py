@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING
 import libcst
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.advice import LEAVE_IN_THREAD, of_thread
 from kwik_migrate.convert.arguments import run_elsewhere
 from kwik_migrate.convert.brackets import primary
 from kwik_migrate.convert.callables import CallableReader
@@ -55,6 +56,8 @@ from kwik_migrate.convert.transform import Hook
 from kwik_migrate.convert.uses import CallSite, any_item
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from kwik_migrate.convert.callables import Thing
     from kwik_migrate.convert.called import Called
     from kwik_migrate.convert.resolve import Resolved
@@ -502,11 +505,20 @@ class SpecialRewrites(Hook):
             message = (
                 f"`{caller}` makes a factory of sync sessions with `{shown}` on an async engine, and what it gives "
             )
-            self.context.report("CV024", block, f"{message}{_names(made.users)} raises when it is used", MAKE_FACTORY)
+            fix = self._in_threads(made.users) or MAKE_FACTORY
+            self.context.report("CV024", block, f"{message}{_names(made.users)} raises when it is used", fix)
         else:
             does = " on an async engine, and raises" if made.has_async_engine else ", and blocks the event loop"
             message = f"`{caller}` makes a sync session with `{shown}`{does} when it uses it"
-            self.context.report("CV024", block, message, MAKE_ON_ASYNC if made.has_async_engine else MAKE_ASYNC)
+            fix = (self._in_threads([caller]) or MAKE_ON_ASYNC) if made.has_async_engine else MAKE_ASYNC
+            self.context.report("CV024", block, message, fix)
+
+    def _in_threads(self, users: Collection[str]) -> str | None:
+        """Return what to do about a session on an async engine that only threads use: no conversion enters it there."""
+        if not self._analysis.reach.in_threads.issuperset(users):
+            return None
+        first, *others = sorted(set(users))
+        return LEAVE_IN_THREAD if others else of_thread(first, self._facts, must_go=False)
 
     # -- questions for coroutine functions ---------------------------------------------------------------------
 

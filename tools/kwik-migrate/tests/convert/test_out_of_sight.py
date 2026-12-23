@@ -637,6 +637,37 @@ def test_a_function_that_follows_the_advice(tmp_path: Path) -> None:
     assert kept(a) == []
 
 
+POLLER = (
+    "import threading\nclass Poller(threading.Thread):\n    def __init__(self, session: Session):\n"
+    "        super().__init__()\n        self.session = session\n    def run(self):\n"
+    "        self.session.execute(1)\nclass Fast(Poller): ...\n"
+)
+STARTS = [
+    ("Poller(session).start()", "Poller(session).start()"),
+    ("one = Poller(session)\n    one.start()", "one = Poller(session)"),
+    ("Fast(session).start()", "Fast(session).start()"),
+]
+
+
+@pytest.mark.parametrize(("use", "made"), STARTS)
+def test_a_thread_whose_object_has_an_async_session(tmp_path: Path, use: str, made: str) -> None:
+    """Its ``start`` calls ``run``, which cannot use that session: the entry names the code that makes the object."""
+    source = f"{POLLER}{GO.format(use)}"
+    [entry] = kept(source_analysis(tmp_path, source))
+    assert entry.severity == "edit"
+    assert entry.message.startswith("`app.m.Poller.run` stays sync and uses a session, as in `self.session.execute`")
+    assert entry.message.endswith(f"in line {line_of(source, made)}")
+    assert "`app.m.route` gives an async session to what may be this function, or may call it," in entry.message
+    assert entry.fix == "give it a sync engine or session of its own: it cannot use one of the async code"
+
+
+def test_a_thread_whose_object_has_a_session_of_its_own(tmp_path: Path) -> None:
+    """The advice, carried out: it may be right, and is a question."""
+    own = "own = Session(eng)\ndef started():\n    Poller(own).start()\n"
+    [entry] = kept(source_analysis(tmp_path, f"{POLLER}{own}{GO.format('started()')}"))
+    assert (entry.severity, "gives" in entry.message) == ("review", False)
+
+
 # -- a parameter that is called with one -----------------------------------------------------------------------
 
 

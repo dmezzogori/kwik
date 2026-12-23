@@ -240,13 +240,19 @@ class _Report:
         kind = "coroutines" if len(found.targets) > 1 else "a coroutine"
         when = "already" if found.is_already else "after the conversion"
         text += f" {'is' if found.is_known else 'may be'} {_either(found.targets)}, {kind} {when}"
-        if found.is_known:
+        fix = self._advice.of_call(found)
+        if found.is_known and all(map(self._unresolved.is_lost_in_thread, found.targets)):
+            text, fix = (
+                f"{text}, and its decorator has a thread call it, where nothing awaits it",
+                findings.AWAIT_HIDDEN,
+            )
+        elif found.is_known:
             text += ", and nothing in sight awaits it"
         elif (protocol := self._advice.protocol_of(called)) is not None:
             text += f": it is not known which class takes the place of the protocol `{protocol}`"
         else:
             text += f": it is not known what `{self._shown(site.module, self._advice.unknown_in(called))}` is"
-        made = self._entry("CV010", self._unresolved.place_of(site), text, self._advice.of_call(found))
+        made = self._entry("CV010", self._unresolved.place_of(site), text, fix)
         is_lost = found.is_known and found.is_already and not self._may_be_awaited(called)
         return replace(made, severity="edit") if is_lost else made
 

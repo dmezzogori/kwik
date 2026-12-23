@@ -138,6 +138,31 @@ def test_an_engine_of_its_own_in_a_thread(tmp_path: Path) -> None:
     assert convert_(tmp_path, f"{load}{SHARED}{ROUTE}pool.submit(load)\n").entries == []
 
 
+@pytest.mark.parametrize(
+    "load",
+    [
+        "def load():\n    with Session({}) as s:\n        s.commit()\n",
+        "def load():\n    maker = sessionmaker({})\n    with maker() as s:\n        s.commit()\n",
+        "maker = sessionmaker({})\ndef load():\n    with maker() as s:\n        s.commit()\n",
+    ],
+)
+def test_a_sync_session_by_hand_in_a_thread(tmp_path: Path, load: str) -> None:
+    """No conversion enters it with ``async with`` there: it says what the entry of a session of kwik says."""
+    start = "from sqlalchemy.orm import sessionmaker\nown = create_engine('y')\n"
+    before = convert_(tmp_path / "before", f"{start}{load.format('engine')}{SHARED}{ROUTE}pool.submit(load)\n")
+    [entry] = before.entries
+    assert (entry.code, entry.fix) == ("CV024", PLACE.format("load") + OR_LEAVE)
+    [again] = next_run(tmp_path / "again", before)
+    assert (again.message, again.fix) == (entry.message, entry.fix)
+    # Either of the two ends in nothing to edit.
+    route = ROUTE.replace("def route", "async def route")
+    by_hand = "async def load():\n    async with create_async_session(engine) as s:\n        await s.commit()\n"
+    corrected = f"from kwik.database import create_async_session\n{by_hand}{SHARED}{route}await load()\n"
+    assert convert_(tmp_path / "coroutine", corrected).entries == []
+    left = convert_(tmp_path / "own", f"{start}{load.format('own')}{SHARED}{ROUTE}pool.submit(load)\n")
+    assert [entry for entry in left.entries if entry.severity == "edit"] == []
+
+
 LOCAL = "Local = create_session_factory({})\n"
 FROM_LOCAL = SHARED.replace("create_session(engine)", "Local()")
 """A route with a session of the factory of the module, which becomes an async one with its engine."""

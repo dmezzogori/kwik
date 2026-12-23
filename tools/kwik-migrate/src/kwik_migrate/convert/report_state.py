@@ -915,9 +915,9 @@ class _Rules:
         facts, fix = self._facts, NOTHING_TO_DO if has_own else OWN_SESSION
         if self._config.matches_keep_sync(function):
             return "the `keep_sync` setting keeps it sync", fix
-        if facts.kept.get(function) == EXTERNAL_OVERRIDE:
-            return "a library calls it without awaiting it", fix
         label, reason = facts.pinned.get(function), self._analysis.out_of_sight.get(function)
+        if facts.kept.get(function) == EXTERNAL_OVERRIDE:
+            return "a library calls it without awaiting it" + ("" if reason is None else f", and {reason}"), fix
         kind = facts.sync_only.get(function)
         if kind == STORE_FACTORY:
             return f"it cannot await ({kind}), and kwik gives it an async session", findings.IN_STORE

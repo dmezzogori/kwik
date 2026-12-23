@@ -509,7 +509,9 @@ SYNC_CONSUMER_METHODS = frozenset(
     }
 )
 """The methods of lists, executors, event loops and futures that do so."""
-THREAD_CONSUMERS = frozenset({"threading.Thread", "threading.Timer"})
+THREAD_CLASS = "threading.Thread"
+"""The class whose objects run their ``run`` in a thread, once they are started."""
+THREAD_CONSUMERS = frozenset({THREAD_CLASS, "threading.Timer"})
 """Those of these functions that call it in another thread."""
 THREAD_CONSUMER_METHODS = frozenset({"submit", "run_in_executor"})
 """The methods that do."""

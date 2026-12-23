@@ -188,6 +188,8 @@ class UnresolvedCalls:
             return [], False
         if self._is_variable(called.func, called.site.scope):
             known = [name for name in known if name not in self._reported_values]
+        if lost := [name for name in known if self._is_already(name) and self.is_lost_in_thread(name)]:
+            return lost, True
         already = [name for name in known if self._is_already(name) and self._gives_coroutine(name)]
         if already:
             is_known = called.site.node in self._facts.fixtures.calls or called.site.node in self._passed_on
@@ -199,6 +201,11 @@ class UnresolvedCalls:
         targets = self._possible(called)
         is_other = bool(targets) and called.is_written and self._resolved(called) is not None
         return [] if is_other else targets, False
+
+    def is_lost_in_thread(self, name: str) -> bool:
+        """Tell whether a decorator has a thread call a function of the project, which loses its coroutine."""
+        info = self._symbols.functions.get(name)
+        return info is not None and self._facts.uses.decorators.of(info).in_thread
 
     def place_of(self, site: Site[libcst.CSTNode]) -> CallSite:
         """Return the place of some code."""

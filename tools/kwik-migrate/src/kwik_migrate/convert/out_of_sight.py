@@ -266,6 +266,9 @@ class OutOfSight:
         # Of one that nothing in sight calls, what finds it is all there is.
         if is_made_with_one and not by_name and (site := self._facts.read_by_name.place_of(function)) is not None:
             yield site
+        if info.node.name.value == "run" and self._symbols.is_subclass(info.class_name, names.THREAD_CLASS):
+            made = (site for cls in family for site in self._made.get(cls, ()))
+            yield from filter(self.gives_async, made)  # ``start`` of the object calls it
         for site in self._by_method.get(info.node.name.value, ()):
             methods = self._methods_run(site)
             if (methods is None or function in methods) and (is_made_with_one or self.gives_async(site)):

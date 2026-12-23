@@ -317,6 +317,30 @@ GENERATORS = [
         "@router.get('/')\nasync def route(session: AsyncSession):\n    return StreamingResponse(rows(session))\n",
     ),
 ]
+OFFLOADS = "def offload(function):\n    def inner(*args):\n        {}\n    return inner\n@offload\n"
+WRAPPED = [
+    # a decorator whose plain wrapper has a thread run the function: the call is right once the wrapper calls it
+    *(
+        Left(
+            f"import threading\n{OFFLOADS.format(runs)}{LOAD}{ROUTE}load(1)  # CV022e CV010e\n",
+            f"{OFFLOADS.format('return function(*args)')}{A_LOAD}{A_ROUTE}await load(1)\n",
+        )
+        for runs in (
+            "threading.Thread(target=function, args=args).start()",
+            "thread = threading.Thread(target=function, args=args)\n        thread.start()\n        return thread",
+            "return made.submit(function, *args)",
+        )
+    ),
+]
+RUNS = "async def fetch():\n    return 1\ndef go():\n    return asyncio.run(fetch())\n"
+NOTHING_LEFT = [
+    # Only its event loop made it a coroutine, which nothing shows by then: the README says so.
+    Left(f"{RUNS}JOBS = {{'a': go}}  # CV022e -\nasync def main(kind):\n    return JOBS[kind](), go()\n"),
+    Left(
+        f"{RUNS}class View:\n    @property\n    def size(self):\n        return go()  # CV030e -\nasync def main():\n"
+        "    return go(), View().size\n"
+    ),
+]
 KINDS = {
     "given": GIVEN,
     "table": TABLES,
@@ -325,6 +349,8 @@ KINDS = {
     "test": OF_TESTS,
     "engine": ENGINES,
     "generator": GENERATORS,
+    "decorator": WRAPPED,
+    "event loop": NOTHING_LEFT,
 }
 ROWS = [pytest.param(left, id=f"{kind}-{number}") for kind, rows in KINDS.items() for number, left in enumerate(rows)]
 

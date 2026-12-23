@@ -20,7 +20,15 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.resolve import is_transparent
 from kwik_migrate.convert.scopes import Assigned, Defined
-from kwik_migrate.convert.wrappers import IN_A_THREAD, NOT_AWAITED, calls_of, doings, in_threads, without_await
+from kwik_migrate.convert.wrappers import (
+    IN_A_THREAD,
+    NOT_AWAITED,
+    calls_of,
+    doings,
+    gives_to_thread,
+    in_threads,
+    without_await,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -78,6 +86,8 @@ class Stack:
     """The sync variants that a decorator does not choose; one that is there twice may still choose it once."""
     unknown: list[Site[libcst.BaseExpression]] = field(default_factory=list)
     """The decorators of which it is not known what they give."""
+    in_thread: bool = False
+    """One of these gives a plain wrapper that has a thread call the function, so the coroutine is lost."""
     kinds: frozenset[bool] = frozenset({True})
     """Whether what the decorators read so far give is a coroutine function; it may be both."""
     of_generator: bool = False
@@ -324,6 +334,7 @@ class Decorators:
                 continue
             every, calls, does = self._calls_in(raw, one.name, stack)
             if not every:
+                stack.in_thread |= raw.node.asynchronous is None and gives_to_thread(raw, one.name, self._symbols)
                 return False  # what it gives is not of the function
             stack.wrappers.append(Around(raw, every))
             below = stack.plain if any(is_async.values()) and not kind else None
