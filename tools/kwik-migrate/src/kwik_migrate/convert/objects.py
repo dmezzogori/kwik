@@ -50,7 +50,7 @@ from kwik_migrate.convert.loaded import (
     started,
     united,
 )
-from kwik_migrate.convert.loading import MAX_DEPTH, WITHOUT_LOADING, CallReader, dotted
+from kwik_migrate.convert.loading import KEY, MAX_DEPTH, WITHOUT_LOADING, CallReader, dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE, UNMAPPED, models_of
 from kwik_migrate.convert.names import CONTEXT
 from kwik_migrate.convert.scopes import Assigned, Derived, Received, bound_names, parameters_of
@@ -297,6 +297,7 @@ class _Walker(CallReader):
                 name, at = param.name.value, self._at(param)
                 place = "" if target.is_many else name
                 one: Values = frozenset({Entity(target.cls, at, UNSEEN, place, stage="given", on_access=True)})
+                self._sources[at, place] = param.name
                 self._bind(name, many(one) if target.is_many else one)
         self._run(node.body)
         if self._state is not None:
@@ -645,6 +646,7 @@ class _Walker(CallReader):
                 # No statement gives what a factory makes, so that has no place for options.
                 if made and all(given) and all(one.cls in self._factory_models and one.place is None for one in made):
                     at = self._at(function.parameters[position][1])
+                    self._sources[at, ""] = node
                     self.state.values[name] = frozenset(replace(one, at=at) for one in made)
         return self.state.values.get(name, NOTHING)
 
@@ -675,6 +677,7 @@ class _Walker(CallReader):
         holder = self._type(node.value) if isinstance(node, libcst.Attribute) and not is_own else None
         loads = Loads(is_open=not self._symbols.is_subclass(holder or "", CONTEXT))
         at, expired = (0, 0) if name else self._at(node), None if is_own else state.expired
+        self._sources[at, name] = node
         one = Entity(cls, at, loads, name, expired=expired, stage="given", on_access=True)
         found = frozenset({one}) if held is None else _objects_of(held, one)
         if name and found:
@@ -744,6 +747,8 @@ class _Walker(CallReader):
         """Read an attribute; ``method`` is what is called on it."""
         values, attribute = self.value(node.value), node.attr.value
         objects = entities(values)
+        if self._expires and attribute == KEY:
+            self._note_key(node, objects)
         self._read(node, objects, method)
         if (known := self.state.values.get(dotted(node))) is not None:
             return known

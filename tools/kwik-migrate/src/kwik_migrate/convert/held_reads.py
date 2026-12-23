@@ -10,7 +10,7 @@ that is written out where it is unpacked, or that a fixture gives, or in an attr
 ``setup`` sets them: then all that other functions give that attribute has to be such an object.
 
 ``HeldReads.held`` tells the same of any expression, for the reads that an expiration leaves without a value: a
-``CV037`` of ``report_state``.
+``CV037`` of ``report_state``. ``HeldReads.made_at`` tells two of these objects from one that has two names.
 
 Nothing is said here of an object that a test adds or changes and does not flush before a request: the client of 2.0
 fails the test at once then, names the objects and says what to do.
@@ -32,6 +32,7 @@ from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.models import DYNAMIC, models_of
 from kwik_migrate.convert.patches import code_of
 from kwik_migrate.convert.scopes import Assigned, Derived, Received
+from kwik_migrate.convert.tables import parameter_of
 from kwik_migrate.convert.tests_graph import graph_of
 from kwik_migrate.convert.uses import CallSite
 
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.calls import CallEdge
     from kwik_migrate.convert.config import Config
     from kwik_migrate.convert.loaded import Cause
-    from kwik_migrate.convert.scopes import Binding, Scope
+    from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.sites import Code, Site
     from kwik_migrate.convert.symbols import FunctionInfo
     from kwik_migrate.convert.tests_graph import Fixture
@@ -60,6 +61,8 @@ GET_PERMISSIONS = "get them with a query: `await crud_users.get_permissions(user
 """For the property of a user, which reads two relationships: ``refresh`` cannot load it."""
 
 Place = tuple[int, int]
+Made = tuple[tuple[str, int, int], ...]
+"""Where an object is made: the line and column of a call in a function, after those of the calls that lead there."""
 START: Place = (0, 0)
 """Before the code of a test."""
 
@@ -100,6 +103,8 @@ class HeldReads:
         """The names that are followed to their values: one that leads to itself says nothing."""
         self._last_requests: dict[Scope, Place | None] = {}
         """The answers of ``_last_before_yield``, which many tests ask of the same fixture."""
+        self._made: dict[tuple[libcst.BaseExpression, Scope, tuple[int | None, ...]], Made | None] = {}
+        """The answers of ``made_at``."""
 
     def read(self) -> Iterator[tuple[Site[libcst.Attribute], str, Place]]:
         """Yield the reads in all modules, each with the name of the object and the end of the request before it."""
@@ -253,7 +258,7 @@ class HeldReads:
             as_assigned(Derived(value, raw.scope, one.path))
             for function in functions
             for raw in symbols.definitions_of(function or "")
-            for value in (raw.yielded if raw.is_generator else raw.returned)
+            for value in _given_by(raw)
         ] or [one]
 
     def _gives_held_object(
@@ -313,13 +318,83 @@ class HeldReads:
         self._reading.discard(key)
         return found
 
+    def made_at(self, value: libcst.BaseExpression, scope: Scope, path: tuple[int | None, ...] = ()) -> Made | None:
+        """
+        Return the place that makes the object which an expression in a test gives, None when it may be any object.
+
+        ``path`` leads to the object in a tuple. A function makes one at each place that calls it, so that place comes
+        before the one in the function. Two objects with two places are not the same, whatever names they have.
+        """
+        key = (value, scope, path)
+        if key not in self._made:
+            self._made[key] = None  # what leads to itself has no such place
+            self._made[key] = self._find_made(value, scope, path)
+        return self._made[key]
+
+    def _find_made(self, value: libcst.BaseExpression, scope: Scope, path: tuple[int | None, ...]) -> Made | None:
+        match value:
+            case libcst.Await(expression=inner):
+                return self.made_at(inner, scope, path)
+            case libcst.Tuple(elements=elements) if path and path[0] is not None and path[0] < len(elements):
+                is_open = any(isinstance(one, libcst.StarredElement) for one in elements)
+                return None if is_open else self.made_at(elements[path[0]].value, scope, path[1:])
+            case libcst.Subscript(
+                value=inner, slice=[libcst.SubscriptElement(slice=libcst.Index(value=libcst.Integer() as index))]
+            ):
+                return self.made_at(inner, scope, (index.evaluated_value, *path))
+            case libcst.Name() | libcst.Attribute():
+                return self._made_under(value, scope, path)
+            case libcst.Call():
+                return self._made_by(value, scope, path)
+        return None
+
+    def _made_under(
+        self, holder: libcst.Name | libcst.Attribute, scope: Scope, path: tuple[int | None, ...]
+    ) -> Made | None:
+        """Return the same for what a name or an attribute has that is bound once."""
+        match self._bound(holder, scope):
+            case [Assigned(value=value, scope=at)] if value is not None:
+                return self.made_at(value, at, path)
+            case [Derived(source=source, scope=at, path=inner, is_rest=False)]:
+                return self.made_at(source, at, (*inner, *path))
+            case [Received()]:
+                found: set[Made | None] = set()
+                for fixture in self._graph.behind(holder, scope):
+                    raws = self._symbols.definitions_of((fixture and fixture.function) or "")
+                    found |= {self.made_at(one, raw.scope, path) for raw in raws for one in _given_by(raw)} or {None}
+                return _only(found)
+        return None
+
+    def _made_by(self, call: libcst.Call, scope: Scope, path: tuple[int | None, ...]) -> Made | None:
+        """Return the same for what a call gives: of a model, of ``create``, of a factory of kwik or of a function."""
+        symbols, func, name = self._symbols, call.func, self._graph.calls.get(call, "")
+        here = (scope.name, *self._span(scope.module, call)[0])
+        functions = symbols.definitions_of(name) or symbols.definitions_behind(func, scope)
+        crud = symbols.type_of(func.value, scope) if isinstance(func, libcst.Attribute) else None
+        is_created = self._models.is_crud(crud) and libcst.ensure_type(func, libcst.Attribute).attr.value == "create"
+        is_model = self._models.is_mapped(symbols.resolve(func, scope) or "")
+        if name in symbols.manifest.fixtures or is_model or (is_created and not functions):
+            return None if path else (here,)
+        found: set[Made | None] = set()
+        for raw in functions:
+            for value in raw.returned:
+                if (given := _argument_for(value, raw, call)) is not None:
+                    found.add(self.made_at(given, scope, path))
+                    continue
+                made = self.made_at(value, raw.scope, path)
+                found.add((here, *made) if made is not None and made[0][0] == raw.scope.name else made)
+        return _only(found)
+
+    def _bound(self, holder: libcst.Name | libcst.Attribute, scope: Scope) -> Sequence[Binding]:
+        """Return what gives a name of any function around its value, or an attribute."""
+        if isinstance(holder, libcst.Name):
+            return self._symbols.possible_bindings(holder.value, scope)[1]
+        return self._bindings(holder, scope)
+
     def _held_under(self, holder: libcst.Name | libcst.Attribute, scope: Scope) -> Held | None:
         """Return the object that a name has, whatever function binds it, or an attribute."""
-        if isinstance(holder, libcst.Name):
-            _, bindings = self._symbols.possible_bindings(holder.value, scope)
-            bindings = bindings if len(bindings) == 1 else []
-        else:
-            bindings = self._bindings(holder, scope)
+        bindings = self._bound(holder, scope)
+        bindings = [] if isinstance(holder, libcst.Name) and len(bindings) > 1 else bindings
         if (key := (code_of(holder), scope)) in self._reading:
             return None
         self._reading.add(key)
@@ -340,7 +415,7 @@ class HeldReads:
         if fixture is None or fixture.function is None or not self._graph.awaits(fixture):
             return None
         raw = self._symbols.raw_functions[self._symbols.functions[fixture.function].scope]
-        return _same([self.held(value, raw.scope) for value in (raw.yielded if raw.is_generator else raw.returned)])
+        return _same([self.held(value, raw.scope) for value in _given_by(raw)])
 
     def _is_added(self, variable: str, scope: Scope) -> bool:
         """Tell whether a function adds what a variable or an attribute has to a session."""
@@ -399,6 +474,27 @@ def _same(found: Sequence[Held | None]) -> Held | None:
     if not found or None in found:
         return None
     return found[0] if all(one == found[0] for one in found) else Held()
+
+
+def _only[Found](found: set[Found | None]) -> Found | None:
+    """Return the one that is found, None when there are several, or none."""
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _given_by(fixture: RawFunction) -> Sequence[libcst.BaseExpression]:
+    """Return what a fixture gives a test."""
+    return fixture.yielded if fixture.is_generator else fixture.returned
+
+
+def _argument_for(
+    value: libcst.BaseExpression, function: RawFunction, call: libcst.Call
+) -> libcst.BaseExpression | None:
+    """Return the argument that a call gives a function where that returns its parameter, as it got it."""
+    name = value.value if isinstance(value, libcst.Name) else ""
+    if function.scope.receiver is not None or len(function.scope.bindings.get(name, ())) != 1:
+        return None
+    given = (arg.value for arg in call.args)
+    return next((one for one in given if parameter_of(function, call, one, is_bound=False) == name), None)
 
 
 def _runs_there(within: Iterable[libcst.BaseExpression]) -> bool:

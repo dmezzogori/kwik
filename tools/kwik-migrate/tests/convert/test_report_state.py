@@ -2623,7 +2623,7 @@ def test_relationships_of_kwik_in_a_test(tmp_path: Path) -> None:
 
 IN_TESTS = (
     "import pytest\nfrom app import service\nfrom app.crud import books\nfrom app.models import Book, Shelf\n"
-    "from sqlalchemy import select\n"
+    "from kwik.crud import AutoCRUD, UserCtx\nfrom sqlalchemy import select\n"
     "@pytest.fixture\ndef book_factory(session):\n    def _make(title='a'):\n        book = Book(title=title)\n"
     "        session.add(book)\n        session.flush()\n        return book\n    return _make\n"
     "@pytest.fixture\ndef book(book_factory):\n    return book_factory()\n"
@@ -2633,11 +2633,17 @@ IN_TESTS = (
     "@pytest.fixture\ndef create(admin_context):\n    def _create(title):\n"
     "        return books.create(obj_in=title, context=admin_context)\n    return _create\n"
     "@pytest.fixture\ndef created(create):\n    return create('a')\n"
+    "class ShelvesCRUD(AutoCRUD[UserCtx, Shelf, BaseModel, BaseModel, int]):\n"
+    "    def create(self, *, obj_in, context: UserCtx) -> Shelf:\n"
+    "        return context.session.scalar(select(Shelf))\nshelves = ShelvesCRUD()\n"
+    "@pytest.fixture\ndef found(admin_context):\n    return shelves.create(obj_in=1, context=admin_context)\n"
 )
 """Fixtures of a project that give objects whose class no annotation names."""
+SAVE = "def save(session: Session, one):\n    session.add(one)\n    session.flush()\n    return one\n"
 GET_ONE = "books.get(entity_id=1, context=admin_context)"
 GET_KEY = GET_ONE.replace("1", "key")
 GET_NEW = GET_ONE.replace("1", "new.id")
+GET_UPDATED = "books.update(entity_id=book.id, obj_in={}, context=admin_context)"
 
 
 @pytest.mark.parametrize(
@@ -2690,7 +2696,7 @@ GET_NEW = GET_ONE.replace("1", "new.id")
                 "one = session.get(Book, 'a')\nsession.expire_all()\nother = session.get_one(Book, 'b')",
                 f"one, new = book, book_factory()\nsession.expire(one)\nother = {GET_NEW}",
                 f"one, new = book_factory(), book_factory()\nkey = new.id\nsession.expire_all()\nother = {GET_KEY}",
-                f"one, _, key = book, 1, stock[1].id\nsession.expire_all()\nother = {GET_KEY}",
+                f"one, _, key = book, 1, created.id\nsession.expire_all()\nother = {GET_KEY}",
                 f"new = {GET_ONE}\none, key = session.get(Book, 2), new.id\nsession.expire_all()\nother = {GET_KEY}",
             )
         ),
@@ -2715,13 +2721,54 @@ GET_NEW = GET_ONE.replace("1", "new.id")
                 ),
             )
         ),
+        # The key was read before the expiration, with whatever leads to it.
+        *(
+            f"key = {read}.id\nsession.expire_all()\n{load}\nassert {lost}  # CV037"
+            for read, load, lost in (
+                ("book.shelf", "session.get(Shelf, key)", "book.shelf"),
+                ("shelf.books[0]", GET_KEY, "shelf.books"),
+                ("session.get(Shelf, 1)", GET_KEY, "shelf.name"),
+            )
+        ),
+        # One object has many names, and may be what any query gives, or a relationship.
+        *(
+            f"{before}\nsession.expire_all()\nsession.get({model}, key)\nassert one.id"
+            for before in (
+                "one, key = book, stock[1].id",
+                "_, one = stock\nkey = book.id",
+                "one, key = stock[0], shelf.id",
+                "one, key = book.shelf, shelf.id",
+                "one, key = save(session, book), book.id",
+                "new = Book()\none = save(session, new)\nkey = new.id",
+                f"one = {GET_UPDATED}\nkey = book.id",
+                "one = books.get_titled(title='a', context=admin_context)\nkey = book.id",
+                "one = session.scalar(select(Book))\nkey = book.id",
+                "one = books.get_multi(context=admin_context)[1][0]\nkey = book.id",
+                f"one = {GET_ONE}\nkey = book.id",
+                "one = book_factory()\none = book\nkey = one.id\none = stock[1]",
+                "one, key = found, shelf.id",
+            )
+            for model in ("Shelf" if "shelf" in before else "Book",)
+        ),
+        # What two places make are two objects.
+        *(
+            f"{before}\nsession.expire_all()\nsession.get(Book, key)\nassert one.id  # CV037"
+            for before in (
+                "one, key = stock[1], created.id",
+                "_, one = stock\nkey = save(session, Book()).id",
+                "one, key = save(session, Book()), save(session, Book()).id",
+                "one, new = save(session, Book()), Book()\nsession.add(new)\nsession.flush()\nkey = new.id",
+                f"one = {GET_UPDATED}\nkey = created.id",
+                "one = book\none = book_factory()\nkey = one.id\none = book",
+            )
+        ),
     ],
 )
 def test_an_object_of_a_fixture_that_is_expired(tmp_path: Path, body: str) -> None:
     """A test holds it by a name whose class only the fixtures show, and an async session does not load it on access."""
-    requests = "session, client, admin_context, book_factory, book, stock, shelf, create, created"
+    requests = "session, client, admin_context, book_factory, book, stock, shelf, create, created, found"
     used = [name for name in requests.split(", ") if re.search(rf"\b{name}\b", body)]
-    tests = f"{IN_TESTS}def test_one({', '.join(used)}):\n{indent(body, '    ')}\n"
+    tests = f"{IN_TESTS}{SAVE * ('save(' in body)}def test_one({', '.join(used)}):\n{indent(body, '    ')}\n"
     service = (
         "from app.models import Book\ndef find(session: Session, key):\n    return session.get(Book, key)\n"
         "def publish(session: Session, key):\n    find(session, key).title = 'b'\n    session.flush()\n"
