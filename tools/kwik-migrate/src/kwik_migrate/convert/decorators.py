@@ -40,6 +40,10 @@ if TYPE_CHECKING:
     Calls = tuple[libcst.Call, ...]
 
 
+STARS = {"var_positional": "*", "var_keyword": "**"}
+"""How a call passes on what each kind of parameter has got."""
+
+
 @dataclass(frozen=True, eq=False)
 class Given:
     """
@@ -111,6 +115,40 @@ def inner_functions(expression: libcst.BaseExpression, raw: RawFunction, symbols
     """
     found = _Reader(symbols).given(expression, raw, None, set())
     return [given.wrapper for given in found if given is not None and given.wrapper is not None]
+
+
+def gives_the_same(decorator: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> bool:
+    """Tell whether a call of a function under a decorator of the project certainly gives what the function gives."""
+    reader = _Reader(symbols)
+    found: list[Given | None] = []
+    for raw in reader.functions(decorator, scope, set()):
+        parameter = None if raw is None else function_parameter(raw, decorator)
+        if raw is None or parameter is None:
+            return False
+        found += [one for value in raw.returned for one in reader.given(value, raw, parameter, set())]
+    return bool(found) and all(one is not None and _only_calls(one, symbols) for one in found)
+
+
+def _only_calls(given: Given, symbols: SymbolIndex) -> bool:
+    """Tell whether a wrapper calls the function with what it gets itself, and gives nothing but the result."""
+    if (raw := given.wrapper) is None:
+        return True
+    bindings = raw.scope.bindings
+    own = [(STARS.get(kind, ""), param.name.value) for kind, param in raw.parameters]
+    is_plain = not raw.is_generator and given.name not in bindings and all(len(bindings[name]) == 1 for _, name in own)
+    if not is_plain or not all(is_transparent(one, symbols) for one in symbols.function_of[raw.scope].decorators):
+        return False
+    values = []
+    for value in raw.returned:
+        kept = bindings.get(value.value, ()) if isinstance(value, libcst.Name) else [Assigned(value, raw.scope)]
+        values += [one.value if isinstance(one, Assigned) else None for one in kept or [None]]
+    calls = [one.expression if isinstance(one, libcst.Await) else one for one in values]
+    return bool(calls) and all(
+        isinstance(one, libcst.Call)
+        and _is_parameter(one.func, given.name)
+        and [(arg.star, getattr(arg.value, "value", None)) for arg in one.args] == own
+        for one in calls
+    )
 
 
 class _Reader:

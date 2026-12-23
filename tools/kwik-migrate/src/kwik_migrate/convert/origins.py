@@ -828,12 +828,16 @@ class Origins:
 
         That may also be so for one under a decorator that is not known, or whose name is bound to something else too.
         """
+        from kwik_migrate.convert.decorators import gives_the_same  # noqa: PLC0415 - it reads what is made with this
+
         found = self._result(function, given)
         if function.is_generator:
             return found.inside("sync" if function.node.asynchronous is None else "async")
-        decorators = self._symbols.function_of[function.scope].decorators
-        is_known = all(one in KEEP_RESULTS or one.startswith(MARKS) for one in decorators)
-        is_known = is_known and not self._symbols.variable_bindings(function.name)
+        symbols = self._symbols
+        is_known = not symbols.variable_bindings(function.name) and all(
+            name in KEEP_RESULTS or name.startswith(MARKS) or gives_the_same(one.decorator, function.enclosing, symbols)
+            for name, one in zip(symbols.function_of[function.scope].decorators, function.node.decorators, strict=True)
+        )
         return found if is_known else found.inside("unknown")
 
     def _is_read_for(self, function: RawFunction, given: Given) -> bool:

@@ -61,6 +61,10 @@ INIT = ("def __init__(self, session: Session):", "    self.session = session")
 MAKE = "def make(session: Session):\n    return HELD\n"
 PAIR = "def make(session: Session):\n    return HELD, 1\n"
 DELEGATED = f"{MAKE.replace('return', 'yield')}def both(session: Session):\n    yield from make(session)\n"
+WRAPS = "def managed(function):\n    {}\n    return inner\n@managed\n"
+CALLS = "@functools.wraps(function)\n    def inner(*args, **kwargs):\n        {}"
+RUNS = WRAPS.format(CALLS.format("return function(*args, **kwargs)"))
+"""A decorator that only calls the function, above the next one."""
 WAYS = {
     "itself": in_function(*with_("HELD")),
     "a variable": in_function("held = HELD", *with_("held")),
@@ -113,6 +117,7 @@ WAYS = {
         *with_("make(session)"),
         before="def make(session: Session, n=2):\n    return make(session, n - 1) if n else HELD\n",
     ),
+    "a helper under a decorator that calls it": in_function(*with_("make(session)"), before=RUNS + MAKE),
     "a function that gives it back": in_function(*with_("same(HELD)"), before="def same(held):\n    return held\n"),
     "a method that a subclass replaces": (
         "class A:\n    def make(self, session: Session):\n        return nullcontext(session)\n"
@@ -215,7 +220,6 @@ def test_context_managers_of_both_kinds(tmp_path: Path) -> None:
 # -- managers of which nothing is known ------------------------------------------------------------------------
 
 OPENED = "def opened(session: Session):\n    return session\n"
-WRAPS = "def managed(function):\n    {}\n    return inner\n@managed\n"
 UNKNOWN = {
     "a decorator of a library": in_function(*with_("opened(session)"), before=f"@vendor.as_manager\n{OPENED}"),
     "one with arguments": in_function(*with_("opened(session)"), before=f"@vendor.managed(1)\n{OPENED}"),
@@ -234,6 +238,28 @@ UNKNOWN = {
     "a decorator with nullcontext": in_function(
         *with_("opened(session)"),
         before=WRAPS.format("def inner(*args):\n        return nullcontext(function(*args))") + OPENED,
+    ),
+    "a decorator that lends in a variable": in_function(
+        *with_("opened(session)"),
+        before=WRAPS.format(
+            CALLS.format("found = function(*args, **kwargs)\n        found = lent(found)\n        return found")
+        )
+        + OPENED,
+    ),
+    "a decorator that passes something else": in_function(
+        *with_("opened(session)"),
+        before=WRAPS.format(CALLS.format("return function(*map(lent, args))")) + OPENED,
+    ),
+    "a decorator that binds what it gets again": in_function(
+        *with_("opened(session)"),
+        before=WRAPS.format(CALLS.format("args = [lent(args[0])]\n        return function(*args, **kwargs)")) + OPENED,
+    ),
+    "a wrapper under a decorator that is not known": in_function(
+        *with_("opened(session)"),
+        before=WRAPS.format(f"@vendor.as_manager\n    {CALLS.format('return function(*args, **kwargs)')}") + OPENED,
+    ),
+    "a decorator of the project above one of a library": in_function(
+        *with_("opened(session)"), before=f"{RUNS}@vendor.as_manager\n{OPENED}"
     ),
     "a context manager or a session": in_function(*with_("lent(session) if session else session")),
     "a variable that has either": in_function("held = session", "held = lent(held)", *with_("held")),
@@ -271,6 +297,24 @@ SESSIONS = {
     "itself": in_function(*with_("session")),
     "a helper": in_function(*with_("make(session)"), before=MAKE),
     "a cached helper": in_function(*with_("make(session)"), before=f"@cache\n{MAKE}"),
+    "a decorator that calls it": in_function(*with_("make(session)"), before=RUNS + MAKE),
+    "a decorator that keeps what it gives": in_function(
+        *with_("make(session)"),
+        before=WRAPS.format(CALLS.format("found = function(*args, **kwargs)\n        print(1)\n        return found"))
+        + MAKE,
+    ),
+    "a decorator that registers it": in_function(
+        *with_("make(session)"),
+        before=f"KNOWN = []\ndef known(function):\n    KNOWN.append(function)\n    return function\n@known\n{MAKE}",
+    ),
+    "a decorator with arguments": in_function(
+        *with_("make(session)"),
+        before=(
+            "KNOWN = {}\ndef known(name):\n    def add(function):\n        KNOWN[name] = function\n"
+            f"        return function\n    return add\n@known('a')\n{MAKE}"
+        ),
+    ),
+    "two decorators": in_function(*with_("make(session)"), before=f"{RUNS}{RUNS.replace('managed', 'other')}{MAKE}"),
     "a tuple": in_function(*with_("make(session)[0]"), before=PAIR),
     "a loop": in_function("for held in [session]:", *with_("held", 1)),
     "next of a generator": in_function(*with_("next(make(session))"), before=MAKE.replace("return", "yield")),
