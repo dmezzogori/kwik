@@ -754,7 +754,7 @@ class Origins:
             else:
                 possible = self._unpacked(unpacked, position - len(by_position), kind)
                 if param.default is not None:
-                    possible.append(self._received(function, position))
+                    possible.append(LITERAL_NONE if is_none(param.default) else self._received(function, position))
                 if possible:
                     found.append((name, self._declared(unite(possible), type_)))
         return tuple(found)

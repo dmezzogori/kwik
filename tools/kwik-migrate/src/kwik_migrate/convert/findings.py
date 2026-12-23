@@ -140,7 +140,7 @@ KINDS = {
 RUN = "start it with `runner.script({})`"
 AWAIT_IT = "await it in the event loop, or add the function that calls it to `async_roots`"
 ANNOTATE = "annotate the object with its async class, as in `db: AsyncSession`, and convert again"
-ANNOTATE_ENGINE = "give the engine a variable of its own, as in `engine: AsyncEngine = ...`, and convert again"
+ANNOTATE_ENGINE = "give the engine a variable of its own, as in `ending: AsyncEngine = ...`, and convert again"
 AWAIT_PROTOCOL = "await the call, and make the method a coroutine in every class that takes the place of the protocol"
 AWAIT_SEVERAL = "await the call, and make the method a coroutine in every class that may be there"
 AWAIT_HIDDEN = "await the call, once what is between it and the function gives the coroutine"

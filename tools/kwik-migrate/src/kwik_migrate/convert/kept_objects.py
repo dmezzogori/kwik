@@ -37,11 +37,13 @@ def kept_values(symbols: SymbolIndex, code: Code) -> Iterator[KeptValue]:
     """
     Yield what code puts in tables and attributes, and what functions put in variables of their module.
 
-    An attribute that a constructor sets is left out: what the object is made with is followed.
+    An attribute that a constructor of the project sets is left out: what the object is made with is followed.
     """
     for target, value in code.stored:
         match target:
-            case libcst.Attribute() if not value.caller.endswith(".__init__"):
+            case libcst.Attribute() if not (
+                value.caller.endswith(".__init__") and _is_of_project(target, value, symbols)
+            ):
                 yield KeptValue(target, value, is_table=False)
             case libcst.Subscript(value=libcst.Name() | libcst.Attribute() as table):
                 yield KeptValue(table, value, is_table=True)
@@ -57,6 +59,17 @@ def kept_values(symbols: SymbolIndex, code: Code) -> Iterator[KeptValue]:
                 if isinstance(binding, Assigned) and binding.scope is function and binding.value is not None:
                     value = Site(binding.value, function.module, function, info, binding.value)
                     yield KeptValue(libcst.Name(name), value, is_table=False)
+
+
+def is_followed(kept: KeptValue, symbols: SymbolIndex) -> bool:
+    """Tell whether what code makes and puts there is known where it is read: not what a function gets for it."""
+    return isinstance(kept.target, libcst.Name) or (
+        not kept.is_table and _is_of_project(kept.target, kept.value, symbols)
+    )
+
+
+def _is_of_project(target: libcst.Attribute, value: Site[libcst.BaseExpression], symbols: SymbolIndex) -> bool:
+    return _class_of(target.value, value.scope, symbols) in symbols.classes
 
 
 class _Reads(NameReader):

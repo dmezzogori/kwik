@@ -109,7 +109,7 @@ from kwik_migrate.convert.given_to_sync import SyncCodeReader, context_session
 from kwik_migrate.convert.held_managers import HeldManagers
 from kwik_migrate.convert.hidden_names import HiddenNames
 from kwik_migrate.convert.inference import argument
-from kwik_migrate.convert.kept_objects import kept_values, reads
+from kwik_migrate.convert.kept_objects import is_followed, kept_values, reads
 from kwik_migrate.convert.listeners import Listeners
 from kwik_migrate.convert.origins import CONTEXT_SESSION
 from kwik_migrate.convert.out_of_sight import OutOfSight
@@ -118,6 +118,7 @@ from kwik_migrate.convert.references import RIGHT
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.roots import ALREADY_ASYNC, EXTERNAL_OVERRIDE, FIXTURE, SEED, TEST
 from kwik_migrate.convert.scopes import LOCALS
+from kwik_migrate.convert.sites import parts_of
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.sync_objects import listened, may_be_inside, value_behind
 from kwik_migrate.convert.sync_sessions import BEGIN, SyncSessions
@@ -776,7 +777,8 @@ class _Outcome:
         """
         Record the sync objects that async code may take out of where they are kept, when they are not followed there.
 
-        That is a table which an attribute has, and whatever a function puts one in that it gets.
+        That is a table which an attribute has, an object of which nothing says the class, such as ``app.state``, and
+        whatever a function puts one in that it gets.
         """
         facts = self.facts
         left = {site: one for site, one in facts.uses.factories.items() if site not in self.rewritten}
@@ -784,12 +786,10 @@ class _Outcome:
             made = facts.makes(kept.value.node, kept.value.scope) & left.keys()
             behind = self.flow.behind((kept.value.node, kept.value.scope))
             places = ((node, at.module) for node, at in behind if isinstance(node, libcst.Call))
-            given = {CallSite(at, *astuple(facts.symbols.span_of(at, node))) for node, at in places} & left.keys()
-            given -= made
-            is_of_attribute = kept.is_table and isinstance(kept.target, libcst.Attribute)
-            sites = {*made} if made and is_of_attribute and self._is_near_async(kept.value.owner) else set()
-            sites |= given if given and self._is_read(kept) else set()
-            for site in sorted(sites - {need for one in sites for need in left[one].needs}):
+            sites = {CallSite(at, *astuple(facts.symbols.span_of(at, node))) for node, at in places} & left.keys()
+            sites = sites - made if is_followed(kept, facts.symbols) else sites | made
+            inner = {need for one in sites for need in left[one].needs}
+            for site in sorted(sites - inner) if sites and self._is_read(kept) else ():
                 factory = left[site]
                 if factory.name in names.ASYNC_FACTORIES:
                     fix = findings.in_its_place("call", factory.name)
@@ -802,13 +802,6 @@ class _Outcome:
         code = [(info.node.body, info.scope) for info in symbols.function_of.values() if self._runs_async(info)]
         made = [self.facts.uses.factories[site].code for site in sorted(self.rewritten)]
         return any(reads(kept, node, scope, symbols) for node, scope in [*code, *((m.node, m.scope) for m in made)])
-
-    def _is_near_async(self, owner: FunctionInfo | ClassInfo | None) -> bool:
-        """Tell whether a function, or another method of its class, runs in the event loop."""
-        if not isinstance(owner, FunctionInfo) or owner.class_name is None:
-            return self._runs_async(owner)
-        methods = [info for info in self.facts.symbols.functions.values() if info.class_name == owner.class_name]
-        return any(map(self._runs_async, methods))
 
     def place_sync_tests_of_factories(self) -> None:
         """Record the tests that give a factory a sync engine or session, when it becomes an async one."""
@@ -1358,7 +1351,6 @@ class _Outcome:
     def _reader(self) -> UntypedReader:
         facts = self.facts
         only_sync = facts.pinned.keys() - facts.on_both_sides
-        handlers = [name for name, reason in facts.sync_only.items() if reason == EVENT_HANDLER]
         return UntypedReader(
             facts.symbols,
             facts.graph,
@@ -1366,7 +1358,7 @@ class _Outcome:
             self.rewritten,
             only_sync,
             reported=self.causes.keys(),
-            handlers=handlers,
+            handlers=self._event_handlers,
         )
 
     def _untyped_starts(self) -> tuple[list[Scope], list[tuple[RawFunction, Given]]]:
@@ -1481,6 +1473,7 @@ class _Outcome:
         shared = self.facts.pinned.keys() & self.async_labels.keys()
         # A test that gives one of them a sync object does not keep the function sync.
         given_sync = {edge.callee for edge in self.facts.graph.edges if edge.node in self.facts.uses.sync_calls}
+        given_sync |= self.facts.reached_with_sync
         for use in self.facts.uses.listeners:
             # A decorator that is defined in a function, and only written there, runs with the session of that one.
             is_async = self._gives_coroutine(use) or (not use.needs and self._is_any_async(use.takes))
@@ -1568,7 +1561,8 @@ class _Outcome:
         if may_be_inside(func.value, scope, symbols):
             return False
         value = value_behind(func.value, scope, symbols)
-        if use.code.node in self.reader.async_uses and _is_of_self(value, symbols.functions[use.holder]):
+        is_own = any(self._is_own(part, symbols.functions[use.holder]) for part in parts_of(value))
+        if is_own and use.code.node in self.reader.async_uses:
             return True  # other code may make an object of the class with a sync session
         # An earlier run made the engine of a module async: nothing says of a use of it that it still becomes so. The
         # session of a context has an async type as well, and is the one that the handler made the context with.
@@ -1620,20 +1614,26 @@ class _Outcome:
         those of an object that is made with the session which the handler is given.
         """
         facts, functions = self.facts, self.facts.symbols.functions
-        found = self._left_sync(self.reader.found_for)
-        found |= {name: name for name, reason in facts.sync_only.items() if reason == EVENT_HANDLER}
+        found = self._left_sync(self.reader.found_for) | {name: name for name in self._event_handlers}
         calls: dict[str, list[CallEdge]] = {}
         for edge in facts.graph.edges:
             calls.setdefault(edge.caller, []).append(edge)
         pending = list(found)
         for name in pending:  # it grows
             for edge in calls.get(name, ()):
-                is_method = edge.callee not in found and functions[edge.callee].class_name is not None
-                is_sync = is_method and edge.callee not in self.converted and edge.callee not in facts.asynchronous
-                if is_sync and not self._gives_around(edge) and not self._is_of_event(edge):
-                    found[edge.callee] = found[name]
-                    pending.append(edge.callee)
+                if functions[edge.callee].class_name and not self._gives_around(edge) and not self._is_of_event(edge):
+                    run = dict.fromkeys((edge.callee, *facts.graph.overrides.get(edge.callee, ())), found[name])
+                    new = {callee: handler for callee, handler in self._left_sync(run).items() if callee not in found}
+                    found |= new
+                    pending += new
         return found
+
+    @cached_property
+    def _event_handlers(self) -> list[str]:
+        """The functions that SQLAlchemy calls for an event, and the methods that a subclass has in their place."""
+        facts = self.facts
+        found = [name for name, reason in facts.sync_only.items() if reason == EVENT_HANDLER]
+        return list(dict.fromkeys(one for name in found for one in (name, *facts.graph.overrides.get(name, ()))))
 
     def _left_sync(self, functions: Mapping[str, str]) -> dict[str, str]:
         """Return the part of a table of functions with those that are no coroutine functions."""
@@ -1654,18 +1654,24 @@ class _Outcome:
         """
         Tell whether one of ``nodes`` is a session of the object of a method, ``self.session``, async in each.
 
-        A context that the object has counts as well.
+        A context that the object has counts as well, and one that ``partial`` gives.
         """
         symbols, info = self.facts.symbols, self.facts.symbols.functions[method]
         for node in nodes:
-            holder = node.value if isinstance(node, libcst.Attribute) else None
-            if holder is None or info.class_name is None or not _is_of_self(holder, info):
-                continue
-            cls = info.class_name if isinstance(holder, libcst.Name) else symbols.type_of(holder, info.scope) or ""
-            is_of_context = symbols.is_subclass(cls, names.CONTEXT) and node.attr.value == CONTEXT_SESSION
-            if is_of_context or self._is_context(node, info.scope) or annotations.has_async(cls, node.attr.value):
-                return True
+            if self._is_own(node, info):
+                cls = symbols.type_of(node.value, info.scope) or "" if isinstance(node, libcst.Attribute) else ""
+                name = node.attr.value if isinstance(node, libcst.Attribute) else ""
+                is_of_context = symbols.is_subclass(cls, names.CONTEXT) and name == CONTEXT_SESSION
+                if is_of_context or self._is_context(node, info.scope) or annotations.has_async(cls, name):
+                    return True
         return False
+
+    def _is_own(self, node: libcst.BaseExpression, function: FunctionInfo) -> bool:
+        """Tell whether an expression starts from the object of a method, or from what ``partial`` gives a handler."""
+        while isinstance(node, libcst.Attribute):
+            node = node.value
+        own = {function.scope.self_name, *self._bound.get(function.name, ())}
+        return isinstance(node, libcst.Name) and node.value in own
 
     def _place_in_handler(self, site: CallSite, target: str, holder: str) -> None:
         fix = self._use_given(self._handler_of(holder) or holder, findings.USE_GIVEN, holder=holder)
@@ -1673,23 +1679,28 @@ class _Outcome:
 
     def _use_given(self, handler: str, fix: str, *, holder: str) -> str:
         """Return what the code of ``holder``, run by an event handler, has to do instead of using an async object."""
-        given = self._given_to_handler(handler) or ["session"]
+        given = [name for name in self._parameters_of(handler) if name not in self._bound.get(handler, ())]
+        given = given or ["session"]
         # Those of ``after_insert`` are ``mapper, connection, target``.
         name = next((name for name in given if name.lstrip("_").startswith(NAMES_OF_GIVEN)), given[0])
         return fix.format("the handler" if handler == holder else f"the handler `{handler}`", name)
 
-    def _given_to_handler(self, handler: str) -> list[str]:
-        """Return the parameters that SQLAlchemy fills: not those that ``partial`` does where the handler is given."""
-        symbols, info = self.facts.symbols, self.facts.symbols.functions[handler]
-        own = [one.name for one in info.parameters if one.name != info.scope.self_name]
-        bound: set[str] = set()
+    def _parameters_of(self, function: str) -> list[str]:
+        info = self.facts.symbols.functions[function]
+        return [one.name for one in info.parameters if one.name != info.scope.self_name]
+
+    @cached_property
+    def _bound(self) -> dict[str, set[str]]:
+        """The parameters of each event handler that ``partial`` fills where it is given, and not SQLAlchemy."""
+        symbols, found = self.facts.symbols, dict[str, set[str]]()
         for one in self.facts.graph.references:
-            call = one.call if one.function == handler else None
+            call = one.call if one.function in self._event_handlers else None
             scope = symbols.scope_named(one.holder, one.module)
             if call is not None and symbols.resolve(call.func, scope) == names.PARTIAL:
-                named = {arg.keyword.value for arg in call.args if arg.keyword is not None}
-                bound |= {*named, *own[: len(call.args) - len(named) - 1]}
-        return [name for name in own if name not in bound]
+                named = [arg.keyword.value for arg in call.args if arg.keyword is not None]
+                by_place = self._parameters_of(one.function)[: len(call.args) - len(named) - 1]
+                found.setdefault(one.function, set()).update(named, by_place)
+        return found
 
     def place_wrappers(self) -> None:
         """Record what the decorators of converted functions do around the coroutine without awaiting it."""
@@ -2499,13 +2510,6 @@ def _name_of(decorator: Site[libcst.BaseExpression], symbols: SymbolIndex) -> st
     """Return the name of a decorator, without the arguments of a call, or its source when it has none."""
     node = decorator.node.func if isinstance(decorator.node, libcst.Call) else decorator.node
     return symbols.resolve(node, decorator.scope) or code_of(node)
-
-
-def _is_of_self(node: libcst.BaseExpression, method: FunctionInfo) -> bool:
-    """Tell whether an expression is the object of a method, or an attribute that starts from it."""
-    while isinstance(node, libcst.Attribute):
-        node = node.value
-    return isinstance(node, libcst.Name) and node.value == method.scope.self_name
 
 
 def _at(facts: Facts, site: Site[libcst.CSTNode]) -> CallSite:

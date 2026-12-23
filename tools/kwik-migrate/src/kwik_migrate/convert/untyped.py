@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.inference import argument, is_none
+from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, method_of, resolve_call
 from kwik_migrate.convert.sync_objects import SyncNeed, listened, may_be_inside, sync_need, value_behind
 from kwik_migrate.convert.uses import CallSite, call_in_thread, handed_to, is_mixed
@@ -60,21 +60,6 @@ class UntypedUse:
     is_mixed: bool
     need: SyncNeed | None = None
     listened: libcst.BaseExpression | None = None
-
-
-@dataclass(frozen=True)
-class Run:
-    """
-    What runs a function: an event ``handler``, or other code.
-
-    With ``is_told``, a call on the way has the finding for the session that the function is given.
-    """
-
-    handler: str | None = None
-    is_told: bool = False
-
-
-ELSEWHERE = Run()
 
 
 def awaitable_name(method: str, kind: str | None, symbols: SymbolIndex, *, is_entered: bool) -> str | None:
@@ -127,15 +112,6 @@ def _declared(function: FunctionInfo, position: int, symbols: SymbolIndex) -> Va
     is_self = position == 0 and function.scope.self_name is not None and function.scope.receiver == "instance"
     cls = function.class_name if is_self else parameter.type
     return symbols.origins.object_of(cls) if cls is not None and symbols.origins.may_have_session(cls) else PLAIN
-
-
-def _left_out(call: libcst.Call, function: RawFunction) -> set[str]:
-    """Return the parameters of a function to which a call certainly leaves their default, None."""
-    if any(arg.star for arg in call.args):
-        return set()
-    named = {arg.keyword.value for arg in call.args if arg.keyword is not None}
-    others = function.parameters[len(call.args) - len(named) + (function.scope.self_name is not None) :]
-    return {param.name.value for _, param in others if param.default is not None and is_none(param.default)} - named
 
 
 class UntypedReader:
@@ -204,11 +180,7 @@ class UntypedReader:
         self.found_for: dict[str, str] = {}
         """The methods that a handler calls of an object whose class only its value says, each with the handler."""
         self.async_uses: set[libcst.CSTNode] = set()
-        """
-        The calls in what handlers run that are of an async object, by what the code is given or its annotations.
-
-        Not where a call in ``giving``, or one of a session around the handler, leads there: that one has the finding.
-        """
+        """The calls in what handlers run that are of an async object, by what the code is given or its annotations."""
         self.giving: set[libcst.CSTNode] = set()
         """The calls in the code of handlers that pass on an async session, or make an object with one."""
 
@@ -219,24 +191,24 @@ class UntypedReader:
         ``given`` has functions with async objects that no call in sight gives them.
         """
         found: dict[tuple[CallSite, str, bool], UntypedUse] = {}
-        read: dict[tuple[RawFunction, bool, bool], set[Given]] = {}
-        pending = [(function, values, ELSEWHERE) for function, values in given]
-        pending += [reached for scope in starts for reached in self._reached_from(scope, (), ELSEWHERE)]
+        read: dict[tuple[RawFunction, bool], set[Given]] = {}
+        pending: list[tuple[RawFunction, Given, str | None]] = [(function, values, None) for function, values in given]
+        pending += [reached for scope in starts for reached in self._reached_from(scope, (), None)]
         while pending:
-            function, given_here, run = pending.pop()
+            function, given_here, handler = pending.pop()
             values = self._with_event(function.scope, given_here)
-            readings = read.setdefault((function, run.handler is None, run.is_told), set())
+            readings = read.setdefault((function, handler is None), set())
             if values in readings or len(readings) == MAX_READINGS:
                 continue
             readings.add(values)
-            if run.handler is None:
+            if handler is None:
                 self.elsewhere.add(function.name)
             else:
-                self.in_handlers.setdefault(function.name, run.handler)
-                self.async_uses.update(() if run.is_told else self._async_calls(function.scope, values))
+                self.in_handlers.setdefault(function.name, handler)
+                self.async_uses.update(self._async_calls(function.scope, values))
             for use in self._uses_in(function.scope, values):
                 found.setdefault((use.site, use.target, not use.is_mixed), use)
-            pending += self._reached_from(function.scope, values, run)
+            pending += self._reached_from(function.scope, values, handler)
         return [found[key] for key in sorted(found)]
 
     @cached_property
@@ -248,23 +220,23 @@ class UntypedReader:
                 found.setdefault(function.enclosing, []).append(function)
         return found
 
-    def _reached_from(self, scope: Scope, given: Given, run: Run) -> Iterator[tuple[RawFunction, Given, Run]]:
+    def _reached_from(
+        self, scope: Scope, given: Given, handler: str | None
+    ) -> Iterator[tuple[RawFunction, Given, str | None]]:
         """
         Yield the functions that code gives async objects to, and the event handlers that see its variables.
 
-        Each comes with what runs it, which for what the code calls is what runs the code.
+        Each comes with the event handler that runs it, which is ``handler`` for what the code calls.
         """
-        for site, function, values in self._passed(scope, given, handler=run.handler):
-            if run.handler is not None and self._gives_session(site, given):
+        for site, function, values in self._passed(scope, given, handler=handler):
+            if handler is not None and self._gives_session(site, given):
                 self.giving.add(site.node)
-            is_told = run.is_told or site.node in self.giving or site.node in self._uses.taken
-            is_handler = function.name in self._handlers
-            yield function, values, Run(function.name) if is_handler else Run(run.handler, is_told)
+            yield function, values, function.name if function.name in self._handlers else handler
         for inner in self._handlers_in.get(scope, ()):
             seen = [libcst.Name(name) for name in scope.bindings if name not in inner.scope.bindings]
             seen = [name for name in seen if not may_be_inside(name, scope, self._symbols)]
             values = ((name.value, self._value(name, scope, given)) for name in seen)
-            yield inner, tuple((name, value) for name, value in values if value != PLAIN), Run(inner.name)
+            yield inner, tuple((name, value) for name, value in values if value != PLAIN), inner.name
 
     def _with_event(self, scope: Scope, given: Given) -> Given:
         """Return what a function is given: an event handler gets what is sync, but for what ``partial`` gives it."""
@@ -313,7 +285,8 @@ class UntypedReader:
         Yield the functions that the code of a function gives async objects to, where, and what they are given.
 
         With ``only``, no other calls are read. In what an event ``handler`` runs, the value of an object says which
-        method is called when nothing else does.
+        method is called when nothing else does, and what is sync is given too: a function may choose between that and
+        the async one of its object.
         """
         for read, name in self._reads.get(scope, ()):
             holder = self._bare(self._symbols.origins.value_for(read.node.value, scope, given), scope)
@@ -332,9 +305,12 @@ class UntypedReader:
                 values = self._symbols.origins.passed(function, passing, scope, given)
                 bare = ((name, self._bare(value, scope)) for name, value in values)
                 kept = tuple((name, value) for name, value in bare if value != PLAIN)
+                known = {name for name, _ in kept}
+                settled = [(name, replace(value, conditions=frozenset())) for name, value in values if value.is_sync]
+                others = () if handler is None else [(name, value) for name, value in settled if name not in known]
                 # A function in this one sees its variables, whatever it is given.
                 if kept or function.enclosing is scope:
-                    yield site, function, kept
+                    yield site, function, (*kept, *others)
 
     def _handler_of(self, call: libcst.Call, scope: Scope, given: Given) -> Iterator[tuple[RawFunction, Given]]:
         """Yield the method ``x.write`` in ``event.listen(target, "...", x.write)``, with ``x`` as its object."""
@@ -342,7 +318,8 @@ class UntypedReader:
         handler = argument(call, 2, "fn") if is_listener else None
         if isinstance(handler, libcst.Attribute):
             holder = self._bare(self._symbols.origins.value_for(handler.value, scope, given), scope)
-            for function in self._symbols.definitions_behind(handler, scope) if holder != PLAIN else ():
+            own = self._symbols.definitions_of(self._symbols.find_method(holder.cls or "", handler.attr.value) or "")
+            for function in (own or self._symbols.definitions_behind(handler, scope)) if holder != PLAIN else ():
                 if function.scope.self_name is not None:
                     yield function, ((function.scope.self_name, holder),)
 
@@ -367,7 +344,7 @@ class UntypedReader:
         """
         Return a value without the factories it comes from, and as a plain one when nothing in it is async.
 
-        One that may be a sync object keeps saying so.
+        One that may be a sync object keeps saying so. Of an object that is given nothing async, its class may say it.
         """
         if value.state == State.ASYNC or is_mixed(value):
             made = frozenset(
@@ -380,12 +357,12 @@ class UntypedReader:
             is_async = bool(sites) or handed_to(value, scope.name).isdisjoint(self._pinned)
             found = replace(value, conditions=frozenset(), cls=None, given=None, item=None)
             return found if is_async and sites <= self._rewritten else PLAIN
-        if value.given is None and value.cls is not None and self._symbols.origins.may_have_session(value.cls):
-            return self._symbols.origins.object_of(value.cls)
-        inner = tuple((name, self._bare(item, scope)) for name, item in value.given or ())
+        given = [(name, item, self._bare(item, scope)) for name, item in value.given or ()]
+        inner = tuple((name, item if item == LITERAL_NONE else bare) for name, item, bare in given)
         item = None if value.item is None else self._bare(value.item, scope)
-        if all(one == PLAIN for _, one in inner) and item in {None, PLAIN}:
-            return PLAIN
+        if all(bare == PLAIN for *_, bare in given) and item in {None, PLAIN}:
+            origins, cls = self._symbols.origins, None if value.is_sync else value.cls
+            return PLAIN if cls is None or not origins.may_have_session(cls) else origins.object_of(cls)
         return replace(value, conditions=frozenset(), given=inner or None, item=item)
 
     def _uses_in(self, scope: Scope, given: Given) -> Iterator[UntypedUse]:  # noqa: C901, PLR0912
@@ -514,10 +491,8 @@ class UntypedReader:
             yield ()
         for scope, call in calls:
             caller = self._symbols.raw_functions.get(scope)
-            left_out = _left_out(call, function)
             for given in [()] if caller is None else known[caller]:
-                passed = self._symbols.origins.passed(function, call, scope, given)
-                values = ((name, LITERAL_NONE if name in left_out else value) for name, value in passed)
+                values = self._symbols.origins.passed(function, call, scope, given)
                 yield tuple(
                     (name, self._received(function, name, self._given_there(value, scope, starts)))
                     for name, value in values
@@ -563,6 +538,8 @@ class SyncReader(UntypedReader):
         """Follow the calls of ``graph``."""
         super().__init__(symbols, graph, uses, frozenset(), frozenset())
         self._sync_calls = uses.sync_calls
+        self.reached: set[str] = set()
+        """The functions that calls give a sync object, also through others."""
         self._made: dict[Scope, list[tuple[CallSite, libcst.Call]]] = {}
         for site, factory in uses.factories.items():
             if isinstance(factory.code.node, libcst.Call):
@@ -577,6 +554,7 @@ class SyncReader(UntypedReader):
                 if (first, function, given) in seen or len(seen) == MAX_READINGS:
                     continue
                 seen.add((first, function, given))
+                self.reached.add(function.name)
                 for site, call in self._made.get(function.scope, ()):
                     values = [self._symbols.origins.value_for(arg.value, function.scope, given) for arg in call.args]
                     if any(value.state == State.SYNC for value in values):

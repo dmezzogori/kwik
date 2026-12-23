@@ -846,6 +846,83 @@ def test_an_engine_that_a_function_keeps(tmp_path: Path, source: str, kept: str)
     assert "call `kwik.database.create_async_engine`" in entry.fix
 
 
+STARTS = "async def start(app, state, registry):\n    {}\n"
+"""The code of a lifespan, which makes what the routes use."""
+
+
+@pytest.mark.parametrize(
+    ("made", "read"),
+    [
+        ("app.state.engine = create_engine(2)", "ctx.request.app.state.engine"),
+        ("app.state.engines['a'] = create_engine(2)", "ctx.request.app.state.engines['a']"),
+        ("app.state.engines.update(a=create_engine(2))", "ctx.request.app.state.engines['a']"),
+        ("new = create_engine(2)\n    app.state.engine = new", "ctx.request.app.state.engine"),
+        ("state.engine = create_engine(2)", "ctx.request.state.engine"),
+        ("Registry.made['a'] = create_engine(2)", "Registry.made['a']"),
+        ("Registry().made['a'] = create_engine(2)", "Registry().made['a']"),
+    ],
+)
+def test_an_engine_that_is_kept_where_it_is_made(tmp_path: Path, made: str, read: str) -> None:
+    """Nothing says of such an object what it has, so there is an entry there too."""
+    source = f"class Registry:\n    made = {{}}\n{STARTS.format(made)}{ROUTE}return create_session({read}).scalar(1)\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}")
+    assert blocked(a) == [("create_engine(2)", "CV011")]
+
+
+def test_an_engine_that_another_module_gets(tmp_path: Path) -> None:
+    """The variable is one of a module, and code outside of it gives it its value."""
+    start = "from app import state\nasync def start(app):\n    state.engine = create_engine(2)\n"
+    route = f"from app import state\n{ROUTE}return create_session(state.engine).scalar(1)\n"
+    a = source_analysis(tmp_path, f"{IMPORTS}{route}", state="engine = None\n", start=start)
+    assert blocked(a) == [("create_engine(2)", "CV011")]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # it is followed there, and becomes async
+        (
+            f"class Db:\n    made = None\n{STARTS.format('Db.made = create_engine(2)')}"
+            f"{ROUTE}return create_session(Db.made).scalar(1)\n"
+        ),
+        f"MADE = None\nasync def start():\n    global MADE\n    MADE = create_engine(2)\n{IN_VARIABLE}",
+        # async code uses another one, or none
+        f"{STARTS.format('app.state.engine = create_engine(2)')}{ROUTE}return ctx.request.app.state.cache\n",
+        "def start(app):\n    app.state.engine = create_engine(2)\ndef script(app):\n    app.state.engine.dispose()\n",
+        f"{STARTS.format('app.state.engine = eng')}{ROUTE}return ctx.request.app.state.engine\n",
+        # only the object itself reads it, and nothing of it needs an async one
+        f"class Db:\n    def open(self):\n        self.made = create_engine(2)\n{ROUTE}return ctx.state\n",
+    ],
+)
+def test_an_engine_that_is_right_where_it_is_kept(tmp_path: Path, source: str) -> None:
+    """There is nothing to say of it."""
+    a = source_analysis(tmp_path, f"{IMPORTS}{source}{USED.replace('def route', 'def other')}")
+    assert blocked(a) == []
+
+
+def test_an_engine_that_a_constructor_gives_another_object(tmp_path: Path) -> None:
+    """It is no attribute of the object that is made."""
+    source = "class Own:\n    def __init__(self, app):\n        app.state.engine = create_engine(2)\nOwn(made())\n"
+    a = source_analysis(
+        tmp_path, f"{IMPORTS}{source}{ROUTE}return create_session(ctx.request.app.state.engine).scalar(1)\n"
+    )
+    assert blocked(a) == [("create_engine(2)", "CV011")]
+
+
+PUTS = "def put(self, engine):\n        self.made = engine\n"
+TAKES_OUT = "def of(self):\n        return create_session(self.made)\n"
+
+
+@pytest.mark.parametrize(("of_base", "own"), [(PUTS, TAKES_OUT), (TAKES_OUT, PUTS)])
+def test_an_engine_that_another_class_of_the_family_reads(tmp_path: Path, of_base: str, own: str) -> None:
+    """The attribute is the same one."""
+    source = (
+        f"class Base:\n    {of_base}class All(Base):\n    {own}all_ = All()\n"
+        f"all_.put(create_engine(2))\n{ROUTE}return all_.of().scalar(1)\n"
+    )
+    assert ("create_engine(2)", "CV011") in blocked(source_analysis(tmp_path, f"{IMPORTS}{source}"))
+
+
 def test_a_session_factory_that_a_function_keeps(tmp_path: Path) -> None:
     """The one entry is at the outer call."""
     source = f"TABLE = {{}}\n{PUT.format('TABLE[name] = value')}put('a', create_session_factory(create_engine(2)))\n"
@@ -868,7 +945,7 @@ def test_a_session_factory_that_a_function_keeps(tmp_path: Path) -> None:
         f"TABLE = {{}}\n{PUT.format('TABLE[name] = value')}{ROUTE}put('a', create_engine(2))\n",
         f"TABLE = {{}}\n{PUT.format('TABLE.update({name: value})')}{ROUTE}put('a', create_engine(2))\n",
         f"MADE = None\n{PUT.format('global MADE')}    MADE = value\n{ROUTE}put('a', create_engine(2))\n",
-        # it is a session, and not what makes one
+        # it is what a session factory makes, and not what makes one
         (
             f"TABLE = {{}}\n{PUT.format('TABLE[name] = value')}new = create_session_factory(create_engine(2))\n"
             f"put('a', new())\n{ROUTE}TABLE['a']\n"

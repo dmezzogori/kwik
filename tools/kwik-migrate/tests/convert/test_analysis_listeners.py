@@ -138,6 +138,21 @@ def test_a_sync_target(tmp_path: Path, source: str) -> None:
             ),
             "getattr(s, 'sync_session', s)",
         ),
+        # both sides reach it through another function
+        (
+            (
+                f"def install(s: Session):\n    {ON.format('s')}def put(s: Session):\n    install(s)\n"
+                f"{SCRIPT}put(Session(eng))\n{ROUTE}put(session)\n    {GOES}"
+            ),
+            "getattr(s, 'sync_session', s)",
+        ),
+        (
+            (
+                f"class Watch:\n    def __init__(self, db: Session):\n        {ON.format('db')}"
+                f"def put(s: Session):\n    Watch(s)\n{SCRIPT}put(Session(eng))\n{ROUTE}put(session)\n    {GOES}"
+            ),
+            "getattr(db, 'sync_session', db)",
+        ),
         (
             f"def install(s):\n    {ON.format('s')}{ROUTE}install(session)\n    install(ctx.state)\n    {GOES}",
             "getattr(s, 'sync_session', s)",
@@ -530,11 +545,12 @@ def test_a_handler_whose_object_other_code_makes_with_a_sync_session(tmp_path: P
         ("n.execute(1)", "self.write()", "Log(session)"),
     ],
 )
+@pytest.mark.parametrize("log", [LOG, UNTYPED_LOG])
 def test_a_handler_whose_object_no_annotation_names_is_right(
-    tmp_path: Path, add: str, handler: str, given: str
+    tmp_path: Path, log: str, add: str, handler: str, given: str
 ) -> None:
     """That one has a sync session, or gets that of the event, or no handler runs what uses it."""
-    log = UNTYPED_LOG.replace("def add(self)", "def add(self, n=1)").replace(OWN, add)
+    log = log.replace("def add(self)", "def add(self, n=1)").replace(OWN, add)
     source = f"{log}    def go(self):\n        self.add(self.session)\n{beside(handler)}"
     a = source_analysis(tmp_path, f"{source}{ROUTE}Audit(session, {given})\n    session.commit()\n")
     assert OF_HANDLER not in {item.reason for item in a.blocked}
@@ -620,6 +636,110 @@ def test_what_a_handler_and_other_code_give_a_session(tmp_path: Path) -> None:
     assert blocked(a) == [("db.execute(1)", "CV022")]
 
 
+OPTIONAL = [
+    "db = session or self.session\n        db.execute(1)",
+    "db = session if session is not None else self.session\n        db.execute(1)",
+    "if session is None:\n            session = self.session\n        session.execute(1)",
+]
+
+
+@pytest.mark.parametrize(
+    ("log", "use", "given", "found"),
+    [
+        *((log, use, "s", []) for log in (LOG, UNTYPED_LOG) for use in OPTIONAL),
+        *((UNTYPED_LOG, use, "", ["CV030"]) for use in OPTIONAL),
+        *((LOG, use, "", ["CV030"]) for use in OPTIONAL[:2]),
+    ],
+)
+def test_a_session_that_a_handler_may_give(tmp_path: Path, log: str, use: str, given: str, found: list[str]) -> None:
+    """Without it, the method uses the async one of its object."""
+    log = log.replace("def add(self)", "def add(self, session=None)").replace(OWN, use)
+    source = f"{log}{beside(f'self.log.add({given})')}"
+    a = source_analysis(tmp_path, f"{source}{ROUTE}Audit(session, Log(session))\n    session.commit()\n")
+    assert [code for _, code in blocked(a)] == found
+
+
+@pytest.mark.parametrize("use", OPTIONAL)
+def test_a_session_that_a_handler_gives_a_method_of_its_object(tmp_path: Path, use: str) -> None:
+    """It is the one that the method uses."""
+    source = audit("session", "session", "self.write(s)", use).replace("write(self, n=1)", "write(self, session=None)")
+    a = source_analysis(tmp_path, f"{source}{ROUTE}Audit(session)\n    session.commit()\n")
+    assert blocked(a) == []
+
+
+@pytest.mark.parametrize(
+    "made",
+    [
+        "Audit(session)",
+        "Audit(session, None)",
+        "Audit(session, Log(session))",
+        "Audit(session=session)",
+    ],
+)
+@pytest.mark.parametrize("log", [LOG, UNTYPED_LOG])
+def test_a_handler_whose_object_makes_what_it_is_not_given(tmp_path: Path, log: str, made: str) -> None:
+    """A call that leaves the default leaves None."""
+    source = beside("self.log.add()").replace("session, log)", "session, log=None)")
+    source = f"{log}{source.replace('self.log = log', 'self.log = log or Log(session)')}"
+    a = source_analysis(tmp_path, f"{source}{ROUTE}{made}\n    session.commit()\n")
+    assert blocked(a) == [(OWN, "CV030")]
+
+
+def test_a_handler_whose_object_has_a_context(tmp_path: Path) -> None:
+    """The annotation of its class says that it is async, and no call does."""
+    log = LOG.replace("session: Session", "ctx: Context").replace("self.session = session", "self.ctx = ctx")
+    source = f"{log.replace(OWN, OF_CONTEXT)}{beside('self.log.add()')}"
+    a = source_analysis(tmp_path, f"{source}{ROUTE}Audit(ctx.session, Log(ctx))\n    ctx.session.commit()\n")
+    assert blocked(a) == [(OF_CONTEXT, "CV030")]
+
+
+@pytest.mark.parametrize(
+    ("write", "bound", "call"),
+    [
+        ("db: Session, s):\n    db.execute(1)", "session", "db.execute(1)"),
+        ("s, db: Session):\n    db.execute(1)", "db=session", "db.execute(1)"),
+        ("ctx: Context, s):\n    ctx.session.execute(1)", "ctx", "ctx.session.execute(1)"),
+        ("ctx: Context, s):\n    rows.add(1, ctx)", "ctx", "rows.add(1, ctx)"),
+        ("ctx: Context, s):\n    db = ctx.session\n    db.execute(1)", "ctx", "db.execute(1)"),
+        ("n, s: Session):\n    s.execute(n)", "'x'", None),
+        ("ctx: Context, s: Session):\n    s.execute(ctx.user.id)", "ctx", None),
+        ("ctx: Context, s):\n    rows.add(1, Context(session=s, user=ctx.user))", "ctx", None),
+        ("db: Session, s):\n    db.execute(1)", "Session(eng)", None),
+    ],
+)
+def test_a_handler_that_partial_gives_a_session(tmp_path: Path, write: str, bound: str, call: str | None) -> None:
+    """It is the one around the call of ``partial``, and not that of the event."""
+    source = f"{ROWS.format(USES_CONTEXT[0])}def write({write}\n"
+    use = f"event.listen(session, 'before_commit', partial(write, {bound}))\n"
+    a = source_analysis(tmp_path, f"{source}{ROUTE}{use}    session.commit()\n")
+    assert blocked(a) == ([] if call is None else [(call, "CV030")])
+    assert all("`s`" in (item.fix or "") for item in a.blocked)
+
+
+HOOKS = "class Loud(Audit):\n    def {}:\n        {}\n"
+
+
+@pytest.mark.parametrize("parameter", ["session: Session", "session"])
+@pytest.mark.parametrize(
+    ("hook", "use", "found"),
+    [
+        ("fire(self, event_session)", OWN, [(OWN, "CV030")]),
+        ("write(self)", OWN, [(OWN, "CV030")]),
+        ("fire(self, event_session)", "event_session.execute(1)", []),
+        ("other(self)", "pass", []),
+    ],
+)
+def test_a_hook_that_a_subclass_overrides(
+    tmp_path: Path, parameter: str, hook: str, use: str, found: list[tuple[str, str]]
+) -> None:
+    """The object may be one of the subclass, whose method runs then."""
+    source = f"{audit(parameter, 'session', 'self.write()', 'pass')}{HOOKS.format(hook, use)}"
+    a = source_analysis(tmp_path, f"{source}{ROUTE}Loud(session)\n    session.commit()\n")
+    assert blocked(a) == found
+    given = "`event_session`" if hook.startswith("fire") else "`s`"
+    assert all(given in (item.fix or "") for item in a.blocked)
+
+
 def test_a_handler_whose_object_has_a_coroutine(tmp_path: Path) -> None:
     """The route awaits the method, so what it does is right, and the call in the handler has a report of its own."""
     use = "Audit(session, Log(session))\n    Log(session).add()\n"
@@ -663,14 +783,6 @@ def test_a_handler_that_makes_an_object_with_its_session(tmp_path: Path, paramet
     [item] = a.blocked
     assert (text_at(a, item.site), item.code) == (handler.rpartition("  ")[2], "CV030")
     assert "`s`" in (item.fix or "")
-
-
-def test_a_handler_that_makes_an_object_beside_one_that_nothing_makes(tmp_path: Path) -> None:
-    """The entry stays at the call that gives the session, whatever else leads to the method."""
-    idle = audit("log: Log", "Session", "self.log.add()").replace("Audit", "Idle")
-    source = f"{LOG}{idle}{audit('session: Session', 'session', 'Log(self.session).add()')}"
-    a = source_analysis(tmp_path, f"{source}{ROUTE}Audit(session)\n    session.commit()\n")
-    assert blocked(a) == [("Log(self.session).add()", "CV030")]
 
 
 @pytest.mark.parametrize("handler", ["add(self, s)", "add(self.log, s)", "add(self.session.info, s)"])

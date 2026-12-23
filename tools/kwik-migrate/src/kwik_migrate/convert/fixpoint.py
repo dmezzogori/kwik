@@ -858,10 +858,19 @@ class Facts:
 
         The key tells whether these calls are in the tests.
         """
-        reader, starts = SyncReader(self.symbols, self.graph, self.uses), {False: [], True: []}
+        starts: dict[bool, list[Scope]] = {False: [], True: []}
         for scope in (*self.symbols.function_of, *self.symbols.module_scopes.values()):
             starts[scope.module in self.test_modules].append(scope)
-        return {of_tests: reader.given_sync(scopes) for of_tests, scopes in starts.items()}
+        return {of_tests: self._sync_reader.given_sync(scopes) for of_tests, scopes in starts.items()}
+
+    @cached_property
+    def _sync_reader(self) -> SyncReader:
+        return SyncReader(self.symbols, self.graph, self.uses)
+
+    @property
+    def reached_with_sync(self) -> set[str]:
+        """The functions that calls give a sync object, or an object that has one, also through other functions."""
+        return self._sync_reader.reached
 
     def _given_by_closures(self, pinned: Mapping[str, str]) -> dict[str, str]:
         """
