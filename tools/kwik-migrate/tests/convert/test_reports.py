@@ -1451,6 +1451,22 @@ MEETINGS = [
             "@router.get('/')\n@awaiting\n@in_thread\ndef price_of(code):\n    return quoted(code)  # CV010\n"
         ),
     ),
+    # An object has a factory of each kind: what uses the async one has the entry, and what uses the sync one has none.
+    Meeting(
+        "CV021",
+        (
+            "import threading\nfrom sqlalchemy.orm import sessionmaker\n"
+            "class Stores:\n    def __init__(self, main, second):\n        self.main = main\n"
+            "        self.second = second\n    def of_main(self):\n        with self.main() as s:  # CV030\n"
+            "            s.query(Book)  # CV039\n    def of_second(self):\n        with self.second() as s:\n"
+            "            s.query(Book)\n    def given(self):\n        return self.main()\ndef calmly(fn):\n    fn()\n"
+            "Main = create_session_factory(create_engine('x'))\n"
+            "STORES = Stores(Main, sessionmaker(sqlalchemy.create_engine('y')))\n"
+            f"{ROUTE}Main().scalar(1)\n    threading.Thread(target=calmly, args=(STORES.of_main,)).start()\n"
+            "    threading.Thread(target=calmly, args=(STORES.of_second,)).start()\n"
+            "    threading.Thread(target=calmly, args=(STORES.given,)).start()\n"
+        ),
+    ),
 ]
 ALONE = (
     f"{REPO}{LOAD}{ROUTE}made(session.get(Book, 1).shelf)  # CV045\n"
