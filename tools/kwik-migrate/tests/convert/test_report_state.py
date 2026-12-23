@@ -2924,6 +2924,77 @@ def test_an_object_of_a_fixture_that_is_expired(tmp_path: Path, body: str) -> No
     check(tmp_path, LOAD, tests, models=MODELS, crud=CRUD, service=service)
 
 
+WORLD = """
+def make_book(session: Session) -> Book:
+    book = Book(title='a')
+    session.add(book)
+    session.flush()
+    return book
+class World:
+    def __init__(self, session: Session):
+        self.session = session
+        self.book = None
+    def fresh(self) -> Book:
+        book = make_book(self.session)
+        self.last = book
+        return book
+    def keep(self) -> Book:
+        self.kept = make_book(self.session)
+        return self.kept
+    def once(self) -> Book:
+        if self.book is None:
+            self.book = make_book(self.session)
+        return self.book
+def given(world: World) -> Book:
+    return world.fresh()
+@pytest.fixture
+def world(session):
+    return World(session)
+"""
+
+
+@pytest.mark.parametrize(
+    ("before", "read"),
+    [
+        ("one = world.fresh()\nkey = one.id", "world.last.title"),
+        ("one = world.fresh()\nkey = world.last.id", "one.title"),
+        ("one = world.keep()\nkey = one.id", "world.kept.title"),
+        ("one, key = world.once(), world.once().id", "one.title"),
+        ("one = given(world)\nkey = one.id", "world.last.title"),
+        # Two calls make two objects.
+        ("one, key = world.fresh(), world.fresh().id", "one.title  # CV037"),
+        ("one, key = world.once(), make_book(session).id", "world.book.title  # CV037"),
+        ("one, key = world.once(), world.keep().id", "one.title  # CV037"),
+    ],
+)
+def test_an_expired_object_that_an_attribute_keeps_too(tmp_path: Path, before: str, read: str) -> None:
+    """It is one object, also when a method of the tests gives it, which may have made it in another call."""
+    body = f"{before}\nsession.expire_all()\nsession.get(Book, key)\nassert {read}"
+    tests = f"{IN_TESTS}{WORLD}def test_one(session, world: World):\n{indent(body, '    ')}\n"
+    check(tmp_path, LOAD, tests, models=MODELS, crud=CRUD, service="")
+
+
+@pytest.mark.parametrize(
+    "around",
+    [
+        "return around(book_factory, n - 1)[0]",
+        "one, _ = around(book_factory, n - 1)\n        return one",
+    ],
+)
+def test_a_function_that_takes_an_item_of_what_it_gives_itself(tmp_path: Path, around: str) -> None:
+    """No place makes that object, and the entries of the rest of the project are as without it."""
+    body = (
+        "one, key = around(book_factory, 1), book.id\nsession.expire_all()\nsession.get(Book, key)\n"
+        "assert one.title\nsession.expire(book)\nassert book.title  # CV037"
+    )
+    tests = (
+        f"{IN_TESTS}def make_pair(book_factory):\n    return book_factory(), book_factory()\n"
+        f"def around(book_factory, n) -> Book:\n    if n:\n        {around}\n    return make_pair(book_factory)[1]\n"
+        f"def test_one(session, book_factory, book):\n{indent(body, '    ')}\n"
+    )
+    check(tmp_path, LOAD, tests, models=MODELS, crud=CRUD, service="")
+
+
 PAIRS = """
 def pair(session: Session):
     shelf = Shelf(name='a')

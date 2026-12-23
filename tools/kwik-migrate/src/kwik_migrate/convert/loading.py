@@ -488,6 +488,7 @@ class CallReader(ABC):
                     self.state.become(one, here(other))
         if not known:
             return NOTHING
+        self._note_source(node)
         for key in given_back:
             self.own.setdefault(key, "")
         added = {here(one) for one in objects_in(back.values) if one.key in back.added and one.key in back.own}
@@ -495,6 +496,12 @@ class CallReader(ABC):
             self.state.values[name := f"{ITEMS}{at}"] = frozenset(added)
             self.state.tracks[name] = Track(is_added=True)
         return found
+
+    def _note_source(self, node: libcst.Call) -> None:
+        """Note the call that gives a test an object which one place makes: an attribute may have that object too."""
+        held = self._reader.held
+        if self._is_test and held is not None and held.made_at(node, self._scope) is not None:
+            self._sources[self._at(node), ""] = node
 
     def _new_among(
         self, node: libcst.Call, given: dict[libcst.CSTNode, Values], function: RawFunction
@@ -785,7 +792,7 @@ class CallReader(ABC):
 
         def is_other(key: frozenset[Key]) -> bool:
             is_known = any(isinstance(one, str) == isinstance(other, str) for one in key for other in own)
-            return is_known and key.isdisjoint(own)
+            return is_known and not any(_ends_alike(one, other) for one in key for other in own)
 
         return not all(map(is_other, keys))
 
@@ -1114,6 +1121,14 @@ def dotted(node: libcst.BaseExpression | None) -> str:
         case libcst.Attribute(value=holder, attr=libcst.Name(value=attribute)) if name := dotted(holder):
             return f"{name}.{attribute}"
     return ""
+
+
+def _ends_alike(one: Key, other: Key) -> bool:
+    """Tell whether two keys may be of one object: a place is without its call where an attribute has the object."""
+    if isinstance(one, str) or isinstance(other, str):
+        return one == other
+    size = min(len(one), len(other))
+    return one[-size:] == other[-size:]
 
 
 def _of_rows(rows: Rows, method: str) -> Values:

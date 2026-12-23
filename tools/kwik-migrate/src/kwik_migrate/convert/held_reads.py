@@ -335,8 +335,11 @@ class HeldReads:
         Return the place that makes the object which an expression in a test gives, None when it may be any object.
 
         ``path`` leads to the object in a tuple. A function makes one at each place that calls it, so that place comes
-        before the one in the function. Two objects with two places are not the same, whatever names they have.
+        before the one in the function. Two objects with two places are not the same, whatever names they have, unless
+        one place is the end of the other: an attribute has what a method made, and does not tell which call that was.
         """
+        if len(path) > MAX_NESTING:
+            return None  # a circle that takes an item in each round
         key = (value, scope, path)
         if key not in self._made:
             self._made[key] = None  # what leads to itself has no such place
@@ -394,7 +397,9 @@ class HeldReads:
                     found.add(self.made_at(given, scope, path))
                     continue
                 made = self.made_at(value, raw.scope, path)
-                found.add((here, *made) if made is not None and made[0][0] == raw.scope.name else made)
+                # What an attribute has may be there since another call.
+                is_new = made is not None and made[0][0] == raw.scope.name and not isinstance(value, libcst.Attribute)
+                found.add((here, *made) if is_new else made)
         return _only(found)
 
     def _bound(self, holder: libcst.Name | libcst.Attribute, scope: Scope) -> Sequence[Binding]:
