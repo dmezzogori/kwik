@@ -190,6 +190,11 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    and the test gives it an object that has them: `await session.refresh(shelf, ["books"])` before the call, or
    `session.expunge(shelf)`, after which the function loads it with a query.
 
+   Nor does a report name what a function reads of an object that another one has expired. The usual case is an import
+   that goes on after an error: `session.rollback()` in its `except` removes the values of every object that was loaded
+   before, those of `context.user` too, and the next `crud.create(..., context=context)` raises `MissingGreenlet` where
+   it reads `context.user.id`. Write `await session.refresh(context.user)` after the rollback.
+
 When the first conversion went wrong in many places, go back to the commit before it, correct the settings or the 1.x
 code, and convert again. The page *Migrating to kwik 2.0* of the kwik handbook lists what changes for each public name.
 

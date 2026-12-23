@@ -420,9 +420,11 @@ class _Rules:
         and there a request of kwik's client loads the columns again, and so does whatever gives an object of that
         class, or calls code that loads one: it may be the same, unless the call gets it by the ``id`` of another object
         or by another number. What a test gives to ``delete`` is no longer in the session, and an expiration leaves it
-        as it is. A relationship that
-        ``expire(x, ["shelf"])`` names has its entry there when the function neither reads it nor loads it again: who
-        reads it later cannot do it. Any object of the class that it gets with the relationship counts for that.
+        as it is. A ``rollback()`` of the session removes the values as ``expire_all()`` does, but not those of what the
+        function has added in that transaction, which leaves the session with them, nor of what the fixtures of kwik
+        give a test. After a commit it does nothing until something may have begun another transaction. A relationship
+        that ``expire(x, ["shelf"])`` names has its entry there when the function neither reads it nor loads it again:
+        who reads it later cannot do it. Any object of the class that it gets with the relationship counts for that.
 
         ``CV045`` is for a relationship that the object was not loaded with, and ``CV038`` for one where that is not
         proven: the class of the object, or its options, are not in sight, or it is loaded on another path. An object is
@@ -469,13 +471,13 @@ class _Rules:
         ``prepare lazy-loads`` lists; ``getattr`` and a collection that ``setattr`` assigns. What an insert leaves out
         where the mapper has ``eager_defaults: False``. A model outside the project or inside a function, and a
         relationship made by ``backref`` or ``declared_attr``. A flush by a query, a commit, another function or a
-        method of kwik, the expiration by ``rollback()``, and any with a sync session, after which what raises has to be
-        loaded again. An option of execution that a session, an engine or a factory is made with, or that comes from the
-        settings. What ``first, *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and ``+`` give, what is more
-        than four relationships away, and a variable that may hold very many different values. The defaults, decorators
-        and base classes of functions and classes inside the function, or what these read. What ``.query(...)`` gives
-        has a code of its own. What a helper of the tests makes with a factory of kwik, and what a function expires by
-        names that are not written out.
+        method of kwik, the ``rollback()`` of a savepoint or of another function, and any with a sync session, after
+        which what raises has to be loaded again. An option of execution that a session, an engine or a factory is made
+        with, or that comes from the settings. What ``first, *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and
+        ``+`` give, what is more than four relationships away, and a variable that may hold very many different values.
+        The defaults, decorators and base classes of functions and classes inside the function, or what these read. What
+        ``.query(...)`` gives has a code of its own. What a helper of the tests makes with a factory of kwik, and what a
+        function expires by names that are not written out.
         """
         held = HeldReads(self._analysis)
         reader = ObjectReader(self._sessions, held)

@@ -291,10 +291,16 @@ def entities(values: Values) -> list[Entity]:
     return sorted(found, key=rank)
 
 
-def keys_in(values: Values) -> set[Key]:
-    """Return what tells the objects in some values from others, also those in collections."""
+def keys_in(values: Values, stages: frozenset[str] | None = None) -> set[Key]:
+    """Return what tells the objects in some values from others, also those in collections: all, or in some stages."""
     found: set[Key] = set()
-    change(values, lambda one: found.add(one.key) or one)
+
+    def note(one: Entity) -> Entity:
+        if stages is None or one.stage in stages:
+            found.add(one.key)
+        return one
+
+    change(values, note)
     return found
 
 
@@ -442,16 +448,22 @@ class State:
 
     ``noted`` has what is reported already, and ``expired`` is what removed the values of all objects of the session,
     also of those that are read later.
+
+    ``saved`` has the objects made here that a transaction before this one has written, and ``fresh`` those of the last
+    one: it ``is_idle`` as long as no other one begins after it, and a rollback does nothing then.
     """
 
     values: dict[str, Values] = field(default_factory=dict)
     tracks: dict[str, Track] = field(default_factory=dict)
     noted: frozenset[Note] = frozenset()
     expired: Cause | None = None
+    saved: frozenset[Key] = frozenset()
+    fresh: frozenset[Key] = frozenset()
+    is_idle: bool = False
 
     def copy(self) -> State:
         """Return a state that changes on its own."""
-        return State(dict(self.values), dict(self.tracks), self.noted, self.expired)
+        return replace(self, values=dict(self.values), tracks=dict(self.tracks))
 
     def has(self, name: str) -> bool:
         """Tell whether a name is known to be bound at this point."""
@@ -460,6 +472,11 @@ class State:
     def objects(self, name: str) -> list[Entity]:
         """Return the objects that a name may hold."""
         return entities(self.values.get(name, NOTHING))
+
+    def begin(self) -> None:
+        """Note that a transaction may begin: a call may use the session."""
+        if self.is_idle or self.fresh:
+            self.saved, self.fresh, self.is_idle = self.saved | self.fresh, frozenset(), False
 
     def is_new(self, name: str) -> bool:
         """Tell whether a name holds an object that has no row yet, whatever the path."""
@@ -517,6 +534,9 @@ def join(states: Iterable[State | None]) -> State | None:
             joined.values[name] = united(known | {replace(one, held=NAMES, expired=unread[0]) for one in fresh})
         joined.noted &= state.noted
         joined.expired = joined.expired or state.expired
+        joined.saved |= state.saved
+        joined.fresh |= state.fresh
+        joined.is_idle &= state.is_idle
     return joined
 
 

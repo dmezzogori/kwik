@@ -3112,6 +3112,92 @@ def test_attribute_read_after_expire(tmp_path: Path, body: str) -> None:
     check_body(tmp_path, body)
 
 
+ADDED = "book = Book(title='x')\nsession.add(book)\n"
+FAILS = "try:\n    session.flush()\nexcept ValueError:\n    session.rollback()"
+IMPORTS = (
+    "for title in given:\n    try:\n        session.add(Book(title=title, shelf_id=shelf.id)){}\n"
+    "        session.commit()\n    except ValueError:\n        session.rollback()"
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"{BOOK}session.rollback()\nmade(book.id, book.shelf, book.text(), book.LIMIT)  # CV037 CV037",
+        f"{FOUND}session.rollback()\nreturn [b.title for b in found]  # CV037",
+        f"{BOOK}session.rollback()\nreturn {WHOLE}  # CV037",
+        "made(ctx.user.email)\nctx.session.rollback()\nreturn ctx.user.email  # CV037",
+        # The code goes on after an error.
+        f"{BOOK}{FAILS}\nreturn book.title  # CV037",
+        f"shelf = session.get(Shelf, 1)\n{IMPORTS.format('  # CV037')}",
+        (
+            "for book in session.scalars(select(Book)).all():\n    try:\n        made(book.title)  # CV037\n"
+            "        session.commit()\n    except ValueError:\n        session.rollback()"
+        ),
+        # What the function has added is written for good by then, in a transaction before this one.
+        f"shelf = Shelf(name='x')\nsession.add(shelf)\nsession.commit()\n{IMPORTS.format('  # CV037')}",
+        f"{ADDED}session.commit()\nsession.get(Shelf, 1)\nsession.rollback()\nreturn book.title  # CV037",
+        f"{ADDED}session.flush()\nsession.commit()\nmade(ctx)\nsession.rollback()\nreturn book.title  # CV037",
+        # Otherwise it leaves the session, with its values, and loads nothing.
+        f"{ADDED}session.flush()\nsession.rollback()\nreturn book.title, book.labels",
+        f"{ADDED}session.rollback()\nreturn book.title",
+        f"{ADDED}{FAILS}\nreturn book.title",
+        f"{ADDED}try:\n    session.commit()\nexcept ValueError:\n    session.rollback()\nreturn book.title",
+        f"{ADDED}found = [book]\nsession.flush()\nsession.rollback()\nreturn found[0].title",
+        "book = books.create(obj_in=1, context=ctx)\nctx.session.rollback()\nreturn book.title",
+        (
+            "for title in given:\n    book = Book(title=title)\n    session.add(book)\n    try:\n"
+            "        session.commit()\n    except ValueError:\n        session.rollback()\n        made(book.title)"
+        ),
+        # No transaction runs, or only a savepoint ends.
+        f"{BOOK}session.commit()\nsession.rollback()\nreturn book.title",
+        f"{BOOK}session.rollback()\nsession.refresh(book)\nsession.commit()\nsession.rollback()\nreturn book.title",
+        f"{ADDED}session.commit()\nsession.rollback()\nreturn book.title",
+        f"{BOOK}nested = session.begin_nested()\nnested.rollback()\nreturn book.title",
+        # Nothing reads it, or it is loaded again.
+        f"{BOOK}made(book.title)\nsession.rollback()",
+        f"{BOOK}{FAILS}\n    raise\nreturn book.title",
+        f"{BOOK}{FAILS}\n    return None\nreturn book.title",
+        f"{BOOK}session.rollback()\n{BOOK}return book.title",
+        f"{BOOK}session.rollback()\nsession.refresh(book)\nreturn book.title",
+        f"{BOOK}session.rollback()\nbook.title = 'x'\nreturn book.title",
+        "session.rollback()\nreturn session.get(Book, 1).title",
+        f"{BOOK}given.rollback()\nreturn book.title",
+    ],
+)
+def test_attribute_read_after_rollback(tmp_path: Path, body: str) -> None:
+    """It removes the values of all objects that were in the database before the transaction."""
+    out = f"{OUT}from app.models import Book, Shelf\n"
+    check_body(tmp_path, body, before=out)
+
+
+def test_message_on_an_attribute_read_after_rollback(tmp_path: Path) -> None:
+    """It is the one of an expiration, with the line of the rollback."""
+    [entry] = check_body(tmp_path, f"{BOOK}session.rollback()\nreturn book.title  # CV037")
+    assert entry.message == (
+        f"`book.title` is read after `session.rollback()` on line {entry.line - 1}, which may have removed its value: "
+        "an async session cannot load it on access"
+    )
+    assert entry.fix == (
+        'load it again before it is read, as with `await session.refresh(book, ["title"])`, or keep the value in a '
+        "variable from before"
+    )
+
+
+def test_a_rollback_in_a_test(tmp_path: Path) -> None:
+    """The objects of the fixtures were made in the transaction of the test, so they keep their values."""
+    tests = (
+        "from app.models import Book\n"
+        "def test_one(session, admin_user: User, regular_user, user_factory):\n    user = user_factory()\n"
+        "    session.rollback()\n    assert admin_user.id and regular_user.id and user.id\n"
+        "def test_two(session, user_factory):\n    user = user_factory()\n    session.commit()\n"
+        "    session.get(Book, 1)\n    session.rollback()\n    assert user.id  # CV037\n"
+        "def test_three(session):\n    book = session.get(Book, 1)\n    session.rollback()\n"
+        "    assert book.title  # CV037\n"
+    )
+    check(tmp_path, LOAD, KWIK_MODELS + tests, models=MODELS)
+
+
 # -- statements whose rows the server keeps ---------------------------------------------------------------------
 
 STREAMED = "select(Book).execution_options(yield_per=9)"

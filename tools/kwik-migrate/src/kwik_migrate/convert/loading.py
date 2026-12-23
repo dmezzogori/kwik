@@ -22,7 +22,9 @@ from kwik_migrate.convert.inference import _string, _strings, argument, is_none
 from kwik_migrate.convert.kept_rows import ENDS_TRANSACTION, READ_AT_ONCE, kept_by, options_given
 from kwik_migrate.convert.loaded import (
     ITEMS,
+    MADE_HERE,
     NAMES,
+    NEW,
     NOTHING,
     UNSEEN,
     Cause,
@@ -60,6 +62,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.loaded import Key, Step, Value, Values
     from kwik_migrate.convert.objects import ObjectReader
     from kwik_migrate.convert.scopes import Scope
+    from kwik_migrate.convert.session_calls import SessionCall
 
 SELECT = "select"
 WRITES = frozenset({"insert", "update", "delete"})
@@ -165,6 +168,8 @@ class CallReader(ABC):
         """What tells which object it was that the function got by its primary key."""
         self._deleted: set[str] = set()
         """The names that a test gives to a method ``delete``: an expiration leaves what is no longer in the session."""
+        self._created: frozenset[Key] = frozenset()
+        """What a CRUD class has created for the function, or a factory of kwik for a test: they flush it."""
         self._named: dict[str, libcst.BaseExpression] = {}
         """What the loop goes over whose items a variable has."""
         fixtures = self._symbols.manifest.fixtures.values()
@@ -204,15 +209,9 @@ class CallReader(ABC):
         func = node.func
         if self._is_test and isinstance(func, libcst.Attribute) and func.attr.value == "delete":
             self._deleted |= {name.value for arg in node.args for name in findall(arg.value, Name())}
-        session = self._sessions.read(node)
-        if session is not None:
-            self.value(func.value)  # type: ignore[attr-defined]
-            given = self._arguments(node, skip_lambdas=session.method == names.RUN_SYNC)
-            is_async = session.state == "async"
-            found = self._session_call(node, session.method, given, is_async=is_async)
-            if is_async:
-                return found | self._use_connection(node, session.method, given)
-            return change(found, lambda one: replace(one, on_access=True))
+        if (session := self._sessions.read(node)) is not None:
+            return self._on_session(node, session)
+        self.state.begin()
         if (connected := self._connection_call(node)) is not None:
             return connected
         if isinstance(func, libcst.Attribute):
@@ -231,6 +230,16 @@ class CallReader(ABC):
                 known = self._method(node, method, holder, given)
                 return self._passed_on(given) if known is None else known
         return self._function_call(node, func)
+
+    def _on_session(self, node: libcst.Call, call: SessionCall) -> Values:
+        """Return what the call of a method of a session gives."""
+        self.value(node.func.value)  # type: ignore[attr-defined]
+        given = self._arguments(node, skip_lambdas=call.method == names.RUN_SYNC)
+        is_async = call.state == "async"
+        found = self._session_call(node, call.method, given, is_async=is_async)
+        if is_async:
+            return found | self._use_connection(node, call.method, given)
+        return change(found, lambda one: replace(one, on_access=True))
 
     def _connection_call(self, node: libcst.Call) -> Values | None:
         """
@@ -304,6 +313,7 @@ class CallReader(ABC):
                 [one] = entities(self._objects(frozenset({Model(spec.value_type)}), loads, node, None))
                 # The CRUD classes that make it load the deferred columns as well.
                 deferred = {f"{path}{column}" for path in ("", "roles.") for _, column in names.KWIK_DEFERRED}
+                self._created |= {one.key}
                 return frozenset({replace(one, held=one.held | deferred)})
         return NOTHING
 
@@ -313,7 +323,9 @@ class CallReader(ABC):
         given = {arg.keyword.value: arg.value for arg in node.args if arg.keyword is not None}
         computed = frozenset(name for name, value in given.items() if self._models.is_sql(value, self._scope))
         loads = Loads(is_open=any(arg.star for arg in node.args))
-        return Entity(cls, self._at(node), loads, None, held=frozenset(given), stage="new", computed=computed)
+        one = Entity(cls, self._at(node), loads, None, held=frozenset(given), stage="new", computed=computed)
+        self.state.saved -= {one.key}  # another one than the last time that a loop came here
+        return one
 
     def _relate(self, nodes: Iterable[libcst.CSTNode]) -> None:
         """Note that new objects in ``nodes`` get related to another one, which may fill a relationship of theirs."""
@@ -424,16 +436,22 @@ class CallReader(ABC):
             case "expire" if is_async:
                 self._reload(node, given, is_refresh=False)
             case "expire_all" if is_async:
-                self._expire_all(node)
+                self._expire_all(node, lambda one: one.stage == "new")
         return NOTHING
 
     def _use_connection(self, node: libcst.Call, method: str, given: dict[libcst.CSTNode, Values]) -> Values:
-        """Read what a method of an async session does with its connection, and return that for ``connection``."""
-        session, values = dotted(node.func.value), self.state.values  # type: ignore[attr-defined]
+        """Read what a method of an async session does in its transaction; return the connection for ``connection``."""
+        session, state, values = dotted(node.func.value), self.state, self.state.values  # type: ignore[attr-defined]
         name = f"{session}.connection()"
         connection = values.get(name, NOTHING)
         if method in READ_AT_ONCE[ASYNC_SESSION]:
             self._check_rows(node, given, connection)
+        if method == "commit":
+            self._commit()
+        elif method == "rollback":
+            self._roll_back(node)
+        else:
+            state.begin()
         if method in ENDS_TRANSACTION:
             values.pop(name, None)
         if method != "connection":
@@ -459,8 +477,8 @@ class CallReader(ABC):
 
     def _objects(self, models: Values, loads: Loads, node: libcst.Call, place: str | None = "") -> Values:
         """Return an object of each of some models."""
-        at = self._at(node)
-        if not (isinstance(node.func, libcst.Attribute) and node.func.attr.value == CREATE):
+        at, is_created = self._at(node), isinstance(node.func, libcst.Attribute) and node.func.attr.value == CREATE
+        if not is_created:
             key = self._got_by[at, place, ()] = self._key_of(node) if self._is_test else frozenset()
             classes = {model.cls for model in models if isinstance(model, Model) and model.cls is not None}
             self._note_loaded(classes, key)
@@ -470,11 +488,15 @@ class CallReader(ABC):
             is_loaded = is_eager or loads.cover(cls, attribute, self._reader.is_related)
             if loading and is_loaded and self._may_be(name, node):
                 del self._expired[name, attribute]
-        return frozenset(
+        found = frozenset(
             Entity(model.cls, at, loads, None if model.is_alias else place)
             for model in models
             if isinstance(model, Model)
         )
+        if is_created:
+            self._created |= keys_in(found)
+            self.state.saved -= keys_in(found)
+        return found
 
     def _may_be(self, name: str, node: libcst.Call) -> bool:
         """Tell whether a call may load the object of a name: it uses it, gives its value to it, or is returned."""
@@ -516,19 +538,58 @@ class CallReader(ABC):
         known = {one.cls for one in self.state.objects(name)}
         return known or {self._symbols.type_of(libcst.parse_expression(name), self._scope)}
 
-    def _expire_all(self, node: libcst.Call) -> None:
+    def _expire_all(self, node: libcst.Call, is_left: Callable[[Entity], bool]) -> None:
+        """Remove the values of all objects of the session but those that are left as they are."""
         cause, state = self._cause(node), self.state
         self._loaded[cause] = set()
         left = {name for name in (*state.values, *state.tracks) if name.partition(".")[0] in self._deleted}
+        for name in state.tracks:
+            objects = state.objects(name)
+            if not (objects and all(map(is_left, objects))) and name not in left:
+                state.tracks[name] = Track(expired=cause)
         for name, values in state.values.items():
             if name not in left:
                 state.values[name] = change(
-                    values, lambda one: one if one.stage == "new" else replace(one, held=NAMES, expired=cause)
+                    values, lambda one: one if is_left(one) else replace(one, held=NAMES, expired=cause)
                 )
-        for name in state.tracks:
-            if not state.is_new(name) and name not in left:
-                state.tracks[name] = Track(expired=cause)
         state.noted, state.expired = frozenset(), cause
+
+    def _commit(self) -> None:
+        """Note what the function has made and is written now: the next transaction does not undo that."""
+        state = self.state
+        added = {name for name, track in state.tracks.items() if track.is_added}
+        written = {
+            key
+            for name, values in state.values.items()
+            for key in keys_in(values, MADE_HERE if name in added else MADE_HERE - NEW)
+        }
+        state.fresh, state.is_idle = self._created | written, True
+
+    def _roll_back(self, node: libcst.Call) -> None:
+        """
+        Remove the values of all objects that were in the database before the transaction.
+
+        What the transaction has added leaves the session, and is like a new one: it keeps its values, and loads
+        nothing. In a test that is also what its fixtures give.
+        """
+        state = self.state
+        if state.is_idle:
+            return
+
+        def is_left(one: Entity) -> bool:
+            is_own = one.stage in MADE_HERE or one.key in self._created or (self._is_test and one.stage == "given")
+            return is_own and one.key not in state.saved
+
+        for name, track in state.tracks.items():
+            state.tracks[name] = replace(track, is_added=False)
+        self._expire_all(node, is_left)
+        for name, values in state.values.items():
+            state.values[name] = change(
+                values, lambda one: replace(one, stage="new") if one.stage == "made" and is_left(one) else one
+            )
+        if self._is_test:
+            state.expired = None
+        state.fresh, state.is_idle = frozenset(), True
 
     def _key_of(self, node: libcst.Call) -> frozenset[Key]:
         """
