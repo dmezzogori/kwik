@@ -189,6 +189,13 @@ class _Fates:
         is_own = self._function_around(place, parents) is self._function_around(node, parents)
         return is_own and self.of(place, module, caller) == "returned"
 
+    def is_only_given_back(self, node: libcst.CSTNode, module: str, caller: str) -> bool:
+        """Tell whether that is all that ``caller`` does with what ``node`` gives, also where it reads it later."""
+        parents = self._parents_in(module)
+        places = self.places_of(node, module, caller)
+        reads = [one for one in places if getattr(parents[one], "target", None) is not one]
+        return bool(reads) and all(self.is_given_back(node, one, module, caller) for one in reads)
+
     def is_refused(self, site: Site[libcst.Call]) -> bool:
         """
         Tell whether a call has the wrong arguments for its function, in a ``with`` that asks for the ``TypeError``.
@@ -672,6 +679,10 @@ class Coroutines:
     def _calls_of(self, function: str) -> list[Place]:
         """Return the calls of a function, and of those that may run in its place."""
         return [call for name in self._families.of(function) for call in self._calls.get(name, ())]
+
+    def is_only_given_back(self, node: libcst.CSTNode, module: str, caller: str) -> bool:
+        """Tell whether ``caller`` gives back what an expression gives, also from a variable, and does nothing else."""
+        return self._fates.is_only_given_back(node, module, caller)
 
     def is_used(self, call: libcst.CSTNode, module: str, caller: str) -> bool:
         """Tell whether the coroutine of a call in ``caller`` is awaited or run, also by all that call that function."""

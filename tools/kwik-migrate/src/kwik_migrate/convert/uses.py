@@ -846,7 +846,7 @@ class _Finder:
     def _add_mixed(self, site: Site[libcst.Call], call: libcst.Call, target: str) -> None:
         """Add the objects of either kind, or that hold one, that a call passes to a function."""
         for node in given_to(call):
-            for value in _inside(self._symbols.origins.value(node, site.scope)):
+            for value in inside(self._symbols.origins.value(node, site.scope)):
                 if is_mixed(value):
                     source = node.value if is_any_item(node) else node  # type: ignore[attr-defined]
                     given = replace(site, node=source, anchor=source)
@@ -1180,11 +1180,11 @@ def is_mixed(value: Value) -> bool:
     return value.state == State.DOUBT and value.kind in CONVERTED_OWNERS
 
 
-def _inside(value: Value) -> Iterable[Value]:
+def inside(value: Value) -> Iterable[Value]:
     """Yield a value and those that its object was made from."""
     yield value
     for _, inner in value.given or ():
-        yield from _inside(inner)
+        yield from inside(inner)
 
 
 def given_to(call: libcst.Call) -> list[libcst.BaseExpression]:

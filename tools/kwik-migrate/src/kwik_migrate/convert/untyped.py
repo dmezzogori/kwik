@@ -142,6 +142,11 @@ def _declared(function: FunctionInfo, position: int, symbols: SymbolIndex) -> Va
     return symbols.origins.object_of(cls) if cls is not None and symbols.origins.may_have_session(cls) else PLAIN
 
 
+def _settled(value: Value, bare: Value) -> Value:
+    """Return ``bare`` for a value in an object, or a sync one for what nothing rewrites, whatever its annotation is."""
+    return SYNC.of_kind(value.kind) if bare == PLAIN and value.state in {State.ASYNC, State.SYNC} else bare
+
+
 class UntypedReader:
     """Follows the async objects that calls pass."""
 
@@ -461,23 +466,32 @@ class UntypedReader:
         One that may be a sync object keeps saying so. Of an object that is given nothing async, its class may say it.
         """
         if value.state == State.ASYNC or is_mixed(value):
-            made = frozenset(
-                need
-                for need in value.conditions
-                if isinstance(need, FactorySite) and need.factory == names.SESSIONMAKER
-            )
-            settled = self._uses.sites_of(replace(value, conditions=made)) - self._reported
-            sites = self._uses.sites_of(value) - settled
+            sites = self._factories_of(value)
             is_async = bool(sites) or handed_to(value, scope.name).isdisjoint(self._pinned)
             found = replace(value, conditions=frozenset(), cls=None, given=None, item=None)
             return found if is_async and sites <= self._rewritten else PLAIN
         given = [(name, item, self._bare(item, scope)) for name, item in value.given or ()]
-        inner = tuple((name, item if item == LITERAL_NONE else bare) for name, item, bare in given)
+        inner = tuple((name, item if item == LITERAL_NONE else _settled(item, bare)) for name, item, bare in given)
         item = None if value.item is None else self._bare(value.item, scope)
         if all(bare == PLAIN for *_, bare in given) and item in {None, PLAIN}:
-            origins, cls = self._symbols.origins, None if value.is_sync else value.cls
-            return PLAIN if cls is None or not origins.may_have_session(cls) else origins.object_of(cls)
+            origins = self._symbols.origins
+            if value.is_sync or not self._factories_of(value) <= self._rewritten:
+                # What it is made with says more than its class: a factory that nothing rewrites makes sync sessions.
+                parts = [part for _, part in origins.sessions_in(value) if part != value]
+                if all(self._bare(part, scope) == PLAIN for part in parts):
+                    return PLAIN
+            elif value.cls is None or not origins.may_have_session(value.cls):
+                return PLAIN
+            else:
+                return origins.object_of(value.cls)
         return replace(value, conditions=frozenset(), given=inner or None, item=item)
+
+    def _factories_of(self, value: Value) -> frozenset[CallSite]:
+        """Return the factories a value comes from, but for the calls of session factories, which change with these."""
+        made = frozenset(
+            need for need in value.conditions if isinstance(need, FactorySite) and need.factory == names.SESSIONMAKER
+        )
+        return self._uses.sites_of(value) - (self._uses.sites_of(replace(value, conditions=made)) - self._reported)
 
     def _read_named(self, scope: Scope, given: Given) -> None:
         """Note the coroutines of async objects that the code of a function names, for something else to call."""

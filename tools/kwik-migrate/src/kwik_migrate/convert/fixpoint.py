@@ -31,6 +31,7 @@ from kwik_migrate.convert.contexts import (
 from kwik_migrate.convert.coroutines import Conversions
 from kwik_migrate.convert.families import Families, find_forced, find_stores, given_to_kwik, store_sessions
 from kwik_migrate.convert.loops import KEPT_RUNNER
+from kwik_migrate.convert.object_factories import ObjectFactories
 from kwik_migrate.convert.references import References
 from kwik_migrate.convert.registries import Registries
 from kwik_migrate.convert.roots import (
@@ -982,9 +983,10 @@ class Facts:
 
         The code that starts a thread leads to what runs there: it may use a session of the async code, and cannot
         await. It does not when a function in sight calls it, and all that is in sight there is sync, or of an engine
-        that is made there too: what the thread gives that function, what this gives on for it, and the object of a
-        method. With nothing of the kind in sight, it does not lead to a function that gets something and says that it
-        takes a session; any other one may make its own, as when the thread calls it.
+        that is made there too: what the thread gives that function, what this gives on for it, and what a method has a
+        name of in its object. There, what kwik makes for threads alone counts as sync too. With nothing of the kind in
+        sight, it does not lead to a function that gets something and says that it takes a session; any other one may
+        make its own, as when the thread calls it.
         """
         node, thread = self.references.passing(reference)
         made, origins = self.threads.get(thread), self.symbols.origins
@@ -993,13 +995,21 @@ class Facts:
         scope = self.symbols.scope_named(reference.holder, reference.module, reference.span)
         calls = [*self.references.calls_in(made, node, scope)]
         given = [origins.value_for(one, at.scope, known) for at, call, known in calls for one in given_to(call)]
-        own = [reference.node.value] if isinstance(reference.node, libcst.Attribute) else []
-        around = [origins.value(one, scope) for one in (*given_to(made), *own)]
+        around = [origins.value(one, scope) for one in given_to(made)]
         found = [part for value in (*around, *given) for _, part in origins.sessions_in(value)]
         parameters = self.symbols.functions[reference.function].parameters
         takes = bool(given) and any(one.type in names.ASYNC_CLASSES for one in parameters)
+        if isinstance(reference.node, libcst.Attribute):
+            own = self._object_factories.used_by(reference.function, origins.value(reference.node.value, scope))
+            takes = takes or bool(own)
+            found += [part for part in own if not self._object_factories.stays_sync(part)]
         makers = {at.scope for at, *_ in calls}
         return bool(calls) and (takes or bool(found)) and all(_is_sync_in(makers, part) for part in found)
+
+    @cached_property
+    def _object_factories(self) -> ObjectFactories:
+        starts = [*self.roots.async_roots, *self.asynchronous]
+        return ObjectFactories(self.symbols, self.graph, self.uses, starts)
 
     def _idle_awaits(self, function: str) -> bool:
         """Tell whether a sync variant around a function uses a session or a coroutine, not counting the function."""
