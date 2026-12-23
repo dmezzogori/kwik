@@ -34,6 +34,7 @@ nav:
   - Testing:
       - Overview: testing.md
       - Fixtures: testing-fixtures.md
+  - Migrating to 2.0: migration-2.0.md
 copyright: Copyright &copy; 2025 Davide Mezzogori
 
 extra:
