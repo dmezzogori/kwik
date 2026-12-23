@@ -165,3 +165,47 @@ async def test_b():
     found = converted(tmp_path, test_a=source)
     [entry] = [entry for entry in found.entries if "hook" in entry.message]
     assert (entry.severity, "`sign` gives nothing" in entry.message) == ("edit", True)
+
+
+def test_the_members_that_only_a_sync_client_has(tmp_path: Path) -> None:
+    """They have an entry that says what to do in their place; those of another client are right as they are."""
+    lines = """
+        client.portal.call(later, None)
+        assert client.portal is not None
+        with client.portal.wrap_async_context_manager(opened()) as inside: print(inside)
+        client.app_state["name"] = "a"
+        print(client.async_backend)
+        print(client.backend)
+        client.wait_startup()
+        client.wait_shutdown()
+        client.lifespan()
+        client.websocket_connect("/")
+        portal = client.sibling().portal
+    """
+    lines = dedent(lines).strip().splitlines()
+    right = "    print(other.portal, other.app_state, client.app, unknown.portal)\n"
+    body = right + "".join(f"    {line}\n" for line in lines)
+    source = f"{HOOKS.lstrip()}def test_a(client: TestClient, other, unknown, opened):\n{body}"
+    found = converted(tmp_path, test_a=source)
+    at = entries_at(found, "test_a", source)
+    assert at.pop("def other(): return TestClient(FastAPI())") == "CV061"
+    assert at == dict.fromkeys(lines, "CV061")
+    fixes = [entry.fix or "" for entry in found.entries if "`httpx2.AsyncClient`" in entry.message]
+    assert ["in the place of `client.portal.call(function, ...)`" in fix for fix in fixes].count(True) == len(
+        [line for line in lines if ".portal" in line]
+    )
+
+
+@pytest.mark.parametrize("member", ["portal.call(later, None)", "wait_startup()", "app_state.clear()", "close()"])
+def test_a_member_of_a_client_that_is_kwiks_for_some(tmp_path: Path, member: str) -> None:
+    """Neither what replaces it nor the member itself is right there for both."""
+    source = f"""{HOOKS.lstrip()}def use(client):
+    client.{member}
+def test_a(client):
+    use(client)
+    use(TestClient(FastAPI()))
+"""
+    found = converted(tmp_path, test_a=source)
+    assert [entry.line for entry in found.entries if "for some callers" in entry.message] == [
+        source.splitlines().index(f"    client.{member}") + 1
+    ]

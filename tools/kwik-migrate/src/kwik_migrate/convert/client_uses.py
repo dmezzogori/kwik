@@ -90,9 +90,24 @@ SEPARATE = "give it kwik's `client` everywhere, or have a function for each kind
 ENTERED = "`client` is entered with `with` here, which kwik's client does not support"
 LEAVE_OUT = "leave the `with` out: the fixture starts and stops the application"
 WITHOUT = "in 2.0 `client` is an `httpx2.AsyncClient`, which has no `{}` that can be used like this"
+OF_LOOP = "leave it out: the client runs in the event loop of the test"
+OF_LIFESPAN = "leave it out: the fixture starts and stops the application"
 INSTEAD = {
+    "app_state": (
+        "put what the requests read there on `client.app.state`, which the application has as `request.app.state`, and "
+        "take it away at the end of the test"
+    ),
+    "async_backend": OF_LOOP,
+    "backend": OF_LOOP,
     "close": "leave it out: the fixture closes the client",
+    "lifespan": OF_LIFESPAN,
+    "portal": (
+        "`await` the coroutine itself, as `await function(...)` in the place of `client.portal.call(function, ...)`, "
+        "in an `async def` test or fixture: the client runs in the event loop of the test"
+    ),
     "stream": "enter it with `async with`, and read the response with `await response.aread()` or `aiter_lines()`",
+    "wait_shutdown": OF_LIFESPAN,
+    "wait_startup": OF_LIFESPAN,
     "websocket_connect": (
         "kwik's client opens no websockets to an application: make a `fastapi.testclient.TestClient(kwik_app.app)` by "
         "hand for this one, in a test without `client`"
@@ -234,8 +249,7 @@ class ClientUses:
                 holder = func.value if isinstance(func, libcst.Attribute) else cast("libcst.Call", func).args[0].value
                 yield from self._for_some(site, holder)
             elif isinstance(func, libcst.Attribute) and func.attr.value in names.CLIENT_WITHOUT:
-                if self._is_client(func.value, site.scope):
-                    yield self._without(func)
+                yield from self._without(site, func)
             elif call not in self._patches.settled and self._clients.method_named(call, site.scope):
                 yield Finding("CV011", call, BY_NAME, AWAIT_CALL)
 
@@ -252,17 +266,20 @@ class ClientUses:
             self._mixed.add(key)
             yield Finding("CV061", site.node, MIXED.format(key[1]), SEPARATE)
 
-    @staticmethod
-    def _without(node: libcst.Attribute) -> Finding:
+    def _without(self, site: Site[libcst.BaseExpression], node: libcst.Attribute) -> Iterator[Finding]:
+        """Yield the finding for a member that kwik's client lacks, also of what is one for some callers only."""
         name = node.attr.value
-        return Finding("CV061", node, WITHOUT.format(name), INSTEAD[name])
+        if self._is_client(node.value, site.scope):
+            yield Finding("CV061", node, WITHOUT.format(name), INSTEAD[name])
+        elif self._is_client_for_some_only(node.value, site.scope):
+            yield from self._for_some(site, node.value)
 
     def _read(self, code: Code) -> Iterator[Finding]:
         """Yield the methods of a client that are named and not called."""
         for site in code.reads:
             holder, method = site.node.value, site.node.attr.value
-            if method in names.CLIENT_WITHOUT and self._is_client(holder, site.scope):
-                yield self._without(site.node)
+            if method in names.CLIENT_WITHOUT:
+                yield from self._without(site, site.node)
             elif self._clients.method_named(site.node, site.scope):
                 place = site_of(site.node, site.module, self._symbols)
                 if site.node not in self._patches.settled and place not in self._analysis.reported:

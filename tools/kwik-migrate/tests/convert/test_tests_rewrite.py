@@ -7,6 +7,7 @@ from textwrap import dedent, indent
 
 import httpx2
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from kwik_migrate.convert import names
 from kwik_migrate.convert.clients import AS_A_USER
@@ -2905,7 +2906,9 @@ def test_the_tables_of_the_client() -> None:
     methods = {name for name in dir(TestClient) if not name.startswith("_") and callable(getattr(TestClient, name))}
     coroutines = {name for name in methods if inspect.iscoroutinefunction(getattr(httpx2.AsyncClient, name, None))}
     assert coroutines == names.CLIENT_COROUTINES
-    assert methods - coroutines >= names.CLIENT_WITHOUT
+    members = {name for name in dir(TestClient(FastAPI())) if not name.startswith("_")}
+    lacking = members - {*dir(httpx2.AsyncClient()), "app"}
+    assert lacking | {"stream", "backend"} == names.CLIENT_WITHOUT
     as_a_user = {
         name.removeprefix(f"{names.IDENTITY_CLIENT}.")
         for name, symbol in Manifest.load().symbols.items()

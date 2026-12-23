@@ -349,8 +349,13 @@ CLIENT_COROUTINES = frozenset(
     {"delete", "get", "head", "options", "patch", "post", "put", "query", "request", "send"},
 )
 """The methods of ``TestClient`` that are coroutines of kwik's client."""
-CLIENT_WITHOUT = frozenset({"close", "stream", "websocket_connect"})
-"""The methods of ``TestClient`` that kwik's client does not have, or that ``with`` cannot enter there."""
+CLIENT_WITHOUT = frozenset(
+    {
+        *("app_state", "async_backend", "backend", "lifespan", "portal", "wait_shutdown", "wait_startup"),
+        *("close", "stream", "websocket_connect"),
+    }
+)
+"""The members of ``TestClient`` that kwik's client does not have, or that ``with`` cannot enter there."""
 CLIENT_RESPONSES = frozenset({"httpx.Response", "requests.Response"})
 """What the responses of the client are annotated with in 1.x."""
 RESPONSE = "httpx2.Response"
