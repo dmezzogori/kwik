@@ -759,13 +759,13 @@ Six rules follow from this:
 1. Flush before a request. The application does not see what the test has not flushed. The client then fails the test
    and names the objects.
 2. After a request, the objects that the test holds have the current values of their columns. Their relationships and
-   deferred columns are unloaded; load one again before you read it.
+   deferred columns are unloaded, except for those that the model loads by itself; load one again before you read it.
 3. One request runs at a time, and only its own code uses the session of the test meanwhile.
-4. A relationship that an endpoint reads without loading it raises, also when the test has it loaded.
-5. A session that the application opens besides that of the request shares its transaction in a test. What it commits is
-   lost when the request is rolled back, and it must end before the request commits.
-6. `await session.rollback()` in a test also discards what the requests before it wrote, if the test had sent a
-   statement before them.
+4. `await session.rollback()` in a test also discards what the requests before it committed, unless the test committed
+   its own work before them.
+5. A relationship that an endpoint reads without loading it raises, also when the test has it loaded.
+6. A session that the application opens besides that of the request shares its transaction in a test. What it commits is
+   lost when the request is rolled back, and it must end before the session of the request commits.
 
 ```python
 async def test_add_books(client: KwikClient, session: KwikAsyncSession, shelf: Shelf, admin_user: User) -> None:

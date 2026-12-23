@@ -23,9 +23,8 @@ two detached objects. What a test changes on them is put back after it, also whe
 object that refers to it was added; only a user that nothing but `request.getfixturevalue` asks for is not put back. \
 An override may return any committed user. |
 | `session` | function | Rolled back after the test; an override makes it with `rolled_back_session(engine)`. The \
-application gets sessions of its own on the same connection, so `session.rollback()` after a request also undoes what \
-the application committed there, when `session` had sent a statement in its transaction before the request. A \
-statement of either fails when it waits more than five seconds for a lock. The test fails if it leaves asyncio tasks \
+application gets sessions of its own on the same connection, from which the six rules below follow. A statement of \
+either fails when it waits more than five seconds for a lock. The test fails if it leaves asyncio tasks \
 running, which are cancelled; an override does not check that. A fixture that stops such a task requests `session` \
 itself, so that it is torn down before the check. |
 | `kwik_app` | session | Any `Kwik`. Its lifespan starts once per worker, for the first test whose `client` or \
@@ -39,12 +38,9 @@ the row of a shared user, and waits for a row that the request changed until the
 the test's connection. |
 | `auth_store` | session | The store of the default `kwik_app`, which alone requests it; an application that overrides \
 `kwik_app` with a store of its own, or one it builds per request, ignores it. |
-| `client` | function | Binds the application's sessions to the test, fails the test for changes that are not flushed \
-before a request, reads the columns of the held objects again after it, and checks for what the test left running. A \
-request unloads the relationships and deferred columns of those objects: reading one raises, as `MissingGreenlet` for \
-example, until `await session.refresh(shelf, ["books"])` or a query with a loader option loads it again. It sends one \
-request at a time, besides those that the running request makes itself; `concurrent_client` is for tests of \
-concurrency. An override extends it by requesting `client`. |
+| `client` | function | Binds the application's sessions to the test, enforces the six rules below where it can, and \
+checks for what the test left running. `concurrent_client` is for tests of concurrency. An override extends it by \
+requesting `client`. |
 | `kwik_allowed_thread_prefixes` | session | `DEFAULT_ALLOWED_THREAD_PREFIXES` plus the prefixes of the application's \
 own threads; `client` and `concurrent_client` read it for each test. |
 | `sync_engine` | session | A sync engine on the worker's database, for code that stays sync. |
@@ -63,13 +59,20 @@ right to create databases. Nobody else may be connected to the worker's database
 nor the `engine` fixture made is added to the `engine_registry` fixture, and a task of the lifespan that holds a \
 connection makes it fail. An override extends it by requesting `concurrent_client`. |
 
-Three rules concern the time while a request of `client` runs:
+Six rules hold for a test that sends requests with `client`:
 
-- Only the code of the request uses `session` or a sibling of it then; any other use fails the test at once.
-- A relationship that an endpoint reads without its loader option raises as in production, also when the test has it
-  loaded.
-- A session that the application opens besides that of the request shares its transaction: what it commits is lost when
-  the request is rolled back, and it must end before the session of the request commits.
+1. What the test adds or changes is flushed before a request, or the test fails and names the objects.
+2. After a request the columns of the objects that `session` holds are current. Their relationships and deferred columns
+   are unloaded, except for those that the mapping loads by itself: reading one raises, as `MissingGreenlet` for
+   example, until `await session.refresh(shelf, ["books"])` or a query with a loader option loads it again.
+3. One request runs at a time, besides those that the running request makes itself, and only its code uses `session` or
+   a sibling of it meanwhile. Any other use fails the test at once.
+4. `await session.rollback()` also discards what the requests before it committed, unless the test committed its own
+   work before them.
+5. A relationship that an endpoint reads without its loader option raises as in production, also when the test has it
+   loaded.
+6. A session that the application opens besides that of the request shares its transaction: what it commits is lost when
+   the request is rolled back, and it must end before the session of the request commits.
 """
 
 from __future__ import annotations
