@@ -65,6 +65,7 @@ STARTED = (
 )
 CLOSED_BY_RUNNER = "it fails where an event loop runs already, and so does closing the runner"
 MORE_THAN_THE_CALL = "it fails where an event loop runs already, or blocks it, and more than the call has to change"
+RUN_FROM_THERE = "`{}` calls this function, or one that leads to it, in line {}, where an event loop runs already"
 NOT_IN_SIGHT = "it fails where an event loop runs already, and which argument is the coroutine is not certain"
 MANAGES = "it is a context manager that makes a sync session, which async code would have to be able to await"
 ENTRY_POINT = "`pyproject.toml` names it as a script or entry point, which calls it without awaiting it"
@@ -273,7 +274,11 @@ GIVE_ASYNC_ENGINE = (
 )
 SEPARATE = "make both async, or keep the code of the sync one apart"
 AWAIT_MAIN = "await the coroutine in the place of the call"
+AWAIT_AS_ROOT = (
+    "add `{}` to `async_roots`, which awaits the coroutine in the place of the call, and await what calls it from there"
+)
 AWAIT_WITHOUT_RUNNER = f"{AWAIT_MAIN}, and leave the runner out"
+AWAIT_BY_HAND = f"make `{{}}` an `async def` function, {AWAIT_MAIN}, and await what calls it from there"
 MANAGE_ASYNC = "make it an `@asynccontextmanager`, or use `kwik.database.async_session_scope`"
 AWAIT_IN_WRAPPER = "add an `async def` wrapper that awaits it, chosen with `inspect.iscoroutinefunction`"
 ITERATE_IN_WRAPPER = "make the wrapper an `async def` one that reads it with `async for`"

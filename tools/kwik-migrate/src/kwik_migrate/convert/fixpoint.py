@@ -1372,6 +1372,8 @@ def _convert(
     pending: list[tuple[str, set[str]]] = [(name, running) for name in facts.loop_starts]
     pending += [(name, converted) for name in (*facts.forced, *facts.with_tables)]
     pending += [(name, converted) for holder in facts.await_kwik for name in facts.awaiting(holder)]
+    # Code that is not followed calls these in the event loop, where they cannot start another one.
+    pending += [(name, inside) for name in facts.roots.async_roots if facts.config.names_async_root(name)]
     while pending:
         name, found = pending.pop()
         if name in found or (not may_convert(name) if found is converted else name in outside):

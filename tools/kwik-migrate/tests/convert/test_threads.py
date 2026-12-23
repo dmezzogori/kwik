@@ -371,6 +371,83 @@ def test_event_loops_of_code_that_stays_sync(tmp_path: Path) -> None:
     assert project.entries == []
 
 
+GO = "async def notify(n):\n    return n\ndef go():\n    return asyncio.run(notify(1))\n"
+KEEP = "KEPT = {}\ndef keep(fn):\n    KEPT[fn.__name__] = fn\n    return fn\n"
+BUS = (
+    "class Bus:\n    def __init__(self):\n        self.fns = {}\n    def on(self, name, fn):\n"
+    "        self.fns.setdefault(name, []).append(fn)\n    def emit(self, name):\n"
+    "        for fn in self.fns.get(name, []):\n            fn()\nbus = Bus()\nbus.on('a', go)\n"
+)
+ELSEWHERE = [
+    (f"{GO}KEPT = {{'a': go}}\n", "return KEPT[qs]()", "f"),
+    (f"{GO}KEPT = [go]\n", "return sum(fn() for fn in KEPT)", "f"),
+    (f"{GO}def call(fn, s: Session):\n    s.flush()\n    return fn()\n", "return call(go, session)", "call"),
+    (f"{GO}def deeper():\n    return go()\nKEPT = {{'a': deeper}}\n", "return KEPT[qs]()", "f"),
+    (f"{KEEP}{GO.replace('def go', '@keep{0}def go')}".replace("{0}", "\n"), "return KEPT[qs]()", "f"),
+    (f"{GO}{BUS}", "bus.emit('a')", "Bus.emit"),
+]
+
+
+@pytest.mark.parametrize(("before", "body", "caller"), ELSEWHERE)
+def test_an_event_loop_of_a_function_that_no_call_names(tmp_path: Path, before: str, body: str, caller: str) -> None:
+    """One runs already where it is called, and the settings convert it, after which only that call is left."""
+    source = {"src/app/m.py": f"{HEADER}{before}{SYNC}{body}\n"}
+    first = convert_files(tmp_path / "first", {"pyproject.toml": ""} | source)
+    [entry] = first.entries
+    assert entry.code == "CV022"
+    assert entry.message.startswith(f"`app.m.go` calls `asyncio.run`: `app.m.{caller}` calls this function, or one")
+    assert (entry.fix or "").startswith("add `app.m.go` to `async_roots`")
+    [again] = convert_files(tmp_path / "again", {"pyproject.toml": ""} | first.files).entries
+    assert again.message.partition(", in line")[0] == entry.message.partition(", in line")[0]
+    assert (again.code, again.fix) == (entry.code, entry.fix)
+    settings = {"pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.m.go"]\n'}
+    second = convert_files(tmp_path / "second", settings | source)
+    assert "async def go():\n    return await notify(1)\n" in second.files["src/app/m.py"]
+    [left] = second.entries
+    [again] = convert_files(tmp_path / "third", settings | second.files).entries
+    assert left.code == again.code == "CV022"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return await asyncio.to_thread(KEPT[qs])",
+        "return await asyncio.to_thread(lambda: KEPT[qs]())",
+        "def work():\n        return KEPT[qs]()\n    return await asyncio.to_thread(work)",
+        "return await loop.run_in_executor(None, KEPT[qs])",
+    ],
+)
+def test_an_event_loop_that_a_thread_starts(tmp_path: Path, body: str) -> None:
+    """It has the thread to itself, and so do a script and a route that stays ``def``."""
+    source = f"{HEADER}{GO}KEPT = {{'a': go}}\n@router.get('/a')\ndef plain():\n    return KEPT['a']()\n{F}{body}\n"
+    source += "if __name__ == '__main__':\n    KEPT['a']()\n"
+    assert convert_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": source}).entries == []
+
+
+@pytest.mark.parametrize(
+    ("before", "body"),
+    [
+        # the settings have no name for it
+        (GO.partition("def go")[0], "def go():\n        return asyncio.run(notify(1))\n    return call(go, session)"),
+        # and here they would not help
+        (GO.replace("asyncio.run(notify(1))", "anyio.run(made())"), "return call(go, session)"),
+    ],
+)
+def test_an_event_loop_that_the_settings_do_not_take_out(tmp_path: Path, before: str, body: str) -> None:
+    """The function has to be written by hand."""
+    before += "def call(fn, s: Session):\n    s.flush()\n    return fn()\n"
+    [entry] = convert_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": f"{HEADER}{before}{SYNC}{body}\n"}).entries
+    assert entry.code == "CV022"
+    assert "an `async def` function, await the coroutine in the place of the call, and await" in (entry.fix or "")
+
+
+def test_a_module_of_async_roots_with_an_event_loop(tmp_path: Path) -> None:
+    """Only a function that the setting names itself is called in the event loop for certain: this one is a script."""
+    source = f"{HEADER.partition('def used')[0]}{GO}if __name__ == '__main__':\n    go()\n"
+    result = convert_files(tmp_path, {"src/app/m.py": source})
+    assert (result.files["src/app/m.py"], result.entries) == (source, [])
+
+
 # -- methods that are named and not called ---------------------------------------------------------------------
 
 GET = "`kwik.crud.autocrud.AutoCRUD.get` becomes a coroutine, and in "

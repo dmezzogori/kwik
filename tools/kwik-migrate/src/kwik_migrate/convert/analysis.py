@@ -1002,6 +1002,7 @@ class _Outcome:
             self._place_given_sync(given.edge, given.site, _at_edge(given.edge))
         self._place_given_inside()
         self.place_sync_engines()
+        self.place_loops_elsewhere()
         self.place_wrappers()
         self.place_references(with_values=with_values)
         self.place_passed_on()
@@ -1279,6 +1280,38 @@ class _Outcome:
                 func = getattr(in_its_place(call, call, one.code.scope, self.facts.symbols), "func", None)
                 given += parts_of(around.body) if isinstance(func, libcst.Lambda) and func.body is around.body else ()
         return use.code.node in given
+
+    def place_loops_elsewhere(self) -> None:
+        """
+        Record the event loops of functions that async code finds in a table or an object, or in a parameter.
+
+        No edge leads to such a function, so nothing converts it. What a thread runs is not called there. A runner in a
+        variable has no entry, as when the function is called by its name.
+        """
+        facts, inside = self.facts, self.final.inside
+        settled = inside | facts.asynchronous | facts.kept.keys() | facts.in_task.keys() | facts.excluded
+        loops = [use for use in facts.uses.uses if use.kind == "loop" and use.holder not in settled]
+        loops = [use for use in loops if use.target != KEPT_RUNNER]
+        calls = {
+            site.node
+            for site in (facts.graph.code.calls if loops else ())
+            if site.caller in inside and not any(isinstance(node, libcst.Lambda) for node in site.within)
+        }
+        callers: dict[str, list[str]] = {}
+        for name, callees in facts.leads_directly_to.items() if calls else ():
+            for callee in callees:
+                callers.setdefault(callee, []).append(name)
+        for use in loops if calls else ():
+            leading = sorted(nearest({use.holder: ""}, callers).keys() & facts.symbols.functions.keys())
+            sites = [site for name in leading for site in self.unseen.calls_of_kept(name, calls)]
+            place, caller = min(((_at(facts, site), site.caller) for site in sites), default=(None, ""))
+            if place is not None:
+                reason = findings.RUN_FROM_THERE.format(caller, place.line)
+                fix = findings.AWAIT_AS_ROOT.format(use.holder)
+                # The settings have no name for a function in another one.
+                if LOCALS in use.holder or not self._shows_coroutine(cast("Site[libcst.Call]", use.code)):
+                    fix = findings.AWAIT_BY_HAND.format(use.holder)
+                self._record(Blocked(use.site, use.target, use.holder, "CV022", reason, fix=fix), ("loop", use.site))
 
     def _shows_coroutine(self, code: Site[libcst.Call]) -> bool:
         """Tell whether an ``await`` can take the place of a call that runs a coroutine in an event loop of its own."""

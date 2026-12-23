@@ -194,3 +194,7 @@ class Config:
     def matches_async_root(self, qualified_name: str) -> bool:
         """Return whether the function ``qualified_name`` is configured to run in the event loop."""
         return matches(self.async_roots, qualified_name)
+
+    def names_async_root(self, qualified_name: str) -> bool:
+        """Return whether the same is configured for the function by its name, and not only for what it is in."""
+        return qualified_name in {entry.replace(":", ".") for entry in self.async_roots}

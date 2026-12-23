@@ -285,6 +285,8 @@ class Conversions:
         self._shown |= {name for name in facts.asynchronous if facts.manifest.is_coroutine(name)}
         # What a test gives in the place of an async callable of kwik was a plain function in 1.x.
         self._shown |= facts.asynchronous & facts.fixtures.corrected
+        # What the settings name may have been a function that started an event loop, of which nothing is left.
+        self._shown |= {name for name in facts.asynchronous if facts.config.names_async_root(name)}
         self._shown |= {name for name in facts.asynchronous - self.with_corrected(()) if _names_async(name, facts)}
         self._shown |= {name for name in facts.asynchronous - self.with_corrected(()) if self._is_taken_for_plain(name)}
 
