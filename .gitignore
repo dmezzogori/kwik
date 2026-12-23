@@ -221,5 +221,8 @@ __marimo__/
 
 PRs.md
 
+# What a run of the benchmarks leaves
+bench/results/raw/
+
 .codanna/
 .fastembed_cache/
