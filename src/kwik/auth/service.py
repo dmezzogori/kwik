@@ -58,7 +58,9 @@ async def open_session(  # noqa: PLR0913
     Create and persist a session for ``user_id`` and return its access and refresh tokens.
 
     An impersonation session passes the impersonator and the impersonator's own session, so
-    revoking that session also revokes this one.
+    revoking that session also revokes this one. The impersonator has to hold the permission
+    ``impersonification``, whichever route opens the session: kwik refuses each request with a
+    token of the session otherwise.
 
     ``continues`` is a session of the user that this one goes on from, instead of a login: it
     takes over the ``created_at``, by which a store limits the age of a session, and expires no
@@ -91,26 +93,19 @@ async def _impersonation_ended(
     *,
     settings: BaseKwikSettings,
     store: AuthSessionStore,
-    context: MaybeUserCtx | None,
+    context: MaybeUserCtx,
     now: datetime,
 ) -> bool:
     """
     Return whether ``record`` is an impersonation session that may not go on.
 
-    It cannot outlive the impersonator's own session, nor the rights that allowed it, which take a ``context`` to check.
+    It cannot outlive the impersonator's own session, nor the rights that allowed it.
     """
     if record.parent_session_id is not None:
         parent = await store.get(record.parent_session_id)
         if parent is None or not parent.is_active(now=now):
             return True
     if record.impersonator_user_id is None:
-        return False
-    if context is None:
-        logger.warning(
-            "refresh_session got no context: whether user {} may still impersonate user {} is not checked",
-            record.impersonator_user_id,
-            record.user_id,
-        )
         return False
     return not await impersonation_may_go_on(
         impersonator_user_id=record.impersonator_user_id, user_id=record.user_id, settings=settings, context=context
@@ -122,8 +117,8 @@ async def refresh_session(
     refresh_token: str,
     settings: BaseKwikSettings,
     store: AuthSessionStore,
+    context: MaybeUserCtx,
     now: datetime | None = None,
-    context: MaybeUserCtx | None = None,
 ) -> Token:
     """
     Exchange a refresh token for a new access and refresh token pair.
@@ -133,9 +128,9 @@ async def refresh_session(
     token for the session is reuse and revokes the session and its impersonation children.
 
     ``context`` is the CRUD context (``NoUserContext`` in an endpoint) with which an impersonation
-    session is checked again: the impersonator still holds the permission to impersonate and, with
-    the privilege escalation guard on, no permission of the target is one that they lack. Without
-    it the session is refreshed unchecked, with a warning in the log. No other session uses it.
+    session is checked again: the impersonator still holds the permission to impersonate, and the
+    privilege escalation guard, when it is on, still lets them act on the user. For any other
+    session nothing is read with it.
 
     Raises:
         SessionRevokedError: After revoking the session, if the token was reused, or if it is an

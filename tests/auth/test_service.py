@@ -7,8 +7,10 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from kwik.auth import (
     AuthSession,
@@ -18,6 +20,7 @@ from kwik.auth import (
     require_active_session,
     revoke_session,
 )
+from kwik.crud import Context
 from kwik.exceptions import (
     AuthSessionsNotConfiguredError,
     InvalidBearerTokenError,
@@ -39,6 +42,8 @@ ADMIN_ID = 1
 ONE_SECOND = timedelta(seconds=1)
 ONE_HOUR = timedelta(hours=1)
 ROTATIONS = 3
+# Only the refresh of an impersonation reads anything with it, and the tests that do one replace that check.
+CONTEXT = Context(session=AsyncSession(), user=None)
 
 
 def _grace(settings: BaseKwikSettings) -> timedelta:
@@ -194,7 +199,9 @@ async def test_refresh_rotates_and_extends(
     """Refreshing installs a new refresh token id, remembers the old one and moves the expiry."""
     first = await open_session(user_id=USER_ID, settings=settings, store=store, now=now)
     later = now + ONE_HOUR
-    second = await refresh_session(refresh_token=first.refresh_token, settings=settings, store=store, now=later)
+    second = await refresh_session(
+        refresh_token=first.refresh_token, settings=settings, store=store, context=CONTEXT, now=later
+    )
     old = decode_token(token=first.refresh_token, settings=settings, token_type="refresh")
     new = decode_token(token=second.refresh_token, settings=settings, token_type="refresh")
     record = await _record(store, old.sid)
@@ -211,13 +218,13 @@ async def test_refresh_stores_whole_second_expiry(settings: BaseKwikSettings, st
     first = await open_session(
         user_id=USER_ID, settings=settings, store=store, now=datetime.now(UTC).replace(microsecond=1)
     )
-    await refresh_session(refresh_token=first.refresh_token, settings=settings, store=store)
+    await refresh_session(refresh_token=first.refresh_token, settings=settings, store=store, context=CONTEXT)
     record = await _record(store, _sid(first, settings))
     assert record.expires_at.microsecond == 0
 
 
 async def test_refresh_keeps_impersonation_claim(
-    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime
+    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A refreshed impersonation session still names the impersonator in the access token."""
     parent = await open_session(user_id=ADMIN_ID, settings=settings, store=store, now=now)
@@ -229,8 +236,9 @@ async def test_refresh_keeps_impersonation_claim(
         store=store,
         now=now,
     )
+    monkeypatch.setattr("kwik.auth.service.impersonation_may_go_on", AsyncMock(return_value=True))
     refreshed = await refresh_session(
-        refresh_token=child.refresh_token, settings=settings, store=store, now=now + ONE_SECOND
+        refresh_token=child.refresh_token, settings=settings, store=store, context=CONTEXT, now=now + ONE_SECOND
     )
     payload = decode_token(token=refreshed.access_token, settings=settings)
     assert (payload.sub, payload.kwik_impersonate) == (USER_ID, str(ADMIN_ID))
@@ -242,12 +250,13 @@ async def test_refresh_within_grace_returns_identical_successor(
     """The previous refresh token presented inside the grace window yields the same successor."""
     first = await open_session(user_id=USER_ID, settings=settings, store=store, now=now)
     second = await refresh_session(
-        refresh_token=first.refresh_token, settings=settings, store=store, now=now + ONE_SECOND
+        refresh_token=first.refresh_token, settings=settings, store=store, context=CONTEXT, now=now + ONE_SECOND
     )
     again = await refresh_session(
         refresh_token=first.refresh_token,
         settings=settings,
         store=store,
+        context=CONTEXT,
         now=now + ONE_SECOND + _grace(settings),
     )
     sid = _sid(second, settings)
@@ -262,16 +271,20 @@ async def test_refresh_previous_after_grace_revokes_session(
     """The previous refresh token presented after the grace window revokes the whole session."""
     first = await open_session(user_id=USER_ID, settings=settings, store=store, now=now)
     second = await refresh_session(
-        refresh_token=first.refresh_token, settings=settings, store=store, now=now + ONE_SECOND
+        refresh_token=first.refresh_token, settings=settings, store=store, context=CONTEXT, now=now + ONE_SECOND
     )
     sid = _sid(second, settings)
     late = now + ONE_SECOND + _grace(settings) + ONE_SECOND
     with pytest.raises(SessionRevokedError) as reused:
-        await refresh_session(refresh_token=first.refresh_token, settings=settings, store=store, now=late)
+        await refresh_session(
+            refresh_token=first.refresh_token, settings=settings, store=store, context=CONTEXT, now=late
+        )
     assert reused.value.detail == "Refresh token reused; session revoked"
     assert (await _record(store, sid)).revoked_at == late
     with _plain_refusal():  # the successor is dead too
-        await refresh_session(refresh_token=second.refresh_token, settings=settings, store=store, now=late + ONE_SECOND)
+        await refresh_session(
+            refresh_token=second.refresh_token, settings=settings, store=store, context=CONTEXT, now=late + ONE_SECOND
+        )
 
 
 async def test_refresh_unknown_generation_revokes_session(
@@ -281,13 +294,19 @@ async def test_refresh_unknown_generation_revokes_session(
     first = await open_session(user_id=USER_ID, settings=settings, store=store, now=now)
     current = first
     for _ in range(ROTATIONS):
-        current = await refresh_session(refresh_token=current.refresh_token, settings=settings, store=store, now=now)
+        current = await refresh_session(
+            refresh_token=current.refresh_token, settings=settings, store=store, context=CONTEXT, now=now
+        )
     with pytest.raises(SessionRevokedError) as reused:
-        await refresh_session(refresh_token=first.refresh_token, settings=settings, store=store, now=now)
+        await refresh_session(
+            refresh_token=first.refresh_token, settings=settings, store=store, context=CONTEXT, now=now
+        )
     assert reused.value.detail == "Refresh token reused; session revoked"
     assert (await _record(store, _sid(first, settings))).revoked_at == now
     with _plain_refusal():
-        await refresh_session(refresh_token=current.refresh_token, settings=settings, store=store, now=now)
+        await refresh_session(
+            refresh_token=current.refresh_token, settings=settings, store=store, context=CONTEXT, now=now
+        )
 
 
 async def test_refresh_revoked_session_refused(
@@ -300,7 +319,9 @@ async def test_refresh_revoked_session_refused(
     before = await _record(store, sid)
     assert before.revoked_at == now
     with _plain_refusal():
-        await refresh_session(refresh_token=first.refresh_token, settings=settings, store=store, now=now + ONE_SECOND)
+        await refresh_session(
+            refresh_token=first.refresh_token, settings=settings, store=store, context=CONTEXT, now=now + ONE_SECOND
+        )
     assert await _record(store, sid) == before
 
 
@@ -329,24 +350,36 @@ async def test_refresh_child_refused_when_parent_revoked_without_cascade(
     await store.update(replace(await _record(store, parent_sid), revoked_at=now))
     later = now + ONE_SECOND
     with pytest.raises(SessionRevokedError) as revoked:
-        await refresh_session(refresh_token=child.refresh_token, settings=settings, store=store, now=later)
+        await refresh_session(
+            refresh_token=child.refresh_token, settings=settings, store=store, context=CONTEXT, now=later
+        )
     assert revoked.value.detail == "Invalid or expired token"
     assert (await _record(store, _sid(child, settings))).revoked_at == later
 
 
-async def test_refresh_warns_about_an_impersonation_that_it_cannot_check(
-    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime, loguru_messages: list[str]
+async def test_refresh_of_an_impersonation_that_may_not_go_on_revokes_it(
+    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Without a context nobody asks the database about the impersonator, and the log says so; others need none."""
+    """What the check of the accounts refuses is revoked; the session of the impersonator goes on, without a check."""
+    asked: list[tuple[int, int]] = []
+
+    async def refuse(*, impersonator_user_id: int, user_id: int, settings: object, context: object) -> bool:  # noqa: ARG001
+        asked.append((impersonator_user_id, user_id))
+        return False
+
+    monkeypatch.setattr("kwik.auth.service.impersonation_may_go_on", refuse)
     own = await open_session(user_id=ADMIN_ID, settings=settings, store=store, now=now)
-    await refresh_session(refresh_token=own.refresh_token, settings=settings, store=store, now=now)
-    assert loguru_messages == []
-    _, child = await _impersonation(settings, store, now)
+    _, child = await _impersonation(settings, store, now, parent_sid=_sid(own, settings))
 
-    await refresh_session(refresh_token=child.refresh_token, settings=settings, store=store, now=now)
+    with pytest.raises(SessionRevokedError):
+        await refresh_session(
+            refresh_token=child.refresh_token, settings=settings, store=store, context=CONTEXT, now=now
+        )
+    await refresh_session(refresh_token=own.refresh_token, settings=settings, store=store, context=CONTEXT, now=now)
 
-    assert len(loguru_messages) == 1
-    assert f"user {ADMIN_ID} may still impersonate user {USER_ID} is not checked" in loguru_messages[0]
+    assert asked == [(ADMIN_ID, USER_ID)]
+    assert (await _record(store, _sid(child, settings))).revoked_at == now
+    assert (await _record(store, _sid(own, settings))).revoked_at is None
 
 
 async def test_refresh_child_refused_when_parent_expired(
@@ -356,7 +389,9 @@ async def test_refresh_child_refused_when_parent_expired(
     parent_sid, child = await _impersonation(settings, store, now)
     await store.update(replace(await _record(store, parent_sid), expires_at=now + ONE_HOUR))
     with pytest.raises(SessionRevokedError):
-        await refresh_session(refresh_token=child.refresh_token, settings=settings, store=store, now=now + 2 * ONE_HOUR)
+        await refresh_session(
+            refresh_token=child.refresh_token, settings=settings, store=store, context=CONTEXT, now=now + 2 * ONE_HOUR
+        )
     assert (await _record(store, _sid(child, settings))).revoked_at is not None
 
 
@@ -366,7 +401,9 @@ async def test_refresh_child_refused_when_parent_missing(
     """A child whose parent session is unknown to the store cannot be refreshed."""
     _, child = await _impersonation(settings, store, now, parent_sid="unknown-session")
     with pytest.raises(SessionRevokedError):
-        await refresh_session(refresh_token=child.refresh_token, settings=settings, store=store, now=now + ONE_SECOND)
+        await refresh_session(
+            refresh_token=child.refresh_token, settings=settings, store=store, context=CONTEXT, now=now + ONE_SECOND
+        )
     assert (await _record(store, _sid(child, settings))).revoked_at is not None
 
 
@@ -390,14 +427,16 @@ async def test_refresh_refused_when_store_expired_session(
     sid = _sid(first, settings)
     await store.update(replace(await _record(store, sid), expires_at=now - ONE_SECOND))
     with _plain_refusal():
-        await refresh_session(refresh_token=first.refresh_token, settings=settings, store=store, now=now)
+        await refresh_session(
+            refresh_token=first.refresh_token, settings=settings, store=store, context=CONTEXT, now=now
+        )
 
 
 async def test_refresh_unknown_session_refused(settings: BaseKwikSettings, store: InMemoryAuthSessionStore) -> None:
     """A valid refresh token whose session the store does not know is refused."""
     token = await open_session(user_id=USER_ID, settings=settings, store=InMemoryAuthSessionStore())
     with _plain_refusal():
-        await refresh_session(refresh_token=token.refresh_token, settings=settings, store=store)
+        await refresh_session(refresh_token=token.refresh_token, settings=settings, store=store, context=CONTEXT)
 
 
 async def test_lost_rotation_race_takes_grace_path(
@@ -410,12 +449,14 @@ async def test_lost_rotation_race_takes_grace_path(
     async def other_tab() -> None:
         """Refresh the same token through the inner store, winning the race."""
         winners.append(
-            await refresh_session(refresh_token=first.refresh_token, settings=settings, store=store, now=now)
+            await refresh_session(
+                refresh_token=first.refresh_token, settings=settings, store=store, context=CONTEXT, now=now
+            )
         )
 
     racing_store = RacingStore(store, other_tab)
     loser = await refresh_session(
-        refresh_token=first.refresh_token, settings=settings, store=racing_store, now=now + ONE_SECOND
+        refresh_token=first.refresh_token, settings=settings, store=racing_store, context=CONTEXT, now=now + ONE_SECOND
     )
     assert racing_store.lost_once
     [winner] = winners
@@ -431,7 +472,9 @@ async def test_lost_rotation_race_on_revoked_session_refused(
     sid = _sid(first, settings)
     racing_store = RacingStore(store, lambda: revoke_session(session_id=sid, store=store, now=now))
     with _plain_refusal():
-        await refresh_session(refresh_token=first.refresh_token, settings=settings, store=racing_store, now=now)
+        await refresh_session(
+            refresh_token=first.refresh_token, settings=settings, store=racing_store, context=CONTEXT, now=now
+        )
     assert racing_store.lost_once
 
 
@@ -439,13 +482,13 @@ async def test_refresh_rejects_access_token(settings: BaseKwikSettings, store: I
     """An access token is not a refresh token."""
     token = await open_session(user_id=USER_ID, settings=settings, store=store)
     with _plain_refusal():
-        await refresh_session(refresh_token=token.access_token, settings=settings, store=store)
+        await refresh_session(refresh_token=token.access_token, settings=settings, store=store, context=CONTEXT)
 
 
 async def test_refresh_rejects_garbage(settings: BaseKwikSettings, store: InMemoryAuthSessionStore) -> None:
     """A string that is not a JWT is refused with the 401 error, not the decoder's 400."""
     with _plain_refusal():
-        await refresh_session(refresh_token="not-a-token", settings=settings, store=store)
+        await refresh_session(refresh_token="not-a-token", settings=settings, store=store, context=CONTEXT)
 
 
 async def test_require_active_session_without_store_returns_none(settings: BaseKwikSettings) -> None:

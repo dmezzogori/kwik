@@ -2164,8 +2164,11 @@ def fake(): return MagicMock()
         # The functions for sessions of users await the store.
         ("open_session(user_id=1, settings=None, store=MagicMock())", "CV050"),
         ("revoke_session(session_id='a', store=fake)", "CV050"),
-        ("refresh_session(refresh_token='a', settings=None, store=MagicMock(rotate=AsyncMock()))", "CV050"),
-        ("refresh_session(refresh_token='a', settings=None, store=Plain())", None),  # its methods are converted
+        ("refresh_session(refresh_token='a', settings=None, context=1, store=MagicMock(rotate=AsyncMock()))", "CV050"),
+        (
+            "refresh_session(refresh_token='a', settings=None, context=1, store=Plain())",
+            None,
+        ),  # its methods are converted
         ("open_session(user_id=1, settings=None, store=MagicMock(spec=AuthSessionStore))", None),
         ("open_session(user_id=1, settings=None, store=MagicMock(create=AsyncMock()))", None),
         ("open_session(user_id=1, settings=None, store=InMemoryAuthSessionStore())", None),

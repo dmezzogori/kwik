@@ -596,6 +596,22 @@ def test_a_call_without_a_new_parameter(tmp_path: Path, call: str, is_reported: 
     assert not is_reported or f"return await {call}" in done.files["src/app/m.py"]
 
 
+def test_a_refresh_route_of_the_application_lacks_the_context(tmp_path: Path) -> None:
+    """The call is awaited, and the entry says that it needs the context with which an impersonation is checked."""
+    source = (
+        "from fastapi import APIRouter, Request\nfrom kwik.auth import refresh_session\n"
+        "from kwik.dependencies import AuthSessions, Settings\nrouter = APIRouter()\n"
+        '@router.post("/login/refresh")\ndef refresh(request: Request, settings: Settings, store: AuthSessions):\n'
+        '    token = request.cookies["refresh_token"]\n'
+        "    return refresh_session(refresh_token=token, settings=settings, store=store)\n"
+    )
+    done = convert_files(tmp_path, {"src/app/m.py": source})
+    found = [entry for entry in done.entries if entry.code == "CV023"]
+    assert [(entry.line, entry.severity) for entry in found] == [(8, "edit")]
+    assert "`kwik.auth.service.refresh_session` takes `context`" in found[0].message
+    assert "return await refresh_session(refresh_token=token" in done.files["src/app/m.py"]
+
+
 def test_what_to_give_for_a_new_parameter(tmp_path: Path) -> None:
     """A test may have no other call of kwik to look at: it gets a context from a fixture."""
     test = f"{USERS}def test_a(user):\n    crud_users.has_roles(user=user, roles=2)\n"

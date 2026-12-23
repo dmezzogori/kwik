@@ -892,7 +892,6 @@ aliases = ["kwik.auth.refresh_session"]
 instance_of = ""
 bases = []
 added_params = ["context"]
-optional_params = ["context"]
 replacement = ""
 context_manager = false
 blocking = false

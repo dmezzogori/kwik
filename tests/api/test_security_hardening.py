@@ -12,10 +12,12 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
+from sqlalchemy import select
 
 from kwik.api.api import api_router
 from kwik.applications import Kwik
 from kwik.core.enum import Permissions
+from kwik.models import User
 from kwik.security import decode_token, generate_password_reset_token
 from kwik.settings import BaseKwikSettings
 from kwik.testing.client import KwikClient
@@ -24,7 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from kwik.auth import InMemoryAuthSessionStore
-    from kwik.models import User
+    from kwik.database import KwikAsyncSession
 
 API = "/api/v1"
 LOGIN_URL = f"{API}/login/access-token"
@@ -261,6 +263,20 @@ class TestImpersonationEnds:
         record = await auth_store.get(decode_token(token=pair["access_token"], settings=settings).sid)
         assert record is not None
         assert record.revoked_at is not None
+
+    async def test_deactivated_impersonator_cannot_refresh_it(
+        self, client: KwikClient, session: KwikAsyncSession, impersonation: tuple[dict[str, str], str, dict]
+    ) -> None:
+        """An impersonator who is no longer active gets no new token, whatever permissions their roles grant."""
+        _, _, pair = impersonation
+        impersonator = await session.scalar(select(User).where(User.email == LIMITED_EMAIL))
+        assert impersonator is not None
+        impersonator.is_active = False
+        await session.flush()
+
+        refreshed = await client.post(REFRESH_URL, json={"refresh_token": pair["refresh_token"]})
+
+        assert refreshed.status_code == HTTPStatus.UNAUTHORIZED
 
     async def test_impersonator_without_the_permission_may_stop(
         self, client: KwikClient, impersonation: tuple[dict[str, str], str, dict]
