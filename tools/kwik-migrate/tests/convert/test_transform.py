@@ -553,6 +553,17 @@ def test_a_call_without_a_new_parameter(tmp_path: Path, call: str, is_reported: 
     assert not is_reported or f"return await {call}" in done.files["src/app/m.py"]
 
 
+def test_what_to_give_for_a_new_parameter(tmp_path: Path) -> None:
+    """A test may have no other call of kwik to look at: it gets a context from a fixture."""
+    test = f"{USERS}def test_a(user):\n    crud_users.has_roles(user=user, roles=2)\n"
+    done = convert_files(
+        tmp_path, {"src/app/m.py": f"{USERS}def f(ctx): crud_users.has_roles(user=1)\n", "tests/test_a.py": test}
+    )
+    fixes = {entry.path.name: entry.fix for entry in done.entries if entry.code == "CV023"}
+    as_others = "pass `context`, as the other calls of kwik in the same code do"
+    assert fixes == {"m.py": as_others, "test_a.py": f"{as_others}, or request the fixture `admin_context` for it"}
+
+
 @pytest.mark.parametrize(("given", "count"), [("", 1), (", context=ctx", 0)])
 def test_a_thread_that_calls_without_a_new_parameter(tmp_path: Path, given: str, count: int) -> None:
     """The call takes the place of the thread, so the first run says already what it lacks."""

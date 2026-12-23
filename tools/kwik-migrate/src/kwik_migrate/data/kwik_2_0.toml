@@ -19,6 +19,8 @@
 #                 Each also has a `kind = "fixture"` symbol row with the same fate, which holds its import paths.
 #                 `loads` names the relationships that 2.0 loads with what a factory gives, by the path to each: the
 #                 others raise. A row without the key is of no factory.
+#                 `loads` names the relationships that 2.0 loads with what a factory gives, by the path to each: the
+#                 others raise. A row without the key is of no factory.
 # [[asyncsession]] one row per public method AsyncSession, AsyncEngine and AsyncConnection define. One that is `awaitable`
 #                 and a `context_manager` is awaited unless it is entered with `async with`; `hand` marks an `awaitable`
 #                 value corrected by hand, which tests/test_api_table.py does not check against SQLAlchemy.

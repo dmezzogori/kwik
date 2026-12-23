@@ -32,6 +32,7 @@ DECLARATIVE_BASE = "sqlalchemy.orm.declarative_base"
 CONTEXT = "kwik.crud.context.Context"
 AUTO_CRUD = "kwik.crud.autocrud.AutoCRUD"
 KWIK_BASE = "kwik.models.base.Base"
+SCENARIO = "kwik.testing.scenario.Scenario"
 CONTEXT_SESSION = "session"
 """The attribute of a context that is its session."""
 SESSION_FACTORY = "kwik.database.create_session_factory"
@@ -178,6 +179,7 @@ METHOD_RESULTS = {
     (ASYNC_ENGINE, OPTIONS): ASYNC_ENGINE,
     **TRANSACTIONS,
     **CURRENT_TRANSACTIONS,
+    **{(SCENARIO, method): SCENARIO for method in ("with_admin_user", "with_role", "with_user")},
 }
 """What a call of a method gives, by the class that defines it."""
 

@@ -431,6 +431,8 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
             if info is not None:
                 takes = f"`{info.name}` takes {listed} in 2.0, as `{symbol.name}` does"
             fix = f"pass {listed}, as the other calls of kwik in the same code do"
+            if "context" in lacking and site.module in analysis.facts.test_modules:
+                fix = f"{fix}, or request the fixture `admin_context` for it"
             message = f"{takes}, which this call does not give"
             found.append(entry("CV023", symbols.index.modules[site.module].path, line, message, fix))
     return found

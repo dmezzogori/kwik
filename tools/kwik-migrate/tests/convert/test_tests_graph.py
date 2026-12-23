@@ -3,7 +3,7 @@
 import ast
 from dataclasses import replace
 from pathlib import Path
-from textwrap import indent
+from textwrap import dedent, indent
 
 import libcst.matchers as m
 import pytest
@@ -1951,3 +1951,22 @@ def test_a_function_of_a_fixture_in_the_application(tmp_path: Path, test: str, c
         TEST_FILE: f"from app.go import Keeps, go, waits\n{test}",
     }
     assert convert_files(tmp_path, APP | files).codes == codes
+
+
+def test_a_scenario_that_is_built_in_a_chain(tmp_path: Path) -> None:
+    """Each method gives the scenario on, so the last call is known, also through a variable."""
+    source = """
+        from kwik.testing import Scenario
+        def test_a(session, admin_user):
+            made = Scenario().with_user(name="a").with_role("b").build(session=session, admin_user=admin_user)
+            assert made
+        def test_b(session):
+            scenario = Scenario().with_admin_user(name="a")
+            scenario.with_user(name="b")
+            scenario.build(session=session)
+    """
+    found = converted(tmp_path, "", dedent(source).lstrip())
+    out = found.files["tests/test_m.py"]
+    assert "made = await Scenario().with_user(" in out
+    assert "    await scenario.build(session=session)\n" in out
+    assert found.entries == []

@@ -309,16 +309,16 @@ class _Rules:
         It stands at the parameter, or at the function when a mark names the fixture. Not seen: ``getfixturevalue``.
         """
         graph, symbols = self._facts.fixtures, self._symbols
-        removed = {name for name, fixture in symbols.manifest.fixtures.items() if fixture.fate == "removed"}
+        rows = {name: symbols.manifest.symbols[f"{FIXTURES}.{name}"] for name in symbols.manifest.fixtures}
+        removed = {name for name, row in rows.items() if row.fate == "removed" and not self._is_own(row.name)}
         for name, info in symbols.functions.items() if isinstance(graph, FixtureGraph) else ():
             raw = symbols.raw_functions[info.scope]
             if symbols.is_run_by_pytest(raw):
                 parameters = {param.name.value: param for _, param in raw.parameters}
                 for fixture in removed.intersection(graph.requests(name)):
                     if any(one is not None and one.kwik == fixture for one in graph.filling(name, fixture)):
-                        symbol = symbols.manifest.symbols[f"{FIXTURES}.{fixture}"]
                         node = parameters.get(fixture, info.node.name)
-                        yield self._removed(info.module, node, fixture, symbol)
+                        yield self._removed(info.module, node, fixture, rows[fixture])
 
     def generators_of_kwik(self) -> Iterator[Entry]:
         """

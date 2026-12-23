@@ -291,6 +291,17 @@ def test_kwik_itself_has_its_own_names(tmp_path: Path) -> None:
     )
 
 
+def test_the_fixtures_of_kwik_itself(tmp_path: Path) -> None:
+    """A fixture that 2.0 removes is one of the project there."""
+    source = "import pytest\n@pytest.fixture\ndef _kwik_worker_clients(): ...\n"
+    write(tmp_path / "src/kwik/testing/fixtures/worker_client.py", source)
+    for package in ("kwik", "kwik/testing"):
+        write(tmp_path / f"src/{package}/__init__.py", "")
+    fixtures = "from kwik.testing.fixtures.worker_client import _kwik_worker_clients\n"
+    write(tmp_path / "src/kwik/testing/fixtures/__init__.py", fixtures)
+    check(tmp_path, "", "pytest_plugins = ('kwik.testing.fixtures',)\ndef test_a(_kwik_worker_clients): ...\n")
+
+
 # -- legacy queries --------------------------------------------------------------------------------------------
 
 DB = "def get_db():\n    session = create_session(eng2)\n    yield session\neng2 = create_engine()\n"
