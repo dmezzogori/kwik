@@ -110,6 +110,12 @@ TWO_WRAPPERS = (
     f"@guard\ndef rows(s: Session):\n    return s.scalar(1)\n{ROUTE}rows(session)\n"
 )
 """A decorator with a wrapper for each kind of function, around one that becomes a coroutine function."""
+KEEPER = (
+    "import threading\nclass Reports:\n    def __init__(self, make):\n        self.make = make\n    def build(self):\n"
+    "        with self.make() as s:  # CODE\n            s.query(Book)  # CV039\ndef safely(fn):\n    fn()\n"
+    f"Local = create_session_factory(create_engine('x'))\n{ROUTE}Local().scalar(1)\n    "
+)
+"""A method that makes a session with the factory of its object, and a function that calls what it gets."""
 OWN_CONTEXT = "of_context(Context(create_session(create_engine(1)), None))"
 
 
@@ -1377,6 +1383,22 @@ MEETINGS = [
     *(
         Meeting(left, TWO_WRAPPERS.replace("DO", body), again="")
         for left, body in (("CV030", "db.commit()"), ("CV039", "db.query(Book)"))
+    ),
+    # A method that is given away has its object, whatever calls it: its ``with`` has the entry, and not the function.
+    Meeting("CV021", f"{KEEPER.replace('CODE', 'CV022')}safely(Reports(Local).build)\n"),
+    Meeting(
+        "CV021",
+        f"{KEEPER.replace('CODE', 'CV030')}threading.Thread(target=safely, args=(Reports(Local).build,)).start()\n",
+    ),
+    # What a loaded function gets has one entry. In a second run nothing tells its engine from one that is right.
+    *(
+        Meeting(
+            "CV010",
+            "from importlib import import_module\nengine = create_engine('x')\nLocal = create_session_factory(engine)\n"
+            f"{ROUTE}Local().scalar(1)\n    import_module('elsewhere').set_up_with({given})  # CV030\n",
+            again=again,
+        )
+        for given, again in (("session, engine", "CV030"), ("engine", ""))
     ),
 ]
 ALONE = (
