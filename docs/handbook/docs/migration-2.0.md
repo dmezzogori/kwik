@@ -356,8 +356,9 @@ async def create_shelf(shelf_in: ShelfDefinition, context: UserContext) -> Shelf
 
 - The callback runs once, after the real commit of the session and before the response is sent. A rollback of the whole
   transaction drops it.
-- A savepoint does not count: its end does not run the callback, and one that is registered in a savepoint that is
-  rolled back still runs at the commit. So register it after the `begin_nested()` block.
+- The end of a savepoint does not run the callback. When a savepoint is rolled back, the callbacks that were registered
+  in it are dropped with its rows, and the others stay. So a function that writes a row and registers a callback can be
+  called inside a `begin_nested()` block.
 - Callbacks run in the order in which they were given. A coroutine function is awaited, any other function runs in a
   worker thread.
 - An error in a callback is logged. It does not reach the caller, and the other callbacks still run.

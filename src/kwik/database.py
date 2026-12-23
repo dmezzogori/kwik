@@ -51,9 +51,10 @@ _POOL_RECYCLE_SECONDS = 3600
 _PENDING_KEY = "kwik_after_commit"
 _READY_KEY = "kwik_after_commit_ready"
 _END_KEY = "kwik_after_commit_end"
+_SAVEPOINTS_KEY = "kwik_after_commit_savepoints"
 _COMMITTED = "committed"
 _ROLLED_BACK = "rolled back"
-_QUEUE_KEYS = (_PENDING_KEY, _READY_KEY, _END_KEY)
+_QUEUE_KEYS = (_PENDING_KEY, _READY_KEY, _END_KEY, _SAVEPOINTS_KEY)
 # How long `async_session_scope` waits for another task that is still getting the session its connection, and how often
 # it tries to close the session meanwhile. The pool gives up on a connection after POSTGRES_POOL_TIMEOUT, 10 by default.
 _CLOSE_LIMIT_SECONDS = 60.0
@@ -292,34 +293,53 @@ def _make_ready(session: Session) -> None:
         session.info.setdefault(_READY_KEY, []).extend(pending)
 
 
+def _drop_pending(session: Session, savepoint: SessionTransaction | None) -> None:
+    """Drop what was queued since `savepoint` began, or all of it without one."""
+    if savepoint is None:
+        session.info.pop(_PENDING_KEY, None)
+        return
+    length = session.info.get(_SAVEPOINTS_KEY, {}).get(savepoint)
+    if length is not None:
+        del session.info.get(_PENDING_KEY, [])[length:]
+
+
+@event.listens_for(_KwikSession, "after_transaction_create", insert=True)
+def _queue_at_begin(session: Session, transaction: SessionTransaction) -> None:
+    """Note how long the queue is where a savepoint begins: its rollback drops what comes after that."""
+    if transaction.nested:
+        session.info.setdefault(_SAVEPOINTS_KEY, {})[transaction] = len(session.info.get(_PENDING_KEY, ()))
+
+
 @event.listens_for(_KwikSession, "after_commit", insert=True)
 def _queue_at_commit(session: Session) -> None:
-    """Make the queue ready when the outermost transaction has committed; the release of a savepoint does not count."""
+    """Make the queue ready when the outermost transaction has committed; the release of a savepoint leaves it."""
     if not session.in_nested_transaction():
         _make_ready(session)
-        session.info[_END_KEY] = _COMMITTED
+    session.info[_END_KEY] = _COMMITTED
 
 
 @event.listens_for(_KwikSession, "after_rollback", insert=True)
 def _queue_at_rollback(session: Session) -> None:
-    """Drop the queue when the outermost transaction has rolled back; what later handlers queue stays."""
-    if not session.in_nested_transaction():
-        session.info.pop(_PENDING_KEY, None)
-        session.info[_END_KEY] = _ROLLED_BACK
+    """Drop what was queued in the savepoint or transaction that has rolled back; what later handlers queue stays."""
+    _drop_pending(session, session.get_nested_transaction())
+    session.info[_END_KEY] = _ROLLED_BACK
 
 
 @event.listens_for(_KwikSession, "after_transaction_end", insert=True)
 def _queue_at_end(session: Session, transaction: SessionTransaction) -> None:
-    """Settle what was queued since the outermost transaction committed or rolled back."""
+    """Settle what was queued since a savepoint or the outermost transaction committed or rolled back."""
     end = session.info.pop(_END_KEY, None)
-    if transaction.parent is not None:
+    if transaction.parent is not None and not transaction.nested:
+        # The transaction of a flush.
         return
-    if end == _COMMITTED:
+    if end is None:
+        # It was closed, or a failed flush had rolled it back before.
+        _drop_pending(session, transaction if transaction.nested else None)
+    if transaction.nested:
+        session.info.get(_SAVEPOINTS_KEY, {}).pop(transaction, None)
+    elif end == _COMMITTED:
         # Queued by the handlers of the commit.
         _make_ready(session)
-    elif end is None:
-        # The transaction was closed, or a failed flush had rolled it back before.
-        session.info.pop(_PENDING_KEY, None)
 
 
 class KwikAsyncSessionTransaction(AsyncSessionTransaction):
@@ -457,10 +477,10 @@ def after_commit[**P](
     """
     Run ``fn(*args, **kwargs)`` once the session's outermost transaction commits.
 
-    The queue belongs to the session, not to a savepoint: releasing a savepoint runs nothing, and a
-    callback registered inside a savepoint that is rolled back still runs at the outer commit. A
-    rollback of the outermost transaction, ``close()``, ``reset()`` and ``invalidate()`` drop the
-    queue.
+    The release of a savepoint of the session (``begin_nested()``) runs nothing: its callbacks wait for the
+    outermost commit. The rollback of a savepoint drops the callbacks that were registered since it began, also
+    those of savepoints inside it that were released, and no others. A rollback of the outermost transaction,
+    ``close()``, ``reset()`` and ``invalidate()`` drop all.
 
     Callbacks run in registration order. Coroutine functions are awaited on the event loop; other
     callables run in a worker thread, and an awaitable they return is awaited on the loop. A failing
@@ -472,9 +492,10 @@ def after_commit[**P](
 
     A handler of a SQLAlchemy event can register callbacks too. What an ``after_commit`` handler registers when the
     outermost transaction has committed runs with that commit; what an ``after_rollback`` or an
-    ``after_transaction_end`` handler registers when it has ended waits for the next commit. kwik's own handlers run
-    before those of the application, except for a handler on the class ``Session`` that was registered with
-    ``insert=True``: what that one registers at a rollback is dropped with the queue.
+    ``after_transaction_end`` handler registers when it has ended waits for the next commit. What they register at the
+    end of a savepoint belongs to the transaction around it. kwik's own handlers run before those of the application,
+    except for a handler on the class ``Session`` that was registered with ``insert=True``: what that one registers at
+    a rollback is dropped with the rest.
 
     Callbacks should close over plain data: ORM objects may be detached by then.
 

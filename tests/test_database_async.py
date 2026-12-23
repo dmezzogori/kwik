@@ -7,7 +7,7 @@ import importlib.util
 import itertools
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
@@ -800,27 +800,6 @@ async def test_drain_completes_when_the_caller_is_cancelled(settings: BaseKwikSe
         await _cleanup(engine, names)
 
 
-async def test_callback_from_rolled_back_savepoint_runs_at_outer_commit(
-    settings: BaseKwikSettings,
-    admin_user: User,
-) -> None:
-    """The queue belongs to the session: rolling back a savepoint keeps callbacks registered inside it."""
-    engine = create_async_engine(settings, poolclass=NullPool)
-    names: list[str] = []
-    calls: list[str] = []
-    try:
-        async with create_async_session(engine) as session:
-            _add_marker(session, admin_user, names)
-            nested = await session.begin_nested()
-            after_commit(session, calls.append, FIRST)
-            await nested.rollback()
-            assert calls == []
-            await session.commit()
-            assert calls == [FIRST]
-    finally:
-        await _cleanup(engine, names)
-
-
 async def test_dropped_on_reset_and_invalidate(settings: BaseKwikSettings, admin_user: User) -> None:
     """`reset()` and `invalidate()` drop the queue like `close()`, also when no transaction had begun."""
     engine = create_async_engine(settings, poolclass=NullPool)
@@ -1113,6 +1092,105 @@ async def test_rollback_after_a_failed_flush_drops_the_queue(kwik_session: KwikA
     await kwik_session.rollback()
     await kwik_session.commit()
     assert calls == []
+
+
+async def _roll_back_by_hand(session: KwikAsyncSession, work: Callable[[], None]) -> None:
+    """Do the work in a savepoint, and roll that back."""
+    savepoint = await session.begin_nested()
+    work()
+    await savepoint.rollback()
+
+
+async def _leave_with_an_error(session: KwikAsyncSession, work: Callable[[], None]) -> None:
+    """Do the work in the block of a savepoint that ends with an error."""
+    with suppress(ValueError):
+        async with session.begin_nested():
+            work()
+            raise ValueError(CALLBACK_ERROR)
+
+
+async def _roll_back_in_the_bridge(session: KwikAsyncSession, work: Callable[[], None]) -> None:
+    """Do the work in a savepoint of the sync view of the session, as a callback of a library does."""
+
+    def callback() -> None:
+        with bridge.session().begin_nested() as savepoint:
+            work()
+            savepoint.rollback()
+
+    await bridge.call_sync(session, callback)
+
+
+async def _roll_back_around_an_open_one(session: KwikAsyncSession, work: Callable[[], None]) -> None:
+    """Do the work in a savepoint, begin another one in it, and roll back the first."""
+    savepoint = await session.begin_nested()
+    work()
+    await session.begin_nested()
+    work()
+    await savepoint.rollback()
+
+
+async def _roll_back_around_a_released_one(session: KwikAsyncSession, work: Callable[[], None]) -> None:
+    """Do the work in a savepoint that is released, inside of one that is rolled back."""
+    savepoint = await session.begin_nested()
+    async with session.begin_nested():
+        work()
+    await savepoint.rollback()
+
+
+async def _fail_to_flush(session: KwikAsyncSession, work: Callable[[], None]) -> None:
+    """Do the work before and after a flush that fails, in the block of a savepoint."""
+    async with session.begin_nested() as savepoint:
+        work()
+        session.add(Role(name=None))
+        with pytest.raises(IntegrityError):
+            await session.flush()
+        work()
+        await savepoint.rollback()
+
+
+async def _close_it(session: KwikAsyncSession, work: Callable[[], None]) -> None:
+    """Do the work in a savepoint that ends without a commit or a rollback."""
+    savepoint = await session.begin_nested()
+    work()
+    await session.run_sync(lambda _session: savepoint.sync_transaction.close())  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    "roll_back",
+    [
+        _roll_back_by_hand,
+        _leave_with_an_error,
+        _roll_back_in_the_bridge,
+        _roll_back_around_an_open_one,
+        _roll_back_around_a_released_one,
+        _fail_to_flush,
+        _close_it,
+    ],
+)
+async def test_the_rollback_of_a_savepoint_drops_what_was_queued_in_it(
+    kwik_session: KwikAsyncSession, roll_back: Callable[[KwikAsyncSession, Callable[[], None]], Awaitable[None]]
+) -> None:
+    """The row that such a callback would speak of does not exist; the others run in their order."""
+    calls: list[str] = []
+    after_commit(kwik_session, calls.append, FIRST)
+
+    await roll_back(kwik_session, lambda: after_commit(kwik_session, calls.append, CALLBACK_ERROR))
+    async with kwik_session.begin_nested():
+        after_commit(kwik_session, calls.append, SECOND)
+    after_commit(kwik_session, calls.append, THIRD)
+    await kwik_session.commit()
+
+    assert calls == [FIRST, SECOND, THIRD]
+
+
+async def test_nothing_is_kept_of_savepoints_that_have_ended(kwik_session: KwikAsyncSession) -> None:
+    """A long session with many of them does not grow."""
+    for end in ("commit", ROLLBACK):
+        savepoint = await kwik_session.begin_nested()
+        after_commit(kwik_session, str)
+        await getattr(savepoint, end)()
+
+    assert kwik_session.sync_session.info[database._SAVEPOINTS_KEY] == {}
 
 
 def test_on_engine_created_refuses_coroutine_functions() -> None:

@@ -128,7 +128,7 @@ async def create_project(project_in: ProjectDefinition, context: UserContext) ->
 ```
 
 - The callbacks run in the order of their registration, after the commit and before the response is sent. A rollback of the whole transaction drops them.
-- A savepoint does not count: its release does not run them, and a callback registered in a savepoint that is rolled back still runs at the commit. So register it after the `begin_nested()` block.
+- The release of a savepoint does not run them. The rollback of a savepoint (`begin_nested()`) drops the callbacks registered in it, with those of the savepoints inside it, and keeps the others. So a function that writes a row and registers a callback can be called inside a `begin_nested()` block.
 - A coroutine function is awaited. Any other function runs in a worker thread, so it may block.
 - An exception in a callback is logged; the other callbacks still run, and the client gets its normal response.
 - Pass plain values, not ORM objects or the session.
