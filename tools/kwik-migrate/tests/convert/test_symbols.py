@@ -831,6 +831,11 @@ def test_attribute_types(tmp_path: Path) -> None:
         ("made().itself()", "app.m.Store"),
         ("Shop().itself()", "app.m.Shop"),
         ("through(store)", "app.m.Store"),
+        # What a subclass has in the place of a method may give something else, unless it is in sight that it does not.
+        ("Steady().make(store)", "app.m.Store"),
+        ("Varied().make(store)", None),
+        ("Varied().itself()", None),
+        ("Typed().make(store)", "app.m.Store"),
         ("either()", "app.m.Store"),
         ("one_of(store)", None),
         ("nothing()", None),
@@ -850,6 +855,12 @@ def test_what_a_function_without_an_annotation_gives(tmp_path: Path, value: str,
         "def one_of(store: Store):\n    if store: return store\n    return Other()\ndef nothing(): ...\n"
         "def items(store: Store): yield store\n@wrap\ndef vendored(): return Store()\n"
         "async def later(): return Store()\ndef circle(x): return circle(x)\n"
+        "class Steady:\n    def make(self, store: Store): return store\n"
+        "class Steadier(Steady):\n    def make(self, store): return Store()\n"
+        "class Varied:\n    def make(self, store: Store): return store\n    def itself(self): return self\n"
+        "class Variant(Varied):\n    def make(self, store): return Other()\n    def itself(self): return Other()\n"
+        "class Typed:\n    def make(self, store) -> Store: ...\n"
+        "class Untyped(Typed):\n    def make(self, store): return Other()\n"
         f"def f(store: Store):\n    found = {value}\n    found\n"
     )
     assert local(project(tmp_path, {"src/app/m.py": source}), "app.m.f", "found") == expected

@@ -1561,11 +1561,24 @@ class Inference:
         return cls if cls in self._raw_classes else None
 
     def _declared_result(self, name: str, markers: frozenset[str], *, is_async: bool = False) -> str | None:
-        """Return the class all the definitions of a function are annotated to give, which may be ``Self``."""
+        """
+        Return the class that all the definitions of a function give, which may be ``Self``.
+
+        For a method without an annotation those that take its place in subclasses count: nothing says that they give
+        the same.
+        """
 
         def compute() -> str | None:
-            definitions = self.definitions_of(name)
-            return join([self._annotated_result(raw, markers, is_async=is_async) for raw in definitions])
+            definitions, (cls, _, method) = self.definitions_of(name), name.rpartition(".")
+            found = [self._annotated_result(raw, markers, is_async=is_async) for raw in definitions]
+            if any(raw.node.returns is None and raw.scope.owner is not None for raw in definitions):
+                overriding = [f"{other}.{method}" for other in self.family(cls) if other != cls]
+                found += [
+                    self._declared_result(one, markers, is_async=is_async)
+                    for one in overriding
+                    if one in self._raw_functions
+                ]
+            return join(found)
 
         return self._solve(("result", name, markers, is_async), compute) if self._level != NAMES else None
 
