@@ -119,9 +119,7 @@ jobs:
       run: |
         source test_env/bin/activate
         python -c "import kwik; print('✓ kwik import successful')"
-        python -c "import kwik.testing.fixtures.core_fixtures; print('✓ kwik.testing import successful')"
-        python -c "import kwik.testing.client; print('✓ kwik.testing.client import successful')"
-        python -c "import kwik.testing.scenario; print('✓ kwik.testing.scenario import successful')"
+        python -c "import kwik.testing, kwik.testing.fixtures; print('✓ kwik.testing import successful')"
 
     - name: Check that mypy finds missed awaits against the installed package
       # Without kwik's py.typed mypy would take every kwik call for `Any` and find none of them.
