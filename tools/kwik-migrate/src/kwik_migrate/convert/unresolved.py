@@ -94,11 +94,16 @@ class UnresolvedCalls:
         reported = {(item.site, item.target) for item in analysis.blocked if item.entry is not None}
         self._reported = {(item.holder, item.target) for item in analysis.blocked if item.code is not None}
         """What the entries of the analysis are about, by the code that they name."""
+        self._told = {
+            one.node
+            for one in self._graph.references
+            if (CallSite(one.module, *astuple(one.span)), one.function) in reported
+        }
+        """The names of functions that have an entry where they are, as values."""
         self._reported_values = {
             one.function
             for one in self._graph.references
-            if self._symbols.functions[one.function].class_name is None
-            if (CallSite(one.module, *astuple(one.span)), one.function) in reported
+            if self._symbols.functions[one.function].class_name is None and one.node in self._told
         }
         """
         The functions of modules that have an entry where they are named and not called.
@@ -456,7 +461,7 @@ class UnresolvedCalls:
         named = {thing.name for thing in callees if thing.kind == "function"}
         if not callees or any(self._may_be_function(thing, method) for thing in callees):
             is_open = isinstance(func, libcst.Name) or method in self._put_in_objects
-            return fitting if is_open else [name for name in fitting if not self._is_local(name)]
+            return [name for name in fitting if is_open or name in self._kept or not self._is_local(name)]
         return [name for name in fitting if name in named]
 
     def _methods_told(self, func: libcst.Attribute, scope: Scope) -> set[str]:
@@ -476,11 +481,31 @@ class UnresolvedCalls:
 
     @cached_property
     def _put_in_objects(self) -> set[str]:
-        """The names under which code gives an object something: ``x.load = f``, and ``setattr(x, "load", load)``."""
+        """
+        The names under which code gives an object something: ``x.load = f``, and ``setattr(x, "load", load)``.
+
+        So does ``x.__dict__["load"] = f``.
+        """
         found = {target.attr.value for target, _ in self._code.stored if isinstance(target, libcst.Attribute)}
         calls = (one.call for one in self._graph.references if one.call is not None)
-        texts = (arg.value for call in calls for arg in call.args if isinstance(arg.value, libcst.SimpleString))
+        texts = [arg.value for call in calls for arg in call.args if isinstance(arg.value, libcst.SimpleString)]
+        texts += [key for target, _ in self._code.stored if (key := _key_of_attribute(target)) is not None]
         return found | {str(text.evaluated_value).rpartition(".")[2] for text in texts}
+
+    @cached_property
+    def _kept(self) -> set[str]:
+        """
+        The functions that an object is made with as an attribute of their name, as in ``SimpleNamespace(load=load)``.
+
+        Where the place that gives them has an entry, that is about the calls from there too.
+        """
+        tables = self._facts.references.tables
+        return {
+            one.function
+            for one in self._graph.references
+            if one.node not in self._told
+            if one.function.rpartition(".")[2] in tables.attributes_with(one.node)
+        }
 
     def _is_result(self, node: libcst.BaseExpression, site: Site[libcst.Call], *, is_in_helper: bool = False) -> bool:
         """
@@ -601,6 +626,17 @@ def _is_chain(node: libcst.BaseExpression) -> bool:
     while isinstance(node, libcst.Attribute | libcst.Subscript):
         node = node.value
     return isinstance(node, libcst.Name)
+
+
+def _key_of_attribute(node: libcst.BaseExpression) -> libcst.SimpleString | None:
+    """Return the text with the name of the attribute that ``x.__dict__["load"]`` or ``vars(x)["load"]`` is."""
+    match node:
+        case libcst.Subscript(
+            value=libcst.Attribute(attr=libcst.Name(value="__dict__")) | libcst.Call(func=libcst.Name(value="vars")),
+            slice=[libcst.SubscriptElement(slice=libcst.Index(value=libcst.SimpleString() as key))],
+        ):
+            return key
+    return None
 
 
 def _plain(name: str) -> str:

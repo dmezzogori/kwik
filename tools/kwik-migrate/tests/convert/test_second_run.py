@@ -3,6 +3,7 @@
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from textwrap import indent
 
 import pytest
 from kwik_migrate.convert import findings, roots
@@ -146,6 +147,12 @@ TABLES = [
         "    def has(self, one):\n        return one in self.functions\n"
     ),
 ]
+MAKES = (
+    "from dataclasses import dataclass\nfrom types import SimpleNamespace\nfrom unittest.mock import Mock\n"
+    f"@dataclass\nclass Kept:\n    load: object\ndef make():\n{indent(LOAD, '    ')}"
+)
+A_MAKES = MAKES.replace("def load", "async def load").replace("return crud", "return await crud")
+"""What begins to make an object with a function of its own; ``Kept`` has it as a field."""
 OBJECTS = [
     Left(
         f"{LOAD}{ROUTE}return partial(load, 1)()  # CV022e CV022e\n",
@@ -158,6 +165,29 @@ OBJECTS = [
     Left(
         f"{LOAD}{BUS}    def fire(self):\n        self.function(1)\n{ROUTE}Bus(load).fire()  # CV022e CV022e\n",
         f"{A_LOAD}{BUS}    async def fire(self):\n        await self.function(1)\n{A_ROUTE}await Bus(load).fire()\n",
+    ),
+    # The place that gives an object a function has the first entry, and what calls it there has the second one.
+    *(
+        Left(
+            f"{MAKES}    return {made}  # CV011r -\n{ROUTE}return make().load(1)  # - CV010r\n",
+            f"{A_MAKES}    return {made}\n{A_ROUTE}return await make().load(1)\n",
+        )
+        for made in ("SimpleNamespace(load=load)", "Mock(id=1, load=load)", "SimpleNamespace(load=partial(load))")
+    ),
+    Left(
+        f"{MAKES}    return Kept(load)  # CV011r -\n"
+        "@router.get('/')\ndef route(x=Depends(make)):\n    return x.load(1)  # - CV010r\n",
+        f"{A_MAKES}    return Kept(load)\n"
+        "@router.get('/')\nasync def route(x=Depends(make)):\n    return await x.load(1)\n",
+    ),
+    *(
+        Left(
+            f"{MAKES}    one = SimpleNamespace()\n    {put} = load  # CV022e -\n    return one\n"
+            f"{ROUTE}x = make()\n    return x.load(1)  # CV010r CV010r\n",
+            f"{A_MAKES}    one = SimpleNamespace()\n    {put} = load\n    return one\n"
+            f"{A_ROUTE}x = make()\n    return await x.load(1)\n",
+        )
+        for put in ("one.load", "one.__dict__['load']", "vars(one)['load']")
     ),
 ]
 NAMED = [

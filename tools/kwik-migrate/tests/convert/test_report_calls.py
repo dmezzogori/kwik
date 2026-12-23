@@ -961,6 +961,16 @@ def test_function_that_is_passed(tmp_path: Path) -> None:
         (f"def other(on):\n    @on('a')\n    def fetch(key):\n        {KWIK}\n", []),
         (f"def go(fetch):\n    fetch(1)\ndef other():\n    def fetch(key):\n        {KWIK}\n    go(fetch=fetch)\n", []),
         (f"def other():\n    @functools.wraps(made)\n    def fetch(key):\n        {KWIK}\n", []),
+        # In a second run that place has none, and an object may have the function: what a function gets is its own.
+        (f"def other():\n    async def fetch(key):\n        await {KWIK}\n    return made(fetch=fetch)\n", ["x.fetch"]),
+        (f"def other():\n    async def fetch(key):\n        await {KWIK}\n    return made(get=fetch, fetch=1)\n", []),
+        (
+            (
+                f"def go(fetch):\n    made(fetch)\ndef other():\n    async def fetch(key):\n        await {KWIK}\n"
+                "    go(fetch=fetch)\n"
+            ),
+            [],
+        ),
         # An object of a class in it has its methods.
         (
             f"def other():\n    class Shelf:\n        def fetch(self, key):\n            {KWIK}\n    return Shelf()\n",

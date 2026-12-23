@@ -9,8 +9,9 @@ to be another one that has the method, or when everything that gets the coroutin
   parameters. The object of a method is not counted among them, and a text does not fit a parameter that is a number,
   bytes, a UUID, or a date or time. Methods and the functions of modules count, but a function in another one only when
   it is given away or has a decorator, and for a call on an object only when code puts something in one under that
-  name; functions of tests count only for calls in tests. The methods of a store of auth sessions take one argument, as
-  those of a dictionary do, so without a keyword the object has to be named like a store;
+  name, or makes one with the function under its name where that has no entry, as ``Mock(load=load)`` in a second run;
+  functions of tests count only for calls in tests. The methods of a store of auth sessions take one argument, as those
+  of a dictionary do, so without a keyword the object has to be named like a store;
 - in a function that is a coroutine, now or after the conversion, or a ``def`` that the event loop runs, or in one
   inside it, the call is one of a method of a sync session that becomes a coroutine of ``AsyncSession``, on a name or an
   attribute or item of one, with arguments that SQLAlchemy takes: ``x.get(key, 0)`` is no call of a session, and
