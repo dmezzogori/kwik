@@ -50,6 +50,11 @@ books: Mapped[list[Book]] = relationship(back_populates="shelf")
 books: Mapped[list[Book]] = relationship(back_populates="shelf", lazy="selectin")
 ```
 
+`lazy="selectin"` can change what 1.x code gets, without an error. `create` and `session.refresh(shelf)` then load
+`shelf.books` too, while it is still empty, and a book that is added afterwards with `shelf_id=shelf.id` is missing in
+it. Load it again there: `session.refresh(shelf, ["books"])`. With the relationship in the `select_options` of the CRUD
+class, 1.18 does not have this effect on `create`, but [2.0 does](#crud).
+
 The list comes from the source alone. The recorder adds the loads that happen while your tests run, also those of
 relationships that the list does not have (`LZ011`):
 
@@ -63,6 +68,11 @@ In 1.x a test can hide such a load. The request works on the session of the test
 test has loaded. In 2.0 the application has a session of its own, also in tests, and the same endpoint fails there.
 With `--kwik-recorder-identity-map` the report says how many objects the tests hold during a request (`LZ013`). The
 more they hold, the less a green test on 1.18 says about the loads of an endpoint.
+
+The list does not have the relationships of kwik's own models. In 1.x each user comes with its `roles` and each role
+with its `permissions`, and in 2.0 they [no longer do](#relationships). No report names a response model that reads one.
+Search your schemas for the fields `roles`, `permissions` and `users`, and note the routes that return them: each needs
+a loader option or a `refresh` in 2.0.
 
 **Queries.** This command rewrites `session.query(...)` into `select(...)` where it can prove that both do the same,
 and lists the rest:
@@ -79,7 +89,9 @@ books = session.query(Book).filter(Book.shelf_id == shelf.id).all()
 books = session.execute(select(Book).filter(Book.shelf_id == shelf.id)).scalars().unique().all()
 ```
 
-Do what both reports call an `edit`, run the tests after each step, and commit.
+Correct what the lists name, run the tests after each step, and commit. The two reports do not print a severity: the
+[table of codes][tool-codes] says what is an `edit`. `LZ001` stays in the list when you load a relationship in the
+queries and not in the model.
 
 **A look ahead.** The conversion can be tried without changing a file, as often as you like:
 
@@ -93,21 +105,23 @@ hand.
 
 ### The upgrade {#upgrade}
 
-1. **Convert**, and commit the report and the diff with the code:
+1. **Write the [settings](#convert-settings)**. Celery tasks need `runner`, and the module that it names, with an
+   [`AsyncRunner`](#tasks) in it. Then **convert**, and commit the report and the diff with the code:
 
     ```bash
     uvx kwik-migrate convert . --diff-out convert.diff > convert.txt
     ```
 
-2. **Raise the dependency** to kwik 2.0, run your import sorter and formatter, and set the two
-   [asyncio settings](#settings-of-the-tests) of pytest.
+2. **Raise the dependency** to kwik 2.0, remove `kwik-migrate[recorder]` from the development dependencies, run your
+   import sorter and formatter, and set the two [asyncio settings](#settings-of-the-tests) of pytest.
 3. **Go through the list** in `convert.txt`, first what is an `edit`. Begin with the functions that others call.
-4. **Convert again.** The second run finds the calls of the functions that you made `async def` by hand. Repeat this
-   until each entry that is left is right as it is.
+4. **Convert again**, into other files (`second.txt`, `second.diff`): the second report does not repeat everything that
+   the first one asks you to look at. The second run finds the calls of the functions that you made `async def` by hand.
+   Repeat this until each entry that is left is right as it is.
 5. **Run the tests.** Look up what fails under [When something fails](#errors), and in the `review` entries of the
-   report.
-6. **Start the application** and read its log, which names the [`def` functions that get an async session](#endpoints).
-   Run each task and each script once.
+   first report.
+6. **Start the application** and read its log, which names most of the [`def` functions that get an async
+   session](#endpoints). Run each task and each script once.
 
 A report without an `edit` is where the tests begin. It does not say that the application works. Few edits together
 with few conversions mean that the tool found little of the application: see the settings `async_roots` and `stores`.
@@ -174,7 +188,8 @@ What each code means is in the [table of report codes][tool-codes] of the README
 
 The examples use the models below. They leave out the schemas, the CRUD classes `crud_shelves` and `crud_books`, the
 router `shelves_router = AuthenticatedRouter(prefix="/shelves")`, and the imports that a file of an application has
-anyway.
+anyway. As a parameter of an endpoint or a dependency, `Session` and `Settings` are those of `kwik.dependencies`.
+Elsewhere, `Session` is the class of SQLAlchemy and `Settings` the settings class of your application.
 
 ```python
 class Shelf(Base, RecordInfoMixin):
@@ -222,10 +237,12 @@ async def require_librarian(user: current_user, context: UserContext) -> None:
         raise AccessDeniedError
 ```
 
-`has_roles(...)` without `await` is a coroutine, and that is always true, so the guard never raises. When the
-application starts, kwik logs a warning that names each `def` endpoint and dependency that gets an async session or a
-context. It cannot see an `await` that is missing in an `async def`: [How a missed `await` is found](#missed-await)
-says what does.
+`has_roles(...)` without `await` is a coroutine, and that is always true, so the guard never raises.
+
+When the application starts, kwik logs a warning that names the `def` endpoints and dependencies that get the session or
+a context from kwik directly. It does not name one that gets them through a dependency of your own, nor a `def` function
+that you give to `BackgroundTasks`. Nor can it see an `await` that is missing in an `async def`:
+[How a missed `await` is found](#missed-await) says what does.
 
 A `def` endpoint that uses neither a session nor a coroutine can stay as it is. FastAPI runs it in a worker thread, as
 before.
@@ -235,9 +252,9 @@ directly. These calls check nothing without `await`: `require_active_session`, `
 `forbid_privilege_escalation`, which also takes `context=` now, and the endpoint functions of kwik, such as
 `read_users`.
 
-One rule about authentication is new. When a request carries an API key and a bearer token, the API key alone decides.
-On a route with API key authentication (`ApiKeyRouter`), `current_user`, `current_token` and `UserContext` answer 401,
-also when a valid token is sent along. Use `resolved_user` or `ApiKeyContext` there.
+One rule about authentication is new. On a route with API key authentication (`ApiKeyRouter`), the API key alone decides
+who made the request, also when a bearer token is sent along: `current_user`, `current_token` and `UserContext` answer
+401 there. Use `resolved_user` or `ApiKeyContext`.
 
 ### Replacing methods of `crud_users` {#override-contract}
 
@@ -256,15 +273,15 @@ class LibraryUsers(type(crud_users)):
 crud_users.__class__ = LibraryUsers
 ```
 
-In 1.x these four methods found the session through the user object, and read the loaded roles of a user without one.
-In 2.0 they always query through the context, so they also work for a user that belongs to no session.
+In 1.x `has_permissions` found the session through the user object, and the other three read `user.roles`. In 2.0 all
+four query through the context, so they work whatever the user has loaded, and also for one that belongs to no session.
 
 ### Sessions and `kwik.database` {#sessions}
 
 | 1.18 | 2.0 |
 |---|---|
 | `session.query(Book).all()` | `(await session.scalars(select(Book))).all()` |
-| `session.execute(...)`, `flush()`, `commit()`, `refresh(...)`, `delete(...)` | the same with `await` |
+| `session.execute(...)`, `scalar(...)`, `scalars(...)`, `get(...)`, `merge(...)`, `refresh(...)`, `delete(...)`, `flush()`, `commit()`, `rollback()` | the same with `await` |
 | `session.add(...)`, `add_all(...)`, `expunge(...)` | unchanged, no `await` |
 | `with session.begin_nested():` | `async with session.begin_nested():` |
 | `savepoint = session.begin_nested()` | `savepoint = await session.begin_nested()` |
@@ -300,9 +317,9 @@ async def import_books(shelf_id: int, titles: list[str], context: UserContext) -
     return {"imported": imported}
 ```
 
-What is new in 2.0 is the price of the other way. `await session.rollback()` removes the values of all objects that
-the session holds. In 1.x the next read loaded them again; in 2.0 it raises, also for `context.user`, which every
-`create` and `update` reads. After a rollback of the whole session, write `await session.refresh(context.user)`.
+In 2.0, a rollback of the whole session has one more effect. `await session.rollback()` removes the values of all
+objects that the session holds. In 1.x the next read loaded them again; in 2.0 it raises, also for `context.user`, which
+every `create` and `update` reads. Write `await session.refresh(context.user)` after such a rollback.
 
 A time limit such as `asyncio.timeout` that ends a statement leaves the transaction invalid. Roll back before the
 session is used again.
@@ -333,8 +350,10 @@ async def create_shelf(shelf_in: ShelfDefinition, context: UserContext) -> Shelf
     return shelf
 ```
 
-- The callback runs once, after the real commit of the session and before the response is sent. The end of a savepoint
-  does not count, and a rollback drops the callback.
+- The callback runs once, after the real commit of the session and before the response is sent. A rollback of the whole
+  transaction drops it.
+- A savepoint does not count: its end does not run the callback, and one that is registered in a savepoint that is
+  rolled back still runs at the commit. So register it after the `begin_nested()` block.
 - Callbacks run in the order in which they were given. A coroutine function is awaited, any other function runs in a
   worker thread.
 - An error in a callback is logged. It does not reach the caller, and the other callbacks still run.
@@ -359,6 +378,9 @@ response needs has to be in `select_options`:
 class ShelfCRUD(AutoCRUD[UserCtx, Shelf, ShelfDefinition, ShelfUpdate, int]):
     select_options = (selectinload(Shelf.books),)
 ```
+
+`create` ignored the options in 1.x. Now it loads `shelf.books` while it is empty, and a book that is added afterwards
+with `shelf_id=shelf.id` is missing in it, without an error: `await session.refresh(shelf, ["books"])` loads it again.
 
 `update` also unloads each relationship that was loaded before, unless `select_options` names it or the model loads it
 by itself. In 1.x the roles of a user were there after an update, and this endpoint answered 200 without its last
@@ -440,6 +462,8 @@ only when the query that first brought the user into the session had the loader 
 - A user that comes through another relationship, such as `ApiKey.user`, has no roles loaded either: chain the option.
 - `session.merge(user)` no longer loads the roles. After `make_transient(user)` without loaded roles, `user.roles` is
   an empty list, without an error.
+- `Role.user_count` is a deferred column. Your own query of roles for a response with `RoleProfile` needs the option
+  `undefer(Role.user_count)`.
 - `lazy="raise"` is a good choice for your models too. The error then names the relationship, where the default one
   shows only the SQL.
 
@@ -449,8 +473,10 @@ only when the query that first brought the user into the session had the loader 
 in UTC without a time zone, and is known right after the flush. It is the moment of the flush, while `now()` was the
 beginning of the transaction and so the same in all of its rows.
 
-`creation_time` still comes from the database. kwik takes for granted that the time zone of the database is UTC, and
-logs a warning at start if it is not. Behind a connection pooler it may not find out, and then says nothing.
+`creation_time` still comes from the database. kwik assumes that the time zone of the database is UTC, and logs a
+warning at start if it is not. Behind a connection pooler it may not find out, and then says nothing. If it is not UTC,
+`creation_time` is in the time of the database and `last_modification_time` in UTC, and rows written by 1.x have both in
+the time of the database. Set the time zone to UTC, and convert the old values if you compare them.
 
 ### Auth session stores {#auth-stores}
 
@@ -458,7 +484,8 @@ The five methods of a store and the optional `revoke_user` become `async def`. `
 that is not one.
 
 A store that works on the session of the request needed an override of a private dependency in 1.x. In 2.0 the
-application takes a function that builds the store:
+application takes a function that builds the store. The report of `convert` does not name the override: look for
+`_get_auth_session_store` yourself.
 
 ```python
 # 1.18
@@ -481,7 +508,13 @@ kwik_app = Kwik(settings=settings, api_router=api_router, auth_session_store_fac
 
 The function is a plain `def` that always returns a store. `request` is `None` when the store is needed outside a
 request, as by `kwik.auth.store_for(app, session)`. `get` is called once per request now, where a route with a
-permission check called it twice.
+permission check called it twice. In tests, `IdentityAwareTestClient(client)` finds a store that the function builds, so
+its argument `auth_session_store=` can go.
+
+`get` has to read the row again when the session holds it already:
+`await self.db.get(AuthSessionRow, session_id, populate_existing=True)`. The store in the handbook of 1.18 does not.
+When two refreshes of one session come at the same time and something else in the slower request holds the row, such a
+store gives old values: the request fails, or kwik takes its token for a stolen one and revokes the session.
 
 A store that commits in a transaction of its own takes the engine from `self.db.bind`. `get_bind()` gives the sync
 engine, which an async session refuses:
@@ -520,8 +553,8 @@ async def read_label(shelf_id: int, context: UserContext) -> str:
     return await run_blocking(render_label, shelf.name)
 ```
 
-- Blocking are HTTP clients such as `requests`, clients of file storages and mail servers, sync database engines,
-  `time.sleep`, large files, and long computations.
+- These calls block: HTTP clients such as `requests`, clients of file storages and mail servers, sync database engines,
+  `time.sleep`, reading and writing large files, and long computations.
 - The function must not use the session or its objects. Give it plain values.
 - `get_password_hash`, `verify_password` and `burn_password_check` of `kwik.security` block. Their coroutines are
   `hash_password`, `check_password` and `burn_password_check_async`.
@@ -573,9 +606,11 @@ A script ends with `runner.script(main)`, which exits with the status that `main
 - `transaction()` commits at the end of the block, `transaction(commit=False)` does not. `async_session_scope` is the
   other way round: it commits only with `commit=True`.
 - `Settings` is the class or a function, not an object. It is called at the first transaction, and its value is kept.
-- Each `run` has its own event loop, engine and connection, which takes some milliseconds. Do the work of a task in one
-  `run`.
-- `run` cannot be called where an event loop runs already. There, await the coroutine function.
+- Each `run` has its own event loop and engine, and each `transaction()` its own connection, which takes some
+  milliseconds. Do the work of a task in one `run`.
+- `run` cannot be called where an event loop runs already, such as in an endpoint, and `transaction()` works only inside
+  `run`, or in a test with [`task_runner`](#tests-tools). So code that an endpoint needs too takes the session or the
+  context as a parameter.
 - A soft time limit of Celery arrives in the coroutine as a cancellation, at its next `await`. So an
   `except Exception` in the body does not see it, and sync code goes on until then. Such a task needs a hard limit too.
 - A `ContextVar` that the coroutine sets has its old value after `run`.
@@ -702,6 +737,18 @@ async def test_read_shelf(client: KwikClient, shelf: Shelf, admin_user: User) ->
 - The methods of `IdentityAwareTestClient` that send a request, its `token_for`, `Scenario().build(...)`, and what
   `user_factory`, `role_factory` and `permission_factory` give you are awaited.
 - A mock of a function that is a coroutine now has to be an `AsyncMock`.
+
+If you override a fixture of kwik, look up its row under [Fixtures](#fixtures). The report names each override (`CV081`,
+`CV082`). `engine` is an `AsyncEngine` now and no longer creates the tables: `kwik_schema` does. So an override of
+`engine` that ran your migrations becomes one of `kwik_schema`:
+
+```python
+@pytest.fixture(scope="session")
+def kwik_schema(settings: BaseKwikSettings) -> None:
+    run_migrations(settings.SQLALCHEMY_DATABASE_URI)  # your function that calls Alembic
+```
+
+An override of `session` makes it with `async with rolled_back_session(engine)`, since `client` refuses any other.
 
 ### The session of the test and the request {#tests-session}
 
@@ -871,6 +918,10 @@ app/api.py:7: error: "has_roles" returns "Coroutine[Any, Any, bool]" which does 
 app/api.py:12: error: Value of type "Coroutine[Any, Any, User]" must be used  [unused-coroutine]
 ```
 
+Run mypy in the environment of the application, where kwik is installed, as with `uv run mypy`. Elsewhere, as with
+`uvx mypy` or in a pre-commit hook with an environment of its own, it does not find kwik. `ignore_missing_imports` hides
+that, and mypy reports no missing `await` on a call of kwik.
+
 If mypy finds much else in the application, look at these two codes first.
 
 **The tests.** The plugin turns a coroutine that nobody awaits into a failure: `RuntimeWarning: coroutine
@@ -896,12 +947,13 @@ are worth a test each, one that expects the refusal.
 | `AttributeError: 'KwikAsyncSession' object has no attribute 'query'` | `session.query(...)` | `await session.scalars(select(...))`, or `prepare query` on 1.18. |
 | `'coroutine' object has no attribute 'scalar_one'`, `'coroutine' object is not iterable` | The result is used before it is awaited. | `(await session.execute(...)).scalar_one()` |
 | `coroutine '...' was never awaited` | A call without `await`; in tests possibly in an earlier test. | Search for the function in the message. |
-| `TypeError: object ... can't be used in 'await' expression` | What is awaited is no coroutine: a function that is still `def`, or a `Mock`. | Make it `async def`; use `AsyncMock`. |
-| `TypeError: 'KwikAsyncSession' object does not support the context manager protocol` | `with SessionLocal() as session:` | `async with`. |
+| `TypeError: object ... can't be used in 'await' expression`, from Python 3.14 on `'...' object can't be awaited` | What is awaited is no coroutine: a function that is still `def`, or a `Mock`. | Make it `async def`; use `AsyncMock`. |
+| `TypeError: ... object does not support the context manager protocol` | `with` on what is async now, such as `SessionLocal()` or `rolled_back_session(engine)`. | `async with`. |
+| `TypeError: ... object does not support the asynchronous context manager protocol` | `async with` on what is sync. In every test at once: your fixture `engine` gives a sync engine. | `with`. For the fixture, [override `kwik_schema`](#tests-client) instead. |
 | `MissingGreenlet: greenlet_spawn has not been called; can't call await_() here`, alone or inside a `StatementError` | An attribute is read that is not loaded: a relationship, a deferred column, or any column after a rollback. | [Load it](#relationships) with the query or with `await session.refresh(...)`. After a rollback, [refresh the object](#sessions). |
-| `InvalidRequestError: 'User.roles' is not available due to lazy='raise'` | The same for a relationship with `lazy="raise"`. | The same. |
+| `InvalidRequestError: 'User.roles' is not available due to lazy='raise'` | A relationship with `lazy="raise"` is read and not loaded. | [Load it](#relationships) with the query or with `await session.refresh(user, ["roles"])`. |
 | `ResponseValidationError` with `get_attribute_error` and the name of a field | The response model reads a relationship that is not loaded. | Name it in `select_options`, or in the options of the query. |
-| 400 with "Invalid request", nothing in the log | `model_validate` in your endpoint did the same. Its error is a `ValueError`, which kwik answers with a 400. | The same. |
+| 400 with "Invalid request", nothing in the log | `model_validate` in your endpoint reads a relationship that is not loaded. Its error is a `ValueError`, which kwik answers with a 400. | Name it in `select_options`, or in the options of the query. |
 | `NotImplementedError: asynchronous events are not implemented at this time` | `event.listen` on an async session. | [`after_commit`](#after-commit), and not `sync_session`. |
 | `ArgumentError: AsyncEngine expected, got ...` | An async session is made with `get_bind()`. | [`self.db.bind`](#auth-stores) |
 | `TypeError: seed_db must be a coroutine function (async def)` | `seed_db` is a `def`. | `async def seed_db(session, settings)`, with `await` on what it calls. |
@@ -912,7 +964,8 @@ are worth a test each, one that expects the refusal.
 | `InvalidRequestError: This session is provisioning a new connection; concurrent operations are not permitted` | Two tasks use one session, as in `asyncio.gather`. | One after the other, or a session for each. |
 | `PendingRollbackError: Can't reconnect until invalid transaction is rolled back` | A statement was cancelled, for example by a time limit. | `await session.rollback()` before the session is used again. |
 | A write is missing, without an error | A SQL error was caught, and the transaction was over. | [`begin_nested()`](#sessions) around the part that may fail. |
-| `RuntimeError: AsyncRunner.run starts an event loop, so it cannot be called where an event loop is running` | An endpoint or an async test calls `run`. | Await the coroutine function. In a test, use [`task_runner`](#tests-tools). |
+| `RuntimeError: AsyncRunner.run starts an event loop, so it cannot be called where an event loop is running` | An endpoint or an async test calls `run`. | In an endpoint, await a coroutine function that [takes the session](#tasks). In a test, await that of the task, with [`task_runner`](#tests-tools). |
+| `RuntimeError: AsyncRunner.transaction works only in a coroutine started with run() of the same runner` | An endpoint or a test awaits the coroutine function of a task. | In an endpoint, await one that [takes the session](#tasks). In a test, use [`task_runner`](#tests-tools). |
 | All requests wait for one | A blocking call in an `async def`. | [`run_blocking`](#blocking) |
 | 401 on a route with an API key | `current_user`, `current_token` or `UserContext` on it. | [`resolved_user` or `ApiKeyContext`](#endpoints) |
 | `ImportError: ... was removed in kwik 2.0` | The name is gone. | [Removed names](#removed-names) |

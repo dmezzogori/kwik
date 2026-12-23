@@ -11,29 +11,29 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 
 ### Breaking changes
 
-- **Endpoints and dependencies that get the session or a context must be `async def`** and await what they call. One that stays `def` may fail without an error; kwik names those in a warning at start. ([Endpoints and dependencies](https://davide.mezzogori.com/kwik/migration-2.0/#endpoints))
+- **Endpoints and dependencies that get the session or a context must be `async def`** and await what they call. One that stays `def` may fail without an error; kwik names those that get it from kwik directly in a warning at start. ([Endpoints and dependencies](https://davide.mezzogori.com/kwik/migration-2.0/#endpoints))
 - **`kwik.dependencies.Session`, `Context.session` and `app.state.SessionLocal` are async**: `await` on each statement, `select(...)` in place of `session.query(...)`, `async with` in place of `with`. `Context` refuses a sync session. ([Sessions](https://davide.mezzogori.com/kwik/migration-2.0/#sessions))
 - **The methods of `AutoCRUD`, `crud_users`, `crud_roles` and `crud_permissions` are coroutines**, and so are kwik's endpoint functions, `authenticate_from_token`, `verify_password_reset_token` and `forbid_privilege_escalation`. ([CRUD](https://davide.mezzogori.com/kwik/migration-2.0/#crud))
 - **`context=` is required** by `crud_users.has_permissions`, `has_roles`, `get_permissions` and `get_roles`, by `crud_roles.get_users_with` and `get_permissions_assigned_to`, by `crud_permissions.get_roles_assigned_to` and by `forbid_privilege_escalation`. Replacements of these methods have to take it. ([Replacing methods of `crud_users`](https://davide.mezzogori.com/kwik/migration-2.0/#override-contract))
 - **Relationships have to be loaded before they are read.** `User.roles`, `Role.permissions`, `Role.users` and `Permission.roles` are `lazy="raise"`; the first two came with every user and role until now. `update` unloads the relationships that `select_options` does not name. Use loader options, `select_options` or `refresh`. ([Relationships](https://davide.mezzogori.com/kwik/migration-2.0/#relationships))
-- **`AutoCRUD.get` with `select_options` always reads the row** and refreshes an object that the session holds. In 1.x it returned the object as it was. ([CRUD](https://davide.mezzogori.com/kwik/migration-2.0/#crud))
+- **`AutoCRUD.get` with `select_options` always reads the row** and refreshes an object that the session holds. In 1.x it returned the object as it was. `create` loads what the options name too: a collection whose rows are added afterwards by their foreign key has to be loaded again. ([CRUD](https://davide.mezzogori.com/kwik/migration-2.0/#crud))
 - **Auth session stores are async**: the methods of `AuthSessionStore`, its optional `revoke_user`, and the functions of `kwik.auth` that use a store. `Kwik` refuses a store with a sync method. ([Auth session stores](https://davide.mezzogori.com/kwik/migration-2.0/#auth-stores))
 - **`seed_db` must be `async def`**, or `Kwik(...)` raises `TypeError`.
-- **An API key decides alone who made a request.** On a route with API key authentication, `current_user`, `current_token` and `UserContext` answer 401, also when a bearer token is sent along. Use `resolved_user` or `ApiKeyContext`.
+- **On a route with API key authentication, the key alone decides who made the request.** `current_user`, `current_token` and `UserContext` answer 401 there, also when a bearer token is sent along. Use `resolved_user` or `ApiKeyContext`.
 - **Overrides of kwik's private authentication dependencies may no longer reach what they did**: one of `get_token` does not reach `current_user` and `UserContext`. The table of names says what to override.
-- **The testing plugin is async.** It needs `asyncio_mode = "auto"` and `asyncio_default_fixture_loop_scope = "session"`, `client` is an async client of `httpx2`, the factories and `Scenario.build` are awaited, and the application has a session of its own in tests: flush before a request. `engine` is an `AsyncEngine`, and `kwik_schema` creates the tables. ([What changes in the tests](https://davide.mezzogori.com/kwik/migration-2.0/#tests))
+- **The testing plugin is async.** It needs `asyncio_mode = "auto"` and `asyncio_default_fixture_loop_scope = "session"`, and refuses to run with `-p no:warnings` or `-p no:unraisableexception`. `client` is an async client of `httpx2`, the factories and `Scenario.build` are awaited, and the application has a session of its own in tests: flush before a request. `engine` is an `AsyncEngine`, and `kwik_schema` creates the tables: an override of `engine` that ran migrations becomes one of `kwik_schema`. ([What changes in the tests](https://davide.mezzogori.com/kwik/migration-2.0/#tests))
 
 ### Added
 
 - **`Kwik(auth_session_store_factory=...)`** builds the auth session store for each request, on its database session, so a SQL store needs no dependency override. `kwik.auth.store_for(app, session)` gives the store to code outside a request.
-- **`kwik.database`**: `create_async_engine`, `create_async_session_factory`, `create_async_session`, `async_session_scope` and `KwikAsyncSession`. The sync functions stay, for Alembic and offline tools.
-- **`kwik.database.after_commit(session, fn, ...)`** runs a function once the transaction of the session has committed, and drops it on a rollback. Coroutine functions are awaited, others run in a worker thread. `drain_after_commit` is for commits that go past the session.
+- **`kwik.database`**: `create_async_engine`, `create_async_session_factory`, `create_async_session`, `async_session_scope` and `KwikAsyncSession`. When the rollback after an error fails too, `async_session_scope` raises the original error and logs the other one; `session_scope` raises that of the rollback, as before. The sync functions stay, for Alembic and offline tools.
+- **`kwik.database.after_commit(session, fn, ...)`** runs a function once the transaction of the session has committed, and drops it when that transaction is rolled back. The rollback of a savepoint does not drop it. Coroutine functions are awaited, others run in a worker thread. `drain_after_commit` is for commits that go past the session.
 - **`kwik.database.on_engine_created(callback)`** calls a function with every engine that kwik creates, for example to instrument it.
 - **`kwik.runner.AsyncRunner`** runs coroutine functions from Celery tasks and scripts and gives them a session. The exception of a soft time limit cancels the coroutine and rolls back its transaction.
 - **`kwik.bridge`** (`call_sync`, `session`, `wait`) lets the functions that a library calls synchronously use the async session.
 - **`kwik.concurrency.run_blocking`** runs a blocking call in a worker thread. `kwik.security` has the coroutines `hash_password`, `check_password` and `burn_password_check_async`, which use it.
 - **`awaitable_attrs` on all models**: `Base` derives from SQLAlchemy's `AsyncAttrs`.
-- **Warnings at start**: endpoints and dependencies that get an async session and are not `async def`; dependency overrides in production, which slow down every request; a database whose time zone is not UTC.
+- **Warnings at start**: endpoints and dependencies that get the session or a context from kwik directly and are not `async def`; dependency overrides in production, which slow down every request; a database whose time zone is not UTC.
 - **Types**: kwik ships `py.typed`, so mypy finds a missing `await` on a call of kwik.
 - **Testing**: `KwikClient` with `sibling` and `after_request`, `is_refresh`, and the fixtures `concurrent_client` (requests at the same time, with real commits, on a copy of the database), `sibling_session`, `task_runner` (tasks of `AsyncRunner` on the test's connection), `sync_session`, `sync_engine` and `kwik_schema`, and `bind_app_sessions`. A coroutine that is never awaited fails the test, and so do asyncio tasks that a test leaves running.
 - **`kwik-migrate`**, a tool that prepares a 1.18 application for the move and converts it. It is a package of its own, in [`tools/kwik-migrate`](tools/kwik-migrate/README.md).
@@ -43,6 +43,7 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 - **`last_modification_time` is set by the application**, in naive UTC, and not by the database. It is known right after the flush, and is the moment of the flush, not the beginning of the transaction.
 - `crud_users.get_permissions` and `get_roles` run one query each, whatever the user has loaded, and return their lists in the order of assignment. `has_permissions` no longer reads the loaded roles of a user that belongs to no session.
 - A user is loaded without roles and permissions, so requests with a bearer token send fewer statements. The token is decoded, its auth session checked and its user loaded once per request, however many dependencies need them.
+- When a client leaves a streaming response during a statement, the last commit can fail. kwik then rolls back and logs one warning.
 - `import kwik` no longer imports `kwik.testing`, and with it pytest and Testcontainers. The attribute `kwik.testing` imports it on first use.
 - `assert_max_queries` takes a session or an engine. Its first parameter is called `target`; it was `session`.
 - In tests, `admin_user` and `regular_user` are put back to what they were after each test. `user_factory(admin=True)` and `Scenario.with_admin_user` send far fewer statements.
@@ -50,12 +51,10 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 
 ### Fixed
 
-- **The connection pool could block itself under load.** In 1.x a request held its database connection while it waited for a thread, and the threads waited for a connection. With many requests at once, both waited until `POSTGRES_POOL_TIMEOUT`, and requests failed. A request needs no thread to go on now.
+- **The connection pool could block itself under load.** In 1.x a request held its database connection while it waited for a thread, and the threads waited for a connection. With many requests at once, both waited until `POSTGRES_POOL_TIMEOUT`, and requests failed. A request to an `async def` endpoint needs no thread to go on now.
 - **The auth session was read twice** on a route with a permission check, and the token was decoded twice. Both happen once per request now.
 - **Every user came with its roles and every role with its permissions**, in statements of their own, whether anything used them or not.
 - **WebSocket routes did not work in a `Kwik` application**, not even one without dependencies. They do now, with `Session`, `Settings` and `AuthSessions`.
-- A client that leaves a streaming response during a statement causes one warning in the log, and no server error.
-- When the rollback after an error fails too, `async_session_scope` raises the original error and logs the other one. `session_scope` raised that of the rollback.
 - `Scenario` keeps copies of the lists of roles and permissions that it is given. It added the admin role to the caller's own list.
 
 ### Removed
