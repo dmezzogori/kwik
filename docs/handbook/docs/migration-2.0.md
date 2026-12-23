@@ -29,7 +29,7 @@ These names are gone:
 | Removed | Use instead |
 |---|---|
 | `kwik.crud.autocrud._sort_query` | `kwik.crud.sort_query` |
-| `kwik.testing.fixtures.worker_client`, the module | The package `kwik.testing.fixtures`, which has the fixtures `auth_store`, `client`, `kwik_allowed_thread_prefixes` and `kwik_app`, and `DEFAULT_ALLOWED_THREAD_PREFIXES`. |
+| The names of the module `kwik.testing.fixtures.worker_client` | The package `kwik.testing.fixtures`, which has the fixtures `auth_store`, `client`, `kwik_allowed_thread_prefixes` and `kwik_app`, and `DEFAULT_ALLOWED_THREAD_PREFIXES`. |
 | `WorkerClient` and `WorkerClientRegistry` of that module, and its fixture `_kwik_worker_clients` | The fixture `client`, which starts the application once per worker and checks what each test leaves running. |
 | `IdentityAwareTestClient._get_auth_token` | `IdentityAwareTestClient.token_for`, which is awaited. |
 
@@ -37,6 +37,13 @@ An import of one of them from its 1.x module, or from `kwik.testing.fixtures` wh
 `ImportError` that names the replacement, if there is one, and links to this section. `hasattr(module, name)` raises the
 same error for these names instead of returning `False`. `_get_auth_token` is a method, so a call of it raises Python's
 own `AttributeError`.
+
+The module `worker_client` itself is still there, without names: `import kwik.testing.fixtures.worker_client` alone
+raises nothing, and as an entry of `pytest_plugins` it gives no fixtures. Use `kwik.testing.fixtures` there.
+
+`WorkerClient` was also the way to a client of another application than that of `kwik_app`. In 2.0, write a fixture that
+starts that application with `LifespanTask(app)` of `kwik.testing.lifespan`, and gives a `KwikClient(app)` of
+`kwik.testing` inside `async with bind_app_sessions(app, session):` of `kwik.testing.fixtures`.
 
 ## How to read the table
 
@@ -329,11 +336,11 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES` | attribute | unchanged | Thread-name prefixes the leak check allows. |
 | `kwik.testing.fixtures._kwik_lifespans` | fixture | new | Internal; the running lifespan of each application the tests of a worker used. |
 | `kwik.testing.fixtures._kwik_shared_users` | fixture | new | Internal, autouse; puts admin_user and regular_user back to what they were after each test. |
-| `kwik.testing.fixtures.auth_store` | fixture | unchanged | The store kwik_app is configured with; 2.0 has no worker_client module. Also importable as `kwik.testing.fixtures.worker_client.auth_store`. |
+| `kwik.testing.fixtures.auth_store` | fixture | unchanged | The store kwik_app is configured with. |
 | `kwik.testing.fixtures.bcrypt_memo._kwik_bcrypt_memo` | fixture | unchanged | Autouse; memoizes bcrypt for the session. Also importable as `kwik.testing.fixtures._kwik_bcrypt_memo`. |
 | `kwik.testing.fixtures.bcrypt_memo._kwik_bcrypt_memo_scope` | fixture | unchanged | Autouse; scopes the memo to each test. Also importable as `kwik.testing.fixtures._kwik_bcrypt_memo_scope`. |
 | `kwik.testing.fixtures.bind_app_sessions` | function | new | Points app.state.SessionLocal at sessions on the connection of a rolled_back_session session until the block exits. Used with `async with`. |
-| `kwik.testing.fixtures.client` | fixture | retyped | An async client whose requests run on sessions bound to the test's connection; 2.0 has no worker_client module. Also importable as `kwik.testing.fixtures.worker_client.client`. |
+| `kwik.testing.fixtures.client` | fixture | retyped | An async client whose requests run on sessions bound to the test's connection. |
 | `kwik.testing.fixtures.concurrent_client` | fixture | new | A client whose requests may run at the same time, with real commits, on a clone of the worker's database. |
 | `kwik.testing.fixtures.core_fixtures.admin_context` | fixture | unchanged | Context over the test's AsyncSession with the admin user. Also importable as `kwik.testing.fixtures.admin_context`. |
 | `kwik.testing.fixtures.core_fixtures.admin_user` | fixture | unchanged | Seeded once; detached, with its roles and permissions loaded, and put back to that after each test. Also importable as `kwik.testing.fixtures.admin_user`. |
@@ -348,18 +355,22 @@ including the paths of the instances `crud_users`, `crud_roles` and `crud_permis
 | `kwik.testing.fixtures.factories.permission_factory` | fixture | retyped | The factory is an async callable. Also importable as `kwik.testing.fixtures.permission_factory`, `kwik.testing.permission_factory`. |
 | `kwik.testing.fixtures.factories.role_factory` | fixture | retyped | The factory is an async callable. Also importable as `kwik.testing.fixtures.role_factory`, `kwik.testing.role_factory`. |
 | `kwik.testing.fixtures.factories.user_factory` | fixture | retyped | The factory is an async callable. Also importable as `kwik.testing.fixtures.user_factory`, `kwik.testing.user_factory`. |
-| `kwik.testing.fixtures.kwik_allowed_thread_prefixes` | fixture | unchanged | Thread-name prefixes the leak check allows; override to add your own; 2.0 has no worker_client module. Also importable as `kwik.testing.fixtures.worker_client.kwik_allowed_thread_prefixes`. |
-| `kwik.testing.fixtures.kwik_app` | fixture | unchanged | Builds the application; its lifespan starts the first time client uses it; 2.0 has no worker_client module. Also importable as `kwik.testing.fixtures.worker_client.kwik_app`. |
+| `kwik.testing.fixtures.kwik_allowed_thread_prefixes` | fixture | unchanged | Thread-name prefixes the leak check allows; override to add your own. |
+| `kwik.testing.fixtures.kwik_app` | fixture | unchanged | Builds the application; its lifespan starts the first time client uses it. |
 | `kwik.testing.fixtures.kwik_schema` | fixture | new | Creates the tables on engine and drops them at the end; override to skip or change it. |
 | `kwik.testing.fixtures.sibling_session` | fixture | new | A second session on the test's connection. |
 | `kwik.testing.fixtures.sync_engine` | fixture | new | Sync engine for code that stays sync. |
 | `kwik.testing.fixtures.sync_session` | fixture | new | Sync session on its own rolled-back connection. |
 | `kwik.testing.fixtures.task_runner` | fixture | new | Puts the transactions of every AsyncRunner on the test's connection. |
 | `kwik.testing.fixtures.transactions.rolled_back_session` | function | retyped | An async context manager over an AsyncConnection: async with rolled_back_session(engine) as session. Used with `async with`. Also importable as `kwik.testing.fixtures.rolled_back_session`. |
-| `kwik.testing.fixtures.worker_client.DEFAULT_ALLOWED_THREAD_PREFIXES` | attribute | removed | Removed with the module; the name stays in the fixtures package. Replaced by `kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES`. |
+| `kwik.testing.fixtures.worker_client.DEFAULT_ALLOWED_THREAD_PREFIXES` | attribute | removed | The name stays in the fixtures package. Replaced by `kwik.testing.fixtures.DEFAULT_ALLOWED_THREAD_PREFIXES`. |
 | `kwik.testing.fixtures.worker_client.WorkerClient` | class | removed | Replaced by the checks the client fixture runs. Also importable as `kwik.testing.fixtures.WorkerClient`. |
 | `kwik.testing.fixtures.worker_client.WorkerClientRegistry` | class | removed | Replaced by the checks the client fixture runs. |
 | `kwik.testing.fixtures.worker_client._kwik_worker_clients` | fixture | removed | Internal; removed with WorkerClient. Also importable as `kwik.testing.fixtures._kwik_worker_clients`. |
+| `kwik.testing.fixtures.worker_client.auth_store` | fixture | removed | The fixture stays in the fixtures package. Replaced by `kwik.testing.fixtures.auth_store`. |
+| `kwik.testing.fixtures.worker_client.client` | fixture | removed | The fixture stays in the fixtures package. Replaced by `kwik.testing.fixtures.client`. |
+| `kwik.testing.fixtures.worker_client.kwik_allowed_thread_prefixes` | fixture | removed | The fixture stays in the fixtures package. Replaced by `kwik.testing.fixtures.kwik_allowed_thread_prefixes`. |
+| `kwik.testing.fixtures.worker_client.kwik_app` | fixture | removed | The fixture stays in the fixtures package. Replaced by `kwik.testing.fixtures.kwik_app`. |
 | `kwik.testing.is_refresh` | function | new | True for a statement with which the client reads the objects a test holds again; for a before_cursor_execute listener. |
 | `kwik.testing.query_counting.assert_max_queries` | function | retyped | Takes an AsyncSession or an AsyncEngine as its first parameter, renamed from session to target. Also importable as `kwik.testing.assert_max_queries`. |
 | `kwik.testing.scenario.Scenario` | class | unchanged | Also importable as `kwik.testing.Scenario`. |

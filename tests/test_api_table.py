@@ -87,9 +87,6 @@ KIND_CHECKS: dict[str, Callable[[object], bool]] = {
     "instance": lambda obj: not (inspect.isclass(obj) or inspect.isfunction(obj) or inspect.ismodule(obj)),
     "attribute": lambda _obj: True,
 }
-# The 1.x modules that have no name in 2.0, only an error that says what to use instead. A name that stays is in the
-# package: its path below one of these modules is an alias of its row, which 2.0 no longer has, and never its name.
-DELETED_MODULES = ("kwik.testing.fixtures.worker_client",)
 # What the error for a removed name says, which is an `ImportError`; tests/test_removed_names.py checks all of it.
 REMOVED_IN_2_0 = "was removed in kwik 2.0"
 APP_STATE = "app.state."
@@ -234,11 +231,6 @@ def resolves(name: str) -> bool:
     return True
 
 
-def in_deleted_module(name: str) -> bool:
-    """Return whether a dotted name is below one of `DELETED_MODULES`."""
-    return name.startswith(tuple(f"{module}." for module in DELETED_MODULES))
-
-
 def is_public_module(name: str) -> bool:
     """Return whether the names of the module are public: no part of its path is private, nor is it a testing module."""
     if any(part.startswith("_") for part in name.split(".")):
@@ -368,14 +360,11 @@ def check_removed_row(symbol: dict[str, Any]) -> None:
 
 
 def check_kept_row(symbol: dict[str, Any]) -> None:
-    """Check that 2.0 has what a row names, new names included, at each of its paths and as the row describes it."""
+    """Check that 2.0 has what a row names, new names included, by its name and every alias, as the row describes it."""
     name = symbol["name"]
     obj = resolve_defined(name)
     for alias in symbol["aliases"]:
-        if in_deleted_module(alias):
-            assert not resolves(alias), f"{alias} still exists"
-        else:
-            assert underlying(resolve_public(alias)) is underlying(obj), alias
+        assert underlying(resolve_public(alias)) is underlying(obj), alias
     if symbol["instance_of"]:
         assert isinstance(obj, resolve_public(symbol["instance_of"])), name
     if symbol["kind"] == "class":
@@ -390,7 +379,7 @@ def check_kept_row(symbol: dict[str, Any]) -> None:
 
 
 def test_rows_resolve_against_2_0() -> None:
-    """Every row that is not removed names what 2.0 has, as described, and every removed one what it has not."""
+    """Each path of a row that is not removed leads to what 2.0 has, as described, and none of a removed one does."""
     for symbol in load_table()["symbol"]:
         if symbol["replacement"]:
             resolve_public(symbol["replacement"])
@@ -411,26 +400,15 @@ def test_a_removed_row_whose_name_exists_is_found() -> None:
 
 
 def test_names_that_cannot_be_imported() -> None:
-    """The rows that `is_importable` leaves out are those of `app.state` and one closure, which is a coroutine."""
+    """The rows left out are those of `app.state` and one closure, which is a coroutine; none of them has an alias."""
     left_out = [symbol for symbol in load_table()["symbol"] if not is_importable(symbol["name"])]
+    assert not any(symbol["aliases"] for symbol in left_out)
     (closure,) = [symbol for symbol in left_out if not symbol["name"].startswith(APP_STATE)]
 
     check = has_permission("users:read").dependency
     assert row_name(check) == closure["name"]
     assert closure["fate"] == "coroutine"
     assert inspect.iscoroutinefunction(check)
-
-
-def test_names_that_stay_are_not_named_by_a_deleted_module() -> None:
-    """A name that stays is named by a path that stays; its path in a deleted module is an alias."""
-    kept = [
-        symbol
-        for symbol in load_table()["symbol"]
-        if symbol["fate"] != "removed" and any(in_deleted_module(path) for path in (symbol["name"], *symbol["aliases"]))
-    ]
-    assert kept
-    for symbol in kept:
-        assert not in_deleted_module(symbol["name"]), symbol["name"]
 
 
 def test_resolve_defined_reports_only_its_own_missing_modules(monkeypatch: pytest.MonkeyPatch) -> None:

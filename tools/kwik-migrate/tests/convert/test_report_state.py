@@ -234,6 +234,7 @@ def test_code_in_a_message(tmp_path: Path) -> None:
         "from kwik.testing import fixtures\nclass Client(fixtures.WorkerClient): ...  # CV080\n",
         # Names that stay, and names of the project.
         "from kwik.crud.autocrud import AutoCRUD, sort_query\n",
+        "from kwik.testing.fixtures import auth_store, client, kwik_allowed_thread_prefixes, kwik_app\n",
         "from kwik.crud import autocrud\nautocrud.sort_query()\n",
         "class WorkerClient: ...\nWorkerClient()\n",
         "from kwik.testing.fixtures import *\ndef f(c: WorkerClient): ...\n",
@@ -309,6 +310,21 @@ def test_removed_fixture_that_a_test_requests(tmp_path: Path) -> None:
     refresh = "What `session` holds is not read again after a request, so `await session.refresh(x)`"
     for name in ("LifespanTask(app)", "bind_app_sessions(app, session)", "KwikClient(app)", of_test, refresh):
         assert name in entry.fix
+
+
+CONFTEST = """from kwik.testing.fixtures.worker_client import auth_store, kwik_app  # CV080 CV080
+from kwik.testing.fixtures.worker_client import client  # CV080
+from kwik.testing.fixtures import worker_client
+allowed = worker_client.kwik_allowed_thread_prefixes  # CV080
+"""
+
+
+def test_fixtures_that_a_conftest_imports_from_the_module_that_2_0_emptied(tmp_path: Path) -> None:
+    """Each import is reported with the path that stays; a parameter with the name of the fixture is not."""
+    write(tmp_path / "tests/conftest.py", CONFTEST)
+    entries = check(tmp_path, "", "def test_a(client, kwik_app, auth_store):\n    client.get('/')\n")
+    names = ("auth_store", "kwik_app", "client", "kwik_allowed_thread_prefixes")
+    assert [entry.fix for entry in entries] == [f"use `kwik.testing.fixtures.{name}`" for name in names]
 
 
 def test_removed_names_of_an_overlay(tmp_path: Path) -> None:

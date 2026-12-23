@@ -32,8 +32,9 @@ if not TOOL_ROOT.is_dir():
 
 GUIDE = "https://davide.mezzogori.com/kwik/migration-2.0/#removed-names"
 FIXTURES_MODULE = "kwik.testing.fixtures"
-# The 1.x module of the test client; its fixtures are in the package, and 2.0 keeps only the errors here.
+# The 1.x module of the test client, which has no names in 2.0, and those of its fixtures, which are in the package.
 WORKER_CLIENT_MODULE = f"{FIXTURES_MODULE}.worker_client"
+WORKER_CLIENT_FIXTURES = ("auth_store", "client", "kwik_allowed_thread_prefixes", "kwik_app")
 # Names that Python, pytest, `inspect` and `mock` ask of modules, and one with a typo.
 NAMES_NO_MODULE_HAS = ("__path__", "__wrapped__", "__all__", "pytest_plugins", "pytestmark", "_sort_querry")
 
@@ -46,22 +47,13 @@ REMOVED = {
     if symbol["fate"] == "removed" and symbol["kind"] != "method"
     for path in (symbol["name"], *symbol["aliases"])
 }
-# The path that stays of each name that 2.0 has, by its path in the 1.x module of the test client.
-MOVED = {
-    alias: symbol["name"]
-    for symbol in SYMBOLS
-    if symbol["fate"] != "removed"
-    for alias in symbol["aliases"]
-    if alias.startswith(f"{WORKER_CLIENT_MODULE}.")
-}
-ERRORS = REMOVED | MOVED
-MODULES = sorted({path.rpartition(".")[0] for path in ERRORS})
+MODULES = sorted({path.rpartition(".")[0] for path in REMOVED})
 
 
 def expected_text(path: str) -> str:
     """Return the text of the error for a removed path."""
     name = path.rpartition(".")[2]
-    replacement = f", use {ERRORS[path]}" if ERRORS[path] else ""
+    replacement = f", use {REMOVED[path]}" if REMOVED[path] else ""
     return f"{name} was removed in kwik 2.0{replacement}; see the migration guide: {GUIDE}"
 
 
@@ -70,14 +62,25 @@ def slug(heading: str) -> str:
     return re.sub(r"[-\s]+", "-", re.sub(r"[^\w\s-]", "", heading).strip().lower())
 
 
-def test_table_has_removed_and_moved_names() -> None:
-    """The table gives names with and without a replacement, and names of the 1.x module that the package keeps."""
+def test_table_has_removed_names() -> None:
+    """The table gives names with and without a replacement, of each module that 2.0 took some from."""
     assert set(map(bool, REMOVED.values())) == {True, False}
-    assert MOVED
-    assert {WORKER_CLIENT_MODULE, FIXTURES_MODULE, "kwik.crud.autocrud"} == set(MODULES)
+    assert {WORKER_CLIENT_MODULE, FIXTURES_MODULE, "kwik.crud.autocrud"} <= set(MODULES)
 
 
-@pytest.mark.parametrize("path", sorted(ERRORS))
+@pytest.mark.parametrize("name", WORKER_CLIENT_FIXTURES)
+def test_fixture_of_the_1_x_module_has_a_removed_row(name: str) -> None:
+    """The path in the 1.x module is gone, and its row names the path in the package, which stays."""
+    assert REMOVED[f"{WORKER_CLIENT_MODULE}.{name}"] == f"{FIXTURES_MODULE}.{name}"
+
+
+def test_star_import_from_the_1_x_module_says_where_to_read() -> None:
+    """A conftest that takes its fixtures by `import *` gets the error, and not a module without names."""
+    with pytest.raises(ImportError, match=rf" was removed in kwik 2\.0, use {FIXTURES_MODULE}\.\w+; see .*{GUIDE}$"):
+        exec(f"from {WORKER_CLIENT_MODULE} import *", {})  # noqa: S102 - the statement that a conftest has
+
+
+@pytest.mark.parametrize("path", sorted(REMOVED))
 def test_import_of_a_removed_name_says_where_to_read(path: str) -> None:
     """`from module import name` names the replacement, when there is one, and the migration guide."""
     module, _, name = path.rpartition(".")
@@ -88,7 +91,7 @@ def test_import_of_a_removed_name_says_where_to_read(path: str) -> None:
     assert str(raised.value) == expected_text(path)
 
 
-@pytest.mark.parametrize("path", sorted(ERRORS))
+@pytest.mark.parametrize("path", sorted(REMOVED))
 def test_attribute_of_a_removed_name_says_where_to_read(path: str) -> None:
     """`module.name` gives the same error, and so does `hasattr`, which does not return False."""
     module_name, _, name = path.rpartition(".")

@@ -13,3 +13,5 @@ if not TYPE_CHECKING:
         {name: f"{_package.__name__}.{name}" for name in _package.__all__}
         | dict.fromkeys(("WorkerClient", "WorkerClientRegistry", "_kwik_worker_clients")),
     )
+    # For `import *`, which asks for each of these names and so gets the error. Without it, it would import nothing.
+    __all__ = _package.__all__
