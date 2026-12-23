@@ -145,6 +145,7 @@ def convert_files(tmp_path: Path, files: dict[str, str]) -> Project:
 
     The result is written back and converted again, which must change nothing, and which gives no code that the first
     run did not. A call that nothing awaits has another one then, since its function is a coroutine function already.
+    What is left of an entry that says several things of a fixture has one of its own.
     """
     write_files(tmp_path, {"pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.m"]\n'} | files)
     config = Config.load(tmp_path)
@@ -157,7 +158,9 @@ def convert_files(tmp_path: Path, files: dict[str, str]) -> Project:
     assert again.sources == {}
     codes = {entry.code for entry in result.entries}
     is_dropped = not codes.isdisjoint({"CV011", "CV022", "CV030", "CV054"})
-    assert {entry.code for entry in again.entries} <= codes | ({"CV010"} if is_dropped else set())
+    is_joined = any("kwik_schema" in (entry.fix or "") for entry in result.entries)
+    more = {"CV010"} if is_dropped else set()
+    assert {entry.code for entry in again.entries} <= codes | more | ({"CV083"} if is_joined else set())
     texts = {tmp_path / name: text for name, text in files.items() if name.endswith(".py")} | result.sources
     return Project(
         {path.relative_to(tmp_path).as_posix(): text for path, text in texts.items()}, result.entries, result

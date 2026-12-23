@@ -771,6 +771,16 @@ def test_a_transaction_of_a_fixture(tmp_path: Path, fixture: str) -> None:
     assert [(entry.code, entry.message) for entry in project.entries] == [("CV032", message)]
 
 
+def test_a_parameter_with_the_name_of_a_fixture(tmp_path: Path) -> None:
+    """What ``parametrize`` gives is another object, and nothing says that it is the transaction."""
+    test = (
+        "import pytest\nfrom sqlalchemy.ext.asyncio import AsyncSession\nfrom vendor import made\n"
+        "@pytest.fixture\ndef tx(s: AsyncSession):\n    yield s.begin_nested()\n"
+        "@pytest.mark.parametrize('tx', [made()])\ndef test_it(tx):\n    tx.commit()\n"
+    )
+    assert convert_files(tmp_path, {"tests/test_it.py": test}).codes == ["CV010"]
+
+
 UNIT = (
     "from sqlalchemy.ext.asyncio import AsyncSession\nclass Base:\n    def begun(self):\n        raise TypeError\n"
     "class Unit(Base):\n    def __init__(self, s: AsyncSession):\n        self.s = s\n"

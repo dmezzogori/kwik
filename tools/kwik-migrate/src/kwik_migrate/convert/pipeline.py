@@ -97,7 +97,7 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
     entries += [
         *(replace(error, fix=CORRECT_IT, severity="edit") for error in index.parse_errors),
         *analysis.entries,
-        *(found for report in REPORTS for found in report(analysis, config)),
+        *tests_graph.joined(found for report in REPORTS for found in report(analysis, config)),
     ]
     result = ConvertResult({}, entries, {}, {})
     for module in index.iter_modules():

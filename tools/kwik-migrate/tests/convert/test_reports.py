@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from kwik_migrate.convert import advice, contexts, findings, report_state
+from kwik_migrate.convert import advice, contexts, findings, report_state, tests_graph
 from kwik_migrate.convert.config import Config
 from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.convert.pipeline import ConvertResult, convert
@@ -52,6 +52,18 @@ KEPT = f"@on('a')\n{FETCH}"
 """Decorators that keep a function in a table, alone or in an object, and one that they keep."""
 HOLDS = "def main():\n    Holder()\n"
 """Code of the sync side that makes such an object."""
+TOTAL = "def total(session: Session):  # CV021\n    return session.scalar(1)\n"
+"""A function that stays sync, which tests give a session."""
+FIXTURE = "@pytest.fixture\ndef "
+FACTORY = f"{FIXTURE}make(admin_context):\n    def _make():\n        return {KWIK}\n    return _make\n"
+"""A fixture that gives a function which becomes a coroutine function."""
+BOUND = (
+    "from celery import shared_task\n@shared_task(bind=True)\ndef task(self, x):  # CV040\n"
+    "    engine = create_engine(1)\n"
+    "    with session_scope(session=create_session(engine), commit=True) as db:\n        "
+)
+"""A task of Celery that cannot be split."""
+OWN_CONTEXT = "of_context(Context(create_session(create_engine(1)), None))"
 
 
 @dataclass(frozen=True)
@@ -61,15 +73,16 @@ class Meeting:
 
     A comment ``# CV021`` at the end of a line says that the line has an entry with that code, and no other one: that
     of the rule that wins, and not the ``left`` one. ``kept`` is code of a module that stays sync, and has the names of
-    the other one. The entries of one that ``is_lost`` are not there in a second run, when nobody corrected anything:
-    a function is only given away, an engine became async in code that stays sync, or a coroutine that was one before
-    goes out of sight.
+    the other one. ``test`` is code of a module of tests, which has the names of both. The entries of one that
+    ``is_lost`` are not there in a second run, when nobody corrected anything: a function is only given away, an engine
+    became async in code that stays sync, or a coroutine that was one before goes out of sight.
     """
 
     left: str
     source: str
     kept: str = ""
     is_lost: bool = False
+    test: str = ""
 
 
 MEETINGS = [
@@ -542,6 +555,162 @@ MEETINGS = [
             "    s.scalar(1)\n    requests.get(1)\n"
         ),
     ),
+    # -- a test that is left because of sync code: awaiting what else it does is a part of the edit that it needs
+    *(
+        Meeting(
+            code,
+            f"import requests\n{REPO}{LOAD}def on(s): ...\n",
+            kept=TOTAL,
+            test=f"{start}def test_a(session, x):  # CV054\n    total(session)\n    {line}\n",
+        )
+        for start in ("", "async ")
+        for code, line in (
+            ("CV010", "x.load(1)"),
+            ("CV010", "x.commit()"),
+            ("CV022", "asyncio.to_thread(session.commit)"),
+            ("CV025", "session.bulk_save_objects([])"),
+            ("CV030", "made(lambda: load())"),
+            ("CV032", "x.t = session.begin()"),
+            ("CV034", "any(load() for _ in 'ab')"),
+            ("CV035", "sqlalchemy.inspect(x).session"),
+            ("CV037", "book = session.get(Book, 1)\n    session.expire(book)\n    made(book.id)"),
+            ("CV039", "session.query(Book)"),
+            ("CV045", "made(session.get(Book, 1).shelf)"),
+            ("CV072", "event.listen(session, 'after_commit', on)"),
+        )
+    ),
+    # What it leaves to other code, or asks of it, is another cause.
+    Meeting(
+        "CV054",
+        f"{LOAD}def other():\n    load()\n",
+        kept=TOTAL,
+        test=(
+            "import inspect\ndef test_a(session, x):  # CV054\n    total(session)\n"
+            "    x.app.state.SessionLocal()  # CV036\n    made(load)  # CV011\n"
+            "    if inspect.iscoroutinefunction(load):  # CV033\n        made()\n"
+        ),
+    ),
+    # One with a sync session of its own is right as it is, but for what it does besides.
+    Meeting(
+        "CV054",
+        f"{REPO}",
+        kept=TOTAL,
+        test=(
+            "def test_a(x):\n    own = create_session(create_engine(1))\n    own.flush()\n    total(own)\n"
+            "    x.load(1)  # CV010\n"
+        ),
+    ),
+    # Code of the application that only such a test uses keeps the session that the test then gives it.
+    Meeting(
+        "CV054",
+        "def used(session: Session):  # CV021\n    session.scalar(1)\n",
+        kept=TOTAL,
+        test="def test_a(session):  # CV054\n    total(session)\n    used(session)\n",
+    ),
+    # -- code of the application that tests run: what blocks there blocks no one else, nor does a session of its own
+    Meeting(
+        "CV070",
+        "import requests\ndef fetch():\n    requests.get(1)\n",
+        test="def test_a(session):\n    session.flush()\n    fetch()\n    requests.get(2)\n",
+    ),
+    Meeting(
+        "CV024",
+        f"def used():  # CV021\n    {OWN}",
+        test="def test_a(session):\n    session.flush()\n    used()\n",
+    ),
+    # A task that is left has its entry, whoever else uses what it leads to, and a test that is left has its own.
+    Meeting(
+        "CV021",
+        (f"{BOUND}only(db)\ndef only(db: Session):\n    db.scalar(1)\n    {KWIK}\n"),
+        kept=TOTAL,
+        test="def test_a(session):  # CV054\n    total(session)\n    task(1)\n    only(session)\n",
+    ),
+    Meeting(
+        "CV010",
+        f"{BOUND}x.save(db)\n        {KWIK}\n",
+        test=f"{FACTORY}def test_a(make):\n    task(make)  # CV011\n",
+        is_lost=True,
+    ),
+    # -- what is said of a test or fixture as a whole has one place
+    Meeting(
+        "CV082",
+        "",
+        kept="def of_context(ctx):  # CV021\n    ctx.session.scalar(1)\n",
+        test=f"{FIXTURE}regular_user(session):  # CV027\n    {OWN_CONTEXT}\n    return 1\n",
+    ),
+    Meeting(
+        "CV027",
+        "",
+        kept="def of_context(ctx):  # CV021\n    ctx.session.scalar(1)\n",
+        test=(
+            f"{FIXTURE}admin_user(session):  # CV081\n    session.flush()\n    of_context(session)\n"
+            f"    {OWN_CONTEXT}\n    return 1\n"
+        ),
+    ),
+    Meeting(
+        "CV083",
+        "",
+        kept="def of_context(ctx):  # CV021\n    ctx.session.scalar(1)\n",
+        test=f"def test_a(engine):  # CV027\n    made(engine, Book)\n    {OWN_CONTEXT}\n",
+    ),
+    Meeting(
+        "CV083",
+        "",
+        test="def test_a(engine):  # CV083\n    create_session(engine).scalar(select(Book))\n",
+    ),
+    # What a fixture does beside giving another object than kwik's.
+    Meeting(
+        "CV081",
+        "",
+        test=(
+            f"{FIXTURE}engine(settings):  # CV081\n    own = create_engine(settings)\n"
+            "    sqlalchemy.inspect(own)  # CV030\n    return own\n"
+        ),
+    ),
+    # -- a function that a fixture or a test gives away
+    Meeting("CV010", "", test=f"{FACTORY.replace('return _make', 'return partial(_make)')}def test_a(make): make()\n"),
+    Meeting(
+        "CV010",
+        "",
+        test=(
+            f"{FIXTURE}ready(request):\n    request.addfinalizer(partial(crud_users.get, entity_id=1))  # CV030\n"
+            "    return 1\n"
+        ),
+    ),
+    # The lambda calls what the mock has: once it awaits that, nothing is left to do.
+    Meeting(
+        "CV011",
+        f"class Books:\n    def one(self):\n        return {KWIK}\nbooks = Books()\n",
+        test=(
+            f"import MODULE as target\nfrom unittest.mock import Mock\n{FACTORY}def test_a(make, monkeypatch):\n"
+            "    monkeypatch.setattr(target, 'books', Mock(one=make))\n    made(lambda: target.books.one())  # CV030\n"
+        ),
+    ),
+    # A call that may lead to several functions, of which one becomes a coroutine function.
+    Meeting(
+        "CV010",
+        "",
+        test=(
+            f"{FACTORY.replace('    return _make', '    return _make if made() else object()')}"
+            "def test_a(make):\n    make()  # CV022\n"
+        ),
+    ),
+    # The listener of a commit is replaced, and what replaces it awaits a coroutine.
+    Meeting(
+        "CV054",
+        f"def on(s):\n    {KWIK}\n",
+        test=(
+            "def test_a(session):\n    event.listen(session, 'after_commit', on)  # CV072\n"
+            "def test_b(session):\n    event.listen(session, 'before_flush', on)  # CV054\n"
+        ),
+    ),
+    # What code of the application does with a function of a fixture is not followed there, in a task or elsewhere.
+    Meeting(
+        "CV010",
+        "def go(make):\n    make()\n",
+        test=f"{FACTORY}def test_a(make):\n    go(make)  # CV011\n",
+        is_lost=True,
+    ),
 ]
 ALONE = (
     f"{REPO}{LOAD}{ROUTE}made(session.get(Book, 1).shelf)  # CV045\n"
@@ -553,20 +722,42 @@ ALONE = (
     "from fastapi import FastAPI\nmade(FastAPI(on_startup=[lambda: made()]))  # CV011\n"
     "import requests\nasync def g():\n    requests.get(1)  # CV070\n"
     f"{ROUTE}print(session.begin())  # CV032\n    Session(eng)  # CV024\n"
-    "    event.listen(session, 'after_commit', made)  # CV072\n    made(isinstance(made(), Session))  # CV033\n"
+    f"{ROUTE}made(session.bulk_save_objects([]))  # CV025\n    any(load() for _ in 'ab')  # CV034\n"
+    "    sqlalchemy.inspect(made()).session  # CV035\n    book = session.get(Book, 1)\n    session.expire(book)\n"
+    "    made(book.id)  # CV037\n    session.query(Book)  # CV039\n"
+    "    event.listen(session, 'after_commit', made)  # CV072\n    asyncio.to_thread(session.commit)  # CV022\n"
+    "    made(isinstance(made(), Session))  # CV033\n"
 )
 """Code with each entry that is left elsewhere."""
+ALONE_IN_TESTS = (
+    "def test_a(sync_session):\n    load(sync_session)  # CV054\n"
+    f"{FIXTURE}role_factory():  # CV081\n    return made\n{FIXTURE}regular_user():  # CV082\n    return 1\n"
+    "def test_b(sync_session):  # CV027\n    Context(sync_session, None)\n"
+    "def test_c(engine):  # CV083\n    create_session(engine).scalar(select(Book))\n"
+)
+"""The same in tests."""
+OF_TESTS = "import pytest\nfrom sqlalchemy import select\n"
+TESTS_ALONE = f"{IMPORTS}{OF_TESTS}from app.alone import load\n{ALONE_IN_TESTS}"
+
+
+def modules_of(number: int, one: Meeting) -> dict[str, str]:
+    """Return the modules of a meeting by their names; the tests write ``MODULE`` for the first."""
+    found = {f"p{number}": IMPORTS + one.source, f"kept{number}": f"{IMPORTS}{one.kept}from app.p{number} import *\n"}
+    if one.test:
+        names = f"from app.p{number} import *\nfrom app.kept{number} import *\n"
+        found[f"test_p{number}"] = f"{IMPORTS}{OF_TESTS}{names}{one.test.replace('MODULE', f'app.p{number}')}"
+    return found
 
 
 def converted(root: Path, meetings: list[Meeting]) -> ConvertResult:
-    """Convert a project with a module, and one that stays sync, for each of ``meetings``, and with ``ALONE``."""
-    sources = {"models": MODELS, "alone": IMPORTS + ALONE}
+    """Convert a project with the modules of each of ``meetings``, and with ``ALONE`` and ``ALONE_IN_TESTS``."""
+    sources = {"models": MODELS, "alone": IMPORTS + ALONE, "test_alone": TESTS_ALONE}
     for number, one in enumerate(meetings):
-        sources[f"p{number}"] = IMPORTS + one.source
-        sources[f"kept{number}"] = f"{IMPORTS}{one.kept}from app.p{number} import *\n"
+        sources |= modules_of(number, one)
     keep_sync = ", ".join(f'"app.kept{number}"' for number in range(len(meetings)))
     settings = {"pyproject.toml": f"[tool.kwik-migrate]\nkeep_sync = [{keep_sync}]\n"}
-    write_files(root, settings | {f"src/app/{name}.py": source for name, source in sources.items()})
+    paths = {name: f"{'tests' if name.startswith('test_') else 'src/app'}/{name}.py" for name in sources}
+    write_files(root, settings | {paths[name]: source for name, source in sources.items()})
     return convert(root, Config.load(root), Manifest.load())
 
 
@@ -580,15 +771,15 @@ def places(result: ConvertResult) -> dict[str, list[tuple[int, str]]]:
 
 def announced(source: str) -> list[tuple[int, str]]:
     """Return the lines of a module that announce an entry, with its code."""
-    lines = enumerate((IMPORTS + source).splitlines(), start=1)
+    lines = enumerate(source.splitlines(), start=1)
     return [(number, match[1]) for number, line in lines if (match := EXPECTED.search(line))]
 
 
 def expected(meetings: list[Meeting]) -> dict[str, list[tuple[int, str]]]:
     """Return what the modules of a project announce."""
-    found = {"alone": announced(ALONE)}
+    found = {"alone": announced(IMPORTS + ALONE), "test_alone": announced(TESTS_ALONE)}
     for number, one in enumerate(meetings):
-        found |= {f"p{number}": announced(one.source), f"kept{number}": announced(one.kept)}
+        found |= {name: announced(source) for name, source in modules_of(number, one).items()}
     return {name: lines for name, lines in found.items() if lines}
 
 
@@ -596,7 +787,7 @@ def expected(meetings: list[Meeting]) -> dict[str, list[tuple[int, str]]]:
 def test_one_entry_for_one_cause(tmp_path: Path, one: Meeting) -> None:
     """The one speaks whose advice works: the analysis, or what is certain and not what has to be checked."""
     assert places(converted(tmp_path, [one])) == expected([one])
-    assert one.left in {code for _, code in announced(ALONE)}
+    assert one.left in {code for _, code in announced(ALONE + ALONE_IN_TESTS)}
 
 
 def test_all_entries_of_a_project(tmp_path: Path) -> None:
@@ -686,7 +877,70 @@ def test_entries_of_a_second_run(tmp_path: Path) -> None:
         path.write_text(source, encoding="utf-8")
     second = convert(tmp_path, Config.load(tmp_path), Manifest.load())
     assert second.sources == {}
-    lost = {f"p{number}" for number, one in enumerate(MEETINGS) if one.is_lost}
+    lost = {f"{'test_' * bool(one.test)}p{number}" for number, one in enumerate(MEETINGS) if one.is_lost}
     assert places(first).keys() - places(second).keys() == lost
     lines = [(entry.path, entry.line) for entry in second.entries]
     assert len(lines) == len(set(lines))
+
+
+def test_all_of_a_fixture_in_one_entry(tmp_path: Path) -> None:
+    """What several reports say of a test or fixture as a whole stands in one entry, under the code of an edit."""
+    kept = "def of_context(ctx):\n    ctx.session.scalar(1)\n"
+    test = (
+        f"{FIXTURE}regular_user(session):\n    {OWN_CONTEXT}\n    return 1\n"
+        f"def test_a(engine):\n    made(engine, Book)\n    {OWN_CONTEXT}\n"
+    )
+    result = converted(tmp_path, [Meeting("", "", kept, test=test)])
+    of_user, of_test = (one for one in result.entries if one.path.stem == "test_p0")
+    refused = "stays sync and makes a `Context`, which refuses a sync session in 2.0: its session is a sync one"
+    user = "`tests.test_p0.regular_user`"
+    assert of_user.message == f"{user} {refused}; it takes the place of kwik's fixture `regular_user`"
+    assert of_test.message == f"`tests.test_p0.test_a` {refused}; it {tests_graph.WITHOUT_TABLES.partition('` ')[2]}"
+    assert [(one.code, one.severity) for one in (of_user, of_test)] == [("CV027", "edit")] * 2
+    assert of_user.fix == f"{report_state.OTHER_OBJECT}; {tests_graph.CHECK_OTHER}"
+    assert (of_test.fix or "").endswith(f"{report_state.OTHER_OBJECT}; {tests_graph.REQUEST_SCHEMA}")
+
+
+@pytest.mark.parametrize(
+    ("test", "codes", "fix"),
+    [
+        # To await the call is not enough: the coroutine needs an async session.
+        ("def test_a(sync_session):\n    used(sync_session)\n", ["CV054", "CV010"], findings.FIX_TEST),
+        (
+            (
+                f"{FACTORY.replace('    return _make', '    return _make if made() else object()')}"
+                "def test_a(make):\n    make()\n"
+            ),
+            ["CV022", "CV010"],
+            findings.AWAIT_OF_FIXTURE,
+        ),
+    ],
+)
+def test_the_same_advice_in_a_second_run(tmp_path: Path, test: str, codes: list[str], fix: str) -> None:
+    """A function is a coroutine function by then, and the call has another code; what to do about it is the same."""
+    used = f"def used(session: Session):\n    session.scalar(1)\n{ROUTE}used(session)\n"
+    first = converted(tmp_path, [Meeting("", used, test=test)])
+    for path, source in first.sources.items():
+        path.write_text(source, encoding="utf-8")
+    second = convert(tmp_path, Config.load(tmp_path), Manifest.load())
+    entries = [one for result in (first, second) for one in result.entries if one.path.stem == "test_p0"]
+    assert [(one.code, one.fix) for one in entries] == [(code, fix) for code in codes]
+
+
+def test_a_sync_session_for_a_coroutine_of_the_application(tmp_path: Path) -> None:
+    """Outside the tests the entry says nothing of the fixtures of kwik."""
+    source = "async def used(session: Session):\n    await session.flush()\ndef go():\n    used(Session(eng))\n"
+    entries = converted(tmp_path, [Meeting("", source)]).entries
+    [entry] = (one for one in entries if (one.code, one.path.stem) == ("CV010", "p0"))
+    assert (entry.fix or "").startswith("make `go` an `async def` function")
+
+
+def test_a_test_that_is_left_is_not_edited(tmp_path: Path) -> None:
+    """Whatever becomes of it, its session has to be another one first, also when it is ``async def``."""
+    test = (
+        "async def test_a(session):  # CV054\n    total(session)\n    event.listen(session, 'before_flush', made)\n"
+        "    with session.begin():\n        session.add(Book())\n    await asyncio.to_thread(session.flush)\n"
+    )
+    result = converted(tmp_path, [Meeting("", "", TOTAL, test=test)])
+    assert places(result)["test_p0"] == announced(modules_of(0, Meeting("", "", test=test))["test_p0"])
+    assert tmp_path / "tests/test_p0.py" not in result.sources

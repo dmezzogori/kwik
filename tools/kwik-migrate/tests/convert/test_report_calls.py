@@ -2073,6 +2073,25 @@ def test_tests_and_fixtures(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize(("deeper", "expected"), [("made()", []), ("Own()", ["thing.fetch"])])
+def test_fixture_of_kwik_and_another_of_its_name(tmp_path: Path, deeper: str, expected: list[str]) -> None:
+    """For some tests it is an object of kwik, and for others that of a library, or one that has the method."""
+    fixtures = (
+        "import pytest\nfrom kwik.testing.fixtures import regular_user as thing\n"
+        "@pytest.fixture\ndef shown(thing):\n    return thing.fetch(1)\n"
+    )
+    own = "import pytest\nfrom vendor import made\nclass Own:\n    def fetch(self, key): ...\n"
+    files = {
+        "src/app/m.py": f"from kwik.crud import crud_users\n{SHELF}",
+        "tests/conftest.py": fixtures,
+        "tests/test_m.py": "def test_a(shown): ...\n",
+        "tests/deep/conftest.py": f"{own}@pytest.fixture\ndef thing():\n    return {deeper}\n",
+        "tests/deep/test_d.py": "def test_d(shown): ...\n",
+    }
+    analysis = analyse_(tmp_path, project(tmp_path, files))
+    assert subjects(report(analysis, analysis.facts.config)) == expected
+
+
 def test_function_that_the_graph_of_the_fixtures_finds(tmp_path: Path) -> None:
     """A call that it explains is known, also when what it leads to stays sync."""
     files = {

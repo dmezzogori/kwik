@@ -212,7 +212,7 @@ class UnresolvedCalls:
         if called.outer.node in self._given_by_fixtures:
             return not any(name.startswith(f"{SESSION}.") for name in targets)
         place = self.place_of(called.outer)
-        return any(item.code is not None and item.target in targets and item.site.has(place) for item in self._blocked)
+        return any(item.target in targets and item.site.has(place) for item in self._blocked)
 
     def _is_run(self, called: Called, targets: Sequence[str]) -> bool:
         """Tell whether something runs what a call gives, and gets from it what it got before the conversion."""

@@ -267,7 +267,11 @@ class Analysis:
     pinned: dict[str, str]
     """The functions of the sync side, each with the root it is reached from."""
     in_event_loop: frozenset[str]
-    """The functions that run in the event loop once the project is converted, converted or not; none is pinned."""
+    """
+    The functions that run in the event loop once the project is converted, converted or not; none is pinned.
+
+    A test that is left is not among them, also when it is ``async def``: its session has to become a sync one.
+    """
     in_async_code: frozenset[str]
     """The functions that ``async def`` code runs in its own thread, pinned or not: what blocks there blocks it."""
     excluded: frozenset[str]
@@ -345,7 +349,8 @@ class Analysis:
         """Tell whether some code keeps the sync objects it has: it is of the sync side, or left as a whole."""
         facts, name = self.facts, module if owner is None else owner.name
         is_kept = not isinstance(owner, FunctionInfo) and facts.config.matches_keep_sync(name)
-        return is_kept or name in facts.pinned or name in facts.in_task or name in facts.excluded
+        is_left = name in facts.in_task or name in facts.in_left_test
+        return is_kept or is_left or name in facts.pinned or name in facts.excluded
 
     def can_await(self, owner: FunctionInfo | ClassInfo | None) -> bool:
         """Tell whether code is in a coroutine once the project is converted, or in the body of a split task."""
@@ -360,8 +365,7 @@ class Analysis:
 
     def is_in_left_test(self, name: str) -> bool:
         """Tell whether a function is a test that is left as it is because of sync code, or in one: it has its entry."""
-        test = self.facts.left_with(name)
-        return test in self.facts.left and test in self.sync_tests
+        return self.facts.in_left_test.get(name) in self.sync_tests
 
     def is_async(self, node: libcst.BaseExpression, needs: AbstractSet[CallSite], scope: Scope) -> bool:
         """Tell whether an object that may become async, once the factories in ``needs`` are rewritten, does so."""
@@ -447,9 +451,8 @@ def analyse(
     outcome.place_models(annotations)
     outcome.place_handlers(annotations)
     outcome.place_read_by_name()
-    blocked, entries = outcome.findings()
     checked, questions = class_checks(facts.symbols, facts.graph.code, annotations)
-    return Analysis(
+    found = Analysis(
         to_async=outcome.converted,
         forced=facts.forced,
         await_sites=_in_order(outcome.awaited),
@@ -461,16 +464,16 @@ def analyse(
         factory_sites=outcome.factories(of_maker=False),
         maker_calls=outcome.factories(of_maker=True),
         listener_targets=_in_order(outcome.listened),
-        passed_factories=outcome.passed_factories,
+        passed_factories=frozenset(),
         split_needed=dict(sorted(outcome.split.items())),
-        sync_tests=outcome.sync_tests(),
+        sync_tests={},
         retyped_functions=annotations.functions(),
         retyped_attributes=annotations.attributes(),
         retyped_elsewhere=tuple(sorted((*retyped_elsewhere(facts.symbols, facts.graph, annotations), *checked))),
         class_questions=questions,
         sync_only=facts.sync_only,
         pinned=dict(sorted(facts.pinned.items())),
-        in_event_loop=outcome.final.running - facts.pinned.keys(),
+        in_event_loop=outcome.final.running - facts.pinned.keys() - facts.in_left_test.keys(),
         in_async_code=outcome.final.inside,
         excluded=facts.excluded,
         tasks=facts.tasks,
@@ -479,10 +482,14 @@ def analyse(
         out_of_sight=(out_of_sight := outcome.out_of_sight()),
         given_away=outcome.given_away(out_of_sight),
         of_kept=frozenset(outcome.of_kept),
-        blocked=blocked,
-        entries=entries,
+        blocked=(),
+        entries=(),
         facts=facts,
     )
+    outcome.leave_replaced(found)
+    blocked, entries = outcome.findings()
+    passed = outcome.passed_factories
+    return replace(found, sync_tests=outcome.sync_tests(), passed_factories=passed, blocked=blocked, entries=entries)
 
 
 def _in_order(sites: Mapping[CallSite, str]) -> dict[CallSite, str]:
@@ -533,6 +540,8 @@ class _Outcome:
             arg.value: site for site in facts.graph.code.calls if is_finalizer(site.node.func) for arg in site.node.args
         }
         """What the tests give to ``request.addfinalizer``, each with the call."""
+        self.listening: set[tuple[CallSite, str]] = set()
+        """The functions of the application that tests make listeners, each with its place."""
         self.managers = self._find_managers()
         self.async_labels = self._async_labels()
         self.split = self._find_split()
@@ -1429,8 +1438,8 @@ class _Outcome:
             if use.holder in self.split:
                 self._place_listener(use.code, use.target)
                 continue
-            if use.needs and self._stays(use.code):
-                continue  # it gets an object of its own, as the finding for what it shares says
+            if self._stays(use.code) and (use.needs or use.holder in self.facts.in_left_test):
+                continue  # it gets an object of its own, as the finding for what it shares, or for the test, says
             if is_async and not use.is_mixed and use.target and (use.needs or use.holder not in given_sync):
                 self.listened[use.site] = use.target
             elif is_async or (use.holder in shared and not use.needs):  # code that stays sync gives it another one
@@ -1440,14 +1449,17 @@ class _Outcome:
         """Tell whether some code is of the sync side, or left as a whole."""
         facts = self.facts
         is_kept = not isinstance(code.owner, FunctionInfo) and facts.config.matches_keep_sync(code.caller)
-        return is_kept or code.caller in {*facts.pinned, *facts.in_task, *facts.excluded}
+        return is_kept or code.caller in {*facts.pinned, *facts.in_task, *facts.in_left_test, *facts.excluded}
 
     def _place_listener(self, code: Site[libcst.BaseExpression], cls: str) -> None:
         """
         Record a listener on what is an async object in some cases, or may be of several async classes.
 
-        In a function that both sides need, its finding is enough: each version has a session of one kind.
+        In a function that both sides need, its finding is enough: each version has a session of one kind. So is that of
+        a test that is left: its session has to become a sync one.
         """
+        if code.caller in self.facts.in_left_test:
+            return
         target = listened(code.node, code.scope, self.facts.symbols) if isinstance(code.node, libcst.Call) else None
         found, _, key = self._finding(code.owner, code.caller, None, module=code.module)
         reason, fix = findings.LISTENED_ASYNC, findings.ON_SYNC
@@ -1932,10 +1944,12 @@ class _Outcome:
                 place, reason, fix = _at(self.facts, code), findings.ASKED_BY_NAME, findings.AWAIT_ASKED
                 self._record(Blocked(place, target, code.caller, "CV011", reason, fix=fix), ("asked", place))
         passed: dict[CallSite, list[ValueReference]] = {}
-        reported = {site for (site, _), (item, _) in self.blocked.items() if item.code is not None}
+        reported = {site for site, _ in self.blocked}
         for reference in self.facts.fixtures.passed_on:
             calls = [sites[node] for node in self.facts.fixtures.called_there.get(reference.node, ())]
             is_right = bool(calls) and all(self._is_awaited(one) or _at(self.facts, one) in reported for one in calls)
+            given = self.facts.references.given_to(reference)
+            is_right = is_right or (given is not None and given.handling == "awaited")
             if self._becomes_coroutine(reference.function) and not is_right and not self._place_passed(reference):
                 passed.setdefault(_place_of(reference), []).append(reference)
         for place, references in passed.items():
@@ -1980,10 +1994,19 @@ class _Outcome:
         if reason == FINALIZER:
             self._record(Blocked(site, function, holder, "CV030", reason, fix=findings.AFTER_YIELD), ("", holder))
         elif self._is_of_test(site.module, function):
+            self.listening |= {(site, function)} if reason == EVENT_HANDLER else set()
             blocked = Blocked(site, function, holder, "CV054", findings.CALLED_BACK, fix=findings.AWAIT_IN_TEST)
             self._record(blocked, self._test_key(holder))
         else:
             self._record(Blocked(site, function, holder, "CV030", reason), ("", holder))
+
+    def leave_replaced(self, analysis: Analysis) -> None:
+        """Leave out the listeners of a commit in tests: the special rewrites say what takes the place of each."""
+        calls = analysis.listeners.replaced.calls if self.listening else ()
+        places = [_at(self.facts, site) for site in self.facts.graph.code.calls if site.node in calls]
+        for site, function in self.listening:
+            if any(place.has(site) for place in places):
+                self.blocked.pop((site, function), None)
 
     def _is_awaited(self, code: Site[libcst.Call]) -> bool:
         """Tell whether a call is awaited or run by something, now or once the project is converted."""

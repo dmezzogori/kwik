@@ -1184,7 +1184,7 @@ def test_an_override_that_gives_its_session_to_sync_code(tmp_path: Path) -> None
     [entry] = found.project.entries
     assert (entry.code, "it uses `app.kept.total`: it stays sync for" in entry.message) == ("CV081", True)
     converted = f"{CHECK_CONVERTED}: {USED_BY_KWIK}, and {MAKE_SESSION}"
-    assert entry.fix == f"for `app.kept.total`, {findings.GIVE_SYNC}; {converted}"
+    assert entry.fix == f"for `app.kept.total`, {findings.GIVE_SYNC}; {converted}; {REQUEST_SCHEMA}"
     path = tmp_path / "project/tests/conftest.py"
     path.write_text(path.read_text(encoding="utf-8").replace("total(s)", "await s.run_sync(total)"), encoding="utf-8")
     passed, said = run(tmp_path / "project", tmp_path / "two")

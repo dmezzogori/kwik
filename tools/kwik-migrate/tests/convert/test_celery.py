@@ -2223,3 +2223,32 @@ def test_an_unresolved_call_in_a_task(tmp_path: Path) -> None:
     assert (entry.code, (entry.fix or "").partition(";")[0]) == ("CV010", "if it is, await the call")
     [entry] = _convert(tmp_path / "other", "@queue.task\ndef t(x):\n    x.load(1)\n", **files).entries
     assert (entry.code, entry.message.partition("` in ")[0]) == ("CV010", "`x.load")
+
+
+@pytest.mark.parametrize(("last", "expected"), [("put(db)", ["CV054"]), ("retry(put, db)", [])])
+def test_a_test_beside_a_task_that_is_left_after_all(tmp_path: Path, last: str, expected: list[str]) -> None:
+    """What only the split of a task would make async stays sync with it, and so the test of sync code is right."""
+    books = (
+        "from kwik.database import create_engine, create_session\nfrom sqlalchemy.orm import Session\n"
+        "def new_session():\n    return create_session(create_engine(1))\n"
+        "def audited():\n    with new_session() as s:\n        s.flush()\n"
+        "def retry(f, db):\n    return f(db)\ndef put(db: Session):\n    db.flush()\n"
+    )
+    task = (
+        f"from app.books import audited, put, retry\n@queue.task\ndef t(x):\n    {ENGINE}\n"
+        "    s = create_session(engine)\n    with session_scope(session=s, commit=True) as db:\n"
+        f"        audited()\n        {last}\n"
+    )
+    files = SUPPORT | {
+        "pyproject.toml": '[tool.kwik-migrate]\nrunner = "app.jobs:runner"\nkeep_sync = ["app.kept"]\n',
+        "src/app/kept.py": "from sqlalchemy.orm import Session\ndef total(s: Session):\n    return s.scalar(1)\n",
+        "src/app/books.py": books,
+        "src/app/tasks.py": HEADER + task,
+        "tests/test_m.py": (
+            "from app.books import new_session\nfrom app.kept import total\n"
+            "def test_a():\n    assert total(new_session()) == 1\n"
+        ),
+    }
+    found = convert_files(tmp_path, files)
+    assert [entry.code for entry in found.entries if entry.path.name == "test_m.py"] == expected
+    assert ("CV042" in found.codes) is not bool(expected)

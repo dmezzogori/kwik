@@ -642,9 +642,9 @@ OPENED = "@pytest.fixture\ndef db(engine):\n    with rolled_back_session(engine)
 @pytest.mark.parametrize(
     ("conftest", "test", "expected"),
     [
-        ("", "def test_a(engine):\n    with engine.connect():\n        pass\n", ["test_a"]),
+        ("", "def test_a(engine):\n    with engine.connect():\n        ...\n", ["test_a"]),
         ("", "async def test_a(engine, settings, monkeypatch): ...\n", ["test_a"]),
-        ("", "def test_a(request):\n    assert request.getfixturevalue('engine')\n", ["test_a"]),
+        ("", "def test_a(request):\n    assert request.getfixturevalue('engine')\n    ...\n", ["test_a"]),
         ("", "@pytest.mark.usefixtures('engine')\ndef test_a(settings): ...\n", ["test_a"]),
         (
             "",
@@ -715,11 +715,12 @@ OPENED = "@pytest.fixture\ndef db(engine):\n    with rolled_back_session(engine)
             "def test_a(engine): ...\n",
             ["engine"],
         ),
+        ("@pytest.fixture\ndef engine(engine):\n    return engine\n", "def test_a(engine): ...\n", ["engine"]),
     ],
 )
 def test_the_engine_of_kwik_without_its_tables(tmp_path: Path, conftest: str, test: str, expected: list[str]) -> None:
     """In 1.x it created them: what gets nothing that does so in 2.0 has one entry, and none once that is followed."""
-    source = f"from kwik.models import Base\n{test}"
+    source = f"from kwik.models import Base\n{test.replace('...', 'Book')}"  # each test names a table
     _, found = overriding(tmp_path, conftest, source)
     entries = [(entry.code, entry.message.split("`")[1].split(".", 2)[2], entry.fix) for entry in found.entries]
     assert [name for _, name, _ in entries] == expected
@@ -727,14 +728,111 @@ def test_the_engine_of_kwik_without_its_tables(tmp_path: Path, conftest: str, te
     assert [(name, fix) for code, name, fix in entries if code == "CV083"] == [
         (name, REQUEST_SCHEMA) for name in expected if name not in of_others
     ]
+    # What takes the place of the fixtures for the tables themselves has nothing to request.
+    lacking = {name for _, name, fix in entries if name in of_others and (fix or "").endswith(REQUEST_SCHEMA)}
+    assert lacking <= {"session"}
+
+
+COUNT = "def count(e: Engine):\n    with e.connect() as c:\n        return c.scalar(select(Book))\n"
+UNUSED = "def helper(e):\n    def count():\n        return e.connect().scalar(select(Book))\n    return {}\n"
+"""A helper that defines a function which uses a table."""
+
+
+@pytest.mark.parametrize(
+    ("test", "is_used"),
+    [
+        ("def test_a(engine):\n    create_session(engine).scalar(select(Book))\n", True),
+        ("def test_a(engine):\n    create_session(engine).add(models.User(id=1))\n", True),
+        ("def test_a(engine):\n    crud_users.get(entity_id=1, context=Context(create_session(engine)))\n", True),
+        ("def test_a(engine):\n    assert sqlalchemy.inspect(engine.sync_engine).get_table_names()\n", True),
+        (f"{COUNT}def test_a(engine):\n    assert count(engine) == 1\n", True),
+        ("from app.counts import count\ndef test_a(engine):\n    assert count(engine) == 1\n", True),
+        ("def test_a(engine):\n    def count():\n        return select(Book)\n    count()\n", True),
+        (f"{UNUSED.format('count()')}def test_a(engine):\n    helper(engine)\n", True),
+        (
+            "@pytest.fixture\ndef db(engine):\n    return engine.connect()\ndef test_a(db): db.scalar(select(Book))\n",
+            True,
+        ),
+        (
+            (
+                "@pytest.fixture\ndef db(engine):\n    return engine.connect()\n@pytest.fixture\ndef rows(db):\n"
+                "    return db\ndef test_a(rows):\n    rows.scalar(select(Book))\n"
+            ),
+            True,
+        ),
+        ("def test_a(engine):\n    engine.connect().execute(text('SELECT * FROM books'))\n", True),
+        ("def test_a(engine):\n    engine.connect().execute(sqlalchemy.text(f'truncate {TABLE}'))\n", True),
+        ("def test_a(engine):\n    engine.connect().exec_driver_sql('insert into books values (1)')\n", True),
+        ("def test_a(engine):\n    engine.connect().execute(text(QUERY))\n", True),
+        # The requests are not followed to what the application does with them.
+        ("def test_a(engine):\n    assert TestClient(app).get('/').status_code == 200\n", True),
+        ("def test_a(engine):\n    engine.connect().execute(text('SELECT 1'))\n", False),
+        ("def test_a(engine):\n    engine.connect().execute(text('create extension if not exists citext'))\n", False),
+        ("def test_a(engine):\n    assert engine.url.database == 'rows from books'\n", False),
+        ("def test_a(engine):\n    print('update books', engine)\n    engine.dispose()\n", False),
+        ("from app.counts import plain\ndef test_a(engine):\n    assert plain(engine)\n", False),
+        ("class Plain: ...\ndef test_a(engine):\n    assert Plain() is not engine\n", False),
+        (f"{UNUSED.format('None')}def test_a(engine):\n    helper(engine)\n", False),
+        (
+            "@pytest.fixture\ndef db(engine):\n    return engine\ndef test_a(db):\n    assert db\ndef test_b(): Book\n",
+            False,
+        ),
+    ],
+)
+def test_what_shows_that_tables_are_used(tmp_path: Path, test: str, *, is_used: bool) -> None:
+    """Without that the engine alone may be right; of a fixture, all count that get it, also through others."""
+    names_ = (
+        "import sqlalchemy\nfrom fastapi.testclient import TestClient\nfrom kwik import models\n"
+        "from kwik.crud import Context, crud_users\nfrom kwik.database import create_session\n"
+        "from sqlalchemy import Engine, select, text\nfrom vendor import QUERY, TABLE, app\n"
+    )
+    counts = (
+        f"from sqlalchemy import Engine, select\nfrom app.models import Book\n{COUNT}def plain(e):\n    return e.url\n"
+    )
+    files = {"src/app/counts.py": counts, TEST_FILE: IMPORTS + names_ + test}
+    found = of_tests(convert_files(tmp_path, APP | files))
+    assert ("CV083" in found.codes) is is_used
+
+
+@pytest.mark.parametrize(
+    ("conftest", "code"),
+    [
+        ("session(engine):\n    with rolled_back_session(engine) as s:\n        yield s\n", "CV081"),
+        ("user_factory(engine):\n    def _make():\n        return User(engine.url)\n    return _make\n", "CV081"),
+        ("regular_user(engine):\n    create_session(engine).add(User())\n", "CV082"),
+        # Only others of kwik use it, for a test that asks for one of these.
+        ("auth_store(engine):\n    return Store(engine)\n", "CV082"),
+    ],
+)
+def test_an_override_on_the_engine(tmp_path: Path, conftest: str, code: str) -> None:
+    """Its one entry says that it has to request the tables too, unless something that it gets has them created."""
+    start = "from kwik.database import create_session\nfrom kwik.models import User\nfrom vendor import Store\n"
+    test = "def test_a(session, user_factory, client):\n    session.add(Book())\n    client.get('/', user_factory())\n"
+    for number, (requested, lacks) in enumerate((("engine", True), ("engine, admin_user", False))):
+        fixture = "@pytest.fixture\ndef " + conftest.replace("(engine)", f"({requested})", 1)
+        [entry] = converted(tmp_path / str(number), f"{DATABASE}{start}{fixture}", test).entries
+        assert entry.code == code
+        assert (entry.fix or "").endswith(REQUEST_SCHEMA) is lacks
+        assert ("no longer creates the tables" in entry.message) is lacks
+
+
+def test_an_override_without_an_entry_on_the_engine(tmp_path: Path) -> None:
+    """One that is right as it is needs the tables all the same."""
+    fixture = (
+        "@pytest.fixture\ndef user_factory(engine):\n    async def _make():\n        return Book()\n    return _make\n"
+    )
+    [entry] = converted(tmp_path, DATABASE + fixture, "def test_a(user_factory): ...\n").entries
+    assert (entry.code, entry.fix) == ("CV083", REQUEST_SCHEMA)
 
 
 def test_the_engine_of_kwik_in_a_fixture_of_kwik_itself(tmp_path: Path) -> None:
     """Its own source is no project that has to request another fixture; its tests are."""
     core = (
-        "import pytest\n@pytest.fixture\nasync def engine(): ...\n@pytest.fixture\nasync def admin_user(engine): ...\n"
+        "import pytest\nfrom kwik.models import User\n@pytest.fixture\nasync def engine(): ...\n"
+        "@pytest.fixture\nasync def admin_user(engine):\n    return User()\n"
     )
-    files = {"src/kwik/testing/fixtures/core_fixtures.py": core, TEST_FILE: "def test_a(engine): ...\n"}
+    test = "from kwik.models import User\ndef test_a(engine): User\n"
+    files = {"src/kwik/testing/fixtures/core_fixtures.py": core, TEST_FILE: test}
     found = convert_files(tmp_path, files)
     assert [(entry.code, entry.path.name) for entry in found.entries] == [("CV083", "test_m.py")]
 
@@ -1779,3 +1877,67 @@ def test_a_call_graph_with_more_calls(tmp_path: Path) -> None:
     }
     assert changed.overrides == {"app.m.f": ("app.m.other",)}
     assert graph.with_calls({}, {}, {}, symbols) is graph
+
+
+@pytest.mark.parametrize(
+    ("conftest", "test", "codes"),
+    [
+        # What a fixture gives is followed, but for a method of a session.
+        (
+            "def one():\n    return partial(crud_users.get, context=None)\n",
+            "def test_a(one):\n    one(entity_id=1)\n",
+            [],
+        ),
+        ("def one(session):\n    return partial(session.get, Book)\n", "def test_a(one):\n    one(1)\n", ["CV010"]),
+        (
+            "def one(request):\n    return partial(request.param.create, obj_in=1, context=None)\n",
+            "def test_a(one):\n    one()\n",
+            ["CV010"],
+        ),
+        # An entry for the place that gets one is about that one, and about no other of the same function.
+        (
+            (
+                "def one(request, session):\n    request.addfinalizer(partial(crud_users.get, entity_id=1))\n"
+                "    made(partial(crud_users.get, entity_id=2))\n    return 1\n"
+            ),
+            "def test_a(one): ...\n",
+            ["CV030", "CV010"],
+        ),
+        # The place has an entry for another coroutine.
+        (
+            "def one(request, session):\n    request.addfinalizer(partial(session.flush, partial(crud_users.get)))\n",
+            "def test_a(one): ...\n",
+            ["CV010", "CV030"],
+        ),
+    ],
+)
+def test_a_partial_in_a_fixture(tmp_path: Path, conftest: str, test: str, codes: list[str]) -> None:
+    """It has an entry of its own only where nothing else shows what becomes of the coroutine."""
+    start = "from functools import partial\nfrom kwik.crud import crud_users\nfrom vendor import made\n"
+    files = {CONFTEST: f"{IMPORTS}{start}@pytest.fixture\n{conftest}", TEST_FILE: IMPORTS + test}
+    assert convert_files(tmp_path, APP | files).codes == codes
+
+
+@pytest.mark.parametrize(
+    ("test", "codes"),
+    [
+        ("def test_a(user_factory):\n    go(user_factory)\n", ["CV011"]),
+        ("def test_a(make_book):\n    go(make=make_book)\n", ["CV011"]),
+        ("def test_a(make_book):\n    Keeps(make_book).run()\n", ["CV011"]),
+        ("async def test_a(user_factory):\n    await waits(user_factory)\n", []),
+        ("def test_a(make_book):\n    assert not isinstance(make_book, Keeps)\n", []),
+    ],
+)
+def test_a_function_of_a_fixture_in_the_application(tmp_path: Path, test: str, codes: list[str]) -> None:
+    """Code of the application is not read for it: the place that gives it away has an entry, unless it is awaited."""
+    source = (
+        "def go(make):\n    return make()\nasync def waits(make):\n    return await make()\n"
+        "class Keeps:\n    def __init__(self, make):\n        self.make = make\n"
+        "    def run(self):\n        return self.make()\n"
+    )
+    files = {
+        "src/app/go.py": source,
+        CONFTEST: IMPORTS + MADE,
+        TEST_FILE: f"from app.go import Keeps, go, waits\n{test}",
+    }
+    assert convert_files(tmp_path, APP | files).codes == codes

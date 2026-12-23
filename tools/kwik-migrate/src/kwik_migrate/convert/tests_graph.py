@@ -34,6 +34,7 @@ fixtures as they are once the project is converted:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from itertools import count
@@ -49,6 +50,7 @@ from kwik_migrate.convert.calls import CallGraph, ValueReference
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.fixpoint import FixtureCalls, callers_in, nearest
 from kwik_migrate.convert.inference import argument
+from kwik_migrate.convert.models import Models
 from kwik_migrate.convert.origins import ASYNC_CLASSES
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.scopes import GET_FIXTURE, LOCALS, Derived, Received
@@ -57,6 +59,7 @@ from kwik_migrate.convert.values import State
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+    from pathlib import Path
 
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.callables import _Frame
@@ -232,6 +235,16 @@ class FixtureGraph(FixtureCalls):
             or (one.function is not None and one.function.name in creating)
             for one in behind
         )
+
+    def gets(self, function: str) -> set[str]:
+        """Return the fixtures of the project that a test or fixture gets, also through others and those of kwik."""
+        found: set[str] = set()
+        for name in dict.fromkeys([*self.requests(function), *self._reader.asked_for(function)]):
+            for fixture in self._behind(function, name):
+                behind = () if fixture.kwik is None else _requested_by(fixture.kwik)
+                others = [one for other in behind for one in self._behind(function, other)]
+                found |= {one.function.name for one in (fixture, *others) if one.function is not None}
+        return found
 
     def _gives_session(self, fixture: FixtureAt) -> bool:
         """Tell whether a fixture is the session of kwik, or gives an async one."""
@@ -732,7 +745,10 @@ class _Builder:
             return False
         arg = next(arg for arg in call.args if site.node in _named_by(arg.value))
         if (functions := self._passing.get(call)) is not None:
-            return all(self._reader.takes(function, passing, arg) for function, passing in functions)
+            return all(
+                function.scope.module in self._modules and self._reader.takes(function, passing, arg)
+                for function, passing in functions
+            )  # what the application does with it is not read
         name = self._symbols.resolve(call.func, site.scope) or ""
         if name == names.PARTIAL:
             return arg is call.args[0]
@@ -975,6 +991,18 @@ AGAIN = "convert again: what uses it here stays as it is until then"
 CHECK_OTHER = "check that it still does what is needed next to the fixtures of 2.0, or remove it"
 WITHOUT_TABLES = "`{}` gets kwik's `engine` alone, which no longer creates the tables"
 REQUEST_SCHEMA = "request `kwik_schema` too"
+OF_WHOLE = ("CV081", "CV027", "CV082", "CV083")
+"""The codes of the entries that are about a function of the tests as a whole, those that ask for an edit first."""
+
+
+OF_KWIK = ("kwik.models.", "kwik.crud.")
+"""The modules of kwik whose names show that a function works with tables."""
+IS_SQL = m.Name("text") | m.Attribute(attr=m.Name("text") | m.Name("exec_driver_sql"))
+"""What takes SQL as a text."""
+WITH_TABLE = re.compile(r"\b(?:from|into|update|join|truncate)\s+[\w\"{]", re.IGNORECASE)
+"""Where SQL names a table, also in the code of a text that is put together."""
+SHOW_TABLES = names.TEST_CLIENTS | {"sqlalchemy.inspect"}
+"""What else shows it: a client sends requests, which are not followed."""
 
 
 def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
@@ -992,29 +1020,111 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
     return [entry for entry in found if (entry.path, entry.line) not in places]
 
 
+def joined(entries: Iterable[Entry]) -> list[Entry]:
+    """Return entries with one for each test or fixture that several reports speak of as a whole: it says all."""
+    found: dict[tuple[Path, int], list[Entry]] = {}
+    others = []
+    for one in entries:
+        if one.code in OF_WHOLE:
+            found.setdefault((one.path, one.line), []).append(one)
+        else:
+            others.append(one)
+    for items in found.values():
+        first, *rest = sorted(items, key=lambda one: OF_WHOLE.index(one.code))
+        message = "; it ".join([first.message, *(one.message.partition("` ")[2] for one in rest)])
+        others.append(replace(first, message=message, fix="; ".join(one.fix or "" for one in [first, *rest])))
+    return others
+
+
 def _without_tables(analysis: Analysis, graph: FixtureGraph) -> Iterator[Entry]:
     """
     Yield an entry for each test or fixture that gets the engine of kwik, and nothing that has the tables created.
 
     ``kwik_schema`` does that in 2.0, and so does ``create_all``, wherever the code of the function or of a fixture that
-    it requests leads to it. A fixture in the place of one of kwik has an entry of its own, and one of kwik itself none.
+    it requests leads to it. What takes the place of one of these two fixtures of kwik has no entry, nor has a fixture
+    of kwik itself; for one in the place of another, ``joined`` puts this into the entry that it has.
 
-    There is an entry as well for a function that needs no tables, for one whose tables are created in another way, as
-    by a migration, and for a fixture whose tests all request ``kwik_schema`` themselves.
+    There is one only where something shows that tables are used (``_Tables``). It is needless where they are created in
+    another way, as by a migration, and for a fixture whose tests all request ``kwik_schema`` themselves.
     """
-    facts, symbols = analysis.facts, analysis.facts.symbols
+    facts, symbols, tables = analysis.facts, analysis.facts.symbols, _Tables(analysis, graph)
+    apart = {one.function.name for one in graph.replacing_kwik if one.function and one.name in {ENGINE, SCHEMA}}
     sites = [(site.caller, site.node.func) for site in facts.graph.code.calls]
     sites += [(site.caller, site.node) for site in facts.graph.code.reads]
     makers = {name for name, node in sites if m.matches(node, m.Attribute(attr=m.Name(CREATE_ALL)))}
     leading = nearest(dict.fromkeys(makers, ""), callers_in(facts.called))
     creating = {name.partition(f".{LOCALS}.")[0] for name in leading}
     for name, info in symbols.functions.items():
-        is_of_kwik = name in graph.overriding or name in symbols.manifest.symbols
+        is_of_kwik = name in apart or name in symbols.manifest.symbols
         if is_of_kwik or not symbols.is_run_by_pytest(symbols.raw_functions[info.scope]):
             continue
-        if graph.is_without_tables(name, creating):
+        if graph.is_without_tables(name, creating) and tables.are_used_by(name):
             path = symbols.index.modules[info.module].path
             yield entry("CV083", path, info.span.line, WITHOUT_TABLES.format(name), REQUEST_SCHEMA)
+
+
+class _Tables:
+    """
+    Tells which tests and fixtures use tables, with what they call.
+
+    That shows a mapped class, something of kwik's models or CRUD, a call of ``sqlalchemy.inspect``, or SQL with a table
+    in ``text(...)`` or ``exec_driver_sql(...)``, where one that is not written out there may have one. A client that is
+    made by hand counts as well, since its requests are not followed. Not seen: a ``Table`` without a class.
+    """
+
+    def __init__(self, analysis: Analysis, graph: FixtureGraph) -> None:
+        self._symbols, self._called = analysis.facts.symbols, analysis.facts.called
+        self._models, self._graph = Models(self._symbols), graph
+        self._answers: dict[str, bool] = {}
+        """For each test and fixture, whether its own code leads to a table."""
+
+    @cached_property
+    def _getting(self) -> dict[str, set[str]]:
+        """For each fixture, the tests and fixtures that get it, also through others."""
+        found: dict[str, set[str]] = {}
+        for name, info in self._symbols.functions.items():
+            if self._symbols.is_run_by_pytest(self._symbols.raw_functions[info.scope]):
+                for fixture in self._graph.gets(name):
+                    found.setdefault(fixture, set()).add(name)
+        return found
+
+    @cached_property
+    def _defined_in(self) -> dict[str, list[str]]:
+        """The functions in each function of a module or class, with itself."""
+        found: dict[str, list[str]] = {}
+        for name in self._symbols.functions:
+            found.setdefault(name.partition(f".{LOCALS}.")[0], []).append(name)
+        return found
+
+    def are_used_by(self, function: str) -> bool:
+        """Tell whether a test uses tables, or a fixture or something that gets it does."""
+        return self._leads_to_one(function) or any(map(self._leads_to_one, self._getting.get(function, ())))
+
+    def _leads_to_one(self, function: str) -> bool:
+        if function not in self._answers:
+            inside = dict.fromkeys(self._defined_in[function], "")
+            self._answers[function] = any(map(self._names_one, nearest(inside, self._called)))
+        return self._answers[function]
+
+    def _names_one(self, function: str) -> bool:
+        info = self._symbols.functions.get(function)
+        if info is None:
+            return function.startswith(OF_KWIK)
+        pending: list[libcst.CSTNode] = [self._symbols.raw_functions[info.scope].node.body]
+        for node in pending:  # it grows; a function in this one counts when something calls it
+            if isinstance(node, libcst.Name | libcst.Attribute):
+                name = self._symbols.resolve(node, info.scope) or ""
+                is_model = name in self._symbols.classes and self._models.is_mapped(name)
+                if is_model or name in SHOW_TABLES or name.startswith(OF_KWIK):
+                    return True
+            elif isinstance(node, libcst.Call) and node.args and m.matches(node.func, IS_SQL):
+                sql = node.args[0].value
+                is_written = isinstance(sql, libcst.BaseString)
+                if not is_written or WITH_TABLE.search(libcst.Module([]).code_for_node(sql)):
+                    return True
+            if not isinstance(node, libcst.FunctionDef):
+                pending += node.children
+        return False
 
 
 class _Overrides:

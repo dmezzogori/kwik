@@ -301,6 +301,8 @@ class Facts:
         """Add the tests that are left to the sync roots; return them with those that a library calls."""
         external = {name for name, reason in self.kept.items() if reason == EXTERNAL_OVERRIDE}
         left = {name: outer for name in self.symbols.functions if (outer := self.left_with(name)) in self.left}
+        self.in_left_test = left
+        """The tests that are left, and the functions in them, each with the test."""
         self.kept |= {name: outer for name, outer in left.items() if name not in self.forced | self.asynchronous}
         return frozenset(filter(self.is_test_code, external)) | left.keys()
 

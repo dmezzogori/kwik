@@ -1439,7 +1439,7 @@ def in_tests(tmp_path: Path, app: str, test: str) -> Analysis:
         "threading.Thread(target={}, args=[session]).start()",
         "list(map({}, [session]))",
         "sorted([session], key={})",
-        "event.listen(session, 'after_commit', {})",
+        "event.listen(session, 'before_flush', {})",
         "session.run_sync({})",
         "session.run_sync(partial({}))",
         "session.run_sync(lambda s: {}(s))",

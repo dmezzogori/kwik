@@ -168,6 +168,8 @@ class Advice:
         called = found.called
         if called.runs is None and called.outer.node in self._facts.fixtures.unproven:
             return findings.AWAIT_OF_FIXTURE
+        if called.site.module in self._facts.test_modules and self._facts.passes_sync(called.outer.node):
+            return findings.FIX_TEST  # awaiting it is not enough: it needs another session as well
         how = self._how(called)
         is_awaited = how in {AWAIT, self._convert(called.site)} and called.is_written
         # Code that stays sync is left as it is, also when it is ``async def``.
