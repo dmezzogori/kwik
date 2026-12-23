@@ -94,16 +94,19 @@ MAKE_SOURCE_ASYNC = f"make its session an async one, {findings.AT_THE_SOURCE}; o
 GIVE_ANOTHER = "give `{}` a session of another function"
 KEEP_APART = "do what `{}` does with this one in a function of its own"
 NOT_STARTED = "the application does not start on kwik 2.0"
-STOPS_START = f"`{{}}` gets the session of the request and stays `def`, where nothing can be awaited: {NOT_STARTED}"
+STOPS_START = (
+    "`{}` gets the session of the request or the auth session store, and stays `def`, where nothing can be awaited: "
+    f"{NOT_STARTED}"
+)
 MAKE_ASYNC = "make it `async def`, also when it only hands on what it gets"
 STOPS_START_WITH_SYNC = (
-    "`{}` gets the session of the request and stays `def`, since it also works on a sync engine or session, as in {}, "
-    f"which would block the event loop: {NOT_STARTED}"
+    "`{}` gets the session of the request or the auth session store, and stays `def`, since it also works on a sync "
+    f"engine or session, as in {{}}, which would block the event loop: {NOT_STARTED}"
 )
 KEEP_OUT_OF_LOOP = (
     "keep it `def`, and give it neither the session nor a context of kwik (`current_user` of `kwik.dependencies` gives "
-    "the user alone); or make it `async def`{}, and `await run_blocking(...)` of `kwik.concurrency` for the work on "
-    "that engine"
+    "the user alone), nor the auth session store; or make it `async def`{}, and `await run_blocking(...)` of "
+    "`kwik.concurrency` for the work on that engine"
 )
 """What to do about one that has another database beside that of the request."""
 AWAIT_CALLS = ", and await each call of it, as that in `{}`, line {}"
@@ -899,7 +902,7 @@ class _Rules:
 
     def _plain_dependencies(self, told: Collection[str]) -> Iterator[Entry]:
         """
-        Yield ``CV021`` for each dependency or route that stays sync and gets the session from kwik: an edit.
+        Yield ``CV021`` for each dependency or route that stays sync and gets the session or the store: an edit.
 
         One that has an entry already, or is ``told`` of, has none: what that asks for makes it a coroutine function, or
         says why it is none. kwik 2.0 refuses to start with it. One that works on a sync engine as well needs a thread

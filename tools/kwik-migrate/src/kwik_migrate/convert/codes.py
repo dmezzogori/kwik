@@ -44,8 +44,9 @@ CODES: dict[str, CodeSpec] = {
         "review",
         "conversion",
         "per function",
-        "kept sync and uses `Session`; an edit when kwik gives it the one of the request, since the application does "
-        "not start then, and when code gives it an async one, or may do so, or needs one of it",
+        "kept sync and uses `Session`; an edit when kwik gives it the one of the request, or the auth session store, "
+        "since the application does not start then, and when code gives it an async one, or may do so, or needs one of "
+        "it",
     ),
     "CV022": CodeSpec(
         "edit",

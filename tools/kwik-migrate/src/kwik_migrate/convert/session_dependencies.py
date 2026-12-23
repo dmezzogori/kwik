@@ -1,8 +1,8 @@
 """
-The dependencies and routes that get the session of the request from kwik, or a context with it.
+The dependencies and routes that get the session of the request from kwik, a context with it, or the auth session store.
 
 An application does not start on kwik 2.0 with one of them that is a plain function, also when it awaits nothing and
-only hands the session on: what is not awaited there would fail in silence. kwik asks this of the functions, and of the
+only hands on what it gets: what is not awaited there would fail in silence. kwik asks this of the functions, and of the
 objects with a ``__call__``, that FastAPI calls; the constructor of a class can be no coroutine function.
 
 Such a function is converted when it is for FastAPI and nothing else. What calls it would have to await it, and what
@@ -38,14 +38,15 @@ if TYPE_CHECKING:
 
 GIVE_SESSION = frozenset(
     {
-        *(names.GET_SESSION, "kwik.dependencies.api_key._verify_api_key"),
+        *(names.GET_SESSION, names.GET_STORE, "kwik.dependencies.api_key._verify_api_key"),
         *(f"kwik.dependencies.context._get_{kind}_context" for kind in ("user", "no_user")),
     }
 )
-"""The dependencies of kwik that kwik looks for: they give the session, or a context with it."""
+"""The dependencies of kwik that kwik looks for: they give the session, a context with it, or the store."""
 WITH_SESSION = frozenset(
     {
         *("kwik.dependencies.session.Session", "kwik.dependencies.api_key.ApiKeyContext"),
+        "kwik.dependencies.token.AuthSessions",
         *(f"kwik.dependencies.context.{name}" for name in ("NoUserContext", "UserContext")),
     }
 )
@@ -79,7 +80,7 @@ class SessionDependencies:
     be in a function that they call.
     """
     getting: frozenset[str]
-    """All that get the session or a context from kwik, those that are coroutine functions already among them."""
+    """All that get one of the three from kwik, those that are coroutine functions already among them."""
 
 
 def find_session_dependencies(
@@ -90,7 +91,7 @@ def find_session_dependencies(
     in_tests: Iterable[ValueReference] = (),
 ) -> SessionDependencies:
     """
-    Return the dependencies and routes that get the session from kwik, and are no coroutine functions.
+    Return the dependencies and routes that get the session or the store from kwik, and are no coroutine functions.
 
     ``in_tests`` are the places where tests name one without its name, as with ``MARKED.dependency``.
     """
@@ -273,7 +274,7 @@ def _registered_route(site: Site[libcst.Call], symbols: SymbolIndex) -> libcst.B
 
 
 def _gets_session(name: str, symbols: SymbolIndex) -> bool:
-    """Tell whether kwik fills a parameter of a function with the session, or with a context that has it."""
+    """Tell whether kwik fills a parameter of a function with the session, a context that has it, or the store."""
     return any(
         _is_session(param, raw, symbols)
         for raw in symbols.definitions_of(name, rebound=True)

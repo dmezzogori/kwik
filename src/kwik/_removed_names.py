@@ -8,7 +8,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from typing import NoReturn
 
-_MIGRATION_GUIDE = "https://davide.mezzogori.com/kwik/migration-2.0/#removed-names"
+MIGRATION_GUIDE = "https://davide.mezzogori.com/kwik/migration-2.0/"
 
 
 def removed_names(module: str, replacements: Mapping[str, str | None]) -> Callable[[str], NoReturn]:
@@ -26,7 +26,7 @@ def removed_names(module: str, replacements: Mapping[str, str | None]) -> Callab
             raise AttributeError(msg)
         replacement = replacements[name]
         use = f", use {replacement}" if replacement else ""
-        msg = f"{name} was removed in kwik 2.0{use}; see the migration guide: {_MIGRATION_GUIDE}"
+        msg = f"{name} was removed in kwik 2.0{use}; see the migration guide: {MIGRATION_GUIDE}#removed-names"
         raise ImportError(msg)
 
     return missing_name

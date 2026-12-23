@@ -1247,6 +1247,10 @@ def with_api_key(context: ApiKeyContext) -> None:
     """Get a context with the owner of the API key."""
 
 
+def with_store(store: AuthSessions) -> None:
+    """Get the auth session store, whose methods are coroutine functions."""
+
+
 def without_session(user: current_user, settings: Settings, service: Annotated[Service, Depends()]) -> None:
     """Get what a sync function can use."""
 
@@ -1278,7 +1282,7 @@ def router_of_sync_functions() -> APIRouter:
     router.include_router(guarded, dependencies=[Depends(guard)])
     # The key is checked, but its context is not given to the endpoint.
     router.get("/key-only", dependencies=[Depends(verify_api_key)])(without_session)
-    for endpoint in (with_session, is_async, wrapper, with_no_user, with_user, with_api_key):
+    for endpoint in (with_session, is_async, wrapper, with_no_user, with_user, with_api_key, with_store):
         router.get(f"/{endpoint.__qualname__}")(endpoint)
         router.post(f"/{endpoint.__qualname__}")(endpoint)
     return router
@@ -1286,19 +1290,22 @@ def router_of_sync_functions() -> APIRouter:
 
 SYNC_FUNCTIONS_ERROR = "are not async def"
 # In the order of the routes.
-SYNC_FUNCTIONS = (guard, scoped, with_session, SyncCallable, with_no_user, with_user, with_api_key)
+SYNC_FUNCTIONS = (guard, scoped, with_session, SyncCallable, with_no_user, with_user, with_api_key, with_store)
+SYNC_FUNCTIONS_GUIDE = "https://davide.mezzogori.com/kwik/migration-2.0/#endpoints"
 
 
 class TestSyncFunctionsRefused:
-    """An application does not start with functions that get an async session and cannot await it."""
+    """An application does not start with functions that get what works only with `await`, and cannot await."""
 
     async def test_each_function_is_named_once_in_the_error(self, settings: BaseKwikSettings) -> None:
         """The error names each endpoint and dependency, of WebSockets and of whole routers too, and no other."""
         names = ", ".join(f"{__name__}.{function.__qualname__}" for function in SYNC_FUNCTIONS)
 
-        with pytest.raises(TypeError, match=f"{SYNC_FUNCTIONS_ERROR}: {re.escape(names)}\\. "):
+        with pytest.raises(TypeError, match=f"{SYNC_FUNCTIONS_ERROR}: {re.escape(names)}\\. ") as refused:
             async with running(Kwik(settings=settings, api_router=router_of_sync_functions()).app):
                 pass
+
+        assert SYNC_FUNCTIONS_GUIDE in str(refused.value)
 
     async def test_it_is_refused_before_anything_uses_the_database(
         self, settings: BaseKwikSettings, app_engines: EngineLog

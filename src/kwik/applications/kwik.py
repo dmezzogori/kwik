@@ -14,6 +14,7 @@ from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from kwik._callables import describe_callable, is_coroutine_callable, is_sync_function
+from kwik._removed_names import MIGRATION_GUIDE
 from kwik.applications._time_zone import _warn_if_database_time_zone_is_not_utc
 from kwik.auth.store import _check_store, _check_store_factory
 from kwik.core.password_policy import configure_password_policy
@@ -26,6 +27,7 @@ from kwik.database import (
 from kwik.dependencies.api_key import _verify_api_key
 from kwik.dependencies.context import _get_no_user_context, _get_user_context
 from kwik.dependencies.session import _commit_session, _get_session
+from kwik.dependencies.token import _get_auth_session_store
 from kwik.exceptions import KwikError, kwik_exception_handler, value_error_handler
 from kwik.logging import logger
 from kwik.settings import redacted_settings_dump
@@ -52,8 +54,14 @@ if TYPE_CHECKING:
 # What the lifespan puts on the application's state, and removes when it ends.
 _LIFESPAN_STATE = ("settings", "SessionLocal")
 
-# The dependencies whose value is an async session or holds one.
-_SESSION_DEPENDENCIES = (_get_session, _get_no_user_context, _get_user_context, _verify_api_key)
+# The dependencies whose value works only with `await`: an async session, what holds one, and the auth session store.
+_AWAITED_DEPENDENCIES = (
+    _get_session,
+    _get_no_user_context,
+    _get_user_context,
+    _verify_api_key,
+    _get_auth_session_store,
+)
 
 
 def _warn_if_overrides_in_production(app: FastAPI, settings: BaseKwikSettings) -> None:
@@ -74,10 +82,10 @@ def _with_dependencies(dependant: Dependant) -> Iterator[Dependant]:
         yield from _with_dependencies(dependency)
 
 
-def _gets_a_session(dependant: Dependant) -> bool:
-    """Return whether a function gets a session or a kwik context as an argument, and does not only depend on one."""
+def _has_to_await(dependant: Dependant) -> bool:
+    """Return whether a function gets a session, a context or the store as an argument, not only depends on one."""
     return any(
-        dependency.name is not None and any(dependency.call is known for known in _SESSION_DEPENDENCIES)
+        dependency.name is not None and any(dependency.call is known for known in _AWAITED_DEPENDENCIES)
         for dependency in dependant.dependencies
     )
 
@@ -102,19 +110,20 @@ def _iter_all_routes(app: FastAPI) -> Iterator[RouteContext]:
                 waiting.append(mounted)
 
 
-def _refuse_sync_functions_with_a_session(app: FastAPI) -> None:
+def _refuse_sync_functions(app: FastAPI) -> None:
     """
-    Raise `TypeError` when an endpoint or a dependency gets an async session or a context and is not ``async def``.
+    Raise `TypeError` for endpoints and dependencies that get what works only with ``await`` and are not ``async def``.
 
-    Such a function cannot await what it calls, and fails in silence: a guard that tests the result of a statement lets
-    everyone in. One that only passes the session on is refused too, since nothing tells the two apart.
+    That is an async session, a context, or the auth session store. Such a function cannot await what it calls, and
+    fails in silence: a guard that tests the result of a statement lets everyone in, and a revocation revokes nothing.
+    One that only passes on what it gets is refused too, since nothing tells the two apart.
 
     Looked at are the endpoints of HTTP and WebSocket routes, also of routers and applications that are mounted, and
     their dependencies at any depth: functions, methods, objects with a ``__call__`` and what a ``functools.partial``
     calls. Not looked at are
 
-    - a class that is a dependency, whose constructor cannot be async, and a function that gets the session through
-      such a class or another dependency, and not from kwik itself;
+    - a class that is a dependency, whose constructor cannot be async, and a function that gets one of the three
+      through such a class or another dependency, and not from kwik itself;
     - what stands in ``app.dependency_overrides``, and what a request does not resolve, as a background task;
     - a route that is added after the start, and an application that is mounted inside an ASGI middleware.
     """
@@ -125,14 +134,15 @@ def _refuse_sync_functions_with_a_session(app: FastAPI) -> None:
         if dependant is None:
             continue
         for each in _with_dependencies(dependant):
-            if _gets_a_session(each) and is_sync_function(each.call):
+            if _has_to_await(each) and is_sync_function(each.call):
                 found[describe_callable(each.call)] = None
     if found:
         msg = (
-            "the application cannot start: these functions get an async database session or a kwik context and are not "
-            f"async def: {', '.join(found)}. A statement that they do not await is not sent, and its result is a "
-            "coroutine, which is always true. Make them async def, also when they only pass the session on, and give "
-            "blocking work in them to kwik.concurrency.run_blocking"
+            "the application cannot start: these functions get an async database session, a kwik context or the auth "
+            f"session store and are not async def: {', '.join(found)}. A coroutine that nobody awaits does not run, "
+            "and in a condition it is always true. Make them async def, also when they only pass on what they get, and "
+            "give blocking work in them to kwik.concurrency.run_blocking; see the migration guide: "
+            f"{MIGRATION_GUIDE}#endpoints"
         )
         raise TypeError(msg)
 
@@ -146,13 +156,13 @@ def _make_lifespan(
 
     This function creates and returns an async context manager that handles
     the application startup and shutdown lifecycle. Startup first refuses, with
-    a `TypeError`, endpoints and dependencies that get a database session or a
-    context and are not ``async def``. It then creates the async database engine
-    and session factory, storing the factory and the settings in the app state,
-    and seeds the database if a seeding coroutine function is provided. However
-    the lifespan ends (a failed or cancelled startup, a shutdown, a cancellation
-    of its task) it removes both from the app state and disposes of the database
-    engine.
+    a `TypeError`, endpoints and dependencies that get a database session, a
+    context or the auth session store and are not ``async def``. It then creates
+    the async database engine and session factory, storing the factory and the
+    settings in the app state, and seeds the database if a seeding coroutine
+    function is provided. However the lifespan ends (a failed or cancelled
+    startup, a shutdown, a cancellation of its task) it removes both from the app
+    state and disposes of the database engine.
 
     Parameters
     ----------
@@ -170,7 +180,7 @@ def _make_lifespan(
 
     @asynccontextmanager
     async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-        _refuse_sync_functions_with_a_session(app)
+        _refuse_sync_functions(app)
         engine = create_async_engine(settings)
         try:
             warn_if_pool_exceeds_connections(settings)
@@ -211,8 +221,8 @@ class Kwik:
     It automatically registers all the endpoints from the api_router.
     Every route commits its database session after the endpoint returns and
     before the response is sent, so clients never read ahead of a write.
-    The application does not start when an endpoint or a dependency that gets a
-    session or a context from kwik is not ``async def``: the lifespan raises `TypeError`.
+    The application does not start when an endpoint or a dependency that gets a session, a context
+    or the auth session store from kwik is not ``async def``: the lifespan raises `TypeError`.
 
     With an ``auth_session_store``, or an ``auth_session_store_factory`` that builds one per
     request, every bearer-authenticated request checks that its token's session is still active;

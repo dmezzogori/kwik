@@ -1,4 +1,4 @@
-"""Tests for the dependencies and routes that get the session of the request and await nothing."""
+"""Tests for the dependencies and routes that get the session of the request, or the auth session store, from kwik."""
 
 from pathlib import Path
 
@@ -14,12 +14,14 @@ HEADER = (
     "import asyncio, functools, time\nfrom typing import Annotated\nfrom fastapi import Depends, Security\n"
     "from kwik.dependencies import (\n    ApiKeyContext, NoUserContext, Session, UserContext, verify_api_key\n)\n"
     "from kwik.dependencies.session import _get_session\nfrom kwik.routers import AuthenticatedRouter\n"
+    "from kwik.dependencies.token import AuthSessions, _get_auth_session_store\n"
     "from sqlalchemy.orm import Session as Plain\nfrom vendor import deco, made, other\n"
     "router = AuthenticatedRouter()\n"
     "class Report:\n    def __init__(self, session):\n        self.session = session\n"
 )
 ROUTE = "@router.get('/')\ndef route({}):\n    return 1\n"
 USED = ROUTE.format("got = Depends(dependency)")
+GETS = "gets the session of the request or the auth session store, and stays `def`"
 STOPS = "the application does not start on kwik 2.0"
 
 
@@ -55,11 +57,15 @@ def said(entries: list[Entry]) -> list[tuple[str, str]]:
         "db: 'Db'",
         "db: Other",
         "n: int, *, db: Db",
+        "store: AuthSessions",
+        "store: Annotated[object, Depends(_get_auth_session_store)]",
+        "store=Depends(_get_auth_session_store)",
+        "store: Store",
     ],
 )
 def test_a_dependency_that_gets_the_session(tmp_path: Path, parameter: str) -> None:
     """It becomes a coroutine function, as kwik wants it, also when it only gives the session on."""
-    alias = "Db = Annotated[Plain, Depends(_get_session)]\nOther = Session\n"
+    alias = "Db = Annotated[Plain, Depends(_get_session)]\nOther = Session\nStore = AuthSessions\n"
     result = convert_(tmp_path, f"{alias}def dependency({parameter}):\n    return made()\n{USED}")
     assert (is_async(result), result.entries) == (True, [])
 
@@ -210,14 +216,15 @@ def test_what_kwik_does_not_ask_of_a_dependency(tmp_path: Path, source: str, nam
 )
 def test_a_dependency_that_code_uses_as_well(tmp_path: Path, other: str) -> None:
     """It stays as it is for that code, and one entry says that the application does not start with it."""
-    source = f"def dependency(session: Session):\n    return Report(session)\n{USED}{other}"
-    result = convert_(tmp_path, source)
-    assert (is_async(result), said(result.entries)) == (False, [("CV021", "edit")])
-    [entry] = result.entries
-    assert "`app.deps.dependency` gets the session of the request and stays `def`" in entry.message
-    assert STOPS in entry.message
-    assert (entry.fix or "").startswith("make it `async def`, also when it only hands on what it gets")
-    assert ("`app.deps.outer`" in (entry.fix or "")) == ("outer" in other)
+    for number, parameter in enumerate(("session: Session", "session: AuthSessions")):
+        source = f"def dependency({parameter}):\n    return Report(session)\n{USED}{other}"
+        result = convert_(tmp_path / str(number), source)
+        assert (is_async(result), said(result.entries)) == (False, [("CV021", "edit")])
+        [entry] = result.entries
+        assert f"`app.deps.dependency` {GETS}" in entry.message
+        assert STOPS in entry.message
+        assert (entry.fix or "").startswith("make it `async def`, also when it only hands on what it gets")
+        assert ("`app.deps.outer`" in (entry.fix or "")) == ("outer" in other)
 
 
 ROUTES = {
@@ -238,8 +245,8 @@ IMPORTS = "from fastapi import FastAPI\nfrom fastapi.routing import APIRoute\n"
 
 @pytest.mark.parametrize("where", ROUTES)
 def test_a_route_that_gets_the_session(tmp_path: Path, where: str) -> None:
-    """The warning of kwik names it too, and FastAPI awaits it wherever it is; one without a session is left."""
-    for number, parameter in enumerate(("session: Session", "n: int, context: UserContext")):
+    """The error of kwik names it too, and FastAPI awaits it wherever it is; one that gets no such thing is left."""
+    for number, parameter in enumerate(("session: Session", "n: int, context: UserContext", "store: AuthSessions")):
         result = convert_(tmp_path / str(number), IMPORTS + ROUTES[where].format(parameter))
         assert (is_async(result, "route"), result.entries) == (True, [])
     result = convert_(tmp_path / "plain", IMPORTS + ROUTES[where].format("n: int"))
@@ -258,7 +265,7 @@ def test_a_route_that_code_uses_as_well(tmp_path: Path, other: str) -> None:
     """It stays as it is for that code, as a dependency does."""
     result = convert_(tmp_path, f"{ROUTE.format('session: Session')}{other}")
     assert (is_async(result, "route"), said(result.entries)) == (False, [("CV021", "edit")])
-    assert "`app.deps.route` gets the session of the request and stays `def`" in result.entries[0].message
+    assert f"`app.deps.route` {GETS}" in result.entries[0].message
 
 
 def test_a_route_with_something_around_it(tmp_path: Path) -> None:
