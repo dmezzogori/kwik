@@ -136,7 +136,7 @@ def _imports_from_src(file: Path, sources: Path) -> Iterator[bool]:
     try:
         tree = ast.parse(file.read_bytes())
     except (OSError, SyntaxError, ValueError, RecursionError):
-        return  # the index reports it
+        return  # the index says so, or a later Python reads it
     imports = list[tuple[str, list[str]]]()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

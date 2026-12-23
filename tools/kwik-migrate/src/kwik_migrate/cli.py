@@ -280,7 +280,7 @@ def _write_files(args: argparse.Namespace, files: Rewrites, *messages: str) -> i
     return status
 
 
-def _about_links(args: argparse.Namespace, root: Path, left_out: Sequence[str], changed: Iterable[Path]) -> list[str]:
+def _about_files(args: argparse.Namespace, root: Path, left_out: Sequence[str], changed: Iterable[Path]) -> list[str]:
     """Say what is not read, and which of the files that change are outside the project: only a link leads there."""
     outside = sorted(str(path.resolve()) for path in changed if not path.resolve().is_relative_to(root.resolve()))
     verb = "would be" if getattr(args, "dry_run", False) else "are"
@@ -299,7 +299,7 @@ def _run_lazy_loads(args: argparse.Namespace) -> int:
     if recorded is not None:
         report.extend(merge_recorded(rels, recorded, root=root).entries)
     print(report.to_json() if args.format == "json" else report.to_text(), end="")
-    _tell(*_about_links(args, root, index.left_out(), ()))
+    _tell(*_about_files(args, root, index.left_out(), ()))
     return 0
 
 
@@ -314,7 +314,7 @@ def _run_query(args: argparse.Namespace) -> int:
         _put_out(args, report, diffs, output)
     is_held = any(e.code == HOOK_CODE and e.severity == "edit" for e in report.entries)
     linked = (path for path in (diffs if args.dry_run else files.converted) if path != path.resolve())
-    messages = _about_links(args, root, counted(excluded), linked)
+    messages = _about_files(args, root, counted(excluded), linked)
     if args.dry_run:
         _tell(*messages)
         return 0
@@ -340,7 +340,7 @@ def _run_convert(args: argparse.Namespace) -> int:
         conversion = convert_project(args.root, config)
         _put_out(args, conversion.report, conversion.diffs, output)
     messages = [*(f"kwik-migrate: {name}" for name in conversion.unmatched), conversion.report.summary()]
-    messages += _about_links(args, args.root, conversion.left_out, conversion.diffs)
+    messages += _about_files(args, args.root, conversion.left_out, conversion.diffs)
     if conversion.diffs:
         messages.append(AFTER_CONVERT)
     messages += [

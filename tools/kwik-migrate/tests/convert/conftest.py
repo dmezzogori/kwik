@@ -2,6 +2,7 @@
 
 import ast
 import json
+import re
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -134,9 +135,20 @@ def reports_may_fail() -> None:
 
 @pytest.fixture(autouse=True)
 def _reports_must_not_fail(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Raise the error of a report in any other test, where it would only be one more entry."""
+    """
+    Raise the error of a report in any other test, where it would only be one more entry.
+
+    The entries of a report have the codes that ``CODES_OF`` lists for it, which are those that it lacks when it fails.
+    """
+
+    def entries_of(report: Callable[[Analysis, Config], list[Entry]], *args: object) -> list[Entry]:
+        entries = report(*args[:2])
+        if report in pipeline.CODES_OF:
+            assert {entry.code for entry in entries} - {*re.findall(r"CV\d+", pipeline.CODES_OF[report])} == set()
+        return entries
+
     if "reports_may_fail" not in request.fixturenames:
-        monkeypatch.setattr(pipeline, "_entries_of", lambda report, analysis, config, _: report(analysis, config))
+        monkeypatch.setattr(pipeline, "_entries_of", entries_of)
 
 
 @pytest.fixture
