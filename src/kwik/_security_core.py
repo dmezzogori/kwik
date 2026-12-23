@@ -15,7 +15,7 @@ import jwt
 from pydantic import ValidationError
 
 from kwik import schemas
-from kwik.concurrency import run_blocking
+from kwik.concurrency import _run_password_function
 from kwik.core import BCRYPT_MAX_PASSWORD_BYTES
 
 # Re-exported: applications configure and read the password policy through kwik.security.
@@ -192,7 +192,7 @@ async def hash_password(password: str) -> str:
             :data:`~kwik.core.BCRYPT_MAX_PASSWORD_BYTES`.
 
     """
-    return await run_blocking(get_password_hash, password)
+    return await _run_password_function(get_password_hash, password)
 
 
 async def check_password(plain_password: str, hashed_password: str) -> bool:
@@ -202,7 +202,7 @@ async def check_password(plain_password: str, hashed_password: str) -> bool:
     The coroutine counterpart of :func:`verify_password`: it returns ``False`` rather than raising
     for malformed hashes and over-long passwords.
     """
-    return await run_blocking(verify_password, plain_password, hashed_password)
+    return await _run_password_function(verify_password, plain_password, hashed_password)
 
 
 async def burn_password_check_async(plain_password: str) -> None:
@@ -211,7 +211,7 @@ async def burn_password_check_async(plain_password: str) -> None:
 
     The coroutine counterpart of :func:`burn_password_check`.
     """
-    await run_blocking(burn_password_check, plain_password)
+    await _run_password_function(burn_password_check, plain_password)
 
 
 def generate_password_reset_token(*, email: str, settings: BaseKwikSettings, password_hash: str) -> str:

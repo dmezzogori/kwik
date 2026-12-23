@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import anyio
+import anyio.to_thread
 import pytest
 
 import kwik._security_core as security_core
@@ -24,6 +28,7 @@ BLOCK_SECONDS = 0.3
 TICK_SECONDS = 0.01
 MIN_TICKS_WHILE_HASHING = 5
 SLOW_HASH = "slow hash"
+LOOPS = 4
 
 
 async def test_round_trip() -> None:
@@ -96,6 +101,46 @@ async def test_the_loop_keeps_ticking_while_a_coroutine_blocks(
     assert helper_threads
     assert helper_threads != [threading.get_ident()]
     assert ticks_during >= MIN_TICKS_WHILE_HASHING
+
+
+async def test_passwords_have_threads_of_their_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    """At most one for each processor at once, and none of those that other blocking calls wait for."""
+    lock = threading.Lock()
+    running = 0
+    most = 0
+
+    def slow(*_args: object) -> bool:
+        nonlocal running, most
+        with lock:
+            running += 1
+            most = max(most, running)
+        time.sleep(TICK_SECONDS)
+        with lock:
+            running -= 1
+        return True
+
+    processors = os.cpu_count()
+    monkeypatch.setattr(security_core, "verify_password", slow)
+    shared = anyio.to_thread.current_default_thread_limiter()
+    borrowed = shared.borrowed_tokens
+    async with anyio.create_task_group() as group:
+        for _ in range(processors * 2):
+            group.start_soon(security.check_password, PASSWORD, MALFORMED_HASH)
+        await anyio.sleep(TICK_SECONDS / 2)
+        assert shared.borrowed_tokens == borrowed
+
+    assert 1 <= most <= processors
+
+
+def test_each_event_loop_has_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A task of a task queue runs on a loop of its own, also at the same time as others."""
+    monkeypatch.setattr(security_core, "verify_password", lambda *_args: True)
+
+    async def check() -> bool:
+        return await security.check_password(PASSWORD, MALFORMED_HASH)
+
+    with ThreadPoolExecutor() as threads:
+        assert list(threads.map(lambda _: asyncio.run(check()), range(LOOPS))) == [True] * LOOPS
 
 
 async def test_check_password_returns_false_for_an_over_long_password() -> None:

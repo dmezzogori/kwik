@@ -71,6 +71,9 @@ database at the same time. The others wait in line.
   the user, it has one before the endpoint begins, because Kwik loads the user first. Do slow work [after the commit](#after-commit), or call
   `await context.session.commit()` before it: that saves what was written so far and gives the
   connection back, and the objects stay loaded.
+- The login holds no connection while it checks the password, which takes about 0.2 seconds of
+  a processor. The checks have worker threads of their own, one for each processor. Kwik does
+  not limit how often a client may try, so do that in front of the application.
 - A [WebSocket](writing-endpoints.md#websockets) or a [stream](writing-endpoints.md#streaming)
   keeps its connection until it commits.
 

@@ -490,7 +490,8 @@ def _after_commit_queue_kept(session: Session) -> Generator[None, None, None]:
     """
     Leave the queue of ``session`` as it is, whatever commits or rolls back in the block; what is queued there is lost.
 
-    For the test client, which reads the objects of a test again in a transaction that is not the test's.
+    For transactions that are not those of the caller: the login ends the one in which it reads the user, and the test
+    client reads the objects of a test again.
     """
     queue = {key: session.info.pop(key) for key in _QUEUE_KEYS if key in session.info}
     try:
