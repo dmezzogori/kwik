@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from http import HTTPStatus
 from unittest.mock import MagicMock
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pydantic import BaseModel, TypeAdapter, ValidationError
+from starlette.testclient import WebSocketDenialResponse
 
 from kwik.auth import AuthSession, InMemoryAuthSessionStore, revoke_user_sessions
 from kwik.crud.autocrud import _is_sensitive_column
@@ -108,6 +112,38 @@ class TestValueErrorHandler:
 
         assert SECRET_INPUT in str(caught.value)
         assert json.loads(response.body) == {"detail": "Invalid request"}
+
+    def test_a_subclass_is_logged_without_its_message(self, loguru_messages: list[str]) -> None:
+        """The log names the error and the request, also of a WebSocket, and nothing of the data."""
+        app = FastAPI(exception_handlers={ValueError: value_error_handler})
+
+        @app.get("/number")
+        @app.websocket("/socket")
+        async def read_number() -> None:
+            TypeAdapter(int).validate_python(SECRET_INPUT)
+
+        with TestClient(app) as client:
+            assert client.get("/number").status_code == HTTPStatus.BAD_REQUEST
+            with pytest.raises(WebSocketDenialResponse), client.websocket_connect("/socket"):
+                pass
+
+        logged = "".join(loguru_messages)
+        assert "ValidationError in GET /number: " in logged
+        assert "ValidationError in WebSocket /socket: " in logged
+        assert SECRET_INPUT not in logged
+
+    def test_a_message_for_the_client_is_not_logged(self, loguru_messages: list[str]) -> None:
+        """A plain ValueError is meant for the client, which has its message."""
+        app = FastAPI(exception_handlers={ValueError: value_error_handler})
+
+        @app.get("/number")
+        async def read_number() -> None:
+            raise ValueError(SECRET_INPUT)
+
+        with TestClient(app) as client:
+            assert client.get("/number").json() == {"detail": SECRET_INPUT}
+
+        assert loguru_messages == []
 
 
 class TestListFieldDefaults:
