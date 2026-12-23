@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Container, Iterable, Iterator
     from collections.abc import Set as AbstractSet
 
+    from kwik_migrate.convert.callables import Thing
     from kwik_migrate.convert.calls import ValueReference
     from kwik_migrate.convert.fixpoint import Facts
     from kwik_migrate.convert.registries import Place
@@ -44,9 +45,6 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
     from kwik_migrate.convert.uses import CallSite
-
-NAMES_OF_CLASSES = ("cls", "class", "klass", "model", "type")
-"""How the names of parameters end that are given a class: a call of one makes an object."""
 
 
 def _filling(function: RawFunction, kind: str, name: str, call: libcst.Call) -> Iterator[libcst.Arg]:
@@ -571,8 +569,8 @@ class OutOfSight:
 
         Each comes with the parameter, and with the function that has it: the one around the call or one around that.
 
-        One that only functions or classes in sight are given is left out: each function has its own finding, and a
-        class makes an object.
+        One that only functions or classes in sight are given is left out: each function has its own finding, but for
+        one that works on a sync connection, and a class makes an object.
         """
         settled = self._code.awaited | self._facts.uses.run_by.keys() | {site.node for site in self._code.entered}
         for site in self._sites.values():
@@ -583,14 +581,18 @@ class OutOfSight:
                 continue
             if not self.gives_async(site) and self.connection_given(site) is None:
                 continue
-            if {thing.kind for thing in self._reader.read(func, site.scope)} - {"function", "class"}:
+            if any(map(self._may_need_sync, self._reader.read(func, site.scope))):
                 _, [binding, *_] = self._symbols.possible_bindings(func.value, site.scope)
                 yield site, func.value, cast("Received", binding).function.name
+
+    def _may_need_sync(self, thing: Thing) -> bool:
+        """Tell whether something that is called may work on a sync session or connection, and has no finding for it."""
+        return thing.kind not in {"function", "class"} or thing.name in self._facts.excluded
 
     def _is_callable(self, func: libcst.Name, scope: Scope) -> bool:
         """Tell whether a name is a parameter, of its function or one around it, that may be given a function."""
         _, bindings = self._symbols.possible_bindings(func.value, scope)
-        if self._code.is_bound(func) or not bindings or func.value.lower().endswith(NAMES_OF_CLASSES):
+        if self._code.is_bound(func) or not bindings or func.value.lower().endswith(names.NAMES_OF_CLASSES):
             return False
         return all(isinstance(binding, Received) and self._takes_a_function(binding) for binding in bindings)
 

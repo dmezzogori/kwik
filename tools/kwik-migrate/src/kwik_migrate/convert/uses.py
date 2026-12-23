@@ -25,7 +25,7 @@ from kwik_migrate.convert.decorators import Decorators
 from kwik_migrate.convert.families import is_store_session
 from kwik_migrate.convert.held import Held
 from kwik_migrate.convert.inference import ENTER, ENTER_ASYNC, without_subscript
-from kwik_migrate.convert.loaded_modules import ModuleReader, is_read_with_async_for, through_run_sync
+from kwik_migrate.convert.loaded_modules import ModuleReader, in_run_sync, is_read_with_async_for, through_run_sync
 from kwik_migrate.convert.loops import CALL_FUNCTIONS, FOR_THE_LOOP, started_loop
 from kwik_migrate.convert.resolve import (
     CONVERTED_OWNERS,
@@ -64,6 +64,21 @@ The innermost code around a call: the ``body`` of its function, where a comprehe
 that cannot await. ``run_sync`` is a lambda that ``run_sync`` calls with a sync session.
 """
 
+KEPT = frozenset({names.ENGINE, names.SESSIONMAKER})
+"""What has no ``run_sync``, and may be kept for later by what gets it, as by a plugin that is added."""
+GIVE_SYNC_ONE = (
+    "when it stays sync, give it the sync one, as with `{}`; when it is `async def`, as after a conversion, await the "
+    "call"
+)
+SET_THERE = (
+    "set it in a function that gets the sync connection and runs the command of Alembic too, and have `run_sync` call "
+    "that: `{}`"
+)
+CONNECTION_OF_ALEMBIC = m.Subscript(
+    m.Attribute(attr=m.Name(names.ALEMBIC_ATTRIBUTES)),
+    [m.SubscriptElement(m.Index(m.SimpleString(m.MatchIfTrue(lambda text: text[1:-1] == "connection"))))],
+)
+"""Where ``env.py`` finds the connection of the code that runs a command."""
 ENTERED_TYPES = (names.SESSION, names.CONNECTION, names.ASYNC_SESSION, names.ASYNC_CONNECTION)
 """The classes whose objects ``with`` enters."""
 KINDS_OF_PARTS: dict[State, Literal["sync", "async", "either"]] = {
@@ -108,9 +123,9 @@ class Use:
     ``kwik`` always. One of a ``session`` does when its session is async: each factory in ``needs`` is then rewritten.
     ``passes`` has the factories of the sessions that are given to a coroutine. A ``loop`` is a call as ``asyncio.run``,
     which fails where an event loop runs already, and has to be an ``await`` there. A ``consumer`` needs a sync engine,
-    connection or session: the use fails when the one it is given is async. With a ``fix``, it is a function of a module
-    that the code loads itself, of which nothing is known. So does a ``maker``, which makes a sync
-    session, or a factory of them, of whatever it is given. What is ``started`` is a connection that ``with`` enters
+    connection or session: the use fails when the one it is given is async. With ``may_be``, it is a function of a
+    module that the code loads itself, and may be a coroutine. So does a ``maker``, which makes a sync session, or a
+    factory of them, of whatever it is given. What is ``started`` is a connection that ``with`` enters
     and that ``async with`` cannot, since it is started already when it is async. A ``listener`` is put on an object
     that may be async, at ``site``: the ``target`` is its async class, and empty when it may be one or another.
     """
@@ -140,7 +155,9 @@ class Use:
     runner: str | None = None
     """The function that is given the coroutine and runs it, or ``AWAITED_LATER``."""
     fix: str | None = None
-    """What to write instead, when it is made of the code itself."""
+    """What to do, when it is made of the code itself."""
+    may_be: frozenset[str] | None = None
+    """The functions of the project that one of a loaded module is, by the name of the module; None for no such one."""
     is_offload: bool = False
     """The call runs a coroutine of ``kwik``, or of a ``session``, in a thread: it is replaced, not awaited."""
 
@@ -370,6 +387,8 @@ class _Finder:
                 self._read_entered(entered)
         for named in self._code.named:
             self._read_value(*named)
+        for stored in self._code.stored:
+            self._read_set(*stored)
         self._read_given()
 
     def _read_given(self) -> None:
@@ -423,6 +442,7 @@ class _Finder:
         is_mixed: bool = False,
         is_today: bool = False,
         fix: str | None = None,
+        may_be: frozenset[str] | None = None,
         is_offload: bool = False,
         is_called: bool = False,
     ) -> None:
@@ -454,6 +474,7 @@ class _Finder:
                 is_today=is_today,
                 runner=self.held.runners.get(site.node),
                 fix=fix,
+                may_be=may_be,
                 is_offload=is_offload,
                 is_called=is_called,
             )
@@ -718,22 +739,35 @@ class _Finder:
     def _read_loaded(self, site: Site[libcst.Call]) -> None:
         """Add the call of a function of a module that the code loads itself, when it gets an async object."""
         given = [arg.value for arg in site.node.args if not arg.star and not self._code.is_bound(arg.value)]
-        found = [one for one in given if self._symbols.origins.value(one, site.scope).state == State.ASYNC]
+        values = {one: self._symbols.origins.value(one, site.scope) for one in given}
+        found = [one for one, value in values.items() if value.state == State.ASYNC and value.kind not in KEPT]
         if not found or (site.owner is not None and is_read_with_async_for(site.node, site.owner.node)):
             return
-        if self._modules.is_loaded(site.node.func, site.scope):
+        if loaded := self._modules.loaded(site.node.func, site.scope):
             func = without_subscript(site.node.func)
             target = func.attr.value if isinstance(func, libcst.Attribute) else code_of(func)
-            self._add_consumer(site, "consumer", target, found, fix=through_run_sync(site.node, found[0]))
+            fix, may_be = through_run_sync(site.node, found[0]), self._modules.functions(loaded, func)
+            self._add_consumer(site, "consumer", target, found, fix=GIVE_SYNC_ONE.format(fix), may_be=may_be)
 
-    def _add_consumer(
+    def _read_set(self, target: libcst.BaseExpression, site: Site[libcst.BaseExpression]) -> None:
+        """Add an async connection that is set for the ``env.py`` of Alembic, which is sync code."""
+        if m.matches(target, CONNECTION_OF_ALEMBIC):
+            holder = libcst.ensure_type(libcst.ensure_type(target, libcst.Subscript).value, libcst.Attribute)
+            if self._symbols.type_of(holder.value, site.scope) in {None, names.ALEMBIC_CONFIG}:
+                is_engine = self._symbols.origins.value(site.node, site.scope).kind == names.ENGINE
+                fix = SET_THERE.format(in_run_sync(libcst.Name("connection") if is_engine else site.node, "..."))
+                at = replace(site, node=target, anchor=target)
+                self._add_consumer(at, "consumer", names.ALEMBIC_ATTRIBUTES, [site.node], fix=fix)
+
+    def _add_consumer(  # noqa: PLR0913
         self,
-        site: Site[libcst.Call],
+        site: Site[libcst.BaseExpression],
         kind: Target,
         target: str,
         given: Iterable[libcst.BaseExpression],
         *,
         fix: str | None = None,
+        may_be: frozenset[str] | None = None,
     ) -> None:
         """Add a call that needs a sync object, when one of those it is ``given`` is async, or becomes it."""
         given = (node for node in given if not self._code.is_bound(node))
@@ -742,7 +776,7 @@ class _Finder:
         if found:
             is_today = any(self._symbols.origins.is_async_today(node, site.scope) for node in found)
             passed = [values[node] for node in found]
-            self._add(site, "await", kind, target, values=passed, is_today=is_today, fix=fix)
+            self._add(site, "await", kind, target, values=passed, is_today=is_today, fix=fix, may_be=may_be)
 
     def _decorated(self, site: Site[libcst.Call]) -> FunctionInfo | None:
         """Return the function a call leads to when only its decorators, which give its coroutine, hide it."""

@@ -1837,6 +1837,53 @@ def test_a_function_that_needs_a_sync_object(tmp_path: Path, use: str) -> None:
     assert blocked(a) == []
 
 
+ALEMBIC = (
+    "from alembic import command\nfrom alembic.config import Config\ncfg = Config('alembic.ini')\n"
+    "class Row:\n    attributes = {}\nengine = create_engine(1)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "holder"),
+    [
+        ("cfg.attributes['connection'] = session.connection()", "(await session.connection())"),
+        ("own = made()\n    own.attributes['connection'] = session.connection()", "(await session.connection())"),
+        ("with engine.begin() as conn:\n        cfg.attributes['connection'] = conn", "conn"),
+        ("cfg.attributes['connection'] = engine", "connection"),
+    ],
+)
+def test_a_connection_for_a_command_of_alembic(tmp_path: Path, body: str, holder: str) -> None:
+    """The `env.py` that the command runs needs the sync one: the function that `run_sync` calls has to set it."""
+    a = source_analysis(tmp_path, f"{ALEMBIC}{ROUTE}create_session(engine).flush()\n    {body}\n")
+    [item] = a.blocked
+    assert (text_at(a, item.site), item.code, item.target) == (
+        f"{'own' if 'own' in body else 'cfg'}.attributes['connection']",
+        "CV030",
+        "attributes",
+    )
+    assert item.reason == "it needs a sync engine, connection or session, and gets an async one"
+    assert item.fix == (
+        "set it in a function that gets the sync connection and runs the command of Alembic too, and have `run_sync` "
+        f"call that: `await {holder}.run_sync(...)`"
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def up(conn):\n        cfg.attributes['connection'] = conn\n    session.connection().run_sync(up)",
+        "cfg.attributes['connection'] = eng.connect()",
+        "cfg.attributes['name'] = session.connection()",
+        "Row().attributes['connection'] = session.connection()",
+        "cfg.attributes['connection'] = None",
+    ],
+)
+def test_attributes_that_are_right(tmp_path: Path, body: str) -> None:
+    """Nothing is said of a sync connection, as the function that `run_sync` calls gets one, and of other objects."""
+    a = source_analysis(tmp_path, f"{ALEMBIC}{ROUTE}create_session(engine).flush()\n    {body}\n")
+    assert blocked(a) == []
+
+
 @pytest.mark.parametrize(
     ("made", "use"),
     [

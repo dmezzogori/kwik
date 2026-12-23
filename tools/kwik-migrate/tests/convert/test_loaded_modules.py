@@ -7,9 +7,12 @@ import pytest
 from .snippets import Project, convert_files
 
 LOADING = """import importlib, importlib.util, runpy
+from collections.abc import Callable, Iterator
 from functools import cache
 from importlib import import_module
 from importlib.machinery import SourceFileLoader
+from types import ModuleType
+from typing import Any
 import pytest
 from sqlalchemy.orm import Session
 from vendor import audit, make_step
@@ -20,7 +23,11 @@ def load():
     spec.loader.exec_module(module)
     return module
 """
-REASON = "it is from a module that the code loads itself, which stays as it is, and it gets an async one"
+REASON = "it is from a module that the code loads itself, and it gets an async session or connection"
+FIX = (
+    "when it stays sync, give it the sync one, as with `{}`; when it is `async def`, as after a conversion, await the "
+    "call"
+)
 
 
 def converted_test(tmp_path: Path, *lines: str, before: str = "", parameters: str = "") -> Project:
@@ -69,7 +76,7 @@ def test_a_function_of_a_loaded_module(tmp_path: Path, before: str, call: str, f
     target = call.partition("(session")[0].partition("(connection=")[0].partition("('labels'")[0].rpartition(".")[2]
     assert (entry.code, entry.severity) == ("CV030", "edit")
     assert entry.message == f"`tests.test_it.test_it` uses `{target}`: {REASON}"
-    assert entry.fix == f"give it the sync one, as with `{fix}`, or make it `async def` and await the call"
+    assert entry.fix == FIX.format(fix)
 
 
 @pytest.mark.parametrize(
@@ -86,6 +93,77 @@ def test_a_module_that_a_fixture_loads(tmp_path: Path, before: str, parameters: 
     [entry] = converted_test(tmp_path, *lines, before=before, parameters=parameters).entries
     assert entry.code == "CV030"
     assert "`await connection.run_sync(revision.fill)`" in (entry.fix or "")
+
+
+@pytest.mark.parametrize(
+    ("before", "line", "parameters"),
+    [
+        ("def typed() -> ModuleType:\n    return load()\nREVISION = typed()\n", "REVISION.fill(session)", ""),
+        ("def typed() -> Any:\n    return load()\nREVISION = typed()\n", "REVISION.fill(session)", ""),
+        ("def typed() -> ModuleType | None:\n    return load()\n", "typed().fill(session)", ""),
+        ("def typed() -> ModuleType:\n    return load()\nFILL = typed().fill\n", "FILL(session)", ""),
+        ("FILL: Callable[..., None] = load().fill\n", "FILL(session)", ""),
+        ("NAMES: dict[str, Any] = runpy.run_path('fill.py')\n", "NAMES['fill'](session)", ""),
+        ("@pytest.fixture\ndef one() -> Iterator[ModuleType]:\n    yield load()\n", "one.fill(session)", ", one"),
+        ("@pytest.fixture\ndef one() -> Iterator[Any]:\n    yield load()\n", "one.fill(session)", ", one: Any"),
+        ("", "one.fill(session)", ", one: ModuleType"),
+    ],
+)
+def test_annotations_of_what_loads_it(tmp_path: Path, before: str, line: str, parameters: str) -> None:
+    """The class of a module, and what stands for any class, say no more of the function than no annotation."""
+    [entry] = converted_test(tmp_path, line, before=before, parameters=parameters).entries
+    assert (entry.code, entry.message.partition(": ")[2]) == ("CV030", REASON)
+
+
+OF_PROJECT = {
+    "src/app/m.py": "from sqlalchemy import Connection\nfrom sqlalchemy.orm import Session\n"
+    "def fill(session: Session, name=None):\n    return session.scalar(1)\n"
+    "def label(conn: Connection):\n    return conn.scalar(1)\n"
+    "def route(session: Session):\n    return fill(session)\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("before", "call"),
+    [
+        ("", "import_module('app.m').fill(session)"),
+        ("MODULE: ModuleType = import_module('app.m')\n", "MODULE.fill(session)"),
+        ("def find() -> ModuleType:\n    return import_module('app.m')\n", "find().fill(session)"),
+        ("NAME = 'm'\n", "import_module(f'app.{NAME}').fill(session)"),
+        ("NAME = 'm'\n", "import_module('app.' + NAME).fill(session)"),
+        ("NAME: str = 'app.m'\n", "import_module(NAME).fill(session)"),
+        ("def again(name: str) -> Any:\n    return import_module(name)\n", "again('app.m').fill(session)"),
+        ("", "import_module('app').m.fill(session)"),
+        ("", "getattr(import_module('app.m'), 'fill')(session)"),
+        ("fill = import_module('app.m').fill\n", "fill(session)"),
+    ],
+)
+def test_a_function_of_the_project_that_is_converted(tmp_path: Path, before: str, call: str) -> None:
+    """The name of the module shows that it becomes a coroutine: that has the one entry of the call."""
+    source = f"{LOADING}{before}def test_it(session: Session):\n    assert {call}\n"
+    [entry] = convert_files(tmp_path, OF_PROJECT | {"tests/test_it.py": source}).entries
+    assert (entry.code, entry.severity) == ("CV010", "review")
+    assert "may be `app.m.fill`, a coroutine after the conversion" in entry.message
+    assert entry.fix == "if it is, make `test_it` an `async def` function, and await the call there"
+
+
+@pytest.mark.parametrize(
+    ("before", "call"),
+    [
+        ("", "import_module('app.m').label(session.connection())"),  # it stays sync
+        ("FILL = import_module('app.m').fill\n", "FILL(session)"),  # what the call has is another name
+        ("", "import_module('data.m').fill(session)"),
+        ("def again(name):\n    return import_module(name)\n", "again('data.m').fill(session)"),
+        ("", "import_module(f'data.{1}').fill(session)"),
+        ("", "import_module(str(1)).fill(session)"),
+        ("", "load().fill(session)"),
+    ],
+)
+def test_where_nothing_shows_that_it_is_converted(tmp_path: Path, before: str, call: str) -> None:
+    """A function of the project with the same name does not make it one: the entry is true of both."""
+    source = f"{LOADING}{before}def test_it(session: Session):\n    assert {call}\n"
+    [entry] = convert_files(tmp_path, OF_PROJECT | {"tests/test_it.py": source}).entries
+    assert (entry.code, entry.message.partition(": ")[2]) == ("CV030", REASON)
 
 
 def test_the_code_of_a_request(tmp_path: Path) -> None:
@@ -105,11 +183,26 @@ def test_the_code_of_a_request(tmp_path: Path) -> None:
         "make_step()(session)",
         "load().fill('labels')",
         "load().Labels(session).fill()",  # an object may keep it for later
+        "getattr(load(), 'Labels')(session).fill()",
+        "import_module('data.fill').default_class(session).fill()",
     ],
 )
 def test_calls_that_are_not_of_this_kind(tmp_path: Path, line: str) -> None:
     """Nothing is said of a library, of a class, and of a call without a session."""
     assert [one.code for one in converted_test(tmp_path, line).entries if one.code == "CV030"] == []
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ("cls = getattr(load(), str(1))", "cls(session).fill()"),
+        ("labels_class = getattr(load(), str(1))", "labels_class(session).fill()"),
+        ("labels = load().Labels", "labels(session).fill()"),
+    ],
+)
+def test_a_class_in_a_variable(tmp_path: Path, lines: tuple[str, ...]) -> None:
+    """It is one by its own name, or by that of the variable when the source does not have the other."""
+    assert converted_test(tmp_path, *lines).entries == []
 
 
 @pytest.mark.parametrize(
@@ -126,13 +219,17 @@ def test_calls_that_are_not_of_this_kind(tmp_path: Path, line: str) -> None:
         ("async for one in load().rows(session):", "    assert one"),
         ("assert [one async for one in load().rows(session)]",),
         ("rows = load().rows(session)", "async for one in rows:", "    assert one"),
+        ("def start():", "    return load().fill(session)", "await start()"),
+        # An engine and a factory have no ``run_sync``, and what gets them may keep them.
+        ("engine = create_async_engine('x')", "load().set_up(engine)", "load().add(async_sessionmaker(engine))"),
     ],
 )
 def test_right_code_of_2_0(tmp_path: Path, lines: tuple[str, ...]) -> None:
     """What an entry asks for, and a coroutine that is awaited here or later, has none."""
     body = "".join(f"    {line}\n" for line in lines)
     source = (
-        f"import asyncio\nfrom sqlalchemy.ext.asyncio import AsyncSession\n{LOADING}"
+        "import asyncio\nfrom sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine\n"
+        f"{LOADING}"
         f"async def test_it(session: AsyncSession):\n{body}"
     )
     done = convert_files(tmp_path, {"tests/test_it.py": source, "src/app/m.py": ""})
@@ -151,3 +248,43 @@ def test_a_parameter_that_gets_a_connection(tmp_path: Path) -> None:
         "make what is given there `async def`, and await the call, or give it the sync connection, as with "
         "`await (await session.connection()).run_sync(fill)`"
     )
+
+
+@pytest.mark.parametrize(
+    ("before", "run"),
+    [
+        ("def fill(conn: Connection):\n    conn.scalar(1)\n", "check(session, fill)"),
+        ("def fill(conn: Connection, name):\n    conn.scalar(1)\n", "check(session, partial(fill, name='a'))"),
+        (
+            "def fill(conn: Connection):\n    conn.scalar(1)\ndef count(conn):\n    return 1\n",
+            "check(session, count)\n    check(session, fill)",
+        ),
+    ],
+)
+def test_a_parameter_that_gets_a_function_on_a_sync_connection(tmp_path: Path, before: str, run: str) -> None:
+    """Such a function is left alone and has no finding of its own: the call of the parameter has the entry."""
+    before = (
+        f"from functools import partial\nfrom sqlalchemy import Connection\n{before}"
+        "def check(session: Session, fill):\n    fill(session.connection())\n"
+    )
+    [entry] = converted_test(tmp_path, run, before=before).entries
+    assert entry.code == "CV011"
+    assert "gives an async connection to its parameter `fill`, and does not await it" in entry.message
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ("await (await session.connection()).run_sync(check, fill)",),
+        ("await session.run_sync(lambda sync: check(sync.connection(), fill))",),
+    ],
+)
+def test_a_parameter_that_gets_the_sync_connection(tmp_path: Path, lines: tuple[str, ...]) -> None:
+    """Inside `run_sync` the function gets the connection that it needs."""
+    body = "".join(f"    {line}\n" for line in lines)
+    source = (
+        "from sqlalchemy import Connection\nfrom sqlalchemy.ext.asyncio import AsyncSession\n"
+        "def fill(conn: Connection):\n    conn.scalar(1)\ndef check(conn: Connection, step):\n    step(conn)\n"
+        f"async def test_it(session: AsyncSession):\n{body}"
+    )
+    assert convert_files(tmp_path, {"tests/test_it.py": source, "src/app/m.py": ""}).entries == []

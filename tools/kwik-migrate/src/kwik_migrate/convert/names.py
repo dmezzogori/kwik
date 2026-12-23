@@ -559,6 +559,8 @@ SYNC_OBJECT_FUNCTIONS = frozenset(
     }
 )
 """The functions that need a sync engine, connection or session, whatever they do with other objects."""
+ALEMBIC_CONFIG, ALEMBIC_ATTRIBUTES = "alembic.config.Config", "attributes"
+"""What a command of Alembic gets, and what has in it the objects for ``env.py``."""
 SYNC_OBJECT_METHODS = frozenset({"create_all", "drop_all", "reflect"})
 """The methods of the metadata of SQLAlchemy that do."""
 BIND = "bind"
@@ -645,6 +647,8 @@ STARTS = frozenset({START, "__aenter__"})
 ABSTRACT = "abc.abstractmethod"
 
 GETATTR, GLOBALS = "builtins.getattr", "builtins.globals"
+NAMES_OF_CLASSES = ("cls", "class", "klass", "model", "type")
+"""How the names of parameters and variables end that are given a class: a call of one makes an object."""
 LIST_ATTRIBUTES = frozenset({"builtins.dir", "inspect.getmembers", "inspect.getmembers_static"})
 """The functions that give the names of all that an object has, its methods too, or all of it."""
 DISPATCHERS = frozenset({"functools.singledispatch", "functools.singledispatchmethod"})

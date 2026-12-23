@@ -59,7 +59,7 @@ FAKED = "it becomes a coroutine, and the method in its place stays sync"
 SHARED = "it is on the side of code that stays sync, and async code uses the same engine or session factory"
 ON_KEPT_SIDE = "it is on the side of code that stays sync, and gets an async engine, connection or session"
 NEEDS_SYNC = "it needs a sync engine, connection or session, and gets an async one"
-LOADED = "it is from a module that the code loads itself, which stays as it is, and it gets an async one"
+LOADED = "it is from a module that the code loads itself, and it gets an async session or connection"
 MIXED = "the object is a sync one from one of its sources, and an async one from another"
 MIXED_FROM = "the object is a sync one from {}, and an async one from another source"
 STARTED = (
@@ -305,7 +305,6 @@ AWAIT_IN_TEST = "await it in the test, or give what calls it a function that sta
 FAKE_ASYNC = "make it a coroutine as well: a method that is awaited, without a base that calls it"
 AFTER_YIELD = "move the clean-up after a `yield` in the fixture, where it can be awaited"
 GIVE_ASYNC_ONE = "give it one that `kwik.database` or `sqlalchemy.ext.asyncio` makes"
-GIVE_SYNC_ONE = "give it the sync one, as with `{}`, or make it `async def` and await the call"
 GIVE_SYNC = "call it through `run_sync`: `await connection.run_sync(...)`, or `await session.run_sync(...)`"
 MAKE_ASYNC = (
     "make it with `async_sessionmaker` or `kwik.database.create_async_session_factory`, or give it a sync engine"

@@ -1191,7 +1191,7 @@ class _Outcome:
         elif use.kind == "started":
             self._place_started(use)
         elif use.kind in {"consumer", "maker"}:
-            self._place_need(use.code, use.site, use.target, use.kind, is_today=use.is_today, instead=use.fix)
+            self._place_need_of(use)
         elif facts.is_sync_test_call(use):
             blocked = Blocked(use.site, use.target, use.holder, "CV054", findings.GIVEN_SYNC)
             self._record(blocked, self._test_key(use.holder))
@@ -1215,6 +1215,18 @@ class _Outcome:
             return False
         return True
 
+    def _place_need_of(self, use: Use) -> None:
+        """
+        Record the same for a use, but for the call of a loaded module that is known to give a coroutine.
+
+        What calls the function around it awaits that, or the call has a ``CV010``.
+        """
+        code = use.code
+        is_awaited = use.may_be is not None and self.fates.is_used(code.node, code.module, code.caller)
+        if not is_awaited and not any(map(self._is_coroutine, use.may_be or ())):
+            why = findings.NEEDS_SYNC if use.may_be is None else findings.LOADED
+            self._place_need(code, use.site, use.target, use.kind, reason=why, is_today=use.is_today, fix=use.fix)
+
     def _place_need(  # noqa: PLR0913
         self,
         code: Site[libcst.CSTNode],
@@ -1222,28 +1234,22 @@ class _Outcome:
         target: str,
         kind: str,
         *,
+        reason: str = findings.NEEDS_SYNC,
         is_today: bool = False,
-        instead: str | None = None,
+        fix: str | None = None,
     ) -> None:
-        """
-        Record a call that needs a sync object, and gets an async one, which it is already with ``is_today``.
-
-        One with a call to write ``instead`` is of a function out of a module that the code loads itself.
-        """
+        """Record what needs a sync object, for a ``reason``, and gets an async one: already with ``is_today``."""
         if kind == "consumer" and self._handler_of(code.caller) is not None:
             self._place_in_handler(site, target, code.caller)  # it cannot await ``run_sync``
             return
         # An ``await`` would not help, so it does not matter whether one can stand there.
-        found, reason, key = self._finding(code.owner, code.caller, None, module=code.module, is_today=is_today)
+        found, other, key = self._finding(code.owner, code.caller, None, module=code.module, is_today=is_today)
         if found in {"CV022", "CV030"}:
-            found, reason = "CV030", findings.NEEDS_SYNC if instead is None else findings.LOADED
-            key = ("", code.caller)
-        fix = findings.GIVE_SYNC if kind == "consumer" else findings.MAKE_ASYNC
-        if instead is not None:
-            fix = findings.GIVE_SYNC_ONE.format(instead)
+            found, other, key = "CV030", reason, ("", code.caller)
+        fix = fix or (findings.GIVE_SYNC if kind == "consumer" else findings.MAKE_ASYNC)
         if is_today and code.caller in self.facts.on_kept_side:
             fix = findings.OWN_SYNC
-        self._record(Blocked(site, target, code.caller, found, reason, fix=fix), key)
+        self._record(Blocked(site, target, code.caller, found, other, fix=fix), key)
 
     def _is_one_method(self, use: Use) -> bool:
         """Tell whether each method that a call may run, for the classes its object may be of, is a coroutine."""
