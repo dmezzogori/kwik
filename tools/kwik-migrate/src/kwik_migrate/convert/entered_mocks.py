@@ -14,14 +14,17 @@ from typing import TYPE_CHECKING
 import libcst
 
 from kwik_migrate.convert.codes import entry
+from kwik_migrate.convert.fixpoint import nearest
+from kwik_migrate.convert.roots import SERVED
 from kwik_migrate.convert.task_shapes import site_of
 from kwik_migrate.convert.tests_graph import graph_of
 from kwik_migrate.convert.uses import code_of
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from kwik_migrate.convert.analysis import Analysis
+    from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.sites import Code, Site
     from kwik_migrate.report import Entry
 
@@ -34,12 +37,19 @@ CONFIGURE_ASYNC = (
 )
 
 
-def entered_mocks(analysis: Analysis) -> Iterator[Entry]:
-    """Yield an entry for each such mock of a test, a fixture, or a function or module that these use, once."""
+def entered_mocks(analysis: Analysis, is_outside: Callable[[libcst.BaseExpression, Scope], bool]) -> Iterator[Entry]:
+    """
+    Yield an entry for each such mock of a test, a fixture, or a function or module that these use, once.
+
+    One that ``is_outside`` takes the place of something that code enters with a plain ``with`` in 2.0 too.
+    """
     finder, said = _EnteredMocks(analysis), set[tuple[str, str]]()
     for code in graph_of(analysis).clients.code.values():
-        for site, method, mock in _configured(code):
-            if (site.caller, mock) not in said and (enters := finder.entering_for(site)) is not None:
+        for site, method, holder in _configured(code):
+            mock = "" if holder is None else code_of(holder)
+            if (site.caller, mock) in said or is_outside(holder or site.node, site.scope):
+                continue
+            if (enters := finder.entering_for(site)) is not None:
                 said.add((site.caller, mock))
                 symbols = analysis.facts.symbols
                 path, line = symbols.index.modules[site.module].path, symbols.span_of(site.module, site.node).line
@@ -47,19 +57,25 @@ def entered_mocks(analysis: Analysis) -> Iterator[Entry]:
                 yield entry("CV050", path, line, message, CONFIGURE_ASYNC)
 
 
-def _configured(code: Code) -> Iterator[tuple[Site[libcst.BaseExpression], str, str]]:
-    """Yield where a test sets a method for a plain ``with``, or something of it, with the method and the mock."""
+def _configured(code: Code) -> Iterator[tuple[Site[libcst.BaseExpression], str, libcst.BaseExpression | None]]:
+    """
+    Yield where a test sets a method for a plain ``with``, or something of it, with the method and the mock.
+
+    The mock is None for one that gets the method as an argument.
+    """
     for target, stored in code.stored:
         node = target
         while isinstance(node, libcst.Attribute | libcst.Call):
             if isinstance(node, libcst.Attribute) and node.attr.value in PLAIN:
-                yield replace(stored, node=target), node.attr.value, code_of(node.value)
+                yield replace(stored, node=target), node.attr.value, node.value
             node = node.value if isinstance(node, libcst.Attribute) else node.func
     for site in code.calls:
+        named = [arg.keyword.value for arg in site.node.args if arg.keyword is not None]
         for item in (one for arg in site.node.args if arg.star == "**" for one in getattr(arg.value, "elements", ())):
             key = item.key.evaluated_value if isinstance(getattr(item, "key", None), libcst.SimpleString) else ""
-            if found := [name for name in str(key).split(".") if name in PLAIN]:
-                yield site, found[0], ""  # ``MagicMock(**{"__enter__.return_value": 1})``
+            named += str(key).split(".")  # ``MagicMock(**{"__enter__.return_value": 1})``
+        if found := [name for name in named if name in PLAIN]:
+            yield site, found[0], None
 
 
 class _EnteredMocks:
@@ -81,9 +97,22 @@ class _EnteredMocks:
             if site.caller in functions or site.caller == module:
                 if found := sorted(self._entering & functions):
                     return BY_FUNCTION.format(found[0])
-                if not self._sending.isdisjoint(functions):
+                if self._is_entered_by_requests and not self._sending.isdisjoint(functions):
                     return BY_REQUEST
         return None
+
+    @cached_property
+    def _is_entered_by_requests(self) -> bool:
+        """Tell whether what an application registers, or kwik awaits, leads to one of these functions."""
+        facts = self._facts
+        starts = {name for name, reasons in facts.roots.async_reasons.items() if not SERVED.isdisjoint(reasons)}
+        called = {name: {*callees} for name, callees in facts.leads_directly_to.items()}
+        for node, functions in facts.called_elsewhere.items():
+            called.setdefault(facts.calls_at[node].caller, set()).update(functions)
+        reached = nearest(
+            {name: name for name in starts | facts.forced}, {name: [*one] for name, one in called.items()}
+        )
+        return not self._entering.isdisjoint(reached)
 
     @cached_property
     def _sending(self) -> set[str]:

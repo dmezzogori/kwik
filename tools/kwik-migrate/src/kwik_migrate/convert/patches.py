@@ -85,6 +85,7 @@ SETTERS = frozenset({"setitem", "setdefault"})
 UPDATERS = frozenset({"update", "dict"})
 """Those that put in the items of another one: ``patch.dict`` is one."""
 KWIK = "kwik"
+SQLALCHEMY = "sqlalchemy"
 LOGGER = "logger"
 """What the modules of kwik call its logger, which is the same in 2.0."""
 DEFINED = frozenset({"function", "class", "instance", "attribute"})
@@ -252,6 +253,8 @@ class Patches:
         The last one tells whether these are of the objects of a class: then what a call of a mock in its place gives
         needs them, and not the mock.
         """
+        self.outside: list[tuple[libcst.Call, Scope]] = []
+        """The calls that put something in the place of what neither the project has, nor kwik or SQLAlchemy."""
         self.followed = {one.call for one in self._graph.passed_on if self.is_coroutine(one.function)}
         """What gets a function of a fixture that gives a coroutine: the analysis finds its calls, or reports it."""
         self._patched: dict[str, dict[str, libcst.CSTNode]] = {}
@@ -283,6 +286,8 @@ class Patches:
         for one in (*(one for site in code.calls for one in self._replaced(site)), *self._assigned(code)):
             what, holder = self._what(one), self._holder(one.site)
             made = one.value
+            if one.call is not None and self._is_outside(one):
+                self.outside.append((one.call, one.site.scope))
             if one.call is not None and self.kind_of(made, one.site.scope) == "default":
                 self._injecting.add(made := one.call)
             elif one.call is not None and made is not None:
@@ -689,6 +694,11 @@ class Patches:
                 if all(isinstance(it, Imported) for it in bindings.get(one, [None])):
                     found.add(f"{module}.{one}")
         return found
+
+    def _is_outside(self, one: _Replaced) -> bool:
+        """Tell whether what is replaced is certainly of another package, whatever module has its name."""
+        name = one.path if one.target is None else self._symbols.resolve(one.target, one.scope)
+        return name is not None and name.partition(".")[0] not in {*self._packages, KWIK, SQLALCHEMY}
 
     def _outside(self, one: _Replaced) -> _What:
         """Return what a path in quotes leads to when it names no module of the project, or when it is not known."""

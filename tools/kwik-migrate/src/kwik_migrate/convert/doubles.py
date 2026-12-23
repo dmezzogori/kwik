@@ -125,6 +125,7 @@ RETURNED = "return_value"
 OF_MOCKS = frozenset({RETURNED, names.SIDE_EFFECT, "called", "call_count", "call_args", "call_args_list"})
 ASSERTS, MAGIC = "assert_", "__"
 """How the methods start that a mock has of its own, and those that an ``AsyncMock`` has as plain ones."""
+NAMES = m.Name() | m.Call()
 MAX_CALLS = 6
 """How many functions inside each other an object is followed through."""
 
@@ -150,7 +151,8 @@ class _Run:
 
 def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
     """Return an entry for each such object in the tests of a project."""
-    return [*_Doubles(analysis).read(), *entered_mocks(analysis)]
+    doubles = _Doubles(analysis)
+    return [*doubles.read(), *entered_mocks(analysis, doubles.is_outside)]
 
 
 class _Doubles:
@@ -183,6 +185,24 @@ class _Doubles:
         for call, (site, _) in self._patches.async_mocks.items():
             if any(_is_of_result(path) for path, _ in _set_by(call)):
                 yield from self._on_result([(call, site.scope)], site)
+
+    def is_outside(self, mock: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether a mock takes the place of something that stays as it is in 2.0, or is what such a mock gives."""
+        while True:
+            made = [call for call, _ in self._made(mock, scope)]
+            if made and self._outside.issuperset(made):
+                return True
+            if not isinstance(mock, libcst.Attribute | libcst.Call):
+                return False
+            mock = mock.value if isinstance(mock, libcst.Attribute) else mock.func  # as of ``smtp().return_value``
+
+    @cached_property
+    def _outside(self) -> set[libcst.Call]:
+        """The calls that put a mock in the place of such a thing, and those that make what these are given."""
+        patches = self._patches.outside
+        given = [(one, scope) for call, scope in patches for arg in call.args for one in m.findall(arg.value, NAMES)]
+        made = (self._made(cast("libcst.BaseExpression", one), scope) for one, scope in given)
+        return {call for call, _ in patches} | {call for calls in made for call, _ in calls}
 
     def _entry(self, site: Site[libcst.BaseExpression], message: str, fix: str) -> Entry:
         path, line = self._symbols.index.modules[site.module].path, self._symbols.span_of(site.module, site.node).line
