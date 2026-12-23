@@ -146,6 +146,14 @@ def test_a_sync_target(tmp_path: Path, source: str) -> None:
             f"def install(s):\n    {ON.format('s')}def script(x):\n    install(x)\n{ROUTE}install(session)\n    {GOES}",
             "getattr(s, 'sync_session', s)",
         ),
+        # a function that nothing in sight calls has the session that it had, also when it uses the engine too
+        (
+            (
+                f"def install(s):\n    {ON.format('s')}def use(e): ...\ndef job(s: Session):\n    use(engine)\n"
+                f"    install(s)\n{ROUTE}install(session)\n    {GOES}"
+            ),
+            "getattr(s, 'sync_session', s)",
+        ),
         (
             f"def install(n, e=None):\n    {ON.format('e')}install(1, engine)\ninstall(*made())\n{ROUTE}{GOES}",
             "getattr(e, 'sync_engine', e)",

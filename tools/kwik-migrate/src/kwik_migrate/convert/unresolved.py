@@ -15,11 +15,11 @@ from kwik_migrate.convert import names, signatures
 from kwik_migrate.convert.called import find_called
 from kwik_migrate.convert.callers import given_away
 from kwik_migrate.convert.coroutines import Conversions, Coroutines
+from kwik_migrate.convert.hidden_names import HiddenNames, root_of
 from kwik_migrate.convert.inference import PROPERTIES
 from kwik_migrate.convert.resolve import Resolved, resolve_call
-from kwik_migrate.convert.scopes import LOCALS, Assigned, Defined, Entered, Imported, Received
+from kwik_migrate.convert.scopes import LOCALS, Defined, Entered, Imported
 from kwik_migrate.convert.symbols import FunctionInfo
-from kwik_migrate.convert.type_names import all_type_names
 from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.called import Called
     from kwik_migrate.convert.inference import Parameter
     from kwik_migrate.convert.receivers import ReceiverReader
-    from kwik_migrate.convert.scopes import Binding, Scope
     from kwik_migrate.convert.sites import Site
 
     Kind = tuple[tuple[Parameter, ...] | None, bool, bool]
@@ -102,10 +101,7 @@ class UnresolvedCalls:
         self._callees, self._named = self._find_known()
         self._wrapped: dict[libcst.CSTNode, list[str]] = {}
         """The calls that wrappers make of functions that are coroutines already, where they have to change for them."""
-        self._hidden = {
-            (module, name) for star in self._symbols.hiding_stars() for module, names_ in star.hidden for name in names_
-        }
-        """The names that a star import may hide, which has an entry of its own, each with the module that has them."""
+        self._hidden = HiddenNames(self._symbols)
         self._find_converted()
 
     def _find_converted(self) -> None:
@@ -143,7 +139,9 @@ class UnresolvedCalls:
             targets, is_known = self._targets(called)
             if not targets or self._is_explained(called) or self._is_run(called, targets):
                 continue
-            if self._is_told(called) or self._is_hidden(called) or self._is_made_by_value(called):
+            if self._is_told(called) or self._hidden.is_behind(called.func, called.site.scope):
+                continue
+            if self._is_made_by_value(called):
                 continue
             is_already = all(map(self._is_already, targets))
             if not self._may_be_right(called, is_already=is_already):
@@ -181,51 +179,19 @@ class UnresolvedCalls:
         analysis, site = self._analysis, called.outer
         return analysis.held_managers.is_end_of_reported(site) or analysis.listeners.replaced.has(site)
 
-    def _is_hidden(self, called: Called) -> bool:
-        """
-        Tell whether a star import of a library may hide what the object of a call is, or the class it is said to be of.
-
-        That import has the entry: until it is moved, nothing that is done at the call shows more.
-        """
-        root = _root(called.func)
-        if not self._hidden or not isinstance(root, libcst.Name):
-            return False
-        _, bindings = self._symbols.possible_bindings(root.value, called.site.scope)
-        read = [(root, called.site.scope), *(one for binding in bindings for one in self._said_by(binding))]
-        return any(self._is_name_hidden(_root(node), scope) for node, scope in read)
-
-    def _is_name_hidden(self, node: libcst.BaseExpression, scope: Scope) -> bool:
-        binder = self._symbols.possible_bindings(node.value, scope)[0] if isinstance(node, libcst.Name) else None
-        return binder is not None and (binder.name, node.value) in self._hidden
-
     def _is_made_by_value(self, called: Called) -> bool:
         """Tell whether a factory of kwik that is a value makes the object: until that is another one, it is sync."""
         passed, func, scope = self._analysis.passed_factories, called.func, called.site.scope
         if not passed or not isinstance(func, libcst.Attribute):
             return False
-        root = _root(func)
-        bindings = self._symbols.possible_bindings(root.value, scope)[1] if isinstance(root, libcst.Name) else ()
-        starts = [(func.value, scope), *(one for binding in bindings for one in self._said_by(binding))]
+        starts = [(func.value, scope)]
+        if isinstance(root := root_of(func), libcst.Name):
+            _, bindings = self._symbols.possible_bindings(root.value, scope)
+            starts += [(binding.context, binding.scope) for binding in bindings if isinstance(binding, Entered)]
         behind = self._analysis.transactions.flow.behind(*starts)
         return any(
             CallSite(at.module, *astuple(self._symbols.span_of(at.module, node))) in passed for node, at in behind
         )
-
-    def _said_by(self, binding: Binding) -> Iterator[tuple[libcst.BaseExpression, Scope]]:
-        """Yield the names in the annotation of a variable, or what gives it its value."""
-        annotation, scope = None, None
-        match binding:
-            case Received(function=function, position=position):
-                _, param = function.parameters[position]
-                annotation, scope = param.annotation and param.annotation.annotation, function.outer
-            case Assigned(annotation=annotation, scope=scope, value=value) if annotation is None and value is not None:
-                yield value, scope
-            case Assigned(annotation=annotation, scope=scope):
-                pass
-            case Entered(context=context, scope=scope):
-                yield context, scope
-        if annotation is not None and scope is not None:
-            yield from ((name, scope) for name in all_type_names(annotation, scope, self._symbols))
 
     def _is_run(self, called: Called, targets: Sequence[str]) -> bool:
         """Tell whether something runs what a call gives, and gets from it what it got before the conversion."""
@@ -446,13 +412,6 @@ class UnresolvedCalls:
             if not separator:
                 return False
         return False
-
-
-def _root(node: libcst.BaseExpression) -> libcst.BaseExpression:
-    """Return what an expression starts with, such as ``x`` in ``x.y[0].z()``."""
-    while isinstance(node, libcst.Attribute | libcst.Subscript | libcst.Call):
-        node = node.func if isinstance(node, libcst.Call) else node.value
-    return node
 
 
 def _is_chain(node: libcst.BaseExpression) -> bool:

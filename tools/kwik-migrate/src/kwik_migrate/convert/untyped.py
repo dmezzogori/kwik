@@ -20,7 +20,7 @@ from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, Unresolved, method_of, resolve_call
 from kwik_migrate.convert.sync_objects import SyncNeed, listened, sync_need
 from kwik_migrate.convert.uses import CallSite, call_in_thread, handed_to, is_mixed
-from kwik_migrate.convert.values import ASYNC, LITERAL_NONE, PLAIN, Handed, State, pack
+from kwik_migrate.convert.values import ASYNC, LITERAL_NONE, PLAIN, UNPROVEN, Handed, State, pack
 from kwik_migrate.convert.values import Site as FactorySite
 
 if TYPE_CHECKING:
@@ -393,7 +393,19 @@ class UntypedReader:
             for given in [()] if caller is None else known[caller]:
                 passed = self._symbols.origins.passed(function, call, scope, given)
                 values = ((name, LITERAL_NONE if name in left_out else value) for name, value in passed)
-                yield tuple((name, self._given_there(value, scope, starts)) for name, value in values)
+                yield tuple(
+                    (name, self._received(function, name, self._given_there(value, scope, starts)))
+                    for name, value in values
+                )
+
+    def _received(self, function: RawFunction, name: str, value: Value) -> Value:
+        """
+        Return what a function gets for a parameter.
+
+        Its annotation says the async class after a conversion, so it does not settle what a call leaves open.
+        """
+        is_open = value == PLAIN and self._value(libcst.Name(name), function.scope, ()) != PLAIN
+        return UNPROVEN if is_open else value
 
     def _given_there(self, value: Value, scope: Scope, starts: Collection[Scope]) -> Value:
         """Return a value that some code passes on: what its callers give is not async outside the event loop."""

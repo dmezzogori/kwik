@@ -1080,10 +1080,12 @@ class _Outcome:
     def place_untyped(self) -> None:
         """Record what functions await on an async object that only the calls of async code show them to have."""
         reader, (starts, given) = self._reader(), self._untyped_starts()
+        # Not all the ``starts``: some only make an async session, and have a sync one of their callers.
+        running = {info.scope for info in self.facts.symbols.function_of.values() if self._runs_async(info)}
         for use in reader.read(starts, given):
             if use.listened is not None:
                 is_certain = not use.is_mixed and not self._stays(use.code)
-                if is_certain and reader.is_always_async(use, starts, self.facts.roots.async_roots):
+                if is_certain and reader.is_always_async(use, running, self.facts.roots.async_roots):
                     span = self.facts.symbols.span_of(use.code.module, use.listened)
                     self.listened[CallSite(use.code.module, *astuple(span))] = use.target
                     if isinstance(use.listened, libcst.Name):

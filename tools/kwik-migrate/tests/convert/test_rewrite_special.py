@@ -234,6 +234,32 @@ def test_listeners_of_helpers_that_are_left(tmp_path: Path, helper: str, body: s
     assert entries == [(code, listener)]
 
 
+@pytest.mark.parametrize(
+    ("others", "test", "codes"),
+    [
+        ("", "", []),
+        # nothing in sight calls it, so its session may be a sync one
+        ("def job(s: Session):\n    go(s)\n", "", ["CV030"]),
+        ("def job(s):\n    go(s)\n", "", ["CV030"]),
+        ("def main(old):\n    go(Session(old))\n", "", ["CV030"]),
+        ("", "def test_it(sync_session):\n    go(sync_session)\n", ["CV030"]),
+        ("", "def test_it():\n    go(Session(create_engine('x')))\n", ["CV030"]),
+    ],
+)
+def test_listeners_below_a_function_with_an_annotation(
+    tmp_path: Path, others: str, test: str, codes: list[str]
+) -> None:
+    """The helper gets what a function is given, whose annotation says after the first run that it is async."""
+    put = "def put(s):\n    event.listen(s, 'before_flush', x)\n"
+    helpers = f"{HELPERS}{put}def go(s: Session):\n    put(s)\n{others}"
+    imports = "from sqlalchemy import create_engine\nfrom sqlalchemy.orm import Session\nfrom app.helpers import go\n"
+    source = f"{MODULE}from app.helpers import go\n{BEFORE}go(session)\n"
+    files = {"src/app/m.py": source, "src/app/helpers.py": helpers, "tests/test_it.py": f"{imports}{test}"}
+    project = convert_files(tmp_path, files)
+    assert project.codes == convert_files(tmp_path, {}).codes == codes
+    assert ("event.listen(s.sync_session," in project.files["src/app/helpers.py"]) == (not codes)
+
+
 def test_code_on_the_sync_side_of_a_shared_engine(tmp_path: Path) -> None:
     """A script, a task and a migration get an engine of their own, so what they do with the shared one is left."""
     lines = "event.listen(engine, 'connect', print)\n{0}event.listen(factory, 'x', print)\n{0}factory.begin()\n"
@@ -1223,14 +1249,20 @@ def test_questions_for_a_class(tmp_path: Path, body: str, asked: list[tuple[str,
         ("def h(session: Session):\n    go(session)\n", 1),
         ("def h(session: Db):\n    go(session)\n", 1),
         ("def h():\n    with factory() as s:\n        go(s)\n", 1),
+        ("def h():\n    factory().scalar(1)\n", 0),
         ("def h():\n    go(old)\n", 0),
+        # code that nothing in sight runs has the engine of its module, and any session that it is given
+        ("def h():\n    factory().scalar(1)\nclass Job:\n    def run(self):\n        go(engine)\n", 1),
+        ("def h():\n    factory().scalar(1)\nclass Job:\n    def run(self, s: Session):\n        go(s)\n", 0),
     ],
 )
 def test_a_question_in_the_next_run(tmp_path: Path, route: str, count: int) -> None:
     """What the first run made async is still given to the code that asks, also when no session awaits anything."""
     imports = MODULE.partition("def used()")[0]
-    files = {"src/app/m.py": f"{imports}def go(o):\n    return isinstance(o, Session)\n{route}"}
-    assert convert_files(tmp_path, files).codes == convert_files(tmp_path, {}).codes == ["CV033"] * count
+    source = f"{imports}def go(o):\n    return isinstance(o, Session)\n{route}"
+    settings = {"pyproject.toml": '[tool.kwik-migrate]\nasync_roots = ["app.m.h"]\n'}
+    first = convert_files(tmp_path, settings | {"src/app/m.py": source})
+    assert first.codes == convert_files(tmp_path, settings).codes == ["CV033"] * count
 
 
 KEEPS = (

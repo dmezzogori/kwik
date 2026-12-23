@@ -99,6 +99,11 @@ def test_a_class_that_stays(tmp_path: Path, code: str) -> None:
             ),
             [("Session", "Session")],
         ),
+        # Nothing in sight calls ``start``, but the engine of the module is async for it too.
+        (
+            f"def go(e):\n    return type(e) is Engine\ndef start():\n    go(engine)\n{ROUTE}{GOES}",
+            [("Engine", "Engine")],
+        ),
         (f"{ROUTE}made(lambda session: isinstance(session, Session))\n    {GOES}", [("Session", "Session")]),
         # What the function awaits is reported, and has to be written by hand.
         (

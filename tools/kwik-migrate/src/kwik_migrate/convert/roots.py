@@ -19,6 +19,7 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import CallableReader
 from kwik_migrate.convert.calls import CONSTRUCTORS, CallGraph
+from kwik_migrate.convert.hidden_names import HiddenNames
 from kwik_migrate.convert.inference import TYPING, UNKNOWN, argument, without_subscript
 from kwik_migrate.convert.scopes import LOCALS, Assigned
 from kwik_migrate.convert.symbols import ClassInfo
@@ -426,6 +427,7 @@ class _Registrations:
         self._annotations = graph.code.annotations
         self._code = graph.code
         self._reader = CallableReader(symbols, graph.code, graph.callers)
+        self._hidden = HiddenNames(symbols)
         for info in symbols.functions.values():
             is_dispatch = info.class_name is not None and info.node.name.value == "dispatch"
             if is_dispatch and symbols.is_subclass(info.class_name or "", HTTP_MIDDLEWARE):
@@ -448,6 +450,10 @@ class _Registrations:
         self.reasons.setdefault(function, set()).add(kind)
 
     def _report(self, kind: str, problem: str, site: Site[libcst.CSTNode]) -> None:
+        """Note a registration that is not followed, unless a star import has the entry that says why."""
+        given = [arg.value for arg in site.node.args] if isinstance(site.node, libcst.Call) else []
+        if problem != LAMBDA and any(self._hidden.is_behind(node, site.scope) for node in (site.node, *given)):
+            return
         function = None if site.owner is None or site.owner.name in self._symbols.classes else site.owner.name
         span = self._symbols.span_of(site.module, site.anchor)
         self.unfollowed.add(Unfollowed(kind, problem, site.module, function, span))

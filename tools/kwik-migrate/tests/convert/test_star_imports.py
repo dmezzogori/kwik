@@ -81,6 +81,34 @@ def test_calls_of_what_a_library_may_hide(tmp_path: Path, code: str) -> None:
     ]
 
 
+ROUTER = (
+    "from typing import Annotated\nfrom fastapi import APIRouter, Depends\nfrom sqlalchemy.orm import Session\n"
+    "from kwik.database import create_engine, create_session\n{}router = APIRouter()\nengine = create_engine(1)\n"
+    "def get_db():\n    with create_session(engine) as session:\n        yield session\n"
+    "Db = Annotated[Session, Depends(get_db)]\n"
+)
+ROUTES = (
+    "{}@router.get('/')\ndef one(session: Db):\n    session.commit()\n"
+    "def two(session: Session):\n    session.commit()\n"
+    "router.add_api_route('/two', two, dependencies=[Depends(get_db)])\n"
+)
+
+
+def test_routes_below_a_library_that_is_not_known(tmp_path: Path) -> None:
+    """The one finding stands for the routes of a router that is not known because of it, in any module."""
+    names = "from app.db import Db, Depends, Session, get_db, router\n"
+    split = {"src/app/db.py": ROUTER.format(VENDOR), "src/app/m.py": ROUTES.format(names)}
+    settings = {"pyproject.toml": ""}
+    for number, files in enumerate((split, {"src/app/m.py": ROUTER.format(VENDOR) + ROUTES.format("")})):
+        found = convert_files(tmp_path / str(number), settings | files)
+        assert found.codes == ["CV011"]
+        assert "`from vendor import *`" in found.entries[0].message
+        above = {name: f"{VENDOR}{source.replace(VENDOR, '')}" for name, source in files.items()}
+        followed = convert_files(tmp_path / f"followed{number}", settings | above)
+        assert followed.codes == []
+        assert followed.files["src/app/m.py"].count("    await session.commit()") == ROUTES.count("commit()")
+
+
 def test_the_finding_of_a_star_import_is_followed(tmp_path: Path) -> None:
     """Above the other imports, it hides none of them."""
     found = convert_below(tmp_path, "", imports=f"{VENDOR}{IMPORTS}")
