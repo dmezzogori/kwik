@@ -922,12 +922,26 @@ class _Outcome:
                 self._block(code, factory.name, site, detail=detail, fix=fix)
             elif factory.is_stale:
                 self._block(factory.code, factory.name, site, detail=findings.GIVEN_ASYNC_ONE, is_today=True)
-            elif not factory.needs.isdisjoint(self.rewritten) or (
-                (site in self.stale or self._gets_async(factory)) and factory.code.caller not in facts.pinned
-            ):  # in a pinned function, what gives it the engine is at fault
+            elif (
+                not factory.needs.isdisjoint(self.rewritten)
+                or ((site in self.stale or self._gets_async(factory)) and factory.code.caller not in facts.pinned)
+                or (site in self.stale | self.reader.made_async and factory.code.caller in self._in_own_threads)
+            ):  # in a pinned function, what gives it the engine is at fault, but for a thread, which has it from there
                 detail = findings.GIVEN_ASYNC if self.rewritten else findings.GIVEN_ASYNC_ONE
                 self._block(factory.code, factory.name, site, detail=detail)
         self.causes = {site: item for (site, _), item in self.blocked.items()}
+
+    @cached_property
+    def _in_own_threads(self) -> AbstractSet[str]:
+        """The functions that ``run`` of a subclass of ``threading.Thread`` leads to: ``start`` calls it."""
+        symbols = self.facts.symbols
+        starts = {
+            info.name: ""
+            for info in symbols.function_of.values()
+            if info.class_name is not None and info.node.name.value == "run"
+            if symbols.is_subclass(info.class_name, names.THREAD_CLASS)
+        }
+        return nearest(starts, self.facts.called).keys()
 
     def place_kept_factories(self) -> None:
         """

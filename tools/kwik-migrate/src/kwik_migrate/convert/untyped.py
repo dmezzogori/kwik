@@ -145,7 +145,7 @@ class UntypedReader:
     FOLLOWED = State.ASYNC
     """The state of these objects."""
 
-    def __init__(  # noqa: PLR0913
+    def __init__(  # noqa: PLR0913, PLR0915
         self,
         symbols: SymbolIndex,
         graph: CallGraph,
@@ -198,6 +198,7 @@ class UntypedReader:
         for item in graph.code.entered:
             self._entered.setdefault(item.scope, []).append(item)
             self._read_with(item)
+        self._read_own_threads()
         self._methods: dict[Scope, list[ValueReference]] = {}
         for reference in uses.unsure:
             scope = symbols.scope_named(reference.holder, reference.module, reference.span)
@@ -213,6 +214,8 @@ class UntypedReader:
         self._factories = {factory.code.node: site for site, factory in uses.factories.items() if site not in rewritten}
         self.stale: set[CallSite] = set()
         """The factories that are not rewritten and make something of an async object, among those in what is read."""
+        self.made_async: set[CallSite] = set()
+        """The same for the calls of session factories that are async ones, which only their own rewrite changes."""
         self.in_handlers: dict[str, str] = {}
         """The functions that get an async object from an event handler, directly or not, each with the handler."""
         self.elsewhere: set[str] = set()
@@ -224,14 +227,25 @@ class UntypedReader:
         self.giving: set[libcst.CSTNode] = set()
         """The calls in the code of handlers that pass on an async session, or make an object with one."""
 
+    def _read_own_threads(self) -> None:
+        """Note the ``run`` of each object of the project that is a thread: its ``start`` calls that."""
+        for site in (one for calls in self._calls.values() for one in calls):
+            cls = self._symbols.resolve(site.node.func, site.scope)
+            if cls in self._symbols.classes and self._symbols.is_subclass(cls or "", names.THREAD_CLASS):
+                self._note_call_of(site, cls, "run")
+
     def _read_with(self, item: Site[libcst.BaseExpression]) -> None:
         """Note what a plain ``with`` calls of an object of the project, which gives these methods the object."""
         cls = None if item.node in self._code.awaited else self._symbols.type_of(item.node, item.scope)
         for name in (end.removeprefix(".") for end in names.PLAIN_WITH if cls is not None):
-            if (method := self._symbols.find_method(cls or "", name)) in self._symbols.functions:
-                call = libcst.Call(libcst.Attribute(item.node, libcst.Name(name)))
-                self._handed.setdefault(item.scope, []).append(replace(item, node=call))
-                self._callees[call] = [method]
+            self._note_call_of(item, cls, name)
+
+    def _note_call_of(self, made: Site[libcst.BaseExpression], cls: str | None, name: str) -> None:
+        """Note a call of a method of the object that some code gives, which the source does not have."""
+        if (method := self._symbols.find_method(cls or "", name)) in self._symbols.functions:
+            call = libcst.Call(libcst.Attribute(made.node, libcst.Name(name)))
+            self._handed.setdefault(made.scope, []).append(replace(made, node=call))
+            self._callees[call] = [method]
 
     def read(self, starts: Iterable[Scope], given: Iterable[tuple[RawFunction, Given]] = ()) -> list[UntypedUse]:
         """
@@ -456,6 +470,8 @@ class UntypedReader:
                 values = (self._symbols.origins.value_for(arg.value, scope, given) for arg in site.node.args)
                 if any(self._bare(value, scope).state == self.FOLLOWED for value in values):
                     self.stale.add(self._factories[site.node])
+                if self._value(site.node.func, scope, given).state == self.FOLLOWED:
+                    self.made_async.add(self._factories[site.node])
             # What a thread calls is awaited as well.
             call = arguments.run_elsewhere(site.node, lambda node: self._symbols.resolve(node, scope)) or site.node
             func = call.func

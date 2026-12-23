@@ -1,5 +1,6 @@
 """Tests for methods of kwik and of sessions that something else calls: a thread, an event loop, a table."""
 
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -242,6 +243,40 @@ def test_a_function_that_a_thread_gives_to_another_one(tmp_path: Path) -> None:
 
 
 PLAIN_ENGINE = "sqlalchemy.create_engine('x')"
+OWN_THREAD = (
+    "import sqlalchemy\nimport threading\nfrom kwik.database import create_session_factory\n"
+    "from sqlalchemy.orm import sessionmaker\nLocal = create_session_factory(engine)\n"
+    "class Worker(threading.Thread):\n    def __init__(self, {}):\n        super().__init__()\n        self.it = it\n"
+    "    def run(self):\n        with {} as one:\n            one.scalar(1)\n"
+)
+OF_OWN_THREADS = [
+    ("it", "self.it.connect()", "engine", PLAIN_ENGINE),
+    ("it: Engine", "self.it.begin()", "engine", PLAIN_ENGINE),
+    ("it", "Session(self.it)", "engine", PLAIN_ENGINE),
+    ("it", "create_session(self.it)", "engine", PLAIN_ENGINE),
+    ("it: Engine", "create_session(self.it)", "engine", PLAIN_ENGINE),
+    ("it", "self.it()", "Local", f"sessionmaker({PLAIN_ENGINE})"),
+    ("it: sessionmaker", "self.it()", "Local", f"sessionmaker({PLAIN_ENGINE})"),
+    ("it", "self.it", "session", f"Session({PLAIN_ENGINE})"),
+]
+
+
+@pytest.mark.parametrize(("parameter", "entered", "given", "plain"), OF_OWN_THREADS)
+def test_a_thread_of_the_project_that_gets_what_becomes_async(
+    tmp_path: Path, parameter: str, entered: str, given: str, plain: str
+) -> None:
+    """``start`` calls its ``run``, which has to be edited, in both runs; with something plain it is right."""
+    before = OWN_THREAD.format(parameter, entered)
+    for number, (one, expected) in enumerate(((given, {"edit": 1}), (plain, {}))):
+        body = f"session.flush()\n    Worker({one}).start()"
+        _, project = convert_function(tmp_path / f"first{number}", body, before)
+        again = convert_files(tmp_path / f"again{number}", {"pyproject.toml": ""} | project.files)
+        for entries in (project.entries, again.entries):
+            found = [entry for entry in entries if entry.message.startswith("`app.m.Worker.run`")]
+            assert Counter(entry.severity for entry in found if entry.severity == "edit") == expected
+            assert {entry.code for entry in found if entry.severity == "edit"} <= {"CV031"}
+
+
 RUNS_WITH = [
     # what it makes itself stays sync, and what nothing says anything of is no async session
     (f"with Session({PLAIN_ENGINE}) as s:\n        fn(s)", "", "CV021"),
