@@ -77,7 +77,11 @@ class Kept:
     is_dropped: bool = False
     """With ``unknown``: what uses the attribute calls it there, and does not await that."""
     more: tuple[Site[libcst.Call], ...] = ()
-    """With ``called`` and ``passed``: the other calls from there that are not awaited, in the order of the source."""
+    """
+    With ``called``: the other calls from there that are not awaited, in the order of the source.
+
+    An ``unknown`` one that ``is_dropped`` has them as well.
+    """
 
 
 class References:

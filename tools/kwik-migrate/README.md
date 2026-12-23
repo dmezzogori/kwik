@@ -85,9 +85,9 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
      sight drops the coroutine, or may do so, as `args.run(args)` in a command line. The noted places are for step 4
      too.
      Steps that `|` puts together, as in `intake = Pipeline(load) | store`, are such a table too. Where `__or__` makes a
-     new object, the tool does not see that the pipeline calls them: they have no entry, or a `CV021` which says that
-     nothing in sight runs them in the event loop. Look for them yourself, add them to `async_roots`, and in step 4
-     await each step where the pipeline calls it;
+     new object, the tool does not see that the pipeline calls those after the first: they have no entry, or a `CV021`
+     which says that nothing in sight runs them in the event loop. Look for them yourself, add them to `async_roots`,
+     and in step 4 await each step where the pipeline calls it;
    - the Celery tasks. They need a runner (`CV043`), in a module of its own that the setting `runner` names, such as
      `src/app/jobs/runner.py`. It takes the class or function that gives the tasks their settings:
 
