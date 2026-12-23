@@ -912,7 +912,9 @@ class _Outcome:
             # Nothing leads to a method that is given away, whose object has the session factory of async code.
             is_opened = site in opened and factory.code.caller not in self.final.running
             if is_opened and self.fates.is_only_given_back(factory.code.node, factory.code.module, factory.code.caller):
-                is_opened = False  # it has nothing to await, and what gets the session has to enter it
+                # It has nothing to await; what gets the session has to enter it, and cannot where it stays sync.
+                calls = (edge.caller for edge in facts.graph.edges if edge.callee == factory.code.caller)
+                is_opened = any(caller not in self.final.running for caller in calls)
             if (site not in self.final.failed and not is_opened) or factory.needs & self.final.failed:
                 continue  # it is as it has to be, or only fails with one that is reported
             is_cause = site in self.demanded

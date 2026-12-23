@@ -75,6 +75,8 @@ UNIT = (
     "        self.session = self.make()\n        return self\n    def __exit__(self, *_):\n"
     "        self.session.close()\ndef handle(unit, code):\n    with unit:\n        unit.session.scalar(code)\n"
 )
+OPEN = "    def open(self) -> Session:\n        return self.make()\n"
+OPENS = f"{reports(': sessionmaker[Session]', 'self.open()')}{OPEN}reports = Reports(Local)\n"
 WORKER = (
     "class Worker(threading.Thread):\n    def __init__(self, make: sessionmaker):\n        super().__init__()\n"
     f"        self.make = make\n{method('run', 'self.make()').replace('code)', 'code=1)', 1)}"
@@ -113,6 +115,8 @@ STAYS_SYNC = {
     "a unit of work, no type": (UNIT.format(""), "handle(Unit(Local), 1)"),
     "a method that opens": (DATABASE, "Repo(db.session).add(1)"),
     "a method that opens, entered": (DATABASE, "with db.session() as s:\n        s.scalar(1)"),
+    "a method of its own that opens": (OPENS, "reports.build(1)"),
+    "a method of its own that opens, with a wrapper": (OPENS, "safely(reports.build, 1)"),
     "of a library": (f"{reports()}reports = Reports(made(1))\n", "reports.build(1)"),
 }
 
@@ -187,6 +191,11 @@ RIGHT = {
     "a sync one alone, called": (f"{reports()}reports = Reports(Plain)\n", "safely(reports.build, 1)"),
     "a worker": (WORKER, "Worker(Plain).start()"),
     "a method that opens": (DATABASE.replace("Local", "Plain"), "pool.submit(safely, Repo(db.session).add, 1)"),
+    "a method of its own that opens": (OPENS.replace("Local", "Plain"), "safely(reports.build, 1)"),
+    "a method of its own that opens, to_thread": (
+        OPENS.replace("Local", "Plain"),
+        "await asyncio.to_thread(safely, reports.build, 1)",
+    ),
 }
 
 
@@ -251,6 +260,44 @@ def test_a_method_that_only_gives_a_session_back(tmp_path: Path, before: str, bo
     assert "    def session(self) -> AsyncSession:\n" in source
     assert re.search(r"async with (self\.open|open_)\(\) as s:\n +await s\.scalar", source)
     assert edits == []
+
+
+BY_BASE = OPENS.replace("class Reports:", f"class Base:\n{OPEN}class Reports(Base):").replace(
+    f"{OPEN}reports", "reports"
+)
+OF_DATABASE = (
+    f"{DATABASE.partition('class Repo')[0]}{reports(': Database', 'self.make.session()')}"
+    "reports = Reports(Database(Local))\n"
+)
+GIVES_BACK = {
+    "a method": (OPENS, "Reports.open"),
+    "no type": (OPENS.replace(" -> Session", ""), "Reports.open"),
+    "a property": (
+        OPENS.replace("    def open", "    @property\n    def open").replace("self.open()", "self.open"),
+        "Reports.open",
+    ),
+    "a base class": (BY_BASE, "Base.open"),
+    "another object": (OF_DATABASE, "Database.session"),
+    "a variable": (OPENS.replace("return self.make()", "s = self.make()\n        return s"), "Reports.open"),
+}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "safely(reports.build, 1)",
+        "await asyncio.to_thread(safely, reports.build, 1)",
+        "BackgroundTasks().add_task(safely, reports.build, 1)",
+    ],
+)
+@pytest.mark.parametrize(("before", "opener"), GIVES_BACK.values(), ids=GIVES_BACK)
+def test_a_method_that_gives_a_session_back_to_code_that_stays_sync(
+    tmp_path: Path, before: str, opener: str, body: str
+) -> None:
+    """What gets the session cannot enter it, and the method has the only edit that says so, in both runs."""
+    used = "@router.get('/')\nasync def go():\n    with Local() as s:\n        s.scalar(1)\n    "
+    _, edits = edits_of(tmp_path, f"{HEADER}{LOCAL}{before}{used}{body}\n")
+    assert [one.partition(" ")[0] for one in edits] == [f"`app.m.{opener}`"] * len(("first", "again"))
 
 
 USES = {
