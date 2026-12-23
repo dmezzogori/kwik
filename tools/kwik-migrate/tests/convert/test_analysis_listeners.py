@@ -24,6 +24,11 @@ GOES = "session.flush()\n    create_session(engine).flush()\n"
 """It makes the engine an async one."""
 ON = "event.listen({}, 'before_flush', log)\n"
 SCRIPT = "def script():\n    "
+HEARS = (
+    "class Log:\n    def __init__(self, e):\n        self.e = e\n    def __enter__(self):\n"
+    f"        {ON.format('self.e')}    def __exit__(self, *_):\n        event.remove(self.e, 'before_flush', log)\n"
+)
+"""An object that listens for as long as ``with`` has it."""
 EITHER = "e.sync_engine if hasattr(e, 'sync_engine') else e"
 """What a finding asks for, written out."""
 
@@ -76,6 +81,14 @@ def targets(analysis: Analysis) -> dict[str, str]:
                 "class Log:\n    def __init__(self, e: Engine):\n        self.e = e\n"
                 f"        {ON.format('self.e')}Log(engine)\n{ROUTE}{GOES}"
             ),
+            "self.e",
+            "AsyncEngine",
+        ),
+        # what ``with`` enters
+        (f"{HEARS}{ROUTE}with Log(engine):\n        {GOES}", "self.e", "AsyncEngine"),
+        (f"{HEARS}kept = Log(engine)\n{ROUTE}with kept:\n        {GOES}", "self.e", "AsyncEngine"),
+        (
+            f"{HEARS.replace('(self, e)', '(self, e: Engine)')}{ROUTE}with Log(engine):\n        {GOES}",
             "self.e",
             "AsyncEngine",
         ),
@@ -180,6 +193,14 @@ def test_a_sync_target(tmp_path: Path, source: str) -> None:
         (
             f"{ROUTE}for s in (session, Session(eng)):\n        {ON.format('s')}    {GOES}",
             "getattr(s, 'sync_session', s)",
+        ),
+        # what ``with`` enters, with an engine of either kind
+        (
+            (
+                f"{HEARS.partition('        event.remove')[0]}        ...\n"
+                f"{SCRIPT}with Log(eng):\n        eng.connect()\n{ROUTE}with Log(engine):\n        {GOES}"
+            ),
+            "getattr(self.e, 'sync_engine', self.e)",
         ),
         (f"{ROUTE}bind = session.bind\n    {ON.format('bind')}    {GOES}", "session.get_bind()"),
         (

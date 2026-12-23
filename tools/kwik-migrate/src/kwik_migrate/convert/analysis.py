@@ -2078,6 +2078,9 @@ class _Outcome:
             fate = "lost" if is_threaded else self._fate_at(use.code)
             if fate == "used":
                 continue  # what calls the function knows that it gives back a coroutine
+            if use.code.caller.endswith(names.PLAIN_WITH):
+                self._block(use.code, use.target, use.site)  # with the entry of its class
+                continue
             if fate == "unknown":
                 self._place_lost(use)
                 continue

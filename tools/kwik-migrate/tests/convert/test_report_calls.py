@@ -2913,6 +2913,9 @@ def test_a_class_that_a_plain_with_enters(tmp_path: Path, enters: str, leaves: s
     assert (entry.code, line_of(entry)) == ("CV030", enters if "begin" in enters else leaves)
     assert entry.message == (f"`app.m.Unit` uses {used} where a plain `with` enters or leaves it, which cannot await")
     assert "write `__aenter__` and `__aexit__` in their place" in (entry.fix or "")
+    # Without a type as well, only the call that makes the object shows what it has.
+    [other] = entries_of(tmp_path / "untyped", source.replace("(self, session: Session)", "(self, session)"))
+    assert (other.code, line_of(other), other.fix) == (entry.code, line_of(entry), entry.fix)
 
 
 @pytest.mark.parametrize(

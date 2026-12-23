@@ -150,6 +150,7 @@ class UntypedReader:
         self._reported = reported
         self._pinned = pinned
         self._uses = uses
+        self._code = graph.code
         self._overrides = graph.overrides
         self._wrappers, self._elsewhere = graph.wrappers, elsewhere
         self._callees: dict[libcst.CSTNode, list[str]] = {}
@@ -173,11 +174,11 @@ class UntypedReader:
         self._entered: dict[Scope, list[Site[libcst.BaseExpression]]] = {}
         for item in graph.code.entered:
             self._entered.setdefault(item.scope, []).append(item)
+            self._read_with(item)
         self._known = {(use.code.node, use.form) for use in (*uses.uses, *uses.listeners)}
         self._named = {reference.function for reference in graph.references if reference not in handed}
         self._named |= {name for found in elsewhere.values() for name in found}
         self._settled = graph.code.awaited
-        self._code = graph.code
         self._needs: dict[libcst.Call, SyncNeed | None] = {}
         self._handlers = dict.fromkeys(handlers)
         self._factories = {factory.code.node: site for site, factory in uses.factories.items() if site not in rewritten}
@@ -193,6 +194,15 @@ class UntypedReader:
         """The calls in what handlers run that are of an async object, by what the code is given or its annotations."""
         self.giving: set[libcst.CSTNode] = set()
         """The calls in the code of handlers that pass on an async session, or make an object with one."""
+
+    def _read_with(self, item: Site[libcst.BaseExpression]) -> None:
+        """Note what a plain ``with`` calls of an object of the project, which gives these methods the object."""
+        cls = None if item.node in self._code.awaited else self._symbols.type_of(item.node, item.scope)
+        for name in (end.removeprefix(".") for end in names.PLAIN_WITH if cls is not None):
+            if (method := self._symbols.find_method(cls or "", name)) in self._symbols.functions:
+                call = libcst.Call(libcst.Attribute(item.node, libcst.Name(name)))
+                self._handed.setdefault(item.scope, []).append(replace(item, node=call))
+                self._callees[call] = [method]
 
     def read(self, starts: Iterable[Scope], given: Iterable[tuple[RawFunction, Given]] = ()) -> list[UntypedUse]:
         """
@@ -407,7 +417,8 @@ class UntypedReader:
             is_entered = any(item.node is site.node for item in self._entered.get(scope, ()))
             if (holder.state == State.ASYNC or is_mixed(holder)) and self._is_unproven(replace(site, node=call)):
                 target = awaitable_name(func.attr.value, holder.kind, self._symbols, is_entered=is_entered)
-                if target is None and site.node in self._code.statements:  # a transaction that is begun and dropped
+                # A transaction that is begun and dropped, or that ``with`` begins and ends.
+                if target is None and (site.node in self._code.statements or self._is_begun_by_with(site)):
                     target = awaitable_name(func.attr.value, holder.kind, self._symbols, is_entered=True)
                 if target is not None:
                     yield UntypedUse(self._at(site), site, target, is_mixed(holder))
@@ -421,6 +432,10 @@ class UntypedReader:
             if (value.state == State.ASYNC or is_mixed(value)) and value.kind in ENTERED:
                 target = (value.kind or "").rpartition(".")[2]
                 yield UntypedUse(self._at(item), item, target, is_mixed(value))
+
+    def _is_begun_by_with(self, site: Site[libcst.Call]) -> bool:
+        """Tell whether a method that ``with`` calls makes a transaction and keeps it, for the other one to end it."""
+        return site.caller.endswith(names.PLAIN_WITH) and self._uses.manager_of(site) == "used"
 
     def _needs_in(self, site: Site[libcst.Call], scope: Scope, given: Given) -> Iterator[UntypedUse]:
         """Yield a call that needs a sync engine, connection or session, when it gets an async one."""
