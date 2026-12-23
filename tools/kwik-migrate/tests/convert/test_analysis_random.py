@@ -897,6 +897,11 @@ def _with_values(
 # -- the conversion --------------------------------------------------------------------------------------------
 
 
+def is_of_session(call: libcst.Call) -> bool:
+    """Tell whether a call uses the session of a wrapper."""
+    return isinstance(call.func, libcst.Attribute) and call.func.attr.value == "execute"
+
+
 class ToRun(Hook):
     """Makes a converted module one to run: a neutral value replaces what is reported, and annotations are checked."""
 
@@ -920,8 +925,17 @@ class ToRun(Hook):
         # A reported wrapper gets the other one that its finding asks for.
         around = {name for others in analysis.facts.graph.wrappers.values() for name in others}
         self.left = {item.site for item in analysis.blocked if item.holder in around and item.code == "CV022"}
+        wrong = {item.holder for item in analysis.blocked if item.holder in around}
         # It keeps the plain one for functions that are none, which may still have an async session.
         self.neutral -= {item.site for item in analysis.blocked if item.site in self.left and item.cause is None}
+        # What is around a function that has to be split is no matter before that is done.
+        graph = analysis.facts.graph
+        around_split = {name for one in analysis.split_needed for name in graph.wrappers.get(one, ())} - wrong
+        self.neutral |= {
+            context.at(site.node)
+            for site in graph.code.calls
+            if site.module == context.module.name and site.caller in around_split and is_of_session(site.node)
+        }
         # The finding of code that shares an engine is at the first place where it does.
         shares = analysis.facts.shares
         holders = {item.holder for item in analysis.blocked if item.holder in shares}

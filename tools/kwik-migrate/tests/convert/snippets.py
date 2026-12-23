@@ -133,8 +133,8 @@ def is_settled(item: Blocked, first: Analysis, second: Analysis) -> bool:
     """
     Tell whether what a first run asks to edit has no entry in a second one.
 
-    - An engine that both sides share and that is only named or handed on, or a session that such code only makes: what
-      is done with them is wrong.
+    - An engine that both sides share and that is only named or handed on, also to a function that awaits nothing on it,
+      or a session that such code only makes: what is done with them is wrong.
     - A function that nothing in sight calls, where a test names it, which shows by itself that nothing awaits it, or
       where the function around it gives it back.
     - A function that was converted and awaits nothing: its code does not show that it was no coroutine before.
@@ -154,9 +154,10 @@ def is_settled(item: Blocked, first: Analysis, second: Analysis) -> bool:
     is_of_task = item.target in facts.roots.async_roots and facts.is_in_split_task(item.holder)
     is_alone = item.reason == findings.IN_TABLE and (is_of_test or is_given_back or is_of_task)
     is_decorated = is_of_test and item.reason == findings.UNDER_DECORATOR
-    if item.reason in {findings.PASSES_ASYNC, findings.PASSES_ASYNC_ONE} and facts.is_injected(item.holder):
-        return True
-    return is_alone or is_decorated or item.reason == findings.SHARED or item.target == SESSIONMAKER
+    is_injected = item.reason in {findings.PASSES_ASYNC, findings.PASSES_ASYNC_ONE} and facts.is_injected(item.holder)
+    is_handed_on = item.reason == findings.PASSES_ASYNC and item.target not in facts.reaching
+    is_shared = item.reason == findings.SHARED or is_handed_on or is_injected
+    return is_alone or is_decorated or is_shared or item.target == SESSIONMAKER
 
 
 def names_after(first: Analysis) -> Callable[[str], str]:
@@ -214,9 +215,12 @@ def check_nothing_is_forgotten(
         is_said = item.entry is not None or said is None or place in said
         if is_open and is_said and not is_settled(item, first, second):
             holder = now(item.holder)
-            own = {item.target} & first.facts.symbols.functions.keys() | {*second.facts.families.of(holder)}
+            outer = holder.partition(".<locals>.")[0]
+            # What is in a function that has to be split goes with it.
+            split = holder if item.code != "CV020" else outer
+            own = {item.target} & first.facts.symbols.functions.keys() | {*second.facts.families.of(split)}
             leading = nearest({holder: ""}, callers).keys()
-            around = {*leading, holder.partition(".<locals>.")[0]}
+            around = {*leading, outer}
             is_unknown = not by_alias.isdisjoint(around)
             if item.reason in OF_GIVEN and not is_unknown:
                 makers = nearest(dict.fromkeys({*around, f"{holder.rpartition('.')[0]}.__init__"}, ""), callers)

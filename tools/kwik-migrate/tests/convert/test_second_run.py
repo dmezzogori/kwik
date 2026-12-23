@@ -196,6 +196,7 @@ OF_TESTS = [
         ),
     ),
 ]
+NEW = "def new():\n    return create_session(engine)\n"
 ENGINES = [
     Left(
         f"{ENGINE}def script():\n    with Session(engine) as s:  # CV030e CV030e\n        s.execute(1)\n",
@@ -263,6 +264,14 @@ ENGINES = [
     Left(
         f"{ENGINE}def new():\n    return create_session(engine)\ndef script():\n"
         "    s: Session = new()\n    s.execute(1)  # CV022e CV022e\n",
+    ),
+    # One of a function that another one is given and calls.
+    *(
+        Left(f"{ENGINE}{NEW}def once(make):\n    return make()\n{code}")
+        for code in (
+            "def script():\n    s = once(new)\n    s.execute(1)  # CV022e CV022e\n",
+            "class Tool:\n    def __init__(self):\n        with once(new) as s:  # CV030e CV030e\n            ...\n",
+        )
     ),
     # One that may be another one.
     Left(

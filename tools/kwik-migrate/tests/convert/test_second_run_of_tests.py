@@ -77,6 +77,14 @@ STEPS: dict[str, tuple[str, str, dict[str, str]]] = {
         ),
         {"(unittest.TestCase)": ""},
     ),
+    "a session of a function that is given away, in a test of `unittest`": (
+        "",
+        (
+            "import unittest\nfrom app.sessions import new_session, once\nclass TestA(unittest.TestCase):\n"
+            "    def test_a(self):\n        found = once(new_session)\n        found.flush()  # CV054e CV054e -\n"
+        ),
+        {"(unittest.TestCase)": ""},
+    ),
     "a generator expression with it": (
         MAKE,
         "def test_a(make_book):\n    any(make_book(title) for title in 'ab')  # CV034e CV010e -\n",
@@ -153,6 +161,11 @@ A comment has the codes of the entries of its line in the first run, in a second
 OTHERS = APP | {
     "src/app/kept.py": "from sqlalchemy.orm import Session\ndef total(s: Session):\n    return s.scalar(1)\n",
     "src/app/scopes.py": SCOPES,
+    "src/app/sessions.py": (
+        "from fastapi import APIRouter\nfrom kwik.database import create_engine, create_session\nrouter = APIRouter()\n"
+        "engine = create_engine('x')\ndef new_session():\n    return create_session(engine)\ndef once(make):\n"
+        "    return make()\n@router.get('/')\ndef route():\n    return new_session().flush()\n"
+    ),
     "src/app/main.py": (
         "from fastapi import Depends, FastAPI\nfrom app.crud import crud_books\napp = FastAPI()\ndef get_book():\n"
         "    return crud_books.get(entity_id=1, context=None)\n@app.get('/')\ndef root(book=Depends(get_book)):\n"

@@ -203,7 +203,9 @@ class Origins:
         if value.state != State.ASYNC:
             return False
         is_made = type_ is None and value.kind in KINDS and not self._is_received(expression, scope)
-        if not value.conditions and (self.is_async_class(type_) or is_made):
+        # The call of a factory that needs nothing else to be rewritten: that one gives async sessions by now.
+        is_settled = all(isinstance(one, Site) and one.factory == names.SESSIONMAKER for one in value.conditions)
+        if is_settled and (self.is_async_class(type_) or is_made):
             return True
         bindings: Sequence[Binding] = ()
         match expression:
